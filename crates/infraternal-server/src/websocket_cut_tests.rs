@@ -65,7 +65,11 @@ impl Cut {
         attachments.insert(
             1,
             ClientAttachment {
-                input: crate::websocket_input::InputQueue::new(handle.clone(), 1, output),
+                input: Some(crate::websocket_input::InputQueue::new(
+                    handle.clone(),
+                    1,
+                    output,
+                )),
                 handle,
                 session_id: session,
                 host_id: Some(host),
@@ -73,7 +77,7 @@ impl Cut {
                 last_out_seq: 0,
                 last_in_acked: 0,
                 input_sent_end: 0,
-                credit: 0,
+                credit: 8,
                 awaiting_ack: false,
                 needs_snapshot: false,
             },
@@ -102,6 +106,29 @@ impl Cut {
         .await
     }
 
+    /// Deliver one queued output event using the ordinary socket handler.
+    async fn output(&mut self, stream: u32) {
+        let mut sink = recording_sink(self.sent.clone());
+        handle_terminal_output(
+            &self.state,
+            &self.user,
+            "",
+            &[0; 16],
+            stream,
+            TerminalOutput::Output {
+                out_seq: 0,
+                bytes: Bytes::from_static(b"output"),
+            },
+            false,
+            &mut self.attachments,
+            &mut self.ended,
+            &mut sink,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    }
+
     /// The close codes written to the socket so far.
     fn closes(&self) -> Vec<u16> {
         self.sent
@@ -125,19 +152,34 @@ impl Cut {
 }
 
 /// The closed-row lookup after a withdrawn verdict can fail while the verdict
-/// itself was readable. That must neither end the shared socket nor cut a stream
-/// on a guess: the stream stays, the decision is owed again, and once the row can
-/// be read the stream gets the final access-ended close.
+/// itself was readable. Stop the withdrawn stream while the close reason is
+/// pending and keep the sibling stream working on the same socket.
 #[tokio::test]
-async fn a_failed_closed_row_read_keeps_the_stream_and_is_decided_again() {
+async fn a_failed_closed_row_read_stops_only_the_withdrawn_stream() {
     let mut socket = Cut::new().await;
+    let mut sibling = Cut::new().await.attachments.remove(&1).unwrap();
+    sibling.host_id = None;
+    socket.attachments.insert(3, sibling);
     socket.sql("PRAGMA foreign_keys=OFF").await;
     socket
         .sql("ALTER TABLE terminal_sessions RENAME TO hidden_terminal_sessions")
         .await;
-    assert_eq!(socket.cut().await, Ok(true), "the whole decision is owed");
-    assert!(socket.attachments.contains_key(&1), "the stream stays");
-    assert!(socket.closes().is_empty(), "nothing was told to the viewer");
+    assert_eq!(socket.cut().await, Ok(true), "the close reason is owed");
+    assert!(
+        socket.attachments[&1].input.is_none(),
+        "queued input was cancelled"
+    );
+    assert!(
+        socket.attachments[&3].input.is_some(),
+        "the sibling still takes input"
+    );
+    socket.output(1).await;
+    assert!(
+        socket.sent.lock().unwrap().is_empty(),
+        "withdrawn stream is quiet"
+    );
+    socket.output(3).await;
+    assert_eq!(socket.attachments[&3].last_out_seq, 6);
     socket
         .sql("ALTER TABLE hidden_terminal_sessions RENAME TO terminal_sessions")
         .await;
@@ -146,21 +188,14 @@ async fn a_failed_closed_row_read_keeps_the_stream_and_is_decided_again() {
     assert_eq!(socket.closes(), vec![CLOSE_ACCESS_ENDED]);
 }
 
-/// A withdrawn rule meets a shell that is already gone: the stream is left to its
-/// own session-gone path (4404), never told "access ended".
+/// A withdrawn rule meets a shell that is already gone: the stream receives 4404.
 #[tokio::test]
-async fn a_rule_cut_leaves_an_already_closed_shell_to_its_own_gone_close() {
+async fn a_rule_cut_reports_an_already_closed_shell_as_gone() {
     let mut socket = Cut::new().await;
     socket
         .sql("UPDATE terminal_sessions SET closed_at=1, exit_status=0")
         .await;
     assert_eq!(socket.cut().await, Ok(false));
-    assert!(
-        socket.attachments.contains_key(&1),
-        "left for the gone path"
-    );
-    assert!(
-        socket.closes().is_empty(),
-        "no access-ended close for a gone shell"
-    );
+    assert!(!socket.attachments.contains_key(&1));
+    assert_eq!(socket.closes(), vec![CLOSE_SESSION_GONE]);
 }

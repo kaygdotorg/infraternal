@@ -1743,6 +1743,17 @@ where
     let Some(attachment) = attachments.get_mut(&stream_id) else {
         return Ok(());
     };
+    if attachment.input.is_none()
+        && !matches!(
+            output,
+            TerminalOutput::Closed {
+                code: CLOSE_SESSION_GONE,
+                ..
+            }
+        )
+    {
+        return Ok(());
+    }
     let sent = match output {
         TerminalOutput::Output { out_seq, bytes } => {
             let Some(end) = out_seq.checked_add(bytes.len() as u64) else {
@@ -2990,11 +3001,11 @@ where
             attachments.insert(
                 stream_id,
                 ClientAttachment {
-                    input: crate::websocket_input::InputQueue::new(
+                    input: Some(crate::websocket_input::InputQueue::new(
                         handle.clone(),
                         stream_id,
                         output_tx.clone(),
-                    ),
+                    )),
                     handle,
                     session_id: session,
                     host_id,
@@ -3056,6 +3067,9 @@ where
         }
         Frame::InputReply { query_seq, bytes } if stream_id != 0 && stream_id % 2 == 1 => {
             let attachment = attachments.get(&stream_id).ok_or(())?;
+            let Some(input) = &attachment.input else {
+                return Ok(());
+            };
             let expires = state
                 .queries
                 .lock()
@@ -3069,15 +3083,17 @@ where
             // One drop is counted for each reply that goes nowhere: refused by
             // the arbiter, or with no room in the writer's reply slots.
             if !expires.is_some_and(|expires| {
-                attachment
-                    .input
-                    .reply(query_seq, Bytes::copy_from_slice(bytes), expires)
+                input.reply(query_seq, Bytes::copy_from_slice(bytes), expires)
             }) {
                 crate::terminal_queries::record_drop();
             }
             Ok(())
         }
         Frame::Input { in_seq, bytes } if stream_id != 0 && stream_id % 2 == 1 => {
+            let attachment = attachments.get_mut(&stream_id).ok_or(())?;
+            let Some(input) = &attachment.input else {
+                return Ok(());
+            };
             // Typing keeps the update quiet window open (D251); one relaxed store. During
             // an update switch the socket closes: the browser keeps the unacknowledged
             // input and sends it to the next process.
@@ -3085,7 +3101,6 @@ where
             if crate::update_activity::frozen() {
                 return Err(());
             }
-            let attachment = attachments.get_mut(&stream_id).ok_or(())?;
             let end = in_seq
                 .checked_add(u64::try_from(bytes.len()).map_err(|_| ())?)
                 .ok_or(())?;
@@ -3096,7 +3111,7 @@ where
                 return Ok(());
             }
             attachment.input_sent_end = attachment.input_sent_end.max(end);
-            if attachment.input.enqueue(passthrough).is_ok() {
+            if input.enqueue(passthrough).is_ok() {
                 return Ok(());
             }
             retire_input_stream(state, stream_id, attachments, ended, sink, encode).await
@@ -3108,11 +3123,14 @@ where
             px_h,
         } if stream_id != 0 && stream_id % 2 == 1 => {
             let attachment = attachments.get(&stream_id).ok_or(())?;
+            let Some(input) = &attachment.input else {
+                return Ok(());
+            };
             if cols == 0 || cols > 500 || rows == 0 || rows > 300 || px_w > 16_384 || px_h > 16_384
             {
                 return Err(());
             }
-            if attachment.input.enqueue(passthrough).is_ok() {
+            if input.enqueue(passthrough).is_ok() {
                 return Ok(());
             }
             retire_input_stream(state, stream_id, attachments, ended, sink, encode).await
@@ -3120,6 +3138,9 @@ where
         Frame::Credit { bytes } if stream_id != 0 && stream_id % 2 == 1 => {
             let refused = {
                 let attachment = attachments.get_mut(&stream_id).ok_or(())?;
+                if attachment.input.is_none() {
+                    return Ok(());
+                }
                 if let Some(credit) = attachment.credit.checked_add(u64::from(bytes))
                     && credit <= MAX_CREDIT
                 {
@@ -3180,7 +3201,11 @@ where
             .retire(close.record.session_id);
     }
     let stream_id = close.record.browser_stream_id;
-    let reason = close.record.reason.client_text;
+    let reason = if close.code == CLOSE_SESSION_GONE {
+        SESSION_GONE_REASON
+    } else {
+        close.record.reason.client_text
+    };
     attachments.remove(&stream_id);
     state.close_logs.record(&close.record);
     ended.insert(stream_id)?;
@@ -3453,7 +3478,9 @@ async fn session_is_live(state: &WebSocketState, user_id: &str, token: &str) -> 
 
 struct ClientAttachment {
     handle: AttachmentHandle,
-    input: crate::websocket_input::InputQueue,
+    /// The live input queue. Withdrawal drops it and cancels queued work while
+    /// the attachment waits for its final close code.
+    input: Option<crate::websocket_input::InputQueue>,
     session_id: [u8; 16],
     host_id: Option<uuid::Uuid>,
     /// Rate-limit key of the account that owns this socket, for close lines.
@@ -3942,8 +3969,8 @@ async fn cut_streams_the_rules_no_longer_allow<K>(
 /// whose shell now runs as an account the person's rules no longer allow. The
 /// stream gets the final access-ended Close (4403) an attach-time refusal gets, or
 /// the session-gone Close (4404) when the shell is already gone; the shell itself
-/// keeps running. A verdict that cannot be read closes nothing and is
-/// reported as pending, so the caller looks again; a widening rule closes nothing. Only this socket's own streams are examined.
+/// keeps running. An unreadable verdict is retried. A confirmed withdrawal
+/// stops the viewer immediately, even if the close reason needs a later read.
 #[cfg(feature = "remote")]
 async fn cut_streams_the_rules_no_longer_allow<K>(
     state: &WebSocketState,
@@ -3957,51 +3984,54 @@ where
     K: futures_util::Sink<Message, Error = axum::Error> + Unpin,
 {
     let mut pending = false;
-    let candidates: Vec<(u32, uuid::Uuid, [u8; 16])> = attachments
+    let candidates: Vec<u32> = attachments
         .iter()
-        .filter_map(|(stream, attachment)| {
-            Some((*stream, attachment.host_id?, attachment.session_id))
-        })
+        .filter_map(|(stream, attachment)| attachment.host_id.map(|_| *stream))
         .collect();
-    for (stream, host, session) in candidates {
-        match RuleRead::of(shell_account_verdict(state, user_id, host, session).await) {
-            RuleRead::Withdrawn => {
-                // A shell that is already gone is told as gone by its own Closed
-                // path (4404): access it can no longer reach is not "access ended".
-                // A row that cannot be read decides nothing: the stream stays and
-                // the whole decision (verdict and row) is made again, never the
-                // socket ended for a database that was briefly busy.
-                match session_gone(&state.pool, user_id, &session).await {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(()) => {
-                        pending = true;
-                        continue;
-                    }
+    for stream in candidates {
+        let Some(attachment) = attachments.get_mut(&stream) else {
+            continue;
+        };
+        let Some(host) = attachment.host_id else {
+            continue;
+        };
+        let session = attachment.session_id;
+        if attachment.input.is_some() {
+            match RuleRead::of(shell_account_verdict(state, user_id, host, session).await) {
+                RuleRead::Withdrawn => {
+                    // Stop both directions now. The closed-row read only chooses
+                    // the close code, even if a subsequent rule restores access.
+                    attachment.input = None;
                 }
+                RuleRead::Owed => {
+                    pending = true;
+                    continue;
+                }
+                RuleRead::Allowed => continue,
             }
-            // A verdict that could not be read cuts nothing and stays owed.
-            RuleRead::Owed => {
+        }
+        let (code, reason) = match session_gone(&state.pool, user_id, &session).await {
+            Ok(true) => (
+                CLOSE_SESSION_GONE,
+                classify_terminal_close(SESSION_GONE_REASON),
+            ),
+            Ok(false) => {
+                let reason = if refusal_words(state, session).await == ACCESS_UNCONFIRMED_REASON {
+                    ACCESS_UNCONFIRMED
+                } else {
+                    ACCESS_ENDED
+                };
+                (CLOSE_ACCESS_ENDED, reason)
+            }
+            Err(()) => {
                 pending = true;
                 continue;
             }
-            RuleRead::Allowed => continue,
-        }
-        let Some(attachment) = attachments.get(&stream) else {
-            continue;
         };
-        let mut record = attachment.close_record(stream, CloseWho::Server, ATTACH_REFUSED);
-        record.reason = if refusal_words(state, session).await == ACCESS_UNCONFIRMED_REASON {
-            ACCESS_UNCONFIRMED
-        } else {
-            ACCESS_ENDED
-        };
+        let record = attachment.close_record(stream, CloseWho::Server, reason);
         close_terminal_stream(
             state,
-            TerminalClose {
-                record,
-                code: CLOSE_ACCESS_ENDED,
-            },
+            TerminalClose { record, code },
             attachments,
             ended,
             sink,
