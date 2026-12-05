@@ -11,6 +11,21 @@ use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::broadcast;
 
+/// Groups equivalent endpoints for the full removal impact digest.
+mod removal_classes;
+/// Read-only changes to login and role access.
+mod rule_impact;
+/// Versioned Markdown attached to existing rules.
+mod rule_notes;
+/// Shared rule explanation, visibility and change review.
+mod rule_review;
+pub use rule_impact::LoginDraft as LoginRuleDraft;
+pub use rule_notes::EditNote as RuleNoteEdit;
+pub use rule_review::{Preview as RulePreview, RuleChange, RuleRef, validate_login_removal_review};
+
+/// Pair count above which access actions summarize the review instead of printing an exact count.
+const REVIEW_SUMMARY_PAIRS: usize = 1_000;
+
 const MANAGE_NODES: &str = "mesh.manage_nodes";
 const MANAGE_TAGS: &str = "mesh.manage_tags";
 const MANAGE_GRANTS: &str = "mesh.manage_grants";
@@ -90,11 +105,63 @@ pub struct MeshGrant {
     pub arrow: Arrow,
 }
 
+/// The visible rule that grants reach between a person's own machines (D421/D425).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StarterRule {
+    /// Reserved identity in the starter namespace.
+    pub kind: &'static str,
+    /// Whether both directions between a person's own machines are open.
+    pub open: bool,
+    /// Stable selector for the starter's owned machines.
+    pub scope: &'static str,
+}
+
+/// The starter's write scope is the instance administrator, including notes.
+pub(crate) async fn require_starter_admin(
+    tx: &mut Transaction<'_, Sqlite>,
+    actor: &str,
+) -> Result<(), MeshApiError> {
+    let admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL AND (owner=1 OR admin=1))",
+    )
+    .bind(actor)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_sql_error)?;
+    if admin {
+        Ok(())
+    } else {
+        Err(MeshApiError::Denied)
+    }
+}
+
+/// Bind a starter continuation to the replacement and listener policy.
+pub(crate) fn starter_review_stamp(
+    revision: u64,
+    before: crate::configuration::AccessPolicy,
+    next: crate::configuration::AccessPolicy,
+    control: &TrafficPolicy,
+) -> u64 {
+    rule_impact::snapshot_stamp(&format!("{revision}:{before:?}:{next:?}:{control:?}"))
+}
+
+/// Read the starter from its existing persisted setting, in the rule snapshot.
+async fn read_starter_rule(tx: &mut Transaction<'_, Sqlite>) -> Result<StarterRule, MeshApiError> {
+    let policy = crate::settings::mesh_policy(tx).await?;
+    Ok(StarterRule {
+        kind: "starter",
+        open: policy.default == crate::dataplane::DefaultPolicy::Allow,
+        scope: "own_machines",
+    })
+}
+
 /// Permission-filtered inventory returned by `mesh.list` and the first Mesh event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MeshSnapshot {
     /// Monotonic revision incremented atomically with each audited edit.
     pub revision: u64,
+    /// The mesh-wide starter rule, visible without exposing member identities.
+    pub starter_rule: StarterRule,
     /// Visible enrolled nodes.
     pub nodes: Vec<MeshNode>,
     /// Visible tags and members.
@@ -135,6 +202,12 @@ pub enum MeshRequest {
     Route(crate::route_api::Request),
     /// List the caller's permitted Mesh inventory.
     List(MeshFilter),
+    /// Explain one visible rule.
+    ExplainRule(RuleRef),
+    /// Compare effective access under a proposed change.
+    PreviewRule(RulePreview),
+    /// Edit Markdown under the rule's current write scope.
+    EditRuleNote(RuleNoteEdit),
     /// Enroll a host using its public key.
     EnrollNode(NodeEnroll),
     /// Update a node's last heartbeat and optional measured RTT.
@@ -158,7 +231,7 @@ pub enum MeshRequest {
     /// Move one endpoint of an existing grant.
     MoveGrant(GrantMove),
     /// Delete a named grant.
-    DeleteGrant(NamedInput),
+    DeleteGrant(RuleRemoval),
     /// Rename a grant without changing its stable numeric identity.
     RenameGrant(RenameInput),
     /// Define or replace a custom action role.
@@ -207,6 +280,16 @@ pub struct NodeRename {
 pub struct NamedInput {
     /// Canonical object name.
     pub name: String,
+}
+
+/// Delete a network rule using the completed impact review.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RuleRemoval {
+    /// Current name of the rule selected for removal.
+    pub name: String,
+    /// Opaque browser review receipt.
+    pub review: Option<String>,
 }
 
 /// Rename an existing tag or grant.
@@ -501,6 +584,9 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<MeshRequest, MeshApiEr
         | crate::route_api::DECLINE => {
             MeshRequest::Route(crate::route_api::parse_action(action, input)?)
         }
+        "mesh.rule.explain" => MeshRequest::ExplainRule(parse(input)?),
+        "mesh.rule.note.edit" => MeshRequest::EditRuleNote(parse(input)?),
+        "mesh.rule.preview" => MeshRequest::PreviewRule(parse(input)?),
         "mesh.list" => MeshRequest::List(parse(input)?),
         "mesh.node.enroll" => MeshRequest::EnrollNode(parse(input)?),
         "mesh.node.observe" => MeshRequest::ObserveNode(parse(input)?),
@@ -525,6 +611,9 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<MeshRequest, MeshApiEr
     };
     match &request {
         MeshRequest::Default(_) | MeshRequest::Route(_) | MeshRequest::DeleteNode => {}
+        MeshRequest::ExplainRule(rule) => rule.validate()?,
+        MeshRequest::PreviewRule(preview) => preview.validate()?,
+        MeshRequest::EditRuleNote(note) => note.validate()?,
         MeshRequest::List(filter) => {
             if filter
                 .cursor
@@ -560,10 +649,18 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<MeshRequest, MeshApiEr
             node_id(input.node_id)?;
             validate_host(&input.name)?;
         }
-        MeshRequest::CreateTag(input)
-        | MeshRequest::DeleteTag(input)
-        | MeshRequest::DeleteGrant(input) => {
+        MeshRequest::CreateTag(input) | MeshRequest::DeleteTag(input) => {
             validate_name(&input.name)?;
+        }
+        MeshRequest::DeleteGrant(input) => {
+            validate_name(&input.name)?;
+            if input
+                .review
+                .as_ref()
+                .is_some_and(|review| review.len() > 36)
+            {
+                return Err(MeshApiError::InvalidInput);
+            }
         }
         MeshRequest::RenameTag(input) | MeshRequest::RenameGrant(input) => {
             validate_name(&input.name)?;
@@ -575,13 +672,7 @@ pub fn parse_action(action: &str, input: &[u8]) -> Result<MeshRequest, MeshApiEr
         }
         MeshRequest::CreateGrant(input) => {
             validate_name(&input.name)?;
-            let arrow = Arrow {
-                id: RuleId(1),
-                from: input.from.clone(),
-                to: input.to.clone(),
-                both_ways: input.both_ways,
-                ports: input.ports.clone().unwrap_or(TrafficPolicy::All),
-            };
+            let arrow = rule_review::draft_arrow(input);
             arrow.validate().map_err(|_| MeshApiError::InvalidInput)?;
             validate_endpoint_shape(&arrow.from)?;
             validate_endpoint_shape(&arrow.to)?;
@@ -683,7 +774,9 @@ pub struct MeshService {
     server_relay: std::sync::Arc<tokio::sync::watch::Sender<Option<crate::relay_list::RelayEntry>>>,
     /// One admitted receipt finalizer per service; waiting workers remain cancelable.
     receipt_finalizer: std::sync::Arc<tokio::sync::Semaphore>,
-    // Request-local authority is never installed in the shared service.
+    /// Request-local socket session that owns review receipts, including actions without a fresh tap.
+    review_session: Option<String>,
+    /// Request-local socket session and shared admin window for actions that require a fresh tap.
     fresh_authority: Option<(String, infraternal_plugin_api::AdminWindow)>,
     store: crate::store::Store,
     invalid_hosts: crate::diagnostics::InvalidHosts,
@@ -732,6 +825,7 @@ impl MeshService {
             rotation_updates: tokio::sync::watch::Sender::new(0),
             server_relay: std::sync::Arc::new(tokio::sync::watch::Sender::new(None)),
             receipt_finalizer: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            review_session: None,
             fresh_authority: None,
             invalid_hosts: crate::diagnostics::InvalidHosts::default(),
             list_diagnostics: StorageDiagnostics::new("mesh.list"),
@@ -816,6 +910,14 @@ impl MeshService {
         }
         self.invalidate_dataplane().await;
         true
+    }
+
+    /// Bind access previews and write checks to the same authenticated socket session.
+    #[must_use]
+    pub fn with_review_session(&self, token_hash: String) -> Self {
+        let mut service = self.clone();
+        service.review_session = Some(token_hash);
+        service
     }
 
     /// Bind the browser's admin-window authority to the transaction that commits the edit.
@@ -1108,12 +1210,18 @@ impl MeshService {
                     self.fresh_authority
                         .as_ref()
                         .map(|(hash, window)| (hash.as_str(), window)),
+                    self.review_session.as_deref(),
                 )
                 .await?;
                 if action == "mesh.default.set" || action == "mesh.rotation.interval.set" {
                     self.invalidate_dataplane().await;
                 }
                 Ok(value)
+            }
+            MeshRequest::EditRuleNote(note) => self.edit_rule_note(actor, &note, now).await,
+            MeshRequest::ExplainRule(rule) => self.explain_access_rule(actor, &rule, now).await,
+            MeshRequest::PreviewRule(preview) => {
+                self.preview_access_rule(actor, preview, now).await
             }
             MeshRequest::List(filter) => {
                 Ok(serde_json::to_value(self.list(actor, filter, now).await?)
@@ -1155,8 +1263,14 @@ impl MeshService {
                 Ok(json!({"revision": revision}))
             }
             MeshRequest::CreateGrant(request) => {
-                let (id, revision) = self.create_grant(actor, request, now).await?;
-                Ok(json!({"grant_id": id, "revision": revision}))
+                let (id, revision, large_review) = self.create_grant(actor, request, now).await?;
+                let mut result = json!({"grant_id": id, "revision": revision});
+                if large_review {
+                    result["review_summary"] = json!(
+                        "This rule matches more than 1,000 directed pairs. Its removal review shows the widest changes first."
+                    );
+                }
+                Ok(result)
             }
             MeshRequest::MoveGrant(request) => {
                 let revision = self.move_grant(actor, request, now).await?;
@@ -1684,20 +1798,50 @@ impl MeshService {
         .await
     }
 
-    /// Create an access grant between Mesh principals and targets.
+    /// Explain large rules when creating them, using only active selector sizes.
+    async fn has_large_review(
+        tx: &mut Transaction<'_, Sqlite>,
+        arrow: &Arrow,
+    ) -> Result<bool, MeshApiError> {
+        if !matches!(
+            (&arrow.from, &arrow.to),
+            (Endpoint::Tag(_), _) | (_, Endpoint::Tag(_))
+        ) {
+            return Ok(false);
+        }
+        let from = rule_review::active_selector(tx, &arrow.from).await?;
+        let to = rule_review::active_selector(tx, &arrow.to).await?;
+        let router = if let Endpoint::Network(id) = arrow.to {
+            let router: Option<i64> =
+                sqlx::query_scalar("SELECT node_id FROM mesh_routes WHERE id=? AND advertised=1")
+                    .bind(i64::try_from(id.0).map_err(|_| MeshApiError::InvalidInput)?)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(map_sql_error)?;
+            router
+                .map(|id| {
+                    u64::try_from(id)
+                        .map(NodeId)
+                        .map_err(|_| MeshApiError::Storage)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(
+            rule_review::directed_pair_count(&from, &to, router, arrow.both_ways)
+                > REVIEW_SUMMARY_PAIRS,
+        )
+    }
+
+    /// Save a directed rule after checking write scope on both endpoints.
     async fn create_grant(
         &self,
         actor: &str,
         request: GrantCreate,
         now: i64,
-    ) -> Result<(u64, u64), MeshApiError> {
-        let arrow = Arrow {
-            id: RuleId(1),
-            from: request.from,
-            to: request.to,
-            both_ways: request.both_ways,
-            ports: request.ports.unwrap_or(TrafficPolicy::All),
-        };
+    ) -> Result<(u64, u64, bool), MeshApiError> {
+        let arrow = rule_review::draft_arrow(&request);
         arrow.validate().map_err(|_| MeshApiError::InvalidInput)?;
         let mut tx = self.begin_change().await?;
         let scopes = endpoint_scopes(&mut tx, &arrow.from).await?;
@@ -1711,6 +1855,13 @@ impl MeshService {
             &grant_requirements(&endpoint_requirements),
         )
         .await?;
+        if duplicate_network_rule(&mut tx, &arrow, None)
+            .await?
+            .is_some()
+        {
+            return Err(MeshApiError::Conflict);
+        }
+        let large_review = Self::has_large_review(&mut tx, &arrow).await?;
         let (from_kind, from_value) = endpoint_fields(&arrow.from)?;
         let (to_kind, to_value) = endpoint_fields(&arrow.to)?;
         let policy = serde_json::to_string(&arrow.ports)
@@ -1734,6 +1885,7 @@ impl MeshService {
         Ok((
             u64::try_from(id).map_err(|_| storage_error("stored rule id invalid"))?,
             revision,
+            large_review,
         ))
     }
 
@@ -1765,6 +1917,20 @@ impl MeshService {
             &grant_requirements(&requirements),
         )
         .await?;
+        let mut proposal = current.arrow;
+        match request.side {
+            EndpointSide::From => proposal.from = request.endpoint.clone(),
+            EndpointSide::To => proposal.to = request.endpoint.clone(),
+        }
+        proposal
+            .validate()
+            .map_err(|_| MeshApiError::InvalidInput)?;
+        if duplicate_network_rule(&mut tx, &proposal, Some(proposal.id))
+            .await?
+            .is_some()
+        {
+            return Err(MeshApiError::Conflict);
+        }
         let (kind, value) = endpoint_fields(&request.endpoint)?;
         let (column, sql) = match request.side {
             EndpointSide::From => (
@@ -1800,18 +1966,18 @@ impl MeshService {
         .await
     }
 
-    /// Delete an access grant and notify affected peer scopes.
+    /// Remove one rule after checking scope and the session's reviewed impact.
     async fn delete_grant(
         &self,
         actor: &str,
-        request: NamedInput,
+        request: RuleRemoval,
         now: i64,
     ) -> Result<u64, MeshApiError> {
-        let mut tx = self.begin_change().await?;
+        let mut tx = self.pool.begin().await.map_err(map_sql_error)?;
         let current = read_grant_by_name(&mut tx, &request.name).await?;
         let requirements = vec![
-            endpoint_scopes(&mut tx, &current.arrow.from).await?,
-            endpoint_scopes(&mut tx, &current.arrow.to).await?,
+            removal_endpoint_scopes(&mut tx, &current.arrow.from).await?,
+            removal_endpoint_scopes(&mut tx, &current.arrow.to).await?,
         ];
         let changed_scopes = requirements.iter().flatten().cloned().collect();
         authorize(
@@ -1821,6 +1987,25 @@ impl MeshService {
             &grant_requirements(&requirements),
         )
         .await?;
+        let prepared = if let Some(session) = &self.review_session {
+            Some(
+                self.prepare_network_removal(
+                    &mut tx,
+                    actor,
+                    session,
+                    request.review.as_deref(),
+                    &current,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        // Promote the same read transaction. SQLite refuses to promote a
+        // stale WAL snapshot, even if a direct repair kept the Mesh revision.
+        promote_removal(&mut tx).await?;
+        #[cfg(feature = "cutoff-measure")]
+        let _writer = crate::cutoff_measure::Stage::new(NodeId(0), 0, "network_delete_writer");
         let changed = sqlx::query("DELETE FROM mesh_grants WHERE name=?")
             .bind(&request.name)
             .execute(&mut *tx)
@@ -1830,7 +2015,7 @@ impl MeshService {
         if changed != 1 {
             return Err(MeshApiError::NotFound);
         }
-        self.finish_change(
+        self.finish_change_with_review(
             tx,
             actor,
             "mesh.grant.delete",
@@ -1839,6 +2024,7 @@ impl MeshService {
             json!({"name":request.name}),
             Some(changed_scopes),
             None,
+            prepared.map(|prepared| (request.review.as_deref(), prepared.binding, prepared.impact)),
         )
         .await
     }
@@ -2005,6 +2191,24 @@ impl MeshService {
     /// before committing the mutation and publishing its change.
     async fn finish_change(
         &self,
+        tx: Transaction<'static, Sqlite>,
+        actor: &str,
+        action: &str,
+        resource: &str,
+        now: i64,
+        detail: Value,
+        scopes: Option<BTreeSet<String>>,
+        deletion: Option<&dyn MeshDeletionApproval>,
+    ) -> Result<u64, MeshApiError> {
+        self.finish_change_with_review(
+            tx, actor, action, resource, now, detail, scopes, deletion, None,
+        )
+        .await
+    }
+
+    /// Commit a change and its audit after checking the live session and any required proof.
+    async fn finish_change_with_review(
+        &self,
         mut tx: Transaction<'static, Sqlite>,
         actor: &str,
         action: &str,
@@ -2013,6 +2217,11 @@ impl MeshService {
         detail: Value,
         scopes: Option<BTreeSet<String>>,
         deletion: Option<&dyn MeshDeletionApproval>,
+        review: Option<(
+            Option<&str>,
+            crate::review_receipt::NetworkBinding,
+            crate::review_receipt::NetworkImpact,
+        )>,
     ) -> Result<u64, MeshApiError> {
         let revision: i64 = sqlx::query_scalar(
             "UPDATE mesh_state SET revision=revision+1 WHERE singleton=1 RETURNING revision",
@@ -2025,6 +2234,37 @@ impl MeshService {
         sqlx::query("INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) VALUES (?,?,?,?,?,?)")
             .bind(actor).bind(action).bind(resource).bind(revision).bind(now).bind(detail)
             .execute(&mut *tx).await.map_err(|error| map_sql_error(error))?;
+        if action == "mesh.rule.note.edit"
+            && let Some(session) = &self.review_session
+            && crate::review_receipt::live_session(&mut tx, actor, session)
+                .await?
+                .is_none()
+        {
+            return Err(MeshApiError::Denied);
+        }
+        if let Some((token, binding, impact)) = review {
+            let session = self.review_session.as_deref().ok_or(MeshApiError::Denied)?;
+            if self.store.current_control_plane() != binding.control {
+                return Err(MeshApiError::Conflict);
+            }
+            crate::review_receipt::verify(
+                &mut tx,
+                actor,
+                session,
+                token,
+                &crate::review_receipt::Subject::Network(binding, impact),
+            )
+            .await?;
+        }
+        // A queued deletion must see a retired generation. Once the SQLite
+        // worker accepts COMMIT, keep the result and publication owned here.
+        let _commit = if let Some(proof) = deletion {
+            let guard = proof.commit_guard().await?;
+            proof.authorize(&mut tx, now).await?;
+            guard
+        } else {
+            None
+        };
         // Re-read inside the writer transaction after all waits, immediately before
         // commit. Denial rolls back inventory, revision and audit together [28].
         if let Some((token_hash, window)) = &self.fresh_authority
@@ -2040,15 +2280,6 @@ impl MeshService {
         {
             return Err(MeshApiError::FreshRequired);
         }
-        // A queued deletion must see a retired generation. Once the SQLite
-        // worker accepts COMMIT, keep the result and publication owned here.
-        let _commit = if let Some(proof) = deletion {
-            let guard = proof.commit_guard().await?;
-            proof.authorize(&mut tx, now).await?;
-            guard
-        } else {
-            None
-        };
         tx.commit().await.map_err(|error| map_sql_error(error))?;
         let _ = self.updates.send(MeshChange {
             revision,
@@ -2088,7 +2319,7 @@ async fn view_access(
         return Err(MeshApiError::Denied);
     }
     let owner: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL AND (owner=1 OR admin=1))",
     )
     .bind(actor)
     .fetch_one(&mut **tx)
@@ -2100,7 +2331,7 @@ async fn view_access(
             tags: BTreeSet::new(),
         });
     }
-    let rows = sqlx::query("SELECT DISTINCT ra.action,ra.scope_tag FROM mesh_user_roles AS ur JOIN mesh_role_actions AS ra ON ra.role_name=ur.role_name WHERE ur.user_id=?")
+    let rows = sqlx::query("SELECT DISTINCT ra.action,ra.scope_tag FROM mesh_user_roles AS ur JOIN mesh_role_actions AS ra ON ra.role_name=ur.role_name JOIN users u ON u.id=ur.user_id AND u.removed_at IS NULL WHERE ur.user_id=?")
         .bind(actor)
         .fetch_all(&mut **tx)
         .await
@@ -2134,7 +2365,7 @@ async fn authorize(
         return Err(MeshApiError::Denied);
     }
     let owner: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))",
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND removed_at IS NULL AND (owner=1 OR admin=1))",
     )
     .bind(actor)
     .fetch_one(&mut **tx)
@@ -2143,7 +2374,7 @@ async fn authorize(
     if owner {
         return Ok(());
     }
-    let rows = sqlx::query("SELECT DISTINCT ra.scope_tag FROM mesh_user_roles AS ur JOIN mesh_role_actions AS ra ON ra.role_name=ur.role_name WHERE ur.user_id=? AND ra.action=?")
+    let rows = sqlx::query("SELECT DISTINCT ra.scope_tag FROM mesh_user_roles AS ur JOIN mesh_role_actions AS ra ON ra.role_name=ur.role_name JOIN users u ON u.id=ur.user_id AND u.removed_at IS NULL WHERE ur.user_id=? AND ra.action=?")
         .bind(actor)
         .bind(action)
         .fetch_all(&mut **tx)
@@ -2158,12 +2389,7 @@ async fn authorize(
             global = true;
         }
     }
-    if global
-        || (!required_scopes.is_empty()
-            && required_scopes
-                .iter()
-                .all(|set| set.iter().any(|scope| scopes.contains(scope))))
-    {
+    if role_allows(global, &scopes, required_scopes) {
         Ok(())
     } else {
         Err(MeshApiError::Denied)
@@ -2217,6 +2443,15 @@ pub(crate) async fn authorize_node_manager(
     authorize(tx, person, MANAGE_NODES, &require_each_scope(&tags)).await
 }
 
+/// Decide whether an explicit role's scope covers the whole requested operation.
+fn role_allows(global: bool, scopes: &BTreeSet<String>, required_scopes: &[Vec<String>]) -> bool {
+    global
+        || (!required_scopes.is_empty()
+            && required_scopes
+                .iter()
+                .all(|set| set.iter().any(|scope| scopes.contains(scope))))
+}
+
 /// Require a scoped node editor to hold access to every tag the edit can affect.
 fn require_each_scope(scopes: &[String]) -> Vec<Vec<String>> {
     scopes.iter().map(|scope| vec![scope.clone()]).collect()
@@ -2253,6 +2488,17 @@ async fn tag_member_scopes(
 }
 
 /// The management scopes (tags) an endpoint falls under, refusing an endpoint that does not exist: a node's tags, the tag itself, or an approved network's router's tags.
+/// A deleted endpoint has no live scopes; an empty requirement needs global authority.
+async fn removal_endpoint_scopes(
+    tx: &mut Transaction<'_, Sqlite>,
+    endpoint: &Endpoint,
+) -> Result<Vec<String>, MeshApiError> {
+    match endpoint_scopes(tx, endpoint).await {
+        Err(MeshApiError::NotFound) => Ok(Vec::new()),
+        result => result,
+    }
+}
+
 async fn endpoint_scopes(
     tx: &mut Transaction<'_, Sqlite>,
     endpoint: &Endpoint,
@@ -2396,39 +2642,7 @@ async fn read_snapshot(
         .fetch_all(&mut **tx).await.map_err(|error| map_sql_error(error))?;
     let mut grants = Vec::with_capacity(rows.len());
     for row in rows {
-        let id: i64 = row.try_get("id").map_err(|error| map_sql_error(error))?;
-        let from_kind: String = row
-            .try_get("from_kind")
-            .map_err(|error| map_sql_error(error))?;
-        let from_value: String = row
-            .try_get("from_value")
-            .map_err(|error| map_sql_error(error))?;
-        let to_kind: String = row
-            .try_get("to_kind")
-            .map_err(|error| map_sql_error(error))?;
-        let to_value: String = row
-            .try_get("to_value")
-            .map_err(|error| map_sql_error(error))?;
-        let arrow = Arrow {
-            id: RuleId(u64::try_from(id).map_err(|_| storage_error("stored rule id invalid"))?),
-            from: parse_endpoint(&from_kind, &from_value)?,
-            to: parse_endpoint(&to_kind, &to_value)?,
-            both_ways: row
-                .try_get("both_ways")
-                .map_err(|error| map_sql_error(error))?,
-            ports: serde_json::from_str(
-                &row.try_get::<String, _>("ports_json")
-                    .map_err(|error| map_sql_error(error))?,
-            )
-            .map_err(|_| storage_error("stored access ports JSON invalid"))?,
-        };
-        arrow
-            .validate()
-            .map_err(|_| storage_error("stored access rule invalid"))?;
-        grants.push(MeshGrant {
-            name: row.try_get("name").map_err(|error| map_sql_error(error))?,
-            arrow,
-        });
+        grants.push(decode_grant(&row)?);
     }
     // Healthy owner reads retain their allocation-free filtering path. Only
     // damaged rows require pruning dangling references from the public view.
@@ -2443,6 +2657,7 @@ async fn read_snapshot(
         });
     }
     Ok(MeshSnapshot {
+        starter_rule: read_starter_rule(tx).await?,
         revision: u64::try_from(revision).map_err(|_| storage_error("stored revision invalid"))?,
         nodes,
         tags,
@@ -2663,12 +2878,57 @@ fn endpoint_fields(endpoint: &Endpoint) -> Result<(&'static str, String), MeshAp
     }
 }
 
+/// Find the existing rule with the same selectors, direction and typed ports
+/// (D427). A symmetric arrow has the same meaning with its endpoints swapped.
+async fn duplicate_network_rule(
+    tx: &mut Transaction<'_, Sqlite>,
+    arrow: &Arrow,
+    exclude: Option<RuleId>,
+) -> Result<Option<String>, MeshApiError> {
+    let (from_kind, from_value) = endpoint_fields(&arrow.from)?;
+    let (to_kind, to_value) = endpoint_fields(&arrow.to)?;
+    let exclude = exclude
+        .map(|id| i64::try_from(id.0))
+        .transpose()
+        .map_err(|_| MeshApiError::Storage)?;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name,ports_json FROM mesh_grants
+         WHERE both_ways=?5 AND (?6 IS NULL OR id<>?6) AND
+         ((from_kind=?1 AND from_value=?2 AND to_kind=?3 AND to_value=?4) OR
+          (?5 AND from_kind=?3 AND from_value=?4 AND to_kind=?1 AND to_value=?2))
+         ORDER BY id",
+    )
+    .bind(from_kind)
+    .bind(from_value)
+    .bind(to_kind)
+    .bind(to_value)
+    .bind(arrow.both_ways)
+    .bind(exclude)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(map_sql_error)?;
+    for (name, json) in rows {
+        let ports: TrafficPolicy = serde_json::from_str(&json)
+            .map_err(|_| storage_error("stored access ports JSON invalid"))?;
+        if ports == arrow.ports {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+/// Read one stored rule by its current name.
 async fn read_grant_by_name(
     tx: &mut Transaction<'_, Sqlite>,
     name: &str,
 ) -> Result<MeshGrant, MeshApiError> {
     let row = sqlx::query("SELECT id,name,from_kind,from_value,to_kind,to_value,both_ways,ports_json FROM mesh_grants WHERE name=?")
         .bind(name).fetch_optional(&mut **tx).await.map_err(|error| map_sql_error(error))?.ok_or(MeshApiError::NotFound)?;
+    decode_grant(&row)
+}
+
+/// Decode the exact same stored arrow for list, review, and write.
+fn decode_grant(row: &sqlx::sqlite::SqliteRow) -> Result<MeshGrant, MeshApiError> {
     let id: i64 = row.try_get("id").map_err(|error| map_sql_error(error))?;
     let from_kind: String = row
         .try_get("from_kind")
@@ -2704,6 +2964,25 @@ async fn read_grant_by_name(
     })
 }
 
+/// Acquire the writer only if the snapshot read by the removal is still current.
+async fn promote_removal(tx: &mut Transaction<'_, Sqlite>) -> Result<(), MeshApiError> {
+    sqlx::query("UPDATE mesh_state SET revision=revision WHERE singleton=1")
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| {
+            if error
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .is_some_and(|code| matches!(code.as_ref(), "5" | "517"))
+            {
+                MeshApiError::Conflict
+            } else {
+                map_sql_error(error)
+            }
+        })?;
+    Ok(())
+}
+
 #[cold]
 #[inline(never)]
 #[track_caller]
@@ -2717,4 +2996,56 @@ fn map_sql_error(error: sqlx::Error) -> MeshApiError {
         }
     }
     storage_sql_error(error)
+}
+
+#[cfg(test)]
+/// Verify that a writer cannot promote a stale read transaction.
+mod removal_snapshot_tests {
+    use super::*;
+
+    /// A direct repair can change an impact without incrementing the Mesh revision.
+    #[tokio::test]
+    async fn removal_cannot_promote_a_read_snapshot_after_a_direct_repair()
+    -> Result<(), sqlx::Error> {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+        let path =
+            std::env::temp_dir().join(format!("mesh-promotion-{}.sqlite", uuid::Uuid::new_v4()));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal),
+            )
+            .await?;
+        sqlx::raw_sql(
+            "CREATE TABLE mesh_state(singleton INTEGER, revision INTEGER);
+            INSERT INTO mesh_state VALUES(1,9);
+            CREATE TABLE mesh_grants(ports TEXT);
+            INSERT INTO mesh_grants VALUES('All');",
+        )
+        .execute(&pool)
+        .await?;
+        let mut reader = pool.begin().await?;
+        let ports: String = sqlx::query_scalar("SELECT ports FROM mesh_grants")
+            .fetch_one(&mut *reader)
+            .await?;
+        assert_eq!(ports, "All");
+        sqlx::query("UPDATE mesh_grants SET ports='TCP 443'")
+            .execute(&pool)
+            .await?;
+        assert_eq!(
+            promote_removal(&mut reader).await,
+            Err(MeshApiError::Conflict)
+        );
+        reader.rollback().await?;
+        let revision: i64 = sqlx::query_scalar("SELECT revision FROM mesh_state")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(revision, 9);
+        pool.close().await;
+        assert!(std::fs::remove_file(path).is_ok());
+        Ok(())
+    }
 }

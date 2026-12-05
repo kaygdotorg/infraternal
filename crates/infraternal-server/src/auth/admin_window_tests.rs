@@ -274,7 +274,7 @@ fn every_admin_window_caller_reads_the_shared_policy() {
         ("src/websocket.rs", "may_configure", "self.state.auth.admin_window.seconds()", 1),
         ("src/plugins.rs", "persist_setting", "host.admin_window().seconds()", 1),
         ("src/mesh_ssh.rs", "call", "window.seconds()", 1),
-        ("../plugins/mesh/src/api.rs", "finish_change", "window.seconds()", 1),
+        ("../plugins/mesh/src/api.rs", "finish_change_with_review", "window.seconds()", 1),
         ("../plugins/mesh/src/settings.rs", "set_default", "window.seconds()", 2),
         ("../plugins/mesh/src/settings.rs", "set_rotation_interval", "window.seconds()", 2),
         ("../plugins/mesh/src/route_api.rs", "authorize", "window.seconds()", 1),

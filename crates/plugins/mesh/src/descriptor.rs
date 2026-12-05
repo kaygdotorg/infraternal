@@ -49,8 +49,58 @@ const WIDENS_ACCESS: [&str; 3] = [
 pub fn needs_admin_window(action: &ActionDef) -> bool {
     action.effect == Effect::Destructive || WIDENS_ACCESS.contains(&action.id)
 }
+/// Explain a visible saved access rule using the current inventory.
+pub const RULE_EXPLAIN: ActionDef = ActionDef {
+    id: "mesh.rule.explain",
+    summary: "Explain an access rule.",
+    instructions: &["Choose the Mesh starter, a saved network rule, or a login rule."],
+    input: infraternal_plugin_api::SchemaRef(
+        r#"{"type":"object","oneOf":[{"type":"object","properties":{"kind":{"const":"starter"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"const":"network"},"name":{"type":"string"}},"required":["kind","name"],"additionalProperties":false},{"type":"object","properties":{"kind":{"const":"login"},"id":{"type":"integer","minimum":1}},"required":["kind","id"],"additionalProperties":false}]}"#,
+    ),
+    output: infraternal_plugin_api::SchemaRef("AccessRuleExplanation"),
+    target: infraternal_plugin_api::Target::Global,
+    effect: Effect::Read,
+    permission: One("authenticated"),
+    dry_run: infraternal_plugin_api::DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("access:read"),
+    fresh_passkey: false,
+};
+
+/// Compare effective network access before and after a proposed rule change.
+pub const RULE_PREVIEW: ActionDef = ActionDef {
+    id: "mesh.rule.preview",
+    summary: "Preview an access rule change.",
+    instructions: &[
+        "Choose a rule to remove or describe one to add.",
+        "Follow the cursor to read more affected pairs.",
+    ],
+    input: infraternal_plugin_api::SchemaRef(
+        r#"{"type":"object","properties":{"change":{"type":"object"},"cursor":{"type":["object","null"]},"continuation":{"type":"string"}},"required":["change"],"additionalProperties":false}"#,
+    ),
+    output: infraternal_plugin_api::SchemaRef("AccessRulePreview"),
+    ..RULE_EXPLAIN
+};
+
 /// The mesh coordinator's actions (Access, inventory, defaults, rotation and subnet routes) with their permissions and passkey rules.
 pub const ACTIONS: &[ActionDef] = &[
+    RULE_EXPLAIN,
+    RULE_PREVIEW,
+    ActionDef {
+        id: "mesh.rule.note.edit",
+        summary: "Edit an access rule note",
+        instructions: &[
+            "Open a rule you can edit.",
+            "Save the Markdown note with the version you read.",
+        ],
+        input: infraternal_plugin_api::SchemaRef(
+            r#"{"type":"object","properties":{"rule":{"type":"object"},"markdown":{"type":"string","maxLength":4096},"expected_version":{"type":"integer","minimum":0},"edit_stamp":{"type":"integer","minimum":0}},"required":["rule","markdown","expected_version","edit_stamp"],"additionalProperties":false}"#,
+        ),
+        output: infraternal_plugin_api::SchemaRef("AccessRuleNote"),
+        effect: Effect::Write,
+        api_scope: None,
+        ..RULE_EXPLAIN
+    },
     ActionDef {
         target: infraternal_plugin_api::Target::Global,
         dry_run: infraternal_plugin_api::DryRun::Unsupported,
@@ -135,7 +185,7 @@ pub const ACTIONS: &[ActionDef] = &[
         api_scope: None,
         fresh_passkey: false,
         id: "mesh.default.get",
-        summary: "Read Mesh default",
+        summary: "Read the Mesh starter rule",
         instructions: &[
             "Sign in as the server owner.",
             "Read the stored Mesh default. A new mesh starts with Allow.",
@@ -152,7 +202,7 @@ pub const ACTIONS: &[ActionDef] = &[
         api_scope: None,
         fresh_passkey: false,
         id: "mesh.default.preview",
-        summary: "Preview lost Mesh reach",
+        summary: "Preview replacing the Mesh starter rule",
         instructions: &[
             "Sign in as the server owner.",
             "Preview member pairs that would lose reach under the proposed default.",
@@ -171,7 +221,7 @@ pub const ACTIONS: &[ActionDef] = &[
         api_scope: None,
         fresh_passkey: false,
         id: "mesh.default.set",
-        summary: "Change Mesh default",
+        summary: "Replace the Mesh starter rule",
         instructions: &[
             "Sign in as the server owner.",
             "Preview member pairs that would lose reach under the proposed default.",

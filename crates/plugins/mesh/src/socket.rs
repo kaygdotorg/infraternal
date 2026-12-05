@@ -636,12 +636,11 @@ where
                 .iter()
                 .find(|action| action.id == action_id)
                 .is_some_and(needs_admin_window);
+            let service = state.mesh.with_review_session(host.token_hash().to_owned());
             let service = if requires_fresh {
-                state
-                    .mesh
-                    .with_fresh_authority(host.token_hash().to_owned(), host.admin_window())
+                service.with_fresh_authority(host.token_hash().to_owned(), host.admin_window())
             } else {
-                state.mesh.clone()
+                service
             };
             let value = if PUBLISH_ACTIONS.iter().any(|action| action.id == action_id) {
                 // Every surface shares this entry and its one authority check (D410, #686).

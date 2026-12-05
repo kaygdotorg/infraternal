@@ -68,6 +68,15 @@ pub mod connection_state;
 #[cfg(all(feature = "agent", target_os = "linux"))]
 pub mod proxy_access;
 
+/// Bounded exact port policies used by access reviews.
+#[cfg(feature = "server")]
+mod review_ports;
+/// Session-bound confirmation receipts for completed access reviews.
+#[cfg(feature = "server")]
+mod review_receipt;
+/// Reports the effective changes when the mesh-wide starter is replaced.
+#[cfg(feature = "server")]
+mod starter_preview;
 #[cfg(feature = "server")]
 pub mod store;
 
