@@ -62,7 +62,7 @@ When you sign in with a passkey, the server gives your browser a session that la
 > [!WARNING] Under review
 > The cookie in your browser works differently today. It is written once, at sign-in, and ends that long after, however often you use it. So a browser that has been signed in for the full time asks you to sign in again, even if you used it yesterday. Making the cookie renew too is planned.
 
-The session lives in the server's database and in that cookie, and nowhere else. While the server is offline nothing renews, and you can sign in again only once it is back. Destructive actions ask for a fresh passkey tap whatever the session says.
+The session lives in the server's database and in that cookie, and nowhere else. While the server is offline nothing renews, and you can sign in again only once it is back.
 
 ### Browser session length
 
@@ -73,6 +73,22 @@ This is how long the session in [Browser sign-in](#browser-sign-in) lasts.
 
 > [!WARNING] Planned
 > The control in Settings is not built yet. Until it is, the length is the default for everyone.
+
+### Browser admin window
+
+A passkey sign-in or renewal lets you perform ordinary browser admin actions for
+60 minutes by default. Using the app does not add time. When the window ends,
+you stay signed in and the next admin action asks for your passkey again.
+Changes such as adding a passkey or changing the window always ask for their own tap.
+
+The server owner can set the window to any whole number from 5 to 1440 minutes.
+When you shorten it, open browser sessions use the new limit at once.
+
+Run `infraternal sign-in <server> --scope security:admin-window` to give your
+CLI access to this setting. Then run `infraternal security admin-window` to see
+the current value. Change it in Settings under You and Admin Window, or
+run `infraternal security admin-window set 30` and open the approval link.
+Confirm the exact duration with your passkey. The CLI shows whether the change went through.
 
 ### Passkey
 

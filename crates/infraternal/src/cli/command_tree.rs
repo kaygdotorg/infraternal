@@ -357,6 +357,7 @@ fn long_about<'a>(
     about
 }
 
+/// Set the argument parser and help label from the declared input schema.
 fn input_argument(name: &str, schema: &JsonSchema, required: bool, visible: bool) -> Arg {
     let long_name = name.replace('_', "-");
     let mut argument = Arg::new(name.to_owned())
@@ -383,7 +384,7 @@ fn input_argument(name: &str, schema: &JsonSchema, required: bool, visible: bool
             .value_name("VALUE")
             .action(ArgAction::Append)
             .num_args(1),
-        JsonSchemaType::String | JsonSchemaType::Object => argument
+        JsonSchemaType::Any | JsonSchemaType::String | JsonSchemaType::Object => argument
             .value_name(name.to_ascii_uppercase())
             .action(ArgAction::Set),
     };
@@ -536,8 +537,12 @@ mod tests {
                     panic!("{} must carry its shared hosted definition", path.join(" "))
                 });
             assert_eq!(hosted.id, action_id);
-            // D333: inside its scope a key needs no further tap, removal included.
-            assert!(!hosted.fresh_passkey, "{action_id}");
+            // D427 binds host removal to an exact tap. Ordinary scoped calls keep D333.
+            assert_eq!(
+                hosted.fresh_passkey,
+                action_id == "remote.host.remove",
+                "{action_id}"
+            );
         }
 
         let matches = build(&registry)

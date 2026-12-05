@@ -439,7 +439,7 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
         people_removal::PeopleRemoval,
     };
     let _guard = SERIAL.lock().await;
-    let f = fixture().await;
+    let mut f = fixture().await;
     let key = random();
     sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'test-cli','[\"people:write\"]',?,?,?)")
         .bind(hash(&key)).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
@@ -463,7 +463,7 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
         )
         .await
         .unwrap();
-    let secret = str_field(&request, "request");
+    let secret = str_field(&request, "request_id");
     assert_eq!(
         commands.result(&f.auth, &key, secret, NOW).await.unwrap()["state"],
         "pending"
@@ -486,16 +486,224 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
         .unwrap();
     let receipt = commands.result(&f.auth, &key, secret, NOW).await.unwrap();
     assert_eq!(receipt["state"], "done");
+    let safe = PeopleCommands::default()
+        .result(&f.auth, &key, secret, NOW)
+        .await
+        .expect("a new process can recover the completed request");
+    assert_eq!(safe["state"], "done");
+    assert_eq!(safe["action"], "people.invite.request");
+    assert!(safe["audit_id"].as_i64().is_some());
+    assert!(
+        safe.get("value").is_none(),
+        "no invite secret in the audit receipt"
+    );
     assert!(
         f.auth
             .people_invite_preview(invite_secret(&receipt["value"]), NOW)
             .await
             .is_ok()
     );
-    assert!(matches!(
-        commands.result(&f.auth, &key, secret, NOW).await,
-        Err(Error::Denied)
-    ));
+    assert_eq!(
+        commands.result(&f.auth, &key, secret, NOW).await.unwrap(),
+        safe,
+        "reading the safe receipt again must not mint another invite"
+    );
+
+    let second = commands
+        .start(
+            &f.auth,
+            &key,
+            Request::Invite {
+                username: "ravi".to_owned(),
+                role: Role::Member,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let request = str_field(&second, "request_id");
+    let ceremony = commands
+        .approval_start(&f.auth, &f.session, request, NOW)
+        .await
+        .unwrap();
+    let proof = f.software.login(&ceremony, ORIGIN, true);
+    commands
+        .approval_finish(
+            &f.auth,
+            &service,
+            None,
+            &f.session,
+            request,
+            str_field(&ceremony, "ceremony"),
+            proof,
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        commands.result(&f.auth, &key, request, NOW).await.unwrap()["state"],
+        "done"
+    );
+}
+
+/// Read the three People changes this matrix permits in its fixture.
+#[cfg(feature = "remote")]
+async fn approval_matrix_effects(auth: &Auth, member: &str) -> (bool, bool, bool) {
+    sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM people_invites WHERE username='ravi'),
+                admin, removed_at IS NOT NULL FROM users WHERE id=?",
+    )
+    .bind(member)
+    .fetch_one(&auth.pool)
+    .await
+    .unwrap()
+}
+
+/// Every People request reaches the same exact browser ceremony from every bearer adapter.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn every_people_action_requires_one_bound_browser_tap_on_the_bearer_route() {
+    use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+    use infraternal_plugin_api::{
+        PEOPLE_APPROVAL_ACTIONS,
+        authority::{SURFACE_HEADER, Surface},
+    };
+
+    let _guard = SERIAL.lock().await;
+    for surface in [Surface::Api, Surface::Cli, Surface::Mcp] {
+        let mut f = fixture().await;
+        f.auth.set_test_http_time(NOW);
+        bind_tap(
+            &f.auth,
+            &f.session,
+            json!({"kind":"people.invite","username":"asha","role":"member"}),
+            NOW,
+        )
+        .await;
+        let invite = serde_json::to_value(
+            f.auth
+                .create_people_invite(&f.session, "asha", Role::Member, NOW)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let registration = f
+            .auth
+            .people_invite_start(invite_secret(&invite), None, NOW)
+            .await
+            .unwrap();
+        let member = str_field(&registration, "user_id");
+        enroll_member(&f.auth, &registration).await.unwrap();
+
+        let bearer = random();
+        sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'matrix','[\"people:write\"]',?,?,?)")
+            .bind(hash(&bearer)).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+            .execute(&f.auth.pool).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, format!("Bearer {bearer}").parse().unwrap());
+        headers.insert(SURFACE_HEADER, surface.label().parse().unwrap());
+        let cookie = format!("__Host-infraternal={}", f.session);
+        let (agent, _peer) = UnixStream::pair().unwrap();
+        let app = super::super::http::runtime_router(
+            f.auth.clone(),
+            None,
+            crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
+            EmbeddedAgent::from_test_socket(agent),
+            crate::remote_runtime::RemoteHosts::from_source(None),
+            None,
+        );
+        let cases = [
+            (
+                json!({"kind":"invite","username":"ravi","role":"member"}),
+                (true, false, false),
+            ),
+            (
+                json!({"kind":"role","username":"asha","role":"admin"}),
+                (true, true, false),
+            ),
+            (
+                json!({"kind":"cancel","username":"ravi"}),
+                (false, true, false),
+            ),
+            (
+                json!({"kind":"remove","username":"asha"}),
+                (false, false, true),
+            ),
+        ];
+        for ((kind, action), (input, after)) in PEOPLE_APPROVAL_ACTIONS.into_iter().zip(cases) {
+            assert_eq!(input["kind"], kind);
+            let before = approval_matrix_effects(&f.auth, member).await;
+            let (status, _, event) = http_post_json_with_headers(
+                &app,
+                "people-command-start",
+                input,
+                None,
+                headers.clone(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{}", action.id);
+            assert_eq!(event["type"], "challenge");
+            assert_eq!(event["code"], "approval_needed");
+            assert_eq!(event["action_id"], action.id);
+            assert_eq!(
+                event["challenge"],
+                json!({"kind":"passkey","purpose":"approve_action"})
+            );
+            let token = str_field(&event, "request_id");
+            let body = json!({"token":token});
+            let (status, _, review) =
+                http_post_json_with_cookie(&app, "action-approval-review", body.clone(), &cookie)
+                    .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(review["reported_surface"], surface.label());
+            assert_eq!(review["action"]["kind"], kind);
+            let (status, _, pending) = http_post_json_with_headers(
+                &app,
+                "people-command-result",
+                body.clone(),
+                None,
+                headers.clone(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(pending["state"], "pending");
+            assert_eq!(approval_matrix_effects(&f.auth, member).await, before);
+
+            let (status, _, ceremony) =
+                http_post_json_with_cookie(&app, "action-approve-start", body.clone(), &cookie)
+                    .await;
+            assert_eq!(status, StatusCode::OK);
+            let proof = f.software.login(&ceremony, ORIGIN, true);
+            let finish = json!({
+                "token":token,"ceremony":str_field(&ceremony,"ceremony"),"proof":proof,
+            });
+            let (status, _, _) =
+                http_post_json_with_cookie(&app, "action-approve-finish", finish.clone(), &cookie)
+                    .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(approval_matrix_effects(&f.auth, member).await, after);
+            let (status, _, _) =
+                http_post_json_with_cookie(&app, "action-approve-finish", finish, &cookie).await;
+            assert!(!status.is_success());
+            for read in 0..3 {
+                let (status, _, result) = http_post_json_with_headers(
+                    &app,
+                    "people-command-result",
+                    body.clone(),
+                    None,
+                    headers.clone(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(result["state"], "done");
+                if read != 0 {
+                    assert_eq!(result["action"], action.id);
+                    assert!(result["audit_id"].is_i64());
+                }
+            }
+            assert_eq!(approval_matrix_effects(&f.auth, member).await, after);
+        }
+    }
 }
 
 /// The browser and CLI write audit records for the same People operations.
@@ -567,7 +775,7 @@ async fn review_people_audit_records_only_safe_facts() {
         )
         .await
         .unwrap();
-    let request_secret = str_field(&request, "request");
+    let request_secret = str_field(&request, "request_id");
     let review = commands
         .review(&f.auth, &f.session, request_secret, NOW)
         .await
@@ -1384,7 +1592,7 @@ async fn j1474_reserved_name_at_tap_start_has_a_typed_code() {
     );
 }
 
-/// The approval page receives a taken-name code when the name becomes occupied.
+/// Both the approval page and requesting key learn when the name becomes occupied.
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn people_cli_browser_approval_reports_taken_name() {
@@ -1402,6 +1610,7 @@ async fn people_cli_browser_approval_reports_taken_name() {
         crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
         EmbeddedAgent::from_test_socket(socket),
         crate::remote_runtime::RemoteHosts::from_source(None),
+        None,
     );
     let key = random();
     sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'test-cli','[\"people:write\"]',?,?,?)")
@@ -1409,7 +1618,10 @@ async fn people_cli_browser_approval_reports_taken_name() {
         .execute(&f.auth.pool).await.unwrap();
     let send = |path: &str, body: Value| {
         let request = Request::post(path).header("content-type", "application/json");
-        let request = if path == "/auth/people-command-start" {
+        let request = if matches!(
+            path,
+            "/auth/people-command-start" | "/auth/people-command-result"
+        ) {
             request.header("authorization", format!("Bearer {key}"))
         } else {
             request
@@ -1437,10 +1649,10 @@ async fn people_cli_browser_approval_reports_taken_name() {
     )
     .await
     .unwrap();
-    assert_eq!(started.status(), 200);
+    assert_eq!(started.status(), 428);
     let started: Value =
         serde_json::from_slice(&started.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let token = str_field(&started, "request");
+    let token = str_field(&started, "request_id");
 
     bind_tap(
         &f.auth,
@@ -1453,20 +1665,43 @@ async fn people_cli_browser_approval_reports_taken_name() {
         .create_people_invite(&f.session, "asha", Role::Member, NOW)
         .await
         .unwrap();
+    let review = send("/auth/people-command-review", json!({"token":token}))
+        .await
+        .unwrap();
+    assert_eq!(review.status(), 200);
+    let review: Value =
+        serde_json::from_slice(&review.into_body().collect().await.unwrap().to_bytes()).unwrap();
     bind_tap(
         &f.auth,
         &f.session,
-        json!({"kind":"people.command","request":hash(token)}),
+        json!({"kind":"people.command","request":review["request"]}),
         NOW,
     )
     .await;
-    let refused = send("/auth/people-command-approve", json!({"token":token}))
-        .await
-        .unwrap();
+    let (receipt, refused) = tokio::join!(
+        send(
+            "/auth/people-command-result",
+            json!({"token":token,"wait":true}),
+        ),
+        send("/auth/people-command-approve", json!({"token":token})),
+    );
+    let refused = refused.unwrap();
     assert_eq!(refused.status(), 409);
     let refused: Value =
         serde_json::from_slice(&refused.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(refused["code"], "people_username_taken");
+
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt.status(), 200);
+    let receipt: Value =
+        serde_json::from_slice(&receipt.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(receipt["state"], "refused");
+    assert_eq!(receipt["message"], "That username is already in use.");
+    let reopened = super::people_command::PeopleCommands::default();
+    assert_eq!(
+        reopened.result(&f.auth, &key, token, NOW).await.unwrap(),
+        receipt
+    );
 }
 
 /// A valid scoped key with a wrong name reaches a typed input error.
@@ -1575,4 +1810,94 @@ async fn people_j1479_demote_then_promote_keeps_link_dead() {
     let joined = enroll_member(&f.auth, &pending).await.is_ok();
     println!("J1479 demote+promote: preview={preview} joined={joined}");
     assert!(!preview && !joined);
+}
+
+/// A waiter gets a terminal refusal immediately. Restart and demotion cannot leak a receipt.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn people_refusal_wakes_waiter_and_receipt_rechecks_admin_role() {
+    use crate::auth::people_command::{PeopleCommands, Request};
+
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let key = random();
+    sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at)
+                 VALUES(?,?,'fixture','[\"people:write\"]',?,?,?)")
+        .bind(hash(&key)).bind(&f.user).bind(NOW).bind(NOW+DAY).bind(NOW+DAY)
+        .execute(&f.auth.pool).await.unwrap();
+    let store = &f.auth.action_approvals;
+    let started = store
+        .start(
+            &f.auth,
+            &key,
+            Request::Invite {
+                username: "ravi".to_owned(),
+                role: Role::Member,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let request = str_field(&started, "request_id");
+    let reply = async {
+        store
+            .wait_for_result(
+                &f.auth,
+                &key,
+                request,
+                super::people_command::ReceiptScope::People,
+                NOW,
+            )
+            .await
+            .unwrap()
+    };
+    let refuse = store.refuse(&f.auth, &f.session, request, NOW);
+    let (reply, refused) = tokio::join!(reply, refuse);
+    refused.unwrap();
+    assert_eq!(reply["state"], "refused");
+    assert_eq!(
+        reply,
+        PeopleCommands::default()
+            .result(&f.auth, &key, request, NOW)
+            .await
+            .unwrap()
+    );
+
+    let started = store
+        .start(
+            &f.auth,
+            &key,
+            Request::Invite {
+                username: "asha".to_owned(),
+                role: Role::Member,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let request = str_field(&started, "request_id");
+    let expired_at = started["expires"].as_i64().unwrap();
+    let first = store
+        .result(&f.auth, &key, request, expired_at)
+        .await
+        .unwrap();
+    assert_eq!(first["state"], "expired");
+    assert_eq!(
+        first,
+        PeopleCommands::default()
+            .result(&f.auth, &key, request, expired_at)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE users SET owner=0,admin=0 WHERE id=?")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        PeopleCommands::default()
+            .result(&f.auth, &key, request, expired_at)
+            .await,
+        Err(Error::Denied)
+    ));
 }

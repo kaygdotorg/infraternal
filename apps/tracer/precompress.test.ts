@@ -1,8 +1,41 @@
 /** Verifies build compression against the real codecs and excludes compressed binary formats. */
 import { test, expect } from "bun:test";
-import { mkdir, readFile, rm, writeFile, access } from "node:fs/promises";
+import { access, chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { gunzipSync, brotliDecompressSync } from "node:zlib";
 import { precompress } from "./precompress";
+
+/** The Nix store supplies read-only assets, but the copied tree must accept both sidecars. */
+test("precompress writes sidecars for staged Nix search assets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "search-assets-"));
+  const store = join(root, "store");
+  const staged = join(root, "staged");
+  const dist = join(root, "dist");
+  const name = "infraternal_search.js";
+  try {
+    await mkdir(store);
+    const source = Buffer.from("export const search = 'example';\n".repeat(100));
+    await writeFile(join(store, name), source, { mode: 0o444 });
+    await chmod(store, 0o555);
+
+    const script = join(import.meta.dir, "../../nix/stage-search-assets.sh");
+    const stage = Bun.spawnSync(["bash", script, store, staged], { stderr: "inherit" });
+    expect(stage.exitCode).toBe(0);
+    await mkdir(dist);
+    await cp(staged, join(dist, "search"), { recursive: true });
+    await precompress(dist);
+
+    expect(gunzipSync(await readFile(join(dist, "search", `${name}.gz`)))).toEqual(source);
+    expect(brotliDecompressSync(await readFile(join(dist, "search", `${name}.br`)))).toEqual(source);
+  } finally {
+    // The fixture owner can reset directory modes to remove the read-only copies.
+    for (const directory of [store, staged, join(dist, "search")]) {
+      await chmod(directory, 0o700).catch(() => {});
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("text sidecars round-trip deterministically; compressed formats remain identity", async () => {
   const root = `../../target/precompress-test-${process.pid}`;

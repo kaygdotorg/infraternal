@@ -107,6 +107,7 @@ fn trial(data: &Data, from: &str, to: &str) -> Pending {
         started: 1,
         reason: None,
         undo_attempts: 0,
+        forward_audit: None,
         sessions: Vec::new(),
     };
     private(

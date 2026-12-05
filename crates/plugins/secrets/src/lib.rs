@@ -55,6 +55,8 @@ pub mod stream;
 pub mod test_support;
 /// Personal vault unlock via passkey PRF, the recovery key and QR unlock.
 pub mod unlock;
+/// Account-encrypted workspace sync shared by clients and the coordinator.
+pub mod workspace;
 
 pub use auth::{TransferAction, TransferAuthError, TransferAuthority, TransferGrant};
 pub use envelope::{

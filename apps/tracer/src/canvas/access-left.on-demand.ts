@@ -10,13 +10,14 @@
  * deletes infraternal and its state and nothing else.
  *
  * A report that arrives while the page is open is also said once in a toast; when the toast is gone the item stays in
- * the Inbox until it is dismissed. The page asks again when the host list changes, when the tab comes back and once a
- * minute while it is visible. A refusal (not the owner, no session) withdraws everything and stops asking.
+ * the Inbox until it is dismissed. The control connection tells the page when to read it, including on reconnect.
+ * A refusal withdraws everything and stops asking.
  */
 import { ICON_ALERT, ICON_CIRCLE_CHECK } from "../../../../packages/ui/src/icons";
 import type { InboxItem } from "../../../../packages/ui/src/inbox";
 import type { CoreScreen } from "../core-screen";
 import { existingInbox, inboxFor } from "./inbox-host";
+import { inboxRefresh, type InboxChanges } from "./inbox-refresh";
 
 /** One waiting report, as the server words it. Nothing here is reworded in the page. */
 export interface AccessReportEntry {
@@ -62,10 +63,6 @@ export function serverAccessReports(): AccessReportService {
   };
 }
 
-/** How often a visible page asks again. A revoke is rare; the host list change and the tab coming back cover most of it. */
-const POLL_MS = 60_000;
-/** The first ask waits for the first screen to paint. */
-const FIRST_MS = 1500;
 /** How long the "it is in your Inbox" toast stays. */
 const TOAST_MS = 9000;
 
@@ -107,15 +104,13 @@ export interface AccessReportInbox {
   dispose(): void;
 }
 
-/** Start the Inbox source: the first ask after the first paint, then on host changes, tab returns and a slow timer. */
-export function createAccessReportInbox(core: CoreScreen, service: AccessReportService, onHostsChange?: (listener: () => void) => () => void, pollWhileVisible = true): AccessReportInbox {
+/** Read the Inbox after the server installs its watch and when it reports a change. */
+export function createAccessReportInbox(core: CoreScreen, service: AccessReportService, subscribe?: InboxChanges): AccessReportInbox {
   let entries: AccessReportEntry[] = [];
   let known = new Set<string>();
   let loaded = false;
   let stopped = false;
   let disposed = false;
-  let running: Promise<void> | undefined;
-  let first: number | undefined;
   const keyOf = (entry: AccessReportEntry): string => `${entry.host_id}:${entry.person_id}`;
   const publish = (): void => {
     const items = entries.map((entry) => accessReportItem(entry, dismiss));
@@ -126,11 +121,13 @@ export function createAccessReportInbox(core: CoreScreen, service: AccessReportS
     // Gone at once; a failed call brings it back on the next ask, so a dismissal never looks done when it is not.
     entries = entries.filter((other) => keyOf(other) !== keyOf(entry));
     publish();
-    void service.dismiss(entry.host_id, entry.person_id).catch(() => { core.toast.show({ message: "Couldn't dismiss this report. Check your connection and try again.", tone: "error", duration: 6000 }); void refresh(); });
+    void service.dismiss(entry.host_id, entry.person_id).catch(() => {
+      if (disposed) return;
+      core.toast.show({ message: "Couldn't dismiss this report. Check your connection and try again.", tone: "error", duration: 6000 });
+      void reads.refresh();
+    });
   };
-  const refresh = (): Promise<void> => running ??= (async () => {
-    window.clearTimeout(first);
-    first = undefined;
+  const reads = inboxRefresh(async () => {
     if (stopped || disposed) return;
     try {
       const answer = await service.list();
@@ -144,24 +141,18 @@ export function createAccessReportInbox(core: CoreScreen, service: AccessReportS
       publish();
       if (fresh.length) core.toast.show({ message: arrivalMessage(fresh), duration: TOAST_MS, dismissible: true, icon: fresh.some((entry) => entry.outcome !== "unchanged") ? ICON_ALERT : ICON_CIRCLE_CHECK });
     } catch (error) {
-      // Not the owner or no session: nothing here is theirs, and asking again cannot change that. Anything else is a
-      // network or server hiccup: keep what is shown and ask again later.
-      if (error instanceof AccessReportError && (error.status === 403 || error.status === 401)) { stopped = true; entries = []; publish(); }
+      if (disposed) return;
+      // The next hint or retry can restore a failed read. A refusal withdraws the list for this reader.
+      if (!(error instanceof AccessReportError) || (error.status !== 401 && error.status !== 403)) throw error;
+      stopped = true;
+      entries = []; publish();
     }
-  })().finally(() => { running = undefined; });
-  // Initial host snapshots and foreground events share the scheduled first read.
-  const onVisible = (): void => {
-    if (first === undefined && document.visibilityState === "visible") void refresh();
-  };
-  first = window.setTimeout(() => { void refresh(); }, FIRST_MS);
-  document.addEventListener("visibilitychange", onVisible);
-  const offHosts = onHostsChange?.(() => { if (first === undefined) void refresh(); });
-  const poll = pollWhileVisible ? window.setInterval(onVisible, POLL_MS) : undefined;
+  }, subscribe);
   return {
-    refresh,
+    refresh: reads.refresh,
     dispose() {
-      disposed = true; offHosts?.(); window.clearTimeout(first); window.clearInterval(poll);
-      document.removeEventListener("visibilitychange", onVisible);
+      disposed = true;
+      reads.dispose();
       existingInbox(core)?.set("access-left", []);
     },
   };

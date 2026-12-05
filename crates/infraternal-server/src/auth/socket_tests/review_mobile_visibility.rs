@@ -66,7 +66,8 @@ async fn parked_socket(
     (f, socket, server, expiry)
 }
 
-async fn closes_without_application_data(socket: &mut Browser) {
+/// Wait for an unauthorized socket to close without delivering application data.
+pub(super) async fn closes_without_application_data(socket: &mut Browser) {
     loop {
         match socket.next().await {
             None | Some(Err(_) | Ok(Message::Close(_))) => break,
@@ -75,7 +76,7 @@ async fn closes_without_application_data(socket: &mut Browser) {
                     decode_muxed_frame(&wire).unwrap().frame,
                     Frame::Close { .. }
                 ),
-                "hidden unauthorized socket emitted an application frame"
+                "unauthorized socket emitted an application frame"
             ),
             Some(Ok(_)) => {}
         }

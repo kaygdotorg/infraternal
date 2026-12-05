@@ -121,7 +121,18 @@ impl ReleaseEngine for HeldEngine {
 /// An applier that records which release it was handed instead of switching the process. Its
 /// second field makes a roll back fail.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<String>>, AtomicBool, Mutex<Option<RollbackPause>>);
+struct Recorder(
+    Mutex<Vec<String>>,
+    AtomicBool,
+    Mutex<Option<RollbackPause>>,
+    Mutex<Option<ForwardPause>>,
+);
+
+/// Hold an accepted forward worker before its final live check.
+type ForwardPause = (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<Result<(), &'static str>>,
+);
 
 /// Signals when preparation reaches the commit check, then waits for the test to resume.
 type RollbackPause = (
@@ -138,10 +149,29 @@ impl Recorder {
 }
 
 impl UpdateApplier for Recorder {
-    fn apply(&self, release: Confirmed) -> Operation<'_, Result<Started, &'static str>> {
+    fn apply(
+        &self,
+        release: Confirmed,
+        admission: Arc<dyn infraternal_plugin_api::authority::Admission>,
+        _audit: Option<infraternal_plugin_api::authority::RestartAudit>,
+    ) -> Operation<'_, Result<Started, &'static str>> {
         let to = release.version().to_owned();
         self.0.lock().unwrap().push(to.clone());
+        let pause = self.3.lock().unwrap().take();
         Box::pin(async move {
+            if let Some((resume, done)) = pause {
+                tokio::spawn(async move {
+                    resume.await.unwrap();
+                    let result = admission
+                        .recheck(&infraternal_plugin_api::authority::ServerAdmin)
+                        .await
+                        .map_err(infraternal_plugin_api::authority::Refusal::message);
+                    admission.finish(result).await;
+                    done.send(result).unwrap();
+                });
+            } else {
+                admission.finish(Ok(())).await;
+            }
             Ok(Started {
                 to,
                 lost_since: None,
@@ -201,6 +231,8 @@ struct Channel {
     applied: Arc<Recorder>,
     /// Holds one download.
     hold: Arc<Hold>,
+    /// Confirms the staged fixture the same way as the apply path.
+    updater: Arc<Updater>,
     /// Keep the fixture keys and files alive.
     _releases: [Release; 2],
 }
@@ -223,25 +255,27 @@ impl Channel {
             inner: test_services::engine(format!("{}{}", older.trust, newer.trust)),
             hold: hold.clone(),
         });
-        let updater = Updater::new(
+        let storage = crate::release_store::storage(pool.clone(), None);
+        let updater = Arc::new(Updater::new(
             data,
             bucket.origin.clone(),
             RUNNING.into(),
             SERVER_IMAGE.into(),
             engine.clone(),
-            settings_reader(pool.clone()),
-        );
+            settings_reader(storage.clone()),
+        ));
         let lookup = VerifiedLookup::new(data.to_owned(), bucket.origin.clone(), engine)
             .with_updates(Ok(()))
-            .with_updater(Arc::new(updater));
+            .with_updater(updater.clone());
         let applied = Arc::new(Recorder::default());
-        let service =
-            ReleaseService::new(pool.clone(), Arc::new(lookup)).with_applier(applied.clone());
+        let service = ReleaseService::new(pool.clone(), storage, Arc::new(lookup))
+            .with_applier(applied.clone());
         test_services::install(data, service);
         Self {
             _bucket: bucket,
             applied,
             hold,
+            updater,
             _releases: [older, newer],
         }
     }
@@ -688,16 +722,23 @@ async fn a_scoped_key_marks_a_publish_node_over_http() {
 }
 
 /// D410: update writes are ordinary admin actions. A browser whose last tap is older than the
-/// 15-minute admin window is refused every one of them, a plain check included, and each refusal
+/// admin window is refused every one of them, a plain check included, and each refusal
 /// is recorded.
 #[tokio::test]
 async fn a_browser_outside_the_admin_window_is_refused_every_update_write() {
     let server = server().await;
-    let stale = server.session("owner", 901).await;
+    let cutoff = infraternal_plugin_api::AdminWindow::default().seconds();
+    let stale = server.session("owner", cutoff + 1).await;
+    let rollback = infraternal_plugin_release::descriptor::UPDATE_ROLLBACK;
+    assert_eq!(
+        rollback.proof(),
+        infraternal_plugin_api::authority::Proof::AdminWindow,
+        "D432 keeps rollback under D410"
+    );
     let writes = [
         ("release.update.check", json!({})),
         ("release.update.apply", json!({})),
-        ("release.update.rollback", json!({})),
+        (rollback.id, json!({})),
         ("release.update.cancel", json!({})),
         ("release.update.settings", json!({"quiet_minutes": 9})),
         (PUBLISH_MARK, json!({"node": COVERED.to_string()})),
@@ -1949,32 +1990,52 @@ fn rollback_fixture(data: &Path) -> PathBuf {
 /// A key revoked during rollback preparation cannot commit the rollback.
 #[tokio::test]
 async fn a_revoked_key_cannot_commit_a_prepared_rollback() {
+    an_expired_release_caller_cannot_commit_rollback("api", "not permitted").await;
+}
+
+/// A browser window that closes during preparation cannot switch the release.
+#[tokio::test]
+async fn a_closed_browser_window_cannot_commit_a_prepared_rollback() {
+    an_expired_release_caller_cannot_commit_rollback("web", infraternal_plugin_api::CONFIRM_AGAIN)
+        .await;
+}
+
+/// Pause the real rollback just before its guard and retire the original caller there.
+async fn an_expired_release_caller_cannot_commit_rollback(surface: &str, reason: &str) {
     let server = server().await;
     let held = server.held("owner").await;
     let updates = rollback_fixture(&server.data);
-    let applier = crate::update_apply::ServerApplier::new(&server.data, SERVER_IMAGE);
+    let applier =
+        crate::update_apply::ServerApplier::new(&server.data, SERVER_IMAGE, server.pool.clone());
     assert_eq!(applier.rollback_plan().unwrap().to, OLDER);
     let (ready, prepared) = tokio::sync::oneshot::channel();
     let (resume, paused) = tokio::sync::oneshot::channel();
     *server.channel.applied.2.lock().unwrap() = Some((ready, paused, applier));
 
     let action = server.run(
-        "api",
+        surface,
         &held,
         "release.update.rollback",
-        json!({"version": OLDER}),
+        json!({"version": OLDER, "copy_id": "fixture-copy"}),
     );
     let revoke = async {
         prepared.await.unwrap();
-        sqlx::query("UPDATE api_keys SET dead=1")
-            .execute(&server.pool)
-            .await
-            .unwrap();
+        if surface == "web" {
+            sqlx::query("UPDATE sessions SET fresh=unixepoch()-3601")
+                .execute(&server.pool)
+                .await
+                .unwrap();
+        } else {
+            sqlx::query("UPDATE api_keys SET dead=1")
+                .execute(&server.pool)
+                .await
+                .unwrap();
+        }
         resume.send(()).unwrap();
     };
     let (result, ()) = tokio::join!(action, revoke);
 
-    assert_eq!(result, Err("not permitted".to_owned()));
+    assert_eq!(result, Err(reason.to_owned()));
     assert_eq!(server.channel.applied.seen(), Vec::<String>::new());
     assert!(!updates.join("current").exists());
     assert!(
@@ -1982,23 +2043,252 @@ async fn a_revoked_key_cannot_commit_a_prepared_rollback() {
             .join(infraternal_plugin_release::apply::PENDING)
             .exists()
     );
-    // A recheck refusal replaces the pending write with a counted denial.
-    let audit: Vec<(String, String, String, String, i64)> = sqlx::query_as(
-        "SELECT action_id,COALESCE(target_id,''),state,result,calls FROM action_audit WHERE surface='api'",
+    // A refusal replaces the pending change with a counted audit denial.
+    let denial: (String, String, String, i64) = sqlx::query_as(
+        "SELECT COALESCE(target_id,''),state,result,calls FROM action_audit
+         WHERE surface=? AND action_id='release.update.rollback' AND minute IS NOT NULL",
     )
-    .fetch_all(&server.pool)
+    .bind(surface)
+    .fetch_one(&server.pool)
     .await
     .unwrap();
+    let code = if surface == "web" {
+        infraternal_plugin_api::authority::Challenge::RENEW_ADMIN_WINDOW.code()
+    } else {
+        "not_permitted"
+    };
     assert_eq!(
-        audit,
-        [(
-            "release.update.rollback".to_owned(),
-            OLDER.to_owned(),
-            "denied".to_owned(),
-            "not_permitted".to_owned(),
-            1,
-        )]
+        denial,
+        (OLDER.to_owned(), "denied".to_owned(), code.to_owned(), 1)
     );
+}
+
+/// The accepted browser action stays pending until its worker reports the late denial.
+#[tokio::test]
+async fn accepted_update_now_audit_waits_for_its_worker() {
+    let server = server().await;
+    let owner = server.held("owner").await;
+    server
+        .run(
+            "api",
+            &owner,
+            "release.update.check",
+            json!({"version":NEWER}),
+        )
+        .await
+        .unwrap();
+    let (go, resume) = tokio::sync::oneshot::channel();
+    let (done, result) = tokio::sync::oneshot::channel();
+    *server.channel.applied.3.lock().unwrap() = Some((resume, done));
+    let action = "release.update.apply";
+    let accepted = server
+        .run("web", &owner, action, json!({"version":NEWER}))
+        .await
+        .unwrap();
+    assert_eq!(accepted["to"], NEWER);
+    let before = server.changes("web").await;
+    sqlx::query("UPDATE sessions SET fresh=unixepoch()-3601 WHERE token_hash=?")
+        .bind(crate::auth::hash(&owner.session))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    go.send(()).unwrap();
+    assert_eq!(
+        result.await.unwrap(),
+        Err(infraternal_plugin_api::CONFIRM_AGAIN)
+    );
+    assert_eq!(before, [row(action, NEWER, "pending", "")]);
+    assert_eq!(
+        server.changes("web").await,
+        [] as [(String, String, String, String); 0]
+    );
+    assert_eq!(server.counted("web", action, "denied").await, 1);
+}
+
+/// An unnamed apply persists the verified release even when admission saw an older stage.
+#[tokio::test]
+async fn unnamed_update_persists_the_verified_target_before_reply() {
+    let server = Arc::new(server().await);
+    let owner = server.held("owner").await;
+    server
+        .run(
+            "api",
+            &owner,
+            "release.update.check",
+            json!({"version": NEWER}),
+        )
+        .await
+        .unwrap();
+    let path = server.data.join("updates/state.json");
+    let updated = std::fs::read(&path).unwrap();
+    let mut earlier: Value = serde_json::from_slice(&updated).unwrap();
+    earlier["staged"] = json!(OLDER);
+    let lock = server.hold_update_folder();
+    std::fs::write(&path, serde_json::to_vec(&earlier).unwrap()).unwrap();
+    let action = "release.update.apply";
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    let (done, result) = tokio::sync::oneshot::channel();
+    *server.channel.applied.3.lock().unwrap() = Some((paused, done));
+    let call = tokio::spawn({
+        let server = server.clone();
+        async move { server.run("web", &owner, action, json!({})).await }
+    });
+    server.admitted(action).await;
+    assert_eq!(
+        server.changes("web").await,
+        [row(action, OLDER, "pending", "")]
+    );
+    std::fs::write(path, updated).unwrap();
+    drop(lock);
+    let accepted = call.await.unwrap().unwrap();
+    assert_eq!(accepted["to"], NEWER);
+    let pending = server.changes("web").await;
+    resume.send(()).unwrap();
+    assert_eq!(result.await.unwrap(), Ok(()));
+    assert_eq!(pending, [row(action, NEWER, "pending", "")]);
+}
+
+/// A manual forward switch refused at publication keeps the operator's stage and rollback copy.
+#[tokio::test]
+async fn shortening_the_window_refuses_an_update_now_switch() {
+    use crate::action_authority::{Caller, Gate};
+    use infraternal_plugin_api::authority::{ActionCall, Challenge, ServerAdmin, Surface};
+    use infraternal_plugin_release::{
+        apply::{self, Pending, Phase},
+        descriptor::UPDATE_APPLY,
+    };
+
+    let server = server().await;
+    let owner = server.held("owner").await;
+    server
+        .run(
+            "web",
+            &owner,
+            "release.update.settings",
+            json!({"automatic":false}),
+        )
+        .await
+        .unwrap();
+    server
+        .run(
+            "api",
+            &owner,
+            "release.update.check",
+            json!({"version":NEWER}),
+        )
+        .await
+        .unwrap();
+    let account = server.session("owner", 600).await;
+    let window = infraternal_plugin_api::AdminWindow::default();
+    let gate = Gate {
+        pool: server.pool.clone(),
+        admin_window: window.clone(),
+        surface: Surface::Web,
+        caller: Caller::Session {
+            person: "owner".into(),
+            token_hash: crate::auth::hash(&account),
+        },
+        refusal: Arc::default(),
+    };
+    let admission = gate
+        .admit(&ActionCall {
+            action: UPDATE_APPLY,
+            target: Some(NEWER.to_owned()),
+            grant: &ServerAdmin,
+        })
+        .await
+        .unwrap();
+    let updates = rollback_fixture(&server.data);
+    let backup = updates.join("previous").join(apply::DATABASE);
+    let candidate = server.channel.updater.confirm_staged().await.unwrap();
+    let switch = apply::install(candidate, SERVER_IMAGE).unwrap();
+    let running = std::fs::File::open(updates.join("previous").join(SERVER_IMAGE)).unwrap();
+    let previous = switch
+        .prepare_previous(&running, SERVER_IMAGE, None)
+        .unwrap();
+    crate::update_apply::copy_database(&server.pool, &previous.database_copy())
+        .await
+        .unwrap();
+    let pending = Pending {
+        phase: Phase::Switching,
+        from_version: RUNNING.into(),
+        from_sha256: previous.sha256.clone(),
+        from_path: "/fixture/infraternal".into(),
+        to_version: NEWER.into(),
+        to_sha256: switch.digest().unwrap(),
+        ca_warm: false,
+        started: now(),
+        reason: None,
+        undo_attempts: 0,
+        forward_audit: None,
+        sessions: vec![],
+    };
+    let (send, mut restart) = tokio::sync::mpsc::channel(1);
+    let writer = server.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let attempt = async {
+        entered.send(()).unwrap();
+        crate::update_apply::publish_switch(
+            &server.pool,
+            switch,
+            previous,
+            &pending,
+            Some(admission.as_ref()),
+            &send,
+        )
+        .await
+    };
+    let shorten = async {
+        ready.await.unwrap();
+        window.publish_minutes(5);
+        writer.rollback().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(attempt, shorten);
+    assert_eq!(result, Err(Challenge::RENEW_ADMIN_WINDOW.message()));
+    assert!(restart.try_recv().is_err());
+    assert_eq!(std::fs::read(backup).unwrap(), b"fixture copy");
+    assert!(updates.join("staged").join(SERVER_IMAGE).is_file());
+    assert!(!updates.join(apply::PENDING).exists());
+    assert!(!updates.join("current").exists());
+}
+
+/// Release settings recheck browser freshness after waiting for the automatic switch lock.
+#[tokio::test]
+async fn a_closed_browser_window_leaves_release_settings_unchanged() {
+    let server = server().await;
+    let owner = server.held("owner").await;
+    server
+        .run(
+            "web",
+            &owner,
+            "release.update.settings",
+            json!({"automatic":true}),
+        )
+        .await
+        .unwrap();
+    let before = server.update_facts().await;
+    let folder = server.hold_update_folder();
+    let action = "release.update.settings";
+    let call = server.run(
+        "web",
+        &owner,
+        action,
+        json!({"automatic":false, "quiet_minutes":9}),
+    );
+    let close = async {
+        server.admitted(action).await;
+        sqlx::query("UPDATE sessions SET fresh=unixepoch()-3601")
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        drop(folder);
+    };
+    let (result, ()) = tokio::join!(call, close);
+    assert_eq!(
+        result,
+        Err(infraternal_plugin_api::CONFIRM_AGAIN.to_owned())
+    );
+    assert_eq!(server.update_facts().await, before);
 }
 
 /// An expired rollback caller leaves no pending switch or changed boot pointer.
@@ -2014,6 +2304,7 @@ async fn rollback_caller_timeout_does_not_abandon_a_switch() {
     std::os::unix::fs::symlink(&pointer, updates.join("current")).unwrap();
     let gate = Gate {
         pool: server.pool.clone(),
+        admin_window: infraternal_plugin_api::AdminWindow::default(),
         surface: Surface::Local,
         caller: Caller::Local {
             uid: nix::unistd::geteuid().as_raw(),
@@ -2028,7 +2319,8 @@ async fn rollback_caller_timeout_does_not_abandon_a_switch() {
         })
         .await
         .unwrap();
-    let applier = crate::update_apply::ServerApplier::new(&server.data, SERVER_IMAGE);
+    let applier =
+        crate::update_apply::ServerApplier::new(&server.data, SERVER_IMAGE, server.pool.clone());
     let held = server.hold_update_folder();
     let plan = applier.rollback_plan().unwrap();
     let wait = tokio::time::timeout(

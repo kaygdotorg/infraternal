@@ -102,14 +102,18 @@ const MAX_TABS = 4;
  * list (switch rows and touch or mouse drag live there); this function only decides what a move means.
  */
 function mountPhoneTabs(body: HTMLElement, bar: NonNullable<SettingsDependencies["phoneBar"]>): () => void {
+  /** The title of each place the bar can show, read live because a place may appear or go while the page is open. */
   const titles = (): Map<string, string> => new Map(bar.choices.map(({ id, title }) => [id, title] as const));
+  /** The places in the bar now, in order: only places that exist, none twice, at most {@link MAX_TABS}. */
   const visible = (): string[] => bar.get().filter((id, index, all) => titles().has(id) && all.indexOf(id) === index).slice(0, MAX_TABS);
   /** The one plain line that says why a change was refused; empty when the last change went through. */
   const note = document.createElement("div");
   note.className = "ui-grouped-empty";
   note.setAttribute("role", "status");
   note.hidden = true;
+  /** Shows `line` as the page's one plain message; an empty line hides it. */
   const say = (line: string): void => { note.textContent = line; note.hidden = line === ""; };
+  /** Says that Visible is full and names the last place in it as the one to turn off first. */
   const full = (): void => {
     const last = visible().at(-1);
     say(`Visible is full. Turn off ${last ? titles().get(last) : "a tab"} first.`);
@@ -131,6 +135,7 @@ function mountPhoneTabs(body: HTMLElement, bar: NonNullable<SettingsDependencies
       bar.set([...rest.slice(0, index), id, ...rest.slice(index)]);
     },
   });
+  /** Draws both lists from the bar's current choice. */
   const draw = (): void => {
     const shown = visible();
     const names = titles();

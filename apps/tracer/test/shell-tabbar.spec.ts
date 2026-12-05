@@ -156,3 +156,17 @@ test("the choice and its order survive a reload", async ({ page }) => {
   expect(await rowIds(page, "hidden")).toContain(visible[1]);
   expect(await barIds(page)).toEqual([visible[3]!, visible[0]!, visible[2]!]);
 });
+
+test("Space on a focused switch flips it, and the list does not take the key", async ({ page }) => {
+  await open(page);
+  const visible = await rowIds(page, "visible");
+  const first = visible[0]!;
+  await switchOf(page, first).focus();
+  await page.keyboard.press("Space");
+  await expect(switchOf(page, first)).not.toBeChecked();
+  expect(await rowIds(page, "visible")).toEqual(visible.slice(1));
+  expect(await barIds(page)).toEqual(visible.slice(1));
+  await switchOf(page, first).focus();
+  await page.keyboard.press("Space");
+  expect(await rowIds(page, "visible")).toEqual([...visible.slice(1), first]);
+});

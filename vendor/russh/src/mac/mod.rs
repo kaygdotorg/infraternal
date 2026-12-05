@@ -21,9 +21,6 @@ use std::marker::PhantomData;
 use std::sync::LazyLock;
 
 use delegate::delegate;
-#[cfg(feature = "legacy-transport")]
-use digest::typenum::U20;
-use digest::typenum::{U32, U64};
 use hmac::Hmac;
 #[cfg(feature = "legacy-transport")]
 use sha1::Sha1;
@@ -91,19 +88,19 @@ pub const HMAC_SHA512_ETM: Name = Name("hmac-sha2-512-etm@openssh.com");
 
 pub(crate) static _NONE: NoMacAlgorithm = NoMacAlgorithm {};
 #[cfg(feature = "legacy-transport")]
-pub(crate) static _HMAC_SHA1: CryptoMacAlgorithm<Hmac<Sha1>, U20> =
-    CryptoMacAlgorithm(PhantomData, PhantomData);
-pub(crate) static _HMAC_SHA256: CryptoMacAlgorithm<Hmac<Sha256>, U32> =
-    CryptoMacAlgorithm(PhantomData, PhantomData);
-pub(crate) static _HMAC_SHA512: CryptoMacAlgorithm<Hmac<Sha512>, U64> =
-    CryptoMacAlgorithm(PhantomData, PhantomData);
+pub(crate) static _HMAC_SHA1: CryptoMacAlgorithm<Hmac<Sha1>, 20> =
+    CryptoMacAlgorithm(PhantomData);
+pub(crate) static _HMAC_SHA256: CryptoMacAlgorithm<Hmac<Sha256>, 32> =
+    CryptoMacAlgorithm(PhantomData);
+pub(crate) static _HMAC_SHA512: CryptoMacAlgorithm<Hmac<Sha512>, 64> =
+    CryptoMacAlgorithm(PhantomData);
 #[cfg(feature = "legacy-transport")]
-pub(crate) static _HMAC_SHA1_ETM: CryptoEtmMacAlgorithm<Hmac<Sha1>, U20> =
-    CryptoEtmMacAlgorithm(PhantomData, PhantomData);
-pub(crate) static _HMAC_SHA256_ETM: CryptoEtmMacAlgorithm<Hmac<Sha256>, U32> =
-    CryptoEtmMacAlgorithm(PhantomData, PhantomData);
-pub(crate) static _HMAC_SHA512_ETM: CryptoEtmMacAlgorithm<Hmac<Sha512>, U64> =
-    CryptoEtmMacAlgorithm(PhantomData, PhantomData);
+pub(crate) static _HMAC_SHA1_ETM: CryptoEtmMacAlgorithm<Hmac<Sha1>, 20> =
+    CryptoEtmMacAlgorithm(PhantomData);
+pub(crate) static _HMAC_SHA256_ETM: CryptoEtmMacAlgorithm<Hmac<Sha256>, 32> =
+    CryptoEtmMacAlgorithm(PhantomData);
+pub(crate) static _HMAC_SHA512_ETM: CryptoEtmMacAlgorithm<Hmac<Sha512>, 64> =
+    CryptoEtmMacAlgorithm(PhantomData);
 
 pub const ALL_MAC_ALGORITHMS: &[&Name] = &[
     &NONE,

@@ -23,8 +23,8 @@ A node with no tag needs a role that is not limited to a tag. A list shows only 
 
 ## What proof is asked
 
-- **In the app:** a change needs a passkey tap in the last 15 minutes. The app asks when it needs one.
-- **With a key:** you tap your passkey once, when you approve the key and its scopes. The key then needs no further tap.
+- **In the app:** ordinary changes use the browser admin window. It is 60 minutes by default. The owner can set it to 5–1440 minutes. Some actions, such as removing a managed host, ask for their own tap each time.
+- **With a key:** ordinary changes use the scopes you approved. An action that needs its own tap returns an approval link for that exact action.
 - **On the server machine:** root, or the account the server runs as, needs no passkey.
 
 ## From the server machine

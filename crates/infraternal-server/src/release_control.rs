@@ -148,6 +148,7 @@ impl LocalOperator {
     pub(crate) fn with_uid(pool: SqlitePool, uid: u32) -> Self {
         Self {
             gate: Gate {
+                admin_window: infraternal_plugin_api::AdminWindow::default(),
                 pool,
                 surface: Surface::Local,
                 caller: Caller::Local { uid },

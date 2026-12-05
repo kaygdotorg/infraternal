@@ -29,6 +29,12 @@ import type { ProductShell } from "./canvas/product";
 import type { TerminalClient } from "./terminal";
 import { predictiveEchoEnabled } from "./host-echo-signal";
 
+/** Scoped action links open a complete review document, including from an already open tab. */
+const ACTION_APPROVAL_LINK = /^#(?:action-approval|people-request)=([A-Za-z0-9_-]{43})$/;
+window.addEventListener("hashchange", () => {
+  if (ACTION_APPROVAL_LINK.test(location.hash)) location.reload();
+});
+
 declare global {
   interface Window {
     /** Per-key paint stage timestamps, exposed only on the explicit `?probe=1` measurement page. */
@@ -193,14 +199,17 @@ async function start(): Promise<void> {
     }
     return;
   }
-  if (location.hash.startsWith("#people-request=")) {
+  const actionLink = ACTION_APPROVAL_LINK.exec(location.hash);
+  if (actionLink?.[1]) {
+    const request = actionLink[1];
+    history.replaceState(history.state, "", location.pathname + location.search);
     try {
-      const { mountPeopleCommand } = await onDemand(() => import("./people-command.on-demand"));
+      const { mountActionApproval } = await onDemand(() => import("./people-command.on-demand"));
       await fontsReady;
       installTooltips();
       authLight();
       scheduleBackdrop();
-      await mountPeopleCommand(app, location.hash.slice(16));
+      await mountActionApproval(app, request);
     } catch (error: unknown) {
       renderAuthFailure(error);
     }

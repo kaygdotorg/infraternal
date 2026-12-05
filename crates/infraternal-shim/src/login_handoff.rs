@@ -133,6 +133,7 @@ pub(crate) fn adopt(
         program_status: crate::status_scanner::StatusScanner::default(),
         session_label: crate::process_label::LabelSampler::new(home.unwrap_or_default()),
         capability_reply: None,
+        resize_check: None,
     })
 }
 

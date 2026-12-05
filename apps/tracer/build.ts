@@ -103,7 +103,18 @@ const entryName = names.get("main.js")!;
 // The bundler's lists name the entry `main.js`; follow the rename so the chunk classes and the preload hints are about real files.
 /** The bundler's outputs with the entry under its hashed name. */
 const outputs = Object.fromEntries(Object.entries((build as unknown as { metafile: { outputs: Record<string, MetaOutput> } }).metafile.outputs).map(([path, out]) => [path.replace(/^\.\/main\.js$/, `./${entryName}`).replace(/^main\.js$/, entryName), out]));
-/** The transfer gate reads this list of first-screen and deferred chunks (D188). */
+/** When fast asks, identify only the two Inbox chunks in an external test receipt for J1791 (#765). */
+const hiddenWorkMap = process.env.TRACER_HIDDEN_WORK_MAP;
+if (hiddenWorkMap) {
+  const chunksFor = (source: string): string[] => Object.entries(outputs)
+    .filter(([, output]) => Object.keys(output.inputs ?? {}).some((path) => path.endsWith(source)))
+    .map(([path]) => path.split("/").at(-1)!);
+  await Bun.write(hiddenWorkMap, JSON.stringify({
+    devicesWaiting: chunksFor("/canvas/devices-waiting.on-demand.ts"),
+    accessLeft: chunksFor("/canvas/access-left.on-demand.ts"),
+  }));
+}
+/** The first screen and deferred assets, grouped for the transfer budget (D188). */
 const classes = classifyChunks(outputs);
 // Splitting the Paper texture can leave an empty Bun chunk with no importers.
 // Drop only unreachable empty files. The transfer gate still rejects any unclassified code.

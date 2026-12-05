@@ -185,15 +185,15 @@ pub fn parse_utun_payload(frame: &[u8], mtu: u16) -> io::Result<&[u8]> {
 /// What the receive path needs to answer queries to the mesh resolver address: the address
 /// and the current name snapshot, replaced as a whole on every accepted snapshot.
 #[cfg(feature = "mesh-dns")]
-pub type TunnelDns =
-    std::sync::Arc<std::sync::RwLock<Option<(std::net::Ipv6Addr, crate::dns::Records)>>>;
+pub type TunnelDns = Arc<std::sync::RwLock<Option<Arc<(std::net::Ipv6Addr, crate::dns::Records)>>>>;
 
 /// Answer `packet` when it is a query to the mesh resolver address (#146, J1027 F2).
 ///
 /// Returns whether the packet was consumed. The reply goes straight back into the utun, so
 /// the query never reaches the packet filter or a peer. A reply that cannot be written at
-/// once is dropped like any lost datagram; the system resolver asks again. Root mode, and
-/// user mode before the first DNS snapshot, consume nothing.
+/// once is dropped like any lost datagram; the system resolver asks again. Before the first
+/// DNS snapshot, this consumes nothing (both root mode and user mode publish their snapshot
+/// here once configured, #580).
 #[cfg(feature = "mesh-dns")]
 fn answer_resolver_query(rx: &mut UtunRx, packet: &[u8]) -> bool {
     if !crate::tunnel_dns::looks_like_resolver_query(packet) {
@@ -204,17 +204,72 @@ fn answer_resolver_query(rx: &mut UtunRx, packet: &[u8]) -> bool {
         .tunnel_dns
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((resolver, records)) = guard.as_ref() else {
-        return false;
+    let Some(snapshot) = guard.as_ref().cloned() else {
+        // Resolver packets never enter the peer path when a snapshot has retired.
+        return true;
     };
-    let Some(reply) = crate::tunnel_dns::answer(packet, *resolver, records, mtu) else {
+    let (resolver, records) = snapshot.as_ref();
+    let protected = crate::upstream_dns::protected_hosts();
+    let Some(action) = crate::tunnel_dns::plan_answer(packet, *resolver, records, mtu, &protected)
+    else {
         // A packet to the resolver address is never for a peer; drop it either way.
         return packet[24..40] == resolver.octets();
     };
-    drop(guard);
-    let mut frame = Vec::with_capacity(reply.len() + 4);
-    frame.extend_from_slice(&UTUN_AF_INET6.to_be_bytes());
-    frame.extend_from_slice(&reply);
-    let _ = nix::unistd::write(rx.fd.get_ref(), &frame);
+    match action {
+        crate::tunnel_dns::TunnelAnswer::Local(reply) => {
+            write_dns_packet(&rx.fd, &reply);
+        }
+        crate::tunnel_dns::TunnelAnswer::Forward(pending) => {
+            let Some(mut exchange) = crate::upstream_dns::Exchange::admit() else {
+                if let Some(reply) = crate::dns::servfail_response(&pending.query)
+                    .and_then(|dns| pending.build_reply(&dns))
+                {
+                    write_dns_packet(&rx.fd, &reply);
+                }
+                return true;
+            };
+            let generation = exchange.generation();
+            drop(guard);
+            let fd = Arc::downgrade(&rx.fd);
+            let published = Arc::downgrade(&rx.tunnel_dns);
+            let _ = std::thread::Builder::new()
+                .name("mesh-dns-forward".into())
+                .spawn(move || {
+                    let excluded = [
+                        std::net::IpAddr::V6(pending.resolver),
+                        std::net::IpAddr::V4(snapshot.1.local_address()),
+                    ];
+                    let Some(published) = published.upgrade() else {
+                        return;
+                    };
+                    let view = crate::upstream_dns::Snapshot::new(&published, &snapshot);
+                    let dns = exchange
+                        .forward(&pending.query, &excluded, &view)
+                        .or_else(|| crate::dns::servfail_response(&pending.query));
+                    let Some(packets) = dns.as_deref().and_then(|dns| pending.transport_reply(dns))
+                    else {
+                        return;
+                    };
+                    if let Some(fd) = fd.upgrade() {
+                        view.with_current(|| {
+                            generation.deliver(|| {
+                                for packet in packets {
+                                    write_dns_packet(&fd, &packet);
+                                }
+                            });
+                        });
+                    }
+                });
+        }
+    }
     true
+}
+
+/// Writes a single DNS packet to the nonblocking utun, with the address-family prefix.
+#[cfg(feature = "mesh-dns")]
+fn write_dns_packet(fd: &AsyncFd<OwnedFd>, packet: &[u8]) {
+    let mut frame = Vec::with_capacity(packet.len() + 4);
+    frame.extend_from_slice(&UTUN_AF_INET6.to_be_bytes());
+    frame.extend_from_slice(packet);
+    let _ = nix::unistd::write(fd.get_ref(), &frame);
 }

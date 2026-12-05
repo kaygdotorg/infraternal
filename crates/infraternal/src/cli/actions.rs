@@ -156,6 +156,7 @@ fn cli_plugin() -> PluginDefinition {
     {
         plugin.actions.extend(hosted_server_actions());
         plugin.actions.extend(people_commands());
+        plugin.actions.extend(admin_window_commands());
         plugin.actions.extend(key_commands());
     }
     #[cfg(all(feature = "remote", feature = "release"))]
@@ -268,13 +269,15 @@ fn mcp_action() -> ActionDefinition {
         "Offer infraternal's actions to an AI tool as an MCP server.",
         "Use this as the command an AI tool starts to manage a signed-in server.",
         [
-            "Sign in first: infraternal sign-in <server> --scope settings:write --scope mesh:write; leave out the scopes the tool should not have.",
+            "Sign in with the scopes your tools need. Server update status needs `settings:read`.",
             "Set the AI tool to start infraternal mcp as its MCP server over standard input and output. Add --server when this machine is signed in to more than one.",
             "Each tool is one action: the server's updates and the publish node assignment. The server checks the key and records every call.",
+            r#"For a read-only example, send one JSON object per line to `infraternal mcp`. Discover tools with `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`."#,
+            r#"Read update status with `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"release_update_status","arguments":{}}}`."#,
             "Inside its approved scopes a key needs no passkey tap; a missing scope is named in the tool's answer.",
         ],
         JsonSchema::empty_object(),
-        JsonSchema::command_result(),
+        crate::mcp::output_schema(),
         ActionContract::new(
             ActionTarget::Global,
             ActionEffect::Write,
@@ -389,7 +392,7 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
                     (
                         "yes".to_owned(),
                         JsonSchema::boolean(
-                            "Remove after showing the dry run, without asking. For scripts that already reviewed it.",
+                            "Skip the terminal confirmation after the dry run. Passkey approval is still required.",
                         ),
                     ),
                 ],
@@ -697,56 +700,63 @@ fn key_commands() -> [ActionDefinition; 2] {
 /// Describe commands that ask the browser to approve a People change.
 #[cfg(all(feature = "remote", feature = "plugin-server"))]
 fn people_commands() -> Vec<ActionDefinition> {
+    infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS
+        .into_iter()
+        .map(|(command, definition)| {
+            let mut fields = vec![(
+                "username".to_owned(),
+                JsonSchema::string("The person's username."),
+            )];
+            let mut positionals = vec!["username"];
+            if command == "role" {
+                fields.push((
+                    "role".to_owned(),
+                    JsonSchema::string("The new role: admin or member."),
+                ));
+                positionals.push("role");
+            }
+            if command == "invite" {
+                fields.push((
+                    "admin".to_owned(),
+                    JsonSchema::boolean("Invite as an Admin."),
+                ));
+            }
+            let required: Vec<_> = positionals.iter().map(|name| (*name).to_owned()).collect();
+            hosted_action(
+                definition,
+                &["people", command],
+                JsonSchema::object(fields, required),
+            )
+            .with_cli_positionals(positionals)
+        })
+        .collect()
+}
+
+/// Read the browser admin window or show the link that approves a change through the owner's signed-in server.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
+fn admin_window_commands() -> [ActionDefinition; 2] {
+    let scope = Some(infraternal_sign_in::ADMIN_WINDOW_SCOPE);
+    let read = infraternal_plugin_api::ADMIN_WINDOW_READ.with_api_access(scope, false);
+    let set = infraternal_plugin_api::ADMIN_WINDOW_UPDATE.with_api_access(scope, true);
     [
-        ("invite", "people.invite.request", "Invite one person."),
-        ("role", "people.role.request", "Change a person's role."),
-        ("cancel", "people.cancel.request", "Cancel an open invite."),
-        ("remove", "people.remove.request", "Remove one person."),
-    ]
-    .into_iter()
-    .map(|(command, id, summary)| {
-        let mut definition = infraternal_plugin_api::CORE_API_ACTIONS[2];
-        definition.id = id;
-        definition.summary = summary;
-        definition.instructions = &["Open the approval link and confirm with your passkey."];
-        definition.api_scope = Some("people:write");
-        definition.fresh_passkey = true;
-        definition.effect = if command == "remove" {
-            // The browser shows the exact removal before any passkey tap.
-            definition.dry_run = infraternal_plugin_api::DryRun::Required;
-            infraternal_plugin_api::Effect::Destructive
-        } else {
-            infraternal_plugin_api::Effect::Write
-        };
-        definition.input = infraternal_plugin_api::SchemaRef("people.request");
-        definition.output = infraternal_plugin_api::SchemaRef("people.receipt");
-        let mut fields = vec![(
-            "username".to_owned(),
-            JsonSchema::string("The person's username."),
-        )];
-        let mut positionals = vec!["username"];
-        if command == "role" {
-            fields.push((
-                "role".to_owned(),
-                JsonSchema::string("The new role: admin or member."),
-            ));
-            positionals.push("role");
-        }
-        if command == "invite" {
-            fields.push((
-                "admin".to_owned(),
-                JsonSchema::boolean("Invite as an Admin."),
-            ));
-        }
-        let required: Vec<_> = positionals.iter().map(|name| (*name).to_owned()).collect();
         hosted_action(
-            definition,
-            &["people", command],
-            JsonSchema::object(fields, required),
+            read,
+            &["security", "admin-window"],
+            JsonSchema::empty_object(),
+        ),
+        hosted_action(
+            set,
+            &["security", "admin-window", "set"],
+            JsonSchema::object(
+                [(
+                    "minutes".to_owned(),
+                    JsonSchema::integer("Whole minutes from 5 to 1440."),
+                )],
+                vec!["minutes".to_owned()],
+            ),
         )
-        .with_cli_positionals(positionals)
-    })
-    .collect()
+        .with_cli_positionals(["minutes"]),
+    ]
 }
 
 /// Carry the original action metadata into the CLI tree; only syntax and transport are adapted.
@@ -1042,6 +1052,7 @@ fn up_system_action() -> ActionDefinition {
     .hidden()
 }
 
+/// Register skill discovery and the optional command path whose instructions it prints.
 fn skill_action() -> ActionDefinition {
     ActionDefinition::new(
         ["skill"],
@@ -1062,6 +1073,7 @@ fn skill_action() -> ActionDefinition {
         ),
     )
     .with_cli_handler(CliHandler::Skill)
+    .with_cli_positionals(["command"])
     .with_example("skill status", "Print the generated skill for status.")
 }
 

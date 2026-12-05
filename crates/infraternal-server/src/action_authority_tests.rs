@@ -71,6 +71,7 @@ async fn session(pool: &SqlitePool, person: &str, hash: &str, age: i64) -> Gate 
         .await
         .unwrap();
     Gate {
+        admin_window: infraternal_plugin_api::AdminWindow::default(),
         pool: pool.clone(),
         surface: Surface::Web,
         caller: Caller::Session {
@@ -98,6 +99,7 @@ async fn key(
         .await
         .unwrap();
     Gate {
+        admin_window: infraternal_plugin_api::AdminWindow::default(),
         pool: pool.clone(),
         surface: Surface::Cli,
         caller: Caller::Key {
@@ -112,6 +114,7 @@ async fn key(
 /// The local operator with kernel uid `uid`.
 fn local(pool: &SqlitePool, uid: u32) -> Gate {
     Gate {
+        admin_window: infraternal_plugin_api::AdminWindow::default(),
         pool: pool.clone(),
         surface: Surface::Local,
         caller: Caller::Local { uid },
@@ -166,14 +169,26 @@ async fn only_the_local_operator_passes_without_a_grant_or_a_tap() {
     );
 }
 
-/// D333 for the browser: a read needs a live session, a change needs the 15-minute window, a
+/// D333 for the browser: a read needs a live session, a change needs the configured admin window, a
 /// tap-each-time change is never covered by it, and a member holds no server grant.
 #[tokio::test]
 async fn a_browser_needs_the_grant_and_for_a_change_the_admin_window() {
     let (pool, _) = fixture().await;
     let fresh = session(&pool, "owner", "fresh", 0).await;
-    let edge = session(&pool, "owner", "edge", ADMIN_WINDOW_SECONDS - 5).await;
-    let stale = session(&pool, "owner", "stale", ADMIN_WINDOW_SECONDS + 1).await;
+    let edge = session(
+        &pool,
+        "owner",
+        "edge",
+        infraternal_plugin_api::AdminWindow::default().seconds() - 5,
+    )
+    .await;
+    let stale = session(
+        &pool,
+        "owner",
+        "stale",
+        infraternal_plugin_api::AdminWindow::default().seconds() + 1,
+    )
+    .await;
     let member = session(&pool, "member", "member", 0).await;
     assert!(admit(&fresh, CHANGE).await.is_ok());
     assert!(admit(&edge, CHANGE).await.is_ok());
@@ -768,4 +783,23 @@ async fn the_log_names_who_acted_and_on_what_before_and_after_a_change() {
             assert!(line.contains(part), "{part}: {line}");
         }
     }
+}
+
+/// One admission sees a shorter policy under the final SQL writer as well as on the next call.
+#[tokio::test]
+async fn governed_release_admission_reads_the_live_window_again_at_the_write() {
+    let (pool, auth) = fixture().await;
+    let mut gate = session(&pool, "owner", "release", 1200).await;
+    gate.admin_window = auth.admin_window.clone();
+    let admission = admit(&gate, CHANGE).await.unwrap();
+    auth.admin_window.publish_minutes(5);
+    let mut writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let refused = Refusal::Challenge(Challenge::RENEW_ADMIN_WINDOW);
+    assert_eq!(
+        admission.check(&mut writer, &ServerAdmin).await,
+        Err(refused)
+    );
+    writer.rollback().await.unwrap();
+    assert_eq!(admission.recheck(&ServerAdmin).await, Err(refused));
+    assert_eq!(admit(&gate, CHANGE).await.err(), Some(refused));
 }

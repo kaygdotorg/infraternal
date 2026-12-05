@@ -4,7 +4,8 @@
 //! Restarting invalidates pending ceremonies, never credentials. SQLite transactions serialize
 //! owner creation, recovery replacement, passkey limits and capability redemption.
 
-mod account_events;
+/// Coalescing notifications scoped to an authenticated account.
+pub(crate) mod account_events;
 pub(crate) use account_events::AccountSubscription;
 mod action_tap;
 mod binding;
@@ -35,6 +36,10 @@ mod people_ca;
 /// Passkey approval and receipt delivery for CLI People requests.
 #[cfg(feature = "remote")]
 mod people_command;
+#[cfg(feature = "remote")]
+pub(crate) use people_command::{
+    ApprovalDelivery, ApprovedHostRemoval, HostRemoveActor, HostRemoveIntent,
+};
 /// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
@@ -60,10 +65,15 @@ pub(crate) use crypto::{hash, session_incarnation};
 #[cfg(feature = "remote")]
 pub(crate) use http::cookie as session_cookie_from_headers;
 pub use sessions::Session;
+#[cfg(feature = "secrets")]
+pub(crate) use sessions::require_live_session_rusqlite;
 use sessions::{insert_session, require_live_session_tx};
 pub use wraps::Wrap;
 use wraps::put_wrap;
 mod migration_compat;
+/// Runs the server's legacy history normalization on an isolated comparison copy.
+#[doc(hidden)]
+pub use migration_compat::normalize_production_index;
 #[cfg(test)]
 mod migration_compat_tests;
 #[cfg(test)]
@@ -93,6 +103,26 @@ pub(crate) use http::runtime_router;
 const DAY: i64 = 86_400;
 const SESSION: i64 = 30 * DAY;
 const CEREMONY: i64 = 300;
+
+/// A verified passkey bound to one reviewed root promotion attempt.
+#[cfg(all(feature = "ssh", feature = "remote"))]
+pub(crate) struct PromotionApproval {
+    attempt: Uuid,
+    passkey: VerifiedPasskey,
+}
+
+#[cfg(all(feature = "ssh", feature = "remote"))]
+impl PromotionApproval {
+    /// The attempt this one-use ceremony approved.
+    pub(crate) const fn attempt(&self) -> Uuid {
+        self.attempt
+    }
+
+    /// Credential evidence the writer checks under the SQLite writer lock.
+    pub(crate) const fn passkey(&self) -> &VerifiedPasskey {
+        &self.passkey
+    }
+}
 
 /// Fresh real passkey verification without a browser session or implied role.
 /// Construction stays inside the verifier; identifiers alone cannot forge it.
@@ -130,7 +160,7 @@ impl VerifiedPasskey {
 pub enum Error {
     #[error("authorization failed")]
     Denied,
-    /// The caller is a signed-in account, but its 15-minute admin window (D333) has closed.
+    /// The caller is a signed-in account, but its admin window (D333) has closed.
     /// Every route that needs the window answers this the same way: HTTP 428, so the page can
     /// offer the quick passkey renewal (#498, #563). It is not an authorization failure.
     #[error("confirm with your passkey again")]
@@ -170,6 +200,9 @@ pub enum Error {
     Database(#[from] infraternal_db::Error),
     #[error("migration failed")]
     Migration(#[from] sqlx::migrate::MigrateError),
+    /// A migration on the D379 writer failed during startup.
+    #[error("migration failed")]
+    DatabaseMigration(#[source] infraternal_db::Error),
     /// The database file was named by a relative path (see
     /// `open_session_database`). Start the server with an absolute `--data`.
     #[error("the database path must be absolute")]
@@ -261,14 +294,25 @@ pub struct Auth {
     webauthn: Arc<Webauthn>,
     origin: String,
     system_service: bool,
+    /// Shared with socket plugins and SQL writers. Ordinary checks do one atomic load.
+    pub(crate) admin_window: infraternal_plugin_api::AdminWindow,
+    /// Serializes durable admin-window writes and publication to the shared cache.
+    admin_window_update: Arc<tokio::sync::Mutex<()>>,
     pending: Arc<Mutex<Pending>>,
     ingress: Arc<Mutex<http::Ingress>>,
     device_sources: Arc<Mutex<devices::PendingSources>>,
     approval_ceremonies: Arc<Mutex<devices::ApprovalCeremonies>>,
+    /// Requests from action adapters share the device approval ceremonies.
+    #[cfg(feature = "remote")]
+    action_approvals: people_command::PeopleCommands,
     /// Approval commits wake only waiters that hold the matching poll capability.
     join_approval_changes: Arc<account_events::AccountEvents>,
     /// Cap long requests even when clients reuse a valid capability.
     join_approval_waiters: Arc<tokio::sync::Semaphore>,
+    /// Pending device approvals visible to the owner and administrators.
+    pub(crate) waiting_devices_events: crate::inbox_events::InboxEvents,
+    /// Access reports visible to the owner. The remote store shares this source.
+    pub(crate) access_reports_events: crate::inbox_events::InboxEvents,
     recovery_changes: Arc<account_events::AccountEvents>,
     recovery_clock: Arc<recovery::Clock>,
     revocations: Arc<account_events::AccountEvents>,
@@ -311,6 +355,31 @@ pub struct Auth {
 // any invalid/expired capability returns Denied; database failures return Storage.
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
+    /// Record the immutable host removal after the event route authorizes the requester.
+    #[cfg(feature = "remote")]
+    pub(crate) async fn request_managed_host_removal(
+        &self,
+        identity: String,
+        person: String,
+        device: String,
+        intent: HostRemoveIntent,
+        surface: infraternal_plugin_api::authority::Surface,
+        address: Option<std::net::IpAddr>,
+        now: i64,
+    ) -> Result<ApprovalDelivery> {
+        self.action_approvals
+            .issue_host_remove(
+                self,
+                identity,
+                person,
+                device,
+                intent,
+                people_command::ApprovalSource { address, surface },
+                now,
+            )
+            .await
+    }
+
     /// Let sibling server adapters share the pool used by auth transactions.
     #[must_use]
     pub(crate) fn pool(&self) -> &SqlitePool {
@@ -368,9 +437,17 @@ impl Auth {
             .build()
             .map_err(|_| Error::Invalid)?;
         migration_compat::normalize_production_index(&pool).await?;
-        migration_compat::MIGRATIONS.run(&pool).await?;
-        // After the migrations, so the pool opens a file whose schema is current.
         let db = open_session_database(&pool).await?;
+        if let Some(db) = &db {
+            if let Err(error) = db.migrate(migration_compat::RUNNER_MIGRATIONS).await {
+                db.close().await;
+                return Err(Error::DatabaseMigration(error));
+            }
+        } else {
+            // SQLx fixtures without an on-disk WAL keep their existing connection and runner.
+            migration_compat::MIGRATIONS.run(&pool).await?;
+        }
+        let admin_window = security_settings::load_admin_window(&pool).await?;
         let recovery_clock = Arc::new(recovery::Clock::load(&pool).await?);
         recovery_clock.start_checkpointing(pool.clone());
         #[cfg(test)]
@@ -385,12 +462,18 @@ impl Auth {
             webauthn: Arc::new(webauthn),
             origin: url.origin().ascii_serialization(),
             system_service: false,
+            admin_window,
+            admin_window_update: Arc::default(),
             pending: Arc::default(),
             ingress: Arc::default(),
             device_sources: Arc::default(),
             approval_ceremonies: Arc::default(),
+            #[cfg(feature = "remote")]
+            action_approvals: people_command::PeopleCommands::default(),
             join_approval_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
+            waiting_devices_events: crate::inbox_events::InboxEvents::default(),
+            access_reports_events: crate::inbox_events::InboxEvents::default(),
             recovery_changes: Arc::default(),
             recovery_clock,
             revocations: Arc::default(),
@@ -488,8 +571,9 @@ const SQLX_IN_MEMORY: &str = "file:sqlx-in-memory-";
 /// or `None` when `pool` is not a database file on disk (#473, slice 2).
 ///
 /// The port moves call sites one slice at a time, so both drivers share the
-/// file for a while. sqlx still owns the schema: its migrations ran before
-/// this is called, and the pool only opens the existing file
+/// file for a while. The legacy pool has already opened the file and retagged
+/// the historical index if needed. The D379 writer applies pending migrations
+/// before the server begins to serve. This function opens the existing file
 /// (`create_if_missing: false`). The pool gets two readers, not the default
 /// seven, because only the session reads use them so far; the eight sqlx
 /// connections still serve everything else, and each reader costs a thread

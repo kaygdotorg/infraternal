@@ -2,6 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
 use crate::test_caller::{EndedMeanwhile, Operator, Recorder};
+use infraternal_db::{Database, Error as DatabaseError, Options};
+use infraternal_test_support::SocketTempDir;
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct Lookup(AtomicUsize);
 impl ReleaseLookup for Lookup {
@@ -52,13 +54,14 @@ async fn the_release_worker_can_serve_status_and_cancel_a_pending_mac_lookup() {
     use infraternal_plugin_api::{Plugin, ReplySender};
     use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
     use std::time::Duration;
-    let (service, _) = fixture().await;
-    sqlx::query("INSERT INTO users(id,owner) VALUES('owner',1)")
-        .execute(&service.pool)
-        .await
-        .unwrap();
+    let (service, _, _folder, pool) = fixture().await;
+    write_sql(&pool, "INSERT INTO users(id,owner) VALUES('owner',1)").await;
     let lookup = Arc::new(HeldMacLookup::default());
-    let plugin = crate::ReleasePlugin(ReleaseService::new(service.pool, lookup.clone()));
+    let plugin = crate::ReleasePlugin(ReleaseService::new(
+        service.pool,
+        service.storage,
+        lookup.clone(),
+    ));
     let (input, requests) = tokio::sync::mpsc::channel(4);
     let (replies, mut output) = tokio::sync::mpsc::channel(4);
     let registry = Arc::new(std::array::from_fn(|_| {
@@ -141,9 +144,9 @@ async fn the_release_worker_can_serve_status_and_cancel_a_pending_mac_lookup() {
 /// An answer from the old channel cannot reach the install card after a channel change.
 #[tokio::test]
 async fn changing_channel_invalidates_the_mac_lookup() {
-    let (service, _) = fixture().await;
+    let (service, _, _folder, _) = fixture().await;
     let lookup = Arc::new(HeldMacLookup::default());
-    let service = ReleaseService::new(service.pool, lookup.clone());
+    let service = ReleaseService::new(service.pool, service.storage, lookup.clone());
     let (result, ()) = tokio::join!(
         service.call(LATEST.id, br#"{"platform":"macos"}"#, Some(&Operator)),
         async {
@@ -163,19 +166,45 @@ async fn changing_channel_invalidates_the_mac_lookup() {
 }
 
 /// Open the minimal database used by these release settings tests.
-async fn fixture() -> (ReleaseService, Arc<Lookup>) {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
+async fn fixture() -> (ReleaseService, Arc<Lookup>, SocketTempDir, Database) {
+    let folder = SocketTempDir::new("release.sqlite").unwrap();
+    let path = folder.join("release.sqlite");
+    let pool = Database::open(
+        &path,
+        Options {
+            readers: 1,
+            ..Options::default()
+        },
+    )
+    .await
+    .unwrap();
+    write_sql(&pool, "CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER,admin INTEGER NOT NULL DEFAULT 0); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER);").await;
+    let authority_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path))
         .await
         .unwrap();
-    sqlx::raw_sql("CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER,admin INTEGER NOT NULL DEFAULT 0); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER);").execute(&pool).await.unwrap();
     let lookup = Arc::new(Lookup(AtomicUsize::new(0)));
-    (ReleaseService::new(pool, lookup.clone()), lookup)
+    (
+        ReleaseService::new(authority_pool, Arc::new(pool.clone()), lookup.clone()),
+        lookup,
+        folder,
+        pool,
+    )
 }
+
+/// Seed or change test data using the same writer as release settings.
+async fn write_sql(pool: &Database, sql: &'static str) {
+    pool.write(move |tx| -> Result<_, DatabaseError> {
+        tx.execute_batch(sql)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+/// Stable is the default. Switching to edge requires explicit consent.
 #[tokio::test]
 async fn default_stable_refuses_silent_edge_and_persists_explicit_opt_in() {
-    let (service, lookup) = fixture().await;
+    let (service, lookup, _folder, _) = fixture().await;
     assert_eq!(
         service.call(CHANNEL_GET.id, b"{}", None).await.unwrap()["channel"],
         "stable"
@@ -204,7 +233,11 @@ async fn default_stable_refuses_silent_edge_and_persists_explicit_opt_in() {
             .unwrap()["channel"],
         "edge"
     );
-    let restarted = ReleaseService::new(service.pool.clone(), lookup.clone());
+    let restarted = ReleaseService::new(
+        service.pool.clone(),
+        service.storage.clone(),
+        lookup.clone(),
+    );
     assert_eq!(
         restarted.call(LATEST.id, b"{}", None).await.unwrap()["channel"],
         "edge"
@@ -221,13 +254,12 @@ async fn default_stable_refuses_silent_edge_and_persists_explicit_opt_in() {
 /// A disabled release plugin refuses settings actions and starts no release lookup.
 #[tokio::test]
 async fn disabled_feature_starts_no_lookup_and_rejects_settings() {
-    let (service, lookup) = fixture().await;
-    sqlx::query(
+    let (service, lookup, _folder, pool) = fixture().await;
+    write_sql(
+        &pool,
         "INSERT INTO plugin_settings VALUES('server','release',0,'{\"channel\":\"stable\"}')",
     )
-    .execute(&service.pool)
-    .await
-    .unwrap();
+    .await;
     for (action, input) in [
         (LATEST.id, b"{}".as_slice()),
         (CHANNEL_GET.id, b"{}"),
@@ -244,7 +276,7 @@ async fn disabled_feature_starts_no_lookup_and_rejects_settings() {
 /// An installer lookup is distinct from a check for any signed server release.
 #[tokio::test]
 async fn latest_mac_lookup_does_not_accept_the_ordinary_latest_answer() {
-    let (service, lookup) = fixture().await;
+    let (service, lookup, _folder, _) = fixture().await;
     assert_eq!(
         service
             .call(LATEST.id, br#"{"platform":"macos"}"#, Some(&Operator))
@@ -253,7 +285,10 @@ async fn latest_mac_lookup_does_not_accept_the_ordinary_latest_answer() {
     );
     assert_eq!(lookup.0.load(Ordering::Relaxed), 0);
 }
-struct Host;
+/// A fixture browser with the same live policy handle as a production socket.
+#[derive(Default)]
+struct Host(infraternal_plugin_api::AdminWindow);
+
 impl SocketHost for Host {
     fn user_id(&self) -> &'static str {
         "owner"
@@ -270,6 +305,10 @@ impl SocketHost for Host {
     fn fresh(&self, _now: i64) -> Operation<'_, bool> {
         Box::pin(async { true })
     }
+    /// Let the channel writer read the current policy inside its transaction.
+    fn admin_window(&self) -> infraternal_plugin_api::AdminWindow {
+        self.0.clone()
+    }
     fn live(&self) -> Operation<'_, bool> {
         Box::pin(async { true })
     }
@@ -280,40 +319,38 @@ impl SocketHost for Host {
 #[tokio::test]
 /// Require administrator authority and a current passkey window.
 async fn api_setting_requires_owner_and_current_fresh_session() {
-    let (service, _lookup) = fixture().await;
+    let (service, _lookup, _folder, pool) = fixture().await;
+    let host = Host::default();
     let input = br#"{"channel":"edge","confirmed":true}"#;
     assert_eq!(
-        service.call(CHANNEL_SET.id, input, Some(&Host)).await,
+        service.call(CHANNEL_SET.id, input, Some(&host)).await,
         Err("not permitted")
     );
-    sqlx::query("INSERT INTO users(id,owner) VALUES('owner',1)")
-        .execute(&service.pool)
-        .await
-        .unwrap();
+    write_sql(&pool, "INSERT INTO users(id,owner) VALUES('owner',1)").await;
     assert_eq!(
-        service.call(CHANNEL_SET.id, input, Some(&Host)).await,
+        service.call(CHANNEL_SET.id, input, Some(&host)).await,
         Err("not permitted")
     );
-    sqlx::query(
-        "INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch())",
+    write_sql(
+        &pool,
+        "INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch()-600)",
     )
-    .execute(&service.pool)
-    .await
-    .unwrap();
+    .await;
     assert!(
         service
-            .call(CHANNEL_SET.id, input, Some(&Host))
+            .call(CHANNEL_SET.id, input, Some(&host))
             .await
             .is_ok()
     );
-    sqlx::query("UPDATE users SET owner=0")
-        .execute(&service.pool)
-        .await
-        .unwrap();
+    host.0.publish_minutes(5);
+    let stable = br#"{"channel":"stable"}"#;
     assert_eq!(
-        service
-            .call(CHANNEL_SET.id, br#"{"channel":"stable"}"#, Some(&Host))
-            .await,
+        service.call(CHANNEL_SET.id, stable, Some(&host)).await,
+        Err(infraternal_plugin_api::CONFIRM_AGAIN)
+    );
+    write_sql(&pool, "UPDATE users SET owner=0").await;
+    assert_eq!(
+        service.call(CHANNEL_SET.id, stable, Some(&host)).await,
         Err("not permitted")
     );
     assert_eq!(
@@ -321,9 +358,10 @@ async fn api_setting_requires_owner_and_current_fresh_session() {
         "edge"
     );
 }
+/// Malformed JSON input leaves the release settings untouched.
 #[tokio::test]
 async fn object_input_rejects_duplicates_unknown_fields_and_alternate_representations() {
-    let (service, _) = fixture().await;
+    let (service, _, _folder, _) = fixture().await;
     for input in [
         br#"{"channel":"stable","channel":"edge","confirmed":true}"#.as_slice(),
         br#"{"channel":"edge","confirmed":false,"confirmed":true}"#,
@@ -343,10 +381,11 @@ async fn object_input_rejects_duplicates_unknown_fields_and_alternate_representa
     crate::descriptor::DESCRIPTOR.validate().unwrap();
 }
 
+/// Measures single-call and concurrent channel reads on the same fixture.
 #[tokio::test]
 #[ignore = "run alone under CPUWeight=10000; measures SQLite action overhead, not terminal or full authenticated socket latency"]
 async fn channel_reads_at_fifty_concurrent_callers() {
-    let (service, _) = fixture().await;
+    let (service, _, _folder, _) = fixture().await;
     let mut times = Vec::with_capacity(50);
     for _ in 0..50 {
         let started = std::time::Instant::now();
@@ -382,13 +421,14 @@ async fn channel_reads_at_fifty_concurrent_callers() {
 /// implement admission, reaches none of them (#686).
 #[tokio::test]
 async fn update_actions_run_only_for_an_admitted_caller() {
-    let (service, _) = fixture().await;
+    let (service, _, _folder, _) = fixture().await;
     sqlx::query("INSERT INTO users(id,owner) VALUES('owner',1)")
         .execute(&service.pool)
         .await
         .unwrap();
+    let host = Host::default();
     for definition in UPDATE_ACTIONS {
-        for host in [None, Some(&Host as &dyn SocketHost)] {
+        for host in [None, Some(&host as &dyn SocketHost)] {
             assert_eq!(
                 service.call(definition.id, b"{}", host).await,
                 Err("not permitted"),
@@ -402,15 +442,14 @@ async fn update_actions_run_only_for_an_admitted_caller() {
 #[tokio::test]
 /// Roll back when the setting write also invalidates authority.
 async fn authority_is_rechecked_after_the_setting_write_before_commit() {
-    let (service, _) = fixture().await;
-    sqlx::raw_sql("INSERT INTO users(id,owner) VALUES('owner',1); INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch()); CREATE TRIGGER release_write_retires_freshness AFTER INSERT ON plugin_settings BEGIN UPDATE sessions SET fresh=0; END;")
-        .execute(&service.pool).await.unwrap();
+    let (service, _, _folder, pool) = fixture().await;
+    write_sql(&pool, "INSERT INTO users(id,owner) VALUES('owner',1); INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch()); CREATE TRIGGER release_write_retires_freshness AFTER INSERT ON plugin_settings BEGIN UPDATE sessions SET fresh=0; END;").await;
     assert_eq!(
         service
             .call(
                 CHANNEL_SET.id,
                 br#"{"channel":"edge","confirmed":true}"#,
-                Some(&Host)
+                Some(&Host::default())
             )
             .await,
         Err(infraternal_plugin_api::CONFIRM_AGAIN)
@@ -437,8 +476,8 @@ impl ReleaseLookup for Updating {
 /// host-level reason from the server is kept as it is.
 #[tokio::test]
 async fn update_status_names_why_updates_are_off() {
-    let (base, _) = fixture().await;
-    let service = ReleaseService::new(base.pool.clone(), Arc::new(Updating));
+    let (base, _, _folder, pool) = fixture().await;
+    let service = ReleaseService::new(base.pool.clone(), base.storage.clone(), Arc::new(Updating));
     let shown = service
         .call(UPDATE_STATUS.id, b"{}", Some(&Operator))
         .await
@@ -448,22 +487,18 @@ async fn update_status_names_why_updates_are_off() {
         (&json!("auto"), &json!("stable"))
     );
     assert!(shown["reason"].is_null());
-    sqlx::query(
+    write_sql(
+        &pool,
         "INSERT INTO plugin_settings VALUES('server','release',1,'{\"channel\":\"beta\"}')",
     )
-    .execute(&base.pool)
-    .await
-    .unwrap();
+    .await;
     let shown = service
         .call(UPDATE_STATUS.id, b"{}", Some(&Operator))
         .await
         .unwrap();
     assert_eq!(shown["mode"], "off");
     assert_eq!(shown["reason"], NO_CHANNEL);
-    sqlx::query("UPDATE plugin_settings SET enabled=0")
-        .execute(&base.pool)
-        .await
-        .unwrap();
+    write_sql(&pool, "UPDATE plugin_settings SET enabled=0").await;
     let shown = service
         .call(UPDATE_STATUS.id, b"{}", Some(&Operator))
         .await
@@ -482,7 +517,7 @@ async fn update_status_names_why_updates_are_off() {
         Arc::new(NoEngine),
     )
     .with_updates(Err(crate::update::OFF_NOT_ROOT));
-    let host_off = ReleaseService::new(base.pool.clone(), Arc::new(lookup));
+    let host_off = ReleaseService::new(base.pool.clone(), base.storage.clone(), Arc::new(lookup));
     let shown = host_off
         .call(UPDATE_STATUS.id, b"{}", Some(&Operator))
         .await
@@ -511,7 +546,7 @@ impl crate::latest::ReleaseEngine for NoEngine {
 /// before any lookup starts, a refused caller starts none, and a call without a caller is refused.
 #[tokio::test]
 async fn the_mac_check_is_admitted_by_the_authority_check_before_it_starts() {
-    let (service, lookup) = fixture().await;
+    let (service, lookup, _folder, _) = fixture().await;
     // Under the older owner test this caller would pass; only the authority check refuses it.
     sqlx::query("INSERT INTO users(id,owner) VALUES('owner',1)")
         .execute(&service.pool)
@@ -552,9 +587,13 @@ async fn a_refused_cancel_leaves_the_mac_check_running() {
     use infraternal_plugin_api::{Plugin, ReplySender};
     use infraternal_protocol::{Frame, decode_muxed_frame, encode_muxed_frame_into};
     use std::time::Duration;
-    let (service, _) = fixture().await;
+    let (service, _, _folder, _) = fixture().await;
     let lookup = Arc::new(HeldMacLookup::default());
-    let plugin = crate::ReleasePlugin(ReleaseService::new(service.pool, lookup.clone()));
+    let plugin = crate::ReleasePlugin(ReleaseService::new(
+        service.pool,
+        service.storage,
+        lookup.clone(),
+    ));
     let host = Arc::new(Recorder {
         refuse: vec![crate::descriptor::LATEST_CANCEL.id],
         ..Recorder::default()
@@ -630,7 +669,7 @@ async fn a_refused_cancel_leaves_the_mac_check_running() {
 /// refusal there leaves the saved value.
 #[tokio::test]
 async fn a_refusal_at_the_commit_leaves_the_quiet_window() {
-    let (service, _) = fixture().await;
+    let (service, _, _folder, _) = fixture().await;
     assert_eq!(
         service
             .call(
@@ -642,7 +681,7 @@ async fn a_refusal_at_the_commit_leaves_the_quiet_window() {
         Err("not permitted")
     );
     assert_eq!(
-        quiet_minutes(&service.pool, None).await,
+        quiet_minutes(service.storage.as_ref(), None).await,
         DEFAULT_QUIET_MINUTES
     );
 }

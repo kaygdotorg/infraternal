@@ -4,9 +4,12 @@ use super::*;
 
 /// A held SQLite writer cannot preserve expired authority for a destructive edit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn review_mesh_delete_refused_when_freshness_expires_during_writer_wait() {
-    refused_when_freshness_expires_during_writer_wait("mesh.node.delete", br#"{"node_id":1}"#)
-        .await;
+async fn review_mesh_tag_delete_refused_when_freshness_expires_during_writer_wait() {
+    refused_when_freshness_expires_during_writer_wait(
+        "mesh.tag.delete",
+        br#"{"name":"protected"}"#,
+    )
+    .await;
 }
 
 /// Neither can it for a new network access rule (#733).
@@ -30,7 +33,7 @@ async fn login_rule_add_refused_when_freshness_expires_during_writer_wait() {
     .await;
 }
 
-/// Send `action` while another writer holds the database, let the 15-minute window close during
+/// Send `action` while another writer holds the database, let the admin window close during
 /// the wait, and require a refusal that leaves no node, revision, rule or audit change.
 async fn refused_when_freshness_expires_during_writer_wait(action: &str, input_json: &[u8]) {
     let _guard = SERIAL.lock().await;
@@ -62,6 +65,10 @@ async fn refused_when_freshness_expires_during_writer_wait(action: &str, input_j
         .execute(&f.auth.pool)
         .await
         .unwrap();
+    sqlx::query("INSERT INTO mesh_tags(name,created_at) VALUES ('protected',1)")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
     let cookie = format!("__Host-infraternal={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
         .await
@@ -80,7 +87,7 @@ async fn refused_when_freshness_expires_during_writer_wait(action: &str, input_j
     read_welcome(&mut socket).await;
     let now = crate::websocket::now_seconds().unwrap();
     // Two seconds before the browser's admin window (D333) closes.
-    let age = infraternal_plugin_api::ADMIN_WINDOW_SECONDS - 2;
+    let age = f.auth.admin_window.seconds() - 2;
     sqlx::query("UPDATE sessions SET fresh=?,expires=?")
         .bind(now - age)
         .bind(now + 30 * 86400)
@@ -122,6 +129,11 @@ async fn refused_when_freshness_expires_during_writer_wait(action: &str, input_j
         .fetch_one(&f.auth.pool)
         .await
         .unwrap();
+    let protected_tag: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mesh_tags WHERE name='protected')")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
     let revision: i64 = sqlx::query_scalar("SELECT revision FROM mesh_state")
         .fetch_one(&f.auth.pool)
         .await
@@ -153,5 +165,6 @@ async fn refused_when_freshness_expires_during_writer_wait(action: &str, input_j
         serde_json::from_slice::<Value>(json).unwrap()["error"],
         "confirm with your passkey again"
     );
+    assert!(protected_tag, "the protected tag remains after refusal");
     assert_eq!((remaining, revision, audits, rules), (2, 0, 0, 0));
 }

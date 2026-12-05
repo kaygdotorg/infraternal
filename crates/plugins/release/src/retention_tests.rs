@@ -374,6 +374,7 @@ fn commit_prunes_both_release_directories_after_health_check() {
         started: 1_700_000_000,
         reason: None,
         undo_attempts: 0,
+        forward_audit: None,
         sessions: Vec::new(),
     };
     let pending_path = updates.join(PENDING);

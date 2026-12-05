@@ -151,6 +151,7 @@ export const DEVICE_APPROVAL_SCOPES = new Set([
   "mesh:read",
   "mesh:write",
   "secrets:proxy",
+  "security:admin-window",
 ]);
 
 /**
@@ -321,21 +322,27 @@ export async function checkSetupToken(token: string): Promise<void> {
 }
 
 /** How long an API key may go unused before it stops working, in days. Owner only: anyone else gets `undefined`. */
-export async function readKeyLifetime(): Promise<number | undefined> {
+export function readKeyLifetime(): Promise<number | undefined> {
+  return readSecuritySetting("api_key_lifetime_days");
+}
+
+/** Read the live owner setting for the Settings source. */
+export function readAdminWindow(): Promise<number | undefined> {
+  return readSecuritySetting("admin_window_minutes");
+}
+
+/** A person without owner rights gets no server setting control. */
+async function readSecuritySetting(field: "api_key_lifetime_days" | "admin_window_minutes"): Promise<number | undefined> {
   try {
-    const days = (await post<{ api_key_lifetime_days?: unknown }>("security-settings", {})).api_key_lifetime_days;
-    return typeof days === "number" ? days : undefined;
+    const value = (await post<Partial<Record<typeof field, unknown>>>("security-settings", {}))[field];
+    return typeof value === "number" ? value : undefined;
   } catch (error: unknown) {
     if (error instanceof AuthError && (error.status === 401 || error.status === 403)) return undefined;
     throw error;
   }
 }
 
-/**
- * Sets that lifetime. The server wants a passkey tap bound to this exact value (D336): a plain sign-in authorizes no
- * security-settings change. So a refusal is answered once with a passkey confirmation that names the action and the new
- * value (a user action, as for a device approval), then the same request again; a second refusal is final.
- */
+/** Set the key lifetime after a tap for the exact number of days. */
 export async function writeKeyLifetime(days: number, device: string): Promise<void> {
   const body = { api_key_lifetime_days: days };
   try {
@@ -344,6 +351,16 @@ export async function writeKeyLifetime(days: number, device: string): Promise<vo
     if (!(error instanceof AuthError) || (error.status !== 401 && error.status !== 403)) throw error;
     await loginWithPasskey(device, { kind: "security.settings", api_key_lifetime_days: days });
     await post("security-settings-update", body);
+  }
+}
+
+/** Set the browser admin window after a tap for the exact number of minutes. */
+export async function writeAdminWindow(minutes: number, device: string): Promise<void> {
+  await loginWithPasskey(device, { kind: "security.admin-window", admin_window_minutes: minutes });
+  try {
+    await post("security-settings-update", { admin_window_minutes: minutes });
+  } catch (error: unknown) {
+    if (await readAdminWindow().catch(() => undefined) !== minutes) throw error;
   }
 }
 
@@ -494,6 +511,7 @@ export type TapAction =
   | { kind: "passkey.add" }
   | { kind: "recovery.rotate" }
   | { kind: "security.settings"; api_key_lifetime_days: number }
+  | { kind: "security.admin-window"; admin_window_minutes: number }
   | { kind: "people.invite"; username: string; role: "admin" | "member" }
   | { kind: "people.invite.rotate" | "people.invite.cancel"; id: string }
   | { kind: "people.remove"; id: string }
@@ -532,28 +550,76 @@ export async function changePeople<T>(user: string, device: string, action: Extr
   return result;
 }
 
-/** The immutable People request the server associated with a key. */
-export interface PeopleCommandReview {
+/** The immutable action and observed context supplied by the approval route. */
+export interface ActionApprovalReview {
   request: string;
   user_id: string;
+  requester: string;
   device: string;
+  reported_surface: string;
+  observed_source: string | null;
+  user_code: string;
+  expires: number;
   action: {
-    kind: "invite" | "role" | "cancel" | "remove";
-    username: string;
+    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "mesh.node.delete" | "security.admin-window.update";
+    username?: string;
     role?: "admin" | "member";
+    host?: string;
+    host_id?: string;
+    uninstall?: boolean;
+    admin_window_minutes?: number;
+    target?: string | { kind: "manual"; value: string };
+    effect?: string;
   };
 }
 
-/** Read a temporary CLI request using the signed-in browser identity. */
-export function reviewPeopleCommand(token: string): Promise<PeopleCommandReview> {
-  return post("people-command-review", { token });
+/** Read the exact server review using the signed-in browser identity. */
+export function reviewActionApproval(token: string): Promise<ActionApprovalReview> {
+  return post("action-approval-review", { token });
 }
 
-/** Approve just this request, with the passkey for the requesting key's account. */
-export async function approvePeopleCommand(token: string, review: PeopleCommandReview, device: string): Promise<void> {
-  await unlockWithPasskey(device, review.user_id, async () => {
-    await post("people-command-approve", { token });
-  }, { kind: "people.command", request: review.request });
+/** Prepare the one passkey request before the user presses Approve. */
+export function startActionApproval(token: string): Promise<AuthStart> {
+  return post("action-approve-start", { token });
+}
+
+/** Start WebAuthn directly from the click and spend only this request's ceremony. */
+export async function finishActionApproval<T>(token: string, start: AuthStart): Promise<T> {
+  let assertion: Credential | null;
+  try {
+    assertion = await navigator.credentials.get({ publicKey: requestOptions(start.options.publicKey) });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "NotAllowedError") {
+      return cancelActionApproval(token);
+    }
+    throw error;
+  }
+  if (!(assertion instanceof PublicKeyCredential)) return cancelActionApproval(token);
+  return post<T>("action-approve-finish", { token, ceremony: start.ceremony, proof: credentialProof(assertion) });
+}
+
+/** The platform ended the prompt and the server released the untouched approval. */
+export class ActionApprovalCancelled extends AuthError {}
+
+/** Refuse before submitting a proof. A failed finish reply can still refer to a committed action. */
+async function cancelActionApproval(token: string): Promise<never> {
+  await refuseActionApproval(token);
+  throw new ActionApprovalCancelled("Passkey confirmation was cancelled or timed out.");
+}
+
+/** End the pending request without spending a passkey or running its action. */
+export function refuseActionApproval(token: string): Promise<{ state: "refused" }> {
+  return post("action-approval-refuse", { token });
+}
+
+/** Wait for the safe receipt of a managed removal started by this browser session. */
+export function readHostApprovalReceipt(token: string): Promise<{
+  state: string;
+  action: string;
+  target: string;
+  audit_id: number;
+}> {
+  return post("action-approval-result", { token, wait: true });
 }
 
 /** Completes a UV-required passkey login and verifies its DEK envelope locally. */

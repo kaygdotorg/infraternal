@@ -13,6 +13,8 @@ const published = new Map<string, readonly InboxItem[]>();
 const inbox = { set: (source: string, items: readonly InboxItem[]) => { published.set(source, items); }, count: () => 0, dispose: () => {} };
 mock.module("./inbox-host", () => ({ inboxFor: () => inbox, existingInbox: () => inbox }));
 const { AccessReportError, accessReportItem, accessReportTitle, createAccessReportInbox } = await import("./access-left.on-demand");
+/** The waiting-device list shares the same controlled Inbox. */
+const { createDevicesWaitingInbox } = await import("./devices-waiting.on-demand");
 /** One waiting report, as the server words it. */
 type Entry = import("./access-left.on-demand").AccessReportEntry;
 
@@ -60,24 +62,140 @@ function fakeCore(): { core: CoreScreen; said: string[] } {
   return { core, said };
 }
 
-/** The initial inventory burst shares one read while later host events keep the Inbox fresh. */
-test("startup host notifications share the first access report read", async () => {
+test("the subscribed report list owns no clock work at rest", async () => {
   const { core } = fakeCore();
-  let hostChange = (): void => {};
+  let changed = (): void => {};
+  let wakes = 0;
   let reads = 0;
+  Object.assign(window, {
+    setTimeout: () => { wakes++; return wakes; },
+    setInterval: () => { wakes++; return wakes; },
+  });
   const source = createAccessReportInbox(core, {
     list: async () => { reads++; return { reports: [], more: 0 }; },
     dismiss: async () => {},
-  }, listener => { hostChange = listener; return () => {}; });
+  }, listener => { changed = listener; return () => {}; });
   try {
-    hostChange();
-    hostChange();
-    expect(reads).toBe(0);
+    changed();
     await source.refresh();
     expect(reads).toBe(1);
-    hostChange();
+    expect(wakes).toBe(0);
+  } finally {
+    source.dispose();
+  }
+});
+
+test("an expiring device owns one deadline and its expiry needs no HTTP read", async () => {
+  const { core } = fakeCore();
+  const originalNow = performance.now;
+  const timers = new Map<number, () => void>();
+  let now = 0;
+  let next = 0;
+  let reads = 0;
+  let changed = (): void => {};
+  performance.now = () => now;
+  Object.assign(window, {
+    setTimeout(run: () => void, delay: number) {
+      expect(delay).toBe(2000);
+      const id = ++next;
+      timers.set(id, run);
+      return id;
+    },
+    clearTimeout(id: number) { timers.delete(id); },
+  });
+  const source = createDevicesWaitingInbox(core, {
+    list: async () => {
+      reads++;
+      return [{ request: "a".repeat(43), name: "phone", match_words: ["one", "two", "three"], expires_in: 2 }];
+    },
+  }, () => {}, listener => { changed = listener; return () => {}; });
+  try {
+    changed();
+    await source.refresh();
+    expect(published.get("devices-waiting")?.length).toBe(1);
+    expect(timers.size).toBe(1);
+    now = 2000;
+    timers.get(1)?.();
+    expect(published.get("devices-waiting")).toEqual([]);
+    expect(timers.size).toBe(0);
+    expect(reads).toBe(1);
+  } finally {
+    source.dispose();
+    performance.now = originalNow;
+  }
+});
+
+test("a subscribed Inbox recovers on reconnect and keeps a change during a read", async () => {
+  const { core } = fakeCore();
+  let changed = (): void => {};
+  let oldResponse: (() => void) | undefined;
+  let reads = 0;
+  let reportAvailable = false;
+  let subscribed = true;
+  const source = createAccessReportInbox(core, {
+    list: async () => {
+      reads++;
+      const reports = reportAvailable ? [entry()] : [];
+      if (reads === 1) await new Promise<void>((resolve) => { oldResponse = resolve; });
+      return { reports, more: 0 };
+    },
+    dismiss: async () => {},
+  }, listener => { changed = listener; return () => { subscribed = false; }; });
+  try {
+    expect(reads).toBe(0);
+    changed(); // Initial subscription acknowledgement after the server installs its watch.
+    expect(reads).toBe(1);
+    reportAvailable = true;
+    changed(); // The first read has already seen the old state.
+    oldResponse?.();
     await source.refresh();
     expect(reads).toBe(2);
+    expect(published.get("access-left")?.length).toBe(1);
+    reportAvailable = false; // The update was missed while the socket was down.
+    changed(); // Acknowledgement of the subscription on the new connection.
+    await source.refresh();
+    expect(reads).toBe(3);
+    expect(published.get("access-left")).toEqual([]);
+  } finally {
+    source.dispose();
+  }
+  expect(subscribed).toBe(false);
+});
+
+test("a transient Inbox read retries on the same subscription and stops after success", async () => {
+  const { core } = fakeCore();
+  let changed = (): void => {};
+  let reads = 0;
+  const scheduled = new Map<number, { run: () => void; delay: number }>();
+  let next = 0;
+  Object.assign(window, {
+    setTimeout(run: () => void, delay: number) { scheduled.set(++next, { run, delay }); return next; },
+    clearTimeout(id: number) { scheduled.delete(id); },
+  });
+  const source = createAccessReportInbox(core, {
+    list: async () => {
+      if (++reads < 3) throw new AccessReportError("Unavailable", 503);
+      return { reports: [entry()], more: 0 };
+    },
+    dismiss: async () => {},
+  }, listener => { changed = listener; return () => {}; });
+  try {
+    changed();
+    await source.refresh();
+    expect(reads).toBe(1);
+    let delay = 0;
+    for (let id = 1; id <= 2; id++) {
+      expect(scheduled.size).toBe(1);
+      const pending = scheduled.get(id)!;
+      expect(pending.delay).toBeGreaterThan(delay);
+      delay = pending.delay;
+      scheduled.delete(id);
+      pending.run();
+      await source.refresh();
+    }
+    expect(reads).toBe(3);
+    expect(published.get("access-left")?.length).toBe(1);
+    expect(scheduled.size).toBe(0);
   } finally {
     source.dispose();
   }

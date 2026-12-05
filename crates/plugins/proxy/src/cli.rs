@@ -32,6 +32,7 @@ pub const PUBLISH_ACTION: infraternal_plugin_api::ActionDef = infraternal_plugin
 };
 
 /// Remove one publication by local port or exact DNS name.
+/// D432 classifies a hosted deletion as an ordinary admin-window write.
 pub const UNPUBLISH_ACTION: infraternal_plugin_api::ActionDef = infraternal_plugin_api::ActionDef {
     id: "proxy.unpublish",
     summary: "Stop publishing a local service.",
@@ -46,11 +47,76 @@ pub const UNPUBLISH_ACTION: infraternal_plugin_api::ActionDef = infraternal_plug
     target: Target::Node,
     dry_run: infraternal_plugin_api::DryRun::Unsupported,
     opens: None,
-    // A node-local CLI command: no API key can call it (D333), and publishing is not one of
-    // D333's per-action-tap changes.
+    // The current node-local command has no scoped API entry.
     api_scope: None,
     fresh_passkey: false,
 };
+
+/// Describe the publication listing, including reachability and process containment.
+fn publish_output() -> JsonSchema {
+    let mut service = JsonSchema::object(
+        [
+            ("port".to_owned(), JsonSchema::integer("Local TCP port.")),
+            (
+                "hostname".to_owned(),
+                JsonSchema::string("Published DNS name."),
+            ),
+            (
+                "url".to_owned(),
+                JsonSchema::string("URL for the published service."),
+            ),
+            (
+                "public".to_owned(),
+                JsonSchema::boolean("Whether the service is published to the internet."),
+            ),
+            (
+                "reachable".to_owned(),
+                JsonSchema::boolean("Whether the publication can currently receive connections."),
+            ),
+            (
+                "access".to_owned(),
+                JsonSchema::string("Current access or reason the service is unreachable."),
+            ),
+            (
+                "certificate".to_owned(),
+                JsonSchema::string("DNS name on the service certificate."),
+            ),
+        ],
+        std::iter::empty(),
+    );
+    service.required = service.properties.keys().cloned().collect();
+    let containment = JsonSchema::object(
+        [
+            (
+                "kind".to_owned(),
+                JsonSchema::string("Process containment kind."),
+            ),
+            (
+                "detail".to_owned(),
+                JsonSchema::string("How the proxy process is contained."),
+            ),
+        ],
+        ["kind".to_owned(), "detail".to_owned()],
+    );
+    JsonSchema::command_result_with(JsonSchema::object(
+        [
+            (
+                "message".to_owned(),
+                JsonSchema::string("Summary of the publication listing."),
+            ),
+            (
+                "services".to_owned(),
+                JsonSchema::array(service, "Published services."),
+            ),
+            ("containment".to_owned(), containment),
+            (
+                "warning".to_owned(),
+                JsonSchema::string("Reachability notice for a public listener in user mode."),
+            ),
+        ],
+        std::iter::empty(),
+    ))
+}
 
 /// Build the proxy command table.
 #[must_use]
@@ -81,7 +147,7 @@ pub fn plugin() -> PluginDefinition {
             ],
             std::iter::empty::<String>(),
         ),
-        JsonSchema::command_result(),
+        publish_output(),
         ActionContract::new(
             ActionTarget::Host,
             ActionEffect::Write,
@@ -118,7 +184,27 @@ pub fn plugin() -> PluginDefinition {
             )],
             ["target".to_owned()],
         ),
-        JsonSchema::command_result(),
+        JsonSchema::command_result_with(JsonSchema::object(
+            [
+                (
+                    "port".to_owned(),
+                    JsonSchema::integer("Local TCP port that was unpublished."),
+                ),
+                (
+                    "hostname".to_owned(),
+                    JsonSchema::string(
+                        "Removed DNS name, or a local port label if no route was active.",
+                    ),
+                ),
+                (
+                    "public".to_owned(),
+                    JsonSchema::boolean(
+                        "Whether the removed publication was configured for internet access.",
+                    ),
+                ),
+            ],
+            std::iter::empty(),
+        )),
         ActionContract::new(
             ActionTarget::Host,
             ActionEffect::Write,

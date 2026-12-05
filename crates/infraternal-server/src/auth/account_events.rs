@@ -83,7 +83,8 @@ impl AccountEvents {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn subscribe(self: &Arc<Self>, account: &str) -> AccountSubscription {
+    /// Register for this account before reading its durable state.
+    pub(crate) fn subscribe(self: &Arc<Self>, account: &str) -> AccountSubscription {
         let mut accounts = self.accounts();
         // Operations on an already-connected account clone its key without allocating.
         let (account, receiver, completions, completion_seen) =
@@ -118,7 +119,8 @@ impl AccountEvents {
         }
     }
 
-    pub(super) fn publish(&self, account: &str, session_hash: Option<String>) {
+    /// Notify subscribers of this account only, after the mutation commits.
+    pub(crate) fn publish(&self, account: &str, session_hash: Option<String>) {
         // Snapshot the channel under the registration lock, then wake outside it. A custom
         // waker must never run while bookkeeping is locked. If the last receiver disappears
         // before delivery, its replacement reads SQL after this mutation's commit.

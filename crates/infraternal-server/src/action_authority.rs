@@ -28,15 +28,20 @@
 //! restores the database copy taken before it (D295) and with it the audit as it was then. The
 //! log therefore names the account and the target too, and a change is logged when it is
 //! admitted, before it can restore anything.
+//! A forward switch appends its immutable admission ID to the stored actor identity, keeping
+//! the same actor prefix. A restored database can reuse a row number but not that admission ID.
 
 use crate::auth::Auth;
 use infraternal_plugin_api::{
-    ADMIN_WINDOW_SECONDS, ActionDef, Operation,
-    authority::{ActionCall, Admission, Challenge, Grant, Proof, Refusal, Surface},
+    ActionDef, AdminWindow, Operation,
+    authority::{ActionCall, Admission, Challenge, Grant, Proof, Refusal, RestartAudit, Surface},
     fresh_session_tx,
     storage::begin_immediate,
 };
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{
+    Connection, Sqlite, SqlitePool, Transaction,
+    sqlite::{SqliteConnection, SqliteSynchronous},
+};
 use std::{
     sync::{
         Arc, Mutex, OnceLock,
@@ -63,6 +68,27 @@ const PRUNE_INTERVAL_SECONDS: i64 = 3600;
 /// When this process last pruned the action audit.
 static LAST_PRUNE: AtomicI64 = AtomicI64::new(i64::MIN);
 
+/// A governed action on the server machine may require its current owner.
+pub(crate) struct OwnerGrant;
+
+impl Grant for OwnerGrant {
+    fn held<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'static, Sqlite>,
+        person: &'a str,
+    ) -> infraternal_plugin_api::Operation<'a, Result<bool, Refusal>> {
+        Box::pin(async move {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
+            )
+            .bind(person)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(unavailable)
+        })
+    }
+}
+
 /// Whether a local caller with kernel uid `peer` is the local operator of a server whose process
 /// runs as `server` (D400): root, or the server's own account. Nobody else.
 #[must_use]
@@ -71,6 +97,13 @@ pub fn caller_allowed(peer: u32, server: u32) -> bool {
 }
 
 /// Who an adapter authenticated. Each variant carries only what the check reads again.
+#[cfg_attr(
+    test,
+    allow(
+        clippy::large_enum_variant,
+        reason = "Auth's test-only clocks add size without affecting production callers"
+    )
+)]
 #[derive(Clone)]
 pub(crate) enum Caller {
     /// A process on the server machine, identified by the kernel's peer credentials.
@@ -128,6 +161,8 @@ impl Caller {
 pub(crate) struct Gate {
     /// The server database.
     pub(crate) pool: SqlitePool,
+    /// Live server policy shared by admission and commit checks.
+    pub(crate) admin_window: AdminWindow,
     /// Where the caller came from, for the audit.
     pub(crate) surface: Surface,
     /// The authenticated caller.
@@ -226,35 +261,91 @@ impl Gate {
                 }))
             }
             Err(refusal) => {
-                let _ = self.refusal.set(refusal);
                 // The commit also keeps the tombstone the key check writes for an expired key.
-                self.count(
-                    &mut tx,
-                    &call.action,
-                    self.caller.person(),
-                    call.target.as_deref(),
-                    ("denied", refusal.code()),
-                    now,
-                )
-                .await
-                .map_err(unavailable)?;
-                tx.commit().await.map_err(unavailable)?;
-                self.log(
-                    &call.action,
-                    self.caller.person(),
-                    call.target.as_deref(),
-                    ("denied", refusal.code()),
-                );
-                prune_if_due(&self.pool, now).await;
+                self.record_refusal(tx, &call.action, call.target.as_deref(), refusal, now)
+                    .await?;
                 Err(refusal)
             }
         }
     }
 
-    /// Window shared by browser admission and every commit recheck. J1576 supplies the
-    /// running Auth's configured duration here when it lands.
-    const fn admin_window_seconds() -> i64 {
-        ADMIN_WINDOW_SECONDS
+    /// Commit and log a denied attempt through the same audit path for every caller.
+    async fn record_refusal(
+        &self,
+        mut tx: Transaction<'static, Sqlite>,
+        action: &ActionDef,
+        target: Option<&str>,
+        refusal: Refusal,
+        now: i64,
+    ) -> Result<(), Refusal> {
+        let _ = self.refusal.set(refusal);
+        let person = self.caller.person();
+        let outcome = ("denied", refusal.code());
+        self.count(&mut tx, action, person, target, outcome, now)
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        self.log(action, person, target, outcome);
+        prune_if_due(&self.pool, now).await;
+        Ok(())
+    }
+
+    /// Record a Publish removal denial for a native Console session, which cannot renew
+    /// the web passkey window. Return true once the denial is on record.
+    ///
+    /// # Errors
+    /// Returns [`Refusal::Unavailable`] on a database error.
+    pub(crate) async fn refuse_native_console_unpublish(
+        &self,
+        action: &ActionDef,
+        target: &str,
+    ) -> Result<bool, Refusal> {
+        let Caller::Session { person, token_hash } = &self.caller else {
+            return Ok(false);
+        };
+        let native: Option<i64> = sqlx::query_scalar(
+            "SELECT native_console FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1",
+        )
+        .bind(token_hash)
+        .bind(person)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        if native != Some(1) {
+            return Ok(false);
+        }
+        let now = now()?;
+        let tx = begin_immediate(&self.pool).await.map_err(unavailable)?;
+        self.record_refusal(tx, action, Some(target), Refusal::NotPermitted, now)
+            .await?;
+        Ok(true)
+    }
+
+    /// Return the session's last passkey tap and admission deadline in Unix seconds.
+    /// The embedded actor can recheck a shorter window without reading SQLite.
+    ///
+    /// # Errors
+    /// Returns [`Refusal::NotPermitted`] when the session is gone or not a browser session, or
+    /// [`Refusal::Unavailable`] on a database error.
+    pub(crate) async fn session_window_times(&self) -> Result<(i64, i64), Refusal> {
+        let Caller::Session { person, token_hash } = &self.caller else {
+            return Err(Refusal::NotPermitted);
+        };
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT fresh, expires FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1",
+        )
+        .bind(token_hash)
+        .bind(person)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let Some((fresh, expires)) = row else {
+            return Err(Refusal::NotPermitted);
+        };
+        let deadline = fresh
+            .saturating_add(self.admin_window.seconds())
+            .min(expires);
+        Ok((fresh, deadline))
     }
 
     /// The check itself, inside the caller's writer transaction. Returns the account the call
@@ -301,7 +392,7 @@ impl Gate {
                             token_hash,
                             person,
                             now,
-                            Self::admin_window_seconds(),
+                            self.admin_window.seconds(),
                         )
                         .await
                         .map_err(unavailable)?;
@@ -563,6 +654,10 @@ impl Admission for Admitted {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
     }
 
+    fn note_refusal(&self, refusal: Refusal) {
+        let _ = self.note::<()>(Err(refusal));
+    }
+
     fn recheck<'a>(&'a self, grant: &'a dyn Grant) -> Operation<'a, Result<(), Refusal>> {
         Box::pin(async move {
             // The local operator's identity is fixed for the connection; asking again needs no
@@ -600,11 +695,68 @@ impl Admission for Admitted {
         })
     }
 
+    fn persist_restart_target(
+        &self,
+        target: String,
+    ) -> Operation<'_, Result<Option<RestartAudit>, &'static str>> {
+        self.name_target(target.clone());
+        Box::pin(async move {
+            let Some(row) = self.pending else {
+                return Ok(None);
+            };
+            let audit = RestartAudit {
+                row,
+                admission: uuid::Uuid::new_v4().simple().to_string(),
+            };
+            let (_, actor) = self.gate.caller.actor();
+            let actor_with_admission = format!("{actor}{}", restart_audit_suffix(&audit));
+            let unavailable = |_| "the verified update audit target could not be saved";
+            let mut writer = durable_audit_writer(&self.gate.pool)
+                .await
+                .map_err(unavailable)?;
+            let saved = sqlx::query(
+                "UPDATE action_audit SET target_id=?, actor_id=?
+                 WHERE id=? AND action_id=? AND actor_id=? AND state='pending' AND minute IS NULL",
+            )
+            .bind(target)
+            .bind(actor_with_admission)
+            .bind(row)
+            .bind(self.action.id)
+            .bind(actor)
+            .execute(&mut writer)
+            .await
+            .map_err(unavailable)?;
+            if saved.rows_affected() != 1 {
+                return Err("the pending update audit could not be found");
+            }
+            Ok(Some(audit))
+        })
+    }
+
     fn finish(&self, outcome: Result<(), &'static str>) -> Operation<'_, ()> {
         Box::pin(async move {
             let _ = self.complete_outcome(outcome).await;
         })
     }
+}
+
+/// The suffix binds one cross-process write while retaining the actor's original ID.
+pub(crate) fn restart_audit_suffix(audit: &RestartAudit) -> String {
+    // Actor IDs are unpadded base64url digests or decimal local UIDs, so '/' separates them.
+    format!("/{}", audit.admission)
+}
+
+/// Open a fully synced audit writer for a switch that crosses a process or power loss.
+pub(crate) async fn durable_audit_writer(
+    pool: &SqlitePool,
+) -> Result<SqliteConnection, sqlx::Error> {
+    // The ordinary WAL pool uses NORMAL. The private switch receipt is synced separately.
+    let options = pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .synchronous(SqliteSynchronous::Full);
+    SqliteConnection::connect_with(&options).await
 }
 
 impl Admitted {

@@ -24,7 +24,7 @@
 //! CLI words for them wait for remote CLI actions (#303).
 //!
 //! A change that creates or widens access (a new login rule, mesh SSH on,
-//! names match on) runs only inside the browser's 15-minute admin window
+//! names match on) runs only inside the browser's admin window
 //! [D333, D375 A4], checked in the transaction that writes it. Removing or
 //! narrowing needs a live administrator session only. Every change is audited
 //! in that same transaction (#733).
@@ -34,9 +34,9 @@ use crate::{
     login_access,
 };
 use infraternal_plugin_api::{
-    ADMIN_WINDOW_SECONDS, ActionDef, CONFIRM_AGAIN, Dependency, DryRun, Effect, Operation,
-    Permission, Plugin, PluginDescriptor, ReplySender, RoleDef, SchemaRef, SocketHost,
-    SubscriptionRegistry, Target, fresh_session_tx, node_channel::NodeChannel,
+    ActionDef, AdminWindow, CONFIRM_AGAIN, Dependency, DryRun, Effect, Operation, Permission,
+    Plugin, PluginDescriptor, ReplySender, RoleDef, SchemaRef, SocketHost, SubscriptionRegistry,
+    Target, fresh_session_tx, node_channel::NodeChannel,
 };
 use infraternal_plugin_ssh::{
     mesh_authority::{Issued, Snapshot},
@@ -563,6 +563,7 @@ impl MeshSshPlugin {
         &self,
         person: &str,
         token_hash: &str,
+        window: &AdminWindow,
         action: &str,
         input: &[u8],
     ) -> Result<Value, &'static str> {
@@ -683,7 +684,7 @@ impl MeshSshPlugin {
                 token_hash,
                 person,
                 i64::try_from(now()).map_err(|_| REFUSED)?,
-                ADMIN_WINDOW_SECONDS,
+                window.seconds(),
             )
             .await
             .map_err(|_| REFUSED)?
@@ -785,7 +786,13 @@ impl Plugin for MeshSshPlugin {
                             return Err(());
                         };
                         let (ok, value) = match service
-                            .call(host.user_id(), host.token_hash(), action_id, input_json)
+                            .call(
+                                host.user_id(),
+                                host.token_hash(),
+                                &host.admin_window(),
+                                action_id,
+                                input_json,
+                            )
                             .await
                         {
                             Ok(value) => (true, value),

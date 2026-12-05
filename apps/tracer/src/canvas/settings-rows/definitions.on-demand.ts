@@ -26,6 +26,7 @@ export const SETTING_DEFS: Readonly<Record<string, SettingDef>> = Object.fromEnt
 { id: "scrollback-lines", title: "Lines kept", explain: "How many lines each terminal keeps for you to scroll back through.", spec: { kind: "number", unit: "lines", default: 10000, min: 1000, max: 100000 }, keywords: "scrollback history buffer" },
 { id: "multiplexer-offer", title: "Offer to switch", explain: "Ask, in a new shell, whether to switch to the Infraternal Multiplexer.", spec: { kind: "switch", default: true }, keywords: "multiplexer tmux switch" },
 { id: "app-key", title: "Keys last", explain: "Resets on each use. Unused keys stop working after this time.", spec: days(30, 1, 365), keywords: "cli mcp api key token sliding" },
+{ id: "admin-window", title: "Admin window", explain: "How long your passkey lets you run ordinary admin actions.", spec: minutes(60, 5, 1440), keywords: "passkey security approval confirmation timeout" },
 { id: "browser-session", title: "Browser session length", explain: "Resets on each visit. Idle browsers sign out after this time.", spec: days(30, 1, 90), keywords: "login session browser cookie sliding browsers stay" },
 { id: "add-link", title: "Add link lasts", explain: "How long the one-time link for adding a machine works.", spec: minutes(15, 1, 60), keywords: "add host token enrol enroll link" },
       { id: "join-code", title: "Join code lasts", explain: "How long the short code you type after “up” works.", spec: minutes(10, 1, 30), keywords: "up code join" },

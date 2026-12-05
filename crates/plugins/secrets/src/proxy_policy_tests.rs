@@ -2,6 +2,23 @@
 
 use super::*;
 
+/// A late report or cleanup from an older worker cannot change its replacement's receipt.
+#[test]
+fn replaced_proxy_worker_cannot_republish_or_clear_readiness() {
+    let id = uuid::Uuid::from_bytes([20; 16]);
+    let node = u64::MAX;
+    let mut previous = ProxyReceipts::default();
+    previous.applied(node, 1, Vec::new(), vec![id]);
+    assert_eq!(grant_activation(node, id), GrantActivation::Rejected);
+    let mut current = ProxyReceipts::default();
+    current.applied(node, 1, vec![id], Vec::new());
+    previous.applied(node, 2, Vec::new(), vec![id]);
+    drop(previous);
+    assert_eq!(grant_activation(node, id), GrantActivation::Active);
+    drop(current);
+    assert_eq!(grant_activation(node, id), GrantActivation::Pending);
+}
+
 /// The live grant resolves only the app-approved key.
 #[test]
 fn credential_resolves_one_key_for_the_named_program() {

@@ -13,7 +13,7 @@
 //! - it was not spent before (`tap_spent`).
 //!
 //! A rollback leaves the tap unspent. A plain sign-in has no `tap_action`, so it authorizes none
-//! of these changes, though it still starts the 15-minute admin window for everyday admin
+//! of these changes, though it still starts the admin window for everyday admin
 //! actions.
 //!
 //! Three other per-action taps run their own ceremonies and do not use this module:
@@ -44,6 +44,9 @@ pub(crate) enum TapAction {
     /// Set the server-wide API key inactivity lifetime to this many days.
     #[serde(rename = "security.settings")]
     SecuritySettings { api_key_lifetime_days: i64 },
+    /// Set the server-wide browser admin window to this many minutes.
+    #[serde(rename = "security.admin-window")]
+    AdminWindow { admin_window_minutes: i64 },
     /// Reserve a Community place for this username and role.
     #[serde(rename = "people.invite")]
     InvitePerson {
@@ -90,6 +93,11 @@ impl TapAction {
             Self::SecuritySettings {
                 api_key_lifetime_days,
             } if !(1..=365).contains(api_key_lifetime_days) => Err(Error::Invalid),
+            Self::AdminWindow {
+                admin_window_minutes,
+            } if !infraternal_plugin_api::valid_admin_window_minutes(*admin_window_minutes) => {
+                Err(Error::Invalid)
+            }
             Self::InvitePerson { username, .. } if !super::setup::valid_new_username(username) => {
                 Err(Error::PeopleUsernameInvalid)
             }
@@ -131,6 +139,9 @@ pub(crate) fn digest(action: &TapAction) -> String {
         TapAction::SecuritySettings {
             api_key_lifetime_days,
         } => format!("infraternal/tap/v1|security.settings|{api_key_lifetime_days}"),
+        TapAction::AdminWindow {
+            admin_window_minutes,
+        } => format!("infraternal/tap/v1|security.admin-window|{admin_window_minutes}"),
         TapAction::InvitePerson { username, role } => {
             format!(
                 "infraternal/tap/v1|people.invite|{username}|{}",

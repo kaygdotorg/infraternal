@@ -3863,6 +3863,7 @@ mod tests {
     }
 
     /// Capture a real initiation at this path and return its authenticated response.
+    /// An earlier handshake can still send an empty keepalive while this one starts.
     #[cfg(feature = "relay")]
     async fn held_handshake_response(
         path: &tokio::net::UdpSocket,
@@ -3872,26 +3873,34 @@ mod tests {
             noise::TunnResult,
             packet::{Packet, WgKind},
         };
-        let mut buffer = [0_u8; 256];
-        let (len, initiator) = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            path.recv_from(&mut buffer),
-        )
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut buffer = [0_u8; 256];
+            loop {
+                let (len, initiator) = path
+                    .recv_from(&mut buffer)
+                    .await
+                    .expect("read handshake initiation");
+                let packet = Packet::copy_from(&buffer[..len])
+                    .try_into_wg()
+                    .expect("WireGuard packet");
+                match peer.handle_incoming_packet(packet) {
+                    TunnResult::WriteToNetwork(WgKind::HandshakeResp(response)) => {
+                        return (response.into_bytes().to_vec(), initiator);
+                    }
+                    TunnResult::WriteToTunnel(packet) if packet.is_empty() => {}
+                    result => panic!(
+                        "the test peer must authenticate and answer the initiation from \
+                         {initiator}: {result:?}"
+                    ),
+                }
+            }
+        })
         .await
         .expect("handshake initiation arrived")
-        .expect("read handshake initiation");
-        let packet = Packet::copy_from(&buffer[..len])
-            .try_into_wg()
-            .expect("WireGuard initiation");
-        let TunnResult::WriteToNetwork(WgKind::HandshakeResp(response)) =
-            peer.handle_incoming_packet(packet)
-        else {
-            panic!("the test peer must authenticate and answer the initiation");
-        };
-        (response.into_bytes().to_vec(), initiator)
     }
 
     /// A response to the earlier relay initiation cannot finish the direct move.
+    /// Use the startup keepalive as that relay initiation so its send cannot race the move.
     #[cfg(feature = "relay")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn old_relay_handshake_cannot_prove_direct_move() {
@@ -3928,7 +3937,7 @@ mod tests {
             IndexTable::from_os_rng(),
             Arc::new(RateLimiter::new(&remote_key, 100)),
         );
-        let mut config = one_peer_config(None);
+        let mut config = one_peer_config(Some(relay_addr));
         config
             .peers
             .get_mut(&NodeId(1))
@@ -3984,14 +3993,12 @@ mod tests {
             health,
             restart_at: None,
             walks: crate::candidate_walks::Walks::default(),
-            relayed: BTreeMap::new(),
+            relayed: BTreeMap::from([(peer_key, relay_addr)]),
             proofs: BTreeMap::new(),
         };
         state.start_device(&config).await.expect("start the engine");
-        state
-            .force_handshake(peer_key, relay_addr)
-            .await
-            .expect("start through the relay");
+        // Read the startup keepalive's initiation before moving to direct. Otherwise the
+        // timer and the proof can send initiations out of timestamp order (#754).
         let (old_response, initiator) = held_handshake_response(&relay, &mut peer).await;
         let left = state
             .move_direct(peer_key, direct_addr)
@@ -4083,16 +4090,21 @@ mod tests {
             .set_endpoint(peer_key, relay_addr, true)
             .await
             .expect("simulate relayed data moving endpoint back to shim");
+        // A cancelled proof can still be sending. Join the earlier tasks before draining
+        // their datagrams so none can stand in for the proof we are about to start.
+        state.handshakes.shutdown().await;
         let mut discard = [0_u8; 256];
         while direct.try_recv_from(&mut discard).is_ok() {}
         let (answered, proof) = tokio::sync::oneshot::channel();
         state
             .prove_direct(peer_key, direct_addr, left, answered)
             .await;
-        let (response, _) = tokio::time::timeout(
-            Duration::from_secs(1),
-            held_handshake_response(&direct, &mut peer),
-        )
+        let (response, _) = tokio::time::timeout(Duration::from_secs(1), async {
+            // The first initiation only evicts an old handshake. Answer the second,
+            // which registers the completion wait before its datagram is sent.
+            let _ = held_handshake_response(&direct, &mut peer).await;
+            held_handshake_response(&direct, &mut peer).await
+        })
         .await
         .expect("prove_direct must re-point at direct without stalling");
         direct
@@ -4216,6 +4228,15 @@ mod tests {
             proofs: BTreeMap::new(),
         };
         state.start_device(&config).await.expect("start the engine");
+        // Every peer gets a persistent keepalive, which is due as soon as the engine starts.
+        // With no session yet, the engine's timer answers it with its own initiation. The
+        // timer formats it under the peer lock but sends it through the ordered output lane
+        // after the lock is released, while the proof sends directly. Unless it is read
+        // here, it can arrive after the proof's newer initiations; the test peer, like any
+        // WireGuard responder, then refuses its older timestamp as a replay. In quiet runs it
+        // arrives first instead, and the reads below were off by one: the proof's first
+        // waited initiation stood in for the 2 s retry (#754, J1742d).
+        let _ = held_handshake_response(&direct, &mut peer).await;
 
         // Variant 7 + late first reply: attempt 2 arrives within 3.5 s (fails if ATTEMPT is 6 s),
         // and a late reply to attempt 1 still completes the proof after attempt 2 sent.
@@ -4319,8 +4340,8 @@ mod tests {
         )
         .expect("TUN stand-in");
         let health = Arc::new(Health::default());
-        let primary: SocketAddr = "198.51.100.10:51820".parse().expect("primary endpoint");
-        let candidate: SocketAddr = "203.0.113.10:51820".parse().expect("candidate address");
+        let (_primary_socket, primary) = black_hole();
+        let (_candidate_socket, candidate) = black_hole();
         let mut config = one_peer_config(Some(primary));
         config
             .peers

@@ -156,6 +156,10 @@ impl NetworkChanges {
     /// Publish an event stamped with the current monotonic and wall clocks.
     #[allow(clippy::must_use_candidate)]
     pub fn publish(&self, kind: NetworkChangeKind) -> NetworkChange {
+        #[cfg(all(feature = "upstream-dns", not(test)))]
+        if kind.is_recovery_trigger() {
+            crate::upstream_dns::invalidate();
+        }
         self.publish_at(kind, Instant::now(), SystemTime::now())
     }
 

@@ -83,7 +83,7 @@ pub const LATEST_CANCEL: ActionDef = ActionDef {
     fresh_passkey: false,
 };
 /// Who may change the server's updates, said the same way on every surface (D333, D400, D410).
-pub const UPDATE_WHO: &str = "Only the owner or an administrator may do this: in the web app with a passkey tap in the last 15 minutes, with an approved key that has settings:write and no further tap, or on the server machine as root or the server's account.";
+pub const UPDATE_WHO: &str = "Only the owner or an administrator may do this. The web app uses the server's browser admin window. A key needs the settings:write scope. On the server machine, root or the server's account can run it directly.";
 /// The topic that streams [`UPDATE_STATUS`]'s state whenever it changes (#211 S3).
 pub const UPDATE_TOPIC: &str = "release.update";
 /// Read the server's update state (#211 S3): running version, channel, newest verified release, staged release, last and next check, last error.
@@ -172,7 +172,7 @@ pub const UPDATE_ROLLBACK: ActionDef = ActionDef {
     ),
     output: SchemaRef("UpdateStarted"),
     permission: Permission::One("server.configure"),
-    // Write, not Destructive: a destructive action must offer a required dry run, and an update has none.
+    // D410 and D432 keep rollback in the admin window. Its plan still shows data loss.
     effect: Effect::Write,
     target: Target::Global,
     dry_run: DryRun::Unsupported,

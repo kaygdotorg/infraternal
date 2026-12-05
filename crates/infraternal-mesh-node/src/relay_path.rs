@@ -1404,17 +1404,12 @@ pub async fn resolve_relays(relays: &[RelayEntry]) -> Vec<RelaySpec> {
         if specs.len() >= MAX_CONNECTED_RELAYS {
             break;
         }
-        let listed = relay
-            .addresses
-            .iter()
-            .find(|address| address.is_ipv4())
-            .map(|address| SocketAddr::new(*address, relay.port));
-        let address = match listed {
+        let address = match relay.listed_ipv4() {
             Some(address) => Some(address),
-            None => tokio::net::lookup_host((relay.name.as_str(), relay.port))
+            None => infraternal_plugin_api::name_lookup::lookup_protected(&relay.name, relay.port)
                 .await
                 .ok()
-                .and_then(|mut found| found.find(SocketAddr::is_ipv4)),
+                .and_then(|found| found.into_iter().find(SocketAddr::is_ipv4)),
         };
         if address.is_some() || relay.websocket {
             specs.push(RelaySpec {

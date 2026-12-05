@@ -47,7 +47,13 @@ async fn review_default_server_must_register_remote_join() {
         .unwrap();
     let status = response.status();
     assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
-    for path in ["/remote/invitations", "/remote/revocations"] {
+    for (path, expected) in [
+        (
+            "/remote/invitations",
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        ("/remote/revocations", axum::http::StatusCode::FORBIDDEN),
+    ] {
         let response = app
             .clone()
             .oneshot(
@@ -60,10 +66,7 @@ async fn review_default_server_must_register_remote_join() {
             )
             .await
             .unwrap();
-        assert_eq!(
-            response.status(),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
-        );
+        assert_eq!(response.status(), expected);
     }
     let response = app
         .oneshot(

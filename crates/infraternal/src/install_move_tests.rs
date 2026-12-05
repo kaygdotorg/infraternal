@@ -109,8 +109,14 @@ impl Install {
 }
 
 impl Drop for Install {
-    /// Remove the test fixture when the move has finished.
+    /// Remove the private test tree, including the read-only backup the move leaves behind.
     fn drop(&mut self) {
+        if fs::symlink_metadata(&self.root).is_ok_and(|metadata| metadata.is_dir()) {
+            let _ = std::process::Command::new("chmod")
+                .args(["-R", "u+rwX", "--"])
+                .arg(&self.root)
+                .status();
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }

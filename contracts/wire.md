@@ -144,6 +144,15 @@ before sending or resending its size. `px_w` and `px_h` are the pixels of that
 grid (columns x cell width, rows x cell height), so pixels divided by cells is the
 cell size even when the grid is capped.
 
+The Inbox uses `Subscribe` on control stream 0 with
+`{"topic":"auth.device-waiting"}` or `{"topic":"remote.access-reports"}`.
+The device topic is for the owner and administrators. The access report topic
+is for the owner. The server installs the watch, then sends
+`{"type":"inbox.changed"}` on that subscription, and sends the same hint after
+a committed change. A hint carries no item details. Read the matching HTTPS list
+on the first hint, on changes and after a new connection's first hint. An update
+during a read may require one more read, even when the browser already read once.
+
 The core Mesh inventory uses `Subscribe` and `Event` on control stream 0 with
 the additive JSON contract in contracts/mesh-api.md. It does not allocate new
 frame IDs or change the frozen frame codec.
@@ -991,3 +1000,95 @@ such edits, loads the snapshot and says that a change may not have saved.
 
 Any other label, a sign-in from another tab, another account, or a tab that had no label
 still ends the screen as above.
+
+### Encrypted workspace state (D418, D424, #691)
+
+Clients use control stream 0. Send `Subscribe {"topic":"workspace.state"}`
+before the first save. An `Event` contains `{"envelope":null}` for an empty
+workspace or `{"envelope":ENVELOPE}` for the current head. The first event is a
+snapshot. A connected subscription gets a new snapshot after a commit for its
+account. Multiple commits may coalesce. Reuse the same subscription ID to read
+the latest snapshot after a conflict or connection change. There is no idle
+workspace timer.
+
+`workspace.save` takes `{"session_incarnation":STRING,"envelope":ENVELOPE}`.
+Use the incarnation received in `Welcome` on this connection. The coordinator
+uses the authenticated account and checks the session in the same transaction
+as the write. It does not receive the account key. The full muxed frame may
+use up to 72 KiB. Browser connections allocate extra send space only for
+large workspace calls. The browser checks the envelope and the 65,616-character
+sealed field before producing JSON or UTF-8. An oversized workspace call leaves
+other streams attached. The shared socket decoder has its own frame bound.
+Workspace dispatch applies the narrower 72 KiB bound before workspace JSON parsing.
+
+An envelope contains `revision`, `parent` and `sealed`. A checkpoint contains
+`revision` and a 32-byte SHA-256 digest as a JSON byte array. The digest covers
+the revision, any parent revision and digest, and the decoded sealed bytes.
+The first revision is 1 and its parent is null. Later revisions add 1 to the
+parent revision. Revisions are at most 2^53 − 1.
+
+The client serializes up to 48 KiB of CBOR plaintext, including the layout,
+recent writer receipts and a suffix of up to 64 recent ancestor checkpoints.
+It uses the existing account DEK with the Secrets HKDF-SHA256 and AES-256-GCM
+helper. The account, revision and parent are
+authenticated. The `sealed` field is unpadded base64url. It contains a
+32-byte salt, a 12-byte nonce, the ciphertext and the 16-byte authentication
+tag. The platform holds the encrypted journal and its independent checkpoint
+across reloads. The journal also uses CBOR, with a separate encryption context.
+The client parses both in the wiped plaintext buffer. The checkpoint
+checks coordinator progress. A separate journal stamp contains a stable local
+identity, a generation that advances on every seal, and a random seal ID.
+Where the platform has protected storage such as an OS keychain, keep that
+stamp there for each account and journal. Serialize these writes. Sync the new
+ciphertext in a separate staged file and sync its directory. Atomically pin
+its stamp, then promote the staged file and sync the directory again. Pinning
+commits the edit. Acknowledge it or send the save only after that point.
+After interruption, authenticate the exact pinned seal in the active or staged
+file before staging again. If only the staged file matches, finish promoting
+it. If promotion fails, read the pin before retrying because the edit may
+already be committed. If neither file matches, keep the pin and report that
+the committed journal is missing or replaced. If a protected slot has no pin,
+start a fresh journal only when both files are absent. Preserve any existing
+files for recovery and report the missing pin. Keep the archived journal and
+its stamp before switching to a new local identity. Before a new device opens
+a coordinator snapshot, it must obtain a trusted workspace checkpoint from an
+already-trusted device through QR unlock or the recovery-key path. The first
+snapshot must match that checkpoint or prove descent from it. If the snapshot
+and queued edits exceed the journal limit together, archive the edits and
+open the verified snapshot directly using the same checkpoint. Initial account
+creation can use the checkpoint of its locally sealed root. A device can still
+open its authenticated local journal offline.
+On a platform without protected storage, a valid older journal with the same
+coordinator checkpoint can still replace the current journal. Adapter
+types must wipe decoded layouts and edits when dropped. Clear those values,
+any recovery views, and any adapter-owned copies when Secrets locks.
+
+The server compares the expected parent with the exact current head. A
+successful `Result` contains `{"status":"saved","checkpoint":CHECKPOINT}`.
+An exact replay of the current head returns that result without a new event.
+A stale parent returns a failed `Result` with
+`{"status":"conflict","reason":"conflict","head":CHECKPOINT_OR_NULL}`.
+The result is a hint. Authenticate the next subscription snapshot before
+rebasing or clearing edits.
+
+Clients retain up to 128 recent writer receipts in each snapshot. A receipt
+confirms a contiguous sequence from one stable writer. An encrypted retirement
+revision prevents a delayed sender from replaying an edit whose receipt may
+have expired. A client accepts the same head or a newer head whose authenticated
+ancestry contains its exact checkpoint. An unproved gap, an ambiguous receipt,
+or a valid head that cannot fit beside pending edits pauses saves. An outgoing
+snapshot above the plaintext limit also pauses saves and keeps all pending edits.
+Size and receipt recovery require the coordinator to prove descent from the
+last authenticated checkpoint. Adopting a restored coordinator requires
+separate explicit approval after a history refusal. Recovery archives the
+encrypted journal and starts a new writer at the authenticated coordinator
+head. The adapter can revise or omit edits when it
+requeues the selection. D432 opens the restored coordinator
+view and offers this device's newer edits for recovery. The encrypted
+local history includes recently confirmed edits after the newest exact
+checkpoint shared by both histories and edits still pending. If the bounded
+proof has no match, the client offers every retained local edit for review.
+The client exposes whether it holds all such
+confirmed edits for individual selection. It keeps the full archived view
+for recovery if older edits exceeded the local history bound. Do not
+silently merge the archive or retry its old parent.

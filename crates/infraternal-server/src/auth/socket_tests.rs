@@ -1,5 +1,9 @@
 //! Real WebSocket regressions for upgrade reservation, revoked idle sockets and clean Close.
 use super::*;
+/// Inbox changes on the existing browser control stream.
+#[path = "socket_tests/inbox.rs"]
+mod inbox;
+
 /// A full host counts only the terminals of sockets that still answer (#562).
 #[path = "socket_tests/host_full.rs"]
 mod host_full;
@@ -74,6 +78,16 @@ async fn socket_fixture_from_fixture(
     f: Fixture,
     timeout: Option<Duration>,
 ) -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
+    socket_fixture_with_tcp(f, timeout, false).await
+}
+
+/// Select production `TCP_NODELAY` for measurements that also need a Nagle baseline.
+async fn socket_fixture_with_tcp(
+    f: Fixture,
+    timeout: Option<Duration>,
+    nodelay: bool,
+) -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
+    use axum::serve::ListenerExt as _;
     let (socket, _peer) = UnixStream::pair().unwrap();
     let state = crate::websocket::WebSocketState::new(
         f.auth.clone(),
@@ -91,7 +105,12 @@ async fn socket_fixture_from_fixture(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener.tap_io(move |stream| stream.set_nodelay(nodelay).unwrap()),
+            app,
+        )
+        .await
+        .unwrap();
     });
     (f, address, server)
 }
@@ -786,7 +805,7 @@ async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
 #[path = "socket_tests/fresh_delete.rs"]
 mod fresh_delete;
 
-/// Creating or widening access needs the browser's 15-minute admin window [D333, D375 A4] (#733).
+/// Creating or widening access needs the browser's admin window [D333, D375 A4] (#733).
 #[cfg(feature = "mesh")]
 #[path = "socket_tests/access_window.rs"]
 mod access_window;
@@ -929,6 +948,11 @@ async fn non_owner_without_host_configure_permission_is_refused_before_leg_b() {
         "host-wide configuration reached leg B without owner authority or a permission grant"
     );
 }
+/// D432 governed Publish removal window and dispatch tests.
+#[cfg(feature = "proxy")]
+#[path = "socket_tests/publish_window.rs"]
+mod publish_window;
+
 #[cfg(feature = "mesh")]
 #[path = "socket_tests/review_subscription_refusal.rs"]
 mod review_subscription_refusal;
@@ -1076,6 +1100,11 @@ mod stale_resume;
 #[cfg(all(feature = "canvas", feature = "mesh"))]
 #[path = "socket_tests/canvas.rs"]
 mod canvas;
+
+/// Encrypted workspace saves and restores over the real control link.
+#[cfg(all(feature = "mesh", feature = "secrets"))]
+#[path = "socket_tests/workspace.rs"]
+mod workspace;
 
 #[path = "socket_tests/review_authority_cap.rs"]
 mod review_authority_cap;

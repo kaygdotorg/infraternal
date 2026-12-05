@@ -180,6 +180,11 @@ pub(super) async fn record_approval(
 
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
+    /// Whether an active account may see the waiting phone and tablet list.
+    pub(crate) async fn may_see_waiting_devices(&self, user: &str) -> Result<bool> {
+        can_approve_devices(&self.pool, user, Some("device")).await
+    }
+
     /// The phones and tablets waiting to be approved, newest first, with the
     /// match words each one is showing. Only a person who may approve them sees
     /// the list. Listing spends none of a request's inspections.
@@ -189,7 +194,7 @@ impl Auth {
     /// them.
     pub(crate) async fn device_waiting(&self, session_token: &str, now: i64) -> Result<Value> {
         let session = self.session(session_token, now).await?;
-        if !can_approve_devices(&self.pool, &session.user_id, Some("device")).await? {
+        if !self.may_see_waiting_devices(&session.user_id).await? {
             return Err(Error::Denied);
         }
         let rows = sqlx::query(

@@ -199,9 +199,11 @@ export function createGroupedList(options: GroupedListOptions): GroupedList {
     const index = others.filter((row) => { const box = row.getBoundingClientRect(); return box.top + box.height / 2 < y; }).length;
     return { section: best, index, others };
   };
+  /** Removes the drop line and the drop outline, wherever they are. */
   const clearMarks = (): void => {
     for (const mark of root.querySelectorAll("[data-drop],[data-drop-into]")) { mark.removeAttribute("data-drop"); mark.removeAttribute("data-drop-into"); }
   };
+  /** Shows where a drop at `place` would land: a line before or after a row, or an outline round an empty group. */
   const mark = (place: NonNullable<ReturnType<typeof placeAt>>): void => {
     clearMarks();
     const { others, index, section } = place;
@@ -216,6 +218,7 @@ export function createGroupedList(options: GroupedListOptions): GroupedList {
     row.dataset.dragging = "";
     try { root.setPointerCapture(down.pointerId); } catch { /* the press already ended */ }
     const stop = new AbortController();
+    /** Ends the drag. A drop (`true`) reports the place under `lastY` to the owner; a cancel (`false`) puts the row back and reports nothing. */
     const finish = (drop: boolean, lastY: number): void => {
       stop.abort();
       const place = drop ? placeAt(lastY, row) : undefined;
@@ -284,6 +287,8 @@ export function createGroupedList(options: GroupedListOptions): GroupedList {
   }, { signal });
   root.addEventListener("keydown", (event) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
+    // A row's switch is a native control: Space belongs to it (it flips the switch), so the list neither selects nor searches on that key.
+    if (event.key === " " && (event.target as Element).closest(".ui-switch")) return;
     const row = (event.target as Element).closest<HTMLElement>(".ui-grouped-row");
     if (!row?.dataset.id) return;
     const list = rows().filter((item) => item.getClientRects().length > 0);

@@ -1,5 +1,4 @@
-//! Bounded same-origin adapters for the remote plugin's removal action: a dry run, then the
-//! removal, inside the browser's admin window [16][168], #87, D339. Also the owner's Inbox
+//! Bounded same-origin adapters for managed removal: a dry run and an exact approval (D427). Also the owner's Inbox
 //! reports of the access a revoked person left behind while the host stayed (D356, D398); a
 //! removal itself keeps none. D369 Forget uses that same window to cancel unreachable cleanup
 //! without a machine-side effect.
@@ -8,6 +7,7 @@ use axum::{
     Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode, header},
+    response::IntoResponse,
     routing::post,
 };
 use serde::Deserialize;
@@ -46,6 +46,7 @@ pub(crate) fn router(auth: Auth, removal: Removal) -> Router {
         .route("/remote/hosts/actions", post(actions))
         .route("/remote/hosts/remove/start", post(start))
         .route("/remote/hosts/remove/finish", post(finish))
+        .route("/remote/revocations", post(revoke))
         .route("/remote/hosts/reauth/start", post(reauth_start))
         .route("/remote/hosts/reauth/finish", post(reauth_finish))
         .route("/remote/hosts/access-reports", post(access_reports))
@@ -99,7 +100,9 @@ async fn body(
         }
     })?;
     if fresh {
-        session.require_admin_window(now).map_err(|e| failure(&e))?;
+        session
+            .require_admin_window(&api.auth.admin_window, now)
+            .map_err(|e| failure(&e))?;
     }
     let permit = api
         .admission
@@ -111,12 +114,12 @@ async fn body(
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     Ok((token.to_owned(), now, bytes.to_vec(), permit))
 }
-/// Issue a removal review, or ask a signed-in owner to renew expired admin authority.
+/// Let the signed-in owner review the removal before the exact action tap.
 async fn start(
     State(api): State<Api>,
     incoming: axum::extract::Request,
 ) -> Result<Json<Value>, StatusCode> {
-    let (token, now, bytes, _permit) = body(&api, incoming, true).await?;
+    let (token, now, bytes, _permit) = body(&api, incoming, false).await?;
     let input = decode_start(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     api.removal
         .start(&token, input.host_id, input.uninstall, now)
@@ -124,18 +127,64 @@ async fn start(
         .map(Json)
         .map_err(|error| failure(&error))
 }
-/// Spend the exact host review, rechecking the admin window before any removal.
+/// Turn the spent browser review into a typed D427 challenge.
 async fn finish(
     State(api): State<Api>,
     incoming: axum::extract::Request,
-) -> Result<Json<Value>, StatusCode> {
-    let (token, now, bytes, _permit) = body(&api, incoming, true).await?;
+) -> Result<impl IntoResponse, StatusCode> {
+    let (surface, address) = requester(&incoming);
+    let (token, now, bytes, _permit) = body(&api, incoming, false).await?;
     let input = decode_finish(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     api.removal
-        .finish_host(&token, input.host_id, &input.review, now)
+        .request_browser_removal(
+            &token,
+            input.host_id,
+            Some(&input.review),
+            surface,
+            address,
+            now,
+        )
         .await
-        .map(Json)
+        .map(|event| (StatusCode::PRECONDITION_REQUIRED, Json(event)))
         .map_err(|error| failure(&error))
+}
+
+/// Route the legacy revoke-only operation through the same host action gate.
+async fn revoke(
+    State(api): State<Api>,
+    incoming: axum::extract::Request,
+) -> Result<impl IntoResponse, StatusCode> {
+    let (surface, address) = requester(&incoming);
+    let (token, now, bytes, _permit) = body(&api, incoming, false).await?;
+    let input: Forget = decode(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    api.removal
+        .request_browser_removal(&token, input.host_id, None, surface, address, now)
+        .await
+        .map(|event| (StatusCode::PRECONDITION_REQUIRED, Json(event)))
+        .map_err(|error| failure(&error))
+}
+
+/// Trust the address from ingress. A claimed adapter name carries no authority.
+fn requester(
+    request: &axum::extract::Request,
+) -> (
+    infraternal_plugin_api::authority::Surface,
+    Option<std::net::IpAddr>,
+) {
+    use infraternal_plugin_api::authority::{SURFACE_HEADER, Surface};
+    let surface = match request
+        .headers()
+        .get(SURFACE_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some(label) => Surface::reported(Some(label)),
+        None => Surface::Web,
+    };
+    let address = request
+        .extensions()
+        .get::<crate::runtime::ClientAddress>()
+        .map(|source| source.0);
+    (surface, address)
 }
 
 /// Preserve safe failure categories without returning database diagnostics or proof contents.

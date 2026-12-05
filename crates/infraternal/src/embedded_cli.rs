@@ -15,6 +15,9 @@ pub(crate) struct Options {
     /// Override only the embedded node's private mesh state directory.
     #[arg(long, hide = true)]
     pub(crate) mesh_state: Option<PathBuf>,
+    /// The coordinator hostname from the parent server configuration.
+    #[arg(long, hide = true, requires = "fd")]
+    pub(crate) mesh_server_host: Option<String>,
 }
 
 /// The reduced command line of the trusted inherited-fd child, including its private Mesh path.
@@ -66,6 +69,14 @@ pub(crate) fn run_if_requested() -> Option<ExitCode> {
     let Some(fd) = options.fd else {
         return Some(ExitCode::from(2));
     };
+    // The child restores mesh DNS before handling a request from the parent.
+    if let Some(host) = options.mesh_server_host.as_deref() {
+        #[cfg(feature = "remote")]
+        infraternal_plugin_api::name_lookup::set_bypass_hosts([host]);
+        #[cfg(all(feature = "plugin-mesh", any(target_os = "linux", target_os = "macos")))]
+        infraternal_plugin_mesh::node_actions::set_protected_dns_server_hosts([host]);
+        let _ = host;
+    }
     // The namespace matrix takes this inherited-fd path instead of the public parser.
     #[cfg(all(feature = "mesh-transport-proof", target_os = "linux"))]
     crate::remote::enable_fixture_relay_websocket();

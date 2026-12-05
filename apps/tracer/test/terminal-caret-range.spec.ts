@@ -11,7 +11,10 @@ import { expect, test, type Page } from "playwright/test";
 async function open(page: Page): Promise<void> {
   await page.setViewportSize({ width: 900, height: 600 });
   await page.context().request.post("/__mock/reset");
-  await page.context().request.post("/__mock/open-terminal");
+  // The test double accepts a non-Secure fixture cookie on plain HTTP loopback.
+  const origin = test.info().project.use.baseURL!;
+  const seeded = await page.request.get("/auth/status", { headers: { referer: origin + "/?mock=1&proto=product" } });
+  expect(seeded.headers()["set-cookie"]?.startsWith("infraternal-mock-session=")).toBe(true);
   await page.goto("/?mock=1&bg=none");
   await expect.poll(() => page.evaluate(() => window.__tracerTestDouble?.isConnected() === true), { timeout: 30_000 }).toBe(true);
   await page.evaluate(() => window.__tracerTestDouble!.seedPrompt());
@@ -47,8 +50,7 @@ test("a caret range in the host is cleared while the input has focus, and typing
   await expect.poll(() => page.evaluate(() => window.__tracerTestDouble!.screenText())).toContain("echo caret");
 });
 
-test("the clipboard selection survives: a dragged selection keeps its text and copies", async ({ page, context }) => {
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+test("the clipboard selection survives: a dragged selection keeps its text and copies", async ({ page }) => {
   await open(page);
   await page.evaluate(() => window.__tracerTestDouble!.writeText("alpha beta gamma\r\n"));
   const box = (await page.locator("#terminal-host canvas").first().boundingBox())!;
@@ -62,8 +64,17 @@ test("the clipboard selection survives: a dragged selection keeps its text and c
   await putCaretInHost(page);
   await expect.poll(() => hostRanges(page)).toBe(0);
   expect(await page.evaluate(() => window.__tracerTestDouble!.selectionText())).toBe(chosen);
-  await page.keyboard.press(process.platform === "darwin" ? "Meta+c" : "Control+c");
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(chosen);
+  await page.keyboard.press("ControlOrMeta+c");
+  await page.evaluate(() => {
+    document.querySelector("#terminal-host textarea")!.addEventListener("paste", (event) => {
+      document.body.dataset.clipboard = event.clipboardData?.getData("text/plain") ?? "";
+      document.body.dataset.clipboardTrusted = String(event.isTrusted);
+    }, { capture: true, once: true });
+  });
+  await page.keyboard.press("ControlOrMeta+v");
+  await expect.poll(() => page.locator("body").getAttribute("data-clipboard")).toBe(chosen);
+  await expect(page.locator("body")).toHaveAttribute("data-clipboard-trusted", "true");
+  await expect.poll(() => page.evaluate(() => window.__tracerTestDouble!.screenText())).toContain(chosen);
 });
 
 test("a range that has length is a selection and is never cleared", async ({ page }) => {

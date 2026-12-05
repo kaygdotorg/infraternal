@@ -2415,6 +2415,11 @@ access (#341 B19).
        A link always needs the person's own passkey; an administrator cannot
        approve one on their behalf (a visible machine grant is the stopgap).
      - *Later (owner, 2026-11-21, #557):* commercial code is not an ee/ directory: it lives in kayg/infraternal-enterprise (D277).
+     - *Later (owner, 2026-12-04, #705):* every authorised peer may answer
+       one bounded tunnel check: a tiny, rate-limited echo inside the tunnel
+       that opens no service. A peer with only a port grant (for example TCP
+       22) can then still be checked and recovered after a silent UDP stop.
+       Application access stays exactly as its grants say. Owner: "agreed".
 236. **Session rows say what is in them (owner, 2026-10-11):** a session's
      label is, in order, the name a person gave it, the foreground program
      (`htop`, `cargo test`), or the current folder's last component (`~` for
@@ -6425,3 +6430,57 @@ access (#341 B19).
      waits for the owner's answer.
      - **Rejected:** Fable, other Claude reasoning levels and a third
        concurrent Claude job.
+
+449. **Machine identity: a passkey-signed roster is the authority; no CA key
+     on the coordinator (owner, 2026-12-04, #763; replaces D133 and D168
+     when its design and measurements land; extends D416 and D434):**
+     The owner asked for a design both simpler and more secure than a
+     renewal-only signer on the coordinator, and approved this one: "I love
+     it!"
+     - **Admission.** An administrator's passkey unlocks a signing key on
+       their own device. That key adds the machine's key to the roster once,
+       with the D434 composite signature. For unattended installs, a setup
+       key that an administrator signed earlier (limited uses, expiry, tags)
+       admits a machine without a person present.
+     - **Trust.** A machine is trusted while its key is in the latest
+       roster. There are no expiring machine certificates and no renewal,
+       so a cold start locks nothing that existing machines need.
+     - **Removal.** An administrator signs a new roster generation with a
+       passkey tap. Every peer keeps the highest generation it has seen,
+       passes it on, and refuses older ones. A peer fetches the roster on
+       every reconnect.
+     - **Why.** The coordinator holds no signing key, so whoever controls
+       it can neither add nor renew a member. Renewal code and the
+       coordinator CA go away.
+     - **Accepted cost.** There is no automatic expiry as a safety net. A
+       stolen key of a removed machine works only with a peer that still
+       has an old roster.
+     - **Before code.** A job writes the design (roster format, generation
+       pinning and gossip, setup key limits, mTLS changes, migration from
+       D168) and measures roster checks, which run once per generation, not
+       per connection.
+     - **Rejected:** a renewal-only signer on the coordinator plus setup
+       keys (more parts, and a key on the coordinator); keeping D168 (the
+       CA stays locked after a cold start until a passkey tap).
+
+450. **Terminal permits in an outage, permit audit, and wiping proxy
+     plaintext (owner, 2026-12-04, #580, #609; answers D426 and extends
+     D439):**
+     - **Offline pass.** A machine applies its last rules to a new terminal
+       only during a coordinator outage that it saw itself, and only while
+       its clock is trustworthy: "Only when the machine itself saw the
+       coordinator go quiet, and its clock is trustworthy". After a reboot
+       without reliable time, it refuses new terminals until the
+       coordinator answers.
+     - **Permit audit.** "Log when a session is let in and when it is
+       cut". The audit records admission and every cut, not each 15-minute
+       renewal.
+     - **Credential proxy plaintext.** "Small wipe hooks in the HTTP and
+       TLS libraries". Opt-in wipe hooks in the HTTP and TLS crates are
+       carried as small pinned patches and offered upstream. The proxy wipes
+       every received plaintext buffer after use. Grants stay off until the
+       patches are reviewed and the proxy is measured end to end.
+     - **Rejected:** offline passes after any missed renewal (a machine
+       with a wrong clock could extend old rules); auditing every renewal
+       (noise without new information); copying buffers out and wiping only
+       our copies (the libraries' own buffers would keep plaintext).

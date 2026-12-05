@@ -10,6 +10,7 @@ use infraternal_plugin_api::{
 };
 use infraternal_plugin_remote::remote_bindings::{Bindings, LeasedBinding};
 use infraternal_protocol::Frame;
+use quinn::AsyncUdpSocket;
 use std::net::IpAddr;
 
 /// Only TLS alert codes count as an identity refusal; other QUIC failures do not trigger the fallback.
@@ -2407,8 +2408,50 @@ async fn watch_https_after_changes_drops_silent_link_at_1s_deadline() {
     );
 }
 
-/// J1552 P1-2: `watch_link_after_changes` drops an unanswered QUIC link at the
-/// concrete 1 s `NETWORK_CHANGE_PING_DEADLINE` (fails if raised to 60 s).
+/// Gates client input and signals when Quinn handles the receive barrier.
+#[derive(Debug)]
+struct CuttableReceive {
+    path: Arc<PathSocket>,
+    closed: std::sync::atomic::AtomicBool,
+    rebound: tokio::sync::Notify,
+}
+
+impl AsyncUdpSocket for CuttableReceive {
+    /// Quinn creates a poller when its connection handles the rebind event.
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            self.rebound.notify_one();
+        }
+        self.path.clone().create_io_poller()
+    }
+
+    /// Sends through the selected path, including the silent destination.
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+        self.path.try_send(transmit)
+    }
+
+    /// Leaves any unread datagrams in the socket once the fixture cuts input.
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<io::Result<usize>> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            std::task::Poll::Pending
+        } else {
+            self.path.poll_recv(cx, bufs, meta)
+        }
+    }
+
+    /// Keeps the physical socket and address the same across the barrier.
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.path.local_addr()
+    }
+}
+
+/// J1552 P1-2: `watch_link_after_changes` drops an unanswered QUIC link at
+/// the concrete 1 s `NETWORK_CHANGE_PING_DEADLINE` (fails if raised to 60 s).
 #[tokio::test]
 async fn watch_link_after_changes_drops_silent_quic_link_at_1s_deadline() {
     let ca = root();
@@ -2419,17 +2462,55 @@ async fn watch_link_after_changes_drops_silent_quic_link_at_1s_deadline() {
     );
     let enrolled = server.endpoint.local_addr().unwrap();
     let identity = identity(&ca, enrolled);
-    let link = connect(&identity, None, enrolled, ServerLinkKind::Fallback, false)
+    let driver = DialRuntime::new();
+    let path = PathSocket::from_udp(
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        enrolled,
+        driver.runtime().as_ref(),
+    )
+    .unwrap();
+    let socket = Arc::new(CuttableReceive {
+        path: path.clone(),
+        closed: std::sync::atomic::AtomicBool::new(false),
+        rebound: tokio::sync::Notify::new(),
+    });
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket.clone(),
+        driver.runtime(),
+    )
+    .unwrap();
+    endpoint.set_default_client_config(
+        remote_quic::client_config(&identity.identity, &identity.roots).unwrap(),
+    );
+    let connection = super::super::quic_connect(&endpoint, &identity)
         .await
         .unwrap();
-    // Settle the initial handshake with one live ping while the server answers,
-    // then point the path at a silent UDP socket so no server ACK can arrive.
-    if let Connected::Quic(connection) = &link.connected {
-        assert!(super::quic_ping_within(connection, Duration::from_secs(2)).await);
-    }
+    assert!(super::quic_ping_within(&connection, Duration::from_secs(2)).await);
+
     let silent = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
-    let silent_addr = silent.local_addr().unwrap();
-    link.path.as_ref().unwrap().use_mesh(silent_addr);
+    path.use_mesh(silent.local_addr().unwrap());
+    socket
+        .closed
+        .store(true, std::sync::atomic::Ordering::Release);
+    // Rebind queues an event behind any datagrams already handed to the
+    // connection driver. It processes that queue in order before making the
+    // new poller. Both socket references share the closed receive gate.
+    endpoint.rebind_abstract(socket.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), socket.rebound.notified())
+        .await
+        .expect("QUIC must process the receive barrier before the probe");
+    let frames = || format!("{:?}", connection.stats().frame_rx);
+    let link = Link {
+        connected: Connected::Quic(connection.clone()),
+        endpoint: Some(endpoint),
+        driver: Some(driver),
+        path: Some(path),
+        address: enrolled,
+        proof: None,
+        standby: tokio::sync::watch::channel(None).0,
+    };
     let changes = infraternal_plugin_api::network_change::NetworkChanges::new();
     let mut net_rx = changes.subscribe();
     changes.publish(
@@ -2437,17 +2518,24 @@ async fn watch_link_after_changes_drops_silent_quic_link_at_1s_deadline() {
             source_changed: true,
         },
     );
+    // The received-frame counters name any frame that kept the link alive
+    // when this test fails (#754): a late answer shows up as a changed count.
+    let before = frames();
     let started = tokio::time::Instant::now();
-    tokio::time::timeout(
+    let dropped = tokio::time::timeout(
         Duration::from_secs(5),
         super::watch_link_after_changes(&link, &mut net_rx),
     )
-    .await
-    .expect("silent QUIC link must drop at the 1 s deadline, not hang");
+    .await;
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(2),
-        "expected silent QUIC link to drop at 1 s deadline, took {elapsed:?}"
+        dropped.is_ok()
+            && elapsed >= Duration::from_millis(900)
+            && elapsed < Duration::from_secs(2),
+        "expected silent QUIC link to drop at 1 s deadline, took {elapsed:?} (hung: {}); \
+         received frames before the probe: {before}; after: {}",
+        dropped.is_err(),
+        frames()
     );
     drop(server);
 }

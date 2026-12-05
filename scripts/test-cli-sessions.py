@@ -45,6 +45,18 @@ def cli(binary, state, *args, code=0):
     return reply
 
 
+def check_session_schema(binary, verb, success, miss):
+    """The generated CLI contract accepts the success data and the typo suggestion."""
+    rendered = subprocess.check_output([binary, 'skill', 'sessions', verb], text=True, timeout=HANG)
+    schema = json.loads(rendered.split('## Outputs and JSON shape', 1)[1].split('```json\n', 1)[1].split('\n```', 1)[0])
+    data = schema['properties']['data']
+    assert data['properties']['suggested_session']['type'] == 'string', verb
+    assert 'suggested_session' not in data.get('required', ()), verb
+    for reply in (success, miss):
+        assert reply['data'].keys() <= data['properties'].keys(), verb
+        assert all(field in reply['data'] for field in data.get('required', ())), verb
+
+
 def inside(binary, state):
     """These subprocesses descend from the real saved shell, not the test runner."""
     cli(binary, state, 'new', 'other-machine', '--name', 'denied', code=3)
@@ -58,12 +70,41 @@ def inside(binary, state):
     rows = cli(binary, state)['data']['sessions']
     assert any(row['name'] == 'build' for row in rows), rows
     assert [row['id'] for row in rows] == sorted(row['id'] for row in rows), rows
-    missing = cli(binary, state, 'send', 'local:biuld', 'x', code=4)
-    assert 'Did you mean "build"?' in missing['message'], missing
+    marker = 'J1628_SYNTHETIC_TERMINAL_INPUT'
+    write_misses = {}
+    for verb, payload in [('send', [marker]), ('close', [])]:
+        missing = cli(binary, state, verb, 'local:biuld', *payload, code=4)
+        assert marker not in json.dumps(missing), 'send diagnostics copy terminal input'
+        assert missing['data']['suggested_session'] == 'build'
+        assert 'local:build' in missing['next_step'], 'write hint must show the suggested target'
+        assert 'confirm' in missing['next_step'].lower(), 'write hint must require confirmation'
+        assert not missing['next_step'].startswith('infraternal '), 'write hint must not be runnable'
+        write_misses[verb] = missing
+    text_miss = subprocess.run(
+        [binary, 'sessions', '--state', str(state), 'send', 'local:biuld', marker],
+        capture_output=True, text=True, timeout=HANG, check=False)
+    assert text_miss.returncode == 4
+    assert marker not in text_miss.stdout + text_miss.stderr, 'human diagnostic copies terminal input'
+    assert 'local:build' in text_miss.stdout + text_miss.stderr
+    expected = ['infraternal', '--json', 'sessions', f'--state={state}']
+    missing_read = cli(binary, state, 'read', 'local:biuld', '--last', '2', code=4)
+    retry = shlex.split(missing_read['next_step'])
+    assert retry == expected + ['read', '--last', '2', 'local:build'], missing_read
+    completed = subprocess.run([binary, *retry[1:]], capture_output=True, timeout=HANG, check=False)
+    assert completed.returncode == 0, completed.stdout
+    cli(binary, state, 'new', 'local', '--name', 'bild')
+    ambiguous = cli(binary, state, 'close', 'local:biuld', code=4)
+    assert ambiguous['data']['suggested_session'] in ('build', 'bild')
+    assert 'confirm' in ambiguous['next_step'].lower()
+    assert not ambiguous['next_step'].startswith('infraternal ')
+    assert {'build', 'bild'} <= {row['name'] for row in cli(binary, state)['data']['sessions']}
+    cli(binary, state, 'close', 'local:bild')
     sent = cli(binary, state, 'send', 'local:build', "printf 'OUTPUT_%s\\n' READY\n")
     assert sent['data']['bytes_sent'] > 0
+    check_session_schema(binary, 'send', sent, write_misses['send'])
     cli(binary, state, 'send', 'local:build', "printf 'OUTPUT_%s\\n' SECOND\n")
     read = read_until(binary, state, 'local:build', '2', 'OUTPUT_SECOND')
+    check_session_schema(binary, 'read', read, missing_read)
     assert len(read['data']['text'].rstrip('\n').split('\n')) <= 2, read
     target = next(row for row in rows if row['name'] == 'build')
     with socket.socket(socket.AF_UNIX) as peer:
@@ -80,7 +121,8 @@ def inside(binary, state):
     shell_pid = (Path(f'/proc/{shim_pid}/task/{shim_pid}/children').read_text().split())[0]
     cli(binary, state, 'send', 'local:build', "sh -c \"printf 'FOREGROUND_%s\\\\n' READY; exec sleep 20\"\n")
     read_until(binary, state, 'local:build', '4', 'FOREGROUND_READY')
-    cli(binary, state, 'close', 'local:build')
+    closed = cli(binary, state, 'close', 'local:build')
+    check_session_schema(binary, 'close', closed, write_misses['close'])
     # Without close the shell outlives its 20 s foreground job, so the hang
     # bound still separates a working close from a broken one.
     wait_for(lambda: not Path(f'/proc/{shell_pid}').exists(),
