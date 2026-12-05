@@ -1745,7 +1745,7 @@ dependencies = [
 [[package]]
 name = "gotatun"
 version = "0.11.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=2b1325f4748ef5424221c22754520bd2215ab535#2b1325f4748ef5424221c22754520bd2215ab535"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=3f8bbc420b1e79975eaf2ed750226b5ae9475552#3f8bbc420b1e79975eaf2ed750226b5ae9475552"
 dependencies = [
  "base64 0.22.1",
  "bitfield-struct",
@@ -1782,7 +1782,7 @@ dependencies = [
 [[package]]
 name = "gotatun-crypto"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=2b1325f4748ef5424221c22754520bd2215ab535#2b1325f4748ef5424221c22754520bd2215ab535"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=3f8bbc420b1e79975eaf2ed750226b5ae9475552#3f8bbc420b1e79975eaf2ed750226b5ae9475552"
 dependencies = [
  "ring",
  "x25519-dalek",
@@ -1791,7 +1791,7 @@ dependencies = [
 [[package]]
 name = "gotatun-noise"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=2b1325f4748ef5424221c22754520bd2215ab535#2b1325f4748ef5424221c22754520bd2215ab535"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=3f8bbc420b1e79975eaf2ed750226b5ae9475552#3f8bbc420b1e79975eaf2ed750226b5ae9475552"
 dependencies = [
  "aead",
  "blake2",
@@ -1814,7 +1814,7 @@ dependencies = [
 [[package]]
 name = "gotatun-packet"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=2b1325f4748ef5424221c22754520bd2215ab535#2b1325f4748ef5424221c22754520bd2215ab535"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=3f8bbc420b1e79975eaf2ed750226b5ae9475552#3f8bbc420b1e79975eaf2ed750226b5ae9475552"
 dependencies = [
  "bitfield-struct",
  "bytes",
