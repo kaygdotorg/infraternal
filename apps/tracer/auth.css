@@ -44,6 +44,8 @@
 /* The shared tick and counter assume a dark card: ink on the fill, a white hairline. */
 .auth-screen:not(.flow-layer) .tick { color: var(--on-fg); box-shadow: inset 0 0 0 1.5px var(--edge); }
 .auth-screen:not(.flow-layer) .busy-count { color: var(--on-fg); opacity: 0.6; }
+/* A counter in body text (the start-up "Connecting" card, #769) sits on the card, not on a filled button: it takes the lede's ink. */
+.auth-screen:not(.flow-layer) .auth-lede .busy-count { color: var(--fg-2); opacity: 1; }
 .auth-screen {
   --ease: cubic-bezier(0.23, 1, 0.32, 1);
   position: fixed;
