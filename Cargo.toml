@@ -246,5 +246,9 @@ opt-level = "z"
 [patch.crates-io]
 # Clear temporary ML-DSA key material until a release includes the fix (#762).
 libcrux-ml-dsa = { git = "https://github.com/kaygdotorg/libcrux", rev = "18aae34b52c1b5abe5ce9d9eb216c81c9e9f54bd" }
+# ML-KEM comes from the same pin, so its shared libcrux crates (sha3, intrinsics, traits, ...)
+# resolve to one source. Mixing registry and git copies of the same versions breaks the Nix
+# vendor directory (J1847).
+libcrux-ml-kem = { git = "https://github.com/kaygdotorg/libcrux", rev = "18aae34b52c1b5abe5ce9d9eb216c81c9e9f54bd" }
 russh = { path = "vendor/russh" }
 russh-sftp = { path = "vendor/russh-sftp" }
