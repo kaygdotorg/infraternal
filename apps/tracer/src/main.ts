@@ -254,12 +254,13 @@ async function start(): Promise<void> {
  * after {@link CONNECTING_AFTER_MS} it shows "Connecting" with the elapsed time, and after {@link UNREACHABLE_AFTER_MS}
  * the offline card with the sentence for the case (no network, or the server not reachable). Whatever screen the
  * answer leads to replaces either card. What wakes up: two one-shot timeouts and, while "Connecting" shows, the shared
- * count-up's four updates a second; all of them stop at the first answer or once the offline card shows.
+ * count-up's four updates a second; all of them stop at the first answer or once the offline card shows. "Try again"
+ * uses it with `showConnecting` false: only the deadline, since its button already counts.
  */
-function watchStartup(fontsReady: Promise<void>): void {
+function watchStartup(fontsReady: Promise<void>, showConnecting = true): void {
   endStartupWait();
   let busy: ReturnType<typeof loading> | undefined;
-  const connecting = window.setTimeout(() => {
+  const connecting = !showConnecting ? 0 : window.setTimeout(() => {
     void fontsReady.then(() => {
       if (startupWait !== stop) return;
       installTooltips();
@@ -310,6 +311,8 @@ function renderOffline(): void {
 
 /** Retry startup with fresh auth requests after a connection failure or cooldown. */
 async function refreshAuth(): Promise<void> {
+  // The same deadline as start-up, without the "Connecting" card: the button already shows the wait (J1875 N2).
+  watchStartup(Promise.resolve(), false);
   try {
     await showAuthState(await checkStatus());
   } catch (error: unknown) {
