@@ -249,8 +249,7 @@ mod review_j375_padding_tests {
         let packet = Packet::from_bytes(bytes::BytesMut::from(
             vec![0_u8; usize::from(narrow_inner)].as_slice(),
         ));
-        let Some(WgKind::Data(encrypted)) =
-            sender.handle_outgoing_packet(packet, || watcher.get())
+        let Some(WgKind::Data(encrypted)) = sender.handle_outgoing_packet(packet, || watcher.get())
         else {
             panic!("data packet");
         };
