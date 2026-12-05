@@ -16,6 +16,8 @@ pub mod dns;
 pub mod dns_state;
 /// Bind saved mesh state to a coordinator and an enrolled public identity.
 pub mod enrolment;
+/// One-shot outside reachability checks of infraternal's own listeners (#705).
+pub mod ingress_probe;
 /// Resolve a preferred listener port and whether fallback is allowed.
 pub mod listen_port;
 /// Derive interface MTUs and per-peer packet budgets from underlay MTUs.
