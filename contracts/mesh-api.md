@@ -86,6 +86,16 @@ only (D180).
 before writer waits commit out of order. `live` is true when the newest
 successful observation is within the 30-second live window. RTT is in
 microseconds.
+A node whose own listeners the coordinator checks from outside (#705, J1856)
+also carries `"ingress":IngressResult[]`, absent when none is checked.
+`IngressResult` is
+`{"listener":"https"|"mesh","protocol":"tcp"|"udp","address"?:"ip:port","port":u16,"status":IngressStatus,"source"?:u64}`.
+`IngressStatus` is `{"state":"checking"|"reachable"|"blocked"|"refused"}` or
+`{"state":"not_checked","reason":"no_outside_machine"|"no_public_address"|"kernel_engine"|"target_unsupported"|"source_failed"}`.
+`source` is the node that sent the probe. The result is runtime state: a
+change resends each watch's snapshot without advancing the revision. The node
+control messages `mesh.ingress.probe` and `mesh.ingress.expect` that produce
+it are not part of this API ([outside check](../docs/user/40-mesh/15-outside-check.md)).
 `MeshTag` is `{"name":string,"members":u64[]}`; member IDs are sorted.
 `MeshSnapshot` is `{"revision":u64,"nodes":MeshNode[],"tags":MeshTag[],"grants":MeshGrant[],"next_cursor"?:{"revision":u64,"offset":usize}}`.
 The snapshot is permission-filtered and read from one consistent database

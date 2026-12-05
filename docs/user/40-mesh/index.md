@@ -9,6 +9,7 @@ The mesh is a private network that joins your machines.
 Every machine joins the mesh, and the traffic between two machines is encrypted with WireGuard. The keys involved renew by themselves while a machine is online. See [Between machines](/docs/reference/keys/#between-machines) for each key and how long it lasts.
 
 - [Mesh networking](/docs/mesh/networking/) explains the UDP port, direct connections through firewalls, and host input rules.
+- [Outside reachability check](/docs/mesh/outside-check/) explains how infraternal checks from another machine that its own ports are reachable, and how to read a failure in the Inbox.
 - [Mesh DNS](/docs/mesh/names/) explains machine names, split DNS on Linux and macOS, and how hidden names are answered.
 - [Subnet routes](/docs/mesh/networks/) explains sharing private IPv4 networks behind a Linux machine, approving them in the app, and how clients route them.
 
