@@ -405,21 +405,29 @@ impl Auth {
         self
     }
 
-    /// Show the copyable local command, including its directory only while setup is open.
+    /// Show the copyable local command. This page is public, so it names the
+    /// data folder only while setup is open and only where the CLI cannot find
+    /// the folder by itself: a foreground server, a user service, or macOS
+    /// launchd. An installed system service is found from its unit file, so
+    /// its command stays `sudo infraternal server setup-token` (sudo because
+    /// the service's data belongs to root).
     fn setup_token_command(&self, required: bool) -> String {
+        if self.system_service {
+            return crate::cli::setup_token_command(true, None);
+        }
         let data_dir = if required {
             self.setup_data_dir.as_deref()
         } else {
             None
         };
-        if let Some(data_dir) = data_dir.filter(|_| !self.system_service) {
+        if let Some(data_dir) = data_dir {
             // Binding can use a short relative socket path even when its
             // absolute path is too long for connect. Run from the socket directory.
             let directory = infraternal_plugin_api::present::shell_quote(data_dir);
             let command = crate::cli::setup_token_command(false, Some("."));
             return format!("cd {directory} && {command}");
         }
-        crate::cli::setup_token_command(self.system_service, data_dir)
+        crate::cli::setup_token_command(false, None)
     }
 
     /// Subscribe to the successful owner-enrollment event used to retire its CLI socket.

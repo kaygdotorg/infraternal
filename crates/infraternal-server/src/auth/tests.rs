@@ -2697,12 +2697,25 @@ async fn public_status_and_discoverable_http_login() {
             "setup_token_command":"infraternal server setup-token",
         })
     );
-    let system_app = router(auth.with_setup_location(true, Some("/srv/owner's data")));
+    let system_app = router(auth.clone().with_setup_location(true, Some("/srv/owner's data")));
     assert_eq!(
         http_post_json(&system_app, "status", json!({})).await.2,
         json!({
             "setup_required":true,
-            "setup_token_command":"sudo infraternal server setup-token --data '/srv/owner'\\''s data'",
+            // A system service is found from its unit file: no data folder is revealed.
+            "setup_token_command":"sudo infraternal server setup-token",
+        })
+    );
+    // A foreground or launchd server names its folder, quoted, from that folder.
+    let foreground = router(
+        auth.clone()
+            .with_setup_location(false, Some("/srv/owner's data")),
+    );
+    assert_eq!(
+        http_post_json(&foreground, "status", json!({})).await.2,
+        json!({
+            "setup_required":true,
+            "setup_token_command":"cd '/srv/owner'\\''s data' && infraternal server setup-token --data .",
         })
     );
     assert_eq!(headers[axum::http::header::CACHE_CONTROL], "no-store");
