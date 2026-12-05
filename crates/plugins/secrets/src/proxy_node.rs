@@ -791,7 +791,7 @@ where
 {
     let Ok(stream) = tls
         .accept_with(socket, |connection| {
-            connection.enable_receive_buffer_wiping()
+            connection.enable_receive_buffer_wiping();
         })
         .await
     else {
