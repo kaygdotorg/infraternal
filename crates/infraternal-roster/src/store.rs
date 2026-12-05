@@ -11,7 +11,12 @@
 //! - `changes.log`: every change after that checkpoint, each one a 4-byte
 //!   big-endian length and the change bytes;
 //! - `pin.bin`: the newest [`Pin`] (deployment, generation, head digest)
-//!   plus the checkpoint's own pin, replaced atomically.
+//!   plus the checkpoint's own pin, replaced atomically;
+//! - `fork.bin`, only after a proven fork: the two competing changes
+//!   ([`ForkEvidence`]). While it exists, [`PinStore::load`] returns a
+//!   halted verifier that refuses every change, so a restart does not
+//!   forget the fork. [`PinStore::initialize`] with a verifier that is not
+//!   halted (a pinned recovery or re-pair) removes it.
 //!
 //! Recording a change appends it to the log, syncs, and then replaces the
 //! pin (write a temporary file, sync, rename, sync the directory). Only
@@ -32,11 +37,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-use crate::fsutil::{create_private_dir, write_atomic};
+use crate::codec::Reader;
+use crate::fsutil::{create_private_dir, sync_dir, write_atomic};
+use crate::limits;
 
 use crate::error::{DecodeError, RosterError};
 use crate::object::Pin;
-use crate::verify::{Offer, Verifier};
+use crate::verify::{ForkEvidence, Offer, Verifier};
 
 /// Changes kept in the log before the caller should compact.
 pub const COMPACT_AFTER: usize = 256;
@@ -71,6 +78,12 @@ pub struct PinStore {
 /// Size of `pin.bin`: head pin then checkpoint pin.
 const PIN_FILE_BYTES: usize = 2 * Pin::BYTES;
 
+/// File holding fork evidence after a proven fork.
+const FORK_FILE: &str = "fork.bin";
+
+/// Largest valid `fork.bin`: a generation and two framed changes.
+const FORK_FILE_MAX: usize = 8 + 2 * (4 + limits::MAX_DELTA_BYTES);
+
 impl PinStore {
     /// Open (or create) the store directory. It is created with mode 0700
     /// on Unix.
@@ -90,14 +103,55 @@ impl PinStore {
     /// # Errors
     ///
     /// [`StoreError::Io`] on a write failure.
+    ///
+    /// The store keeps the verifier's halt state: fork evidence is written
+    /// when the verifier is halted and removed when it is not. Removing it
+    /// is the last step, so a crash before it leaves the store halted.
     pub fn initialize(&mut self, verifier: &Verifier) -> Result<Pin, StoreError> {
+        if let Some(evidence) = verifier.halted() {
+            self.write_fork(evidence)?;
+        }
         let (bytes, pin) = verifier.checkpoint();
         write_atomic(&self.dir, &checkpoint_name(pin.generation), &bytes)?;
         self.write_pin(&pin, &pin)?;
         write_atomic(&self.dir, "changes.log", &[])?;
         self.remove_old_checkpoints(pin.generation)?;
+        if verifier.halted().is_none() {
+            match fs::remove_file(self.dir.join(FORK_FILE)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => sync_dir(&self.dir)?,
+            }
+        }
         self.logged = 0;
         Ok(pin)
+    }
+
+    /// Offer a change to `verifier` and keep the store in step: an applied
+    /// change is recorded, and a change that proves a fork has its
+    /// evidence written before the error returns.
+    ///
+    /// This is the call peers use for every change from the network.
+    ///
+    /// # Errors
+    ///
+    /// The verifier's refusal ([`RosterError::Halted`] after a fork), or
+    /// [`StoreError::Io`]. After an I/O error on an applied change the
+    /// caller must not publish the verifier's new head: drop it and
+    /// [`PinStore::load`] again.
+    pub fn offer(&mut self, verifier: &mut Verifier, change: &[u8]) -> Result<Offer, StoreError> {
+        match verifier.offer(change) {
+            Ok(Offer::Applied) => {
+                self.record(verifier, change)?;
+                Ok(Offer::Applied)
+            }
+            Ok(other) => Ok(other),
+            Err(error) => {
+                if let Some(evidence) = verifier.halted() {
+                    self.write_fork(evidence)?;
+                }
+                Err(error.into())
+            }
+        }
     }
 
     /// Persist one change the verifier just applied. Call it before
@@ -107,7 +161,14 @@ impl PinStore {
     ///
     /// [`StoreError::Io`] on a write failure; the caller must then not use
     /// the new generation.
+    ///
+    /// A halted verifier has its fork evidence written instead, and
+    /// [`RosterError::Halted`] is returned.
     pub fn record(&mut self, verifier: &Verifier, change: &[u8]) -> Result<(), StoreError> {
+        if let Some(evidence) = verifier.halted() {
+            self.write_fork(evidence)?;
+            return Err(RosterError::Halted.into());
+        }
         let len = u32::try_from(change.len())
             .map_err(|_| RosterError::Decode(DecodeError::OverLimit("change bytes")))?;
         let mut log = OpenOptions::new()
@@ -219,8 +280,54 @@ impl PinStore {
         if now.generation == head.generation && now.digest != head.head {
             return Err(RosterError::PinMismatch.into());
         }
+        if let Some(evidence) = self.read_fork()? {
+            verifier.restore_halt(evidence)?;
+        }
         self.logged = count;
         Ok(verifier)
+    }
+
+    /// Write fork evidence atomically: the generation, then each change
+    /// with a 4-byte big-endian length.
+    fn write_fork(&self, evidence: &ForkEvidence) -> Result<(), StoreError> {
+        let mut bytes = Vec::with_capacity(16 + evidence.ours.len() + evidence.theirs.len());
+        bytes.extend_from_slice(&evidence.generation.to_be_bytes());
+        for change in [&evidence.ours, &evidence.theirs] {
+            let len = u32::try_from(change.len())
+                .map_err(|_| RosterError::Decode(DecodeError::OverLimit("change bytes")))?;
+            bytes.extend_from_slice(&len.to_be_bytes());
+            bytes.extend_from_slice(change);
+        }
+        Ok(write_atomic(&self.dir, FORK_FILE, &bytes)?)
+    }
+
+    /// Read stored fork evidence, if any.
+    fn read_fork(&self) -> Result<Option<ForkEvidence>, StoreError> {
+        let mut bytes = Vec::new();
+        match File::open(self.dir.join(FORK_FILE)) {
+            Ok(file) => file
+                .take(FORK_FILE_MAX as u64 + 1)
+                .read_to_end(&mut bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut r = Reader::new(&bytes);
+        let generation = r.u64().map_err(RosterError::from)?;
+        let mut change = || -> Result<std::sync::Arc<[u8]>, DecodeError> {
+            let len = r.u32()? as usize;
+            if len > limits::MAX_DELTA_BYTES {
+                return Err(DecodeError::OverLimit("change bytes"));
+            }
+            Ok(std::sync::Arc::from(r.take(len)?))
+        };
+        let ours = change().map_err(RosterError::from)?;
+        let theirs = change().map_err(RosterError::from)?;
+        r.finish().map_err(RosterError::from)?;
+        Ok(Some(ForkEvidence {
+            generation,
+            ours,
+            theirs,
+        }))
     }
 
     /// Replace `pin.bin` atomically.

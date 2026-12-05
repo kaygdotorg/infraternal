@@ -293,3 +293,47 @@ fn torn_append_then_record_still_loads() {
         assert_eq!(again.head(), v.head());
     }
 }
+
+/// R3 (F3): a proven fork offered through the pin store halts the
+/// verifier, and the halt survives a restart until a pinned recovery
+/// re-initializes the store.
+#[test]
+fn fork_halt_survives_restart() {
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("roster");
+    let mut v = fx.verifier();
+    let mut store = PinStore::open(&root).unwrap();
+    store.initialize(&v).unwrap();
+    let parent = v.view();
+    let (a, secret_a) = machine(vec![]);
+    let (b, secret_b) = machine(vec![]);
+    let ours = add_machine_change(&fx, &parent, &a, &secret_a);
+    let theirs = add_machine_change(&fx, &parent, &b, &secret_b);
+    assert_eq!(store.offer(&mut v, &ours).unwrap(), Offer::Applied);
+    assert!(store.offer(&mut v, &theirs).is_err());
+    assert!(v.halted().is_some());
+
+    let mut reloaded = PinStore::open(&root).unwrap().load().unwrap();
+    assert!(reloaded.halted().is_some());
+    let (c, secret_c) = machine(vec![]);
+    let next = add_machine_change(&fx, &reloaded.view(), &c, &secret_c);
+    assert!(reloaded.offer(&next).is_err());
+    // Compaction of a halted verifier keeps the halt.
+    PinStore::open(&root).unwrap().compact(&reloaded).unwrap();
+    assert!(
+        PinStore::open(&root)
+            .unwrap()
+            .load()
+            .unwrap()
+            .halted()
+            .is_some()
+    );
+
+    // A pinned recovery (here: genesis again) clears it.
+    let mut store = PinStore::open(&root).unwrap();
+    store.initialize(&fx.verifier()).unwrap();
+    let recovered = store.load().unwrap();
+    assert!(recovered.halted().is_none());
+    assert!(!root.join("fork.bin").exists());
+}

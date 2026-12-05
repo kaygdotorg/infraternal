@@ -17,7 +17,9 @@
 //! retained history, it records both as [`ForkEvidence`] and halts: it
 //! keeps serving its pinned state for existing members but refuses every
 //! further change until an explicit recovery or re-pair. A higher
-//! generation number alone never resolves a fork.
+//! generation number alone never resolves a fork. Offer changes through
+//! [`crate::PinStore::offer`] so the evidence is stored and the halt
+//! survives a restart.
 //!
 //! Publication: [`Verifier::view`] hands out `Arc<RosterState>` snapshots.
 //! Applying a change uses copy-on-write, so readers keep a consistent view
@@ -253,6 +255,33 @@ impl Verifier {
                 .map(|r| Arc::clone(&r.bytes))
                 .collect(),
         )
+    }
+
+    /// Restore a halt from fork evidence saved by [`crate::PinStore`], so a
+    /// proven fork still halts the verifier after a restart (#763 F3).
+    ///
+    /// The evidence came from this peer's own disk, which the pin store
+    /// trusts for integrity like its pin; it is still checked for shape:
+    /// two different changes of this deployment with one parent and one
+    /// generation.
+    ///
+    /// # Errors
+    ///
+    /// [`RosterError::Refused`] when the evidence is not such a pair.
+    pub(crate) fn restore_halt(&mut self, evidence: ForkEvidence) -> Result<(), RosterError> {
+        let ours = Delta::from_bytes(&evidence.ours)?;
+        let theirs = Delta::from_bytes(&evidence.theirs)?;
+        if ours.header.deployment != self.state.deployment
+            || theirs.header.deployment != self.state.deployment
+            || ours.header.generation != evidence.generation
+            || theirs.header.generation != evidence.generation
+            || ours.header.parent != theirs.header.parent
+            || ours.digest() == theirs.digest()
+        {
+            return Err(RosterError::Refused("stored fork evidence is not a fork"));
+        }
+        self.halted = Some(evidence);
+        Ok(())
     }
 
     /// Encode the current state as a checkpoint with its pin.
