@@ -11,6 +11,10 @@ import { paletteOpen } from "../test/settings-palette";
 import { enrolOwner } from "./addhost-flow";
 import { startRealServer } from "./server";
 
+/** Fail at the step that is stuck, not at the end of the test. */
+expect.configure({ timeout: 25_000 });
+test.use({ actionTimeout: 25_000 });
+
 /** The desktop and phone viewports the real-server walk runs at. */
 const sizes = [{ name: "desktop", width: 1440, height: 900 }, { name: "phone", width: 393, height: 852 }] as const;
 
@@ -34,13 +38,21 @@ for (const size of sizes) {
       expect(started.status).toBe(200);
       const code = started.json!.user_code as string;
       const poll = started.json!.poll_token as string;
-      const approval = await context.newPage();
+      // The virtual passkey belongs to this tab, so the approval happens here and the app is opened again after it.
+      const approval = page;
       await approval.goto(`${server.origin}/?device_code=${code}`);
-      await expect(approval.getByText("j1814-laptop", { exact: true })).toBeVisible({ timeout: 30_000 });
-      await approval.locator("#device-approval-code-match").check();
-      await approval.getByRole("button", { name: "Approve with passkey" }).click();
-      await expect.poll(async () => (await post("device-redeem", { token: poll })).status, { timeout: 30_000 }).toBe(200);
-      await approval.close();
+      try {
+        await expect(approval.getByText("j1814-laptop", { exact: true })).toBeVisible({ timeout: 30_000 });
+        await approval.locator(".auth-check").click();
+        await approval.getByRole("button", { name: "Approve with passkey" }).click();
+        await expect(approval.getByRole("button", { name: /Approve with passkey/ })).toBeHidden({ timeout: 30_000 });
+      } catch (error) {
+        await approval.screenshot({ path: resolve(out, `approval-stuck-${size.name}.png`) });
+        throw error;
+      }
+      await expect.poll(async () => (await post("device-redeem", { token: poll })).status, { timeout: 60_000, intervals: [2_000, 4_000, 8_000] }).toBe(200);
+      await page.goto(server.origin);
+      await page.locator(".cl-viewport").waitFor();
 
       await paletteOpen(page, "Apps", "you.apps");
       const live = page.locator(".ui-window[data-window-id='s-you-apps'] .cl-keys-live");
