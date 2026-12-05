@@ -1790,9 +1790,15 @@ mod tests {
                 .addresses
                 .push(std::net::Ipv4Addr::LOCALHOST.into());
             // The refused list left protected names behind, so the listed address still
-            // owes one refresh that retires them (J1798). Its dial needs no lookup.
-            let outcome = manager.set_list(&numeric, Some(&directory.0), || Ok(true));
+            // owes exactly one refresh that retires them (J1798, J1870 N3). Its dial needs
+            // no lookup, so a second refresh would be wasted work.
+            let calls = std::cell::Cell::new(0_usize);
+            let outcome = manager.set_list(&numeric, Some(&directory.0), || {
+                calls.set(calls.get() + 1);
+                Ok(true)
+            });
             assert!(outcome.accepted);
+            assert_eq!(calls.get(), 1);
             assert!(manager.has_relays());
             manager.set_list(&RelayList::default(), Some(&directory.0), || Ok(true));
 
