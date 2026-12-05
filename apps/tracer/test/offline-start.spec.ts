@@ -11,8 +11,9 @@
  *
  * It can also pretend to be the next release (`release = 2`): the worker then carries another version, its list leaves
  * out one chunk (as if the next build no longer had it), and the page has another title. That is all a browser needs to
- * see an update, and it gives an "old" chunk only the earlier release's cache holds. The server records every path it
- * is asked for, so a test can check what an update downloads.
+ * see an update, and it gives an "old" chunk only the earlier release's cache holds. `release = 3` is one more release
+ * after that, with its own version and title. The server records every path it is asked for, so a test can check what
+ * an update downloads.
  *
  * Each case is a cold start: a new tab in the same browser profile, after a first online visit installed the worker.
  * A tiny probe added before the page's own scripts records when the first card appears, measured from navigation
@@ -36,6 +37,8 @@ const origin = `http://localhost:${port}`;
 
 /** The shell version the pretend next release carries. */
 const NEXT_VERSION = "0123456789abcdef";
+/** The shell version of the release after that (`release = 3`). */
+const THIRD_VERSION = "fedcba9876543210";
 
 /** The first chunk of the build's list: the pretend next release leaves it out, so only the earlier cache holds it. */
 async function droppedChunk(): Promise<string> {
@@ -63,8 +66,8 @@ type Mode = "online" | "lie-fi" | "down";
 
 /** The switchable server. */
 class ShellServer {
-  /** 2 serves the build as if it were the next release; see the file comment. */
-  release: 1 | 2 = 1;
+  /** 2 serves the build as if it were the next release, 3 as the one after; see the file comment. */
+  release: 1 | 2 | 3 = 1;
   /** Every path asked for, in order. */
   readonly asked: string[] = [];
   private mode: Mode = "online";
@@ -121,10 +124,11 @@ class ShellServer {
     if (!full.startsWith(dist)) { response.writeHead(404).end(); return; }
     try {
       let body: Buffer | string = await readFile(full);
-      if (this.release === 2 && file === "/offline.worker.js") {
-        body = body.toString().replace(/"version":"[0-9a-f]{16}"/, `"version":"${NEXT_VERSION}"`).replace(`"${await droppedChunk()}",`, "");
+      if (this.release !== 1 && file === "/offline.worker.js") {
+        const version = this.release === 2 ? NEXT_VERSION : THIRD_VERSION;
+        body = body.toString().replace(/"version":"[0-9a-f]{16}"/, `"version":"${version}"`).replace(`"${await droppedChunk()}",`, "");
       }
-      if (this.release === 2 && file === "index.html") body = body.toString().replace("<title>infraternal</title>", "<title>infraternal next</title>");
+      if (this.release !== 1 && file === "index.html") body = body.toString().replace("<title>infraternal</title>", `<title>infraternal ${this.release === 2 ? "next" : "third"}</title>`);
       response.writeHead(200, { "Content-Type": types[extname(full)] ?? "application/octet-stream", "Cache-Control": "no-cache" }).end(body);
     } catch { response.writeHead(404).end(); }
   }
@@ -375,5 +379,26 @@ test("J1875 R2: with a stale shell cache left over, the take-over answers with t
     await nextReleaseWaiting(a);
     await a.reload();
     await expect(a).toHaveTitle("infraternal next");
+  } finally { await context.close(); }
+});
+
+test("with a window open, a take-over keeps only its own cache and the one before it", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await installShell(context);
+    const a = await context.newPage();
+    await a.goto(origin); await expect(a).toHaveTitle("infraternal");
+    const first = await shellCaches(a);
+    // The only tab is reloaded at each release, so each release takes over while a window of the app exists.
+    for (const [release, title] of [[2, "infraternal next"], [3, "infraternal third"]] as const) {
+      server.release = release;
+      await nextReleaseWaiting(a);
+      await a.reload(); await expect(a).toHaveTitle(title);
+      await takeOverDone(a);
+    }
+    // Release 1's cache is gone; the third release's stays, and the second's only if a window existed at activate.
+    const left = await shellCaches(a);
+    expect(left).not.toContain(first[0]);
+    expect(left).toContain(`infraternal-shell-${THIRD_VERSION}`);
   } finally { await context.close(); }
 });

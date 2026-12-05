@@ -19,7 +19,8 @@
  *   the network. A tab that runs an earlier release therefore keeps loading its own lazy chunks, also offline.
  * - **Clean-up.** Earlier shell caches, and the cache of the first network-first worker, are deleted only when no
  *   window of the app exists, the one moment no tab can still need them: at activate when there is none, and at a
- *   navigation that finds none (a cold start) while no newer worker is installing or waiting.
+ *   navigation that finds none (a cold start) while no newer worker is installing or waiting. An activate that finds
+ *   windows keeps only this release and the one before it (see {@link capOldCaches}).
  * - **Fetch** answers a listed file from the cache, opening an app page from the cached `/`, and only asks the network
  *   when the file is not there. Requests to the server's interfaces (`/auth`, `/v1`, `/remote`) are never touched, so
  *   no account data is ever stored here (D312).
@@ -107,9 +108,22 @@ async function deleteOldCaches(): Promise<void> {
   }
 }
 
+/**
+ * Deletes the shell caches older than the release just before this one, which a window that is open may still need.
+ * A tab that is kept open and only reloaded otherwise keeps one cache per release (about 6 MB each) until the next
+ * cold start (J1885). A tab that skipped a whole release without a reload loses its earlier chunks here; that is rare
+ * and only costs it a reload. Caches made after this one (a later release installing now) are never touched.
+ */
+async function capOldCaches(): Promise<void> {
+  const shells = (await caches.keys()).filter((name) => name.startsWith(cachePrefix));
+  const own = shells.indexOf(cacheName);
+  for (const name of own > 0 ? shells.slice(0, own - 1) : []) await caches.delete(name);
+}
+
 worker.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
     if (await noWindows()) await deleteOldCaches();
+    else await capOldCaches();
     await worker.clients.claim();
   })());
 });
