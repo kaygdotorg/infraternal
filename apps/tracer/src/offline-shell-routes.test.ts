@@ -2,7 +2,9 @@
 import { expect, test } from "bun:test";
 import { shellKey } from "./offline-shell-routes";
 
+/** The site the requests come from. */
 const origin = "https://infra.example";
+/** A small build list: the page, a script, a font, a docs page and the worker. */
 const listed = new Set(["/", "/main.0123456789.js", "/fonts/a.woff2", "/docs/start/index.html", "/offline.worker.js"]);
 /** A request as the worker sees it. */
 const req = (path: string, mode = "cors", method = "GET", base = origin) => ({ url: `${base}${path}`, method, mode });

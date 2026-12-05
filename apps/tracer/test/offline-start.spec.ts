@@ -149,6 +149,7 @@ async function coldStart(context: BrowserContext): Promise<Page> {
   return page;
 }
 
+/** The current test's server, made fresh for each test. */
 let server: ShellServer;
 test.beforeEach(async () => { server = new ShellServer(); await server.start("online"); });
 test.afterEach(async () => { await server.close(); });
