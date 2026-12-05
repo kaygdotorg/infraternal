@@ -11,6 +11,7 @@ import { buildDocs } from "./docs-build";
 import type { BunPlugin, PluginBuilder } from "bun";
 import { docsDatasetPlugin } from "./docs-dataset";
 import { fingerprintAssets, withHashedReferences } from "./fingerprint";
+import { writePrecache } from "./precache";
 
 // TRACER_DIST builds elsewhere (a build next to a running preview server must not replace its files).
 const dist = process.env.TRACER_DIST ?? "dist";
@@ -150,5 +151,8 @@ if (searchAssets) {
   if (await search.exited !== 0) throw new Error("search WebAssembly build failed");
 }
 await verifySearchWorker(dist);
+// The offline shell list goes last, when every file is final, and before the compressed copies, so the worker's copies carry it (#769).
+const shell = await writePrecache(dist);
+console.log(`offline shell: ${shell.paths.length} files, ${shell.totalBytes} B, version ${shell.version}`);
 await precompress(dist);
 console.log(`built ${build.outputs.map((output) => output.path.split("/").at(-1)).join(", ")}`);

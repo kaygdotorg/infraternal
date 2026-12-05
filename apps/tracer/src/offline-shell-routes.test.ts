@@ -1,0 +1,33 @@
+/** Which cached file answers a request in the offline shell worker (offline-shell-routes.ts, #769 F1). */
+import { expect, test } from "bun:test";
+import { shellKey } from "./offline-shell-routes";
+
+const origin = "https://infra.example";
+const listed = new Set(["/", "/main.0123456789.js", "/fonts/a.woff2", "/docs/start/index.html", "/offline.worker.js"]);
+/** A request as the worker sees it. */
+const req = (path: string, mode = "cors", method = "GET", base = origin) => ({ url: `${base}${path}`, method, mode });
+
+test("listed files answer themselves, and opening any app page answers with the cached page", () => {
+  expect(shellKey(req("/main.0123456789.js"), origin, listed)).toBe("/main.0123456789.js");
+  expect(shellKey(req("/fonts/a.woff2", "no-cors"), origin, listed)).toBe("/fonts/a.woff2");
+  expect(shellKey(req("/", "navigate"), origin, listed)).toBe("/");
+  expect(shellKey(req("/?mock=1&proto=product", "navigate"), origin, listed)).toBe("/");
+  expect(shellKey(req("/console/work", "navigate"), origin, listed)).toBe("/");
+  expect(shellKey(req("/docs/start/", "navigate"), origin, listed)).toBe("/docs/start/index.html");
+});
+
+test("the server's interfaces, other origins, writes, queries and unlisted files go to the network", () => {
+  for (const path of ["/auth/session", "/v1/ws", "/remote/hosts/access-reports", "/health", "/__mock/reset"]) {
+    expect(shellKey(req(path), origin, listed)).toBeUndefined();
+    expect(shellKey(req(path, "navigate"), origin, listed)).toBeUndefined();
+  }
+  expect(shellKey(req("/main.0123456789.js", "cors", "GET", "https://other.example"), origin, listed)).toBeUndefined();
+  expect(shellKey(req("/main.0123456789.js", "cors", "POST"), origin, listed)).toBeUndefined();
+  expect(shellKey(req("/main.0123456789.js?v=2"), origin, listed)).toBeUndefined();
+  expect(shellKey(req("/chunk-abcdefgh.js"), origin, listed)).toBeUndefined();
+  // The page is only ever the answer to opening a page, never to a script asking for "/".
+  expect(shellKey(req("/"), origin, listed)).toBeUndefined();
+  // A docs page that was not listed, or a docs address without its closing slash, is the server's to answer.
+  expect(shellKey(req("/docs/other/", "navigate"), origin, listed)).toBeUndefined();
+  expect(shellKey(req("/docs/start", "navigate"), origin, listed)).toBeUndefined();
+});

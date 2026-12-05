@@ -1,51 +1,115 @@
-/** Keeps only public app-shell assets that a signed-in page has already used, for offline layout drawing (D245). */
-/// <reference lib="webworker" />
-const worker = globalThis as unknown as ServiceWorkerGlobalScope;
-/** The name of the cache that holds the app-shell files; bump the version suffix to drop old entries. */
-const cacheName = "infraternal-drawing-v1";
 /**
- * The URL when `input` is a same-origin script, stylesheet, font or WebAssembly file that has no query string and is not
- * under `/v1/` (the API); otherwise `undefined`. This is the only kind of file the worker will ever cache.
+ * The offline shell worker (#769 F1): it keeps every public file of the current release on the device and answers the
+ * app from there first, so the app opens at once with no network, with the server down, and on a network that
+ * accepts connections but never answers ("lie-fi"), where a network-first worker left the page blank for 12 s or more.
+ *
+ * How it works:
+ *
+ * - **The list.** The build writes the release's file list and version as the first statement of this file
+ *   (`precache.ts`). The cache is named after that version: `infraternal-shell-<version>`.
+ * - **Install** fetches every listed file into a new cache, all or nothing. A file that fails leaves the install failed
+ *   and the old worker in charge; the browser tries again on a later navigation.
+ * - **Updates** need no timer. The browser checks this script on every navigation; a new release has a new list, so a
+ *   new worker installs in the background and then waits. It takes over at the next navigation when no other window
+ *   of the app is open (see {@link promoteWaiting}), or when the last window closes. It never takes over under a page
+ *   that is still running, so old and new chunks never mix.
+ * - **Activate** deletes every older shell cache, and the cache of the earlier network-first worker.
+ * - **Fetch** answers a listed file from the cache, opening an app page from the cached `/`, and only asks the network
+ *   when the file is not there. Requests to the server's interfaces (`/auth`, `/v1`, `/remote`) are never touched, so
+ *   no account data is ever stored here (D312).
+ *
+ * What wakes it up: only the page's own requests and navigations, and the browser's install and activate events.
+ * There is no polling, no periodic or background sync and no timer (owner battery rule, 2026-12-02).
  */
-function staticUrl(input: string): URL | undefined {
-  try {
-    const url = new URL(input, worker.location.origin);
-    return url.origin === worker.location.origin && !url.pathname.startsWith("/v1/") && !url.search && /\.(?:js|css|woff2|wasm)$/.test(url.pathname) ? url : undefined;
-  } catch { return undefined; }
-}
-worker.addEventListener("install", (event) => { event.waitUntil(worker.skipWaiting()); });
-worker.addEventListener("activate", (event) => { event.waitUntil(worker.clients.claim()); });
-worker.addEventListener("message", (event) => {
-  const value: unknown = event.data;
-  if (!value || typeof value !== "object" || !("type" in value) || value.type !== "cache-drawing-assets" || !("paths" in value) || !Array.isArray(value.paths)) return;
-  const paths = value.paths.filter((p): p is string => typeof p === "string").map(staticUrl).filter((u): u is URL => Boolean(u));
-  // A controlled navigation already caches the document in the fetch handler.
-  const warmNavigation = !("warmNavigation" in value) || value.warmNavigation !== false;
+/// <reference lib="webworker" />
+import { shellKey } from "./offline-shell-routes";
+
+/** The worker's global, with the list the build put at the top of the file. */
+const worker = globalThis as unknown as ServiceWorkerGlobalScope & { __infraternalPrecache?: unknown };
+
+/** Every shell cache name starts with this; activate deletes the ones that are not this release's. */
+const cachePrefix = "infraternal-shell-";
+/** The cache of the earlier worker, which kept only files a signed-in page had used; deleted on activate. */
+const legacyCaches = ["infraternal-drawing-v1"];
+
+/** The build's list, checked: a version of 16 hex digits and root-relative paths. A worker built without one keeps nothing. */
+const precache = ((): { version: string; paths: string[] } => {
+  const value = worker.__infraternalPrecache;
+  if (value && typeof value === "object" && "version" in value && "paths" in value && typeof value.version === "string" && /^[0-9a-f]{16}$/.test(value.version) && Array.isArray(value.paths)) {
+    return { version: value.version, paths: value.paths.filter((path): path is string => typeof path === "string" && path.startsWith("/")) };
+  }
+  return { version: "unlisted", paths: [] };
+})();
+/** This release's cache. */
+const cacheName = `${cachePrefix}${precache.version}`;
+/** The listed paths, for routing. */
+const listed: ReadonlySet<string> = new Set(precache.paths);
+
+worker.addEventListener("install", (event) => {
   event.waitUntil((async () => {
+    if (precache.paths.length === 0) return;
     const cache = await caches.open(cacheName);
-    const targets = new Set(warmNavigation ? ["/"] : []);
-    for (const url of paths) targets.add(url.pathname);
-    for (const path of targets) {
-      try { const response = await fetch(path, { credentials: "omit" }); if (response.ok) await cache.put(path, response); } catch { /* keep the prior public asset while offline */ }
-    }
-    const keys = await cache.keys();
-    for (const key of keys.slice(0, Math.max(0, keys.length - 256))) await cache.delete(key);
+    // `no-cache` revalidates with the server, so a stale copy in the browser's HTTP cache never enters this release's
+    // cache. Content-hashed files answer from the HTTP cache anyway: their bytes can never differ.
+    await cache.addAll(precache.paths.map((path) => new Request(path, { cache: "no-cache", credentials: "same-origin" })));
   })());
 });
-worker.addEventListener("fetch", (event) => {
-  const url = new URL(event.request.url);
-  const navigation = event.request.mode === "navigate" && url.origin === worker.location.origin && url.pathname === "/";
-  if (event.request.method !== "GET" || (!navigation && !staticUrl(url.href))) return;
-  const key = navigation ? "/" : url.pathname;
-  event.respondWith((async () => {
-    const cache = await caches.open(cacheName);
-    try {
-      const response = await fetch(event.request);
-      if (response.ok && response.type !== "opaque") await cache.put(key, response.clone());
-      return response;
-    } catch {
-      const cached = await cache.match(key);
-      return cached ?? Response.error();
+
+worker.addEventListener("activate", (event) => {
+  event.waitUntil((async () => {
+    for (const name of await caches.keys()) {
+      if ((name.startsWith(cachePrefix) && name !== cacheName) || legacyCaches.includes(name)) await caches.delete(name);
     }
+    await worker.clients.claim();
+  })());
+});
+
+// A page or the worker that is being replaced asks a waiting worker to take over (see promoteWaiting).
+worker.addEventListener("message", (event) => {
+  const value: unknown = event.data;
+  if (value && typeof value === "object" && "type" in value && value.type === "take-over") event.waitUntil(worker.skipWaiting());
+});
+
+/**
+ * Lets a waiting worker of a newer release take over now, when the navigation that is starting is the only window of
+ * the app: a reload of the only tab, or the first tab after all were closed. Returns the waiting release's cache name
+ * when it did, so this navigation is answered with the new release's page. With another window open nothing changes:
+ * that window still runs the old code and may still load old chunks, which only the old cache holds.
+ */
+async function promoteWaiting(): Promise<string | undefined> {
+  const waiting = worker.registration.waiting;
+  if (!waiting || waiting === worker.serviceWorker) return undefined;
+  const windows = await worker.clients.matchAll({ type: "window" });
+  if (windows.length > 1) return undefined;
+  const newer = (await caches.keys()).find((name) => name.startsWith(cachePrefix) && name !== cacheName);
+  if (!newer) return undefined;
+  waiting.postMessage({ type: "take-over" });
+  return newer;
+}
+
+/**
+ * The cached answer for `key`: this release's cache first, then any other shell cache. The second look covers the
+ * moment a newer worker is taking over: the new page's first requests can still reach this worker.
+ */
+async function cached(key: string, preferred: string): Promise<Response | undefined> {
+  const own = await (await caches.open(preferred)).match(key);
+  if (own) return own;
+  for (const name of await caches.keys()) {
+    if (name === preferred || !name.startsWith(cachePrefix)) continue;
+    const hit = await (await caches.open(name)).match(key);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+worker.addEventListener("fetch", (event) => {
+  const key = shellKey(event.request, worker.location.origin, listed);
+  if (key === undefined) return;
+  const navigation = event.request.mode === "navigate";
+  event.respondWith((async () => {
+    const preferred = (navigation ? await promoteWaiting().catch(() => undefined) : undefined) ?? cacheName;
+    const hit = await cached(key, preferred).catch(() => undefined);
+    // Not cached yet (the install is still running, or failed): the network, exactly as without a worker.
+    return hit ?? fetch(event.request);
   })());
 });
