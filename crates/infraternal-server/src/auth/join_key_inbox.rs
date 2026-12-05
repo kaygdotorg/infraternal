@@ -23,6 +23,31 @@ pub(super) struct Dismiss {
     pub(super) batch: i64,
 }
 
+/// One removal notification the owner asks to acknowledge.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DismissRemoval {
+    /// Generation of the signed removal.
+    pub(super) generation: i64,
+}
+
+/// The details an owner can see for one signed offline removal.
+#[derive(Serialize, sqlx::FromRow)]
+pub(super) struct RemovalInboxItem {
+    /// Generation of the signed removal.
+    generation: i64,
+    /// Installation ID as lowercase hexadecimal.
+    host_id: String,
+    /// Setup policy ID as lowercase hexadecimal.
+    policy_id: String,
+    /// The name recorded at admission, when available.
+    hostname: Option<String>,
+    /// Unix second when the keeper observed the machine offline.
+    offline_since: i64,
+    /// Unix second when the keeper removed the machine.
+    removed_at: i64,
+}
+
 /// Facts copied from a committed keeper receipt plus the trusted request's source.
 pub(super) struct JoinActivity<'a> {
     /// Public digest of the API key, never its bearer.
@@ -216,6 +241,42 @@ pub(super) async fn dismiss(
     .await?
     .rows_affected()
         != 0)
+}
+
+/// Read unread removal notifications. The log remains available after dismissal.
+pub(super) async fn unread_removals(
+    tx: &mut Transaction<'_, Sqlite>,
+    owner: &str,
+) -> Result<Vec<RemovalInboxItem>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT generation,lower(hex(host_id)) AS host_id,lower(hex(policy_id)) AS policy_id,
+                hostname,offline_since,removed_at
+         FROM api_join_removals
+         WHERE owner_id=? AND seen_at IS NULL
+         ORDER BY generation DESC LIMIT ?",
+    )
+    .bind(owner)
+    .bind(INBOX_ITEMS)
+    .fetch_all(&mut **tx)
+    .await
+}
+
+/// Acknowledge one removal without clearing its audit entry.
+pub(super) async fn dismiss_removal(
+    tx: &mut Transaction<'_, Sqlite>,
+    owner: &str,
+    generation: i64,
+    now: i64,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE api_join_removals SET seen_at=? WHERE generation=? AND owner_id=? AND seen_at IS NULL",
+    )
+    .bind(now)
+    .bind(generation)
+    .bind(owner)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected() != 0)
 }
 
 /// Exercise real migrations and the display projection with committed receipt facts.

@@ -670,6 +670,31 @@ impl Keeper {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The next page of committed offline removals, ordered by generation.
+    /// The server uses the last projected generation to recover after a crash.
+    ///
+    /// # Errors
+    ///
+    /// A database error or malformed stored digest.
+    pub fn setup_removals_after(&self, generation: u64) -> Result<Vec<Receipt>, KeeperError> {
+        let mut statement = self.db.prepare(
+            "SELECT c.generation,c.digest,c.bytes FROM setup_removals r
+             JOIN changes c ON c.generation=r.generation
+             WHERE r.generation>?1 ORDER BY r.generation LIMIT 64",
+        )?;
+        let mut rows = statement.query([i64::try_from(generation).unwrap_or(i64::MAX)])?;
+        let mut receipts = Vec::new();
+        while let Some(row) = rows.next()? {
+            receipts.push(Receipt {
+                generation: u64::try_from(row.get::<_, i64>(0)?)
+                    .map_err(|_| KeeperError::Key("invalid removal generation"))?,
+                digest: Digest(fixed(&row.get::<_, Vec<u8>>(1)?)?),
+                change: row.get(2)?,
+            });
+        }
+        Ok(receipts)
+    }
+
     /// Check a change seen in gossip for proof that this keeper's history
     /// was rolled back or forked. Returns `true` when the keeper halted.
     ///

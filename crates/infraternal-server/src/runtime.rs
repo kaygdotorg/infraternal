@@ -1631,6 +1631,7 @@ fn browser_admission_token<'a>(
         | "/auth/api-join-create"
         | "/auth/api-join-inbox"
         | "/auth/api-join-dismiss"
+        | "/auth/api-join-removal-dismiss"
         // The signed-in page polls this while it is visible (#580).
         | "/auth/device-waiting" => BrowserSessionLane::Browser,
         path if auth::extension_profile_route(path) == Some(auth::ExtensionProfileRoute::Browser) => {

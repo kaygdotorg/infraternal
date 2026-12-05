@@ -70,3 +70,17 @@ CREATE TABLE api_join_inbox_networks (
     PRIMARY KEY(key_id, batch, network),
     FOREIGN KEY(key_id, batch) REFERENCES api_join_inbox(key_id, batch) ON DELETE CASCADE
 ) WITHOUT ROWID;
+
+-- An owner can acknowledge the notification without erasing the removal log.
+-- Keep it when a setup key is deleted. The keeper remains the authority.
+CREATE TABLE api_join_removals (
+    generation INTEGER PRIMARY KEY NOT NULL,
+    host_id BLOB NOT NULL UNIQUE CHECK(length(host_id)=16),
+    policy_id BLOB NOT NULL CHECK(length(policy_id)=16),
+    owner_id TEXT NOT NULL REFERENCES users(id),
+    hostname TEXT,
+    offline_since INTEGER NOT NULL,
+    removed_at INTEGER NOT NULL CHECK(removed_at>=offline_since),
+    seen_at INTEGER
+);
+CREATE INDEX api_join_removals_unread ON api_join_removals(owner_id,generation DESC) WHERE seen_at IS NULL;

@@ -758,7 +758,7 @@ def seed_join_key(conn: sqlite3.Connection) -> None:
     settings = {
         "name": "Fixture Setup Key", "read_scopes": ["hosts:read"], "max_uses": 1,
         "expires_at": None, "inactivity_seconds": None, "mode": "system",
-        "tags": ["servers"], "owner": "creator", "offline_seconds": None, "reach_all": False,
+        "tags": ["servers"], "owner": "creator", "offline_seconds": 600, "reach_all": False,
     }
     conn.execute(
         "INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,inactivity_seconds) "
@@ -775,8 +775,8 @@ def seed_join_key(conn: sqlite3.Connection) -> None:
         (key_id, tag_id),
     )
     conn.execute(
-        "INSERT INTO api_join_hosts(host_id,policy_id,key_id,owner_id,shared,reach_all,hostname,use_number,accepted_at) "
-        "VALUES (?,?,?,'u-owner',0,0,'fixture-setup-host',1,?)",
+        "INSERT INTO api_join_hosts(host_id,policy_id,key_id,owner_id,shared,reach_all,offline_seconds,hostname,use_number,accepted_at) "
+        "VALUES (?,?,?,'u-owner',0,0,600,'fixture-setup-host',1,?)",
         (uuid_bytes(402), policy_id, key_id, accepted_at),
     )
     conn.execute(
@@ -791,6 +791,11 @@ def seed_join_key(conn: sqlite3.Connection) -> None:
     conn.execute(
         "INSERT INTO api_join_inbox_networks(key_id,batch,network,new_network,joins) VALUES (?,?,?,1,1)",
         (key_id, batch, network),
+    )
+    conn.execute(
+        "INSERT INTO api_join_removals(generation,host_id,policy_id,owner_id,hostname,offline_since,removed_at) "
+        "VALUES (3,?,?,'u-owner','fixture-setup-host',?,?)",
+        (uuid_bytes(402), policy_id, accepted_at, accepted_at + 600),
     )
 
 

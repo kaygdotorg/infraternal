@@ -1247,8 +1247,10 @@ async fn execute(
             }
             let mut tx = auth.pool.begin().await?;
             let items = super::join_key_inbox::unread(&mut tx, &session.user_id, now).await?;
+            let removals =
+                super::join_key_inbox::unread_removals(&mut tx, &session.user_id).await?;
             tx.commit().await?;
-            json!({"items": items})
+            json!({"items": items, "removals": removals})
         }
         #[cfg(feature = "remote")]
         "api-join-dismiss" => {
@@ -1270,6 +1272,31 @@ async fn execute(
                 &session.user_id,
                 &target.key_id,
                 target.batch,
+                now,
+            )
+            .await?;
+            auth.join_keys_events.commit(tx, changed).await?;
+            json!({"dismissed": changed})
+        }
+        #[cfg(feature = "remote")]
+        "api-join-removal-dismiss" => {
+            let target: super::join_key_inbox::DismissRemoval = body(value)?;
+            let session = auth.session(cookie(headers)?, now).await?;
+            if !session.owner {
+                return Err(Error::Denied);
+            }
+            let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
+            super::require_live_session_tx(
+                &mut tx,
+                &super::hash(cookie(headers)?),
+                &session.user_id,
+                now,
+            )
+            .await?;
+            let changed = super::join_key_inbox::dismiss_removal(
+                &mut tx,
+                &session.user_id,
+                target.generation,
                 now,
             )
             .await?;

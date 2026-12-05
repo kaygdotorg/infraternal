@@ -35,6 +35,10 @@ use super::{
     require_live_session_tx, require_tap_tx,
 };
 
+/// Offline removal driven by the trusted roster link lifecycle.
+#[path = "join_key_removals.rs"]
+mod removals;
+
 /// A single writer, opened only when this deployment has a provisioned roster keeper.
 #[derive(Clone)]
 pub(super) struct JoinKeys {
@@ -42,6 +46,8 @@ pub(super) struct JoinKeys {
     keeper: Arc<Mutex<Keeper>>,
     /// Never start unbounded blocking work or queue it behind the API database writer.
     work: Arc<Semaphore>,
+    /// The roster runtime must attach presence before ephemeral keys are enabled.
+    presence: Arc<removals::Presence>,
 }
 
 /// An explicit upper bound on the incoming canonical machine record including all tags.
@@ -166,6 +172,7 @@ impl JoinKeys {
         Self {
             keeper: Arc::new(Mutex::new(keeper)),
             work: Arc::new(Semaphore::new(PENDING_KEEPER_REQUESTS)),
+            presence: Arc::default(),
         }
     }
 }
@@ -406,7 +413,7 @@ impl Auth {
         }
         request.settings.validate(now)?;
         // Enable ephemeral draft creation only when roster presence can drive removal.
-        if request.settings.offline_seconds.is_some() {
+        if request.settings.offline_seconds.is_some() && !authority.presence.ready() {
             return Err(Error::RemoteUnavailable);
         }
         let proposal = B64.decode(request.proposal).map_err(|_| Error::Invalid)?;
@@ -738,7 +745,7 @@ mod tests {
     }
 
     /// Build a one-use fixture without replacing the actual keeper's signature or SQLite code.
-    async fn fixture() -> Fixture {
+    async fn fixture(offline_seconds: Option<u32>) -> Fixture {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -787,7 +794,7 @@ mod tests {
         let mut settings: JoinKeySettings = serde_json::from_value(json!({
             "name": "one machine", "read_scopes": ["hosts:read"], "max_uses": 1,
             "expires_at": null, "inactivity_seconds": null, "mode": "system",
-            "tags": [], "owner": "creator", "offline_seconds": null, "reach_all": false
+            "tags": [], "owner": "creator", "offline_seconds": offline_seconds, "reach_all": false
         }))
         .unwrap();
         settings.validate(now).unwrap();
@@ -801,7 +808,7 @@ mod tests {
             allowed_modes: InstallMode::System.mask_bit(),
             tags: vec![],
             settings_digest: settings_binding(&hash(&bearer), &policy, &settings, &[]).unwrap(),
-            offline_seconds: None,
+            offline_seconds: offline_seconds.and_then(std::num::NonZeroU32::new),
             secret_commitment: commit(&policy, &SetupSecret::from_bytes(secret)).0,
         };
         let proposal = propose(
@@ -855,7 +862,7 @@ mod tests {
     /// The keeper's signed binding protects the reviewed settings even after creation.
     #[tokio::test]
     async fn a_mismatched_settings_projection_cannot_spend_a_use() {
-        let f = Box::pin(fixture()).await;
+        let f = Box::pin(fixture(None)).await;
         let key_id = hash(&f.bearer);
         let original: String =
             sqlx::query_scalar("SELECT settings FROM api_join_policies WHERE key_id=?")
@@ -893,7 +900,7 @@ mod tests {
     /// Retrying the winner is idempotent and the other machine cannot spend the last use.
     #[tokio::test]
     async fn two_machines_race_for_the_last_use() {
-        let f = Box::pin(fixture()).await;
+        let f = Box::pin(fixture(None)).await;
         let source = "127.0.0.1".parse().unwrap();
         let first = machine(&f, 31);
         let second = machine(&f, 32);
@@ -931,7 +938,7 @@ mod tests {
     /// The real HTTP adapter uses the bearer and trusted peer without an approval or browser cookie.
     #[tokio::test]
     async fn signed_claim_uses_the_machine_join_route() {
-        let f = Box::pin(fixture()).await;
+        let f = Box::pin(fixture(None)).await;
         let router = crate::runtime::test_auth_admission_router(f.auth.clone());
         let request = Request::post("/auth/machine-join")
             .header(
@@ -957,5 +964,106 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(network, "127.0.0.0/24");
+    }
+
+    /// A trusted time sample that advances without waiting out a real offline period.
+    struct PresenceClock {
+        /// Wall time of the observation.
+        wall: u64,
+        /// Monotonic time of the observation.
+        elapsed: Instant,
+    }
+
+    impl TrustedClock for PresenceClock {
+        fn now(&self) -> Option<u64> {
+            Some(self.wall)
+        }
+
+        fn monotonic_now(&self) -> Instant {
+            self.elapsed
+        }
+    }
+
+    /// Replay a real signed removal once into the owner's Inbox, even with the key deleted.
+    #[tokio::test]
+    async fn committed_offline_removal_reaches_the_owner_inbox() {
+        let f = Box::pin(fixture(Some(600))).await;
+        let id = InstallationId([45; 16]);
+        let source = "127.0.0.1".parse().unwrap();
+        f.auth
+            .join_with_api_key(&f.bearer, machine(&f, 45), source)
+            .await
+            .ok()
+            .unwrap();
+        let keys = f.auth.join_keeper.as_ref().unwrap();
+        let start = Instant::now();
+        let offline = PresenceClock {
+            wall: 1_800_000_001,
+            elapsed: start,
+        };
+        let deadline = PresenceClock {
+            wall: offline.wall + 600,
+            elapsed: start + Duration::from_secs(600),
+        };
+        let removal = {
+            let mut keeper = keys.keeper.lock().unwrap();
+            keeper.observe_setup_offline(id, &offline).unwrap();
+            keeper
+                .remove_offline_setup_machine(f.policy, id, &deadline)
+                .unwrap()
+        };
+
+        sqlx::query("DELETE FROM api_keys WHERE token_hash=?")
+            .bind(hash(&f.bearer))
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+        f.auth.project_setup_removals(keys).await.unwrap();
+        f.auth.project_setup_removals(keys).await.unwrap();
+
+        let mut tx = begin_immediate(&f.auth.pool).await.unwrap();
+        let owner = Uuid::from_u128(20).to_string();
+        let generation = i64::try_from(removal.generation).unwrap();
+        let now = i64::try_from(deadline.wall).unwrap();
+        let items = join_key_inbox::unread_removals(&mut tx, &owner)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        let item = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(item["generation"], json!(generation));
+        assert_eq!(
+            item["host_id"],
+            json!(Uuid::from_bytes(id.0).simple().to_string())
+        );
+        assert_eq!(item["offline_since"], json!(offline.wall));
+        assert_eq!(item["removed_at"], json!(deadline.wall));
+        assert!(
+            join_key_inbox::unread_removals(&mut tx, "other")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !join_key_inbox::dismiss_removal(&mut tx, "other", generation, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            join_key_inbox::dismiss_removal(&mut tx, &owner, generation, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            join_key_inbox::unread_removals(&mut tx, &owner)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM api_join_removals")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "dismissing keeps the removal log");
+        tx.commit().await.unwrap();
     }
 }
