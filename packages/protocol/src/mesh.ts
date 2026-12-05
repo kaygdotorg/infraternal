@@ -49,6 +49,8 @@ export interface MeshGrant {
 /** Permission-filtered Mesh inventory returned by list and subscription snapshots. */
 export interface MeshSnapshot {
   revision: number;
+  /** Mesh-wide starter. Explicit network rules only add access (D425). */
+  starter_rule?: { kind: "starter"; open: boolean; scope: "own_machines" };
   nodes: readonly MeshNode[];
   tags: readonly MeshTag[];
   grants: readonly MeshGrant[];
@@ -99,15 +101,34 @@ export type MeshActionId =
   | "mesh.default.preview"
   | "mesh.default.set";
 
-/** Stored Mesh policy for new connections. A new mesh starts with Allow [216,429]. */
+/** Persisted open or closed Mesh starter rule [425]. */
 export type MeshDefaultPolicy = "Allow" | "Deny";
 
-/** One bounded page of directed pairs that would lose new-connection reach. */
+/** Exact review policy. Large unions use one low-bit-first bitmap per protocol. */
+type MeshReviewTraffic = MeshTrafficPolicy | { PortBits: { tcp: string; udp: string; count: number } };
+
+/** One directed reach change under the proposed evaluator and default. */
+export interface MeshDefaultReachChange {
+  from: MeshNodeId;
+  to: { kind: "machine" | "network"; id: number };
+  before: MeshReviewTraffic;
+  after: MeshReviewTraffic;
+  offline_pending: readonly MeshNodeId[];
+}
+
+/** One bounded page of directed pairs that would gain or lose new-connection reach. */
 export interface MeshDefaultPreview {
   default_policy: MeshDefaultPolicy;
+  scope: "own_machines";
+  pairs: readonly MeshDefaultReachChange[];
   revision: number;
   loses_reach: readonly (readonly [MeshNodeId, MeshNodeId])[];
-  total_pairs: number;
+  /** Total ordinary machine-pair losses, sent on the first page. */
+  total_pairs?: number;
+  /** Session-bound receipt returned with the final page to a signed-in editor. */
+  review?: string;
+  /** Receipt for the next page, returned to a signed-in browser editor. */
+  continuation?: string;
   /**
    * Nodes that would lose access to the server's own host: SSH and every
    * other service there follow Access, while control-plane reach to the
@@ -170,6 +191,7 @@ export class MeshClient {
   previewDefault(input: {
     default_policy: MeshDefaultPolicy;
     cursor?: MeshCursor;
+    continuation?: string;
   }): Promise<MeshDefaultPreview> {
     return this.transport.call("mesh.default.preview", input);
   }
@@ -177,6 +199,7 @@ export class MeshClient {
   /** Apply the preview's revision; fresh authentication remains a server check. */
   setDefault(input: {
     default_policy: MeshDefaultPolicy;
+    review: string;
     expected_revision: number;
   }): Promise<MeshEditResult> {
     return this.transport.call("mesh.default.set", input);
@@ -227,7 +250,7 @@ export class MeshClient {
       for (const grant of page.grants) grants.push(grant);
       const cursor = page.next_cursor;
       if (cursor === undefined) {
-        return { revision, nodes, tags, grants };
+        return { revision, nodes, tags, grants, ...(page.starter_rule ? { starter_rule: page.starter_rule } : {}) };
       }
       const offset = nodes.length + tags.length + grants.length;
       if (!Number.isSafeInteger(cursor.offset) || cursor.offset <= 0
@@ -312,8 +335,8 @@ export class MeshClient {
   }
 
   /** Delete a named grant. */
-  deleteGrant(name: string): Promise<MeshEditResult> {
-    return this.transport.call("mesh.grant.delete", { name });
+  deleteGrant(name: string, review: string): Promise<MeshEditResult> {
+    return this.transport.call("mesh.grant.delete", { name, review });
   }
 
   /** Rename a grant while preserving its stable numeric identity. */

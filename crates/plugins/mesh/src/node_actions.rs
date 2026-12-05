@@ -427,16 +427,35 @@ fn plugin_action_message(error: PluginError, fallback: &'static str) -> &'static
     }
 }
 
-/// Starts saved Linux relay intent only after refreshing DNS for the active node.
+/// Serialises relay tests that change the process-wide protected DNS list.
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(super) static RELAY_DNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Starts saved Linux relay paths once the node is active. Named paths also need host DNS.
 #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
-fn activate_restored_relays(manager: &relays::RelayManager, node: &mut Node) {
-    if node.active() && manager.activate_pending(|| node.refresh_dns()) {
+fn activate_restored_relays(manager: &Arc<relays::RelayManager>, node: &Node) {
+    if node.active() && manager.activate_pending(|| relay_dns_refresh(node)) {
         let counters = node.counters().ok();
         manager.configured(
             node.config(),
             std::time::SystemTime::now(),
             counters.as_ref(),
         );
+    }
+}
+
+/// Capture only the DNS snapshot while the caller holds the mesh owner lock.
+#[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
+fn relay_dns_refresh(node: &Node) -> relays::DnsRefresh {
+    match node.relay_dns_refresh() {
+        Ok(Some(refresh)) => relays::DnsRefresh::Blocking(Box::new(refresh)),
+        Ok(None) => relays::DnsRefresh::Ready(Ok(false)),
+        Err(error) => relays::DnsRefresh::Ready(Err(error)),
     }
 }
 
@@ -596,14 +615,17 @@ impl MeshNodePlugin {
             reply["dns_pending"] = json!(pending);
             reply["reuse_pending"] = json!(reuse);
         }
+        // Listed relays and withdrawals do not wait for host DNS (#705): the relay
+        // manager admits listed UDP paths now and refreshes host DNS on its own worker.
+        // Address reuse still waits for the DNS proof above (#761).
         #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
         if applied
-            && reply["dns_pending"] != true
             && let Some(manager) = &self.relays
-            && let Ok(mut lease) = self.owner.lease()
-            && let Some(node) = lease.node.as_mut()
+            && let Ok(lease) = self.owner.lease()
+            && let Some(node) = lease.node.as_ref()
+            && node.active()
         {
-            activate_restored_relays(manager, node);
+            manager.activate_pending(|| relay_dns_refresh(node));
         }
         serde_json::to_vec(&reply).map_err(|_| PluginError::Rejected)
     }
@@ -628,10 +650,10 @@ impl MeshNodePlugin {
             // The relay paths start from the list saved last, so a restart with the server
             // down still knows its relays (D285, D402 Q2).
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
-            relays: Some(Arc::new(relays::RelayManager::new(
+            relays: Some(relays::RelayManager::new(
                 owner.clone(),
                 &crate::relay_list::load(path),
-            ))),
+            )),
             owner,
             #[cfg(target_os = "linux")]
             apply_reads: Arc::default(),
@@ -722,8 +744,8 @@ impl MeshNodePlugin {
                 manager.set_network_changes(changes.clone());
             }
             #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-            if let Ok(mut owner) = owner.lock()
-                && let Some(node) = owner.node.as_mut()
+            if let Ok(owner) = owner.lock()
+                && let Some(node) = owner.node.as_ref()
             {
                 activate_restored_relays(&manager, node);
             }
@@ -737,7 +759,7 @@ impl MeshNodePlugin {
                     counters.as_ref(),
                 );
             }
-            Some(Arc::new(manager))
+            Some(manager)
         };
         Self {
             owner,
@@ -1066,8 +1088,8 @@ impl AgentPlugin for MeshNodePlugin {
         let preferred = self.owner.view(true)?.preferred_server;
         #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
         if let Some(manager) = &self.relays
-            && let Ok(mut owner) = self.owner.state.try_lock()
-            && let Some(node) = owner.node.as_mut()
+            && let Ok(owner) = self.owner.state.try_lock()
+            && let Some(node) = owner.node.as_ref()
         {
             activate_restored_relays(manager, node);
         }
@@ -1329,7 +1351,7 @@ impl AgentPlugin for MeshNodePlugin {
                             relays.set_list(&list, owner_path.as_deref(), || {
                                 #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
                                 {
-                                    node.refresh_dns()
+                                    relay_dns_refresh(node)
                                 }
                                 #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
                                 {
@@ -1417,10 +1439,15 @@ impl AgentPlugin for MeshNodePlugin {
                 }
             };
             #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
-            if matches!(action, "mesh.identity" | "mesh.up")
-                && let Some(manager) = &self.relays
-            {
-                activate_restored_relays(manager, node);
+            if let Some(manager) = &self.relays {
+                // A new mesh identity can change how named relay paths authenticate,
+                // so their host DNS is checked again (#705).
+                if relay_identity_changed {
+                    manager.recheck_named_paths(|| relay_dns_refresh(node));
+                }
+                if matches!(action, "mesh.identity" | "mesh.up") {
+                    activate_restored_relays(manager, node);
+                }
             }
             let observed_config = matches!(
                 action,
@@ -1935,14 +1962,6 @@ mod tests {
         assert!(!renewed["accepted"].as_bool().unwrap());
         assert!(renewed["serving"].as_u64().is_some());
     }
-
-    /// Serialises tests in this module that assert on the process-wide protected relay DNS list.
-    #[cfg(all(
-        feature = "mesh-dns",
-        feature = "relay",
-        any(target_os = "linux", target_os = "macos")
-    ))]
-    static RELAY_DNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Pushing, changing, and clearing a non-empty relay list through `MeshNodePlugin::call`
     /// must never deadlock on `self.owner` and must keep protected relay host names current (#580).

@@ -138,6 +138,7 @@ export function keyLifetimeLabel(seconds: number): string {
 export const DEVICE_APPROVAL_SCOPES = new Set([
   "hosts:read",
   "hosts:write",
+  "access:read",
   "sessions:read",
   "status:read",
   "terminal:connect",

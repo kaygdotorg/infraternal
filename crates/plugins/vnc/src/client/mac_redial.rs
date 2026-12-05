@@ -377,24 +377,19 @@ mod tests {
     /// Cancellation while reading authority must stop before the credential callback.
     #[test]
     fn cancellation_during_authority_stops_before_fetch() {
-        use std::os::unix::fs::PermissionsExt;
-        let template = std::env::temp_dir().join("vnc-redial-XXXXXX");
-        let (fd, path) = nix::unistd::mkstemp(&template).unwrap();
-        let mut fake = std::fs::File::from(fd);
-        std::io::Write::write_all(
-            &mut fake,
-            b"#!/bin/sh\nprintf 'RFB 003.889\\n\\001\\036'\nexec cat >/dev/null\n",
-        )
-        .unwrap();
-        fake.set_permissions(std::fs::Permissions::from_mode(0o700))
-            .unwrap();
-        drop(fake);
+        // A fixture shipped as an executable is never opened for writing by
+        // the test process. A sibling's fork can hold a writable descriptor
+        // until exec, making the kernel refuse our exec with ETXTBSY.
+        let executable = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/apple-redial-carrier.sh"
+        ));
         for during_fetch in [false, true] {
             let original = fixture();
             let fence = MacRedialFence::default();
             let attempt = fence.begin().unwrap();
             let target = MacSshTarget {
-                executable: &path,
+                executable,
                 endpoint: ([127, 0, 0, 1], 22).into(),
                 user: "fixture",
                 identity_file: std::path::Path::new("/dev/null"),
@@ -437,7 +432,6 @@ mod tests {
             };
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     /// An invalid lease cannot start another wire write or publish a completed login.

@@ -1056,7 +1056,7 @@ pub fn apply_mode_with_ssh_connection(
     if mode == InputMode::Enforce {
         ensure_existing_admin_rules_are_preserved(current.as_ref(), &desired_semantics)?;
     }
-    let report = host_firewall_semantics::report(current.as_ref(), Some(&desired_semantics));
+    let mut report = host_firewall_semantics::report(current.as_ref(), Some(&desired_semantics));
     if report == "host firewall migration: no rule differences\n" {
         return Ok(report);
     }
@@ -1065,6 +1065,16 @@ pub fn apply_mode_with_ssh_connection(
         &["-f", "-"],
         Some(replace_table_transaction(&desired).as_bytes()),
     )?;
+    if mode == InputMode::Enforce
+        && let Some(current) = &current
+    {
+        host_firewall_semantics::report_changed_listener_ingress(
+            current,
+            &desired_semantics,
+            policy,
+            &mut report,
+        );
+    }
     Ok(report)
 }
 

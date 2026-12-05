@@ -12,7 +12,7 @@
  * | `mesh.grant.create` | `{ name, from, to, both_ways }`                    | `{ grant_id, revision }`  |
  * | `mesh.grant.move`   | `{ name, side: "from" \| "to", endpoint }`          | `{ revision }`            |
  * | `mesh.grant.rename` | `{ name, new_name }`                               | `{ revision }`            |
- * | `mesh.grant.delete` | `{ name }`                                         | `{ revision }`            |
+ * | `mesh.grant.delete` | `{ name, review }`                                         | `{ revision }`            |
  * | `mesh.node.rename`  | `{ node_id, name }`                                | `{ revision }`            |
  * | `mesh.route.list`   | `{}`                                               | `{ routes: [...] }`       |
  * | `mesh.route.approve`| `{ node_id, network, masquerade }`                 | `{ state, route_id, revision? }` or `{ state: "refused", reason }` |
@@ -104,6 +104,7 @@ export const ACTION = {
   create: "mesh.grant.create",
   move: "mesh.grant.move",
   rename: "mesh.grant.rename",
+  review: "mesh.rule.preview",
   remove: "mesh.grant.delete",
   nodeRename: "mesh.node.rename",
   routes: "mesh.route.list",

@@ -140,14 +140,64 @@ struct Paths {
     specs: Vec<RelaySpec>,
 }
 
+/// A prepared host DNS refresh. Linux work can block on the host resolver.
+pub(super) enum DnsRefresh {
+    /// An inactive node or a synchronous result.
+    Ready(io::Result<bool>),
+    /// Host resolver work that can run without the node owner lock.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    Blocking(Box<dyn FnOnce() -> io::Result<bool> + Send>),
+}
+
+impl From<io::Result<bool>> for DnsRefresh {
+    /// Use a synchronous outcome when there is no blocking resolver work.
+    fn from(result: io::Result<bool>) -> Self {
+        Self::Ready(result)
+    }
+}
+
+/// The newest DNS job still waiting to run.
+#[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+struct DnsJob {
+    /// The relay intent this job may complete.
+    generation: u64,
+    /// The prepared node DNS snapshot and its refresh operation.
+    refresh: Box<dyn FnOnce() -> io::Result<bool> + Send>,
+}
+
+/// Whether the accepted relay intent is waiting on host DNS.
+#[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DnsStatus {
+    /// The active list owes no host update.
+    #[default]
+    Clean,
+    /// A failed or interrupted refresh can retry on a later event.
+    Deferred,
+    /// The current intent already has a refresh in progress.
+    Refreshing,
+}
+
 /// Everything behind the manager's one lock (never held across an `.await`).
 #[derive(Default)]
 struct State {
-    /// The relay list workers can start from after host DNS is ready.
+    /// The relay transports workers can start with the current host DNS state.
     relays: Vec<RelayEntry>,
-    /// Saved relay intent waits here until Linux can refresh host DNS.
+    /// The complete list to retry when host DNS was unavailable.
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     pending_relays: Option<Vec<RelayEntry>>,
+    /// A numeric fallback may still owe the host a refresh to retire older DNS rules.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    dns_status: DnsStatus,
+    /// Incremented before admitting new intent or retiring the node.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    dns_generation: u64,
+    /// Keep one worker and only the newest job waiting behind it.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    dns_worker: bool,
+    /// Replaced by newer intent while the worker handles an older refresh.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    dns_job: Option<DnsJob>,
     role: Option<Role>,
     paths: Option<Paths>,
     /// The relay each relayed pair uses now, by pair label, from the paths' events.
@@ -355,7 +405,7 @@ impl SetListOutcome {
 
 impl RelayManager {
     /// A manager for `owner`'s node that starts from the relay list saved last (D285).
-    pub(super) fn new(owner: Arc<SharedOwner>, saved: &RelayList) -> Self {
+    pub(super) fn new(owner: Arc<SharedOwner>, saved: &RelayList) -> Arc<Self> {
         #[cfg(feature = "mesh-dns")]
         crate::dns_integration::set_protected_relay_hosts(
             saved.relays.iter().map(|relay| relay.name.as_str()),
@@ -367,12 +417,12 @@ impl RelayManager {
             pending_relays: (!saved.relays.is_empty()).then(|| saved.relays.clone()),
             ..State::default()
         };
-        Self {
+        Arc::new(Self {
             owner,
             state: Arc::new(Mutex::new(state)),
             runtime: OnceLock::new(),
             redirect_lock: Arc::new(tokio::sync::Mutex::new(())),
-        }
+        })
     }
 
     /// The relay runtime's handle, creating the runtime on first use.
@@ -401,20 +451,15 @@ impl RelayManager {
         }
     }
 
-    /// Applies a pushed list. The caller holds `Owner` and refreshes host DNS before
-    /// any background worker can read new relay names (#580).
-    pub(super) fn set_list(
-        &self,
+    /// Applies a pushed list. The caller holds `Owner` while preparing any DNS work.
+    pub(super) fn set_list<R: Into<DnsRefresh>>(
+        self: &Arc<Self>,
         list: &RelayList,
         directory: Option<&std::path::Path>,
-        refresh_dns: impl FnOnce() -> io::Result<bool>,
+        refresh_dns: impl FnOnce() -> R,
     ) -> SetListOutcome {
         let (accepted, serving, websocket) = self.set_role(list, directory);
         let ready = self.install_relays(&list.relays, refresh_dns);
-        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-        if !matches!(ready, Ok(true)) {
-            lock(&self.state).pending_relays = Some(list.relays.clone());
-        }
         if let Err(error) = ready {
             tracing::warn!(%error, "relay: host DNS could not be updated");
             return SetListOutcome {
@@ -430,9 +475,12 @@ impl RelayManager {
         }
     }
 
-    /// Retries saved or deferred intent on activation. Returns true when it becomes ready.
+    /// Retries saved or deferred intent on activation. Returns true when a path can start.
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-    pub(super) fn activate_pending(&self, refresh_dns: impl FnOnce() -> io::Result<bool>) -> bool {
+    pub(super) fn activate_pending<R: Into<DnsRefresh>>(
+        self: &Arc<Self>,
+        refresh_dns: impl FnOnce() -> R,
+    ) -> bool {
         let pending = lock(&self.state).pending_relays.clone();
         let Some(pending) = pending else {
             return false;
@@ -446,52 +494,202 @@ impl RelayManager {
         }
     }
 
-    /// Refreshes protected names under the caller's owner lock before publishing relay intent.
-    /// An inactive node reports that DNS is still pending.
-    fn install_relays(
-        &self,
+    /// Requalify the named paths when a key change restarts the relay workers.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    pub(super) fn recheck_named_paths(self: &Arc<Self>, refresh_dns: impl FnOnce() -> DnsRefresh) {
+        {
+            let mut state = lock(&self.state);
+            if state.pending_relays.is_none() && requires_host_dns(&state.relays) {
+                state.pending_relays = Some(state.relays.clone());
+            }
+        }
+        self.activate_pending(refresh_dns);
+    }
+
+    /// Publish withdrawals and listed UDP first. Only the current DNS result can
+    /// release the rest of the list for new connections.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    fn install_relays<R: Into<DnsRefresh>>(
+        self: &Arc<Self>,
         relays: &[RelayEntry],
-        refresh_dns: impl FnOnce() -> io::Result<bool>,
+        refresh_dns: impl FnOnce() -> R,
     ) -> io::Result<bool> {
-        let state = lock(&self.state);
-        let relays_changed = state.relays != relays;
-        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-        let names_changed = relays_changed
+        let mut state = lock(&self.state);
+        if state.pending_relays.as_deref() == Some(relays)
+            && state.dns_status == DnsStatus::Refreshing
+        {
+            // A fresh activation is evidence that the old resolver snapshot may be stale.
+            // Advance the epoch so that snapshot cannot finish this intent, then coalesce
+            // one replacement job behind the worker. This retry has no timer or idle wake.
+            state.dns_generation = state.dns_generation.wrapping_add(1);
+            let generation = state.dns_generation;
+            drop(state);
+            return match refresh_dns().into() {
+                DnsRefresh::Ready(result) => self.finish_dns(generation, result),
+                DnsRefresh::Blocking(refresh) => {
+                    self.queue_dns(DnsJob {
+                        generation,
+                        refresh,
+                    });
+                    Ok(true)
+                }
+            };
+        }
+        if state.relays == relays && state.pending_relays.is_none() {
+            return Ok(true);
+        }
+        let refresh = relays.is_empty()
+            || state.dns_status != DnsStatus::Clean
+            || requires_host_dns(relays)
+            || requires_host_dns(&state.relays)
             || state
                 .pending_relays
                 .as_deref()
-                .is_some_and(|pending| pending != relays);
-        #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
-        let names_changed = relays_changed;
-        drop(state);
-        if names_changed {
-            #[cfg(feature = "mesh-dns")]
-            crate::dns_integration::set_protected_relay_hosts(
-                relays.iter().map(|relay| relay.name.as_str()),
-            );
-            match refresh_dns() {
-                Ok(false) if !relays.is_empty() => return Ok(false),
-                Ok(_) => {}
-                Err(error) => {
-                    #[cfg(feature = "mesh-dns")]
-                    crate::dns_integration::set_protected_relay_hosts(
-                        lock(&self.state)
-                            .relays
-                            .iter()
-                            .map(|relay| relay.name.as_str()),
-                    );
-                    return Err(error);
-                }
+                .is_some_and(requires_host_dns);
+        state.dns_generation = state.dns_generation.wrapping_add(1);
+        let generation = state.dns_generation;
+        state.dns_job = None;
+        state.dns_status = if refresh {
+            DnsStatus::Refreshing
+        } else {
+            DnsStatus::Clean
+        };
+        state.pending_relays = refresh.then(|| relays.to_vec());
+        crate::dns_integration::set_protected_relay_hosts(
+            relays.iter().map(|entry| entry.name.as_str()),
+        );
+        if !refresh {
+            self.publish_relays(state, relays);
+            return Ok(true);
+        }
+        // A retry of current named paths only happens after a failure or down.
+        // Only the transports that can dial without resolving a name start now.
+        self.publish_relays(state, &numeric_udp_relays(relays));
+        match refresh_dns().into() {
+            DnsRefresh::Ready(result) => self.finish_dns(generation, result),
+            DnsRefresh::Blocking(refresh) => {
+                self.queue_dns(DnsJob {
+                    generation,
+                    refresh,
+                });
+                Ok(true)
             }
         }
-        let mut state = lock(&self.state);
-        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-        {
-            state.pending_relays = None;
+    }
+
+    /// Keep synchronous protected name publication on other platforms.
+    #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
+    fn install_relays<R: Into<DnsRefresh>>(
+        &self,
+        relays: &[RelayEntry],
+        refresh_dns: impl FnOnce() -> R,
+    ) -> io::Result<bool> {
+        let state = lock(&self.state);
+        if state.relays == relays {
+            return Ok(true);
         }
+        drop(state);
+        #[cfg(feature = "mesh-dns")]
+        crate::dns_integration::set_protected_relay_hosts(
+            relays.iter().map(|entry| entry.name.as_str()),
+        );
+        let DnsRefresh::Ready(result) = refresh_dns().into();
+        #[cfg(feature = "mesh-dns")]
+        if result.is_err() {
+            crate::dns_integration::set_protected_relay_hosts(
+                lock(&self.state)
+                    .relays
+                    .iter()
+                    .map(|entry| entry.name.as_str()),
+            );
+        }
+        if !result? && !relays.is_empty() {
+            return Ok(false);
+        }
+        self.publish_relays(lock(&self.state), relays);
+        Ok(true)
+    }
+
+    /// Queue at most one DNS job behind the current request. A busy resolver
+    /// never holds the owner lock or the relay state lock.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    fn queue_dns(self: &Arc<Self>, job: DnsJob) {
+        let Some(handle) = self.handle() else {
+            let _ = self.finish_dns(
+                job.generation,
+                Err(io::Error::other("relay DNS runtime unavailable")),
+            );
+            return;
+        };
+        let mut state = lock(&self.state);
+        if state.dns_generation != job.generation {
+            return;
+        }
+        state.dns_job = Some(job);
+        if state.dns_worker {
+            return;
+        }
+        state.dns_worker = true;
+        let manager = Arc::downgrade(self);
+        handle.spawn_blocking(move || {
+            while let Some(current) = manager.upgrade() {
+                let job = {
+                    let mut state = lock(&current.state);
+                    let Some(job) = state.dns_job.take() else {
+                        state.dns_worker = false;
+                        break;
+                    };
+                    job
+                };
+                drop(current);
+                let result = (job.refresh)();
+                if let Some(current) = manager.upgrade()
+                    && let Err(error) = current.finish_dns(job.generation, result)
+                {
+                    tracing::warn!(%error, "relay: host DNS could not be updated");
+                }
+            }
+        });
+    }
+
+    /// Publish the full relay list only after its own refresh passes. A cleanup
+    /// error never restores withdrawn paths, and a later event can retry it.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    fn finish_dns(&self, generation: u64, result: io::Result<bool>) -> io::Result<bool> {
+        let mut state = lock(&self.state);
+        if state.dns_generation != generation {
+            return Ok(false);
+        }
+        if matches!(result, Ok(true)) {
+            state.dns_status = DnsStatus::Clean;
+            if let Some(relays) = state.pending_relays.take() {
+                self.publish_relays(state, &relays);
+            }
+            return Ok(true);
+        }
+        state.dns_status = DnsStatus::Deferred;
+        if let Err(error) = &result {
+            crate::dns_integration::set_protected_relay_hosts(
+                state.relays.iter().map(|entry| entry.name.as_str()),
+            );
+            if !state.relays.is_empty() || state.pending_relays.as_ref().is_some_and(Vec::is_empty)
+            {
+                tracing::warn!(%error, "relay: DNS refresh deferred; applying listed UDP or withdrawal");
+                return Ok(true);
+            }
+        }
+        if state.relays.is_empty() {
+            result
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// Commit the available relay set and schedule its first work.
+    fn publish_relays(&self, mut state: std::sync::MutexGuard<'_, State>, relays: &[RelayEntry]) {
         // Pairs installed while no relay was listed had no deadline; they get one now.
         let first_relays = state.relays.is_empty() && !relays.is_empty();
-        if relays_changed {
+        if state.relays != relays {
             relays.clone_into(&mut state.relays);
             state.request_replacement();
             if relays.is_empty() {
@@ -521,7 +719,6 @@ impl RelayManager {
         for (node, generation, wait) in pending {
             self.deadline(node, generation, wait);
         }
-        Ok(true)
     }
 
     /// Stop pair paths after the node removes its mesh interface and private key.
@@ -536,6 +733,11 @@ impl RelayManager {
             state.direct_answers = None;
             #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
             {
+                state.dns_generation = state.dns_generation.wrapping_add(1);
+                if state.dns_status == DnsStatus::Refreshing {
+                    state.dns_status = DnsStatus::Deferred;
+                }
+                state.dns_job = None;
                 let relays = std::mem::take(&mut state.relays);
                 if state.pending_relays.is_none() && !relays.is_empty() {
                     state.pending_relays = Some(relays);
@@ -696,10 +898,12 @@ impl RelayManager {
         }
     }
 
-    /// Reports saved relay intent still waiting for host DNS.
+    /// Reports relay intent that still waits for host DNS: a named path not yet
+    /// admitted, or a refresh that is running or deferred to a later event.
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     pub(super) fn dns_pending(&self) -> bool {
-        lock(&self.state).pending_relays.is_some()
+        let state = lock(&self.state);
+        state.pending_relays.is_some() || state.dns_status != DnsStatus::Clean
     }
 
     /// Whether any relay is listed, so a configuration needs relay deadlines at all.
@@ -904,6 +1108,29 @@ fn start_paths_now(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>) {
     }
 }
 
+/// Named UDP paths and HTTPS paths need the host's protected DNS route.
+#[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+fn requires_host_dns(relays: &[RelayEntry]) -> bool {
+    relays
+        .iter()
+        .any(|relay| relay.websocket || relay.listed_ipv4().is_none())
+}
+
+/// Keep only listed UDP paths while DNS is unavailable. The original name stays
+/// on each entry for relay certificate and pair-token verification.
+#[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+fn numeric_udp_relays(relays: &[RelayEntry]) -> Vec<RelayEntry> {
+    relays
+        .iter()
+        .filter(|relay| relay.listed_ipv4().is_some())
+        .cloned()
+        .map(|mut relay| {
+            relay.websocket = false;
+            relay
+        })
+        .collect()
+}
+
 /// Start the relay paths for `start.relays`, replacing running ones, then move every pair
 /// that wants a relay onto them.
 async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: PathsStart) {
@@ -916,34 +1143,14 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
         state: state.clone(),
         generation,
     };
-    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
-    if relays.iter().any(|relay| relay.listed_ipv4().is_none()) {
-        // Recheck before native lookup even if the engine restarted under this manager.
-        let mut node_owner = owner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        {
-            let state = lock(&state);
-            if !state.matches_start(generation, &relays) {
-                return;
-            }
-        }
-        let ready = node_owner.node().is_ok_and(|node| {
-            node.refresh_dns()
-                .inspect_err(|error| tracing::warn!(%error, "relay: host DNS is not ready"))
-                .unwrap_or(false)
-        });
-        if !ready {
-            let mut state = lock(&state);
-            if state.matches_start(generation, &relays) {
-                if state.pending_relays.is_none() {
-                    state.pending_relays = Some(relays);
-                }
-                state.relays.clear();
-                state.retire_start();
-            }
-            return;
-        }
+    // Existing numeric paths can carry traffic while newly admitted names resolve.
+    let specs = if relays.is_empty() {
+        Vec::new()
+    } else {
+        resolve(&relays).await
+    };
+    if !relays.is_empty() && specs.is_empty() {
+        tracing::warn!("relay: no transport is reachable for the listed relays");
     }
     let old = {
         let mut state = lock(&state);
@@ -955,12 +1162,7 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
     if let Some(old) = old {
         old.running.shutdown(relays.is_empty()).await;
     }
-    if relays.is_empty() || !lock(&state).matches_start(generation, &relays) {
-        return;
-    }
-    let specs = resolve(&relays).await;
-    if specs.is_empty() {
-        tracing::warn!("relay: no transport is reachable for the listed relays");
+    if specs.is_empty() || !lock(&state).matches_start(generation, &relays) {
         return;
     }
     let network_changes = lock(&state).network_changes.clone();
@@ -1303,6 +1505,254 @@ mod tests {
         );
     }
 
+    /// A DNS refresh failure must still leave the listed UDP address available for dialing.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    #[test]
+    fn listed_udp_relay_survives_failed_dns_refresh() {
+        let _guard = crate::node_actions::RELAY_DNS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owner = Arc::new(SharedOwner::new(Owner {
+            node: None,
+            path: None,
+            restore_failed: false,
+            applying: None,
+        }));
+        let list = RelayList {
+            relays: vec![
+                RelayEntry {
+                    name: "numeric-relay.example.org".to_owned(),
+                    port: 443,
+                    addresses: vec![Ipv4Addr::LOCALHOST.into()],
+                    websocket: true,
+                },
+                RelayEntry {
+                    name: "named-relay.example.org".to_owned(),
+                    port: 443,
+                    addresses: Vec::new(),
+                    websocket: true,
+                },
+            ],
+            serve: None,
+        };
+        let manager = RelayManager::new(owner.clone(), &list);
+        let start = std::time::Instant::now();
+        assert!(manager.activate_pending(|| Err(io::ErrorKind::NotConnected.into())));
+        eprintln!(
+            "saved UDP relay admission with DNS unavailable: {:?}",
+            start.elapsed()
+        );
+        {
+            let state = lock(&manager.state);
+            assert_eq!(state.relays.len(), 1);
+            assert_eq!(state.relays[0].listed_ipv4(), list.relays[0].listed_ipv4());
+            assert_eq!(state.relays[0].name, list.relays[0].name);
+            assert!(!state.relays[0].websocket);
+            assert_eq!(state.pending_relays.as_ref(), Some(&list.relays));
+        }
+        assert!(manager.activate_pending(|| Ok(true)));
+        let state = lock(&manager.state);
+        assert_eq!(state.relays, list.relays);
+        assert_eq!(state.pending_relays, None);
+        drop(state);
+
+        let pushed = RelayManager::new(owner, &RelayList::default());
+        assert!(pushed.set_list(&list, None, || Ok(false)).accepted);
+        assert!(pushed.has_relays());
+        assert!(
+            pushed
+                .set_list(&RelayList::default(), None, || Ok(true))
+                .accepted
+        );
+
+        let listed = RelayList {
+            relays: numeric_udp_relays(&list.relays),
+            serve: None,
+        };
+        assert!(
+            manager
+                .set_list(&listed, None, || Err(io::ErrorKind::NotConnected.into()))
+                .accepted
+        );
+        let refreshed = std::cell::Cell::new(false);
+        assert!(manager.activate_pending(|| {
+            refreshed.set(true);
+            Ok(true)
+        }));
+        assert!(
+            refreshed.get(),
+            "retiring named paths still needs a refresh"
+        );
+        assert!(
+            pushed
+                .set_list(&listed, None, || -> io::Result<bool> {
+                    panic!("listed UDP must skip DNS refresh")
+                })
+                .accepted
+        );
+    }
+
+    /// DNS cleanup cannot retain a list that the coordinator withdrew.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    #[test]
+    fn j1804_withdrawal_precedes_dns_cleanup() {
+        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let (manager, list) = dns_review_fixture();
+        assert!(manager.set_list(&list, None, || Ok(true)).accepted);
+        let _ = manager.set_list(&RelayList::default(), None, || {
+            assert!(!manager.has_relays(), "withdrawal must precede DNS cleanup");
+            Err(io::ErrorKind::NotConnected.into())
+        });
+        assert!(!manager.has_relays());
+        assert!(manager.activate_pending(|| Ok(true)));
+        assert!(
+            !manager.has_relays(),
+            "DNS retry must not restore the withdrawn list"
+        );
+    }
+
+    /// Listed UDP is ready even while DNS is still working on the mixed list.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    #[test]
+    fn j1804_mixed_list_admits_udp_before_dns_refresh() {
+        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let (manager, list) = dns_review_fixture();
+        assert!(
+            manager
+                .set_list(&list, None, || {
+                    assert_eq!(
+                        lock(&manager.state).relays,
+                        numeric_udp_relays(&list.relays)
+                    );
+                    Ok(true)
+                })
+                .accepted
+        );
+        assert_eq!(lock(&manager.state).relays, list.relays);
+        let _ = manager.set_list(&RelayList::default(), None, || Ok(true));
+    }
+
+    /// A stalled worker cannot delay numeric admission or revive a later withdrawal.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    #[test]
+    fn j1804_stalled_dns_uses_only_current_intent() {
+        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let (manager, list) = dns_review_fixture();
+        let (entered, running) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let (cleaned, done) = std::sync::mpsc::channel();
+        {
+            let _owner = lock(&manager.owner);
+            assert!(
+                manager
+                    .set_list(&list, None, || DnsRefresh::Blocking(Box::new(move || {
+                        entered.send(()).expect("signal entered");
+                        blocked.recv().expect("release old refresh");
+                        Ok(true)
+                    })))
+                    .accepted
+            );
+            running
+                .recv_timeout(Duration::from_secs(5))
+                .expect("resolver worker starts without the owner lock");
+            assert_eq!(
+                lock(&manager.state).relays,
+                numeric_udp_relays(&list.relays)
+            );
+        }
+        assert!(
+            manager
+                .set_list(&RelayList::default(), None, || DnsRefresh::Blocking(
+                    Box::new(move || {
+                        cleaned.send(()).expect("signal cleanup");
+                        Ok(true)
+                    })
+                ))
+                .accepted
+        );
+        assert!(!manager.has_relays());
+        release.send(()).expect("let old DNS complete");
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("cleanup runs after the old request");
+        assert!(
+            !manager.has_relays(),
+            "an older DNS result cannot revive a withdrawn path"
+        );
+    }
+
+    /// A same-list activation during DNS refresh schedules one current-epoch retry.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    #[test]
+    fn j1816_same_list_activation_retries_after_blocked_refresh() {
+        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let (manager, list) = dns_review_fixture();
+        let (first_started, first_running) = std::sync::mpsc::channel();
+        let (release_first, first_waiting) = std::sync::mpsc::channel::<()>();
+        let (retry_started, retry_running) = std::sync::mpsc::channel();
+        let retry_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_retry = retry_count.clone();
+
+        assert!(
+            manager
+                .set_list(&list, None, || DnsRefresh::Blocking(Box::new(move || {
+                    first_started.send(()).expect("signal first refresh");
+                    first_waiting.recv().expect("release first refresh");
+                    Ok(false)
+                })))
+                .accepted
+        );
+        first_running
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first DNS refresh starts");
+
+        assert!(manager.activate_pending(|| {
+            DnsRefresh::Blocking(Box::new(move || {
+                count_retry.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                retry_started.send(()).expect("signal DNS retry");
+                Ok(true)
+            }))
+        }));
+        release_first.send(()).expect("finish stale DNS snapshot");
+
+        let retry_result = retry_running.recv_timeout(Duration::from_secs(5));
+        assert_eq!(
+            retry_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "expected 1 retry, got {}",
+            retry_count.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        retry_result.expect("current DNS retry starts after the stale snapshot");
+    }
+
+    /// A mixed list with one protected name and one authenticated listed UDP address.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    fn dns_review_fixture() -> (Arc<RelayManager>, RelayList) {
+        let owner = Arc::new(SharedOwner::new(Owner {
+            node: None,
+            path: None,
+            restore_failed: false,
+            applying: None,
+        }));
+        let list = RelayList {
+            relays: vec![
+                RelayEntry {
+                    name: "listed.example.org".into(),
+                    port: 443,
+                    addresses: vec![Ipv4Addr::LOCALHOST.into()],
+                    websocket: true,
+                },
+                RelayEntry {
+                    name: "named.example.org".into(),
+                    port: 443,
+                    addresses: Vec::new(),
+                    websocket: false,
+                },
+            ],
+            serve: None,
+        };
+        (RelayManager::new(owner, &RelayList::default()), list)
+    }
+
     /// A node connects to at most one home relay and three standbys even if more are listed (D402 Q9).
     #[tokio::test]
     async fn resolve_bounds_connected_relays_to_home_plus_three_standbys() {
@@ -1414,10 +1864,10 @@ mod mesh_down_review_tests {
 
         let mut plugin =
             crate::node_actions::MeshNodePlugin::from_node(crate::node::Node::default());
-        plugin.relays = Some(Arc::new(RelayManager::new(
+        plugin.relays = Some(RelayManager::new(
             plugin.owner.clone(),
             &RelayList::default(),
-        )));
+        ));
         {
             let manager = plugin.relays.as_ref().expect("relay manager");
             let mut state = lock(&manager.state);

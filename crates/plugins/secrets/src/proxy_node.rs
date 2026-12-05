@@ -1174,11 +1174,14 @@ mod tests {
         assert!(!root.path().join(".assigned.staged").exists());
     }
 
-    /// Role withdrawal closes the port even before the cancelled worker is polled.
+    /// Role withdrawal takes the listener from the worker before it observes cancellation.
     #[tokio::test]
     async fn role_removal_closes_the_listener_synchronously() {
+        use std::future::Future as _;
+
         let socket = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = socket.local_addr().unwrap();
+        let listener = Arc::new(Mutex::new(Some(socket)));
         let scratch = tempfile::tempdir().unwrap();
         let vault = ProxyVault::new(
             scratch.path().join("vaults"),
@@ -1196,12 +1199,21 @@ mod tests {
                 peers: BTreeMap::new(),
             })),
             proxy: Arc::new(CredentialProxy::new(2, vault, scratch.path().join(AUDIT)).unwrap()),
-            listener: Arc::new(Mutex::new(Some(socket))),
+            listener: Arc::clone(&listener),
             worker: tokio::spawn(std::future::pending()),
             closed,
         };
+        // Hold the worker's shared listener and an in-flight accept. Rebinding
+        // after release measures a race for a system-wide ephemeral port. This
+        // checks what the worker can do without yielding to its abort.
+        let mut accept = std::pin::pin!(accept(&listener));
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        assert!(accept.as_mut().poll(&mut context).is_pending());
         drop(proxy);
         assert!(*observer.borrow_and_update());
-        assert!(TcpListener::bind(address).await.is_ok());
+        assert!(matches!(
+            accept.as_mut().poll(&mut context),
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::NotConnected
+        ));
     }
 }

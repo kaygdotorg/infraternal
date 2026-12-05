@@ -32,6 +32,9 @@ pub(super) struct HostDns {
     reuse_ready: bool,
     /// The exact persisted candidate is being installed after live withdrawal.
     pub(super) promoting: bool,
+    /// Advances on every publication and teardown, so a relay refresh prepared
+    /// for an older snapshot reports itself stale instead of finishing (#705).
+    epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Identifies the published binding and protected names a backend job saw.
@@ -54,6 +57,7 @@ impl Default for HostDns {
             reuse: Reuse::default(),
             reuse_ready: false,
             promoting: false,
+            epoch: Arc::default(),
         }
     }
 }
@@ -78,6 +82,7 @@ impl HostDns {
 
     /// Publishes on the stable endpoint before any host command can finish.
     fn publish(&mut self, records: &Records, pending: bool) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.forwarder.publish(records);
         if pending {
             self.reuse_ready = false;
@@ -146,6 +151,7 @@ impl HostDns {
 
     /// Removes the host integration after its last worker stops using it.
     pub(super) fn remove(&mut self) -> io::Result<()> {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if let Some((_, worker)) = self.running.take() {
             let _ = worker.join();
         }
@@ -490,15 +496,44 @@ impl Node {
         )
     }
 
-    /// Checks split DNS before a protected relay name can reach native lookup (#580).
+    /// Prepares the host DNS update that protected relay names need before native lookup
+    /// (#580, #705). The relay manager runs the returned job on its own worker, without the
+    /// mesh owner lock, so listed UDP relays keep working while a resolver command waits.
+    ///
+    /// The job routes the current published snapshot and the current protected names through
+    /// the host resolver, serialized with the node's own handoff worker by the backend lock.
+    /// It returns `Ok(false)` when a newer publication or a teardown made its snapshot stale.
+    /// It never confirms address withdrawal and never promotes a deferred policy: reusing a
+    /// mesh address still waits for [`Self::poll_dns_handoff`] and its UDP and TCP proof
+    /// (#761). Returns `None` while the node is inactive.
     #[cfg(feature = "relay")]
-    pub(crate) fn refresh_dns(&mut self) -> io::Result<bool> {
+    pub(crate) fn relay_dns_refresh(
+        &self,
+    ) -> io::Result<Option<impl FnOnce() -> io::Result<bool> + Send + use<>>> {
+        use std::sync::atomic::Ordering;
         #[cfg(test)]
         crate::dns_integration::note_dns_refresh();
-        if !self.active() {
-            return Ok(false);
+        if self.config.is_none() || !self.active() {
+            return Ok(None);
         }
-        self.poll_dns_handoff(false)
+        let records = self
+            .dns_resolver
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .snapshot()?;
+        let backend = self.dns_host.backend.clone();
+        let epoch = self.dns_host.epoch.clone();
+        let generation = epoch.load(Ordering::Acquire);
+        Ok(Some(move || {
+            let mut backend = backend
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if epoch.load(Ordering::Acquire) != generation {
+                return Ok(false);
+            }
+            backend.handoff(&records, &[], false)?;
+            Ok(epoch.load(Ordering::Acquire) == generation)
+        }))
     }
 
     /// Advances host DNS after policy commits, retaining only aliases that still have no peer owner.

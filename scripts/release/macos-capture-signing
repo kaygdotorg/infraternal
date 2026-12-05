@@ -1,0 +1,10 @@
+# Role: sign the capture app from the inside out for each macOS signing path.
+# The caller supplies a signing function that takes a single code path and
+# uses its Developer ID keychain, hardened runtime and a secure timestamp.
+
+# Sign the power helper before sealing it into the capture app.
+sign_capture_app() {
+    local bundle="$1" sign_code="$2"
+    "$sign_code" "$bundle/Contents/MacOS/infraternal-power-events" &&
+        "$sign_code" "$bundle"
+}

@@ -181,6 +181,7 @@ impl RelayedPair {
                 PairSecret::from_private(&secrets[index]).unwrap(),
                 wg_port,
                 vec![RelaySpec {
+                    lookup_port: None,
                     address: Some(reached),
                     websocket: false,
                     name: "relay.example.org".into(),
@@ -660,6 +661,7 @@ async fn many_peers_fixture(
         fallback: None,
         standby_for: Arc::from([None]),
         relays: vec![RelaySpec {
+            lookup_port: None,
             address: Some(relay.local_addr().unwrap()),
             websocket: false,
             name: "r.example.org".into(),
