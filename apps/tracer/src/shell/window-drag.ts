@@ -28,13 +28,25 @@ export interface WindowDragHost {
   end(drop: boolean): void;
 }
 
-/** A still picture of a window: no ids, nothing that loads, and what its canvases show now. */
-function copyOf(source: HTMLElement): HTMLElement {
+/**
+ * A still picture of a window: no ids, nothing that loads, and what its canvases show now.
+ *
+ * The picture is shown at `scale` of the window's size, so each canvas copy is drawn at that size too: a copy at full
+ * size would upload a texture many times larger than anything the pointer can show, and the first frame of the drag
+ * would wait for the compositor to do it (measured in Safari's Timelines: 11 ms of composite at the press, #691).
+ * The copy keeps the source's layout size in CSS pixels, so only its pixel count changes.
+ */
+function copyOf(source: HTMLElement, scale: number): HTMLElement {
   const copy = source.cloneNode(true) as HTMLElement;
   const drawn = source.querySelectorAll("canvas");
   copy.querySelectorAll("canvas").forEach((canvas, index) => {
     const from = drawn[index];
-    if (from?.width && from.height) canvas.getContext("2d")?.drawImage(from, 0, 0);
+    if (!from?.width || !from.height) return;
+    canvas.style.width = `${from.offsetWidth}px`;
+    canvas.style.height = `${from.offsetHeight}px`;
+    canvas.width = Math.max(1, Math.round(from.width * scale));
+    canvas.height = Math.max(1, Math.round(from.height * scale));
+    canvas.getContext("2d")?.drawImage(from, 0, 0, canvas.width, canvas.height);
   });
   for (const node of copy.querySelectorAll("iframe, video, object, script")) node.remove();
   for (const node of copy.querySelectorAll("[id]")) node.removeAttribute("id");
@@ -59,8 +71,9 @@ export function startWindowDrag(host: WindowDragHost, first: PointerEvent): () =
   const { source } = host;
   if (source) {
     ghost.classList.add("sh-ghost-window");
-    ghost.style.setProperty("--sh-ghost-scale", String(Math.min(1, host.copyWidth() / Math.max(1, source.offsetWidth))));
-    ghost.append(copyOf(source));
+    const scale = Math.min(1, host.copyWidth() / Math.max(1, source.offsetWidth));
+    ghost.style.setProperty("--sh-ghost-scale", String(scale));
+    ghost.append(copyOf(source, scale));
     source.dataset.lifted = "";
   } else {
     ghost.classList.add("ui-pill");
