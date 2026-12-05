@@ -1305,39 +1305,58 @@ async fn failed_replacement_address_is_skipped_until_the_list_changes() {
     }];
     shared.set_list_revision(1);
     assert_eq!(
-        rotation::newer_address(&shared, &current.name, current.address),
+        rotation::newer_address(&shared, &current, current.address),
         Some(new)
     );
     rotation::mark_unreachable(&shared, 1, &current.name, new);
     assert_eq!(
-        rotation::newer_address(&shared, &current.name, current.address),
+        rotation::newer_address(&shared, &current, current.address),
         None
     );
     rotation::forget_unreachable(&shared, &current.name);
     assert_eq!(
-        rotation::newer_address(&shared, &current.name, current.address),
+        rotation::newer_address(&shared, &current, current.address),
         Some(new)
     );
     rotation::mark_unreachable(&shared, 1, &current.name, new);
     shared.set_list_revision(2);
     assert_eq!(
-        rotation::newer_address(&shared, &current.name, current.address),
+        rotation::newer_address(&shared, &current, current.address),
         Some(new)
     );
     // A dial that started under revision 1 and fails late cannot clear revision 2's entry.
     rotation::mark_unreachable(&shared, 2, &current.name, new);
     rotation::mark_unreachable(&shared, 1, &current.name, old);
     assert_eq!(
-        rotation::newer_address(&shared, &current.name, current.address),
+        rotation::newer_address(&shared, &current, current.address),
         None
     );
     // A named relay redialed at a fresh DNS answer: the list's address is the one the
     // carrier reached, so nothing is newer even though the selection-time spec differs.
+    assert_eq!(rotation::newer_address(&shared, &current, Some(new)), None);
+    assert_eq!(live.dialed, current.address);
+    // A named relay reconnected at a fresh DNS answer that differs from the list's address:
+    // the carrier was selected with that list address, so it is not newer (J1870 N4).
+    let fresh = SocketAddr::from((old.ip(), old.port().wrapping_add(2)));
+    let selected = RelaySpec {
+        address: Some(new),
+        ..current.clone()
+    };
     assert_eq!(
-        rotation::newer_address(&shared, &current.name, Some(new)),
+        rotation::newer_address(&shared, &selected, Some(fresh)),
         None
     );
-    assert_eq!(live.dialed, current.address);
+    // A later list that names another address still asks for it.
+    let moved = SocketAddr::from((old.ip(), old.port().wrapping_add(3)));
+    *write(&shared.desired) = vec![RelaySpec {
+        address: Some(moved),
+        ..current.clone()
+    }];
+    shared.set_list_revision(3);
+    assert_eq!(
+        rotation::newer_address(&shared, &selected, Some(fresh)),
+        Some(moved)
+    );
 }
 
 /// A carrier in the saved list takes the lock-free exit and gets no receive source. The
