@@ -1546,6 +1546,8 @@ impl StreamAcceptor {
             counters: Counters::default(),
             datagrams: Arc::new(QueueBudget::new(GLOBAL_FORWARD_QUEUE_UNITS)),
             pre_auth: PreAuthLimiter::new(limits.handshakes, limits.handshakes_per_ip),
+            // The in-process acceptor has no service stderr reporter for refusals.
+            refusals: None,
             limits,
             admission,
             stream_tls: RwLock::new(None),
