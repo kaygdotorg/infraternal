@@ -36,6 +36,9 @@
 
 #![forbid(unsafe_code)]
 
+/// The post-quantum exchange that runs before the first WireGuard handshake: an ML-KEM-768
+/// key exchange plus a composite node identity proof, which together yield the WireGuard
+/// preshared key (D434).
 pub mod pq;
 
 use std::sync::Arc;
