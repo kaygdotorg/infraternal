@@ -505,13 +505,13 @@ slice, once a genesis exists.
 | --- | --- | --- |
 | Canonical format and limits | `codec.rs`, `limits.rs`, `record.rs` | Marker `IFR1`, big endian, sorted unique keys. Limits: 16,384 machines, 64 MiB snapshots, 64 KiB changes. |
 | Genesis, change, checkpoint | `object.rs` | Genesis is signed by every admin and the keeper. A checkpoint is authenticated only by its pin. |
-| Operation rules | `apply.rs` | One admin signature and the keeper countersignature. New keys prove possession. Retired IDs and keys never return. |
+| Operation rules | `apply.rs` | One admin signature and the keeper countersignature. New keys prove possession. Retired IDs and keys never return: removed machines, removed admin keys, and withdrawn or replaced delegations (ID and key). A key is refused when either half (Ed25519 half or ML-DSA rho) was used before. Removals are never refused; adds are refused when live plus retired items reach the limit. |
 | Verifier, forks | `verify.rs` | Two keeper-ordered children of one parent halt the verifier. It keeps serving its pin. |
-| Pins on disk | `store.rs` | Checkpoint, change log and an atomic pin. A log behind the pin fails closed. |
+| Pins on disk | `store.rs` | Checkpoint, the last 64 changes with their ordering keys, change log and an atomic pin. A log behind the pin fails closed. A torn last append is cut off on load. `PinStore::offer` stores fork evidence, and the halt survives restart until a pinned re-initialization. |
 | Gossip | `gossip.rs` | Head tuple of 108 bytes and the next step. No timers. |
-| Roster keeper | `keeper.rs` | Own SQLite file and own key. Compare-and-swap ordering. Setup use counter keyed by policy and request. Continuity record and `observe()` halt. |
+| Roster keeper | `keeper.rs` | Own SQLite file and own key. Exclusive directory lock. Compare-and-swap ordering. Setup use counter keyed by policy and request. Continuity record and `observe()` halt. A replaced keeper stops ordering. `recover()` takes an admin-signed head. |
 | Permit publisher | `permit.rs` | Grant subkeys capped at 24 hours plus 60 s skew. Refused after withdrawal or an epoch change. |
-| D168 cutover | `cutover.rs` | A genesis plan that admits only machines that prove their new keys. |
+| D168 cutover | `cutover.rs` | A genesis plan that admits only machines that prove their new keys. Proven entries that claim the same ID or key are all set aside. |
 
 Benchmark: `cargo run --release -p infraternal-roster --example roster_bench`.
 Results are on [#763](https://git.kayg.org/kayg/infraternal/issues/763#issuecomment-127705).
@@ -536,3 +536,18 @@ Owner answers for slice 1 (2026-12-05):
   back the cold-start lock that D449 removes.
 - Snapshot keys are not parsed one by one. A key is parsed when it enters
   through a change, or when the genesis builder or cutover checks it.
+
+Review fixes (J1862, 2026-12-05):
+
+- **Keeper recovery.** An Unproven or Halted keeper resumes only through
+  `Keeper::recover`: an admin signs the deployment, keeper ID, head
+  generation and head digest. The keeper imports the changes it lacks and
+  never resumes below a generation it may already have signed. How an
+  admin device shows that head and asks for the signature is UI (D452).
+  It is an open question on #763.
+- **Keeper rotation.** After an admin replaces the keeper, the old keeper
+  refuses every write. Handing the chain to the new keeper belongs to the
+  slice that opens the keeper in the server.
+- **Full retired lists.** A stolen machine can always be removed. At
+  200,000 installations ever admitted, adds stop and the deployment
+  re-pairs.
