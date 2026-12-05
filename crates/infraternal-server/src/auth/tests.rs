@@ -2697,7 +2697,10 @@ async fn public_status_and_discoverable_http_login() {
             "setup_token_command":"infraternal server setup-token",
         })
     );
-    let system_app = router(auth.clone().with_setup_location(true, Some("/srv/owner's data")));
+    let system_app = router(
+        auth.clone()
+            .with_setup_location(true, Some("/srv/owner's data")),
+    );
     assert_eq!(
         http_post_json(&system_app, "status", json!({})).await.2,
         json!({
