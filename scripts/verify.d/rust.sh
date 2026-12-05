@@ -71,6 +71,31 @@ verify_privileged() {
     scripts/verify-privileged
 }
 
+# Keep the real carrier fault proof in its own namespace gate row.
+verify_mesh_carriers() (
+    local base scratch engine case
+    base="$(git merge-base HEAD "${VERIFY_QUICK_BASE:-origin/dev}")" || return
+    if [[ ${VERIFY_PRIVILEGED_ALL:-0} != 1 ]] && git diff --quiet "$base" -- +        crates/infraternal-mesh-node crates/plugins/mesh crates/plugins/relay +        scripts/mesh_nat_censorship_proof.py scripts/verify.d/rust.sh; then
+        return 77
+    fi
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/m.XXXX")" || return
+    trap 'rm -rf -- "$scratch"' EXIT
+    cargo build --locked -p infraternal --no-default-features --features mesh-transport-proof || return
+    cargo build --locked -p infraternal-plugin-mesh --features relay,test-support \
+        --example coordinator_fixture --example relay_fixture || return
+    for engine in kernel gotatun; do
+        for case in restart-linked-handoff restart-dead-saved-relay candidate-idle \
+            successful-handoff unproved-handoff stalled-relay; do
+            INFRATERNAL_MESH_ENGINE="$engine" python3 scripts/mesh_nat_censorship_proof.py \
+                --model relay --scenario full-cone-both --direct-cuts 1 --direct-case "$case" \
+                --skip-direct-idle --scratch "$scratch/$engine" \
+                --binary "$CARGO_TARGET_DIR/debug/infraternal" \
+                --coordinator "$CARGO_TARGET_DIR/debug/examples/coordinator_fixture" \
+                --relay-fixture "$CARGO_TARGET_DIR/debug/examples/relay_fixture" || return
+        done
+    done
+)
+
 rust_print_summary() {
     local row
     local name
@@ -649,6 +674,7 @@ rust_verify_fast() {
     rust_run_gate "fixed test waits" python3 scripts/verify.d/diff-practices.py sleeps "${VERIFY_QUICK_BASE:-origin/dev}"
     if [[ "$mode" == final ]]; then
         rust_run_gate_skippable "privileged integration" verify_privileged
+        rust_run_gate_skippable "mesh carrier recovery" verify_mesh_carriers
         rust_run_gate "probe release exclusion" python3 scripts/test-runtime-probe-gating.py
         rust_run_gate "nightly fuzz reporter" verify_nightly_fuzz
         rust_run_gate "strict umask fixtures" rust_test_strict_umask
