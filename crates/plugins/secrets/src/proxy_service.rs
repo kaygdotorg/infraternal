@@ -6,7 +6,7 @@
 //! Shutdown attempts to flush pending writes before the worker exits.
 
 use crate::{
-    proxy_http::{Client, HttpsEndpoint, Outcome},
+    proxy_http::{Client, HttpsEndpoint, Outcome, PreparedConnection},
     proxy_policy::{
         Authority, Credential, Destination, Grant, HostChoice, MeshPeer, PrivateOrigin, Refusal,
         RenewalKey,
@@ -193,8 +193,8 @@ impl AuditSync {
         Ok(())
     }
 
-    /// Wait until a shared disk barrier covers an append already handed to the kernel.
-    fn wait_for_written(&self) -> io::Result<()> {
+    /// Schedule an appended row, notify its waiter, and wait for the shared disk barrier.
+    fn wait_for_written(&self, scheduled: impl FnOnce()) -> io::Result<()> {
         let mut state = self.state();
         if state.failed {
             return Err(io::Error::other("proxy audit disk sync failed"));
@@ -208,6 +208,7 @@ impl AuditSync {
         if was_idle {
             self.state.1.notify_all();
         }
+        scheduled();
         let state = self
             .state
             .1
@@ -283,13 +284,13 @@ impl Audit {
     /// Check sync health for new requests and wait for the row to become durable.
     fn record(&self, row: &AuditRow) -> io::Result<()> {
         self.append(row, true)?;
-        self.sync.wait_for_written()
+        self.sync.wait_for_written(|| ())
     }
 
     /// Try the final append even after an earlier sync error. Require durability for delivery.
     fn record_admitted(&self, row: &AuditRow) -> io::Result<()> {
         self.append(row, false)?;
-        self.sync.wait_for_written()
+        self.sync.wait_for_written(|| ())
     }
 
     /// Keep the stronger disk barrier for an operator's local vault policy change.
@@ -398,6 +399,14 @@ impl Audit {
     }
 }
 
+/// Result of overlapping transport setup with the admission barrier.
+enum EarlyConnection {
+    /// The cached host policy could not authorize early setup. Use the admitted path.
+    Skipped,
+    /// A setup attempt completed. Do not dial twice if it failed.
+    Attempted(Option<Box<PreparedConnection>>),
+}
+
 /// Schedule one terminal audit row even if the connection drops during an admitted use.
 struct PendingUse {
     /// Shared writer, retained through the final row and its sync.
@@ -407,10 +416,19 @@ struct PendingUse {
 }
 
 impl PendingUse {
-    /// Make admission durable before taking responsibility for its terminal result.
-    async fn begin(audit: Arc<Audit>, row: AuditRow) -> io::Result<Self> {
+    /// Announce the scheduled row, then wait for durability before taking responsibility for the result.
+    async fn begin(
+        audit: Arc<Audit>,
+        row: AuditRow,
+        scheduled: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> io::Result<Self> {
         tokio::task::spawn_blocking(move || {
-            audit.record(&row)?;
+            audit.append(&row, true)?;
+            audit.sync.wait_for_written(|| {
+                if let Some(scheduled) = scheduled {
+                    let _ = scheduled.send(());
+                }
+            })?;
             Ok(Self {
                 audit,
                 row: Some(row),
@@ -606,7 +624,24 @@ impl CredentialProxy {
         audit.result = UseResult::Started;
         #[cfg(all(test, target_os = "linux"))]
         self.checkpoint(tests::CrashPhase::BeforeStarted);
-        let Ok(pending) = PendingUse::begin(Arc::clone(&self.audit), audit.clone()).await else {
+        let (scheduled, appended) = tokio::sync::oneshot::channel();
+        let admission = PendingUse::begin(Arc::clone(&self.audit), audit.clone(), Some(scheduled));
+        let setup = async {
+            if appended.await.is_err() {
+                return Ok(EarlyConnection::Skipped);
+            }
+            Ok(self
+                .prepare_during_admission(
+                    &endpoint,
+                    key_name,
+                    &origin,
+                    time,
+                    deadline,
+                    revoked.clone(),
+                )
+                .await)
+        };
+        let Ok((pending, connection)) = tokio::try_join!(admission, setup) else {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         };
         #[cfg(all(test, target_os = "linux"))]
@@ -668,7 +703,13 @@ impl CredentialProxy {
             biased;
             _ = revoked.wait_for(|closed| *closed) => Reply::fixed(Outcome::UpstreamFailure),
             () = tokio::time::sleep_until(deadline) => Reply::fixed(Outcome::UpstreamFailure),
-            outcome = self.client.send(&endpoint, key, request.body, upstream_revocation) => outcome,
+            outcome = async {
+                match connection {
+                    EarlyConnection::Skipped => self.client.send(&endpoint, key, request.body, upstream_revocation).await,
+                    EarlyConnection::Attempted(Some(connection)) => connection.send(&endpoint, key, request.body).await,
+                    EarlyConnection::Attempted(None) => Reply::fixed(Outcome::UpstreamFailure),
+                }
+            } => outcome,
         };
         #[cfg(all(test, target_os = "linux"))]
         self.checkpoint(tests::CrashPhase::UpstreamReply);
@@ -686,6 +727,42 @@ impl CredentialProxy {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         }
         reply.into_response()
+    }
+
+    /// Start DNS, TCP and TLS early only for a current, already approved host (D450).
+    async fn prepare_during_admission(
+        &self,
+        endpoint: &HttpsEndpoint,
+        key_name: &str,
+        origin: &PrivateOrigin,
+        time: i64,
+        deadline: tokio::time::Instant,
+        mut revoked: tokio::sync::watch::Receiver<bool>,
+    ) -> EarlyConnection {
+        let vault = Arc::clone(&self.vault);
+        let key_name = key_name.to_owned();
+        let origin = origin.clone();
+        let setup_revocation = revoked.clone();
+        let prepare = async {
+            let allowed = tokio::task::spawn_blocking(move || {
+                vault.confirms_cached_origin(&key_name, &origin, time)
+            });
+            if !matches!(allowed.await, Ok(true)) {
+                return EarlyConnection::Skipped;
+            }
+            EarlyConnection::Attempted(
+                self.client
+                    .prepare(endpoint, setup_revocation)
+                    .await
+                    .map(Box::new),
+            )
+        };
+        tokio::select! {
+            biased;
+            _ = revoked.wait_for(|closed| *closed) => EarlyConnection::Attempted(None),
+            () = tokio::time::sleep_until(deadline) => EarlyConnection::Attempted(None),
+            result = prepare => result,
+        }
     }
 
     /// Read the latest use rows for the local operator.

@@ -816,7 +816,7 @@ async fn cancelled_use_records_a_terminal_result() {
         time: now().unwrap(),
         result: UseResult::Started,
     };
-    let use_guard = PendingUse::begin(Arc::clone(&audit), started)
+    let use_guard = PendingUse::begin(Arc::clone(&audit), started, None)
         .await
         .unwrap();
     drop(use_guard);
@@ -1097,10 +1097,10 @@ async fn audit_cancelled_final_waiter_keeps_both_results() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("audit");
     let audit = Arc::new(Audit::open(path.clone()).unwrap());
-    let first = PendingUse::begin(Arc::clone(&audit), crash_row(1, UseResult::Started))
+    let first = PendingUse::begin(Arc::clone(&audit), crash_row(1, UseResult::Started), None)
         .await
         .unwrap();
-    let second = PendingUse::begin(Arc::clone(&audit), crash_row(2, UseResult::Started))
+    let second = PendingUse::begin(Arc::clone(&audit), crash_row(2, UseResult::Started), None)
         .await
         .unwrap();
     let locked = Audit::lock_disk(&File::open(path).unwrap(), FlockArg::LockExclusive).unwrap();
@@ -1155,6 +1155,7 @@ async fn audit_admission_and_reply_wait_for_disk() {
     let mut begin = Box::pin(PendingUse::begin(
         Arc::clone(&audit),
         crash_row(1, UseResult::Started),
+        None,
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(100), &mut begin)
@@ -1187,6 +1188,110 @@ async fn audit_admission_and_reply_wait_for_disk() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// A warm request negotiates TLS during audit sync and waits before sending HTTP.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn proxy_prepares_tls_while_admission_sync_is_pending() {
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let directory = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tls, client) = tls_fixture();
+    let mut fixture = RequestFixture::open(directory.path(), address, client, true);
+    fixture
+        .proxy
+        .set_active_keys(std::iter::once(&fixture.grant))
+        .unwrap();
+    let endpoint = HttpsEndpoint::new(&fixture.destination).unwrap();
+    let origin = endpoint.origin();
+    let now = now().unwrap();
+    drop(
+        fixture
+            .proxy
+            .vault
+            .for_origin_until("latency", &origin, None, now, i64::MAX)
+            .unwrap(),
+    );
+    assert!(
+        fixture
+            .proxy
+            .vault
+            .confirms_cached_origin("latency", &origin, now)
+    );
+
+    let (entered, mut syncs) = tokio::sync::mpsc::unbounded_channel();
+    let (release, barrier) = std::sync::mpsc::channel::<()>();
+    Arc::get_mut(&mut fixture.proxy.audit).unwrap().sync = AuditSync::start(move || {
+        entered.send(()).map_err(io::Error::other)?;
+        barrier.recv().map_err(io::Error::other)
+    })
+    .unwrap();
+
+    let (tls_ready, ready) = tokio::sync::oneshot::channel();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let origin_calls = Arc::clone(&calls);
+    let origin_task = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let stream = tls.accept(socket).await.unwrap();
+        tls_ready.send(()).unwrap();
+        let handler = hyper::service::service_fn(|_| {
+            origin_calls.fetch_add(1, Ordering::Relaxed);
+            async { Ok::<_, std::convert::Infallible>(fixed_reply(StatusCode::NO_CONTENT)) }
+        });
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(TokioIo::new(stream), handler)
+            .await
+            .unwrap();
+    });
+
+    let mut request = Box::pin(fixture.proxy.execute(
+        &fixture.grant,
+        Use {
+            caller: fixture.peer,
+            credential: &fixture.credential,
+            destination: &fixture.destination,
+            body: Bytes::new(),
+        },
+    ));
+    let limit = Duration::from_secs(4);
+    tokio::select! {
+        reply = &mut request => panic!("reply before admission: {}", reply.status()),
+        handshake = tokio::time::timeout(limit, ready) => handshake.unwrap().unwrap(),
+    }
+    tokio::time::timeout(limit, syncs.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    release.send(()).unwrap();
+    tokio::select! {
+        reply = &mut request => panic!("reply before the final barrier: {}", reply.status()),
+        sync = tokio::time::timeout(limit, syncs.recv()) => { sync.unwrap().unwrap(); }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    release.send(()).unwrap();
+    let reply = tokio::time::timeout(limit, request).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+    tokio::time::timeout(limit, origin_task)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .proxy
+        .vault
+        .set_mode("latency", HostMode::DenyAll, now)
+        .unwrap();
+    assert!(
+        !fixture
+            .proxy
+            .vault
+            .confirms_cached_origin("latency", &origin, now)
+    );
 }
 
 /// Appends during an active sync wait together for the next disk barrier.
@@ -1265,15 +1370,15 @@ async fn audit_sync_failure_finishes_admitted_uses_and_refuses_new_ones() {
     })
     .unwrap();
     let audit = Arc::new(audit);
-    let first = PendingUse::begin(Arc::clone(&audit), crash_row(1, UseResult::Started))
+    let first = PendingUse::begin(Arc::clone(&audit), crash_row(1, UseResult::Started), None)
         .await
         .unwrap();
-    let second = PendingUse::begin(Arc::clone(&audit), crash_row(2, UseResult::Started))
+    let second = PendingUse::begin(Arc::clone(&audit), crash_row(2, UseResult::Started), None)
         .await
         .unwrap();
     assert!(first.finish(UseResult::Acknowledged).await.is_err());
     assert!(
-        PendingUse::begin(audit, crash_row(3, UseResult::Started))
+        PendingUse::begin(audit, crash_row(3, UseResult::Started), None)
             .await
             .is_err()
     );

@@ -647,6 +647,23 @@ impl ProxyVault {
         Ok((self.open_envelope(&envelope)?, envelope.generation))
     }
 
+    /// Confirm a cached host policy against the current encrypted vault.
+    ///
+    /// This reads no credential and spends no approval. A cold key or a new
+    /// vault generation leaves connection setup to the normal admitted path.
+    pub(crate) fn confirms_cached_origin(&self, name: &str, origin: &str, now: i64) -> bool {
+        let Ok(cache) = self.cache.lock() else {
+            return false;
+        };
+        let Some(key) = cache.keys.get(name) else {
+            return false;
+        };
+        matches!(key.policy.read_host(origin, false, now), Some(Ok(())))
+            && self
+                .read_envelope(now)
+                .is_ok_and(|envelope| envelope == cache.envelope)
+    }
+
     /// Read a checked key or return `None` when host policy needs a durable update.
     fn read_key(
         &self,

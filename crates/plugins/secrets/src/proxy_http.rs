@@ -238,24 +238,31 @@ impl Client {
         body: Bytes,
         revocation: watch::Receiver<bool>,
     ) -> Reply {
-        tokio::time::timeout(
-            OUTBOUND_TIMEOUT,
-            self.exchange(endpoint, key, body, revocation),
-        )
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| Reply::fixed(Outcome::UpstreamFailure))
+        match self.prepare(endpoint, revocation).await {
+            Some(connection) => connection.send(endpoint, key, body).await,
+            None => Reply::fixed(Outcome::UpstreamFailure),
+        }
     }
 
-    /// The request credential reaches the wire only after TLS has verified the authorized host.
-    async fn exchange(
+    /// Resolve, dial, and authenticate the reviewed host with no HTTP request to send.
+    pub(crate) async fn prepare(
         &self,
         endpoint: &HttpsEndpoint,
-        key: StoredKey,
-        body: Bytes,
         revocation: watch::Receiver<bool>,
-    ) -> Option<Reply> {
+    ) -> Option<PreparedConnection> {
+        let deadline = tokio::time::Instant::now() + OUTBOUND_TIMEOUT;
+        let stream = tokio::time::timeout_at(deadline, self.connect(endpoint, revocation))
+            .await
+            .ok()??;
+        Some(PreparedConnection { stream, deadline })
+    }
+
+    /// Authenticate TLS and bind transport writes to the grant's live revocation flag.
+    async fn connect(
+        &self,
+        endpoint: &HttpsEndpoint,
+        revocation: watch::Receiver<bool>,
+    ) -> Option<UpstreamTls> {
         let port = endpoint.port;
         // Move a sharing authority into the blocking resolver. Tokio's &str
         // lookup adapter would duplicate the hostname into an ordinary String.
@@ -275,13 +282,46 @@ impl Client {
         }
         let socket = TcpStream::connect(checked.as_slice()).await.ok()?;
         let name = ServerName::try_from(endpoint.host()).ok()?.to_owned();
-        let stream = self
-            .tls
+        self.tls
             .connect_with(name, UpstreamSocket { socket, revocation }, |connection| {
                 connection.enable_receive_buffer_wiping();
             })
             .await
-            .ok()?;
+            .ok()
+    }
+}
+
+/// A verified TLS stream whose writes remain bound to the active grant.
+type UpstreamTls = tokio_rustls::client::TlsStream<UpstreamSocket<TcpStream>>;
+
+/// A TLS connection ready to receive an admitted request. It owns no HTTP bytes or key.
+pub(crate) struct PreparedConnection {
+    /// Keep the authenticated peer and revocation guard from preparation.
+    stream: UpstreamTls,
+    /// Keep one time budget across connection setup and application delivery.
+    deadline: tokio::time::Instant,
+}
+
+impl PreparedConnection {
+    /// Send exactly one authorized HTTP request on the prepared transport.
+    pub(crate) async fn send(self, endpoint: &HttpsEndpoint, key: StoredKey, body: Bytes) -> Reply {
+        tokio::time::timeout_at(
+            self.deadline,
+            Self::exchange(self.stream, endpoint, key, body),
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Reply::fixed(Outcome::UpstreamFailure))
+    }
+
+    /// Inject the credential at the TLS writer once the caller supplies its admitted key.
+    async fn exchange(
+        stream: UpstreamTls,
+        endpoint: &HttpsEndpoint,
+        key: StoredKey,
+        body: Bytes,
+    ) -> Option<Reply> {
         let hybrid = stream
             .get_ref()
             .1
