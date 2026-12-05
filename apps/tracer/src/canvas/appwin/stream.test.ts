@@ -28,7 +28,7 @@ afterAll(() => {
 });
 
 /** Makes a reattachable stream and records frames without running the worker. */
-async function fixture(deferControl = false, onControl: (control: ControlState) => void = () => undefined, recoverMs?: number, hooks: { inventory?: () => Promise<Record<string, unknown>>; diagnoseMs?: number } = {}) {
+async function fixture(deferControl = false, onControl: (control: ControlState) => void = () => undefined, recoverMs?: number, hooks: { inventory?: () => Promise<Record<string, unknown>>; diagnoseMs?: number; dropped?: boolean } = {}) {
   const states: string[] = [];
   const shapes: number[] = [];
   const cursors: Array<string | undefined> = [];
@@ -48,7 +48,8 @@ async function fixture(deferControl = false, onControl: (control: ControlState) 
     onmessage: null as ((event: { data: FromWorker }) => void) | null,
   };
   const connection: StreamOptions["connection"] = {
-    isWelcomed: true, onWelcome: () => () => undefined,
+    // `hooks.dropped` turns the page's own link off after the start, the way a phone in the background loses it.
+    get isWelcomed() { return !hooks.dropped; }, onWelcome: () => () => undefined,
     async call(action, input) {
       actions.push(action);
       if (action === "desktop.session.start") return { session_id: "00000000-0000-0000-0000-000000000146" };
@@ -682,6 +683,16 @@ test("a Close without a reason leaves live at once, and a silent machine ends as
   } finally { f.stream.dispose(); }
 });
 
+test("a Close without a reason from a machine that answers and still lists the screen says the session ended", async () => {
+  const f = await fixture(false, () => undefined, undefined, { inventory: async () => ({ windows: [], displays: [{ display_id: 1, backing_scale: 2, pixel_width: 2880, pixel_height: 1800 }], permission_state: { screen_recording: true } }), diagnoseMs: 30 });
+  try {
+    f.handlers.get(1)!.onFrame({ type: "Close", code: 4404, reason: "viewer ended" }, new Uint8Array(), 0);
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
+    expect(describe(f.stream.current, { app: "Figma", machine: "studio-mac", screen: true }).card?.action).toEqual({ label: "Reconnect", id: "retry" });
+  } finally { f.stream.dispose(); }
+});
+
 test("a Close without a reason from a machine that answers still names the cause", async () => {
   const f = await fixture(false, () => undefined, undefined, { inventory: async () => ({ windows: [], screens: [], permissions: {} }), diagnoseMs: 30 });
   try {
@@ -689,4 +700,28 @@ test("a Close without a reason from a machine that answers still names the cause
     await new Promise<void>((resolve) => setTimeout(resolve, 20));
     expect(f.stream.current.kind).toBe("closed");
   } finally { f.stream.dispose(); }
+});
+
+test("a Close without a reason while this page's own link is down ends as unreachable and leaves no stray rejection", async () => {
+  const hooks = { diagnoseMs: 30, dropped: false, inventory: () => new Promise<Record<string, unknown>>(() => undefined) };
+  const f = await fixture(false, () => undefined, undefined, hooks);
+  const stray: unknown[] = [];
+  const onStray = (reason: unknown): void => { stray.push(reason); };
+  process.on("unhandledRejection", onStray);
+  try {
+    hooks.dropped = true;
+    f.handlers.get(1)!.onFrame({ type: "Close", code: 4404, reason: "viewer ended" }, new Uint8Array(), 0);
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    expect(f.stream.current).toEqual({ kind: "failed", reason: "unreachable" });
+    expect(stray).toEqual([]);
+  } finally { process.off("unhandledRejection", onStray); f.stream.dispose(); }
+});
+
+test("disposing while the inventory is asked ends the question without a state change", async () => {
+  const f = await fixture(false, () => undefined, undefined, { diagnoseMs: 5000, inventory: () => new Promise<Record<string, unknown>>(() => undefined) });
+  f.handlers.get(1)!.onFrame({ type: "Close", code: 4404, reason: "viewer ended" }, new Uint8Array(), 0);
+  const before = f.stream.current;
+  f.stream.dispose();
+  await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  expect(f.stream.current).toEqual(before);
 });

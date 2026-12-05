@@ -183,6 +183,8 @@ export class AppStream {
   private releaseTimer = 0;
   /** The one-shot wait for a first picture after the machine came back (`RECOVER_MS`); 0 when not recovering. */
   private recoverTimer = 0;
+  /** Ends the inventory question in flight (and its `DIAGNOSE_MS` timer) at once; undefined when none is being asked. */
+  private cancelDiagnose: (() => void) | undefined;
   /** The machine's agent went offline while this stream held a session: no picture has arrived since it came back. */
   private recovering = false;
   /** What the host list last said about the machine: is its agent connected. */
@@ -243,6 +245,8 @@ export class AppStream {
   private setState(next: StreamState): void {
     if (this.state.kind === next.kind && JSON.stringify(this.state) === JSON.stringify(next)) return;
     this.state = next;
+    // A card that has ended needs no answer to a question about why it did not start.
+    if (next.kind === "closed") this.cancelDiagnose?.();
     this.o.events.state(next);
   }
   private setControl(next: ControlState): void {
@@ -332,20 +336,28 @@ export class AppStream {
     try {
       // The inventory goes through the machine itself. One that is restarting may never answer, and the window would keep saying
       // "live" for as long as it is asked, so the wait is bounded and a silent machine counts as unreachable.
+      // The wait for the connection to be welcomed is inside the bound too: a page whose own link dropped (a phone in the
+      // background) is just as silent, and the rejection is handled from the moment the timer starts.
       let timer = 0;
-      const silent = new Promise<never>((_, reject) => { timer = window.setTimeout(() => reject(new Error("silent")), this.o.diagnoseMs ?? DIAGNOSE_MS); });
       let reply: unknown;
       try {
-        await this.welcomed();
-        reply = await Promise.race([this.o.connection.call("desktop.windows", { host_id: this.o.hostId }), silent]);
-      } finally { window.clearTimeout(timer); }
+        const silent = new Promise<never>((_, reject) => {
+          timer = window.setTimeout(() => reject(new Error("silent")), this.o.diagnoseMs ?? DIAGNOSE_MS);
+          this.cancelDiagnose = () => reject(new Error("cancelled"));
+        });
+        reply = await Promise.race([this.welcomed().then(() => this.o.connection.call("desktop.windows", { host_id: this.o.hostId })), silent]);
+      } finally { window.clearTimeout(timer); this.cancelDiagnose = undefined; }
       const inventory = parseInventory(reply);
       if (generation !== this.generation || this.disposed) return;
       const t = this.o.target;
       if (inventory.permissions.screenRecording === false) { this.setState({ kind: "permission", what: "Screen Recording" }); return; }
       const listed = t.type === "screen" ? inventory.screens.some((s) => s.target.displayId === t.displayId) : inventory.windows.some((w) => w.target.windowId === t.windowId && w.target.ownerPid === t.ownerPid);
-      this.setState(listed ? { kind: "failed", reason: "refused" } : { kind: "closed" });
-    } catch {
+      // Still listed after the server ended a viewer that was running: the machine came back and this session is the one it
+      // lost (a quick restart), so the way on is Reconnect, not a start that "did not work".
+      const ended = error instanceof Error && error.message === "closed";
+      this.setState(listed ? (ended ? { kind: "closed", why: "session-lost" } : { kind: "failed", reason: "refused" }) : { kind: "closed" });
+    } catch (cause) {
+      if (cause instanceof Error && cause.message === "cancelled") return;
       if (generation === this.generation && !this.disposed) this.setState({ kind: "failed", reason: "unreachable" });
     }
   }
@@ -816,6 +828,7 @@ export class AppStream {
   /** Try again after a failure or a missing permission. */
   retry(css: { width: number; height: number; density: number }): void {
     const previousSession = this.session?.id;
+    this.cancelDiagnose?.();
     // Invalidate an in-flight Start before it can publish a session over this retry. Viewer Close only detaches;
     // the server retains its capture, so request Stop while the old session identity is still available.
     this.generation++;
@@ -880,6 +893,7 @@ export class AppStream {
     if (this.disposed) return;
     this.disposed = true;
     this.generation++;
+    this.cancelDiagnose?.();
     window.clearTimeout(this.releaseTimer);
     window.clearTimeout(this.recoverTimer);
     window.clearTimeout(this.statusTimer);
