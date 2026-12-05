@@ -47,6 +47,7 @@ fn targets(relays: &[RelaySpec], fallback: bool) -> Vec<Target> {
                 targets[index].spec.websocket = false;
                 targets.push(Target {
                     spec: RelaySpec {
+                        lookup_port: None,
                         address: None,
                         websocket: true,
                         name: targets[index].spec.name.clone(),
@@ -151,6 +152,7 @@ mod tests {
     /// A test relay has a loopback address and one QUIC carrier.
     fn relay(name: &str, port: u16) -> RelaySpec {
         RelaySpec {
+            lookup_port: None,
             address: Some((std::net::Ipv4Addr::LOCALHOST, port).into()),
             websocket: false,
             name: name.into(),

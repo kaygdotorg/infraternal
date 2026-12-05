@@ -186,6 +186,7 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         Session::Quic(Box::new(client)),
         slots::Target {
             spec: RelaySpec {
+                lookup_port: None,
                 address: Some(relay.local_addr().unwrap()),
                 websocket: false,
                 name: "relay.mesh.test".into(),

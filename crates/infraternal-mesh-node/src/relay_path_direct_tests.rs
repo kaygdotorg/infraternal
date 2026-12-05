@@ -245,6 +245,7 @@ impl Restarted {
                 PairSecret::from_private(&secrets[index]).unwrap(),
                 end.address.port(),
                 vec![RelaySpec {
+                    lookup_port: None,
                     address: Some(reached),
                     websocket: false,
                     name: "relay.example.org".into(),
@@ -662,6 +663,7 @@ async fn wake_bus_replaces_relay_and_clears_direct_backoff() {
         PairSecret::from_private(&[41_u8; 32]).unwrap(),
         end.address.port(),
         vec![RelaySpec {
+            lookup_port: None,
             address: Some(relay.local_addr().unwrap()),
             websocket: false,
             name: "relay.example.org".into(),

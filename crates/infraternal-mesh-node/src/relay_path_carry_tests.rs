@@ -181,6 +181,7 @@ impl RelayedPair {
                 PairSecret::from_private(&secrets[index]).unwrap(),
                 wg_port,
                 vec![RelaySpec {
+                    lookup_port: None,
                     address: Some(reached),
                     websocket: false,
                     name: "relay.example.org".into(),
@@ -602,6 +603,7 @@ async fn many_peers_fixture(
     .await
     .unwrap();
     let spec = RelaySpec {
+        lookup_port: None,
         address: Some(relay.local_addr().unwrap()),
         websocket: false,
         name: "r.example.org".into(),
@@ -1297,14 +1299,33 @@ async fn failed_replacement_address_is_skipped_until_the_list_changes() {
         ..current.clone()
     }];
     shared.list_revision.send_replace(1);
-    assert_eq!(rotation::newer_address(&shared, &current), Some(new));
+    assert_eq!(
+        rotation::newer_address(&shared, &current.name, current.address),
+        Some(new)
+    );
     rotation::mark_unreachable(&shared, 1, &current.name, new);
-    assert_eq!(rotation::newer_address(&shared, &current), None);
+    assert_eq!(
+        rotation::newer_address(&shared, &current.name, current.address),
+        None
+    );
     rotation::forget_unreachable(&shared, &current.name);
-    assert_eq!(rotation::newer_address(&shared, &current), Some(new));
+    assert_eq!(
+        rotation::newer_address(&shared, &current.name, current.address),
+        Some(new)
+    );
     rotation::mark_unreachable(&shared, 1, &current.name, new);
     shared.list_revision.send_replace(2);
-    assert_eq!(rotation::newer_address(&shared, &current), Some(new));
+    assert_eq!(
+        rotation::newer_address(&shared, &current.name, current.address),
+        Some(new)
+    );
+    // A named relay redialed at a fresh DNS answer: the list's address is the one the
+    // carrier reached, so nothing is newer even though the selection-time spec differs.
+    assert_eq!(
+        rotation::newer_address(&shared, &current.name, Some(new)),
+        None
+    );
+    assert_eq!(live.dialed, current.address);
 }
 
 /// A carrier in the saved list takes the lock-free exit and gets no receive source. The

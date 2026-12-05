@@ -7,7 +7,7 @@
 //! If the new address does not answer, it is remembered in [`Unreachable`] and not tried
 //! again until the list changes, so one-way traffic on a healthy carrier is never cut.
 
-use super::{HostId, Live, RelayPaths, RelaySpec, Shared, live, lock, read};
+use super::{HostId, Live, RelayPaths, Shared, live, lock, read};
 use std::{
     net::SocketAddr,
     sync::{Arc, Weak},
@@ -32,13 +32,18 @@ pub(super) struct Unreachable {
     addresses: Vec<(String, SocketAddr)>,
 }
 
-/// Find a different address advertised for this same QUIC registration. An address that
-/// already failed under the current list does not count.
-pub(super) fn newer_address(pool: &Shared, current: &RelaySpec) -> Option<SocketAddr> {
-    let old = current.address?;
+/// Find a different address the list now names for relay `name`, compared with `dialed`,
+/// the address the carrier actually reached (a fresh DNS answer for a named relay). An
+/// address that already failed under the current list does not count.
+pub(super) fn newer_address(
+    pool: &Shared,
+    name: &str,
+    dialed: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    let old = dialed?;
     let address = read(&pool.desired)
         .iter()
-        .find(|entry| entry.name == current.name)
+        .find(|entry| entry.name == name)
         .and_then(|entry| entry.address)
         .filter(|address| *address != old)?;
     // Read after the list: a revision newer than the list snapshot only drops old entries.
@@ -48,7 +53,7 @@ pub(super) fn newer_address(pool: &Shared, current: &RelaySpec) -> Option<Socket
         && failed
             .addresses
             .iter()
-            .any(|(name, dead)| *name == current.name && *dead == address);
+            .any(|(known, dead)| known == name && *dead == address);
     (!known_dead).then_some(address)
 }
 
@@ -82,7 +87,7 @@ impl RelayPaths {
     /// An outbound payload can arm a check only while a newer same-name address is waiting.
     pub fn address_rotation(&self, peer: HostId) -> Option<AddressRotation> {
         let (carrier, _) = read(&self.shared.peers).get(&peer)?.current_relay()?;
-        let replacement = newer_address(&self.shared, &carrier.target.spec)?;
+        let replacement = newer_address(&self.shared, &carrier.target.spec.name, carrier.dialed)?;
         Some(AddressRotation {
             pool: Arc::downgrade(&self.shared),
             carrier: Arc::downgrade(&carrier),
@@ -108,7 +113,8 @@ impl AddressRotation {
             return;
         };
         if *pool.list_revision.borrow() != self.revision
-            || newer_address(&pool, &carrier.target.spec) != Some(self.replacement)
+            || newer_address(&pool, &carrier.target.spec.name, carrier.dialed)
+                != Some(self.replacement)
             || live(&pool, carrier.index).is_none_or(|current| !Arc::ptr_eq(&carrier, &current))
         {
             return;

@@ -4,13 +4,14 @@ use super::{
     BACKOFF, BACKOFF_MAX, BACKOFF_RECENT_MAX, BACKOFF_WITH_STANDBY_MAX, CONNECT,
     CONNECT_BEFORE_TCP, CONNECT_RECENT, Dialed, Event, Live, MAX_CONNECTED_RELAYS,
     MOBILE_BACKOFF_MAX, Peer, RECENT_HEALTH, RelaySpec, STALE_WINDOW, Session, SessionNotices,
-    Shared, carry, emit, inbound, live, lock, millis, read, request_everywhere, rotation, settle,
-    slots, stale, stale_backoff, watch_relay_mtu, write,
+    Shared, carry, emit, inbound, live, lock, millis, read, request_everywhere, resolve_udp,
+    rotation, settle, slots, stale, stale_backoff, watch_relay_mtu, write,
 };
 use infraternal_plugin_relay::{client::Client, stream, wire::Notice};
 use std::{
     collections::HashMap,
     future::{Future, pending},
+    net::SocketAddr,
     pin::Pin,
     sync::{
         Arc, Mutex, Weak,
@@ -137,6 +138,7 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
     let mut changes = shared.network.subscribe();
     let mut lists = shared.list_revision.subscribe();
     let mut target = shared.relays[index].subscribe();
+    let mut dialed_udp = false;
     loop {
         let selected = target.borrow_and_update().clone();
         let _ = lists.borrow_and_update();
@@ -160,6 +162,10 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
             CONNECT
         };
         let try_udp = udp_unreachable_until.is_none_or(|until| Instant::now() >= until);
+        // Initial pool selection already resolved the name. Reconnects or a
+        // change between selection and this first dial need a current answer.
+        let refresh_address =
+            try_udp && (std::mem::replace(&mut dialed_udp, true) || changes.borrow().changes != 0);
         let dialed = Dialed::now(&shared, index);
         let connection = tokio::select! {
             biased;
@@ -173,7 +179,7 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
                 last_stale = None;
                 continue;
             }
-            () = stale(&shared, index, &mut changes, dialed) => {
+            () = stale(&shared, &mut changes, dialed) => {
                 // The new path may carry UDP again; retry soon while it comes up,
                 // backing off if stale replacements repeat rapidly (J1551 P1).
                 failures = 0;
@@ -197,9 +203,11 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
                 }
                 continue;
             }
-            connection = dial_target(&shared, &selected, connect_deadline, try_udp) => connection,
+            connection = dial_target(&shared, &selected, connect_deadline, try_udp, refresh_address) => connection,
         };
         if let Some(mut connection) = connection {
+            // A wake during the dial must still leave this carrier stale.
+            let mut wakes = dialed.wakes;
             // A registered replacement address is served at once, with no dial or backoff.
             let ended = loop {
                 let (
@@ -213,10 +221,18 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
                 if matches!(client, Session::Tcp(_)) && try_udp {
                     udp_unreachable_until = Some(Instant::now() + RECENT_HEALTH);
                 }
-                let dialed = Dialed::for_target(&shared, Some(&dialed_target));
+                // The route check follows the address actually dialed, which can be a fresh
+                // DNS answer rather than the list's address.
+                let dialed = client.remote_address().map_or_else(
+                    || Dialed::for_target(&shared, Some(&dialed_target)),
+                    |address| Dialed {
+                        wakes,
+                        ..Dialed::toward(&shared, Some(address))
+                    },
+                );
                 let replaced = async {
                     tokio::select! {
-                        () = stale(&shared, index, &mut changes, dialed) => {}
+                        () = stale(&shared, &mut changes, dialed) => {}
                         _ = target.wait_for(|next| next.as_ref().is_none_or(|next| next.spec != selected.spec)) => {}
                     }
                 };
@@ -231,7 +247,10 @@ pub(super) async fn drive(shared: Arc<Shared>, index: usize) {
                 )
                 .await
                 {
-                    Ended::Rotated(next) => connection = *next,
+                    Ended::Rotated(next) => {
+                        connection = *next;
+                        wakes = shared.network.borrow().wakes;
+                    }
                     ended => break ended,
                 }
             };
@@ -303,17 +322,20 @@ async fn dial_target(
     target: &slots::Target,
     deadline: Duration,
     try_udp: bool,
+    refresh_address: bool,
 ) -> Option<(Connected, slots::Target)> {
     let revision = *shared.list_revision.borrow();
-    let next = rotation::newer_address(shared, &target.spec);
+    let next = rotation::newer_address(shared, &target.spec.name, target.spec.address);
     if let Some(address) = next {
         let mut preferred = target.clone();
         preferred.spec.address = Some(address);
-        if let Some(connection) = connect(shared, &preferred.spec, deadline, try_udp).await {
+        // The list's new address itself is the one to try, not a fresh lookup.
+        if let Some(connection) = connect(shared, &preferred.spec, deadline, try_udp, false).await {
             return Some((connection, preferred));
         }
     }
-    let Some(connection) = connect(shared, &target.spec, deadline, try_udp).await else {
+    let Some(connection) = connect(shared, &target.spec, deadline, try_udp, refresh_address).await
+    else {
         rotation::forget_unreachable(shared, &target.spec.name);
         return None;
     };
@@ -362,20 +384,28 @@ fn standby_live(shared: &Shared, index: usize) -> bool {
 }
 
 /// Try the preferred UDP relay first, or go straight to HTTPS without a usable UDP endpoint.
+///
+/// With `refresh_address`, a relay listed by name is looked up again for this dial, so a
+/// reconnect follows a changed DNS answer.
 async fn connect(
     shared: &Shared,
     spec: &RelaySpec,
     deadline: Duration,
     try_udp: bool,
+    refresh_address: bool,
 ) -> Option<Connected> {
     let fallback = shared.fallback.as_ref().filter(|_| spec.websocket);
-    if try_udp {
+    if try_udp && shared.quic.is_some() {
         let deadline = if fallback.is_some() {
             deadline.min(CONNECT_BEFORE_TCP)
         } else {
             deadline
         };
-        if let Some(connection) = connect_quic(shared, spec, deadline).await {
+        let address = match spec.lookup_port.filter(|_| refresh_address) {
+            Some(port) => resolve_udp(&spec.name, port).await,
+            None => spec.address,
+        };
+        if let Some(connection) = connect_quic(shared, &spec.name, address, deadline).await {
             return Some(connection);
         }
     }
@@ -393,12 +423,18 @@ async fn connect(
     })
 }
 
-/// Register over QUIC at the spec's UDP address, if it has one and this node can dial QUIC.
-async fn connect_quic(shared: &Shared, spec: &RelaySpec, deadline: Duration) -> Option<Connected> {
-    let address = spec.address?;
+/// Register over QUIC with relay `name` at `address`, if there is one and this node can dial
+/// QUIC.
+async fn connect_quic(
+    shared: &Shared,
+    name: &str,
+    address: Option<SocketAddr>,
+    deadline: Duration,
+) -> Option<Connected> {
+    let address = address?;
     let quic = shared.quic.as_ref()?;
     let config = (quic.config)().ok()?;
-    let (client, notices) = Client::connect(&quic.endpoint, config, address, &spec.name, deadline)
+    let (client, notices) = Client::connect(&quic.endpoint, config, address, name, deadline)
         .await
         .ok()?;
     Some(Connected {
@@ -411,15 +447,12 @@ async fn connect_quic(shared: &Shared, spec: &RelaySpec, deadline: Duration) -> 
 /// Dial the address the list now names for this carrier's relay while the carrier keeps
 /// serving. A failed dial marks the address unreachable until the list changes, so the
 /// stall check cannot ask for it again and the working carrier stays (#705 J1825 F2).
-async fn dial_replacement(
-    shared: &Shared,
-    current: slots::Target,
-) -> Option<(Connected, slots::Target)> {
-    let address = rotation::newer_address(shared, &current.spec)?;
+async fn dial_replacement(shared: &Shared, live: &Live) -> Option<(Connected, slots::Target)> {
+    let address = rotation::newer_address(shared, &live.target.spec.name, live.dialed)?;
     let revision = *shared.list_revision.borrow();
-    let mut next = current;
+    let mut next = live.target.clone();
     next.spec.address = Some(address);
-    if let Some(connection) = connect_quic(shared, &next.spec, CONNECT).await {
+    if let Some(connection) = connect_quic(shared, &next.spec.name, Some(address), CONNECT).await {
         return Some((connection, next));
     }
     rotation::mark_unreachable(shared, revision, &next.spec.name, address);
@@ -526,7 +559,8 @@ enum Ended {
 }
 
 /// A replacement dial running next to the live carrier.
-type ReplacementDial<'a> = Pin<Box<dyn Future<Output = Option<(Connected, slots::Target)>> + Send + 'a>>;
+type ReplacementDial<'a> =
+    Pin<Box<dyn Future<Output = Option<(Connected, slots::Target)>> + Send + 'a>>;
 
 /// Serve one relay connection until its control stream closes, watching path MTU changes too.
 ///
@@ -577,7 +611,7 @@ async fn serve(
                 }
             }
             () = live.rotate.notified(), if dial.is_none() && !closed => {
-                dial = Some(Box::pin(dial_replacement(shared, live.target.clone())));
+                dial = Some(Box::pin(dial_replacement(shared, &live)));
             }
             () = &mut notices, if !closed => {
                 if dial.is_none() {
@@ -705,6 +739,7 @@ mod tests {
             events,
         )?;
         let spec = RelaySpec {
+            lookup_port: None,
             name: name.to_owned(),
             address: Some(server.local_addr()?),
             websocket: false,

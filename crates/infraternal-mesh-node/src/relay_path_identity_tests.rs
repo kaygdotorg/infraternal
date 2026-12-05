@@ -62,6 +62,7 @@ async fn relay_reconnect_reads_fresh_client_configuration() {
         PairSecret::from_private(&[5; 32]).unwrap(),
         9,
         vec![RelaySpec {
+            lookup_port: None,
             address: Some(relay.local_addr().unwrap()),
             websocket: false,
             name: "relay.example.org".into(),
@@ -203,6 +204,7 @@ async fn use_direct_uses_restorer_and_release_clears_active() {
         Session::Quic(Box::new(client)),
         slots::Target {
             spec: RelaySpec {
+                lookup_port: None,
                 address: Some(relay.local_addr().unwrap()),
                 websocket: false,
                 name: "r.example.org".into(),

@@ -184,6 +184,7 @@ async fn main() {
             .relays
             .iter()
             .map(|relay| RelaySpec {
+                lookup_port: None,
                 address: Some(relay.address),
                 websocket: false,
                 name: relay.name.clone(),
