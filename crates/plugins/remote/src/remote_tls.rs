@@ -1020,6 +1020,7 @@ pub mod tests {
     }
 
     /// Offer only X25519 with valid trust and the identity state required by the ALPN.
+    #[cfg(test)]
     fn classical_client(ca: &Identity, identity: Option<&Identity>, alpn: &[u8]) -> ClientConfig {
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         provider
