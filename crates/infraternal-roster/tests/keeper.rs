@@ -229,6 +229,30 @@ fn setup_claims_count_exactly() {
     ));
 }
 
+/// A stored setup receipt still requires the bearer and the bound machine proof.
+#[test]
+fn setup_receipt_retries_require_authentication() {
+    let (fx, mut keeper, _dir) = keeper();
+    let clock = TestClock(Cell::new(Some(1_000)));
+    let (policy, secret) = issue_policy(&fx, &mut keeper, (500, 2_000), 1, vec![]);
+    let original = claim(&fx, policy, vec![]);
+    let receipt = keeper.claim_setup_use(&original, &secret, &clock).unwrap();
+    let mut bad_proof = original.clone();
+    bad_proof.proof = common::junk_signature();
+    let wrong_secret = SetupSecret::generate().unwrap();
+
+    let rejected_secret = keeper.claim_setup_use(&original, &wrong_secret, &clock);
+    let rejected_proof = keeper.claim_setup_use(&bad_proof, &secret, &clock);
+    assert!(matches!(rejected_secret, Err(KeeperError::WrongSecret)));
+    assert!(matches!(rejected_proof, Err(KeeperError::BadProof)));
+    clock.0.set(None);
+    assert_eq!(
+        keeper.claim_setup_use(&original, &secret, &clock).unwrap(),
+        receipt
+    );
+    assert_eq!(keeper.view().policy(&policy).unwrap().uses, 1);
+}
+
 /// Reopening replays the chain; a restored older database stays read-only;
 /// a stranger's key file is refused.
 #[test]

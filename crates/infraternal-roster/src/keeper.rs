@@ -408,7 +408,8 @@ impl Keeper {
         self.commit(&mut delta, digest, None)
     }
 
-    /// Commit one setup use for a join key.
+    /// Commit one setup use for a join key. Receipt recovery also requires
+    /// the active policy's bearer and the machine proof.
     ///
     /// # Errors
     ///
@@ -422,6 +423,13 @@ impl Keeper {
         secret: &SetupSecret,
         clock: &dyn TrustedClock,
     ) -> Result<Receipt, KeeperError> {
+        let view = self.verifier.view();
+        let policy = view
+            .policy(&claim.policy_id)
+            .ok_or(KeeperError::UnknownPolicy)?;
+        if !secret.matches(&claim.policy_id, &policy.policy.secret_commitment) {
+            return Err(KeeperError::WrongSecret);
+        }
         let record_bytes = claim.record.to_bytes();
         let existing: Option<(Vec<u8>, i64)> = self
             .db
@@ -431,21 +439,11 @@ impl Keeper {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some((stored, generation)) = existing {
-            if stored != record_bytes {
-                return Err(KeeperError::RequestReused);
-            }
-            return self
-                .receipt_by_generation(generation)?
-                .ok_or(KeeperError::Key("claim row without its change"));
-        }
-        self.check_writable()?;
-        let view = self.verifier.view();
-        let policy = view
-            .policy(&claim.policy_id)
-            .ok_or(KeeperError::UnknownPolicy)?;
-        if !secret.matches(&claim.policy_id, &policy.policy.secret_commitment) {
-            return Err(KeeperError::WrongSecret);
+        if existing
+            .as_ref()
+            .is_some_and(|(stored, _)| stored != &record_bytes)
+        {
+            return Err(KeeperError::RequestReused);
         }
         let statement = claim_statement(
             &view.deployment(),
@@ -461,6 +459,12 @@ impl Keeper {
             "claim",
         )
         .map_err(|_| KeeperError::BadProof)?;
+        if let Some((_, generation)) = existing {
+            return self
+                .receipt_by_generation(generation)?
+                .ok_or(KeeperError::Key("claim row without its change"));
+        }
+        self.check_writable()?;
         let now = clock.now().ok_or(KeeperError::ClockUntrusted)?;
         let high_water = self.time_high_water()?;
         if now < high_water || now < view.last_accepted_at() {
