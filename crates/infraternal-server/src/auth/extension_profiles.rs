@@ -202,7 +202,11 @@ async fn require_admin_window(auth: &Auth, session: &WebSession, time: i64) -> H
         .fetch_one(&auth.pool)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if fresh { Ok(()) } else { Err(StatusCode::PRECONDITION_REQUIRED) }
+    if fresh {
+        Ok(())
+    } else {
+        Err(StatusCode::PRECONDITION_REQUIRED)
+    }
 }
 
 /// Issue a short-lived ticket for a key named by a live product session. Needs the admin window (see above).
@@ -612,7 +616,10 @@ mod tests {
             .execute(&auth.pool)
             .await
             .unwrap();
-        assert_eq!(post(&app, "approve", &web, &body).await.status(), StatusCode::OK);
+        assert_eq!(
+            post(&app, "approve", &web, &body).await.status(),
+            StatusCode::OK
+        );
     }
 
     /// Prove that a valid ticket redeems once and session changes remove its authority.

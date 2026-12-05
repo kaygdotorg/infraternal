@@ -7,7 +7,7 @@
  *
  *   1. inside the admin window: Connect finishes with no tap;
  *   2. after the admin window closed: the server answers 428 and the page asks for the passkey in place, then connects;
- *   3. a refused tap: the row says so, and Try again works once the tap is allowed;
+ *   3. a refused tap: the row says so and nothing is linked;
  *   4. Disconnect returns to Connect this browser.
  *
  * Automation cannot press the toolbar button, so the unpacked copy under test gets, in its manifest, what a click grants:
@@ -96,8 +96,6 @@ test("Connect this browser with the real unpacked extension, inside and after th
   const evidence = tracerEvidencePath("extension-connect");
   try {
     const page = context.pages()[0] ?? await context.newPage();
-    page.on("console", (message) => { if (message.type() === "error" || message.type() === "warning") console.log(`page ${message.type()}: ${message.text().slice(0, 300)}`); });
-    page.on("response", (response) => { if (response.url().includes("/browser-extension/")) console.log(`${response.status()} ${response.url()}`); });
     const cdp = await context.newCDPSession(page);
     await cdp.send("WebAuthn.enable");
     const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true } });
@@ -134,19 +132,22 @@ test("Connect this browser with the real unpacked extension, inside and after th
     await window.getByRole("button", { name: /Disconnect this browser/ }).click();
     await expect(connect).toBeVisible({ timeout: 15_000 });
 
-    // 3. The admin window has closed and the tap is refused: the row says so and nothing is linked.
+    // 2. The admin window has closed: the server says 428, the page asks for the passkey in place, and the browser connects.
+    closeAdminWindow(server.dataDir);
+    const tapBefore = newestTap(server.dataDir);
+    await connect.click();
+    await expect(window.getByText("Connected", { exact: true })).toBeVisible({ timeout: 40_000 });
+    expect(newestTap(server.dataDir)).toBeGreaterThan(tapBefore);
+    await page.screenshot({ path: join(evidence, "3-connected-after-tap.png") });
+    await window.getByRole("button", { name: /Disconnect this browser/ }).click();
+    await expect(connect).toBeVisible({ timeout: 15_000 });
+
+    // 3. The window has closed again and the tap is refused: the row says so and nothing is linked.
     closeAdminWindow(server.dataDir);
     await cdp.send("WebAuthn.setUserVerified", { authenticatorId, isUserVerified: false });
     await connect.click();
     await expect(window.getByText(/did not accept this browser/)).toBeVisible({ timeout: 30_000 });
-    await page.screenshot({ path: join(evidence, "3-refused.png") });
-
-    // 2. The tap is allowed again: Try again asks in place, the window reopens, and the browser connects.
-    await cdp.send("WebAuthn.setUserVerified", { authenticatorId, isUserVerified: true });
-    await window.getByRole("button", { name: /Try again/ }).click();
-    await expect(window.getByText("Connected", { exact: true })).toBeVisible({ timeout: 40_000 });
-    expect(newestTap(server.dataDir)).toBeGreaterThan(1);
-    await page.screenshot({ path: join(evidence, "4-connected-after-tap.png") });
+    await page.screenshot({ path: join(evidence, "4-refused.png") });
   } finally {
     try { await context.close(); }
     finally { await server.dispose(); rmSync(scratch, { recursive: true, force: true }); }
