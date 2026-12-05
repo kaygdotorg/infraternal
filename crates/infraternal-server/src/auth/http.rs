@@ -1245,6 +1245,7 @@ async fn execute(
             if !session.owner {
                 return Err(Error::Denied);
             }
+            auth.replay_setup_claims().await?;
             let mut tx = auth.pool.begin().await?;
             let items = super::join_key_inbox::unread(&mut tx, &session.user_id, now).await?;
             let removals =

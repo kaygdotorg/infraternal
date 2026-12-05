@@ -8,6 +8,7 @@
 mod common;
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use common::{Fixture, machine};
@@ -205,7 +206,13 @@ fn ephemeral_removal_stays_with_its_policy_and_continuous_offline_window() {
             .remove_offline_setup_machine(other, other_id, &clock)
             .is_err()
     );
-    keeper.begin_setup_presence(&clock).unwrap();
+    keeper
+        .begin_setup_presence(&HashSet::from([other_id]), &clock)
+        .unwrap();
+    assert!(keeper.next_setup_removal().is_none());
+    keeper
+        .begin_setup_presence(&HashSet::new(), &clock)
+        .unwrap();
     assert!(
         keeper
             .remove_offline_setup_machine(other, other_id, &clock)
@@ -213,12 +220,31 @@ fn ephemeral_removal_stays_with_its_policy_and_continuous_offline_window() {
     );
     clock.wall.set(2_800);
     clock.monotonic.set(start + Duration::from_mins(30));
-    keeper.begin_setup_presence(&clock).unwrap();
+    keeper
+        .begin_setup_presence(&HashSet::new(), &clock)
+        .unwrap();
     assert!(
         keeper
             .remove_offline_setup_machine(other, other_id, &clock)
             .is_err()
     );
+    clock.wall.set(3_395);
+    clock.monotonic.set(start + Duration::from_mins(40));
+    assert!(!keeper.process_due_setup_removal(&clock).unwrap());
+    assert_eq!(
+        keeper.next_setup_removal(),
+        Some((
+            clock.monotonic.get() + Duration::from_secs(5),
+            other,
+            other_id
+        ))
+    );
+    clock.wall.set(3_400);
+    clock
+        .monotonic
+        .set(clock.monotonic.get() + Duration::from_secs(5));
+    assert!(keeper.process_due_setup_removal(&clock).unwrap());
+    assert!(keeper.next_setup_removal().is_none());
 }
 
 /// A claim with a valid possession proof for a fresh machine.

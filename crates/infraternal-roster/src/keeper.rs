@@ -60,7 +60,7 @@
 //! The keeper is a library in slice 1: the server will open it once a
 //! genesis exists. It runs no timer and no background task.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -88,7 +88,10 @@ use crate::verify::{Offer, Verifier};
 
 /// Schema version of the keeper database. There are no migrations (owner,
 /// 2026-12-02): a different version is refused.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+
+/// Upper bound on the private server projection attached to a setup claim.
+const MAX_SETUP_PROJECTION_BYTES: usize = 4 * 1024;
 
 /// The keeper's source of trustworthy wall time and uninterrupted elapsed time.
 pub trait TrustedClock {
@@ -166,6 +169,9 @@ pub enum KeeperError {
     /// The key file is missing, malformed or readable by others.
     #[error("roster keeper key refused: {0}")]
     Key(&'static str),
+    /// This keeper database was written with another schema.
+    #[error("unsupported roster keeper schema version {0}")]
+    UnsupportedSchema(i64),
 }
 
 /// The committed change returned to the requester and gossiped to peers.
@@ -177,6 +183,24 @@ pub struct Receipt {
     pub digest: Digest,
     /// The exact change bytes, keeper countersignature included.
     pub change: Vec<u8>,
+}
+
+/// An admitted setup claim and the original server projection, if supplied.
+pub struct SetupProjectionReceipt {
+    /// Signed roster change that proves the admission.
+    pub receipt: Receipt,
+    /// Bounded server metadata stored with the claim to recover its app projection.
+    pub projection: Option<Vec<u8>>,
+}
+
+/// Claim data written atomically with the signed admission.
+struct ClaimJournal<'a> {
+    /// The verified claim whose policy and request index the receipt.
+    claim: &'a SetupClaim,
+    /// The canonical record used for exact retry checks.
+    record: &'a [u8],
+    /// The original server projection, when supplied.
+    projection: Option<&'a [u8]>,
 }
 
 /// One setup claim as an installer submits it (with the bearer secret
@@ -272,7 +296,7 @@ pub struct Keeper {
 /// One observation from the server's trusted roster link lifecycle.
 struct OfflineObservation {
     /// Wall time for the signed audit record.
-    since: u64,
+    since: Option<u64>,
     /// Earliest monotonic time at which removal may be attempted.
     deadline: Instant,
 }
@@ -434,7 +458,7 @@ impl Keeper {
     ///
     /// # Errors
     ///
-    /// The clock is untrusted or has moved behind the machine's admission.
+    /// The monotonic clock cannot represent the deadline.
     pub fn observe_setup_offline(
         &mut self,
         installation: InstallationId,
@@ -445,10 +469,7 @@ impl Keeper {
             return Ok(());
         };
         if let std::collections::hash_map::Entry::Vacant(entry) = self.offline.entry(installation) {
-            let since = clock.now().ok_or(KeeperError::ClockUntrusted)?;
-            if since < admission.admitted_at {
-                return Err(KeeperError::ClockWentBack);
-            }
+            let since = clock.now().filter(|now| *now >= admission.admitted_at);
             let window = Duration::from_secs(u64::from(admission.offline_seconds.get()));
             let deadline = clock
                 .monotonic_now()
@@ -469,11 +490,17 @@ impl Keeper {
     /// # Errors
     ///
     /// The clock cannot establish a new offline window.
-    pub fn begin_setup_presence(&mut self, clock: &dyn TrustedClock) -> Result<(), KeeperError> {
+    pub fn begin_setup_presence(
+        &mut self,
+        online: &HashSet<InstallationId>,
+        clock: &dyn TrustedClock,
+    ) -> Result<(), KeeperError> {
         let view = self.view();
         self.offline.clear();
         for id in view.offline_admissions.keys() {
-            self.observe_setup_offline(*id, clock)?;
+            if !online.contains(id) {
+                self.observe_setup_offline(*id, clock)?;
+            }
         }
         Ok(())
     }
@@ -489,6 +516,82 @@ impl Keeper {
                 Some((offline.deadline, admission.policy_id, *id))
             })
             .min()
+    }
+
+    /// Attempt one due removal. If wall time lags, wait out its shortfall.
+    /// An untrusted clock or another refusal defers the observation and leaves
+    /// the next deadline available to the server.
+    ///
+    /// # Errors
+    ///
+    /// A storage, continuity or other keeper error. Retry at the new deadline.
+    pub fn process_due_setup_removal(
+        &mut self,
+        clock: &dyn TrustedClock,
+    ) -> Result<bool, KeeperError> {
+        let instant = clock.monotonic_now();
+        let Some((_, policy, id)) = self
+            .next_setup_removal()
+            .filter(|(deadline, _, _)| *deadline <= instant)
+        else {
+            return Ok(false);
+        };
+        let result = self.wall_shortfall(id, clock).and_then(|shortfall| {
+            if shortfall.is_zero() {
+                self.remove_offline_setup_machine(policy, id, clock)
+                    .map(|_| true)
+            } else {
+                self.defer_setup_removal(id, instant, shortfall);
+                Ok(false)
+            }
+        });
+        match result {
+            Ok(committed) => Ok(committed),
+            Err(error) => {
+                self.defer_setup_removal(id, instant, Duration::from_mins(1));
+                match error {
+                    KeeperError::ClockUntrusted
+                    | KeeperError::ClockWentBack
+                    | KeeperError::Refused(_) => Ok(false),
+                    other => Err(other),
+                }
+            }
+        }
+    }
+
+    /// Establish the first trustworthy wall sample or measure the remaining wall interval.
+    fn wall_shortfall(
+        &mut self,
+        id: InstallationId,
+        clock: &dyn TrustedClock,
+    ) -> Result<Duration, KeeperError> {
+        let wall = clock.now().ok_or(KeeperError::ClockUntrusted)?;
+        let view = self.view();
+        let admission = view
+            .offline_admissions
+            .get(&id)
+            .ok_or(RosterError::Refused("missing offline admission"))?;
+        let floor = self.time_high_water()?.max(view.last_accepted_at());
+        let observation = self
+            .offline
+            .get_mut(&id)
+            .ok_or(RosterError::Refused("missing offline observation"))?;
+        let since = *observation
+            .since
+            .get_or_insert(wall.max(admission.admitted_at));
+        let due = since
+            .saturating_add(u64::from(admission.offline_seconds.get()))
+            .max(floor);
+        Ok(Duration::from_secs(due.saturating_sub(wall)))
+    }
+
+    /// Reschedule an offline machine without discarding its original observation.
+    fn defer_setup_removal(&mut self, id: InstallationId, now: Instant, delay: Duration) {
+        if let Some(observation) = self.offline.get_mut(&id) {
+            observation.deadline = now
+                .checked_add(delay)
+                .unwrap_or(now + Duration::from_mins(1));
+        }
     }
 
     /// Order the offline removal and return its durable audit receipt.
@@ -548,7 +651,7 @@ impl Keeper {
             op: Operation::RemoveOfflineSetupMachine(OfflineSetupRemoval {
                 policy_id,
                 installation_id,
-                offline_since: offline.since,
+                offline_since: offline.since.ok_or(KeeperError::ClockUntrusted)?,
                 removed_at: now,
             }),
             admin_id: None,
@@ -578,6 +681,37 @@ impl Keeper {
         secret: &SetupSecret,
         clock: &dyn TrustedClock,
     ) -> Result<Receipt, KeeperError> {
+        self.claim_setup(claim, secret, clock, None)
+            .map(|stored| stored.receipt)
+    }
+
+    /// Commit a setup use together with its private server projection.
+    /// An authenticated retry returns the original projection.
+    ///
+    /// # Errors
+    ///
+    /// The projection is too large or the keeper refuses the claim.
+    pub fn claim_setup_use_with_projection(
+        &mut self,
+        claim: &SetupClaim,
+        secret: &SetupSecret,
+        clock: &dyn TrustedClock,
+        projection: Vec<u8>,
+    ) -> Result<SetupProjectionReceipt, KeeperError> {
+        if projection.len() > MAX_SETUP_PROJECTION_BYTES {
+            return Err(RosterError::OverLimit("setup projection").into());
+        }
+        self.claim_setup(claim, secret, clock, Some(projection))
+    }
+
+    /// Authenticate a claim and journal its original projection with the ordered change.
+    fn claim_setup(
+        &mut self,
+        claim: &SetupClaim,
+        secret: &SetupSecret,
+        clock: &dyn TrustedClock,
+        projection: Option<Vec<u8>>,
+    ) -> Result<SetupProjectionReceipt, KeeperError> {
         let view = self.verifier.view();
         let policy = view
             .policy(&claim.policy_id)
@@ -586,17 +720,17 @@ impl Keeper {
             return Err(KeeperError::WrongSecret);
         }
         let record_bytes = claim.record.to_bytes();
-        let existing: Option<(Vec<u8>, i64)> = self
+        let existing: Option<(Vec<u8>, i64, Option<Vec<u8>>)> = self
             .db
             .query_row(
-                "SELECT record, generation FROM claims WHERE policy_id = ?1 AND request_id = ?2",
+                "SELECT record,generation,projection FROM claims WHERE policy_id = ?1 AND request_id = ?2",
                 params![&claim.policy_id.0[..], &claim.request_id.0[..]],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
         if existing
             .as_ref()
-            .is_some_and(|(stored, _)| stored != &record_bytes)
+            .is_some_and(|(stored, _, _)| stored != &record_bytes)
         {
             return Err(KeeperError::RequestReused);
         }
@@ -614,10 +748,14 @@ impl Keeper {
             "claim",
         )
         .map_err(|_| KeeperError::BadProof)?;
-        if let Some((_, generation)) = existing {
-            return self
+        if let Some((_, generation, projection)) = existing {
+            let receipt = self
                 .receipt_by_generation(generation)?
-                .ok_or(KeeperError::Key("claim row without its change"));
+                .ok_or(KeeperError::Key("claim row without its change"))?;
+            return Ok(SetupProjectionReceipt {
+                receipt,
+                projection,
+            });
         }
         self.check_writable()?;
         let now = clock.now().ok_or(KeeperError::ClockUntrusted)?;
@@ -648,11 +786,19 @@ impl Keeper {
         let digest = delta.digest();
         check_change(&view, &delta, &digest)?;
         drop(view);
-        self.commit(
+        let receipt = self.commit(
             &mut delta,
             digest,
-            Some(&(claim.policy_id, claim.request_id, record_bytes)),
-        )
+            Some(ClaimJournal {
+                claim,
+                record: &record_bytes,
+                projection: projection.as_deref(),
+            }),
+        )?;
+        Ok(SetupProjectionReceipt {
+            receipt,
+            projection,
+        })
     }
 
     /// Changes after `generation`, oldest first, for a peer catching up.
@@ -691,6 +837,36 @@ impl Keeper {
                     .map_err(|_| KeeperError::Key("invalid removal generation"))?,
                 digest: Digest(fixed(&row.get::<_, Vec<u8>>(1)?)?),
                 change: row.get(2)?,
+            });
+        }
+        Ok(receipts)
+    }
+
+    /// Read the next page of original app projections in roster order.
+    ///
+    /// # Errors
+    ///
+    /// A database error or malformed stored receipt.
+    pub fn setup_projections_after(
+        &self,
+        generation: u64,
+    ) -> Result<Vec<SetupProjectionReceipt>, KeeperError> {
+        let mut statement = self.db.prepare(
+            "SELECT c.generation,c.digest,c.bytes,r.projection FROM claims r
+             JOIN changes c ON c.generation=r.generation
+             WHERE r.generation>?1 AND r.projection IS NOT NULL ORDER BY r.generation LIMIT 64",
+        )?;
+        let mut rows = statement.query([i64::try_from(generation).unwrap_or(i64::MAX)])?;
+        let mut receipts = Vec::new();
+        while let Some(row) = rows.next()? {
+            receipts.push(SetupProjectionReceipt {
+                receipt: Receipt {
+                    generation: u64::try_from(row.get::<_, i64>(0)?)
+                        .map_err(|_| KeeperError::Key("invalid setup generation"))?,
+                    digest: Digest(fixed(&row.get::<_, Vec<u8>>(1)?)?),
+                    change: row.get(2)?,
+                },
+                projection: row.get(3)?,
             });
         }
         Ok(receipts)
@@ -859,7 +1035,7 @@ impl Keeper {
         &mut self,
         delta: &mut Delta,
         digest: Digest,
-        claim: Option<&(PolicyId, RequestId, Vec<u8>)>,
+        claim: Option<ClaimJournal<'_>>,
     ) -> Result<Receipt, KeeperError> {
         delta.keeper_sig = Some(
             self.key
@@ -875,10 +1051,10 @@ impl Keeper {
             "INSERT INTO changes (generation, digest, bytes) VALUES (?1, ?2, ?3)",
             params![generation, &digest.0[..], &bytes],
         )?;
-        if let Some((policy_id, request_id, record)) = claim {
+        if let Some(journal) = claim {
             tx.execute(
-                "INSERT INTO claims (policy_id, request_id, record, generation) VALUES (?1, ?2, ?3, ?4)",
-                params![&policy_id.0[..], &request_id.0[..], record, generation],
+                "INSERT INTO claims (policy_id,request_id,record,generation,projection) VALUES (?1,?2,?3,?4,?5)",
+                params![&journal.claim.policy_id.0[..], &journal.claim.request_id.0[..], journal.record, generation, journal.projection],
             )?;
         }
         if let Operation::RemoveOfflineSetupMachine(removal) = &delta.op {
@@ -1091,14 +1267,14 @@ fn open_db(dir: &Path) -> Result<Connection, KeeperError> {
                 "BEGIN;
                  CREATE TABLE meta (name TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT;
                  CREATE TABLE changes (generation INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE, bytes BLOB NOT NULL) STRICT;
-                 CREATE TABLE claims (policy_id BLOB NOT NULL, request_id BLOB NOT NULL, record BLOB NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (policy_id, request_id)) STRICT;
+                 CREATE TABLE claims (policy_id BLOB NOT NULL, request_id BLOB NOT NULL, record BLOB NOT NULL, generation INTEGER NOT NULL UNIQUE, projection BLOB, PRIMARY KEY (policy_id, request_id)) STRICT;
                  CREATE TABLE setup_removals (installation_id BLOB PRIMARY KEY, policy_id BLOB NOT NULL, generation INTEGER NOT NULL UNIQUE) STRICT;
-                 PRAGMA user_version = 2;
+                 PRAGMA user_version = 3;
                  COMMIT;",
             )?;
         }
         SCHEMA_VERSION => {}
-        _ => return Err(KeeperError::Key("keeper database has an unknown schema")),
+        _ => return Err(KeeperError::UnsupportedSchema(version)),
     }
     Ok(db)
 }

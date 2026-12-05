@@ -343,7 +343,7 @@ fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterEr
         return Err(RosterError::Refused("setup use number is not the next one"));
     }
     if policy.max_uses != 0 && claim.use_number > policy.max_uses {
-        return Err(RosterError::Refused("setup policy has no uses left"));
+        return Err(RosterError::SetupUsesExhausted);
     }
     let record = &claim.record;
     if policy.allowed_kinds & record.kind.mask_bit() == 0 {

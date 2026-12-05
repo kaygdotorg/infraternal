@@ -1,7 +1,8 @@
 //! The server feeds trusted link state to the keeper and projects its signed removals into the Inbox.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use infraternal_plugin_api::storage::begin_immediate;
 use infraternal_roster::keeper::{Keeper, KeeperError};
@@ -39,7 +40,7 @@ impl Drop for Attached<'_> {
 
 impl JoinKeys {
     /// Keep synchronous keeper work off the async executor.
-    async fn presence_keeper<T: Send + 'static>(
+    pub(super) async fn presence_keeper<T: Send + 'static>(
         &self,
         op: impl FnOnce(&mut Keeper) -> std::result::Result<T, KeeperError> + Send + 'static,
     ) -> Result<T> {
@@ -56,15 +57,19 @@ impl JoinKeys {
 impl Auth {
     /// Run the offline removal monitor for the verified roster link runtime.
     ///
-    /// Start this before opening roster links and wait for `ready`. The
-    /// caller owns this future and stops it with the link runtime. The
-    /// monitor has one deadline and sleeps on events when no removals are due.
+    /// Provide an ordered snapshot of the installations already online,
+    /// including watched terminals. Wait for `ready` before delivering further
+    /// presence events. Drop this future when the link runtime stops.
     ///
     /// # Errors
     ///
     /// The keeper or projection could not safely start or continue. A
     /// stopped monitor disables new ephemeral policies.
-    pub async fn run_setup_removal_monitor(&self, ready: oneshot::Sender<()>) -> Result<()> {
+    pub async fn run_setup_removal_monitor(
+        &self,
+        online: HashSet<InstallationId>,
+        ready: oneshot::Sender<()>,
+    ) -> Result<()> {
         let keys = self.join_keeper.as_ref().ok_or(Error::RemoteUnavailable)?;
         let _monitor = keys
             .presence
@@ -72,35 +77,48 @@ impl Auth {
             .try_lock()
             .map_err(|_| Error::RemoteUnavailable)?;
         let _attached = Attached(&keys.presence);
-        let clock = self.setup_presence_clock()?;
-        keys.presence_keeper(move |keeper| keeper.begin_setup_presence(&clock))
+        let clock = Clock::sample(self);
+        keys.presence_keeper(move |keeper| keeper.begin_setup_presence(&online, &clock))
             .await?;
-        self.project_setup_removals(keys).await?;
         keys.presence.ready.store(true, Ordering::Release);
         ready.send(()).map_err(|()| Error::RemoteUnavailable)?;
 
+        let mut projection_due = Some(Instant::now());
         loop {
-            let next = keys
+            let removal_due = keys
                 .presence_keeper(|keeper| Ok(keeper.next_setup_removal()))
-                .await?;
-            let Some((deadline, _, _)) = next else {
+                .await?
+                .map(|(deadline, _, _)| deadline);
+            let Some(deadline) = removal_due.into_iter().chain(projection_due).min() else {
                 keys.presence.changed.notified().await;
                 continue;
             };
             tokio::select! {
-                () = keys.presence.changed.notified() => {}
-                () = tokio::time::sleep_until(deadline.into()) => {
-                    let clock = self.setup_presence_clock()?;
-                    keys.presence_keeper(move |keeper| {
-                        // A reconnect may have arrived while the deadline woke up.
-                        if let Some((deadline, policy, installation)) = keeper.next_setup_removal()
-                            && deadline <= Instant::now()
-                        {
-                            keeper.remove_offline_setup_machine(policy, installation, &clock)?;
-                        }
-                        Ok(())
-                    }).await?;
-                    self.project_setup_removals(keys).await?;
+                () = keys.presence.changed.notified() => continue,
+                () = tokio::time::sleep_until(deadline.into()) => {}
+            }
+            let now = Instant::now();
+            if removal_due.is_some_and(|deadline| deadline <= now) {
+                let clock = Clock::sample(self);
+                match keys
+                    .presence_keeper(move |keeper| keeper.process_due_setup_removal(&clock))
+                    .await
+                {
+                    Ok(true) => projection_due = Some(now),
+                    Ok(false) => {}
+                    Err(_) => {
+                        tracing::warn!("Could not complete a due roster removal");
+                        // The commit may already be durable even if it returned a file error.
+                        projection_due = Some(now);
+                    }
+                }
+            }
+            if projection_due.is_some_and(|deadline| deadline <= now) {
+                if self.project_setup_removals(keys).await.is_ok() {
+                    projection_due = None;
+                } else {
+                    tracing::warn!("Could not project roster removals into the Inbox");
+                    projection_due = Some(Instant::now() + Duration::from_mins(1));
                 }
             }
         }
@@ -127,7 +145,7 @@ impl Auth {
         let clock = if online {
             Clock(None)
         } else {
-            self.setup_presence_clock()?
+            Clock::sample(self)
         };
         keys.presence_keeper(move |keeper| {
             if online {
@@ -142,14 +160,9 @@ impl Auth {
         Ok(())
     }
 
-    /// Sample the same trusted wall clock used for setup admission.
-    fn setup_presence_clock(&self) -> Result<Clock> {
-        let wall = super::super::http::current_time(self)?;
-        Ok(Clock(u64::try_from(wall).ok()))
-    }
-
     /// Replay durable removal receipts in order. A projection crash cannot lose a notification.
     pub(super) async fn project_setup_removals(&self, keys: &JoinKeys) -> Result<()> {
+        self.replay_setup_claims().await?;
         loop {
             let mut tx = begin_immediate(&self.pool).await?;
             let previous: i64 =
@@ -170,13 +183,14 @@ impl Auth {
                 let Operation::RemoveOfflineSetupMachine(removal) = delta.op else {
                     return Err(Error::RemoteUnavailable);
                 };
-                // The signed log still identifies the machine if its admission projection was
-                // interrupted or the key was deleted before the removal reached the Inbox.
+                // An entry without a live creator remains in the log without an Inbox recipient.
                 sqlx::query(
                     "INSERT INTO api_join_removals(generation,host_id,policy_id,owner_id,hostname,offline_since,removed_at)
                      VALUES (?1,?2,?3,
-                       COALESCE((SELECT owner_id FROM api_join_hosts WHERE host_id=?2 AND policy_id=?3),
-                                (SELECT id FROM users WHERE owner=1 AND removed_at IS NULL)),
+                       (SELECT id FROM users WHERE owner=1 AND removed_at IS NULL AND id=COALESCE(
+                             (SELECT owner_id FROM api_join_hosts WHERE host_id=?2 AND policy_id=?3),
+                             (SELECT k.user_id FROM api_join_policies p JOIN api_keys k ON k.token_hash=p.key_id
+                              WHERE p.policy_id=?3))),
                        (SELECT hostname FROM api_join_hosts WHERE host_id=?2 AND policy_id=?3),?4,?5)",
                 )
                 .bind(i64::try_from(receipt.generation).map_err(|_| Error::Invalid)?)

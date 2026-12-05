@@ -77,10 +77,17 @@ CREATE TABLE api_join_removals (
     generation INTEGER PRIMARY KEY NOT NULL,
     host_id BLOB NOT NULL UNIQUE CHECK(length(host_id)=16),
     policy_id BLOB NOT NULL CHECK(length(policy_id)=16),
-    owner_id TEXT NOT NULL REFERENCES users(id),
+    owner_id TEXT REFERENCES users(id),
     hostname TEXT,
     offline_since INTEGER NOT NULL,
     removed_at INTEGER NOT NULL CHECK(removed_at>=offline_since),
     seen_at INTEGER
 );
 CREATE INDEX api_join_removals_unread ON api_join_removals(owner_id,generation DESC) WHERE seen_at IS NULL;
+
+-- Advance the replay cursor in the same transaction as its host and Inbox writes.
+CREATE TABLE api_join_claim_replay (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    generation INTEGER NOT NULL CHECK(generation>=0)
+);
+INSERT INTO api_join_claim_replay(singleton,generation) VALUES (1,0);

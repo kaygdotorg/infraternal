@@ -1,6 +1,7 @@
 //! Long-lived local PTY sessions with frozen v1 resume semantics [13][17].
 //!
-//! Unsafe code is confined to the audited PTY/process, filesystem, parent-bound child, readiness and Ghostty FFI boundaries;
+//! Unsafe code is confined to the audited PTY/process, filesystem, parent-bound child, readiness,
+//! clock and Ghostty FFI boundaries;
 //! data modules forbid it. Each boundary documents descriptor, pointer and fork invariants.
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
@@ -28,6 +29,9 @@ macro_rules! trace_host {
         );
     };
 }
+/// The kernel's read-only clock synchronization sample for roster writes.
+#[cfg(all(feature = "ca-handoff", target_os = "linux"))]
+pub mod clock_sync;
 pub mod ended;
 pub mod frame;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -17,12 +17,12 @@ use infraternal_roster::{
     AccountId, Delta, InstallMode, MachineKind, MachineRecord, Operation, PolicyId, RequestId,
     RosterError, SetupPolicy, TagId,
     codec::Reader,
-    keeper::{Keeper, KeeperError, Receipt, SetupClaim, TrustedClock},
+    keeper::{Keeper, KeeperError, SetupClaim, SetupProjectionReceipt, TrustedClock},
     object::RawSignature,
     setup::SetupSecret,
 };
 use infraternal_sign_in::setup_key::{ClaimReceipt, ClaimRequest, SetupKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use sqlx::{Sqlite, Transaction};
@@ -130,9 +130,7 @@ impl IntoResponse for ClaimRefusal {
 impl From<KeeperError> for ClaimRefusal {
     fn from(error: KeeperError) -> Self {
         match error {
-            KeeperError::Refused(RosterError::Refused("setup policy has no uses left")) => {
-                Self::Exhausted
-            }
+            KeeperError::Refused(RosterError::SetupUsesExhausted) => Self::Exhausted,
             KeeperError::UnknownPolicy
             | KeeperError::WrongSecret
             | KeeperError::BadProof
@@ -152,6 +150,22 @@ impl From<sqlx::Error> for ClaimRefusal {
 /// An observed wall-clock sample, taken only after obtaining the app and keeper writers.
 struct Clock(Option<u64>);
 
+impl Clock {
+    /// Read wall time only when the platform can prove it synchronized.
+    fn sample(auth: &Auth) -> Self {
+        #[cfg(test)]
+        if let Some(wall) = auth.test_http_time() {
+            return Self(u64::try_from(wall).ok());
+        }
+        let _ = auth;
+        #[cfg(target_os = "linux")]
+        let wall = infraternal_shim::clock_sync::synchronized_unix_seconds();
+        #[cfg(not(target_os = "linux"))]
+        let wall = None;
+        Self(wall)
+    }
+}
+
 impl TrustedClock for Clock {
     fn now(&self) -> Option<u64> {
         self.0
@@ -161,10 +175,25 @@ impl TrustedClock for Clock {
 impl JoinKeys {
     /// Open the provisioned keeper without creating new authority on a server restart.
     pub(super) async fn open(directory: PathBuf) -> Option<Self> {
-        let keeper = tokio::task::spawn_blocking(move || Keeper::open(directory).ok())
-            .await
-            .ok()??;
-        Some(Self::new(keeper))
+        let opening = tokio::task::spawn_blocking(move || {
+            if directory.try_exists()? {
+                Keeper::open(directory).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .await;
+        match opening {
+            Ok(Ok(keeper)) => keeper.map(Self::new),
+            Ok(Err(KeeperError::UnsupportedSchema(version))) => {
+                tracing::warn!(version, "Roster keeper has an unsupported schema");
+                None
+            }
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!("Could not open the roster keeper");
+                None
+            }
+        }
     }
 
     /// Own the single keeper connection and bound the number of in-flight writer jobs.
@@ -308,49 +337,78 @@ fn parse_claim(
     ))
 }
 
+/// Local facts needed to reconstruct a signed admission after a database interruption.
+#[derive(Serialize, Deserialize)]
+struct JoinProjection {
+    /// Public API key ID.
+    key_id: String,
+    /// Account that created the setup policy.
+    creator: String,
+    /// Inventory label recorded at admission.
+    hostname: String,
+    /// Whether the machine belongs to the mesh rather than one person.
+    shared: bool,
+    /// Whether this policy allows reach beyond its tags.
+    reach_all: bool,
+    /// Approved removal window in seconds.
+    offline_seconds: Option<u32>,
+    /// Coarse source network, with host bits cleared before storage.
+    source_network: IpAddr,
+}
+
 /// Check and project only committed facts. SQLite never supplies or increments a use number.
 async fn project(
     tx: &mut Transaction<'_, Sqlite>,
-    key_id: &str,
-    user: &str,
-    settings: &JoinKeySettings,
-    hostname: &str,
-    source: IpAddr,
-    receipt: &Receipt,
-    now: i64,
+    stored: &SetupProjectionReceipt,
+    now: Option<i64>,
 ) -> std::result::Result<bool, ClaimRefusal> {
-    let delta = Delta::from_bytes(&receipt.change).map_err(|_| ClaimRefusal::Unavailable)?;
+    let delta = Delta::from_bytes(&stored.receipt.change).map_err(|_| ClaimRefusal::Unavailable)?;
     let Operation::ClaimSetupUse(claim) = delta.op else {
         return Err(ClaimRefusal::Unavailable);
     };
+    let stored = stored
+        .projection
+        .as_deref()
+        .ok_or(ClaimRefusal::Unavailable)?;
+    let projection: JoinProjection =
+        serde_json::from_slice(stored).map_err(|_| ClaimRefusal::Unavailable)?;
     let accepted_at = i64::try_from(claim.accepted_at).map_err(|_| ClaimRefusal::Unavailable)?;
+    let key: Option<String> =
+        sqlx::query_scalar("SELECT token_hash FROM api_keys WHERE token_hash=? AND user_id=?")
+            .bind(&projection.key_id)
+            .bind(&projection.creator)
+            .fetch_optional(&mut **tx)
+            .await?;
     sqlx::query(
         "INSERT INTO api_join_hosts(
             host_id,policy_id,key_id,owner_id,shared,reach_all,offline_seconds,hostname,use_number,accepted_at
-         ) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(host_id) DO NOTHING",
+         ) SELECT ?,?,?,id,?,?,?,?,?,? FROM users WHERE id=? ON CONFLICT(host_id) DO NOTHING",
     )
     .bind(&claim.record.installation_id.0[..])
     .bind(&claim.policy_id.0[..])
-    .bind(key_id)
-    .bind(user)
-    .bind(settings.shared())
-    .bind(settings.reach_all)
-    .bind(settings.offline_seconds)
-    .bind(hostname)
+    .bind(&key)
+    .bind(projection.shared)
+    .bind(projection.reach_all)
+    .bind(projection.offline_seconds)
+    .bind(&projection.hostname)
     .bind(i64::from(claim.use_number))
     .bind(accepted_at)
+    .bind(&projection.creator)
     .execute(&mut **tx)
     .await?;
 
+    let Some(key_id) = key.as_deref() else {
+        return Ok(false);
+    };
     Ok(join_key_inbox::record(
         tx,
         &join_key_inbox::JoinActivity {
             key_id,
             request: Uuid::from_bytes(claim.request_id.0),
             accepted_at,
-            source,
+            source: projection.source_network,
         },
-        now,
+        now.unwrap_or(accepted_at),
     )
     .await?)
 }
@@ -359,7 +417,47 @@ impl Auth {
     /// Attach the existing keeper, if any, when the full server starts.
     pub(crate) async fn with_join_keeper(mut self, directory: PathBuf) -> Self {
         self.join_keeper = JoinKeys::open(directory).await;
+        if self.replay_setup_claims().await.is_err() {
+            tracing::warn!("Could not recover roster admissions into the server database");
+        }
         self
+    }
+
+    /// Recover every ordered admission after the app's last successful replay.
+    pub(super) async fn replay_setup_claims(&self) -> Result<()> {
+        let Some(keys) = &self.join_keeper else {
+            return Ok(());
+        };
+        let now = Clock::sample(self)
+            .now()
+            .and_then(|wall| i64::try_from(wall).ok());
+        loop {
+            let mut tx = begin_immediate(&self.pool).await?;
+            let previous: i64 = sqlx::query_scalar(
+                "SELECT generation FROM api_join_claim_replay WHERE singleton=1",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            let generation = u64::try_from(previous).map_err(|_| Error::RemoteUnavailable)?;
+            let pending = keys
+                .presence_keeper(move |keeper| keeper.setup_projections_after(generation))
+                .await?;
+            let Some(last) = pending.last() else {
+                tx.commit().await?;
+                return Ok(());
+            };
+            let mut changed = false;
+            for stored in &pending {
+                changed |= project(&mut tx, stored, now)
+                    .await
+                    .map_err(|_| Error::RemoteUnavailable)?;
+            }
+            sqlx::query("UPDATE api_join_claim_replay SET generation=? WHERE singleton=1")
+                .bind(i64::try_from(last.receipt.generation).map_err(|_| Error::RemoteUnavailable)?)
+                .execute(&mut *tx)
+                .await?;
+            self.join_keys_events.commit(tx, changed).await?;
+        }
     }
 
     /// Charge the source before reading the machine-join body or bearer.
@@ -533,7 +631,11 @@ impl Auth {
             .try_acquire_owned()
             .map_err(|_| ClaimRefusal::Throttled(Duration::from_secs(1)))?;
         let mut tx = begin_immediate(&self.pool).await?;
-        let wall = super::http::current_time(self).map_err(|_| ClaimRefusal::Unavailable)?;
+        let clock = Clock::sample(self);
+        let wall = clock
+            .now()
+            .and_then(|now| i64::try_from(now).ok())
+            .ok_or(ClaimRefusal::Unavailable)?;
         let now = super::devices::api_key_time(&mut tx, wall, &self.key_clock_floor)
             .await
             .map_err(|_| ClaimRefusal::Unavailable)?;
@@ -562,6 +664,16 @@ impl Auth {
         let settings_digest =
             settings_binding(&key_id, &claim.policy_id, &settings, &claim.record.tags)
                 .map_err(|_| ClaimRefusal::Unavailable)?;
+        let projection = serde_json::to_vec(&JoinProjection {
+            key_id: key_id.clone(),
+            creator: user.clone(),
+            hostname,
+            shared: settings.shared(),
+            reach_all: settings.reach_all,
+            offline_seconds: settings.offline_seconds,
+            source_network: crate::runtime::browser_network(source),
+        })
+        .map_err(|_| ClaimRefusal::Unavailable)?;
 
         let keeper = authority.keeper.clone();
         let deployment = key.pin.deployment;
@@ -580,7 +692,7 @@ impl Auth {
                 return Err(ClaimRefusal::Denied);
             }
             keeper
-                .claim_setup_use(&claim, &secret, &Clock(u64::try_from(wall).ok()))
+                .claim_setup_use_with_projection(&claim, &secret, &clock, projection)
                 .map_err(ClaimRefusal::from)
         })
         .await
@@ -596,15 +708,12 @@ impl Auth {
         {
             return Err(ClaimRefusal::Unavailable);
         }
-        let changed = project(
-            &mut tx, &key_id, &user, &settings, &hostname, source, &receipt, now,
-        )
-        .await?;
+        let changed = project(&mut tx, &receipt, Some(now)).await?;
         self.join_keys_events.commit(tx, changed).await?;
         drop(permit);
         Ok(ClaimReceipt {
-            generation: receipt.generation,
-            change: B64.encode(receipt.change),
+            generation: receipt.receipt.generation,
+            change: B64.encode(receipt.receipt.change),
         })
     }
 }
@@ -966,6 +1075,87 @@ mod tests {
         assert_eq!(network, "127.0.0.0/24");
     }
 
+    /// An unsynchronized wall clock spends no use and writes no host projection.
+    #[tokio::test]
+    async fn join_claim_requires_synchronized_time() {
+        let f = Box::pin(fixture(None)).await;
+        f.auth.set_test_http_time(-1);
+        let source = "127.0.0.1".parse().unwrap();
+        assert!(matches!(
+            f.auth
+                .join_with_api_key(&f.bearer, machine(&f, 44), source)
+                .await,
+            Err(ClaimRefusal::Unavailable)
+        ));
+        let joined: i64 = sqlx::query_scalar("SELECT count(*) FROM api_join_hosts")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+        assert_eq!(joined, 0);
+        f.auth.set_test_http_time(1_800_000_000);
+        let receipt = f
+            .auth
+            .join_with_api_key(&f.bearer, machine(&f, 44), source)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(receipt.generation, 2);
+    }
+
+    /// A committed admission survives a failed app transaction and revocation before retry.
+    #[tokio::test]
+    async fn replay_recovers_an_admission_after_projection_rollback_and_revocation() {
+        let f = Box::pin(fixture(None)).await;
+        sqlx::query(
+            "CREATE TRIGGER test_failed_projection BEFORE INSERT ON api_join_hosts
+             BEGIN SELECT RAISE(ABORT,'fixture'); END",
+        )
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+        let source = "127.0.0.1".parse().unwrap();
+        assert!(matches!(
+            f.auth
+                .join_with_api_key(&f.bearer, machine(&f, 46), source)
+                .await,
+            Err(ClaimRefusal::Unavailable)
+        ));
+        assert_eq!(
+            f.auth
+                .join_keeper
+                .as_ref()
+                .unwrap()
+                .keeper
+                .lock()
+                .unwrap()
+                .head()
+                .generation,
+            2
+        );
+        sqlx::query("DROP TRIGGER test_failed_projection")
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE api_keys SET dead=1 WHERE token_hash=?")
+            .bind(hash(&f.bearer))
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+        f.auth.replay_setup_claims().await.unwrap();
+        f.auth.replay_setup_claims().await.unwrap();
+        let projected: i64 =
+            sqlx::query_scalar("SELECT use_number FROM api_join_hosts WHERE host_id=?")
+                .bind([46_u8; 16].as_slice())
+                .fetch_one(&f.auth.pool)
+                .await
+                .unwrap();
+        let reported: i64 = sqlx::query_scalar("SELECT joins FROM api_join_inbox")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+        assert_eq!((projected, reported), (1, 1));
+    }
+
     /// A trusted time sample that advances without waiting out a real offline period.
     struct PresenceClock {
         /// Wall time of the observation.
@@ -1065,5 +1255,23 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1, "dismissing keeps the removal log");
         tx.commit().await.unwrap();
+
+        // Rebuild the log with no live policy creator. No other account becomes its recipient.
+        sqlx::query("DELETE FROM api_join_removals")
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET owner=0 WHERE id=?")
+            .bind(&owner)
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+        f.auth.project_setup_removals(keys).await.unwrap();
+        let recipient: Option<String> =
+            sqlx::query_scalar("SELECT owner_id FROM api_join_removals")
+                .fetch_one(&f.auth.pool)
+                .await
+                .unwrap();
+        assert_eq!(recipient, None);
     }
 }

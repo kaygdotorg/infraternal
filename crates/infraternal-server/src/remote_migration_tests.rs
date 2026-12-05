@@ -1152,6 +1152,7 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     expected.push(("index".into(), "credential_proxy_grants_program".into()));
     // The setup-key migration adds the display tables and their retention indexes.
     for table in [
+        "api_join_claim_replay",
         "api_join_hosts",
         "api_join_inbox",
         "api_join_inbox_networks",

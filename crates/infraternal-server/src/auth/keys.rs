@@ -269,6 +269,10 @@ impl Auth {
         now: i64,
     ) -> Result<Value> {
         let session = self.session(token, now).await?;
+        #[cfg(feature = "remote")]
+        if session.owner {
+            self.replay_setup_claims().await?;
+        }
         self.keys_list(
             &KeyActor::Session(hash(token)),
             &session.user_id,
