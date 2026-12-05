@@ -1642,7 +1642,10 @@ mod tests {
         let (release, blocked) = std::sync::mpsc::channel::<()>();
         let (cleaned, done) = std::sync::mpsc::channel();
         {
-            let _owner = lock(&manager.owner);
+            let _owner = manager
+                .owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(
                 manager
                     .set_list(&list, None, || DnsRefresh::Blocking(Box::new(move || {
