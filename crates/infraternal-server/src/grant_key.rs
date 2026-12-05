@@ -43,6 +43,8 @@ pub(crate) struct Signed {
     /// shortened. The record of the permission keeps this value, not the one asked
     /// for, so the renewal is scheduled from what the node actually holds.
     pub(crate) stream_until: u64,
+    /// The generation in the signed response, used to audit an admitted permit.
+    pub(crate) generation: u64,
     /// The CA certificates a client verifies the node's certificate against.
     pub(crate) roots: Vec<X509>,
 }
@@ -57,6 +59,8 @@ impl GrantKeys {
     /// certificates.
     pub(crate) fn install(&self, identity: Identity, roots: Vec<X509>) {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(Current { identity, roots });
+        // Rows capped by the previous key wait for this publication event.
+        self.1.poke();
     }
 
     /// The end of the current grant key certificate (Unix seconds); no later than
@@ -123,6 +127,7 @@ impl GrantKeys {
             bytes,
             expires_at: permission.expires_at,
             stream_until: permission.stream_until,
+            generation: permission.generation,
             roots: current.roots.clone(),
         })
     }

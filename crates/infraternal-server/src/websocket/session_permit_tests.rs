@@ -119,7 +119,8 @@ impl Fixture {
             hosts.clone(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .without_rule_engine();
         Self {
             state,
             pool,
@@ -388,6 +389,35 @@ async fn an_unsigned_permission_leaves_no_record() {
     // No grant key yet: nothing is signed, so nothing may be on record.
     assert!(fixture.ask(fixture.host, None).await.is_err());
     assert_eq!(fixture.hosts.grant_keys().ends().counts().await, (0, 0));
+}
+
+/// A signed permit that cannot finish recording its shell is never audited as admitted.
+#[tokio::test]
+async fn only_a_successful_permit_is_audited_as_an_admission() {
+    let fixture = Fixture::new().await;
+    fixture.unlock();
+    sqlx::query(
+        "CREATE TRIGGER refuse_terminal_record BEFORE INSERT ON terminal_sessions
+         BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let admissions = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM mesh_audit WHERE action='terminal.admit'",
+        )
+        .fetch_one(&fixture.pool)
+    };
+
+    assert!(fixture.ask(fixture.host, None).await.is_err());
+    assert_eq!(admissions().await.unwrap(), 0);
+    sqlx::query("DROP TRIGGER refuse_terminal_record")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(fixture.ask(fixture.host, None).await.is_ok());
+    assert_eq!(admissions().await.unwrap(), 1);
 }
 
 /// A new direct shell with no named account runs as the node's execution account,

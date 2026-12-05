@@ -284,8 +284,13 @@ usable meanwhile, and each item can be changed without touching the rest.
   activity (`SESSION`, `auth/mod.rs`; `renewal_due` and `SQL_RENEW`,
   `auth/sessions.rs`). The coordinator stores the deadline the grant key actually
   signed (its certificate may have shortened it) in the same transaction as the
-  permission's record, and schedules the first renewal a day before that
-  deadline. While the coordinator reaches the node and the sign-in lives, it
+  permission's record. A connection becomes eligible for renewal twelve hours
+  before its deadline. If the current key cannot extend it, the row waits for
+  the next key publication. The publisher's rotation timer serves all these
+  rows. The engine wakes when it installs the new key, or when activity extends
+  a sign-in deadline that limited renewal. Cuts have their own delivery slots
+  and can proceed while renewals wait. While the coordinator reaches the node
+  and the sign-in lives, it
   renews with `node.sign_in.renew {"renewal": <hex>}`: a **signed renewal**, made
   by the grant key in its own signature domain (it never verifies as a
   permission), that binds the sign-in, the person, this node, the terminal, the
@@ -299,6 +304,9 @@ usable meanwhile, and each item can be changed without touching the rest.
   revision, and claims it only while that revision is still current; a rule that
   cannot be read leaves the held deadline as it is. A renewal of the certificate
   itself neither shortens nor extends an open connection.
+- **Audit admission when the permit request completes.** The coordinator logs
+  `terminal.admit` after it has prepared the reply and recorded any new terminal.
+  It logs every cut. A refused permit or renewal adds no admission entry.
 - **A cut stops the connection first.** When a cut or the deadline resolves, the
   node stops creating shells, accepting the connection and serving terminal
   input and output at once; it keeps the transport only to write the close frame.

@@ -281,9 +281,8 @@ impl Pending {
     }
 }
 
-/// What is told that sign-ins ended (a logout, a removal, a recovery). It is
-/// told nothing more: whoever listens reads the database for what ended.
-pub(crate) type SignOutObserver = Arc<dyn Fn() + Send + Sync>;
+/// Signals that sign-in state changed. The listener reads the committed state.
+pub(crate) type SessionObserver = Arc<dyn Fn() + Send + Sync>;
 
 /// Shared auth library state. Configure the public HTTPS origin explicitly; proxy headers cannot change it.
 #[derive(Clone)]
@@ -298,7 +297,10 @@ pub struct Auth {
     webauthn: Arc<Webauthn>,
     origin: String,
     /// Told when sign-ins ended, so direct node connections under them can be cut (#580).
-    sign_out_observer: Arc<std::sync::OnceLock<SignOutObserver>>,
+    sign_out_observer: Arc<std::sync::OnceLock<SessionObserver>>,
+    /// Told when activity moves a sign-in's deadline, so a direct connection
+    /// waiting on that deadline can renew without an idle timer.
+    session_extended_observer: Arc<std::sync::OnceLock<SessionObserver>>,
     system_service: bool,
     /// Shared with socket plugins and SQL writers. Ordinary checks do one atomic load.
     pub(crate) admin_window: infraternal_plugin_api::AdminWindow,
@@ -468,6 +470,7 @@ impl Auth {
             webauthn: Arc::new(webauthn),
             origin: url.origin().ascii_serialization(),
             sign_out_observer: Arc::default(),
+            session_extended_observer: Arc::default(),
             system_service: false,
             admin_window,
             admin_window_update: Arc::default(),

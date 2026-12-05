@@ -314,6 +314,10 @@ impl WebSocketState {
                 cap: Arc::new(move || keys.certificate_end()),
             });
             auth.on_sign_out(Arc::new(move || wake.poke()));
+            if infraternal_plugin_api::direct_lane_enabled() {
+                let wake = ends.clone();
+                auth.on_session_extended(Arc::new(move || wake.poke()));
+            }
             let task = tokio::spawn(ends.run(
                 crate::node_sign_in::sender(hosts.clone()),
                 crate::node_sign_in::grant_reader(pool.clone()),

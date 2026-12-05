@@ -284,7 +284,7 @@ pub(super) async fn permit(
         // A quiet host's observer is asleep: wake it to arm this row's deadline.
         crate::terminal_remote_gone::reserved();
     }
-    serde_json::to_vec(&json!({
+    let response = serde_json::to_vec(&json!({
         "session_id": session,
         "permission": format!("{:x}", base16ct::HexDisplay(&signed.bytes)),
         "expires_at": signed.expires_at,
@@ -298,7 +298,18 @@ pub(super) async fn permit(
             "roots": roots,
         },
     }))
-    .map_err(|_| AgentError::Unavailable)
+    .map_err(|_| AgentError::Unavailable)?;
+    ends.audit_admission(
+        sign_in,
+        session,
+        host,
+        signed.generation,
+        opens,
+        crate::node_sign_in::unix_now(),
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    Ok(response)
 }
 
 /// Tests of `session.permit`.

@@ -118,14 +118,21 @@ const CLAIM: u64 = 15;
 const ORPHAN_GRACE: u64 = 1_800;
 /// Seconds before a pass that failed on a database error is tried again.
 const RETRY_PASS: u64 = 5;
-/// Seconds before a connection's end that its renewal is due.
-const RENEW_BEFORE: u64 = 86_400;
-/// Seconds before a renewal that failed, or that had nothing later to give, is tried again.
+/// Look for a renewal within 12 hours of the held deadline. The grant key
+/// normally rotates with 11 h 59 min left, so its replacement can renew at once.
+const RENEW_BEFORE: u64 = 43_200;
+/// Seconds before a failed renewal delivery is retried.
 const RENEW_RETRY: u64 = 3_600;
 /// A renewal is sent only if it moves the end later by at least this many seconds.
 const RENEW_GAIN: u64 = 3_600;
 /// The session value that stands for a whole sign-in.
 const WHOLE: [u8; 16] = [0; 16];
+
+/// The latest held deadline the published key can extend by the minimum gain.
+/// A certificate-limited row waits for publication instead of polling the CA.
+fn extendable_through(cap: u64) -> i64 {
+    i64::try_from(cap.saturating_sub(RENEW_GAIN)).unwrap_or(i64::MAX)
+}
 
 /// A boxed future.
 pub(crate) type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -541,27 +548,49 @@ impl NodeEnds {
             .await
             .map_err(failed)?;
         }
-        // Audited with the record, in the same transaction: a session was let in
-        // (owner answer 2026-12-04: admission and every cut, not each renewal).
-        sqlx::query(
-            "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) \
-             SELECT ?1,'terminal.admit',lower(hex(?2)),0,?3,json_object('host',lower(hex(?4)),\
-               'generation',?5,'opens',json(?6),'account',?7) \
-             WHERE EXISTS(SELECT 1 FROM users u WHERE u.id=?1)",
-        )
-        .bind(authorization.person)
-        .bind(&session)
-        .bind(created)
-        .bind(&host)
-        .bind(generation)
-        .bind(if authorization.opens { "true" } else { "false" })
-        .bind(authorization.account)
-        .execute(&mut *tx)
-        .await
-        .map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         self.wake.notify_one();
         Ok(signed)
+    }
+
+    /// Audit a permit after its response and any new terminal record are ready.
+    /// D450 records completed admissions and cuts. A signed but refused permit
+    /// never reaches this step. If the record was cut meanwhile, refuse the reply.
+    ///
+    /// # Errors
+    /// Refuses when the matching authorization is gone or storage fails.
+    pub(crate) async fn audit_admission(
+        &self,
+        sign_in: Uuid,
+        session: Uuid,
+        host: Uuid,
+        generation: u64,
+        opens: bool,
+        now: u64,
+    ) -> Result<(), Refused> {
+        let pool = self.pool()?;
+        let written = sqlx::query(
+            "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) \
+             SELECT a.person,'terminal.admit',lower(hex(a.session)),0,?5,\
+               json_object('host',lower(hex(a.host)),'generation',a.generation,\
+               'opens',json(?6),'account',a.account) \
+             FROM node_authorizations a JOIN users u ON u.id=a.person AND u.removed_at IS NULL \
+             WHERE a.sign_in=?1 AND a.session=?2 AND a.host=?3 AND a.generation=?4",
+        )
+        .bind(sign_in.as_bytes().as_slice())
+        .bind(session.as_bytes().as_slice())
+        .bind(host.as_bytes().as_slice())
+        .bind(i64::try_from(generation).map_err(|_| Refused::Unavailable)?)
+        .bind(i64::try_from(now).map_err(|_| Refused::Unavailable)?)
+        .bind(if opens { "true" } else { "false" })
+        .execute(pool)
+        .await
+        .map_err(|_| Refused::Unavailable)?;
+        if written.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(Refused::Unavailable)
+        }
     }
 
     /// The account the shell `session` runs as: `Some(account)` when this
@@ -917,20 +946,30 @@ impl NodeEnds {
 
     /// The earliest Unix second the engine has something to do, or `None` when it
     /// has nothing: the next retry, the earliest end of a tracked sign-in's
-    /// session, or the end of an abandoned permission's grace.
+    /// session, a possible renewal, or the end of an abandoned permission's grace.
+    /// The grant key publisher owns the rotation timer. A row whose key cannot
+    /// extend it has no renewal wake until a new key is installed. A sign-in
+    /// also wakes the engine when its deadline moves. A completed delivery
+    /// wakes the engine when it frees renewal capacity.
     ///
     /// # Errors
     /// Reports a database error.
-    pub(crate) async fn next_wake(&self) -> Result<Option<u64>, ()> {
+    async fn next_wake(&self, renewal_slot_free: bool) -> Result<Option<u64>, ()> {
         let pool = self.pool().map_err(|_| ())?;
+        let cap = if renewal_slot_free {
+            self.renewals.get().map_or(u64::MAX, |keys| (keys.cap)())
+        } else {
+            0
+        };
         let wake: Option<i64> = sqlx::query_scalar(
             "SELECT MIN(at) FROM (\
                SELECT MIN(due_at) AS at FROM node_ends \
                UNION ALL SELECT MIN(s.expires) FROM sessions s \
                  WHERE s.token_hash IN (SELECT session_hash FROM node_authorizations) \
-               UNION ALL SELECT MIN(MAX(a.renew_at, a.created_at+?2)) FROM node_authorizations a \
+               UNION ALL SELECT MIN(MAX(a.renew_at, a.created_at+?2, a.stream_until-?6)) FROM node_authorizations a \
                  JOIN sessions s ON s.token_hash=a.session_hash AND s.user_id=a.person AND s.unlocked=1 \
-                 WHERE MAX(a.renew_at, a.created_at+?2)<MIN(a.stream_until, s.expires) \
+                 WHERE MAX(a.renew_at, a.created_at+?2, a.stream_until-?6)<MIN(a.stream_until, s.expires) \
+                   AND a.stream_until<=MIN(?4, s.expires-?5) \
                UNION ALL SELECT MIN(MAX(stream_until, renewal_until))+?3 FROM node_authorizations \
                UNION ALL SELECT MIN(a.created_at)+?1 FROM node_authorizations a \
                  WHERE NOT EXISTS(SELECT 1 FROM terminal_sessions t WHERE t.id=a.session))",
@@ -944,6 +983,9 @@ impl NodeEnds {
                 .map_err(|_| ())?,
         )
         .bind(RETIRE_SKEW)
+        .bind(extendable_through(cap))
+        .bind(RENEW_GAIN.cast_signed())
+        .bind((MAX_STREAM - RENEW_GAIN).cast_signed())
         .fetch_one(pool)
         .await
         .map_err(|_| ())?;
@@ -981,10 +1023,11 @@ impl NodeEnds {
             return Ok(Vec::new());
         }
         let rows = sqlx::query(
-            "SELECT a.sign_in,a.session,a.host,a.person,a.named_account,a.generation,a.stream_until,a.grant_json,s.expires \
+            "SELECT a.sign_in,a.session,a.host,a.person,a.named_account,a.generation,a.grant_json,s.expires \
              FROM node_authorizations a JOIN sessions s \
                ON s.token_hash=a.session_hash AND s.user_id=a.person AND s.unlocked=1 AND s.expires>?1 \
              WHERE a.renew_at<=?1 AND a.created_at+?3<=?1 AND a.stream_until>?1 \
+               AND a.stream_until<=MIN(?4, s.expires-?5, ?1+?6) \
              ORDER BY a.renew_at LIMIT ?2",
         )
         .bind(at)
@@ -993,6 +1036,9 @@ impl NodeEnds {
         // came first would name no open connection, and the one admitted after it
         // would keep the older deadline the permission carries.
         .bind(i64::try_from(node_permission::MAX_LIFETIME + node_permission::CLOCK_SKEW).map_err(|_| ())?)
+        .bind(extendable_through(cap))
+        .bind(RENEW_GAIN.cast_signed())
+        .bind((MAX_STREAM - RENEW_GAIN).cast_signed())
         .fetch_all(&mut *tx)
         .await
         .map_err(|_| ())?;
@@ -1000,16 +1046,9 @@ impl NodeEnds {
         for row in rows {
             let (sign_in, session, host): (Vec<u8>, Vec<u8>, Vec<u8>) =
                 (row.get("sign_in"), row.get("session"), row.get("host"));
-            let stream_until = row.get::<i64, _>("stream_until").unsigned_abs();
             let expires = row.get::<i64, _>("expires").unsigned_abs();
             let until = now.saturating_add(MAX_STREAM).min(expires).min(cap);
-            let worth = until >= stream_until.saturating_add(RENEW_GAIN);
-            // Nothing later to give yet: look again later, before the end passes.
-            let next = if worth {
-                now.saturating_add(CLAIM)
-            } else {
-                now.saturating_add(RENEW_RETRY)
-            };
+            let next = now.saturating_add(CLAIM);
             sqlx::query(
                 "UPDATE node_authorizations SET renew_at=?, renewal_until=MAX(renewal_until, ?) \
                  WHERE sign_in=? AND session=? AND host=? AND generation=?",
@@ -1018,11 +1057,7 @@ impl NodeEnds {
             // Persist the upper bound before sending. A crash or lost reply can
             // hide an accepted extension from the coordinator, but cannot make
             // the row disappear while that extension may still be live.
-            .bind(if worth {
-                i64::try_from(until).map_err(|_| ())?
-            } else {
-                0
-            })
+            .bind(i64::try_from(until).map_err(|_| ())?)
             .bind(&sign_in)
             .bind(&session)
             .bind(&host)
@@ -1043,19 +1078,17 @@ impl NodeEnds {
             ) else {
                 continue;
             };
-            if worth {
-                due.push(Renewal {
-                    sign_in,
-                    session,
-                    host,
-                    person,
-                    account: row.get("named_account"),
-                    generation: row.get("generation"),
-                    until,
-                    grant,
-                    revision,
-                });
-            }
+            due.push(Renewal {
+                sign_in,
+                session,
+                host,
+                person,
+                account: row.get("named_account"),
+                generation: row.get("generation"),
+                until,
+                grant,
+                revision,
+            });
         }
         tx.commit().await.map_err(|_| ())?;
         Ok(due)
@@ -1155,6 +1188,9 @@ impl NodeEnds {
                 .await;
         }
         let slots = Arc::new(Semaphore::new(IN_FLIGHT));
+        // A slow extension cannot delay a cut. Claim only as many renewals as
+        // can start now so the engine is always free to handle authority changes.
+        let renewal_slots = Arc::new(Semaphore::new(IN_FLIGHT));
         loop {
             self.passes.fetch_add(1, Ordering::SeqCst);
             let now = unix_now();
@@ -1197,16 +1233,18 @@ impl NodeEnds {
             // A renewal extends access, so it runs only after a pass that read every
             // grant and applied the committed revision; an unreadable rule leaves
             // the held deadline as it is, neither extended nor cut.
+            let free = i64::try_from(renewal_slots.available_permits()).unwrap_or(BATCH);
             if let (Some(renewals), true, Some(revision)) =
                 (self.renewals.get(), complete, revision)
+                && free > 0
             {
                 match self
-                    .claim_renewals(unix_now(), BATCH, (renewals.cap)(), revision)
+                    .claim_renewals(unix_now(), free, (renewals.cap)(), revision)
                     .await
                 {
                     Ok(batch) => {
                         for renewal in batch {
-                            let Ok(slot) = slots.clone().acquire_owned().await else {
+                            let Ok(slot) = renewal_slots.clone().try_acquire_owned() else {
                                 return;
                             };
                             let (engine, send) = (self.clone(), renewals.send.clone());
@@ -1227,7 +1265,7 @@ impl NodeEnds {
             let next = if failed {
                 Some(unix_now().saturating_add(RETRY_PASS))
             } else {
-                self.next_wake()
+                self.next_wake(renewal_slots.available_permits() > 0)
                     .await
                     .unwrap_or(Some(unix_now().saturating_add(RETRY_PASS)))
             };

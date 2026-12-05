@@ -480,7 +480,7 @@ async fn pending_ends_survive_a_restart_and_an_acknowledged_end_is_forgotten() {
     restarted.finish(&due[0], true, 2_000).await.unwrap();
     assert!(
         NodeEnds::on(world.pool.clone())
-            .next_wake()
+            .next_wake(true)
             .await
             .unwrap()
             .is_none()
@@ -614,7 +614,7 @@ async fn the_last_generation_is_kept_only_as_long_as_it_could_be_live() {
         .remove(0);
     world.ends.renewed(&renewal, None, 2_000).await.unwrap();
     let retire_at = renewal.until + node_permission::CLOCK_SKEW;
-    assert_eq!(world.ends.next_wake().await, Ok(Some(retire_at)));
+    assert_eq!(world.ends.next_wake(true).await, Ok(Some(retire_at)));
     let expired = world
         .ends
         .claim_renewals(6_000, 64, 9_000_000, 1)
@@ -633,7 +633,7 @@ async fn the_last_generation_is_kept_only_as_long_as_it_could_be_live() {
         .await
         .unwrap();
     assert_eq!(world.ends.counts().await.0, 0);
-    assert_eq!(world.ends.next_wake().await, Ok(None));
+    assert_eq!(world.ends.next_wake(true).await, Ok(None));
 }
 
 /// A failed send on the old connection cannot change the retry claimed on the
@@ -652,10 +652,10 @@ async fn a_late_failure_cannot_restore_backoff_after_reconnect() {
     let retry = world.ends.claim_due(2_000, 64).await.unwrap().remove(0);
     assert_eq!(retry.attempts, 0);
     world.ends.finish(&old, false, 2_000).await.unwrap();
-    assert_eq!(world.ends.next_wake().await, Ok(Some(2_000 + CLAIM)));
+    assert_eq!(world.ends.next_wake(true).await, Ok(Some(2_000 + CLAIM)));
     world.ends.finish(&retry, false, 2_000).await.unwrap();
     assert_eq!(
-        world.ends.next_wake().await,
+        world.ends.next_wake(true).await,
         Ok(Some(2_000 + RETRY_AFTER[0]))
     );
 }
@@ -717,7 +717,7 @@ async fn a_node_that_becomes_reachable_gets_its_waiting_ends_now() {
 async fn the_engine_has_one_timer_and_none_when_idle() {
     let world = World::new().await;
     assert_eq!(
-        world.ends.next_wake().await,
+        world.ends.next_wake(true).await,
         Ok(None),
         "idle: no wake at all"
     );
@@ -732,7 +732,7 @@ async fn the_engine_has_one_timer_and_none_when_idle() {
             .await;
     }
     assert_eq!(
-        world.ends.next_wake().await,
+        world.ends.next_wake(true).await,
         Ok(Some(5_000)),
         "the earliest expiry"
     );
@@ -741,7 +741,7 @@ async fn the_engine_has_one_timer_and_none_when_idle() {
         .await
         .unwrap();
     assert_eq!(
-        world.ends.next_wake().await,
+        world.ends.next_wake(true).await,
         Ok(Some(4_000)),
         "a nearer retry wins"
     );
@@ -770,7 +770,7 @@ async fn an_early_renewal_date_wakes_the_engine_only_when_a_claim_can_succeed() 
         .unwrap();
     let eligible = created
         + i64::try_from(node_permission::MAX_LIFETIME + node_permission::CLOCK_SKEW).unwrap();
-    let wake = world.ends.next_wake().await.unwrap().unwrap();
+    let wake = world.ends.next_wake(true).await.unwrap().unwrap();
     assert!(
         i64::try_from(wake).unwrap() >= eligible.min(9_000_000_000),
         "woke at {wake}, before a claim can succeed at {eligible}"
@@ -876,9 +876,14 @@ async fn admission_and_each_cut_are_audited_and_a_renewal_is_not() {
         .await;
     let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
     world.terminal(session).await;
-    world
+    let generation = world
         .permit("au", session, host, Some("a"), &accounts(&["a"]))
         .await;
+    world
+        .ends
+        .audit_admission(sign_in_id("au"), session, host, generation, true, now)
+        .await
+        .unwrap();
     let count = |action: &'static str| {
         let pool = world.pool.clone();
         async move {
@@ -1146,10 +1151,15 @@ async fn the_first_permission_wakes_an_idle_engine_to_arm_its_timer() {
     })
     .await
     .expect("the permission woke the engine");
+    assert_eq!(world.ends.next_wake(true).await, Ok(Some(4_000_000_000)));
+    sqlx::query("UPDATE sessions SET expires=expires+86400 WHERE token_hash='h'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
     assert_eq!(
-        world.ends.next_wake().await,
-        Ok(Some(4_000_000_000 - 86_400)),
-        "the renewal, a day before the end, is armed ahead of the expiry"
+        world.ends.next_wake(true).await,
+        Ok(Some(4_000_000_000 - 43_200)),
+        "a later sign-in deadline allows a renewal before the held end"
     );
     task.abort();
 }
@@ -1371,9 +1381,9 @@ async fn a_raised_cut_renews_its_give_up_time_and_attempts() {
     assert_eq!(attempts, 0);
 }
 
-/// A permission's row is due for renewal one day before its connections end.
+/// A permission becomes eligible for renewal twelve hours before its connections end.
 #[tokio::test]
-async fn a_row_is_due_for_renewal_a_day_before_its_end() {
+async fn a_row_is_due_for_renewal_twelve_hours_before_its_end() {
     let world = World::new().await;
     world.sign_in("h", 4_000_000_000).await;
     let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
@@ -1387,7 +1397,93 @@ async fn a_row_is_due_for_renewal_a_day_before_its_end() {
             .await
             .unwrap();
     assert_eq!(until, 4_000_000_000);
-    assert_eq!(due, 4_000_000_000 - 86_400);
+    assert_eq!(due, 4_000_000_000 - 43_200);
+}
+
+/// A key-limited row has no timer work until the publisher replaces its key.
+#[tokio::test]
+async fn a_key_limited_row_has_zero_wakes_between_publications() {
+    let world = World::new().await;
+    let issued = 1_000;
+    let rotation = issued + 43_140;
+    let end = issued + 86_280;
+    let cap = Arc::new(AtomicU64::new(end));
+    let loaded = cap.clone();
+    world.ends.set_renewals(Renewals {
+        send: Arc::new(|_| Box::pin(async { None })),
+        cap: Arc::new(move || loaded.load(Ordering::SeqCst)),
+    });
+    world.sign_in("h", 4_000_000_000).await;
+    let (host, session) = (Uuid::new_v4(), Uuid::new_v4());
+    world.terminal(session).await;
+    let revision = world.ends.revision().await.unwrap();
+    world
+        .ends
+        .issue(
+            &Authorization {
+                sign_in: sign_in_id("h"),
+                session,
+                host,
+                person: &world.person,
+                session_hash: "h",
+                account: Some("a"),
+                grant: &accounts(&["a"]),
+                opens: true,
+                stream_until: 4_000_000_000,
+            },
+            revision,
+            issued,
+            |_| Some(Shortened(end)),
+        )
+        .await
+        .unwrap();
+
+    let mut wakes = 0;
+    while let Some(at) = world.ends.next_wake(true).await.unwrap() {
+        if at >= rotation {
+            break;
+        }
+        assert!(wakes < 24, "the next wake must advance");
+        wakes += 1;
+        assert!(
+            world
+                .ends
+                .claim_renewals(at, BATCH, end, revision)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(wakes, 0);
+    let replacement_end = end + rotation - issued;
+    cap.store(replacement_end, Ordering::SeqCst);
+    let renewed = world
+        .ends
+        .claim_renewals(rotation, BATCH, replacement_end, revision)
+        .await
+        .unwrap();
+    assert_eq!(renewed.len(), 1);
+    assert_eq!(renewed[0].until, replacement_end);
+}
+
+/// Installing a grant key wakes the engine even when its old key parked every renewal.
+#[tokio::test]
+async fn publishing_a_grant_key_wakes_the_engine() {
+    let keys = crate::grant_key::GrantKeys::default();
+    let material = crate::ca::tests::test_material();
+    let authority = crate::ca::CertificateAuthority::from_material(material.clone()).unwrap();
+    let key = openssl::pkey::PKey::generate_ed25519().unwrap();
+    let at = i64::try_from(unix_now()).unwrap();
+    let certificate = authority
+        .sign_grant_key(&key, at - 120, at + 86_280)
+        .unwrap();
+    keys.install(
+        infraternal_agent::remote_tls::Identity { certificate, key },
+        vec![material.issuer().clone()],
+    );
+    tokio::time::timeout(Duration::from_secs(1), keys.ends().wake.notified())
+        .await
+        .expect("publication must wake the renewal engine");
 }
 
 /// While the person stays signed in, a due row is renewed to at most seven days
@@ -1456,7 +1552,7 @@ async fn a_signed_in_person_gets_the_end_of_an_open_connection_renewed() {
             .await
             .unwrap();
     assert_eq!(until, i64::try_from(again[0].until).unwrap());
-    assert_eq!(renew_at, i64::try_from(again[0].until - day).unwrap());
+    assert_eq!(renew_at, i64::try_from(again[0].until - day / 2).unwrap());
     // The key's end caps what is promised; a sign-in that ends sooner caps it too.
     let capped = world
         .ends
@@ -1563,6 +1659,68 @@ async fn the_engine_delivers_a_due_renewal() {
     assert_eq!(renewal.session, session);
     assert!(renewal.until >= now + 6 * 86_400);
     task.abort();
+}
+
+/// A cut gets its own delivery capacity while a full batch of renewals waits.
+#[tokio::test]
+async fn a_cut_reaches_the_node_while_a_renewal_batch_is_stalled() {
+    let world = World::new().await;
+    let now = unix_now();
+    let sign_in_end = i64::try_from(now + 30 * 86_400).unwrap();
+    world.sign_in("renew", sign_in_end).await;
+    world.sign_in("cut", sign_in_end).await;
+    let grant = accounts(&["a"]);
+    let slow = Uuid::new_v4();
+    for _ in 0..BATCH {
+        let session = Uuid::new_v4();
+        world.terminal(session).await;
+        world
+            .permit("renew", session, slow, Some("a"), &grant)
+            .await;
+    }
+    let cut = Uuid::new_v4();
+    let terminal = Uuid::new_v4();
+    world.terminal(terminal).await;
+    world.permit("cut", terminal, cut, Some("a"), &grant).await;
+    sqlx::query(
+        "UPDATE node_authorizations SET stream_until=?, renew_at=0 WHERE session_hash='renew'",
+    )
+    .bind(i64::try_from(now + 3_600).unwrap())
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    let (started, mut renewals) = tokio::sync::mpsc::unbounded_channel();
+    world.ends.set_renewals(Renewals {
+        cap: Arc::new(|| u64::MAX),
+        send: Arc::new(move |_| {
+            let started = started.clone();
+            Box::pin(async move {
+                let _ = started.send(());
+                std::future::pending().await
+            })
+        }),
+    });
+    let (ended, mut cuts) = tokio::sync::mpsc::unbounded_channel();
+    let send: Sender = Arc::new(move |host, _, _, _| {
+        let ended = ended.clone();
+        Box::pin(async move { ended.send(host).is_ok() })
+    });
+    let task = tokio::spawn(world.ends.clone().run(send, reading(Some(grant))));
+    tokio::time::timeout(Duration::from_secs(4), async {
+        for _ in 0..IN_FLIGHT {
+            renewals.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("the renewal slots filled");
+    sqlx::query("DELETE FROM sessions WHERE token_hash='cut'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.ends.poke();
+    let delivered = tokio::time::timeout(SEND_TIMEOUT / 2, cuts.recv()).await;
+    task.abort();
+    assert_eq!(delivered, Ok(Some(cut)));
 }
 
 /// A signer that shortens the connection bound to its certificate's end is stored
