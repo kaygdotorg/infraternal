@@ -1083,7 +1083,7 @@ fn mac_test_modulus_bytes() -> [u8; 128] {
         .to_vec_padded(128)
         .unwrap()
         .try_into()
-        .expect("the 1024-bit group prime is exactly 128 bytes")
+        .unwrap()
 }
 
 /// Supplies only throwaway credentials to the scripted session exchanges.
