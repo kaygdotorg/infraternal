@@ -107,6 +107,7 @@
 /* The automatic layout retry has no action below the lede. */
 #status-error:last-child { margin-bottom: 0; }
 .auth-label { display: block; margin: 0 0 0.5rem; color: var(--fg-2); font-size: var(--ui-size-label); }
+.auth-label.auth-label-step { margin-top: 1.125rem; }
 .auth-input {
   display: block;
   width: 100%;
@@ -127,7 +128,7 @@
   min-height: 2.75rem;
   align-items: center;
   gap: 0.625rem;
-  margin-top: 0.875rem;
+  margin: 0;
   padding: 0.25rem 0.25rem 0.25rem 0.75rem;
   border: 1px dashed var(--line);
   border-radius: var(--r-sm);
