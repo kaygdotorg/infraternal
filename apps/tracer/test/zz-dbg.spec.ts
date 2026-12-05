@@ -11,5 +11,8 @@ test("dbg", async ({ page }) => {
   await page.locator("#palette-input").fill("Open shell");
   await page.waitForTimeout(1500);
   const b = await page.locator("#palette .result").evaluateAll((n) => n.map((x) => (x as HTMLElement).dataset.action + " | " + x.textContent));
-  console.log("DBG", JSON.stringify({ a, b }));
+  await page.locator("#palette-input").fill("test");
+  await page.waitForTimeout(1500);
+  const c = await page.evaluate(() => (document.querySelector("#palette") as HTMLElement | null)?.innerText.slice(0, 600));
+  console.log("DBG", JSON.stringify({ a, b, c }));
 });
