@@ -33,10 +33,7 @@
 
 use crate::wire::HostId;
 use infraternal_sig::{PUBLIC_KEY_BYTES, PublicKey, SIGNATURE_BYTES, SecretKey, Signature};
-use ring::{
-    digest,
-    rand::{SecureRandom, SystemRandom},
-};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fmt,
@@ -128,12 +125,10 @@ impl std::error::Error for LeaseError {}
 /// sends only the commitment when it asks for a lease.
 #[must_use]
 pub fn proof_commitment(secret: &[u8; PROOF_SECRET_BYTES]) -> [u8; 32] {
-    let mut context = digest::Context::new(&digest::SHA256);
-    context.update(PROOF_DOMAIN);
-    context.update(secret);
-    let mut out = [0_u8; 32];
-    out.copy_from_slice(context.finish().as_ref());
-    out
+    let mut hash = Sha256::new();
+    hash.update(PROOF_DOMAIN);
+    hash.update(secret);
+    hash.finalize().into()
 }
 
 /// Claims carried inside a signed browser relay admission lease.
@@ -272,8 +267,6 @@ pub struct BrowserLeaseIssuer {
     deployment_id: [u8; 16],
     /// Relay audience stamped into every lease.
     relay_audience: String,
-    /// Source of lease identifiers.
-    rng: SystemRandom,
 }
 
 impl BrowserLeaseIssuer {
@@ -288,7 +281,6 @@ impl BrowserLeaseIssuer {
             key,
             deployment_id,
             relay_audience,
-            rng: SystemRandom::new(),
         })
     }
 
@@ -350,9 +342,7 @@ impl BrowserLeaseIssuer {
             return Err(LeaseError::Malformed);
         }
         let mut lease_id = [0_u8; 16];
-        self.rng
-            .fill(&mut lease_id)
-            .map_err(|_| LeaseError::Malformed)?;
+        getrandom::fill(&mut lease_id).map_err(|_| LeaseError::Malformed)?;
         let now = unix_now_secs();
         let payload = BrowserLeasePayload {
             deployment_id: self.deployment_id,
@@ -528,8 +518,7 @@ impl BrowserLeaseVerifier {
 /// Returns an I/O error if the OS random source fails.
 pub fn random_connection_secret() -> std::io::Result<[u8; PROOF_SECRET_BYTES]> {
     let mut out = [0_u8; PROOF_SECRET_BYTES];
-    SystemRandom::new()
-        .fill(&mut out)
+    getrandom::fill(&mut out)
         .map_err(|_| std::io::Error::other("failed to draw a connection secret"))?;
     Ok(out)
 }

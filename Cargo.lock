@@ -2657,6 +2657,7 @@ name = "infraternal-plugin-relay"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "getrandom 0.4.3",
  "infraternal-plugin-api",
  "infraternal-sig",
  "openssl",
@@ -2665,6 +2666,7 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-webpki",
+ "sha2",
  "tokio",
  "tokio-rustls",
 ]
