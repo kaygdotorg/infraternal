@@ -21,6 +21,10 @@ pub const GRACE: Duration = Duration::from_millis(5_500);
 pub enum Reason {
     /// No `WireGuard` handshake within [`GRACE`] of installing the peer.
     NoHandshake,
+    /// A tunnel check went unanswered on a previously two-way path.
+    NoDirectAnswer,
+    /// The relay became ready first during restart or network recovery.
+    RecoveryRace,
 }
 
 impl Reason {
@@ -29,6 +33,8 @@ impl Reason {
     pub fn sentence(self) -> &'static str {
         match self {
             Self::NoHandshake => "no direct handshake within 5 seconds",
+            Self::NoDirectAnswer => "no answer on the direct path",
+            Self::RecoveryRace => "relay ready first during path recovery",
         }
     }
 }
@@ -40,7 +46,9 @@ pub struct Pair {
     pub peer: Peer,
     /// When that configuration was installed; a later handshake proves the direct path.
     pub installed: SystemTime,
-    /// Set once the pair is relayed, with the reason.
+    /// The one-shot install deadline has made its initial path decision for this generation.
+    pub install_grace_elapsed: bool,
+    /// Set when the relay is active. Clear on return to direct or when the registration is replaced.
     pub relayed: Option<Reason>,
     /// Bumped on every reinstall, so a stale deadline task does nothing.
     pub generation: u64,
@@ -134,6 +142,7 @@ impl Schedule {
                 Pair {
                     peer: peer.clone(),
                     installed: started,
+                    install_grace_elapsed: false,
                     relayed: None,
                     generation,
                 },
@@ -212,6 +221,7 @@ mod tests {
             Pair {
                 peer: peer_a,
                 installed: now,
+                install_grace_elapsed: true,
                 relayed: Some(Reason::NoHandshake),
                 generation: 1,
             },

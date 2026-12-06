@@ -31,7 +31,7 @@ pub mod ca_memory;
 pub mod ca_status;
 #[cfg(feature = "canvas")]
 pub mod canvas_store;
-#[cfg(feature = "cli-plugin")]
+/// Server command rendering and, when enabled, CLI action definitions.
 pub mod cli;
 /// Whether the server's clock can be trusted for certificate decisions (#285).
 #[cfg(feature = "remote")]
@@ -45,8 +45,6 @@ mod embedded;
 mod embedded_image;
 /// Moves embedded server mesh state between durable storage and rollback runtime paths [J501, #489].
 pub mod embedded_mesh_state;
-/// Commit-ordered hints for Inbox lists.
-mod inbox_events;
 mod node_bridge;
 /// The bounded run-and-wait queue of one socket's plugin calls (#556).
 mod plugin_calls;
@@ -76,11 +74,11 @@ mod update_writer_clock;
 /// Encrypted account workspace storage on the coordinator.
 #[cfg(feature = "secrets")]
 mod workspace_store;
-#[cfg(feature = "release")]
-pub use release_latest::{local_release_latest, release_service};
 #[cfg(feature = "parser-checks")]
 #[doc(hidden)]
-pub use terminal_queries::verify_terminal_query_sample;
+pub use infraternal_plugin_api::terminal_queries::verify_terminal_query_sample;
+#[cfg(feature = "release")]
+pub use release_latest::{local_release_latest, release_service};
 #[cfg(feature = "parser-checks")]
 #[doc(hidden)]
 pub use websocket::receive_checks::verify_receive_wire_sample;
@@ -167,9 +165,15 @@ mod remote_inventory;
 mod remote_link_refusals;
 #[cfg(feature = "remote")]
 pub use infraternal_plugin_remote::inventory::decode_list as decode_host_inventory;
+/// The grant key that signs node permissions (D416, #580).
+#[cfg(feature = "remote")]
+mod grant_key;
 /// Process-bound readiness for the local server relocation transaction.
 #[cfg(target_os = "linux")]
 pub mod move_health;
+/// Telling nodes a person signed out, so they close direct connections (#580, provisional).
+#[cfg(feature = "remote")]
+mod node_sign_in;
 #[cfg(feature = "remote")]
 mod remote_link;
 #[cfg(all(test, feature = "mesh", feature = "remote"))]

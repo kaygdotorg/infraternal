@@ -196,6 +196,11 @@ struct BoundUdpFactory {
     /// The finished probes, until the path owner takes them (see [`Engine::direct_probes`]).
     probe_answers:
         Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<crate::direct_probe::Answer>>>>,
+    /// Test switch: when set, the next [`UdpTransportFactory::bind`] fails as if another socket
+    /// held the port, then the switch clears itself. It lets a test force the device's rebind on
+    /// a key-only change to fail, which real sockets cannot do on demand (#260, J1860).
+    #[cfg(test)]
+    fail_next_bind: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BoundUdpFactory {
@@ -218,6 +223,8 @@ impl BoundUdpFactory {
             admission,
             probes,
             probe_answers: Arc::new(std::sync::Mutex::new(Some(answers))),
+            #[cfg(test)]
+            fail_next_bind: Arc::default(),
         }
     }
 }
@@ -233,6 +240,13 @@ impl UdpTransportFactory for BoundUdpFactory {
     ) -> impl std::future::Future<Output = io::Result<(Self::Send, Self::Recv)>> + Send {
         if params.addr.is_some() || params.port != self.port {
             return std::future::ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        #[cfg(test)]
+        if self
+            .fail_next_bind
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return std::future::ready(Err(io::ErrorKind::AddrInUse.into()));
         }
         std::future::ready(Ok((
             self.send.clone(),
@@ -305,6 +319,9 @@ enum WorkerCommand {
         reply: sync::SyncSender<io::Result<()>>,
     },
     Counters(sync::SyncSender<io::Result<CounterMap>>),
+    /// Read a peer's authenticated receive address instead of its configured send address.
+    #[cfg(feature = "relay")]
+    ConfirmedEndpoint(PublicKey, sync::SyncSender<Option<SocketAddr>>),
     /// Return installed identities outside the next snapshot, including rotation aliases.
     RetiredPeerKeys {
         /// All identities the next snapshot still knows, whether admitted or denied.
@@ -666,6 +683,16 @@ impl Engine {
             .send(WorkerCommand::Counters(reply))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         result.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
+    }
+
+    /// Return the authenticated receive source for the peer's stable route key.
+    #[cfg(feature = "relay")]
+    pub(crate) fn confirmed_endpoint(&self, key: PublicKey) -> Option<SocketAddr> {
+        let (reply, result) = sync::sync_channel(1);
+        self.commands
+            .send(WorkerCommand::ConfirmedEndpoint(key, reply))
+            .ok()?;
+        result.recv().ok().flatten()
     }
 
     /// Return only installed identities absent from the next snapshot.
@@ -1120,6 +1147,10 @@ async fn run_worker(
                 }
                 Some(WorkerCommand::Counters(reply)) => {
                     let _ = reply.send(state.counters().await);
+                }
+                #[cfg(feature = "relay")]
+                Some(WorkerCommand::ConfirmedEndpoint(key, reply)) => {
+                    let _ = reply.send(state.live_peer_endpoint_snapshot().await.get(&key).copied().flatten());
                 }
                 #[cfg(feature = "relay")]
                 Some(WorkerCommand::PrepareHandshake { key, endpoint, reply }) => {
@@ -2878,20 +2909,22 @@ mod tests {
         );
     }
 
-    /// The worker rebuilds a device whose packet task ended on a fatal error, and `mesh status`
-    /// sees it stopped in between (#260 J143 P2-1). A sequenced-packet pair plays the TUN; closing
-    /// the kernel's side ends `GotaTun`'s TUN reader with EOF, its fatal TUN error.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn worker_rebuilds_the_device_after_a_fatal_error() {
+    /// A live one-peer runtime on a sequenced-packet pair that plays the TUN, with the node key
+    /// `private_key`. It returns the runtime, the kernel's side of the pair (dropping it ends
+    /// `GotaTun`'s TUN reader with EOF, its fatal TUN error) and the shared health counters.
+    async fn one_peer_runtime(
+        private_key: gotatun::x25519::StaticSecret,
+    ) -> (
+        super::RuntimeState,
+        std::os::fd::OwnedFd,
+        std::sync::Arc<super::Health>,
+    ) {
         use super::{
-            EndpointRefreshSignal, Health, LinuxPacketIo, PacketFilter, PendingDevice,
-            RouteEndpointUpdater, RuntimeInfo, RuntimeState, WorkerCommand, bind_udp, build_device,
-            run_worker,
+            Health, LinuxPacketIo, PacketFilter, PendingDevice, RuntimeInfo, RuntimeState,
+            bind_udp, build_device,
         };
-        use gotatun::x25519::StaticSecret;
         use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
-        use std::sync::{Arc, mpsc as sync};
-        let private_key = StaticSecret::from([7; 32]);
+        use std::sync::Arc;
         let (kernel, device) = socketpair(
             AddressFamily::Unix,
             SockType::SeqPacket,
@@ -2958,6 +2991,18 @@ mod tests {
             #[cfg(feature = "relay")]
             proofs: BTreeMap::new(),
         };
+        (state, kernel, health)
+    }
+
+    /// The worker rebuilds a device whose packet task ended on a fatal error, and `mesh status`
+    /// sees it stopped in between (#260 J143 P2-1). Closing the kernel's side of the TUN
+    /// stand-in ends `GotaTun`'s TUN reader with EOF, its fatal TUN error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_rebuilds_the_device_after_a_fatal_error() {
+        use super::{EndpointRefreshSignal, RouteEndpointUpdater, WorkerCommand, run_worker};
+        use gotatun::x25519::StaticSecret;
+        use std::sync::{Arc, mpsc as sync};
+        let (state, kernel, health) = one_peer_runtime(StaticSecret::from([7; 32])).await;
         let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
         let endpoint_refresh = Arc::new(EndpointRefreshSignal::default());
         let updater: RouteEndpointUpdater = Arc::new(|_| Ok(()));
@@ -2995,6 +3040,93 @@ mod tests {
             .expect("stop");
         worker.await.expect("worker");
         stopped.recv().expect("stop reply");
+    }
+
+    /// A key-only change whose socket rebind fails leaves the node on the key it trusts
+    /// (#260, J1851 deferred to J1860). The device has already stopped its old connection and
+    /// holds the new key with no socket, so it raises its fatal error; `set_private_key` keeps the
+    /// admission guard and the rebuild key on the old key; and the worker's rebuild brings the
+    /// device back with the old key, which is the one peers still know.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_rebind_on_a_key_change_rebuilds_with_the_old_key() {
+        use crate::handshake_admission::Refusal;
+        use gotatun::{
+            noise::{Tunn, index_table::IndexTable, rate_limiter::RateLimiter},
+            packet::Packet,
+            x25519::{PublicKey as XPublicKey, StaticSecret},
+        };
+        use std::{sync::Arc, time::Duration};
+        /// One MAC1-valid initiation to the node key `node`, from a sender no snapshot admits.
+        fn initiation_to(node: XPublicKey) -> Packet {
+            let sender = StaticSecret::from([0x55; 32]);
+            let sender_public = XPublicKey::from(&sender);
+            let mut tunn = Tunn::new(
+                sender,
+                node,
+                None,
+                None,
+                IndexTable::from_os_rng(),
+                Arc::new(RateLimiter::new(&sender_public, 100)),
+            );
+            let initiation = tunn
+                .format_handshake_initiation(false)
+                .expect("a MAC1-valid initiation")
+                .into_bytes();
+            Packet::copy_from(initiation.as_ref())
+        }
+        let old = StaticSecret::from([7; 32]);
+        let new = StaticSecret::from([9; 32]);
+        let (old_public, new_public) = (XPublicKey::from(&old), XPublicKey::from(&new));
+        let (mut state, _kernel, health) = one_peer_runtime(old.clone()).await;
+        let pending = state.pending.as_ref().expect("pending device");
+        let admission = Arc::clone(&pending.factory.admission);
+        pending
+            .factory
+            .fail_next_bind
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(
+            state.set_private_key(new).await.is_err(),
+            "the key-only change reports the failed rebind"
+        );
+        let pending = state.pending.as_ref().expect("pending device");
+        assert_eq!(XPublicKey::from(&pending.private_key), old_public);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            super::fatal_error(state.device.as_mut()),
+        )
+        .await
+        .expect("the failed rebind raises the device's fatal error");
+
+        state.engine_stopped().await;
+        state.restart().await;
+        let device = state.device.as_ref().expect("rebuilt device");
+        let live = device
+            .read(async |read| read.private_key().map(XPublicKey::from))
+            .await;
+        assert_eq!(
+            live,
+            Some(old_public),
+            "the rebuilt device runs the old key"
+        );
+        let pending = state.pending.as_ref().expect("pending device");
+        assert_eq!(XPublicKey::from(&pending.private_key), old_public);
+        assert_eq!(health.snapshot().restarts, 1);
+        let source: SocketAddr = "[::1]:51820".parse().expect("source");
+        let guard = admission.read().await;
+        let now = std::time::Instant::now();
+        // `UnknownKey` means the key agreement ran, so the guard holds the node key this
+        // initiation targets; `InvalidMac` means its MAC1 was keyed to another node key.
+        assert_eq!(
+            guard.check(&initiation_to(old_public), source, now),
+            Err(Refusal::UnknownKey),
+            "the admission guard still answers to the old key"
+        );
+        assert_eq!(
+            guard.check(&initiation_to(new_public), source, now),
+            Err(Refusal::InvalidMac),
+            "the admission guard never took the key the device refused"
+        );
     }
 
     /// #483 (J1025) receipt: what one pre-apply engine read costs at mesh scale.
@@ -4246,12 +4378,17 @@ mod tests {
             .await;
         let _ = held_handshake_response(&direct, &mut peer).await;
         let (first_reply, initiator) = held_handshake_response(&direct, &mut peer).await;
+        let first_attempt = tokio::time::Instant::now();
         let _ = tokio::time::timeout(
             Duration::from_millis(3500),
             held_handshake_response(&direct, &mut peer),
         )
         .await
         .expect("second proof attempt must fire within 3.5 s (ATTEMPT = 2 s)");
+        assert!(
+            first_attempt.elapsed() >= Duration::from_millis(1500),
+            "a queued initiation does not exercise the retry timer"
+        );
         direct
             .send_to(&first_reply, initiator)
             .await
@@ -4263,11 +4400,12 @@ mod tests {
                 .expect("proof channel stays open")
         );
 
-        // Variant 4: `apply` re-addressing a peer drops its running proof after the device write.
+        // Re-addressing a peer cancels the proof. Its late reply must leave the new address set.
         let (answered, proof) = tokio::sync::oneshot::channel();
         state
             .prove_direct(peer_key, direct_addr, None, answered)
             .await;
+        let (stale_reply, initiator) = held_handshake_response(&direct, &mut peer).await;
         let mut next = config.clone();
         next.version = 2;
         next.peers
@@ -4286,6 +4424,21 @@ mod tests {
                 .is_err()
         );
         assert!(state.proofs.is_empty());
+        direct
+            .send_to(&stale_reply, initiator)
+            .await
+            .expect("deliver the obsolete proof reply");
+        // The apply starts a new initiation. This round trip lets the receive worker consume
+        // the stale packet and confirms the new endpoint still carries the handshake.
+        let (current_reply, initiator) = held_handshake_response(&newer, &mut peer).await;
+        newer
+            .send_to(&current_reply, initiator)
+            .await
+            .expect("reply through the new endpoint");
+        assert_eq!(
+            state.counters().await.expect("live counters")[&peer_key].endpoint,
+            Some(newer_addr)
+        );
 
         // Variant 6: `engine_stopped` and `stop` clear running proofs.
         let (answered, proof) = tokio::sync::oneshot::channel();

@@ -699,6 +699,9 @@ fn notify(host: &Leg, notice: Notice) {
 
 /// Relay state seen by both transports and the authenticated UDP address probes.
 struct Shared {
+    /// Let namespace tests keep links live while dropping encrypted tunnel data.
+    #[cfg(feature = "test-support")]
+    drop_tunnel_data: AtomicBool,
     table: RwLock<Table>,
     probes: RwLock<HashMap<u64, ProbeKey>>,
     counters: Counters,
@@ -851,6 +854,15 @@ impl Shared {
 
     /// Forward a budgeted frame only to the other end of one of this connection's links.
     fn forward(&self, connection: ConnectionId, datagram: bytes::Bytes) {
+        #[cfg(feature = "test-support")]
+        if self.drop_tunnel_data.load(Ordering::Relaxed)
+            && wire::split(&datagram).is_some_and(|(_, payload)| {
+                payload.len() > 32 && payload.starts_with(&[4, 0, 0, 0])
+            })
+        {
+            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let Some((id, _)) = wire::split(&datagram) else {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -1126,6 +1138,8 @@ impl Relay {
         let stream_tls = Arc::new(tls::stream_server_config(credentials)?);
         let config = tls::quic_server_config((*stream_tls).clone())?;
         let shared = Arc::new(Shared {
+            #[cfg(feature = "test-support")]
+            drop_tunnel_data: AtomicBool::new(false),
             table: RwLock::new(Table::default()),
             probes: RwLock::new(HashMap::new()),
             counters: Counters::default(),
@@ -1161,6 +1175,12 @@ impl Relay {
     #[must_use]
     pub fn stream_acceptor(&self) -> StreamAcceptor {
         StreamAcceptor(self.shared.clone())
+    }
+
+    /// Drop tunnel data in the fixture while keeping the relay handshake and link probes live.
+    #[cfg(feature = "test-support")]
+    pub fn drop_tunnel_data_for_test(&self) {
+        self.shared.drop_tunnel_data.store(true, Ordering::Relaxed);
     }
 
     /// Signal every stream to terminate when the relay role stops.

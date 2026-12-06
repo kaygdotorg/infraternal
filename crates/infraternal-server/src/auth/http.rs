@@ -103,12 +103,15 @@ impl HttpState {
     }
 }
 
+/// Mount browser auth routes around the shared server state.
 fn router_with_state(state: HttpState) -> Router {
+    let profiles = super::extension_profiles::router(state.auth.clone());
     Router::new()
         .route("/auth/{action}", post(dispatch))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(axum::middleware::map_response(no_store))
         .with_state(state)
+        .merge(profiles)
 }
 
 // One typed body per action; unknown fields (including PRF/DEK plaintext) fail closed.
@@ -494,7 +497,8 @@ pub(crate) async fn refresh_api_cookie(
     refresh_session_cookie(&auth, &path, &headers, response).await
 }
 
-async fn no_store(mut response: Response) -> Response {
+/// Tell the browser and intermediaries to discard responses that can carry auth state.
+pub(super) async fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1262,8 +1266,10 @@ async fn execute(
                 return Err(Error::Denied);
             }
             let selected = super::cookies::session(headers).map(|cookie| cookie.token);
-            auth.logout_presented(selected, &tokens).await?;
-            let mut response = Json(json!({"ok":true})).into_response();
+            let extension_profile_ids = auth.logout_presented(selected, &tokens).await?;
+            let mut response =
+                Json(json!({"ok":true, "extension_profile_ids": extension_profile_ids}))
+                    .into_response();
             retire_observed(
                 &mut response,
                 super::cookies::observed_session_names(headers),
@@ -1559,12 +1565,10 @@ pub(super) struct Ingress {
 /// Keep the unauthenticated response limited to first-run state and its local command.
 async fn public_status(auth: &Auth, value: Value) -> super::Result<Value> {
     let _: Empty = body(value)?;
-    let required: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM users WHERE owner=1)")
-        .fetch_one(&auth.pool)
-        .await?;
+    let required = auth.setup_required().await?;
     Ok(json!({
         "setup_required":required,
-        "setup_token_command":auth.setup_token_command(),
+        "setup_token_command":auth.setup_token_command(required),
     }))
 }
 

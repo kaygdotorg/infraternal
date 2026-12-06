@@ -747,6 +747,13 @@ pub fn emit_to<T: Serialize>(
     exit: Exit,
     to_stderr: bool,
 ) -> ExitCode {
+    set_exit(&mut result, exit);
+    print(&result, json, to_stderr && !json);
+    ExitCode::from(exit.code())
+}
+
+/// Apply the same exit fields to both buffered and sensitive output.
+fn set_exit<T>(result: &mut CommandResult<T>, exit: Exit) {
     result.ok = exit == Exit::Ok;
     if exit != Exit::Ok && result.error.is_none() {
         result.error = Some(ErrorInfo {
@@ -758,8 +765,152 @@ pub fn emit_to<T: Serialize>(
                 .or_else(|| Some(result.message.clone())),
         });
     }
-    print(&result, json, to_stderr && !json);
+}
+
+/// One output allocation that never grows after it contains sensitive text.
+#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+struct PrivateOutput(Vec<u8>);
+
+#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+impl Write for PrivateOutput {
+    /// Refuse to reallocate once rendering has started.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.0.capacity() - self.0.len() {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    /// The private rendering buffer has no separate output stream.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+impl Drop for PrivateOutput {
+    /// Clear rendered and encoded reply text before releasing its allocation.
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.0.as_mut_slice().zeroize();
+        #[cfg(test)]
+        PRIVATE_OUTPUT_ERASED.with(|probe| {
+            if probe.get().is_some() {
+                probe.set(Some(self.0.iter().all(|&byte| byte == 0)));
+            }
+        });
+    }
+}
+
+#[cfg(all(test, feature = "plugin-secrets", feature = "remote"))]
+thread_local! {
+    /// Check the erased buffer while it still belongs to the renderer.
+    static PRIVATE_OUTPUT_ERASED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Write a bounded proxy reply without an ordinary JSON or terminal output copy.
+#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+pub(super) fn emit_private<T: Serialize>(
+    mut result: CommandResult<T>,
+    json: bool,
+    exit: Exit,
+    body: &str,
+    binary: bool,
+    status: u16,
+    classical_tls: bool,
+) -> ExitCode {
+    use std::os::fd::AsFd as _;
+
+    set_exit(&mut result, exit);
+    let to_stderr = exit != Exit::Ok && !json;
+    let terminal = if to_stderr {
+        io::stderr().is_terminal()
+    } else {
+        io::stdout().is_terminal()
+    };
+    let output = render_private(
+        &result,
+        json,
+        body,
+        binary,
+        status,
+        classical_tls,
+        RenderOptions::detect(terminal),
+    );
+    match output {
+        Ok(bytes) => {
+            // Bypass the standard output line buffer, which would retain a copy.
+            infraternal_shim::begin_final_output();
+            let fd = if to_stderr {
+                io::stderr().as_fd().try_clone_to_owned()
+            } else {
+                io::stdout().as_fd().try_clone_to_owned()
+            };
+            let written = fd.and_then(|fd| std::fs::File::from(fd).write_all(&bytes.0));
+            report_output_error(written);
+            infraternal_shim::finish_final_output();
+        }
+        Err(error) => eprintln!("The result could not be formatted.\nWhy  {error}"),
+    }
     ExitCode::from(exit.code())
+}
+
+/// Render the stable envelope or a plain reply block inside one wiping allocation.
+#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+fn render_private<T: Serialize>(
+    result: &CommandResult<T>,
+    json: bool,
+    body: &str,
+    binary: bool,
+    status: u16,
+    classical_tls: bool,
+    options: RenderOptions,
+) -> io::Result<PrivateOutput> {
+    use zeroize::Zeroize as _;
+
+    // A JSON-escaped byte can use six ASCII bytes. Leave room for the fixed envelope.
+    let mut bytes = PrivateOutput(Vec::with_capacity(body.len().saturating_mul(6) + 4096));
+    if json {
+        serde_json::to_writer(&mut bytes, result)?;
+    } else {
+        // Only the public envelope fields go through the ordinary formatter.
+        let mut headline = CommandResult::new(
+            &result.command,
+            result.state,
+            &result.message,
+            serde_json::json!({}),
+        );
+        if body.is_empty() || binary {
+            // The status is public even if the received reply is empty or binary.
+            headline.data = serde_json::json!({"status": status});
+            if classical_tls {
+                headline.data["upstream_tls"] = serde_json::json!("not post-quantum");
+            }
+        }
+        let prefix = render_pretty(&headline, options)?;
+        bytes.write_all(prefix.trim_end_matches('\n').as_bytes())?;
+        if !body.is_empty() {
+            bytes.write_all(b"\n\n")?;
+            if binary {
+                bytes.write_all(b"Body base64  ")?;
+            }
+            let mut char_buffer = zeroize::Zeroizing::new([0; 4]);
+            let mut end = bytes.0.len();
+            for character in body.chars() {
+                if !character.is_control() || matches!(character, '\n' | '\t') {
+                    bytes.write_all(character.encode_utf8(char_buffer.as_mut()).as_bytes())?;
+                    if character != '\n' {
+                        end = bytes.0.len();
+                    }
+                }
+            }
+            bytes.0[end..].zeroize();
+            bytes.0.truncate(end);
+        }
+    }
+    bytes.write_all(b"\n")?;
+    Ok(bytes)
 }
 
 /// Print a result without deciding the exit code (streams of progress records, tests).
@@ -798,6 +949,7 @@ pub fn write_output(output: Result<String, serde_json::Error>, to_stderr: bool) 
     write_rendered(output, to_stderr, true);
 }
 
+/// Write ordinary formatted output and mark the final output phase when needed.
 fn write_rendered(output: Result<String, serde_json::Error>, to_stderr: bool, final_output: bool) {
     let rendered = match output {
         Ok(output) => output,
@@ -814,14 +966,18 @@ fn write_rendered(output: Result<String, serde_json::Error>, to_stderr: bool, fi
     } else {
         io::stdout().write_all(rendered.as_bytes())
     };
-    // A closed pipe (for example `| head`) is the reader's choice, not an error to report.
-    if let Err(error) = write_result
+    report_output_error(write_result);
+    if final_output {
+        infraternal_shim::finish_final_output();
+    }
+}
+
+/// A closed pipe is a normal end to a reader's request.
+fn report_output_error(written: io::Result<()>) {
+    if let Err(error) = written
         && error.kind() != io::ErrorKind::BrokenPipe
     {
         eprintln!("The result could not be written.\nWhy  {error}");
-    }
-    if final_output {
-        infraternal_shim::finish_final_output();
     }
 }
 
@@ -844,6 +1000,33 @@ mod tests {
         hyperlinks: false,
         width: 80,
     };
+
+    /// Both output modes clear their final reply buffer on release.
+    #[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+    #[test]
+    fn private_proxy_output_is_erased_on_drop() {
+        use super::{PRIVATE_OUTPUT_ERASED, render_private};
+
+        let input = "synthetic reply\r\nnext";
+        let result = CommandResult::new(
+            "secrets use",
+            CommandState::Ready,
+            "Credential proxy command completed.",
+            json!({"status": 200, "body": input}),
+        );
+        for json in [true, false] {
+            PRIVATE_OUTPUT_ERASED.with(|probe| probe.set(Some(false)));
+            let output = render_private(&result, json, input, false, 200, false, PLAIN).unwrap();
+            if json {
+                let decoded: serde_json::Value = serde_json::from_slice(&output.0).unwrap();
+                assert_eq!(decoded, serde_json::to_value(&result).unwrap());
+            } else {
+                assert!(output.0.ends_with(b"synthetic reply\nnext\n"));
+            }
+            drop(output);
+            PRIVATE_OUTPUT_ERASED.with(|probe| assert_eq!(probe.replace(None), Some(true)));
+        }
+    }
 
     fn status() -> CommandResult<serde_json::Value> {
         CommandResult::new(

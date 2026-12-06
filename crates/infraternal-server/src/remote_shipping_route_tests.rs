@@ -22,7 +22,7 @@ async fn review_default_server_must_register_remote_join() {
         behind_proxy: false,
         trusted_proxies: Vec::new(),
     };
-    let (app, _, _, _, auth) = build_router_core(
+    let (app, _, _, auth) = build_router_core(
         config,
         Some(EmbeddedAgent::unavailable()),
         None,
@@ -135,7 +135,7 @@ async fn independent_review_configured_server_mounts_ca_unlock_routes() {
         roots: vec![issuer],
         clock_health: Arc::new(crate::clock_health::ClockHealth::default()),
     };
-    let (app, _, listeners, _, auth) = build_router_core(
+    let (app, listeners, _, auth) = build_router_core(
         config,
         Some(EmbeddedAgent::unavailable()),
         Some(remote.enrollment.clone()),

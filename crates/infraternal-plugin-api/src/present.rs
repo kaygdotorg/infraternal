@@ -11,6 +11,19 @@ use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr};
 
+/// Quote one argument for a copied POSIX shell command.
+#[must_use]
+pub fn shell_quote(argument: &str) -> String {
+    if !argument.is_empty()
+        && argument
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
+    {
+        return argument.to_owned();
+    }
+    format!("'{}'", argument.replace('\'', "'\\''"))
+}
+
 /// How the answer reads at a glance; the CLI maps it to a state word and a mark.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tone {

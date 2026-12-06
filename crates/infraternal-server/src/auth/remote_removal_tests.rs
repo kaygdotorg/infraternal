@@ -620,6 +620,35 @@ async fn a_revoked_persons_report_waits_in_the_owners_inbox() {
     );
     let person = revoke_pending(&f, host).await;
     let store = crate::enrollment::EnrollmentStore::new(f.auth.pool.clone());
+    store.set_auth(f.auth.clone());
+    let mut events = f.auth.inbox_events(Some(&f.user));
+    let other = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'other',0,'unused','other','Other')")
+        .bind(&other)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let foreign_events = f.auth.inbox_events(Some(&other));
+    let foreign_host = owned_host(&f).await;
+    sqlx::query("UPDATE remote_hosts SET owner_id=? WHERE id=?")
+        .bind(&other)
+        .bind(foreign_host.as_bytes().as_slice())
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    revoke_pending(&f, foreign_host).await;
+    store
+        .confirm_login_cleanup_with_report(foreign_host, person, Some(&changed_report("private")))
+        .await
+        .unwrap();
+    assert!(
+        !events.has_changed().unwrap(),
+        "a filtered report woke the Owner"
+    );
+    assert!(
+        !foreign_events.has_changed().unwrap(),
+        "a non-Owner received a report hint"
+    );
     store
         .confirm_login_cleanup_with_report(host, Uuid::new_v4(), Some(&changed_report("foreign")))
         .await
@@ -629,6 +658,7 @@ async fn a_revoked_persons_report_waits_in_the_owners_inbox() {
         0,
         "a foreign receipt stored a report"
     );
+    assert!(!events.has_changed().unwrap());
     store
         .confirm_login_cleanup_with_report(
             host,
@@ -637,6 +667,9 @@ async fn a_revoked_persons_report_waits_in_the_owners_inbox() {
         )
         .await
         .unwrap();
+    assert!(events.has_changed().unwrap());
+    events.borrow_and_update();
+    assert!(!foreign_events.has_changed().unwrap());
     let value = service.access_reports(&f.session, NOW).await.unwrap();
     assert_eq!(value["more"], 0);
     let shown = &value["reports"][0];
@@ -2523,6 +2556,48 @@ async fn console_revocation_publishes_only_after_commit() {
     assert!(revocations.has_changed().unwrap());
     assert_eq!(*revocations.borrow_and_update(), Some(hash(&console)));
     assert!(f.auth.session(&console, NOW).await.is_err());
+}
+
+/// A standalone Console revocation and a device removal both wake the engine that
+/// tells nodes to cut the direct terminals of a sign-in that ended, exactly as a
+/// logout does; neither depends on a plugin being enabled.
+#[tokio::test]
+async fn console_revocation_wakes_the_engine_that_cuts_direct_terminals() {
+    let mut f = fixture().await;
+    let host = owned_host(&f).await;
+    let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = woken.clone();
+    f.auth.on_sign_out(std::sync::Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    // The person revokes a Console login by its number.
+    let console = redeem_native_console(&mut f, Some(host)).await.unwrap();
+    let number: i64 = sqlx::query_scalar("SELECT login_sequence FROM sessions WHERE token_hash=?")
+        .bind(hash(&console))
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+    let request: super::native_sign_in::RevokeConsole =
+        serde_json::from_value(serde_json::json!({ "id": number.to_string() })).unwrap();
+    f.auth
+        .native_revoke(&f.session, request, NOW)
+        .await
+        .unwrap();
+    assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // A device removal ends linked Console logins and wakes it too.
+    let second = redeem_native_console(&mut f, Some(host)).await.unwrap();
+    let mut tx = f.auth.pool.begin().await.unwrap();
+    let revoked = Auth::revoke_host_console_sessions_tx(&mut tx, host, NOW)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        !revoked.is_empty(),
+        "the second login was linked to the device"
+    );
+    let _ = second;
+    f.auth.publish_console_revocations(revoked);
+    assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 /// Approving a host removal ends the host's native Console session and closes its live WebSocket.
