@@ -1468,8 +1468,10 @@ fn audit_kill_loop_child() {
             })
         })
         .collect();
-    for lane in lanes {
-        lane.join().unwrap();
+    // The lanes never finish: the parent ends this process with SIGKILL.
+    drop(lanes);
+    loop {
+        std::thread::park();
     }
 }
 
@@ -1636,7 +1638,7 @@ fn audit_rows_survive_growth_of_the_padding() {
         audit.append(&row, true).unwrap();
     }
     let length = std::fs::metadata(&path).unwrap().len();
-    assert!(length >= 2 * AUDIT_CHUNK_LEN as u64 && length % AUDIT_CHUNK_LEN as u64 == 0);
+    assert!(length >= 2 * AUDIT_CHUNK_LEN as u64 && length.is_multiple_of(AUDIT_CHUNK_LEN as u64));
     let rows = read_all_audit_rows(&path);
     assert_eq!(rows.len(), 9000);
     assert_eq!(rows[8999].request[..4], 8999_u32.to_be_bytes());
