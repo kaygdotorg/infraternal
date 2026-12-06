@@ -55,7 +55,7 @@ test("checkStatus and checkSession consume window.__earlyAuth once and fetch fre
 
 test("checkStatus accepts only the server's setup command and one quoted directory", async () => {
   const foreground = "cd /srv/fixture && infraternal server setup-token --data .";
-  const system = String.raw`sudo infraternal server setup-token --data '/srv/owner'\''s data'`;
+  const system = "sudo infraternal server setup-token";
   let setupTokenCommand = foreground;
   globalThis.fetch = (async (_input: RequestInfo | URL) => jsonResponse({
     setup_required: true,
@@ -65,6 +65,9 @@ test("checkStatus accepts only the server's setup command and one quoted directo
   expect((await checkStatus()).setupTokenCommand).toBe(foreground);
   setupTokenCommand = system;
   expect((await checkStatus()).setupTokenCommand).toBe(system);
+  // A system service never names its folder, so the old `--data` form is refused.
+  setupTokenCommand = system + " --data /srv/owner";
+  await expect(checkStatus()).rejects.toThrow("invalid setup command");
   setupTokenCommand = system + " extra";
   await expect(checkStatus()).rejects.toThrow("invalid setup command");
 });

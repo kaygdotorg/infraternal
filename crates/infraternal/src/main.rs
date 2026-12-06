@@ -2256,7 +2256,7 @@ fn run_setup_token(matches: &ArgMatches, json_output: bool) -> ExitCode {
                 json!({"token": &token}),
             );
             if json_output {
-                // Both private-pipe readers remain valid; the capability never enters logs or argv.
+                // Both private-pipe readers remain valid; the token never enters logs or argv.
                 write_output(
                     render_json(&SetupTokenOutput {
                         result: &result,

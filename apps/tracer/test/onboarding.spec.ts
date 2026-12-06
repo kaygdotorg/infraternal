@@ -16,7 +16,7 @@ test("invalid setup token stays on step 1 with focused guidance", async ({ page 
   await page.goto("/install?mock=1");
   await expect(page.getByRole("heading", { name: "Make this server yours" })).toBeVisible();
   await expect(page.locator("[data-setup-token-command]")).toHaveText("infraternal server setup-token");
-  await expect(page.locator(".auth-hint")).toContainText("Running it again replaces the old token.");
+  await expect(page.locator("#setup-replace-hint")).toHaveText("Running it again replaces the old token.");
   // Command first, then the paste, with one word for the secret: "token".
   await expect(page.locator("#setup-command-label")).toHaveText("1. On the server, run:");
   await expect(page.locator("label[for=setup-token]")).toHaveText("2. Paste the token");
@@ -112,7 +112,8 @@ for (const width of [320, 393]) {
     const copy = page.getByRole("button", { name: "Copy token command" });
     const copyBox = (await copy.boundingBox())!;
     expect(copyBox.x + copyBox.width).toBeLessThanOrEqual(width);
-    expect(copyBox.width).toBeGreaterThanOrEqual(24);
+    expect(copyBox.width).toBeGreaterThanOrEqual(44);
+    expect(copyBox.height).toBeGreaterThanOrEqual(44);
     const screenshot = testInfo.outputPath(`long-setup-command-${width}.png`);
     await page.screenshot({ path: screenshot, fullPage: true, animations: "disabled" });
     await testInfo.attach(`long-setup-command-${width}`, { path: screenshot, contentType: "image/png" });

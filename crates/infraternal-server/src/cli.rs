@@ -505,17 +505,17 @@ fn server_setup_token_action() -> ActionDefinition {
     // The additive alias preserves the deployed local reader without changing data.token.
     output.properties.insert(
         "token".to_owned(),
-        JsonSchema::string("Compatibility alias of the one-time capability in data.token."),
+        JsonSchema::string("Compatibility alias of the one-time token in data.token."),
     );
     ActionDefinition::new(
         SETUP_TOKEN_COMMAND,
-        "Issue a one-time code for creating the first owner.",
+        "Issue a one-time token for creating the first owner.",
         "Use this only while setting up the first owner, before anyone has signed in.",
         [
             "Start the server and open its address in the app.",
-            "Run this on the server host to issue a code through its private local socket.",
-            "Each run replaces the previous code.",
-            "Enter the code only on the setup screen. Treat it as a secret.",
+            "Run this on the server host to issue a token through its private local socket.",
+            "Each run replaces the previous token.",
+            "Enter the token only on the setup screen. Treat it as a secret.",
         ],
         JsonSchema::object(
             [(

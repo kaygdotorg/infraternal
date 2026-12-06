@@ -309,9 +309,9 @@ function deviceApprovalError(error: unknown, kind: ApprovalReview["kind"]): unkn
 /** Matches one absolute path emitted by the server's POSIX shell argument formatter. */
 const setupPath = String.raw`(?:/[A-Za-z0-9_./-]*|'/[^']*(?:'\\''[^']*)*')`;
 
-/** Allow only the setup CLI, with a directory selection for the running instance. */
+/** Allow only the setup CLI: plain, with sudo for a system service, or run from the data directory. */
 const setupCommand = new RegExp(
-  String.raw`^(?:infraternal server setup-token|sudo infraternal server setup-token(?: --data ${setupPath})?|cd ${setupPath} && infraternal server setup-token --data \.)$`,
+  String.raw`^(?:infraternal server setup-token|sudo infraternal server setup-token|cd ${setupPath} && infraternal server setup-token --data \.)$`,
   "u",
 );
 

@@ -1,8 +1,8 @@
-//! One-time owner setup capability and initial enrollment [24,26,53].
+//! One-time owner setup token and initial enrollment [24,26,53].
 use super::{Auth, Authority, DAY, Error, Result, Uuid, Value, hash, random};
 
-/// Stand-in digest compared when no setup capability is stored, so a missing
-/// capability costs the same constant-time comparison as a wrong one.
+/// Stand-in digest compared when no setup token is stored, so a missing
+/// token costs the same constant-time comparison as a wrong one.
 const DUMMY_HASH: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 #[allow(clippy::missing_errors_doc)]
@@ -16,7 +16,7 @@ impl Auth {
         )
     }
 
-    /// Forget any unspent setup capability before the server starts accepting requests.
+    /// Forget any unspent setup token before the server starts accepting requests.
     pub(crate) async fn reset_setup_on_start(&self) -> Result<()> {
         sqlx::query("DELETE FROM setup WHERE singleton=1")
             .execute(&self.pool)
@@ -24,7 +24,7 @@ impl Auth {
         Ok(())
     }
 
-    /// Issue a new local setup capability while no owner exists.
+    /// Issue a new local setup token while no owner exists.
     /// The single write replaces the previous hash and serializes with owner enrollment.
     pub async fn issue_setup_token(&self, now: i64) -> Result<zeroize::Zeroizing<String>> {
         let token = zeroize::Zeroizing::new(random());
@@ -42,7 +42,7 @@ impl Auth {
             .await
     }
 
-    /// Check the setup capability without consuming or changing enrollment state.
+    /// Check the setup token without consuming or changing enrollment state.
     pub async fn setup_check(&self, token: &str, now: i64) -> Result<()> {
         if !self.setup_required().await? {
             return Err(Error::SetupClosed);
@@ -55,7 +55,7 @@ impl Auth {
         .await?;
         // Stored and candidate SHA-256 hashes are fixed-size base64url strings.
         // Compare a dummy digest when setup is absent so failure still takes the
-        // same constant-time comparison path as a wrong or expired capability.
+        // same constant-time comparison path as a wrong or expired token.
         let stored_hash = stored
             .as_ref()
             .map_or(DUMMY_HASH, |(hash, _)| hash.as_str());

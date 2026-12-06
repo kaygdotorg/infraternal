@@ -181,10 +181,11 @@ export function mountSetup(
     // Command first, then the paste: the person does the steps in the order they read them.
     body.innerHTML = `<p class="auth-label" id="setup-command-label">1. On the server, run:</p>
       <div data-setup-command-row></div>
-      <label class="auth-label auth-label-step" for="setup-token">2. Paste the token</label>
+      <p class="auth-hint" id="setup-replace-hint">Running it again replaces the old token.</p>
+      <label class="auth-label" for="setup-token">2. Paste the token</label>
       <input id="setup-token" class="auth-input auth-mono" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="paste token" />
       <p class="auth-error-line" id="setup-token-error" role="alert" hidden></p>
-      <p class="auth-hint">Running it again replaces the old token. The token expires after 24 hours.</p>`;
+      <p class="auth-hint" id="setup-expiry-hint">The token expires after 24 hours.</p>`;
     const token = body.querySelector<HTMLInputElement>("#setup-token")!;
     const tokenError = body.querySelector<HTMLElement>("#setup-token-error")!;
     const row = createCopyCommand(setupTokenCommand, {
@@ -195,6 +196,8 @@ export function mountSetup(
         row.button.blur();
       },
     });
+    row.root.setAttribute("role", "group");
+    row.root.setAttribute("aria-labelledby", "setup-command-label");
     row.code.dataset.setupTokenCommand = "";
     row.button.dataset.copyCommand = "";
     body.querySelector("[data-setup-command-row]")!.replaceWith(row.root);
