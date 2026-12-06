@@ -88,9 +88,12 @@ for (const [width, height] of [[375, 667], [393, 852]] as const) {
     await page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== "running" || !((a.effect as KeyframeEffect | null)?.target as Element | null)?.closest(".ui-sheet")), undefined, { timeout: 4000 });
     const box = await page.evaluate(() => {
       const sheet = document.querySelector(".ui-sheet")!.getBoundingClientRect();
-      return { sheet: [sheet.top, sheet.bottom], vh: innerHeight, buttons: [...document.querySelectorAll(".ui-a2hs-buttons button")].map((b) => { const r = b.getBoundingClientRect(); return [r.top, r.bottom, r.height]; }) };
+      const steps = document.querySelector<HTMLElement>(".ui-a2hs-steps")!;
+      return { sheet: [sheet.top, sheet.bottom], vh: innerHeight, scrolls: steps.scrollHeight - steps.clientHeight, buttons: [...document.querySelectorAll(".ui-a2hs-buttons button")].map((b) => { const r = b.getBoundingClientRect(); return [r.top, r.bottom, r.height]; }) };
     });
     const bad = box.buttons.filter(([top, bottom, h]) => top! < box.sheet[0]! - 0.5 || bottom! > box.sheet[1]! + 0.5 || bottom! > box.vh + 0.5 || h! < 43.5);
+    // J1954: the guide shows all its steps, or a scroll the person can see; here all three fit.
+    expect(box.scrolls, "the steps scroll inside the sheet: step 3 is hidden").toBeLessThanOrEqual(1);
     expect(box.buttons.length, `buttons: ${JSON.stringify(box)}`).toBeGreaterThanOrEqual(2);
     expect(bad, `buttons outside the sheet or the screen, or under 44 px: ${JSON.stringify(box)}`).toEqual([]);
   });

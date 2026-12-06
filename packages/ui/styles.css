@@ -1663,5 +1663,13 @@
 .ui-a2hs-buttons button { min-height: 2.75rem; padding: 0 1rem; border: 1px solid var(--overlay-line, transparent); border-radius: var(--r-pill, 999px); background: transparent; color: var(--fg); font: 500 0.9375rem/1 var(--font-ui); cursor: pointer; }
 .ui-a2hs-buttons .ui-a2hs-done { background: var(--accent); border-color: transparent; color: var(--bg); }
 .ui-a2hs-buttons button:active { transform: scale(var(--ui-press-scale, 0.97)); }
+/* A short phone (375 x 667): the three steps fit without a scroll that nothing shows (J1954). The rows give up padding and picture size, not text size or the 44 px buttons. */
+@media (max-height: 700px) {
+  .ui-a2hs { gap: 0.5rem; }
+  .ui-a2hs-steps { gap: 0.25rem; }
+  .ui-a2hs-step { gap: 0.625rem; padding: 0.25rem 0.625rem; }
+  .ui-a2hs-pic { width: 2.25rem; height: 2.25rem; }
+  .ui-a2hs-buttons { padding-block: 0.25rem; }
+}
 /* The row of Settings → This device that opens the guide: a plain button across the card, as tall as a touch row. */
 .ui-a2hs-row { display: flex; align-items: center; inline-size: 100%; min-height: 2.75rem; margin: 0; padding: 0.5rem 1rem; border: 0; color: var(--fg); font: inherit; text-align: start; cursor: pointer; }
