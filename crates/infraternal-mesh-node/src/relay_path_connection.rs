@@ -325,7 +325,7 @@ async fn dial_target(
     refresh_address: bool,
 ) -> Option<(Connected, slots::Target)> {
     let revision = *shared.list_revision.borrow();
-    let next = rotation::newer_address(shared, &target.spec.name, target.spec.address);
+    let next = rotation::newer_address(shared, &target.spec, target.spec.address);
     if let Some(address) = next {
         let mut preferred = target.clone();
         preferred.spec.address = Some(address);
@@ -448,7 +448,7 @@ async fn connect_quic(
 /// serving. A failed dial marks the address unreachable until the list changes, so the
 /// stall check cannot ask for it again and the working carrier stays (#705 J1825 F2).
 async fn dial_replacement(shared: &Shared, live: &Live) -> Option<(Connected, slots::Target)> {
-    let address = rotation::newer_address(shared, &live.target.spec.name, live.dialed)?;
+    let address = rotation::newer_address(shared, &live.target.spec, live.dialed)?;
     let revision = *shared.list_revision.borrow();
     let mut next = live.target.clone();
     next.spec.address = Some(address);

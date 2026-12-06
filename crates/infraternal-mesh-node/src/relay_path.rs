@@ -1474,6 +1474,9 @@ struct Shared {
     desired: RwLock<Vec<RelaySpec>>,
     /// The relay list change last submitted to the slot watcher.
     list_revision: watch::Sender<u64>,
+    /// The same revision for the receive path, which reads it on every relayed packet.
+    /// Written only by [`Shared::set_list_revision`], before the watch, so it never lags.
+    list_revision_now: AtomicU64,
     /// The last list revision that had peer proof on a candidate.
     proved_revision: Mutex<Option<u64>>,
     /// The last carrier specifications committed to the restart list.
@@ -1547,6 +1550,12 @@ impl Shared {
             },
             |carrier| !carrier.listed(desired),
         )
+    }
+
+    /// Publish a new list revision to the slot watchers and to the receive path.
+    fn set_list_revision(&self, revision: u64) {
+        self.list_revision_now.store(revision, Ordering::Release);
+        self.list_revision.send_replace(revision);
     }
 
     /// Monotonic time since this node's relay paths started.
@@ -1933,6 +1942,7 @@ impl RelayPaths {
             relays: slots,
             desired: RwLock::new(relays.clone()),
             list_revision: watch::channel(0).0,
+            list_revision_now: AtomicU64::new(0),
             proved_revision: Mutex::new(None),
             proved_relays: RwLock::new(relays),
             unreachable: Mutex::default(),
@@ -1969,9 +1979,8 @@ impl RelayPaths {
                 return;
             }
             *desired = relays;
-            self.shared
-                .list_revision
-                .send_modify(|revision| *revision = revision.wrapping_add(1));
+            let next = self.shared.list_revision.borrow().wrapping_add(1);
+            self.shared.set_list_revision(next);
             *lock(&self.shared.proved_revision) = None;
         }
         self.shared.slot_changed.notify_one();
