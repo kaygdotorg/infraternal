@@ -674,6 +674,7 @@ async fn mesh_acceptance_real_addhost() {
                     {
                         break peer;
                     }
+                    // sleep: poll the node counters; a first handshake has no event.
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
