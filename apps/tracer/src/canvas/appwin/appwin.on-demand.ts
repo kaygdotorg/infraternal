@@ -19,19 +19,10 @@ import type { AppWindowsAdapter } from "./adapter";
 import type { AppTarget, Entry } from "./inventory";
 import { Machines, STALE_MS, hostPresence } from "./machines";
 import { Picker, paletteRows, type Choice } from "./picker";
-import { AppBinding } from "./window-body";
+import { AppBinding, loadAppWindowStyles } from "./window-body";
+import { shapeStreamWindow } from "./shape";
 
 declare const __CLUSTERS_PREVIEW__: boolean;
-
-/** The styles of this feature load with it, not with the page. */
-function loadStyles(): void {
-  if (document.querySelector('link[data-appwin-css]')) return;
-  const link = document.createElement("link");
-  link.rel = "stylesheet";
-  link.href = new URL("appwin.css", document.baseURI).href;
-  link.dataset.appwinCss = "";
-  document.head.append(link);
-}
 
 /**
  * The feature once it is loaded: the picker, the palette rows and the making of app and screen windows. The `report` and
@@ -73,7 +64,7 @@ export function streamLabel(entry: Entry): string {
  * making another. `dispose` stops the watchers and closes the picker. Preview builds also expose the part as `window.__appwin`.
  */
 export function createAppWindowsPart(cx: Ctx, adapter: AppWindowsAdapter): AppWindowsPart {
-  loadStyles();
+  loadAppWindowStyles();
   const machines = new Machines(adapter.connection, () => cx.adapters.sessions.hosts());
   let picker: Picker | undefined;
   let paletteWatch = 0;
@@ -161,7 +152,13 @@ export function createAppWindowsPart(cx: Ctx, adapter: AppWindowsAdapter): AppWi
         : undefined;
       const icon = hash ? machines.icons.load(m.hostId, hash) : undefined;
       const hostId = m.hostId;
-      return new AppBinding(cx, rec, { connection: adapter.connection, hostId, target, machine: m.host, macos: () => machines.macosMajor(hostId), watch: (changed) => machines.onChange(changed), presence: (changed) => hostPresence(cx.adapters.sessions, hostId, changed), app: m.stream.appName, ...(icon ? { icon } : {}), ...(m.stream.aspect ? { aspect: m.stream.aspect } : {}) });
+      return new AppBinding({
+        pill: rec.card.pill,
+        status(dot) { rec.card.setStatus(dot); },
+        close: () => cx.win.close(rec),
+        capturesInput: () => cx.inputLock.state?.win === rec,
+        shape: (stage, aspect) => shapeStreamWindow(cx, rec, stage, aspect),
+      }, { connection: adapter.connection, hostId, target, machine: m.host, macos: () => machines.macosMajor(hostId), watch: (changed) => machines.onChange(changed), presence: (changed) => hostPresence(cx.adapters.sessions, hostId, changed), app: m.stream.appName, ...(icon ? { icon } : {}), ...(m.stream.aspect ? { aspect: m.stream.aspect } : {}) });
     },
     async report() {
       const out: Array<{ id: string; state: string; control: string; stats: unknown }> = [];

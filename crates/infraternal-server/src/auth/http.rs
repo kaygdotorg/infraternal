@@ -103,12 +103,15 @@ impl HttpState {
     }
 }
 
+/// Mount browser auth routes around the shared server state.
 fn router_with_state(state: HttpState) -> Router {
+    let profiles = super::extension_profiles::router(state.auth.clone());
     Router::new()
         .route("/auth/{action}", post(dispatch))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(axum::middleware::map_response(no_store))
         .with_state(state)
+        .merge(profiles)
 }
 
 // One typed body per action; unknown fields (including PRF/DEK plaintext) fail closed.
@@ -494,7 +497,8 @@ pub(crate) async fn refresh_api_cookie(
     refresh_session_cookie(&auth, &path, &headers, response).await
 }
 
-async fn no_store(mut response: Response) -> Response {
+/// Tell the browser and intermediaries to discard responses that can carry auth state.
+pub(super) async fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1224,6 +1228,102 @@ async fn execute(
             auth.api_list_page(cookie(headers)?, request.after, now)
                 .await?
         }
+        #[cfg(feature = "remote")]
+        "api-join-review" => {
+            auth.review_join_key(cookie(headers)?, body(value)?, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "api-join-create" => {
+            auth.create_join_key(cookie(headers)?, body(value)?, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "api-join-revoke" => {
+            auth.revoke_join_key(cookie(headers)?, body(value)?, now)
+                .await?
+        }
+        #[cfg(feature = "remote")]
+        "api-join-inbox" => {
+            let _: Empty = body(value)?;
+            let session = auth.session(cookie(headers)?, now).await?;
+            if !session.owner {
+                return Err(Error::Denied);
+            }
+            auth.replay_setup_claims().await?;
+            let mut tx = auth.pool.begin().await?;
+            let items = super::join_key_inbox::unread(&mut tx, &session.user_id, now).await?;
+            let removals =
+                super::join_key_inbox::unread_removals(&mut tx, &session.user_id).await?;
+            tx.commit().await?;
+            json!({"items": items, "removals": removals})
+        }
+        #[cfg(feature = "remote")]
+        "api-join-dismiss" => {
+            let target: super::join_key_inbox::Dismiss = body(value)?;
+            let session = auth.session(cookie(headers)?, now).await?;
+            if !session.owner {
+                return Err(Error::Denied);
+            }
+            let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
+            super::require_live_session_tx(
+                &mut tx,
+                &super::hash(cookie(headers)?),
+                &session.user_id,
+                now,
+            )
+            .await?;
+            let changed = super::join_key_inbox::dismiss(
+                &mut tx,
+                &session.user_id,
+                &target.key_id,
+                target.batch,
+                now,
+            )
+            .await?;
+            auth.commit_join_key_inbox(tx, changed).await?;
+            json!({"dismissed": changed})
+        }
+        #[cfg(feature = "remote")]
+        "api-join-removal-dismiss" => {
+            let target: super::join_key_inbox::DismissRemoval = body(value)?;
+            let session = auth.session(cookie(headers)?, now).await?;
+            if !session.owner {
+                return Err(Error::Denied);
+            }
+            let mut tx = infraternal_plugin_api::storage::begin_immediate(&auth.pool).await?;
+            super::require_live_session_tx(
+                &mut tx,
+                &super::hash(cookie(headers)?),
+                &session.user_id,
+                now,
+            )
+            .await?;
+            let changed = super::join_key_inbox::dismiss_removal(
+                &mut tx,
+                &session.user_id,
+                target.generation,
+                now,
+            )
+            .await?;
+            auth.commit_join_key_inbox(tx, changed).await?;
+            json!({"dismissed": changed})
+        }
+        #[cfg(feature = "remote")]
+        "machine-join" => {
+            if source.is_unspecified() {
+                return Err(Error::RemoteUnavailable);
+            }
+            return Ok(
+                match auth
+                    .join_with_api_key(command_bearer(headers)?, body(value)?, source)
+                    .await
+                {
+                    Ok(receipt) => Json(receipt).into_response(),
+                    Err(refusal) => refusal.into_response(),
+                },
+            );
+        }
         "api-revoke" => {
             let b: Revoke = body(value)?;
             let result = auth
@@ -1262,8 +1362,10 @@ async fn execute(
                 return Err(Error::Denied);
             }
             let selected = super::cookies::session(headers).map(|cookie| cookie.token);
-            auth.logout_presented(selected, &tokens).await?;
-            let mut response = Json(json!({"ok":true})).into_response();
+            let extension_profile_ids = auth.logout_presented(selected, &tokens).await?;
+            let mut response =
+                Json(json!({"ok":true, "extension_profile_ids": extension_profile_ids}))
+                    .into_response();
             retire_observed(
                 &mut response,
                 super::cookies::observed_session_names(headers),
@@ -1488,6 +1590,7 @@ async fn ingress(
             action,
             "device-start"
                 | "device-redeem"
+                | "machine-join"
                 | "people-command-start"
                 | "people-command-result"
                 | "proxy-grant-start"
@@ -1510,7 +1613,7 @@ async fn ingress(
     // spend it and refuse every other `up` and sign-in (#263, J122 P2). They are
     // limited per source network by the runtime's source admission, and the
     // state they create is bounded by the pending-approval caps instead.
-    if matches!(action, "device-start" | "device-redeem") {
+    if matches!(action, "device-start" | "device-redeem" | "machine-join") {
         return Ok(());
     }
     // Browser actions are budgeted per enclosing network (IPv6 /48, IPv4
@@ -1559,12 +1662,10 @@ pub(super) struct Ingress {
 /// Keep the unauthenticated response limited to first-run state and its local command.
 async fn public_status(auth: &Auth, value: Value) -> super::Result<Value> {
     let _: Empty = body(value)?;
-    let required: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM users WHERE owner=1)")
-        .fetch_one(&auth.pool)
-        .await?;
+    let required = auth.setup_required().await?;
     Ok(json!({
         "setup_required":required,
-        "setup_token_command":auth.setup_token_command(),
+        "setup_token_command":auth.setup_token_command(required),
     }))
 }
 

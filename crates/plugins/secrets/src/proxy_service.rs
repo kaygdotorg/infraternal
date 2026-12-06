@@ -1,12 +1,15 @@
 //! Runs one request after checking the account grant and the key's host policy (D415).
 //!
-//! The audit worker syncs complete log rows in groups. On shutdown it tries to
-//! flush pending rows, but process exit can cut short this best-effort flush.
+//! The audit worker syncs complete rows in groups. A request waits for durable
+//! admission before key use and for a durable final row before reply delivery.
+//! The worker starts as soon as there is work. Appends during a sync share the next one.
+//! Shutdown attempts to flush pending writes before the worker exits.
 
 use crate::{
-    proxy_http::{Client, HttpsEndpoint, Outcome},
+    proxy_http::{Client, HttpsEndpoint, Outcome, PreparedConnection},
     proxy_policy::{
-        Authority, Credential, Destination, Grant, HostChoice, MeshPeer, Refusal, RenewalKey,
+        Authority, Credential, Destination, Grant, HostChoice, MeshPeer, PrivateOrigin, Refusal,
+        RenewalKey,
     },
     proxy_reply::Reply,
     proxy_vault::{HostMode, ProxyVault, VaultFailure},
@@ -21,7 +24,7 @@ use std::{
     io::{self, Read as _, Seek as _, SeekFrom, Write as _},
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Limit the size of one body accepted by this HTTP slice.
@@ -30,8 +33,6 @@ const MAX_BODY: usize = 1024 * 1024;
 const MAX_RECENT_AUDIT_BYTES: u64 = 256 * 1024;
 /// Default list size for the local audit command.
 const RECENT_USES: usize = 100;
-/// Start a disk sync within this window after the first dirty append, when disk I/O permits.
-const AUDIT_SYNC_WINDOW: Duration = Duration::from_millis(2);
 
 /// Input from the authenticated mesh HTTP listener.
 pub struct Use<'a> {
@@ -40,7 +41,7 @@ pub struct Use<'a> {
     /// Short account credential presented over the authenticated channel.
     pub credential: &'a Credential,
     /// The requested method and HTTPS URL, checked against the local key policy.
-    pub destination: &'a Destination,
+    pub destination: &'a Destination<'a>,
     /// Only the body crosses to the approved HTTPS service.
     pub body: Bytes,
 }
@@ -51,7 +52,7 @@ pub struct Use<'a> {
 pub enum UseResult {
     /// The request was refused before outreach.
     Refused,
-    /// Admission reached the kernel before key use. With no result, the outcome is unknown.
+    /// Admission was written before key use. With no result, the outcome is unknown.
     Started,
     /// Acknowledged by the upstream service.
     Acknowledged,
@@ -102,7 +103,7 @@ pub struct AuditRow {
     /// The key name approved in the app.
     pub key_name: String,
     /// Approved HTTPS origin, with its effective port and no path or request data.
-    pub host: Option<String>,
+    pub host: Option<PrivateOrigin>,
     /// Recording time in UTC seconds.
     pub time: i64,
     /// Local result, independent of upstream status text and data.
@@ -119,11 +120,13 @@ struct Audit {
     sync: AuditSync,
 }
 
-/// Pending disk barriers for one log. The queue needs only the oldest unsynced write.
+/// The group barrier tracks the highest appended and durable rows.
 #[derive(Default)]
 struct SyncState {
-    /// First append in the next group, including appends that arrive during a sync.
-    dirty_since: Option<Instant>,
+    /// Highest ticket assigned after a complete append.
+    written: u64,
+    /// Highest ticket covered by a successful disk barrier.
+    durable: u64,
     /// Stop accepting requests after a disk error. Reopening checks the file again.
     failed: bool,
     /// Ask the detached worker to flush pending writes and stop on close.
@@ -147,29 +150,31 @@ impl AuditSync {
                 let (lock, wake) = &*worker;
                 let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 loop {
-                    let Some(first) = state.dirty_since else {
+                    if state.written == state.durable {
                         if state.closed {
                             return;
                         }
                         state = wake.wait(state).unwrap_or_else(PoisonError::into_inner);
                         continue;
-                    };
-                    let delay = AUDIT_SYNC_WINDOW.saturating_sub(first.elapsed());
-                    if !state.closed && !delay.is_zero() {
-                        (state, _) = wake
-                            .wait_timeout(state, delay)
-                            .unwrap_or_else(PoisonError::into_inner);
-                        continue;
                     }
-                    // Appends during this barrier schedule their own group.
-                    state.dirty_since = None;
+                    // Only acknowledge tickets assigned before this barrier began.
+                    // Later writes schedule their own group even if this sync covers them.
+                    let group = state.written;
                     drop(state);
                     let synced = sync();
                     state = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     if synced.is_err() {
                         state.failed = true;
+                        wake.notify_all();
+                        drop(state);
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "<3>infraternal credential proxy stopped accepting requests after an audit disk sync failed"
+                        );
                         return;
                     }
+                    state.durable = group;
+                    wake.notify_all();
                 }
             })?;
         Ok(Self { state })
@@ -188,13 +193,31 @@ impl AuditSync {
         Ok(())
     }
 
-    /// Schedule the newly appended bytes while the worker can still sync them.
-    fn written(&self) {
+    /// Schedule an appended row, notify its waiter, and wait for the shared disk barrier.
+    fn wait_for_written(&self, scheduled: impl FnOnce()) -> io::Result<()> {
         let mut state = self.state();
-        if !state.failed && state.dirty_since.is_none() {
-            state.dirty_since = Some(Instant::now());
-            self.state.1.notify_one();
+        if state.failed {
+            return Err(io::Error::other("proxy audit disk sync failed"));
         }
+        let ticket = state
+            .written
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("proxy audit tickets exhausted"))?;
+        let was_idle = state.written == state.durable;
+        state.written = ticket;
+        if was_idle {
+            self.state.1.notify_all();
+        }
+        scheduled();
+        let state = self
+            .state
+            .1
+            .wait_while(state, |state| state.durable < ticket && !state.failed)
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.durable < ticket {
+            return Err(io::Error::other("proxy audit disk sync failed"));
+        }
+        Ok(())
     }
 }
 
@@ -258,18 +281,16 @@ impl Audit {
         Ok(file)
     }
 
-    /// Hand a complete row to the kernel, checking sync health for new requests.
+    /// Check sync health for new requests and wait for the row to become durable.
     fn record(&self, row: &AuditRow) -> io::Result<()> {
         self.append(row, true)?;
-        self.sync.written();
-        Ok(())
+        self.sync.wait_for_written(|| ())
     }
 
-    /// Preserve the outcome of an admitted request even if disk sync failed.
+    /// Try the final append even after an earlier sync error. Require durability for delivery.
     fn record_admitted(&self, row: &AuditRow) -> io::Result<()> {
         self.append(row, false)?;
-        self.sync.written();
-        Ok(())
+        self.sync.wait_for_written(|| ())
     }
 
     /// Keep the stronger disk barrier for an operator's local vault policy change.
@@ -284,7 +305,13 @@ impl Audit {
 
     /// Append one row. Roll back a partial write before a later row can follow it.
     fn append(&self, row: &AuditRow, check_admission: bool) -> io::Result<()> {
-        let mut data = serde_json::to_vec(row)?;
+        let text_len = row.account_name.len()
+            + row.node_name.len()
+            + row.key_name.len()
+            + row.host.as_deref().map_or(0, str::len);
+        // Cover JSON escaping without growing the allocation after it holds an origin.
+        let mut data = zeroize::Zeroizing::new(Vec::with_capacity(512 + 6 * text_len));
+        serde_json::to_writer(&mut *data, row)?;
         data.push(b'\n');
         let mut file = self
             .file
@@ -316,15 +343,15 @@ impl Audit {
             return Ok(0);
         }
         // A newline commits the row. Scan the bounded tail only after a torn write.
-        let mut last = [0];
-        file.read_exact_at(&mut last, length - 1)?;
+        let mut last = zeroize::Zeroizing::new([0]);
+        file.read_exact_at(last.as_mut(), length - 1)?;
         if last[0] == b'\n' {
             return Ok(length);
         }
         let start = length.saturating_sub(4096);
         file.seek(SeekFrom::Start(start))?;
-        let mut tail = Vec::new();
-        file.read_to_end(&mut tail)?;
+        let mut tail = zeroize::Zeroizing::new(Vec::with_capacity(4097));
+        file.take(4096).read_to_end(&mut tail)?;
         let complete = match tail.iter().rposition(|byte| *byte == b'\n') {
             Some(index) => start + index as u64 + 1,
             None if start == 0 => 0,
@@ -341,7 +368,7 @@ impl Audit {
 
     /// Take a shared lock only while reading complete records from the tail.
     fn read_recent(path: &std::path::Path) -> io::Result<Vec<AuditRow>> {
-        let mut tail = Vec::new();
+        let mut tail = zeroize::Zeroizing::new(Vec::with_capacity(256 * 1024 + 1));
         let start = {
             let mut file = Self::open_file(path, false)?;
             let _disk_guard = Self::lock_disk(&file, FlockArg::LockShared)?;
@@ -372,19 +399,36 @@ impl Audit {
     }
 }
 
+/// Result of overlapping transport setup with the admission barrier.
+enum EarlyConnection {
+    /// The cached host policy could not authorize early setup. Use the admitted path.
+    Skipped,
+    /// A setup attempt completed. Do not dial twice if it failed.
+    Attempted(Option<Box<PreparedConnection>>),
+}
+
 /// Schedule one terminal audit row even if the connection drops during an admitted use.
 struct PendingUse {
-    /// Shared writer, retained until the final row reaches the kernel.
+    /// Shared writer, retained through the final row and its sync.
     audit: Arc<Audit>,
     /// Admission facts copied before any external work.
     row: Option<AuditRow>,
 }
 
 impl PendingUse {
-    /// Commit admission and return responsibility for its terminal result.
-    async fn begin(audit: Arc<Audit>, row: AuditRow) -> io::Result<Self> {
+    /// Announce the scheduled row, then wait for durability before taking responsibility for the result.
+    async fn begin(
+        audit: Arc<Audit>,
+        row: AuditRow,
+        scheduled: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> io::Result<Self> {
         tokio::task::spawn_blocking(move || {
-            audit.record(&row)?;
+            audit.append(&row, true)?;
+            audit.sync.wait_for_written(|| {
+                if let Some(scheduled) = scheduled {
+                    let _ = scheduled.send(());
+                }
+            })?;
             Ok(Self {
                 audit,
                 row: Some(row),
@@ -403,7 +447,7 @@ impl PendingUse {
             .map_err(io::Error::other)?
     }
 
-    /// Transfer responsibility to a write that survives cancellation of its waiter.
+    /// Wait for a durable final row in a task that survives cancellation of the waiter.
     async fn finish(mut self, result: UseResult) -> io::Result<()> {
         let mut row = self
             .row
@@ -541,8 +585,8 @@ impl CredentialProxy {
         let Ok(request_id) = crate::os_random::array() else {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         };
-        let endpoint = HttpsEndpoint::new(request.destination.clone());
-        let origin = endpoint.as_ref().and_then(HttpsEndpoint::origin);
+        let endpoint = HttpsEndpoint::new(request.destination);
+        let origin = endpoint.as_ref().map(HttpsEndpoint::origin);
         let mut audit = AuditRow {
             request: request_id,
             uid: grant.account().uid,
@@ -580,14 +624,30 @@ impl CredentialProxy {
         audit.result = UseResult::Started;
         #[cfg(all(test, target_os = "linux"))]
         self.checkpoint(tests::CrashPhase::BeforeStarted);
-        let Ok(pending) = PendingUse::begin(Arc::clone(&self.audit), audit.clone()).await else {
+        let (scheduled, appended) = tokio::sync::oneshot::channel();
+        let admission = PendingUse::begin(Arc::clone(&self.audit), audit.clone(), Some(scheduled));
+        let setup = async {
+            if appended.await.is_err() {
+                return Ok(EarlyConnection::Skipped);
+            }
+            Ok(self
+                .prepare_during_admission(
+                    &endpoint,
+                    key_name,
+                    &origin,
+                    time,
+                    deadline,
+                    revoked.clone(),
+                )
+                .await)
+        };
+        let Ok((pending, connection)) = tokio::try_join!(admission, setup) else {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         };
         #[cfg(all(test, target_os = "linux"))]
         self.checkpoint(tests::CrashPhase::Started);
         let vault = Arc::clone(&self.vault);
         let key_name = key_name.to_owned();
-        let destination = request.destination.clone();
         // The bearer bounds this request. The immutable approval bounds the
         // spent record, including requests made with a later bearer.
         let approval = grant.once_approval(&origin);
@@ -596,7 +656,7 @@ impl CredentialProxy {
             if current >= expiry {
                 return Err(VaultFailure::Unavailable);
             }
-            vault.for_destination_until(&key_name, &destination, approval, current, expiry)
+            vault.for_origin_until(&key_name, &origin, approval, current, expiry)
         })
         .await;
         let key = match key {
@@ -643,7 +703,13 @@ impl CredentialProxy {
             biased;
             _ = revoked.wait_for(|closed| *closed) => Reply::fixed(Outcome::UpstreamFailure),
             () = tokio::time::sleep_until(deadline) => Reply::fixed(Outcome::UpstreamFailure),
-            outcome = self.client.send(&endpoint, key, request.body, upstream_revocation) => outcome,
+            outcome = async {
+                match connection {
+                    EarlyConnection::Skipped => self.client.send(&endpoint, key, request.body, upstream_revocation).await,
+                    EarlyConnection::Attempted(Some(connection)) => connection.send(&endpoint, key, request.body).await,
+                    EarlyConnection::Attempted(None) => Reply::fixed(Outcome::UpstreamFailure),
+                }
+            } => outcome,
         };
         #[cfg(all(test, target_os = "linux"))]
         self.checkpoint(tests::CrashPhase::UpstreamReply);
@@ -653,7 +719,7 @@ impl CredentialProxy {
             self.checkpoint(tests::CrashPhase::FinalRow);
         }
         // The socket also checks revocation at every write. A direct caller
-        // must recheck here once the final row has reached the kernel.
+        // must recheck here after the final disk barrier.
         if *revoked.borrow() || tokio::time::Instant::now() >= deadline {
             return fixed_reply(StatusCode::FORBIDDEN);
         }
@@ -661,6 +727,42 @@ impl CredentialProxy {
             return fixed_reply(StatusCode::SERVICE_UNAVAILABLE);
         }
         reply.into_response()
+    }
+
+    /// Start DNS, TCP and TLS early only for a current, already approved host (D450).
+    async fn prepare_during_admission(
+        &self,
+        endpoint: &HttpsEndpoint,
+        key_name: &str,
+        origin: &PrivateOrigin,
+        time: i64,
+        deadline: tokio::time::Instant,
+        mut revoked: tokio::sync::watch::Receiver<bool>,
+    ) -> EarlyConnection {
+        let vault = Arc::clone(&self.vault);
+        let key_name = key_name.to_owned();
+        let origin = origin.clone();
+        let setup_revocation = revoked.clone();
+        let prepare = async {
+            let allowed = tokio::task::spawn_blocking(move || {
+                vault.confirms_cached_origin(&key_name, &origin, time)
+            });
+            if !matches!(allowed.await, Ok(true)) {
+                return EarlyConnection::Skipped;
+            }
+            EarlyConnection::Attempted(
+                self.client
+                    .prepare(endpoint, setup_revocation)
+                    .await
+                    .map(Box::new),
+            )
+        };
+        tokio::select! {
+            biased;
+            _ = revoked.wait_for(|closed| *closed) => EarlyConnection::Attempted(None),
+            () = tokio::time::sleep_until(deadline) => EarlyConnection::Attempted(None),
+            result = prepare => result,
+        }
     }
 
     /// Read the latest use rows for the local operator.

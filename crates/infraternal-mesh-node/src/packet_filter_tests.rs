@@ -99,6 +99,53 @@ fn grant(protocol: Protocol, number: u16) -> TrafficPolicy {
     TrafficPolicy::Ports(BTreeSet::from([Port { protocol, number }]))
 }
 
+/// A port grant allows only the reserved echo, with no new flow or ordinary ICMP permission.
+#[cfg(feature = "relay")]
+#[test]
+fn port_grant_allows_only_a_bounded_link_echo() {
+    let policy = config(grant(Protocol::Tcp, 5211), TrafficPolicy::None);
+    let filter = PacketFilter::new(&policy, MeshProxyIngress::default()).expect("mesh filter");
+    let mut check = icmp4(PEER4, LOCAL4, 8, 0);
+    check.resize(usize::from(crate::link_check::PACKET_LEN), 0);
+    check[2..4].copy_from_slice(&crate::link_check::PACKET_LEN.to_be_bytes());
+    check[20..].copy_from_slice(&crate::link_check::request(7));
+    let now = Instant::now();
+    assert!(filter.check_at(&mut check, Direction::MeshToHost, now));
+    assert!(!filter.check_at(&mut check, Direction::MeshToHost, now));
+    assert!(filter.check_at(
+        &mut check,
+        Direction::MeshToHost,
+        now + Duration::from_millis(500)
+    ));
+    assert!(!filter.check(&mut icmp4(PEER4, LOCAL4, 8, 1), Direction::MeshToHost));
+    assert!(!filter.check(
+        &mut tcp4(PEER4, LOCAL4, 40_000, 18231, SYN),
+        Direction::MeshToHost
+    ));
+    assert!(!filter.check(
+        &mut udp4(PEER4, LOCAL4, 40_000, 18231),
+        Direction::MeshToHost
+    ));
+    assert!(filter.check(
+        &mut tcp4(PEER4, LOCAL4, 40_000, 5211, SYN),
+        Direction::MeshToHost
+    ));
+    let denied = PacketFilter::new(
+        &config(TrafficPolicy::None, TrafficPolicy::None),
+        MeshProxyIngress::default(),
+    )
+    .expect("denied peer");
+    assert!(!denied.check(&mut check, Direction::MeshToHost));
+
+    let ordinary = PacketFilter::new(
+        &config(TrafficPolicy::All, TrafficPolicy::None),
+        MeshProxyIngress::default(),
+    )
+    .expect("ordinary ICMP grant");
+    assert!(ordinary.check_at(&mut check, Direction::MeshToHost, now));
+    assert!(ordinary.check_at(&mut check, Direction::MeshToHost, now));
+}
+
 /// Find peer ids that collided in the old shared-shard layout, so the test keeps covering that regression.
 fn legacy_shard(peer: NodeId) -> usize {
     let mut hasher = DefaultHasher::new();
@@ -2645,3 +2692,51 @@ fn ipv6_later_fragments_cannot_overlap_headers_behind_destination_options() {
 /// Subnet route cases of the packet filter (D197 M3).
 #[path = "packet_filter_route_tests.rs"]
 mod routes;
+
+/// Compare the existing userspace packet check with the policies a narrow
+/// arrow compiles to under D216 and D425. The fixture sends no packets.
+#[test]
+#[ignore = "explicit pinned packet-path benchmark"]
+fn starter_rule_packet_path() {
+    const PACKETS_PER_SAMPLE: usize = 50_000;
+    const SAMPLES: usize = 41;
+    let restricted = TrafficPolicy::Ports(BTreeSet::from([Port {
+        protocol: Protocol::Udp,
+        number: 443,
+    }]));
+    let paths = [
+        ("d216_narrow_open", restricted.clone()),
+        ("d425_add_to_open", TrafficPolicy::All),
+        ("d425_after_starter_replacement", restricted),
+    ];
+    for (label, policy) in paths {
+        let filter = PacketFilter::new(
+            &config(TrafficPolicy::None, policy),
+            MeshProxyIngress::default(),
+        )
+        .expect("compile packet policy");
+        let mut packet = udp4(LOCAL4, PEER4, 40000, 443);
+        assert!(filter.check(&mut packet, Direction::HostToMesh));
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let start = Instant::now();
+            let mut admitted = 0;
+            for _ in 0..PACKETS_PER_SAMPLE {
+                admitted += usize::from(std::hint::black_box(
+                    filter.check(std::hint::black_box(&mut packet), Direction::HostToMesh),
+                ));
+            }
+            assert_eq!(admitted, PACKETS_PER_SAMPLE);
+            samples.push(
+                start.elapsed().as_nanos()
+                    / u128::try_from(PACKETS_PER_SAMPLE).expect("sample size fits"),
+            );
+        }
+        samples.sort_unstable();
+        println!(
+            "packet_path {label} samples={SAMPLES} packets_per_sample={PACKETS_PER_SAMPLE} p50_ns={} p99_ns={}",
+            samples[SAMPLES / 2],
+            samples[SAMPLES - 1]
+        );
+    }
+}

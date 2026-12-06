@@ -181,7 +181,20 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
     )
     .await
     .unwrap();
-    let live = Arc::new(Live::new(0, Session::Quic(Box::new(client))));
+    let live = Arc::new(Live::new(
+        0,
+        Session::Quic(Box::new(client)),
+        slots::Target {
+            spec: RelaySpec {
+                lookup_port: None,
+                address: Some(relay.local_addr().unwrap()),
+                websocket: false,
+                name: "relay.mesh.test".into(),
+            },
+            standby_for: None,
+            staged: false,
+        },
+    ));
     let maximum = live.client.max_datagram_size();
     assert_eq!(maximum, Some(1434));
     let budget = Arc::new(AtomicU16::new(1392));
@@ -198,7 +211,6 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         probe_registration: 0,
         key: PairSecret::from_private(&[2; 32]).unwrap().public(),
         both_start: false,
-        tokens: vec![],
         prepare_handshake: Arc::new(|| Ok(())),
         handshake_starter: Arc::new(|| {}),
         rehandshake: Arc::new(|| {}),
@@ -206,12 +218,18 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         use_direct: Mutex::new(Vec::new()),
         restore: Arc::new(|| Ok(())),
         socket: Arc::new(ShimSocket::bind(engine.local_addr().unwrap().port()).unwrap()),
+        ingress: Mutex::default(),
+        ingress_revision: AtomicU64::new(0),
         route_mtu_generation: Mutex::new(0),
         state: Mutex::new(PeerState {
             active: Some((0, LinkId(1))),
             ..PeerState::new(1)
         }),
         active: RwLock::new(Some((live.clone(), LinkId(1)))),
+        relay_ready: AtomicBool::new(true),
+        handing_off: AtomicBool::new(false),
+        handoff_probe: None,
+        race_direct: Mutex::new(None),
         refreshing_route_mtu: AtomicBool::new(false),
         next_round_ms: AtomicU64::new(0),
         received_us: Box::new([AtomicU64::new(0)]),
@@ -223,7 +241,6 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
     let shared = Arc::new(Shared {
         local: secret.public(),
         secret,
-        by_token: RwLock::default(),
         wg_port: 0,
         quic: Some(QuicDial {
             endpoint,
@@ -233,8 +250,18 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         network: watch::channel(NetworkChange::default()).0,
         carry: carry::Budget::new(0),
         fallback: None,
-        standby_for: Arc::from([]),
+        https_registrations: connection::HttpsRegistrations::default(),
         relays: vec![],
+        desired: RwLock::default(),
+        list_revision: watch::channel(0).0,
+        list_revision_now: AtomicU64::new(0),
+        proved_revision: Mutex::new(None),
+        proved_relays: RwLock::default(),
+        unreachable: std::sync::Mutex::default(),
+        proved_generation: AtomicU64::new(0),
+        stage_traffic: connection::StageTraffic::default(),
+        slot_changed: tokio::sync::Notify::new(),
+        usage_changed: tokio::sync::watch::channel(()).0,
         live: vec![],
         peers: RwLock::new(HashMap::from([(host, peer.clone())])),
         events,

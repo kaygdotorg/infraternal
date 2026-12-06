@@ -111,8 +111,13 @@ let
   cargoDeps = rustPlatform.importCargoLock {
     lockFile = ../Cargo.lock;
     # Fixed source hashes for commits pinned in Cargo.lock; required in the sandbox.
-    outputHashes."gotatun-0.10.3" = "sha256-OvdNIAgCifkzf/USyyVrkkIeF/jwgnoA5ThrAUh7TEA=";
+    outputHashes."gotatun-0.11.0" = "sha256-uJjuF+TjxaQlRb46R1gxWlwXTmgYRofVOhXvjN+HbTI=";
     outputHashes."keepass-0.0.0-placeholder-version" = "sha256-VPLVCyQ3TIozZMC875m1rDA8FqDOSoTWFMgU4sKvOhU=";
+    outputHashes."http-1.6.0" = "sha256-FFXS5L82wl48RDB91gxN78Oc/rjyYmu1veX8rwfZ5ng=";
+    outputHashes."hyper-1.13.0" = "sha256-36UCsX8o9YgId4in9aydGBTDqbNirzGIPhv3CIb80fg=";
+    outputHashes."rustls-0.23.47" = "sha256-3ETZjd7syW0l0M9xdYs4jeQi7rvmpmCflrroAb/Y+z0=";
+    # This hash also covers the patched crate's dependencies from the same Git revision.
+    outputHashes."libcrux-ml-dsa-0.0.12" = "sha256-YJzhSkINc7u4fW53fd8uunKAVxHxMxQYRUH1pKDIxME=";
   };
   bunDeps = stdenv.mkDerivation {
     # The name carries the lock's hash, so a changed lock is always fetched again
@@ -139,7 +144,7 @@ let
     outputHashAlgo = "sha256";
     # Refresh this hash when either Bun input changes: a cached fixed output
     # can otherwise retain an older dependency tree without rebuilding it.
-    outputHash = "sha256-VmsqcXV40ZHATvT4wg83KnTU+KFObmJoe/Lgna4IW5U=";
+    outputHash = "sha256-rq7+8KOyzsV+6wWJMtzQxuhUhK6uzBoN62+enTVupkA=";
     dontFixup = true;
   };
   rustupShim = writeShellScriptBin "rustup" ''

@@ -194,8 +194,10 @@ impl Auth {
         finish_command_receipt(&mut tx, command, &id, now).await?;
         #[cfg(feature = "remote")]
         if let Some(retirement) = retirement {
+            let inbox_roles = self.inbox_role_changes.clone();
             return super::committed::run(Box::pin(async move {
                 tx.commit().await?;
+                inbox_roles.publish(&id, None);
                 retirement.finish(&id).await;
                 Ok(())
             }))
@@ -203,8 +205,12 @@ impl Auth {
         }
         #[cfg(not(feature = "remote"))]
         let _ = retirement;
-        tx.commit().await?;
-        Ok(())
+        self.inbox_role_changes.commit(tx, &id, None).await
+    }
+
+    /// Watch the signed-in account's role before checking whether it can read waiting devices.
+    pub(crate) fn inbox_role_events(&self, account: &str) -> super::AccountSubscription {
+        self.inbox_role_changes.subscribe(account)
     }
 
     /// Reserve one place and mint a single-use link after an action-specific administrator tap.

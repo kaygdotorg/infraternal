@@ -52,9 +52,20 @@ export interface RowAction {
   paletteLabel?: string;
 }
 
+/** What a row menu asks of the list it serves: where its rows are, what each can do, and the gestures it must leave alone. */
 export interface RowMenuSource {
   /** The element the menus and confirmations float over (the screen). */
   stage: HTMLElement;
+  /**
+   * `false` leaves a sideways wheel or trackpad swipe alone, for a list inside something that scrolls sideways
+   * itself; touch swipes work as always. Rows swipe with the wheel when left out.
+   */
+  wheel?: boolean;
+  /**
+   * A finger that goes down within this many pixels of the screen's left edge starts no swipe: that strip belongs to
+   * the gesture that goes back (the browser's, or the screen's own).
+   */
+  edge?: number;
   /** The row a press or key landed on, or nothing when the target is not a row of this list. */
   rowAt(target: Element): HTMLElement | undefined;
   /** What this row can do, in menu order. An empty list opens nothing. */
@@ -217,6 +228,7 @@ class Swipe {
   }
 }
 
+/** Gives every row of `host` its menu, swipe actions and in-row confirmation, as `source` describes them; returns the way to take them off again. */
 export function attachRowMenu(host: HTMLElement, source: RowMenuSource): RowMenu {
   const anchorOf = (row: HTMLElement): HTMLElement => source.anchorOf?.(row) ?? row;
   const events = new AbortController();
@@ -357,6 +369,7 @@ export function attachRowMenu(host: HTMLElement, source: RowMenuSource): RowMenu
   };
   host.addEventListener("pointerdown", (event) => {
     if (event.pointerType === "mouse" || !event.isPrimary || !(event.target instanceof Element)) return;
+    if (event.clientX < (source.edge ?? 0)) return;
     const row = source.rowAt(event.target);
     if (!row) return;
     if (event.target.closest(".ui-row-swipe-act")) return;
@@ -416,7 +429,7 @@ export function attachRowMenu(host: HTMLElement, source: RowMenuSource): RowMenu
   // is released there and the tail is swallowed (it would otherwise carry a short swipe past the long threshold).
   let wheel: { row: HTMLElement; sum: number; base: number; last: number; peak: number; falling: number; released: boolean; timer: number } | undefined;
   host.addEventListener("wheel", (event) => {
-    if (event.ctrlKey || !(event.target instanceof Element)) return;
+    if (source.wheel === false || event.ctrlKey || !(event.target instanceof Element)) return;
     const unit = event.deltaMode === 1 ? 16 : 1;
     const dx = event.deltaX * unit, dy = event.deltaY * unit;
     if (!wheel) {

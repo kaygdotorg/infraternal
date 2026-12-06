@@ -49,11 +49,40 @@ impl ActionFailure {
         }
     }
 
+    /// Attach the server's safe details for the command result.
     fn with_details(mut self, details: impl Into<String>, data: Value) -> Self {
         self.details = Some(details.into());
         self.data = data;
         self
     }
+}
+
+/// Display the shared explanation and the reviewed pairs in server order.
+fn access_points(data: &Value) -> String {
+    let detail = data["points"].as_array().into_iter().flatten();
+    let impact = data["pairs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|pair| pair["points"].as_array().into_iter().flatten());
+    let points = detail
+        .chain(impact)
+        .filter_map(|point| point["text"].as_str())
+        .map(|text| format!("• {text}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if points.is_empty() {
+        return serde_json::to_string_pretty(data).unwrap_or_default();
+    }
+    let mut body = points;
+    if data["complete"] == false {
+        body.push_str("\nThe preview is incomplete. Refresh the review.");
+    }
+    if data["next_cursor"].is_object() {
+        use std::fmt::Write as _;
+        let _ = write!(body, "\nContinue with cursor {}", data["next_cursor"]);
+    }
+    body
 }
 
 /// Run one hosted action with the key selected through the existing private credential store.
@@ -146,6 +175,10 @@ pub fn run(
                     &data,
                     RenderOptions::detect(std::io::stdout().is_terminal()),
                 ))
+            } else if !json_output
+                && matches!(definition.id, "mesh.rule.explain" | "mesh.rule.preview")
+            {
+                Some(access_points(&data))
             } else {
                 None
             };
@@ -253,6 +286,12 @@ fn command_input(
                 "dry_run": matches.get_flag("dry_run"),
             }))
         }
+        "mesh.rule.explain" | "mesh.rule.preview" => matches
+            .get_one::<String>("request")
+            .and_then(|input| serde_json::from_str(input).ok())
+            .ok_or_else(|| {
+                ActionFailure::new(Exit::Usage, "Enter the access action input as JSON.")
+            }),
         "people.invite.request"
         | "people.role.request"
         | "people.cancel.request"
@@ -1373,6 +1412,8 @@ fn success_message(action_id: &str) -> &'static str {
         "security.admin-window.read" => "Browser admin window.",
         "security.admin-window.update" => "Browser admin window changed.",
         "keys.list" => "API keys.",
+        "mesh.rule.explain" => "Access rule details.",
+        "mesh.rule.preview" => "Access change preview.",
         "people.invite.request" => "Invite ready.",
         "people.role.request" => "Role changed.",
         "people.cancel.request" => "Invite cancelled.",

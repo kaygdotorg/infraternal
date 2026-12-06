@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/** The Secrets section's addresses, its source helpers and the preview source's save. No DOM is built here. */
+import { expect, test } from "bun:test";
+import { createWindowRegistry } from "../registry";
+import { formatAddress, parseAddress } from "../route";
+import { createPreviewVaultSource } from "./secrets-preview";
+import { itemByRef, vaultById } from "./secrets-source";
+
+// The section's modules read `matchMedia` when they load (the shared pointer check); this test has no page, so it answers "no match".
+(globalThis as { matchMedia?: unknown }).matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+const { registerSecrets, secretsNavigation } = await import("./secrets.on-demand");
+
+/** A registry with the section registered over the preview vaults. The toast is never reached by these tests. */
+function setup() {
+  const source = createPreviewVaultSource();
+  const views = createWindowRegistry();
+  registerSecrets(views, source, { show: () => "" } as never);
+  return { source, views };
+}
+
+test("the three pages have one address each and read back to the same target", () => {
+  const { views } = setup();
+  for (const [hash, kind, ref] of [["#/secrets", "vaults", ""], ["#/secrets/vault/personal", "items", "personal"], ["#/secrets/vault/personal/mail", "item", "personal/mail"]] as const) {
+    const address = parseAddress(views, hash);
+    expect(address).toEqual({ section: "secrets", target: { section: "secrets", kind, ref } });
+    expect(formatAddress(views, address!)).toBe(hash);
+  }
+});
+
+test("a malformed secrets address matches nothing", () => {
+  const { views } = setup();
+  for (const hash of ["#/secrets/vault", "#/secrets/vault/a/b/c", "#/secrets/other", "#/secrets/vault//mail"]) expect(parseAddress(views, hash)).toBeUndefined();
+});
+
+test("an item reference needs both its vault and its item", () => {
+  const { source } = setup();
+  expect(itemByRef(source, "personal/mail")?.item.name).toBe("Mail");
+  expect(itemByRef(source, "personal/nothing")).toBeUndefined();
+  expect(itemByRef(source, "nothing/mail")).toBeUndefined();
+  expect(itemByRef(source, "personal")).toBeUndefined();
+});
+
+test("the sidebar lists one row per vault, and none while the source is not ready", () => {
+  const { source } = setup();
+  expect(secretsNavigation(source).map((row) => row.label)).toEqual(["Personal", "Team", "Servers"]);
+  expect(secretsNavigation({ ...source, status: () => "unavailable" })).toEqual([]);
+});
+
+test("a save changes the field values, says when, and tells listeners", async () => {
+  const { source } = setup();
+  let heard = 0;
+  source.onChange(() => { heard++; });
+  await source.save!("personal", "mail", ["new-name", "new-secret", "new.example.com"]);
+  const item = vaultById(source, "personal")!.items.find((entry) => entry.id === "mail")!;
+  expect(item.fields.map((field) => field.value)).toEqual(["new-name", "new-secret", "new.example.com"]);
+  expect(item.fields[1]!.secret).toBe(true);
+  expect(item.changed).toBe("Today");
+  expect(heard).toBe(1);
+});

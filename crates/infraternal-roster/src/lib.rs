@@ -1,0 +1,99 @@
+//! The machine roster: the authority for machine identity (D449, #763).
+//!
+//! A peer trusts a machine while that machine's key is in the latest roster
+//! it has verified. There are no expiring machine certificates, no renewal
+//! and no signing key on the coordinator. Administrators sign roster changes
+//! on their own devices with a passkey-unlocked D434 composite key; the
+//! roster keeper orders them; every peer verifies the chain from a genesis
+//! digest it pinned out of band. Design: `docs/design/roster-authority.md`.
+//!
+//! # Pieces
+//!
+//! - [`record`], [`state`]: what the roster holds and the verified view peers
+//!   look up on every connection ([`RosterState::authorizes`]: a hash-map
+//!   lookup and a key comparison, no signature).
+//! - [`object`]: genesis, change ([`Delta`]) and checkpoint, with one
+//!   canonical encoding ([`codec`]) and fixed [`limits`].
+//! - [`Verifier`]: applies changes in order from a pin, refuses gaps and
+//!   unproven ancestry, and halts on a proven fork.
+//! - [`PinStore`]: writes the verified roster durably before a new
+//!   generation is used, and reloads it on start.
+//! - [`gossip`]: the head tuple peers exchange on reconnect and what to do
+//!   about a difference. No timers.
+//! - [`build`], [`admin`]: building and signing genesis and proposals; admin
+//!   key provisioning sits behind [`AdminKeyProvisioner`] (owner Q2 open).
+//! - [`setup`]: join key secrets and their roster commitment.
+//! - [`permit`]: the permit publisher role's grant subkeys (owner Q3 a).
+//! - [`cutover`]: the one-time genesis from a D168 inventory.
+//! - `keeper` (feature `keeper`): the roster keeper (owner Q1 a), with its
+//!   own SQLite database and key.
+//!
+//! # Example
+//!
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use infraternal_roster::{CompositeKey, GenesisPin, InstallationId, Verifier};
+//! # let (genesis, pin): (Vec<u8>, GenesisPin) = unimplemented!();
+//! # let (id, key): (InstallationId, CompositeKey) = unimplemented!();
+//! let verifier = Verifier::from_genesis(&genesis, &pin)?;
+//! let view = verifier.view();
+//! if view.authorizes(&id, &key) {
+//!     // The transport has already proven the peer holds `key`.
+//! }
+//! # Ok(()) }
+//! ```
+
+/// Admin signing keys and the provisioning trait (owner Q2 plugs in here).
+pub mod admin;
+/// Who may sign a change and what it may do; check, then commit.
+mod apply;
+/// Building and signing genesis and change proposals.
+pub mod build;
+/// The one canonical byte encoding and its strict reader.
+pub mod codec;
+/// The one-time genesis from a D168 inventory.
+pub mod cutover;
+/// Decode and rule errors.
+pub mod error;
+/// Owner-only, crash-safe file helpers shared by the store and keeper.
+mod fsutil;
+/// Head tuple exchange and the next gossip step.
+pub mod gossip;
+/// Opaque IDs and digests.
+pub mod ids;
+/// The roster keeper: ordering and setup use counting (owner Q1 a).
+#[cfg(feature = "keeper")]
+pub mod keeper;
+/// Fixed limits checked before allocation.
+pub mod limits;
+/// Genesis, change and checkpoint objects and their signature contexts.
+pub mod object;
+/// The permit publisher role and its grant subkeys (owner Q3 a).
+pub mod permit;
+/// Admin, machine, delegation, setup policy and retirement records.
+pub mod record;
+/// Join key bearer secrets and their roster commitment.
+pub mod setup;
+/// The verified roster view and its lookup indexes.
+pub mod state;
+/// The durable pin store a peer reloads on start.
+pub mod store;
+/// The peer-side verifier that applies changes from a pin.
+pub mod verify;
+
+pub use admin::{AdminKeyProvisioner, AdminSigner, LocalAdminKey, SignError};
+pub use build::{GenesisBuilder, RoleKey, propose, prove_possession};
+pub use error::{DecodeError, RosterError};
+pub use gossip::{HeadTuple, Next, compare};
+pub use ids::{
+    AccountId, AdminId, DelegationId, DeploymentId, Digest, InstallationId, PolicyId, RequestId,
+    TagId,
+};
+pub use object::{Checkpoint, Delta, Genesis, GenesisPin, Operation, Pin, SetupClaimOp};
+pub use record::{
+    AdminRecord, CompositeKey, Delegation, InstallMode, MachineKind, MachineRecord, Role,
+    SetupPolicy,
+};
+pub use state::RosterState;
+pub use store::PinStore;
+pub use verify::{Offer, Verifier};

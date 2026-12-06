@@ -415,7 +415,7 @@ pub enum CliHandler {
     ServerInit,
     /// Explain the migration from the hidden legacy server install command.
     ServerInstallCompatibility,
-    /// Read the one-time server setup capability.
+    /// Read the one-time server setup token.
     ServerSetupToken,
     /// Execute a declared plugin action against an existing private server.
     ServerPlugin,

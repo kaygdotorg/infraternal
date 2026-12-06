@@ -45,22 +45,24 @@ export function createFlip(zoom: () => number, tick: () => void): Flip {
   return {
     measure(nodes) {
       const out = new Map<HTMLElement, DOMRect>();
-      for (const n of nodes) {
-        out.set(n, n.getBoundingClientRect());
-        running.get(n)?.cancel();
-      }
+      for (const n of nodes) out.set(n, n.getBoundingClientRect());
+      // All reads first: a cancelled animation between two reads makes the browser resolve styles again for each.
+      for (const n of out.keys()) running.get(n)?.cancel();
       return out;
     },
     play(first, scale = false, cfg = { visualDuration: 0.28 }) {
       if (reduced.matches) return;
       const z = zoom();
       const { css, duration } = flipEasing(cfg);
+      // Every box is read before anything is written: a write between two reads lays the page out once per window.
+      const boxes = [...first.keys()].map((n) => (n.isConnected ? n.getBoundingClientRect() : undefined));
+      let index = -1;
       for (const [n, a] of first) {
-        if (!n.isConnected) continue;
+        const b = boxes[++index];
+        if (!b) continue;
         // An element with no box before the change (a column of a group, which has none of its own) has no place to
         // animate from: animating it from the origin is what made a dissolved group's columns jump across the view.
         if (a.width === 0 && a.height === 0) continue;
-        const b = n.getBoundingClientRect();
         const dx = (a.left - b.left) / z, dy = (a.top - b.top) / z;
         const sw = scale && b.width ? a.width / b.width : 1, sh = scale && b.height ? a.height / b.height : 1;
         if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(sw - 1) < 0.01 && Math.abs(sh - 1) < 0.01) continue;

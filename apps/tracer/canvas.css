@@ -4,27 +4,6 @@
 .terminal-screen[data-canvas="on"] .panes { display: block; overflow: visible; }
 /* The startup notice (canvas/startup-notice.ts, #523) sits in the placeholder pane, whose frame is already its border. */
 .pane-card > .startup-notice { border: 0; }
-.canvas-viewport {
-  /* `clip`, not `hidden`: a hidden box can still be scrolled by focus or scrollIntoView, which
-     would shift every window under the canvas's own transform. Panning is the transform only. */
-  position: absolute; inset: 0; overflow: hidden; overflow: clip;
-  /* Windows cast shadows past the viewport edge; give them room without clipping. */
-  margin: 0 calc(var(--gutter) * -1) -1rem; padding: 0 var(--gutter) 1rem;
-  touch-action: none;
-  /* A window's lock shackle rises a few pixels over its top frame line. */
-  overflow-clip-margin: 0.625rem;
-}
-.canvas-viewport[data-grab="ready"] { cursor: grab; }
-.canvas-viewport[data-grab="dragging"] { cursor: grabbing; }
-.canvas-viewport[data-grab] .ui-window { pointer-events: none; }
-/* The canvas's geometry stays in px (the gap, the columns' padding and negative margin below): the layout code lays windows out
-   with the same numbers (COLUMN_GAP, geometry.ts), so a rem here would drift from it by a pixel or two per column at any size
-   but the standard one. The windows themselves grow with the UI size (window-sizes.ts); the chrome inside them scales in rem. */
-.canvas-layer { display: flex; gap: 12px; height: 100%; transform-origin: 0 0; will-change: transform; }
-.canvas-layer > .ui-window { flex: none; width: var(--window-w, 100%); height: var(--window-h, 100%); }
-
-/* The live terminal fills its window body exactly as it filled the pane card. */
-.canvas-layer .ui-window-body > .terminal-host { position: absolute; inset: 0; }
 
 /* Static previews use the terminal's face and metrics, so a preview and the live terminal
    read the same: 14 px on desktop (13 px on touch) with the renderer's font-box line. */
@@ -44,9 +23,6 @@
 .canvas-preview b { font-weight: 700; }
 .canvas-cmd { color: var(--fg); }
 .canvas-out { color: color-mix(in oklab, var(--fg) 82%, var(--bg)); }
-
-/* On narrow screens the host and session matter more than the user: drop `user@`. */
-@media (max-width: 480px) { .canvas-layer .ui-window-user { display: none; } }
 
 /* Window marks are filled glyphs. */
 .ui-host-mark { width: 100%; height: 100%; fill: currentColor; }
@@ -105,7 +81,6 @@
 @media (pointer: coarse) {
   .terminal-screen[data-canvas="on"] .test-double-badge { bottom: calc(5.25rem + env(safe-area-inset-bottom)); }
 }
-
 
 /* The canvas is the overview, so the top bar keeps only the session capsule and "+" even on
    a phone; the other sessions' tab strip stays hidden there. The top bar's three-column grid (style.css) is shared. */

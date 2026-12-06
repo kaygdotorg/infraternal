@@ -1286,3 +1286,7 @@ mod claude_review;
 mod watch_deadline;
 
 mod storage_diagnostics;
+
+/// Exercises the shared access actions against a real SQLite snapshot.
+#[path = "mesh_api_tests/rule_review.rs"]
+mod rule_review;

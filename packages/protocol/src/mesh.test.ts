@@ -95,7 +95,7 @@ test("Mesh actions map to their typed action IDs and JSON inputs", async () => {
     both_ways: false,
   });
   await client.moveGrant({ name: "web", side: "to", endpoint: { Tag: "frontend" } });
-  await client.deleteGrant("web");
+  await client.deleteGrant("web", "fixture-review");
   await client.renameGrant("web", "web-prod");
   await client.defineRole({ name: "prod-grants", actions: ["mesh.manage_grants"], scopes: ["prod"] });
   await client.assignRole({ user_id: "user-1", role: "prod-grants" });
@@ -116,7 +116,7 @@ test("Mesh actions map to their typed action IDs and JSON inputs", async () => {
       input: { name: "web", from: { Tag: "prod" }, to: { Node: 1 }, both_ways: false },
     },
     { action: "mesh.grant.move", input: { name: "web", side: "to", endpoint: { Tag: "frontend" } } },
-    { action: "mesh.grant.delete", input: { name: "web" } },
+    { action: "mesh.grant.delete", input: { name: "web", review: "fixture-review" } },
     { action: "mesh.grant.rename", input: { name: "web", new_name: "web-prod" } },
     {
       action: "mesh.role.define",
