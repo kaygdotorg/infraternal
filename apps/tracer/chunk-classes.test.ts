@@ -57,15 +57,15 @@ test("post-terminal host inventory entry and its shared canvas imports stay defe
   expect(result.deferred).toEqual(["hosts.js", "product.js", "sessions.js"]);
 });
 
-test("automatic canonical painting loads after the first canvas draw", () => {
+test("an on-demand entry whose code the bundler hoisted into a shared chunk stays on demand", () => {
+  // The stub chunk lists no inputs, only its entry point. Read as a first-screen entry, it would drag the shared chunk into the critical class.
   const result = classifyChunks({
-    "./main.js": out([["./product.js", "dynamic-import"], ["./offline.js", "dynamic-import"]], ["src/main.ts"], "src/main.ts"),
-    "./product.js": out([["./paint.js", "dynamic-import"]], ["src/canvas/product.ts"], "src/canvas/product.ts"),
-    "./paint.js": out([["./bindings.js", "import-statement"]], ["src/canvas/model/reconcile.ts"], "src/canvas/model/reconcile.ts"),
-    "./offline.js": out([], ["src/offline-drawing.ts"]),
-    "./offline-worker.js": out([], ["src/offline.worker.ts"], "src/offline.worker.ts"),
-    "./bindings.js": out([]),
+    "./main.js": out([["./product.js", "dynamic-import"]], ["src/main.ts"], "src/main.ts"),
+    "./product.js": out([["./shell.js", "dynamic-import"], ["./strip.js", "dynamic-import"]], ["src/canvas/product.ts"], "src/canvas/product.ts"),
+    "./shell.js": out([["./shared.js", "import-statement"]], ["src/shell/product.on-demand.ts"], "src/shell/product.on-demand.ts"),
+    "./strip.js": out([["./shared.js", "import-statement"]], [], "src/shell/window-strip.on-demand.ts"),
+    "./shared.js": out([], ["src/shell/window-strip.on-demand.ts", "src/shell/sidebar.ts"]),
   });
   expect(result.critical).toEqual(["main.js"]);
-  expect(result.deferred).toEqual(["bindings.js", "offline-worker.js", "offline.js", "paint.js", "product.js"]);
+  expect(result.onDemand).toEqual(["shared.js", "shell.js", "strip.js"]);
 });

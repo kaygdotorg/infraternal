@@ -55,6 +55,9 @@ pub enum RosterError {
     /// The operation is invalid in the current state.
     #[error("roster operation refused: {0}")]
     Refused(&'static str),
+    /// The setup key has already admitted its allowed number of machines.
+    #[error("setup policy has no uses left")]
+    SetupUsesExhausted,
     /// Applying the operation would exceed a fixed state limit.
     #[error("roster limit exceeded: {0}")]
     OverLimit(&'static str),

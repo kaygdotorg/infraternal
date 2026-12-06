@@ -48,7 +48,7 @@ const STATUS: Record<MeshNetwork["state"], { value: string; mark?: "ok" | "warn"
 };
 
 /** Draws the Networks window into `pane`. Returns the cleanup. */
-export function renderNetworks(cx: Ctx, pane: HTMLElement, source: RoutesSource): () => void {
+export function renderNetworks(cx: Pick<Ctx, "toast">, pane: HTMLElement, source: RoutesSource): () => void {
   const root = el("div", "ui-sp cl-nets");
   pane.append(root);
   let cleanup: Array<() => void> = [];

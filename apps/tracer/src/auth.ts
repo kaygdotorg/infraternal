@@ -793,7 +793,7 @@ function takeEarlyAuth(action: string, body: unknown, headers: Readonly<Record<s
 }
 
 /** Sends a same-origin JSON POST to `/auth/<action>`, reusing an early startup fetch when available. */
-async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}): Promise<Result> {
+export async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}, signal?: AbortSignal): Promise<Result> {
   let response: Response;
   try {
     response = await (takeEarlyAuth(action, body, headers) ?? fetch(`/auth/${action}`, {
@@ -802,6 +802,7 @@ async function post<Result = unknown>(action: string, body: unknown, headers: Re
       cache: "no-store",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     }));
   } catch {
     throw new AuthError("Couldn't reach the infraternal server. Check your connection and try again.");
@@ -840,7 +841,8 @@ function creationOptions(value: Record<string, unknown>): PublicKeyCredentialCre
   return options as unknown as PublicKeyCredentialCreationOptions;
 }
 
-function requestOptions(value: Record<string, unknown>): PublicKeyCredentialRequestOptions {
+/** Decodes server-issued options for a browser passkey assertion. */
+export function requestOptions(value: Record<string, unknown>): PublicKeyCredentialRequestOptions {
   return normalizePublicKey(value, false) as unknown as PublicKeyCredentialRequestOptions;
 }
 
@@ -933,7 +935,8 @@ function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
   }
 }
 
-function credentialProof(credential: PublicKeyCredential): Record<string, unknown> {
+/** Serializes a browser credential for the auth endpoint that issued its challenge. */
+export function credentialProof(credential: PublicKeyCredential): Record<string, unknown> {
   const response = credential.response;
   const fields: Record<string, string | string[] | null> = {
     clientDataJSON: base64url(copyBytes(response.clientDataJSON, "clientDataJSON")),

@@ -60,6 +60,8 @@ async function removeOffline(
   await page.goto("/?mock=1&proto=product&fresh=1&bg=none");
   await (await metadata).finished();
   await expect.poll(() => Boolean(push)).toBe(true);
+  // The palette's host rows belong to the shell, so it must be up (and the hosts listed in it) before the palette opens.
+  await expect(page.locator(".sh-root")).toBeVisible({ timeout: 20_000 });
   await page.keyboard.press("Control+Shift+K");
   await page.locator("#palette-input").fill(`Remove host: ${name}`);
   await page.getByRole("option").filter({ hasText: `Remove host: ${name}` }).click();
@@ -102,7 +104,7 @@ test("approval link opens the review in an existing tab", async ({ page }) => {
     ceremony: "fixture-ceremony", options: { publicKey: { challenge: "AQID", rpId: "localhost" } },
   } }));
   await page.goto("/?mock=1&proto=product&fresh=1&bg=none");
-  await expect(page.locator(".cl-viewport")).toBeVisible();
+  await expect(page.locator(".sh-root")).toBeVisible();
   await page.evaluate(() => { location.hash = `action-approval=${"A".repeat(43)}`; });
   await expect(page.getByRole("heading", { name: "Remove fixture-worker?" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Confirm with passkey" })).toBeVisible();

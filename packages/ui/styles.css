@@ -562,6 +562,10 @@
    (canvas/memory.ts sets data-onscreen), because many large blurred windows cost frames and memory. */
 /* The fills and the Frosted blur are literal rules written from WINDOW_LEVELS (themes.ts `installLevelRules`). */
 /* Solid cards paint no blur at all. */
+/* A text caret over frosted glass is steady. Each blink redraws the glass that it stands on, twice a second, for as long as a
+   field has the keys: an open Search cost 12 times the GPU time of one without a caret (#727, #691). A caret that is
+   transparent blinks too, so this also covers the terminal's hidden field. The terminal's own cursor keeps D249's budget. */
+:root:not([data-card="solid"]) { caret-animation: manual; }
 :root[data-card="solid"] .ui-overlay-surface, :root[data-card="solid"] .ui-panel, :root[data-card="solid"] .ui-pill { -webkit-backdrop-filter: none; backdrop-filter: none; }
 .ui-window[data-active] { border-color: color-mix(in oklab, var(--accent) 50%, var(--overlay-line)); }
 .ui-window-head { display: flex; flex: none; align-items: center; gap: 0.5rem; padding: 0.5rem 0.5rem 0 0.5rem; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
@@ -632,7 +636,7 @@
 /* In a narrow header the login goes first (it is the quietest part of the name). */
 .ui-window-head { container-type: inline-size; }
 @container (max-width: 35rem) { .ui-window-user { display: none; } }
-.ui-window-session::before { content: "·"; margin-right: 0.5rem; color: var(--fg-3); }
+.ui-window-session::before { content: "→"; margin-right: 0.5rem; color: var(--fg-3); }
 /* The window's connection indicator (window-card.ts, connection-indicator.ts): the pill's status, in the place the dot had.
    It is the same icon as the top pill's, 14 px here so it sits level with the pill's text; a window that is not a link yet
    (a flow in progress) shows none. */
@@ -691,20 +695,23 @@
 }
 /* The anchored popover (anchored-popover.ts) floats inside its stage at the coordinates the placement computes. */
 .ui-anchored-popover { position: absolute; z-index: var(--z-overlay); overflow: hidden; border-radius: var(--r-md); }
-.ui-window-menu { display: flex; flex-direction: column; gap: 2px; min-width: 10.5rem; padding: 0.375rem; }
+.ui-window-menu { display: flex; flex-direction: column; gap: 2px; min-width: 10.5rem; padding: 0.375rem; overflow-y: auto; overscroll-behavior: contain; }
 /* A callout over selected text (terminal-touch-select.on-demand.ts) is one row, as wide as its row: no shared minimum. */
 .ui-window-menu.ui-select-callout { min-width: 0; }
 .ui-window-menu-item {
-  display: flex; align-items: center; gap: 0.625rem; width: 100%; height: 2.125rem; padding: 0 0.625rem; border: 0; border-radius: var(--r-sm);
-  background: none; color: var(--fg-2); font: var(--ui-type-button); letter-spacing: var(--ui-tracking); white-space: nowrap; text-align: left; cursor: pointer;
+  flex: none; display: flex; align-items: center; gap: 0.625rem; width: 100%; min-height: 2.125rem; padding: 0.3125rem 0.625rem; border: 0; border-radius: var(--r-sm);
+  background: none; color: var(--fg-2); font: var(--ui-type-button); letter-spacing: var(--ui-tracking); white-space: normal; overflow-wrap: anywhere; text-align: left; cursor: pointer;
 }
 .ui-window-menu-item svg { width: var(--ui-icon); height: var(--ui-icon); flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.ui-window-menu-item.has-detail { padding-block: 0.375rem; }
+.ui-window-menu-item.has-detail > span { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.ui-window-menu-detail { font-size: 0.75rem; color: var(--fg-3); font: var(--ui-type-caption, inherit); font-weight: 400; }
 .ui-window-menu-rule { height: 1px; margin: 0.25rem 0.375rem; background: var(--line); }
 .ui-window-menu-item.is-danger { color: var(--danger); }
 /* A menu opened from the keyboard lands on its first row without a ring (rings are for Tab, TASTE 1); a quiet fill shows where it is. */
 .ui-window-menu-item:focus-visible { background: var(--hover); color: var(--fg); }
 .ui-window-menu-item.is-danger:focus-visible { color: var(--danger); }
-@media (pointer: coarse) { .ui-window-menu-item { height: 2.75rem; } }
+@media (pointer: coarse) { .ui-window-menu-item { min-height: 2.75rem; } }
 @media (hover: hover) and (pointer: fine) { .ui-window-menu-item:hover { background: var(--hover); color: var(--fg); } .ui-window-menu-item.is-danger:hover { color: var(--danger); } }
 /* Row swipes (row-menu.ts): the row's leaf and the revealed buttons move together with one transform each; the row clips them. */
 .ui-swipe-row { position: relative; overflow: hidden; border-radius: var(--r-sm); touch-action: pan-y; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
@@ -829,6 +836,9 @@
   color: var(--fg); opacity: 0; transition: opacity var(--t-press) var(--ease-out);
 }
 .ui-kv-cell > .ui-copied { inset-inline-start: 0; inline-size: max-content; }
+/* A key's text is a block in its grid cell, so its padding moves its line down (a value's inline run does not): the
+   confirmation takes the same padding, and its words land on the key's own line. */
+.ui-kv-key > .ui-copied { padding-block-start: 0.25rem; }
 .ui-kv-value > .ui-copied[data-inline] { inset-inline: auto 0; }
 /* A stacked value's first letter keeps its left edge as well as its baseline. */
 .ui-kv-value > .ui-copied:not([data-inline]) { flex-direction: row-reverse; }
@@ -1455,6 +1465,9 @@
 /* Scroll fade (scroll-fade.ts): a scrolling body fades the edge that has more behind it, so a row is never cut at a hard line. */
 .ui-scroll-fade[data-fade~="bottom"] { -webkit-mask-image: linear-gradient(#000 calc(100% - 1.375rem), transparent); mask-image: linear-gradient(#000 calc(100% - 1.375rem), transparent); }
 .ui-scroll-fade[data-fade~="top"] { -webkit-mask-image: linear-gradient(transparent, #000 1.375rem); mask-image: linear-gradient(transparent, #000 1.375rem); }
+.ui-scroll-fade[data-axis="x"][data-fade~="right"] { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 0.875rem), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 0.875rem), transparent); }
+.ui-scroll-fade[data-axis="x"][data-fade~="left"] { -webkit-mask-image: linear-gradient(90deg, transparent, #000 0.875rem); mask-image: linear-gradient(90deg, transparent, #000 0.875rem); }
+.ui-scroll-fade[data-axis="x"][data-fade="left right"] { -webkit-mask-image: linear-gradient(90deg, transparent, #000 0.875rem, #000 calc(100% - 0.875rem), transparent); mask-image: linear-gradient(90deg, transparent, #000 0.875rem, #000 calc(100% - 0.875rem), transparent); }
 .ui-scroll-fade[data-fade="top bottom"] { -webkit-mask-image: linear-gradient(transparent, #000 1.375rem, #000 calc(100% - 1.375rem), transparent); mask-image: linear-gradient(transparent, #000 1.375rem, #000 calc(100% - 1.375rem), transparent); }
 
 /* A field that takes the place of a name in its parent's flow (`inlineRename`): the width of the name, the text where the name's text was. */

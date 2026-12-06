@@ -1,6 +1,8 @@
 /** Mounts the authenticated terminal shell, theme controls, host tree, and mobile key tray. */
 import { rankByTitle } from "./palette-rank";
 import { paletteSearchDocument, paletteSearchMatches, paletteSearchWords, type PaletteSearchDocument } from "./palette-search";
+import type { IndexedPalette, IndexedPaletteHost } from "./palette-index";
+import type { WindowPlacement } from "./shell/registry";
 import { bindInputToolbar } from "../../../packages/ui/src/input-toolbar";
 import { branchedMenu, type BranchSection, type BranchedMenu, type BranchedOptions } from "../../../packages/ui/src/branched";
 import { applyTheme, DEFAULT_CARD, DEFAULT_WINDOW, LEVEL_NAMES, terminalTheme, THEMES, type Theme } from "../../../packages/ui/src/themes";
@@ -150,6 +152,8 @@ export interface CoreScreen {
    * ordinary matches and are not filtered again. Returns a remover.
    */
   addPaletteSearch(search: (query: string) => Promise<PaletteEntry[]>): () => void;
+  /** Uses the shared search catalogue during this shell's lifetime. */
+  usePaletteIndex(mount: (host: IndexedPaletteHost, labelOf: (entry: PaletteEntry) => string) => IndexedPalette): () => void;
   /** Refreshes visible contextual rows after authoritative data changes, keeping the query and selected action. */
   refreshPalette(): void;
   /**
@@ -278,6 +282,10 @@ export interface PaletteEntry {
   label: string;
   hint: string;
   action?: string;
+  /** Runs just before the palette closes for this row, while it can still be measured. */
+  before?(): void;
+  /** Opens a navigable result using the placement requested from the palette. */
+  open?(where: WindowPlacement): void;
   swatch?: Theme;
   /** Set on font rows: hovering or arrowing onto the row shows that font until the palette closes. */
   previewFont?: MonoFont;
@@ -461,8 +469,11 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   const validBackground = (v: string | null): v is "none" | "soft" | "mesh" | "themed" => v === "none" || v === "soft" || v === "mesh" || v === "themed";
   let backdropPalette: Theme | undefined;
   let background: string = validBackground(params.get("bg")) ? params.get("bg")! : !options.accountId && validBackground(readLocal("tracer.background")) ? readLocal("tracer.background")! : "none";
-  /** The terminal paints no background of its own where a window shows the canvas through it (and over the mesh). */
-  const translucentTerminal = (): boolean => background === "mesh" || background === "themed" || windowLevel > 1;
+  /**
+   * The terminal paints no background of its own where a window shows the canvas through it (and over the mesh), and in the
+   * app shell, whose cards have a fill that is not the theme's: the terminal would stand in them as a darker rectangle.
+   */
+  const translucentTerminal = (): boolean => stage.hasAttribute("data-shell") || background === "mesh" || background === "themed" || windowLevel > 1;
   /** Every terminal on the screen (they share the look), and the one that takes the keys. */
   const clients = new Set<TerminalClient>();
   let client: TerminalClient | undefined;
@@ -632,13 +643,21 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     staticEntries.forEach(indexEntry);
   };
   let contextual: PaletteEntry[] = [];
+  /** The shell opens its own resources. Keep only built-in actions that still have a live surface. */
+  const availableInShell = (entry: PaletteEntry): boolean => {
+    if (entry.open) return true;
+    const action = entry.action ?? "";
+    return action.startsWith("theme:") || action.startsWith("themes:")
+      || action.startsWith("font:") || action === "account:recovery";
+  };
   const refreshEntries = (): void => {
     for (const entry of contextual) { paletteSearchText.delete(entry); paletteOptionIds.delete(entry); }
     // Context first: a provider's rows (actions on the current window) lead the list.
     contextual = [...providers].flatMap((provider) => provider());
     contextual.forEach((entry, index) => indexEntry(entry, 1000 + index));
     entries.length = 0;
-    entries.push(...contextual, ...staticEntries);
+    const offered = [...contextual, ...staticEntries];
+    entries.push(...(stage.hasAttribute("data-shell") ? offered.filter(availableInShell) : offered));
   };
   refreshEntries();
   // Searches that add rows for what is typed (addPaletteSearch). Their rows are kept only for the query they answered.
@@ -646,6 +665,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   let extraRows: PaletteEntry[] = [];
   let searchTurn = 0;
   let visibleEntries: PaletteEntry[] = [];
+  let paletteIndex: IndexedPalette | undefined;
   let visibleOptions: HTMLButtonElement[] = [];
   let selected = 0;
   const headingByGroup = new Map<string, HTMLDivElement>();
@@ -714,6 +734,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     const turn = ++searchTurn;
     const clear = (): void => { for (const entry of extraRows) { paletteSearchText.delete(entry); paletteOptionIds.delete(entry); } extraRows = []; };
     const text = query.trim();
+    if (paletteIndex) clear();
     // Under two letters nothing is searched (a single letter matches every page); the rows of the last query go.
     if (text.length < 2 || scopedEntries || searches.size === 0) { if (text.length < 2) clear(); if (text === "") for (const search of searches) void search("").catch(() => undefined); return; }
     void Promise.all([...searches].map((search) => search(text).catch((): PaletteEntry[] => []))).then((lists) => {
@@ -721,16 +742,22 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       clear();
       extraRows = lists.flat();
       extraRows.forEach((entry, index) => indexEntry(entry, 3000 + index));
-      renderPalette(paletteInput.value, visibleEntries[selected]?.action);
+      if (!paletteIndex?.pending) renderPalette(paletteInput.value, visibleEntries[selected]?.action);
     });
   };
+  /** Queries the worker in the app shell, or the existing matcher for the canvas. */
   const renderPalette = (query = "", preserveAction?: string): void => {
+    if (paletteIndex) { paletteIndex.render(query, preserveAction); return; }
     const queryWords = paletteSearchWords(query);
     const needle = queryWords.join(" ");
     const hasQuery = queryWords.length > 0;
     const found = (scopedEntries ?? entries).filter((entry) => (hasQuery || !entry.queryOnly) && (paletteSearchMatches(paletteSearchText.get(entry)!, queryWords)));
     // A group with a row named by what was typed comes first (palette-rank.ts); nothing else is reordered.
-    visibleEntries = hasQuery ? rankByTitle(found, needle) : found;
+    paintPalette(hasQuery ? rankByTitle(found, needle) : found, hasQuery, preserveAction);
+  };
+  /** Paints matching rows with the existing shared keyboard and pointer behaviour. */
+  function paintPalette(found: readonly PaletteEntry[], hasQuery: boolean, preserveAction?: string, status?: string): void {
+    visibleEntries = [...found];
     // Rows a search added come last, so a title or heading match always lists above a match in the text; a row that is already listed is not repeated.
     if (hasQuery && !scopedEntries && extraRows.length > 0) {
       const listed = new Set(visibleEntries.map((entry) => entry.action));
@@ -816,14 +843,15 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     } else {
       paletteInput.removeAttribute("aria-activedescendant");
     }
-    if (!visibleEntries.length) {
+    if (status || !visibleEntries.length) {
       const empty = document.createElement("p");
       empty.className = "palette-empty";
-      empty.textContent = "No matching hosts, sessions or actions.";
+      empty.setAttribute("role", "status");
+      empty.textContent = status ?? "No matching hosts, sessions or actions.";
       paletteResults.append(empty);
     }
     syncFontPreview();
-  };
+  }
 
   // Desktop docks the sidebar beside the windows instead of over them, so nothing under it
   // becomes unreachable. The canvas never docks it (#114): the sidebar is another layer over the canvas, so opening
@@ -892,6 +920,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       // Fill the list while the palette is still display:none (no layout runs for it), then show it and
       // focus the field: the browser lays the palette out once, for the focus, not once per step.
       refreshEntries();
+      paletteIndex?.replace(scopedEntries ?? entries);
       selected = 0;
       paletteInput.value = "";
       searchMore("");
@@ -908,6 +937,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       scopedEntries = undefined;
       palette.hidden = true;
       scrim.hidden = true;
+      paletteIndex?.close();
       coverTopBar(false);
       paletteInput.removeAttribute("aria-activedescendant");
       searchMore("");
@@ -948,7 +978,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
   if (!options.canvas) removeShortcuts.push(...bindTerminalFont(() => client));
   removeShortcuts.push(bindShortcut("focus-resend-actions", () => { client?.focusInputResendActions(); }, (event) => !isComposingKey(event) && (client?.hasPendingInputResend() ?? false)));
   // The DOM may report "until-found"; both hidden states should open the palette.
-  removeShortcuts.push(bindShortcut("palette", () => setPalette(Boolean(palette.hidden)), (event) => !stage.hasAttribute("data-locked") || (isMacPlatform() && event.metaKey)));
+  removeShortcuts.push(bindShortcut("palette", () => setPalette(Boolean(palette.hidden)), (event) => !stage.hasAttribute("data-shell-capture") && (!stage.hasAttribute("data-locked") || (isMacPlatform() && event.metaKey))));
   // The panel's keys ("?" and ⌘/) come from the registry, so they can be rebound and reach a focused terminal. Only the canvas
   // screen has the panel, as before.
   if (options.canvas) removeShortcuts.push(bindShortcut("shortcuts", (event) => {
@@ -1027,9 +1057,10 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     renderPalette(paletteInput.value);
   });
   paletteInput.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       const delta = event.key === "ArrowDown" ? 1 : -1;
-      selectPaletteOption(selected + delta);
+      if (delta !== 1 || !paletteIndex?.advance()) selectPaletteOption(selected + delta);
       event.preventDefault();
     } else if (event.key === "Home") {
       selectPaletteOption(0);
@@ -1043,8 +1074,17 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       event.preventDefault();
     } else if (event.key === "Enter") {
       const entry = visibleEntries[selected];
-      if (entry) runAction(entry.action ?? "", "keyboard");
-      setPalette(false);
+      if (entry) {
+        if (entry.open) {
+          const placement = event.metaKey || event.ctrlKey ? "beside" : "current";
+          entry.before?.();
+          setPalette(false);
+          entry.open(placement);
+        } else {
+          runAction(entry.action ?? "", "keyboard");
+          setPalette(false);
+        }
+      } else if (!paletteIndex) setPalette(false);
       event.preventDefault();
     }
   });
@@ -1073,7 +1113,12 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     if (!(target instanceof Element)) return;
     const result = target.closest<HTMLButtonElement>(".result");
     if (!result) return;
-    if (!runAction(result.dataset.action ?? "", "pointer")) setPalette(false);
+    const entry = visibleEntries[visibleOptions.indexOf(result)];
+    if (entry?.open) {
+      entry.before?.();
+      setPalette(false);
+      entry.open("current");
+    } else if (!runAction(result.dataset.action ?? "", "pointer")) setPalette(false);
   });
   window.addEventListener("keydown", keydown, true);
   window.addEventListener("resize", resize);
@@ -1756,10 +1801,27 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       searches.add(search);
       return () => { searches.delete(search); };
     },
+    usePaletteIndex(mount) {
+      if (!palette.hidden) setPalette(false);
+      paletteIndex?.dispose();
+      const current = mount({
+        results: paletteResults, paint: paintPalette, select: selectPaletteOption,
+        hidden: () => Boolean(palette.hidden), query: () => paletteInput.value,
+        selected: () => ({ index: selected, action: visibleEntries[selected]?.action }),
+      }, (entry) => titled(entry, false).label);
+      paletteIndex = current;
+      return () => {
+        if (paletteIndex !== current) return;
+        if (!palette.hidden) setPalette(false);
+        current.dispose();
+        paletteIndex = undefined;
+      };
+    },
     refreshPalette() {
       if (palette.hidden || scopedEntries) return;
       const action = visibleEntries[selected]?.action;
       refreshEntries();
+      paletteIndex?.replace(scopedEntries ?? entries);
       renderPalette(paletteInput.value, action);
     },
     showPalette(only) { setPalette(true, only); },
@@ -1864,6 +1926,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       keyblur.classList.remove("is-away");
     },
     dispose() {
+      paletteIndex?.dispose();
       toast.dispose();
       overlayWatch.disconnect();
       cancelRecovery?.removeEventListener("click", cancelClick);

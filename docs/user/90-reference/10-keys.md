@@ -96,7 +96,7 @@ A passkey is a key pair on your device.[^webauthn] The private half never leaves
 
 A passkey does not expire, and you can have two. It stops working when you remove it, or when a recovery replaces it. Signing in needs the server, so a passkey cannot be used while the server is offline.
 
-![Maya Patel's account card, showing two passkeys, a recovery key that is set up, and four devices.](figure:account-card "Your account card counts your passkeys and says whether your recovery words are set up.")
+![The Passkeys page in Settings, showing two passkeys set up.](figure:account-card "Settings shows how many passkeys are set up.")
 
 ### Recovery words
 

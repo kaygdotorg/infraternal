@@ -95,7 +95,7 @@ test("a theme holds its background: Solid starts solid, the others a gradient; i
   expect(store.changed("tinted")).toBe(true);
 });
 
-test("every scheme gets the same nine gradients, recoloured from its own palette", () => {
+test("every scheme gets the same gradients, recoloured from its own palette", () => {
   for (const [id, theme] of Object.entries(THEMES)) {
     const list = gradientsFor(theme);
     expect(list.map((g) => g.id), id).toEqual([...GRADIENT_IDS]);

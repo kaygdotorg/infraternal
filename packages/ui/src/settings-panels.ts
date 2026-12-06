@@ -264,7 +264,7 @@ export function renderDevices(container: HTMLElement, api: DevicesApi): () => vo
       name.addEventListener("blur", commit);
       name.addEventListener("keydown", (e) => { if (e.key === "Enter") name.blur(); else if (e.key === "Escape") { name.value = d.name; name.blur(); } });
       (li.querySelector(".ui-sp-here") as HTMLElement).textContent = d.current ? "this device" : "";
-      (li.querySelector(".ui-sp-sub") as HTMLElement).textContent = `${d.type} · ${d.online ? "online" : `last seen ${d.lastSeen}`} · in ${d.view}`;
+      (li.querySelector(".ui-sp-sub") as HTMLElement).textContent = `${d.type}, ${d.online ? "online" : `last seen ${d.lastSeen}`}, in ${d.view}`;
       const actions = li.querySelector<HTMLElement>(".ui-sp-actions")!;
       const button = (label: string, icon: string, run: (b: HTMLButtonElement) => void): void => {
         const b = document.createElement("button");

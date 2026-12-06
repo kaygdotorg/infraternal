@@ -33,7 +33,8 @@ export default defineConfig({
     command: "bun run build && python3 ../../scripts/latency_proxy.py serve-tracer",
     env: {
       TRACER_TEST_PORT: String(port),
-      TRACER_DIST: "dist-figures",
+      // Keep generated CSS outside the tracer source scanned by the motion checks.
+      TRACER_DIST: "../../target/tracer-figures",
       TRACER_DATASET: "docs",
       INFRATERNAL_CLUSTERS_PREVIEW: "1",
     },
