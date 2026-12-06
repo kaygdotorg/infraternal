@@ -41,10 +41,11 @@ export function startHomeNudge(stage: HTMLElement, force: boolean, linked: boole
   const linkTimer = linked ? window.setTimeout(() => showHomeScreenGuide(stage, false), 400) : 0;
   const stopLink = (): void => { window.removeEventListener("hashchange", onHash); window.clearTimeout(linkTimer); };
   if (!nudgeDue(force)) return stopLink;
-  let timer = 0, tries = 0;
+  let timer = 0;
+  // One look after the delay. A sheet or menu that is open then means the person is busy: the nudge gives up for this visit instead of
+  // polling on a timer (battery: nothing wakes up for it, J1954).
   const attempt = (): void => {
     timer = 0;
-    if (busy() && ++tries < 3) { timer = window.setTimeout(attempt, 8000); return; }
     if (!busy()) showHomeScreenGuide(stage, true);
   };
   timer = window.setTimeout(attempt, force ? 800 : 20000);
