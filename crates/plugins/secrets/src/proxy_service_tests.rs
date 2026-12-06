@@ -921,11 +921,7 @@ async fn audit_crash_child() {
         phase.is_some(),
     );
     let Some(phase) = phase else {
-        assert!(
-            std::fs::read(directory.join("audit"))
-                .unwrap()
-                .ends_with(b"\n")
-        );
+        assert!(audit_data(&directory.join("audit")).ends_with(b"\n"));
         assert!(!proxy.recent_uses().unwrap().is_empty());
         return;
     };
@@ -1424,11 +1420,7 @@ async fn audit_list_shares_the_lock_without_repairing_the_tail() {
     let rows = listed.unwrap().unwrap().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].result, UseResult::Started);
-    assert!(
-        std::fs::read(&audit.path)
-            .unwrap()
-            .ends_with(b"partial row")
-    );
+    assert!(audit_data(&audit.path).ends_with(b"partial row"));
 
     let link = directory.path().join("symlink");
     std::os::unix::fs::symlink(&audit.path, &link).unwrap();
@@ -1538,4 +1530,12 @@ fn audit_kill9_mid_write_keeps_every_acknowledged_row() {
         assert_eq!(read_all_audit_rows(&path).last().unwrap().account_name, "reopen");
     }
     assert_eq!(kills, 8);
+}
+
+/// The audit file bytes up to the end of data, without the zero padding.
+fn audit_data(path: &std::path::Path) -> Vec<u8> {
+    let mut data = std::fs::read(path).unwrap();
+    let end = Audit::data_end(&File::open(path).unwrap()).unwrap();
+    data.truncate(usize::try_from(end).unwrap());
+    data
 }
