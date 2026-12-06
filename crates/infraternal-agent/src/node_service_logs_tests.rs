@@ -128,13 +128,11 @@ async fn logs_delivery_refuses_oversize_unknown_action_and_invalid_snapshots() {
         expect_delivery_refused(&mut producer, action, &input, reason).await;
     }
     let store = fixture.logs.store().await.unwrap();
-    assert!(
-        store
-            .search(source, "failed", i64::try_from(captured).unwrap())
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let stored = store
+        .search(source, "failed", i64::try_from(captured).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(stored, [] as [infraternal_plugin_logs::Group; 0]);
     let mut producer = fixture.admit_logs(&permission).await.unwrap();
     producer
         .send(&Frame::Call {
