@@ -1,0 +1,20 @@
+# D260 recent summaries live in their own SQLite store on the logs node.
+[package]
+name = "infraternal-plugin-logs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+infraternal-db = { version = "0.1.0", path = "../../infraternal-db" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

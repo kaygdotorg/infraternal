@@ -11,7 +11,10 @@ mod macos_uninstall;
 /// asynchronous operations never hold this lock while waiting on native I/O.
 pub type SharedRegistry = std::sync::Arc<std::sync::Mutex<PluginRegistry>>;
 
+/// Components available to the configured node runtime.
 const DESCRIPTORS: &[&PluginDescriptor] = &[
+    #[cfg(all(feature = "logs", feature = "remote", target_os = "linux"))]
+    &crate::node_logs_source::DESCRIPTOR,
     #[cfg(feature = "plugin-host-facts")]
     &infraternal_plugin_host_facts::DESCRIPTOR,
     #[cfg(feature = "proxy")]
@@ -145,6 +148,8 @@ pub(crate) fn registry_at_with_mesh_state(
         all(feature = "desktop", target_os = "macos")
     )))]
     let registry = PluginRegistry::default();
+    #[cfg(all(feature = "logs", feature = "remote", target_os = "linux"))]
+    registry.register(Box::new(crate::node_logs_source::Source::new(state)))?;
     #[cfg(feature = "plugin-host-facts")]
     {
         use infraternal_plugin_host_facts::AgentMode;

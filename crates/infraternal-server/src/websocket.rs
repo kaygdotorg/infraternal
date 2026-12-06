@@ -189,6 +189,9 @@ pub(crate) struct WebSocketState {
     pool: SqlitePool,
     pub(crate) plugins: PluginRuntime,
     agent: EmbeddedAgent,
+    /// The role and collection worker live as long as the initialized service.
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    pub(crate) logs_role: Option<Arc<crate::logs_role::Role>>,
     plugin_descriptors: &'static [&'static PluginDescriptor],
     #[cfg(feature = "remote")]
     remote_hosts: crate::remote_runtime::RemoteHosts,
@@ -375,6 +378,8 @@ impl WebSocketState {
             plugins,
             agent,
             plugin_descriptors: &[],
+            #[cfg(all(feature = "remote", feature = "mesh"))]
+            logs_role: None,
             #[cfg(feature = "remote")]
             remote_hosts: hosts,
             #[cfg(all(test, feature = "remote"))]
@@ -431,6 +436,13 @@ impl WebSocketState {
             token: token.to_owned(),
         });
         SocketPlugins::new(self.plugins.clone(), host)
+    }
+
+    /// Retain the deployed logs role for authenticated queries.
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    pub(crate) fn with_logs_role(mut self, role: Option<Arc<crate::logs_role::Role>>) -> Self {
+        self.logs_role = role;
+        self
     }
 
     /// Use only descriptors compiled into the matching infraternal agent binary.
@@ -4198,8 +4210,38 @@ async fn owns_remote_host(
     user: &str,
     host: uuid::Uuid,
 ) -> Result<bool, ()> {
-    sqlx::query_scalar("SELECT login_restore_pending FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL AND mode IN ('rootless','rootful')")
-        .bind(host.as_bytes().as_slice()).bind(user).fetch_optional(&state.pool).await.map_err(|_|())?.ok_or(())
+    remote_host_restore_pending(&state.pool, user, host)
+        .await
+        .map_err(|_| ())?
+        .ok_or(())
+}
+
+/// Apply the same own-machine check to actions without a browser socket.
+#[cfg(feature = "remote")]
+pub(crate) async fn remote_host_belongs_to<'e>(
+    db: impl sqlx::SqliteExecutor<'e>,
+    user: &str,
+    host: uuid::Uuid,
+) -> Result<bool, sqlx::Error> {
+    Ok(remote_host_restore_pending(db, user, host).await?.is_some())
+}
+
+/// Find an owned machine and report whether its login authority still needs repair.
+#[cfg(feature = "remote")]
+async fn remote_host_restore_pending<'e>(
+    db: impl sqlx::SqliteExecutor<'e>,
+    user: &str,
+    host: uuid::Uuid,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT h.login_restore_pending FROM remote_hosts AS h JOIN users AS u ON h.owner_id=u.id
+         WHERE h.id=? AND h.owner_id=? AND h.revoked_at IS NULL AND u.removed_at IS NULL
+           AND h.mode IN ('rootless','rootful')",
+    )
+    .bind(host.as_bytes().as_slice())
+    .bind(user)
+    .fetch_optional(db)
+    .await
 }
 
 /// The session's host for this account: `None` when the account has no such session,

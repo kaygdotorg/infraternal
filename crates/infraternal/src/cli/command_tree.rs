@@ -901,10 +901,10 @@ mod tests {
         );
     }
 
-    /// Resolve the actual packaging recipe independently of this test binary's
-    /// features: an accidental role dependency must not silently disable its test.
+    /// Resolve the terminal-only node feature set independently of the test
+    /// binary's features. SQLite belongs to the optional mesh-enabled logs role.
     #[test]
-    fn packaged_node_dependency_closure_omits_server_storage_and_release() {
+    fn terminal_only_node_dependency_closure_omits_storage_and_release() {
         let output = std::process::Command::new("cargo")
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args([
@@ -942,7 +942,7 @@ mod tests {
             let prefix = format!("{forbidden} ");
             assert!(
                 !dependencies.lines().any(|line| line.starts_with(&prefix)),
-                "packaged node retains forbidden dependency {forbidden}"
+                "terminal-only node retains forbidden dependency {forbidden}"
             );
         }
     }

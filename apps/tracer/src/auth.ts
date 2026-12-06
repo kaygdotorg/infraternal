@@ -153,6 +153,7 @@ export const DEVICE_APPROVAL_SCOPES = new Set([
   "mesh:write",
   "secrets:proxy",
   "security:admin-window",
+  "logs:read",
 ]);
 
 /**

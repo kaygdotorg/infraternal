@@ -53,6 +53,21 @@ mod native_dispatch;
 /// Host network-change watcher (Linux netlink and macOS routing socket) (#580).
 #[cfg(feature = "remote")]
 mod network_watch;
+/// Recent logs over the common authenticated node service (D260, D416).
+#[cfg(all(feature = "logs", feature = "remote", target_os = "linux"))]
+mod node_logs;
+/// Source-redacted log capture and direct delivery (D260, D416).
+#[cfg(all(feature = "logs", feature = "remote", target_os = "linux"))]
+mod node_logs_source;
+/// The listener where clients and nodes reach this node's services directly (#580).
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub mod node_service;
+/// Ended sign-ins and resumable permissions of the node listener (#580, provisional).
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub mod node_sign_ins;
+/// The terminal service behind the node listener (#580).
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub mod node_terminals;
 pub mod plugin_control;
 pub mod plugins;
 /// The rootless infraternal agent's control actions for its own root upgrade (D376).
@@ -68,15 +83,6 @@ pub mod privilege_relay_host;
 #[cfg(all(feature = "remote", target_os = "linux"))]
 pub mod privilege_take_over;
 // Shim census exists only on the local terminal platform; portable control has no PTYs.
-/// The listener where clients and nodes reach this node's services directly (#580).
-#[cfg(all(feature = "remote", target_os = "linux"))]
-pub mod node_service;
-/// Ended sign-ins and resumable permissions of the node listener (#580, provisional).
-#[cfg(all(feature = "remote", target_os = "linux"))]
-pub mod node_sign_ins;
-/// The terminal service behind the node listener (#580).
-#[cfg(all(feature = "remote", target_os = "linux"))]
-pub mod node_terminals;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process_exits;
 pub mod relay;

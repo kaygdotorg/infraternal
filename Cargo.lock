@@ -2336,6 +2336,7 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-plugin-desktop",
  "infraternal-plugin-host-facts",
+ "infraternal-plugin-logs",
  "infraternal-plugin-mesh",
  "infraternal-plugin-proxy",
  "infraternal-plugin-remote",
@@ -2569,6 +2570,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sysctl",
+]
+
+[[package]]
+name = "infraternal-plugin-logs"
+version = "0.1.0"
+dependencies = [
+ "infraternal-db",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2816,6 +2830,7 @@ dependencies = [
  "infraternal-plugin-api",
  "infraternal-plugin-canvas",
  "infraternal-plugin-desktop",
+ "infraternal-plugin-logs",
  "infraternal-plugin-mesh",
  "infraternal-plugin-relay",
  "infraternal-plugin-release",
