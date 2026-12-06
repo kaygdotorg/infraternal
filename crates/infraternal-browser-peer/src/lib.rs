@@ -47,7 +47,6 @@ use bytes::BytesMut;
 use gotatun::{
     noise::{PresharedKey, Tunn, TunnResult, index_table::IndexTable, rate_limiter::RateLimiter},
     packet::{Packet, WgKind},
-    tun::MtuWatcher,
     x25519::{PublicKey, StaticSecret},
 };
 use thiserror::Error;
@@ -131,10 +130,17 @@ pub struct LocalKey {
 
 impl LocalKey {
     /// Generate a fresh X25519 key pair from the platform's cryptographic random source.
+    ///
+    /// # Panics
+    /// Panics if the platform has no random source (no Web Crypto in a browser, no OS source
+    /// natively). Generating a key without one would be unsafe; the earlier `OsRng` path panicked
+    /// the same way.
     #[must_use]
     pub fn generate_native() -> Self {
+        let mut seed = zeroize::Zeroizing::new([0_u8; 32]);
+        getrandom::fill(seed.as_mut_slice()).expect("the platform random source must work");
         Self {
-            secret: StaticSecret::random_from_rng(rand_core::OsRng),
+            secret: StaticSecret::from(*seed),
         }
     }
 
@@ -181,7 +187,6 @@ impl LocalKey {
         );
         Ok(BrowserPeer {
             tunnel,
-            mtu: MtuWatcher::new(TUNNEL_MTU),
             local_ip,
             remote_ip,
             next_send_seq: 0,
@@ -351,7 +356,6 @@ pub mod wasm {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct BrowserPeer {
     tunnel: Tunn,
-    mtu: MtuWatcher,
     local_ip: [u8; 4],
     remote_ip: [u8; 4],
     next_send_seq: u32,
@@ -413,10 +417,7 @@ impl BrowserPeer {
             self.next_send_seq = self.next_send_seq.wrapping_add(1);
             let ipv4 = build_ipv4_udp_segment(self.local_ip, self.remote_ip, flags, seq, chunk)?;
             let packet = Packet::from_bytes(BytesMut::from(ipv4.as_slice()));
-            if let Some(wg) = self
-                .tunnel
-                .handle_outgoing_packet(packet, Some(&mut self.mtu))
-            {
+            if let Some(wg) = self.tunnel.handle_outgoing_packet(packet, || TUNNEL_MTU) {
                 out.push(wire_bytes(wg));
             }
         }
@@ -441,7 +442,7 @@ impl BrowserPeer {
             TunnResult::WriteToNetwork(wg) => {
                 events.push(PeerEvent::SendToRelay(wire_bytes(wg)));
                 // Drain any packets queued behind the handshake completion.
-                for queued in self.tunnel.get_queued_packets(&mut self.mtu) {
+                for queued in self.tunnel.get_queued_packets(|| TUNNEL_MTU) {
                     events.push(PeerEvent::SendToRelay(wire_bytes(queued)));
                 }
             }
