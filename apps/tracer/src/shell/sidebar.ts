@@ -10,7 +10,7 @@
  * sidebar, with the current one open (owner, 2026-12-06: "why did the sidebar layout completely change on mobile?").
  */
 import { branchedMenu, branchRowId, type BranchSection, type BranchedMenu } from "../../../../packages/ui/src/branched";
-import { attachEdge } from "../../../../packages/ui/src/edge";
+import { attachEdge, type Edge } from "../../../../packages/ui/src/edge";
 import { ICONS } from "../../../../packages/ui/src/icons";
 import { attachRowMenu, type RowAction } from "../../../../packages/ui/src/row-menu";
 import { createSidebarFoot } from "../../../../packages/ui/src/sidebar-foot";
@@ -198,10 +198,21 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
 
   // Rows pass under the wordmark and over the Inbox and the foot through the shared edge, in whichever box scrolls.
   const run = (): number => token("--sh-edge-run-side");
-  const edges = [blocks, scroller, own.block, app.block].flatMap((box) => (["top", "bottom"] as const).map((side) => {
+  const edgesOf = (boxes: HTMLElement[]): Edge[] => boxes.flatMap((box) => (["top", "bottom"] as const).map((side) => {
     const length = (): number => side === "bottom" ? run() * 1.5 : run();
     return attachEdge(box, { side, size: length, run: length });
   }));
+  const edges = edgesOf([blocks, own.block, app.block]);
+  /**
+   * The shared scroller's edges exist only while it is a box of its own (a phone, a short window): a tall sidebar lays it out as
+   * `display: contents`, which has no box for an edge to follow and would draw one at the wrong size.
+   */
+  let scrollEdges: Edge[] = [];
+  const syncScrollEdges = (): void => {
+    const wanted = root.hasAttribute("data-one-scroll");
+    if (wanted && !scrollEdges.length) scrollEdges = edgesOf([scroller]);
+    else if (!wanted && scrollEdges.length) { for (const edge of scrollEdges) edge.dispose(); scrollEdges = []; }
+  };
 
   let active = "";
   /** Whether a row is on screen: not inside a folded section, and laid out. The layout read is the expensive part, so ask it last. */
@@ -254,6 +265,7 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
     shown = navigation;
     active = navigation.active;
     root.toggleAttribute("data-one-scroll", options.phone() || short.matches);
+    syncScrollEdges();
     title.textContent = navigation.title;
     draw(own, navigation.workspaces ? [navigation.workspaces] : [], "Workspaces");
     draw(app, navigation.sections, "Sections");
@@ -380,7 +392,7 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
       rowMenu.dispose();
       own.menu?.dispose();
       app.menu?.dispose();
-      for (const edge of edges) edge.dispose();
+      for (const edge of [...edges, ...scrollEdges]) edge.dispose();
       split.dispose();
       foot.dispose();
     },
