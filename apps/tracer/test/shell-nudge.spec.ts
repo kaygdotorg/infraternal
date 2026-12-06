@@ -40,7 +40,7 @@ test("nudge: the sheet shows three steps, Don't show again ends it for good, and
 });
 
 test("nudge: the Home Screen app never gets it, even when asked", async ({ browser }) => {
-  const page = await open(browser, 393, 852, "&nudge=1", "", (p) => p.addInitScript(() => Object.defineProperty(navigator, "standalone", { value: true })));
+  const page = await open(browser, 393, 852, "&nudge=1", "", async (p) => { await p.addInitScript(() => Object.defineProperty(navigator, "standalone", { value: true })); });
   // sleep: the nudge waits 0.8 s when it is asked for, after the shell is idle; this is longer
   await page.waitForTimeout(3500);
   await expect(page.locator(".ui-a2hs")).toHaveCount(0);
@@ -63,11 +63,11 @@ test("nudge: Settings → This device shows the same guide on demand, with Done 
 });
 
 test("nudge: the sheet's buttons have no band behind them, and step 1 opens the system share sheet with this page's address", async ({ browser }) => {
-  const page = await open(browser, 393, 852, "&nudge=1", "", (p) => p.addInitScript(() => {
+  const page = await open(browser, 393, 852, "&nudge=1", "", async (p) => { await p.addInitScript(() => {
     const shared: unknown[] = [];
     (window as unknown as { __shared: unknown[] }).__shared = shared;
     Object.defineProperty(navigator, "share", { value: (data: unknown) => { shared.push(data); return Promise.resolve(); }, configurable: true });
-  }));
+  }); });
   await page.waitForSelector(".ui-a2hs", { timeout: 10_000 });
   const band = await page.evaluate((src) => {
     const alpha = new Function(`return ${src}`)() as (colour: string) => number;

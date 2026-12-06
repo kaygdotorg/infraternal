@@ -58,8 +58,10 @@ for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900
 test("the page heading is gone before 45% of its travel and the content keeps full opacity [o1206d]", async ({ browser }) => {
   const page = await phone(browser);
   await open(page, 393, 852, "#/settings/themes");
+  // The page writes the heading's travel on its first scroll (frame.ts), so move it a little first.
+  await page.evaluate(async () => { [...document.querySelectorAll<HTMLElement>(".sh-root .sh-body > .sh-content")].find((el) => el.getClientRects().length)!.scrollTo({ top: 2, behavior: "instant" }); await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))); });
   const travel = await page.evaluate(() => Number.parseFloat(getComputedStyle([...document.querySelectorAll<HTMLElement>(".sh-root .sh-body > .sh-content")].find((el) => el.getClientRects().length)!).getPropertyValue("--sh-travel")) || 0);
-  test.skip(travel === 0, "this page has no heading to hand off");
+  expect(travel, "the page wrote the heading's travel").toBeGreaterThan(0);
   const at = async (y: number): Promise<{ h1: number; content: number }> => page.evaluate(async (to) => {
     const body = [...document.querySelectorAll<HTMLElement>(".sh-root .sh-body")].find((el) => el.getClientRects().length)!;
     const scroller = body.querySelector<HTMLElement>(":scope > .sh-content")!;
