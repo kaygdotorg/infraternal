@@ -139,6 +139,7 @@ const familyBudgets: Record<string, { critical?: number; total: number }> = {
   "inconsolata": { total: 26 * KB },
   "0xproto": { total: 50 * KB },
   "lilex": { total: 70 * KB },
+  "paper-mono": { total: 24 * KB },
   "monaspace-argon": { total: 91 * KB },
   "monaspace-xenon": { total: 94 * KB },
   "monaspace-radon": { total: 138 * KB },

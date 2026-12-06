@@ -333,7 +333,7 @@ async fn serve_inner(
     configure_logging(false);
     #[cfg(feature = "remote")]
     crate::ca_memory::initialize_private_key_memory()?;
-    let (app, setup_token, _listeners, warmup, auth) = build_router_core(
+    let (app, _listeners, warmup, auth) = build_router_core(
         config.clone(),
         None,
         enrollment,
@@ -343,9 +343,7 @@ async fn serve_inner(
         catalog,
     )
     .await?;
-    if let Some(token) = setup_token {
-        start_setup_token_socket(&config.data_dir, token)?;
-    }
+    let setup_socket = start_setup_token_socket(&config.data_dir, &auth).await?;
     tracing::info!(
         listen = %config.listen,
         public_origin = %config.public_origin,
@@ -409,6 +407,11 @@ async fn serve_inner(
         result = server => result,
         signal = shutdown_signal() => signal.map_err(ServerError::Listener),
     };
+    if let Some(listener) = setup_socket {
+        listener.abort();
+        let _ = listener.await;
+        remove_setup_token_socket_or_warn(&config.data_dir, "server stop");
+    }
     auth.checkpoint_recovery_clock()
         .await
         .map_err(ServerError::Auth)?;
@@ -464,34 +467,29 @@ fn warm_payloads(warmup: Option<PayloadWarmup>) {
     let _ = warmup;
 }
 
+/// Build an injected test server and request a setup token for its enrollment fixture.
 #[cfg(test)]
 pub(crate) async fn router_with_agent(
     config: ServerConfig,
     agent: EmbeddedAgent,
 ) -> Result<(Router, String), ServerError> {
-    let (router, setup_token) = build_router(config, Some(agent)).await?;
-    setup_token
-        .map(|token| (router, token))
-        .ok_or(ServerError::InvalidConfiguration)
+    let (router, auth) = build_router(config, Some(agent)).await?;
+    let token = auth
+        .issue_setup_token(unix_seconds()?)
+        .await
+        .map_err(ServerError::Auth)?;
+    Ok((router, token.to_string()))
 }
 
+/// Build an injected test server with the same boot state as the live server.
 #[cfg(test)]
 async fn build_router(
     config: ServerConfig,
     supplied_agent: Option<EmbeddedAgent>,
-) -> Result<(Router, Option<String>), ServerError> {
-    build_router_with_enrollment(config, supplied_agent, None).await
-}
-
-#[cfg(test)]
-async fn build_router_with_enrollment(
-    config: ServerConfig,
-    supplied_agent: Option<EmbeddedAgent>,
-    enrollment: Option<EnrollmentService>,
-) -> Result<(Router, Option<String>), ServerError> {
-    let (app, setup, _, _, _) =
-        build_router_core(config, supplied_agent, enrollment, None, None, None, None).await?;
-    Ok((app, setup))
+) -> Result<(Router, Auth), ServerError> {
+    let (app, _, _, auth) =
+        build_router_core(config, supplied_agent, None, None, None, None, None).await?;
+    Ok((app, auth))
 }
 
 /// Assemble configured CA authority before any listener starts; unsafe copy
@@ -547,7 +545,6 @@ async fn remote_router(
     let mut enrollment_store = crate::enrollment::EnrollmentStore::new(pool.clone());
     enrollment_store.2 = hosts.5.clone();
     enrollment_store.set_auth(auth.clone());
-    enrollment_store.3 = auth.access_reports_events.clone();
     // No provisioning batch survives a process restart. Consume its durable
     // retirement intent before any listener can admit the abandoned identity.
     enrollment_store
@@ -586,7 +583,7 @@ async fn remote_router(
                         source: administration.memory_source(),
                         directory,
                         name,
-                        relay: None,
+                        kind: crate::server_leaf::Kind::LegB,
                     })
             });
         let identity = remote
@@ -604,6 +601,12 @@ async fn remote_router(
         .await
         .map_err(ServerError::Listener)?;
         if let Some(rotation) = rotation {
+            if let Some(task) = hosts
+                .grant_keys()
+                .rotation_task(rotation.clone(), remote.roots.clone())
+            {
+                listeners.keep_task(task);
+            }
             listeners.rotate_server_leaf(rotation, identity.certificate);
         }
         // The server's node serves the relay role when asked to (D402 Q4); the task lives
@@ -673,16 +676,17 @@ async fn remote_router(
     ))
 }
 
+/// Build an injected test server with custom key custody and no issued setup token.
 #[cfg(all(test, feature = "ssh"))]
 async fn build_router_with_key_setup(
     config: ServerConfig,
     supplied_agent: Option<EmbeddedAgent>,
     factory: Option<BootstrapFactory>,
     key_setup: Option<KeyInitialization>,
-) -> Result<(Router, Option<String>), ServerError> {
-    let (app, setup, _, _, _) =
+) -> Result<(Router, Auth), ServerError> {
+    let (app, _, _, auth) =
         build_router_core(config, supplied_agent, None, None, factory, key_setup, None).await?;
-    Ok((app, setup))
+    Ok((app, auth))
 }
 
 /// Keep startup ordering visible: persisted switches load before node workers
@@ -695,16 +699,7 @@ async fn build_router_core(
     factory: Option<BootstrapFactory>,
     key_setup: Option<KeyInitialization>,
     catalog: Option<&'static [&'static PluginDescriptor]>,
-) -> Result<
-    (
-        Router,
-        Option<String>,
-        Option<RemoteListeners>,
-        Option<PayloadWarmup>,
-        Auth,
-    ),
-    ServerError,
-> {
+) -> Result<(Router, Option<RemoteListeners>, Option<PayloadWarmup>, Auth), ServerError> {
     #[cfg(not(feature = "remote"))]
     let _ = (enrollment, remote);
     #[cfg(not(feature = "ssh"))]
@@ -728,34 +723,27 @@ async fn build_router_core(
     let rp_id = origin.host_str().ok_or(ServerError::InvalidConfiguration)?;
     let system_service =
         std::env::var_os("INFRATERNAL_SERVER_SERVICE_SCOPE").is_some_and(|scope| scope == "system");
+    // A relative socket path still binds at the configured location. Use its
+    // absolute directory in the command so the caller can run it from anywhere.
+    let setup_data_dir =
+        std::path::absolute(&config.data_dir).map_err(|_| ServerError::InvalidConfiguration)?;
     let auth = Auth::new(pool.clone(), rp_id, &config.public_origin)
         .await
         .map_err(ServerError::Auth)?
-        .with_system_service(system_service);
+        .with_setup_location(system_service, setup_data_dir.to_str());
+    #[cfg(feature = "remote")]
+    let auth = auth
+        .with_join_keeper(config.data_dir.join("roster-keeper"))
+        .await;
     #[cfg(not(feature = "remote"))]
     let ca_api = Router::new();
     let now = unix_seconds()?;
     websocket::recover_connections(&pool, now)
         .await
         .map_err(ServerError::Storage)?;
-    let mut setup_token = None;
-    auth.bootstrap(now, |banner| {
-        setup_token = banner.lines().nth(1).map(str::to_owned);
-    })
-    .await
-    .map_err(ServerError::Auth)?;
-
-    if setup_token.is_some() {
-        let mut setup_consumed = auth.subscribe_setup_consumed();
-        let data_dir = config.data_dir.clone();
-        tokio::spawn(async move {
-            if setup_consumed.changed().await.is_ok() {
-                remove_setup_token_socket_or_warn(&data_dir, "owner enrollment");
-            }
-        });
-    } else {
-        remove_setup_token_socket_or_warn(&config.data_dir, "owner already exists at startup");
-    }
+    auth.reset_setup_on_start()
+        .await
+        .map_err(ServerError::Auth)?;
 
     // An injected actor's caller owns node-worker startup. Production starts
     // the process and binds admitted node workers after persisted switches load.
@@ -1017,20 +1005,22 @@ async fn build_router_core(
     let admission = SourceAdmission::new(auth.clone(), config.behind_proxy, config.trusted_proxies);
     Ok((
         app.layer(from_fn_with_state(admission, source_admission)),
-        setup_token,
         listeners,
         warmup,
         auth,
     ))
 }
 
-// Keep the one-time capability in memory. Only a same-user CLI request over this
-// private socket may retrieve it; systemd output and application logs never contain it.
-fn start_setup_token_socket(data_dir: &Path, token: String) -> Result<(), ServerError> {
-    unlink_setup_token_socket(data_dir).map_err(|error| {
-        tracing::warn!("could not safely replace setup-token socket");
-        ServerError::SetupTokenSocket(error)
-    })?;
+/// Listen for private setup requests only until the first owner commits enrollment.
+async fn start_setup_token_socket(
+    data_dir: &Path,
+    auth: &Auth,
+) -> Result<Option<tokio::task::JoinHandle<()>>, ServerError> {
+    if !auth.setup_required().await.map_err(ServerError::Auth)? {
+        remove_setup_token_socket_or_warn(data_dir, "owner already exists at startup");
+        return Ok(None);
+    }
+    unlink_setup_token_socket(data_dir).map_err(ServerError::SetupTokenSocket)?;
     let path = data_dir.join("setup-token.sock");
     let listener = UnixListener::bind(&path).map_err(ServerError::SetupTokenSocket)?;
     if let Err(error) = set_private_file(&path) {
@@ -1038,34 +1028,60 @@ fn start_setup_token_socket(data_dir: &Path, token: String) -> Result<(), Server
         return Err(ServerError::SetupTokenSocket(error));
     }
     let clients = Arc::new(Semaphore::new(4));
-    tokio::spawn(async move {
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let data_dir = data_dir.to_owned();
+    let mut setup_consumed = auth.subscribe_setup_consumed();
+    let auth = auth.clone();
+    Ok(Some(tokio::spawn(async move {
         loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                return;
-            };
-            let Ok(permit) = clients.clone().try_acquire_owned() else {
-                continue;
-            };
-            let token = token.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let mut request = [0; 4];
-                let valid =
-                    tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut request))
-                        .await
-                        .is_ok_and(|result| result.is_ok())
-                        && request == *b"GET\n";
-                if valid {
-                    let mut response = token.into_bytes();
-                    response.push(b'\n');
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(2), socket.write_all(&response))
-                            .await;
+            tokio::select! {
+                biased;
+                _ = setup_consumed.changed() => {
+                    remove_setup_token_socket_or_warn(&data_dir, "owner enrollment");
+                    return;
                 }
-            });
+                accepted = listener.accept() => {
+                    let Ok((socket, _)) = accepted else {
+                        return;
+                    };
+                    if !socket.peer_cred().is_ok_and(|peer| peer.uid() == uid || peer.uid() == 0) {
+                        continue;
+                    }
+                    let Ok(permit) = clients.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let auth = auth.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        reply_with_setup_token(socket, &auth).await;
+                    });
+                }
+            }
         }
-    });
-    Ok(())
+    })))
+}
+
+/// Mint only after the local client asks, and keep plaintext only for this reply.
+async fn reply_with_setup_token(mut socket: tokio::net::UnixStream, auth: &Auth) {
+    let mut request = [0; 4];
+    let valid = tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut request))
+        .await
+        .is_ok_and(|result| result.is_ok())
+        && request == *b"GET\n";
+    if !valid {
+        return;
+    }
+    let Ok(now) = unix_seconds() else {
+        return;
+    };
+    let Ok(token) = auth.issue_setup_token(now).await else {
+        return;
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        socket.write_all(token.as_bytes()).await?;
+        socket.write_all(b"\n").await
+    })
+    .await;
 }
 
 /// Unlink only the fixed setup-token socket name when lstat identifies a socket.
@@ -1261,9 +1277,18 @@ struct SourceAdmission {
     auth: Auth,
     behind_proxy: bool,
     trusted_proxies: Vec<ProxyNetwork>,
-    buckets: Arc<Mutex<HashMap<(IpAddr, bool), SourceBucket>>>,
+    buckets: Arc<Mutex<HashMap<(IpAddr, AuthSourceLane), SourceBucket>>>,
     sessions: Arc<Mutex<HashMap<(String, BrowserSessionLane), SourceBucket>>>,
     session_reads: Arc<SessionReadLimiter>,
+}
+
+/// Keep extension traffic separate from login and device ceremonies at the same address.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum AuthSourceLane {
+    Browser,
+    Device,
+    ExtensionBrowser,
+    ExtensionRedeem,
 }
 
 /// Total concurrent indexed session-admission reads across all callers.
@@ -1386,6 +1411,8 @@ enum BrowserSessionLane {
     Browser,
     /// Read or approve a pending device request.
     Approval,
+    /// Browser extension profile actions under a verified web session.
+    ExtensionProfile,
 }
 
 impl SourceAdmission {
@@ -1413,12 +1440,16 @@ async fn source_admission(
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    let path = request.uri().path();
+    let profile = auth::extension_profile_route(path);
+    let auth_route = path.starts_with("/auth/") && path != "/auth/logout";
+    let device_route = matches!(path, "/auth/device-start" | "/auth/device-redeem");
     let Some(peer) = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|address| address.0.ip())
     else {
-        if request.uri().path().starts_with("/auth/") && request.uri().path() != "/auth/logout" {
+        if auth_route || profile.is_some() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "request address unavailable",
@@ -1446,19 +1477,32 @@ async fn source_admission(
         peer
     };
     request.extensions_mut().insert(ClientAddress(source));
-    let path = request.uri().path();
     // Resolve trusted client metadata once for every plugin, before auth's own
     // request-rate policy. Plugin-specific admission remains in its router.
-    if !path.starts_with("/auth/") || path == "/auth/logout" {
+    if !auth_route && profile.is_none() {
         return next.run(request).await;
     }
-    let device = matches!(
-        path.trim_start_matches("/auth/"),
-        "device-start" | "device-redeem"
-    );
+    let source_lane = match profile {
+        Some(auth::ExtensionProfileRoute::Browser) => AuthSourceLane::ExtensionBrowser,
+        Some(auth::ExtensionProfileRoute::Redeem) => AuthSourceLane::ExtensionRedeem,
+        None if device_route => AuthSourceLane::Device,
+        None => AuthSourceLane::Browser,
+    };
+    if source_lane == AuthSourceLane::ExtensionRedeem {
+        // The proof route stays cookie-free even through the API cookie refresh layer.
+        request.headers_mut().remove(header::COOKIE);
+    }
     let Ok(now) = admission_time(&policy.auth) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    #[cfg(feature = "remote")]
+    if request.uri().path() == "/auth/machine-join" {
+        return match policy.auth.admit_join_source(source, now).await {
+            Ok(()) => next.run(request).await,
+            Err(refusal) => refusal.into_response(),
+        };
+    }
+    let mut unverified_profile = false;
     if let Some((token, lane)) = browser_admission_token(&policy.auth, &request) {
         // Cookie syntax grants no capacity. Bound concurrent indexed reads
         // per source, per enclosing network, and globally so unauthenticated
@@ -1475,6 +1519,7 @@ async fn source_admission(
                     match lane {
                         BrowserSessionLane::Browser => BROWSER_SESSION_PER_MINUTE,
                         BrowserSessionLane::Approval => BROWSER_APPROVAL_PER_MINUTE,
+                        BrowserSessionLane::ExtensionProfile => EXTENSION_PROFILE_PER_MINUTE,
                     },
                 ) {
                     return response.into_response();
@@ -1484,22 +1529,30 @@ async fn source_admission(
                     .insert(auth::AdmittedBrowserSession);
                 return next.run(request).await;
             }
-            Ok(None) => {}
+            Ok(None) => unverified_profile = lane == BrowserSessionLane::ExtensionProfile,
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
     // An IPv6 caller rotating hosts inside one /64 shares one public budget.
-    // Device-code requests use a separate budget because polling has its own capability.
+    // Device-code and extension proof requests each have their own capability and budget.
     let mut buckets = policy.buckets.lock().await;
     if let Err(response) = admit_temporal_request(
         &mut buckets,
-        (device_source(source), device),
+        (device_source(source), source_lane),
         now,
-        if device { 10 } else { 30 },
+        match source_lane {
+            AuthSourceLane::Device | AuthSourceLane::ExtensionRedeem => 10,
+            AuthSourceLane::Browser | AuthSourceLane::ExtensionBrowser => 30,
+        },
     ) {
         return response.into_response();
     }
     drop(buckets);
+    // An unverified profile cookie has spent its source budget. Avoid a
+    // second lookup outside the indexed session-admission permit.
+    if unverified_profile {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     next.run(request).await
 }
 
@@ -1524,6 +1577,9 @@ const BROWSER_SESSION_PER_MINUTE: u8 = 240;
 
 /// Capacity for twenty complete inspect/start/finish sequences per browser session.
 const BROWSER_APPROVAL_PER_MINUTE: u8 = 60;
+
+/// Give profile controls headroom without consuming device approval capacity.
+const EXTENSION_PROFILE_PER_MINUTE: u8 = 60;
 
 /// Select the cookie only for same-origin browser requests whose capacity belongs to
 /// a signed-in session. Public setup, login, recovery and device-code ceremonies
@@ -1571,8 +1627,17 @@ fn browser_admission_token<'a>(
         | "/auth/security-settings-update"
         | "/auth/api-list"
         | "/auth/api-revoke"
+        | "/auth/api-join-review"
+        | "/auth/api-join-create"
+        | "/auth/api-join-revoke"
+        | "/auth/api-join-inbox"
+        | "/auth/api-join-dismiss"
+        | "/auth/api-join-removal-dismiss"
         // The signed-in page polls this while it is visible (#580).
         | "/auth/device-waiting" => BrowserSessionLane::Browser,
+        path if auth::extension_profile_route(path) == Some(auth::ExtensionProfileRoute::Browser) => {
+            BrowserSessionLane::ExtensionProfile
+        }
         _ => return None,
     };
     auth::cookies::session(request.headers()).map(|cookie| (cookie.token, lane))
@@ -1582,7 +1647,9 @@ fn browser_admission_token<'a>(
 #[cfg(test)]
 pub(crate) fn test_auth_admission_router(auth: Auth) -> Router {
     let admission = SourceAdmission::new(auth.clone(), false, Vec::new());
-    auth::router(auth).layer(from_fn_with_state(admission, source_admission))
+    auth::router(auth.clone())
+        .layer(from_fn_with_state(auth, auth::refresh_api_cookie))
+        .layer(from_fn_with_state(admission, source_admission))
 }
 
 /// The network an auth caller is accounted to: the IPv4 address,
@@ -1755,8 +1822,7 @@ mod tests {
 
     use super::{
         LISTENER_BIND_RETRY_WINDOW, ProxyNetwork, ServerConfig, TlsFiles, bind_listener_with_retry,
-        create_data_directory, logging_color, router_with_agent, start_setup_token_socket,
-        validate_config,
+        logging_color, router_with_agent, start_setup_token_socket, validate_config,
     };
     use crate::embedded::EmbeddedAgent;
     use axum::{body::Body, http::Request};
@@ -1764,7 +1830,7 @@ mod tests {
     use std::{
         ffi::OsString,
         net::SocketAddr,
-        path::PathBuf,
+        path::{Path, PathBuf},
         str::FromStr,
         sync::{
             Arc,
@@ -2294,6 +2360,7 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Initialize empty auth storage with a loopback HTTPS passkey origin.
     async fn loopback_https_port_initializes_auth_with_the_server_database() {
         let data_dir = temp_dir();
         let pool = super::open_database(&data_dir)
@@ -2302,13 +2369,7 @@ mod tests {
         let auth = crate::auth::Auth::new(pool.clone(), "localhost", "https://localhost:443")
             .await
             .expect("initialize auth against the server database");
-        let mut setup_announced = false;
-        auth.bootstrap(super::unix_seconds().expect("current server time"), |_| {
-            setup_announced = true;
-        })
-        .await
-        .expect("bootstrap auth against the server database");
-        assert!(setup_announced, "new server database should need setup");
+        assert!(auth.setup_required().await.expect("read bootstrap state"));
         auth.shutdown_recovery_clock()
             .await
             .expect("stop the recovery checkpoint writer");
@@ -3061,160 +3122,147 @@ mod tests {
         std::fs::remove_dir_all(data_dir).expect("remove temporary data directory");
     }
 
-    /// Recreate the real runtime/router over one file database and replace its stale control socket.
+    /// Open one private control connection and read only its single response.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn restart_serves_fresh_setup_token_and_completes_owner_enrollment() {
+    async fn setup_socket_request(path: &Path, request: &[u8]) -> String {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::UnixStream,
         };
-        // A relative pathname stays in the package worktree and fits Unix SUN_LEN.
-        let data_dir = PathBuf::from("target").join(format!("restart-{}", uuid::Uuid::new_v4()));
+
+        let mut socket = UnixStream::connect(path)
+            .await
+            .expect("connect to setup socket");
+        socket.write_all(request).await.expect("send setup request");
+        let mut response = String::new();
+        socket
+            .read_to_string(&mut response)
+            .await
+            .expect("read setup response");
+        response
+    }
+
+    /// Boot and restart with no token, then claim the owner using only a fresh local request.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_requires_a_new_setup_request_and_completes_owner_enrollment() {
+        use tokio::net::UnixStream;
+
+        let directory = temp_dir();
+        let data_dir = directory.to_path_buf();
         let mut configuration = config(data_dir.clone());
         configuration.public_origin = "https://auth.example.test".to_owned();
         let (socket, _peer) = UnixStream::pair().expect("initial infraternal agent socketpair");
-        let (app, first) = super::build_router(
+        let (app, auth) = super::build_router(
             configuration.clone(),
             Some(EmbeddedAgent::from_test_socket(socket)),
         )
         .await
         .expect("initial startup");
         let path = data_dir.join("setup-token.sock");
-        start_setup_token_socket(&data_dir, first.expect("initial setup capability"))
-            .expect("initial private control socket");
-        let mut client = UnixStream::connect(&path)
+        let listener = start_setup_token_socket(&data_dir, &auth)
             .await
-            .expect("initial CLI control connection");
-        client
-            .write_all(b"GET\n")
+            .expect("initial private control socket")
+            .expect("owner is absent");
+        assert_eq!(setup_row_count(&data_dir).await, 0);
+        let old = setup_socket_request(&path, b"GET\n").await;
+        assert_eq!(old.len(), 44);
+        assert_eq!(setup_row_count(&data_dir).await, 1);
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+        auth.shutdown_recovery_clock()
             .await
-            .expect("initial CLI request");
-        let mut old = String::new();
-        client
-            .read_to_string(&mut old)
-            .await
-            .expect("initial CLI capability response");
-        drop(app);
-        // A crashed process leaves this pathname behind. Startup must unlink it before binding.
+            .expect("stop initial recovery clock");
+        drop((app, auth));
+
+        // A crashed process leaves this pathname behind.
         assert!(path.exists());
         let (socket, _peer) = UnixStream::pair().expect("restart infraternal agent socketpair");
-        let (app, next) = super::build_router(
-            configuration.clone(),
-            Some(EmbeddedAgent::from_test_socket(socket)),
-        )
-        .await
-        .expect("restart against existing database");
-        start_setup_token_socket(&data_dir, next.expect("rotated setup capability"))
-            .expect("replace stale private socket");
-        let mut client = UnixStream::connect(&path)
+        let (app, auth) =
+            super::build_router(configuration, Some(EmbeddedAgent::from_test_socket(socket)))
+                .await
+                .expect("restart against existing database");
+        let listener = start_setup_token_socket(&data_dir, &auth)
             .await
-            .expect("restart CLI control connection");
-        client
-            .write_all(b"GET\n")
-            .await
-            .expect("restart CLI request");
-        let mut token = String::new();
-        client
-            .read_to_string(&mut token)
-            .await
-            .expect("restart CLI capability response");
-        assert!(
-            old != token,
-            "restart must rotate the capability without logging it"
-        );
-        let pool = super::open_database(&data_dir)
-            .await
-            .expect("reopen real SQLite");
-        let auth = crate::auth::Auth::new(
-            pool.clone(),
-            "auth.example.test",
-            &configuration.public_origin,
-        )
-        .await
-        .expect("inspection auth");
+            .expect("replace stale private socket")
+            .expect("owner is still absent");
+        assert_eq!(setup_row_count(&data_dir).await, 0);
         let now = super::unix_seconds().expect("current time");
-        assert!(auth.setup_start(old.trim(), "owner", now).await.is_err());
+        assert!(auth.setup_check(old.trim(), now).await.is_err());
+
+        let token = setup_socket_request(&path, b"GET\n").await;
+        assert_eq!(token.len(), 44);
+        assert!(old != token, "restart must require a fresh capability");
         crate::auth::tests::register_over_http(&app, token.trim()).await;
-        let socket_removed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while path.exists() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .is_ok();
+        tokio::time::timeout(std::time::Duration::from_secs(5), listener)
+            .await
+            .expect("owner enrollment stops the setup listener")
+            .expect("setup listener exited");
         assert!(
-            socket_removed,
-            "successful owner enrollment must unlink its CLI socket"
+            !path.exists(),
+            "owner enrollment removes the control socket"
         );
-        assert!(auth.setup_start(token.trim(), "owner", now).await.is_err());
-        let owners: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE owner=1")
-            .fetch_one(&pool)
+        assert_eq!(setup_row_count(&data_dir).await, 0);
+        assert!(!auth.setup_required().await.expect("read owner state"));
+        assert!(auth.setup_check(token.trim(), now).await.is_err());
+        auth.shutdown_recovery_clock()
             .await
-            .expect("owner count");
-        assert_eq!(owners, 1);
-        let mut announced = false;
-        auth.bootstrap(now, |_| announced = true)
-            .await
-            .expect("post-setup startup");
-        assert!(!announced, "completed setup must never mint another token");
-        drop(app);
-        pool.close().await;
-        drop(auth);
-        std::fs::remove_dir_all(data_dir).expect("remove restart fixture");
+            .expect("stop restarted recovery clock");
+        drop((app, auth));
+        drop(directory);
     }
 
+    /// Inspect the persisted row count without ever reading capability material.
+    #[cfg(unix)]
+    async fn setup_row_count(data_dir: &Path) -> i64 {
+        let pool = super::open_database(data_dir)
+            .await
+            .expect("inspect setup state");
+        let count = sqlx::query_scalar("SELECT COUNT(*) FROM setup")
+            .fetch_one(&pool)
+            .await
+            .expect("setup row count");
+        pool.close().await;
+        count
+    }
+
+    /// A boot with an owner removes a stale socket without starting a listener.
     #[cfg(unix)]
     #[tokio::test]
     async fn startup_with_owner_unlinks_stale_setup_token_socket() {
         use std::os::unix::net::UnixListener as StdUnixListener;
-        use tokio::net::UnixStream;
 
-        let data_dir =
-            PathBuf::from("target").join(format!("owner-startup-{}", uuid::Uuid::new_v4()));
-        let mut configuration = config(data_dir.clone());
-        configuration.public_origin = "https://auth.example.test".to_owned();
-        let (socket, _peer) = UnixStream::pair().expect("initial infraternal agent socketpair");
-        let (app, _) = super::build_router(
-            configuration.clone(),
-            Some(EmbeddedAgent::from_test_socket(socket)),
-        )
-        .await
-        .expect("initial server startup");
-        drop(app);
-
+        let data_dir = temp_dir();
         let pool = super::open_database(&data_dir)
             .await
-            .expect("open migrated owner fixture");
+            .expect("open owner fixture database");
+        let auth = crate::auth::Auth::new(
+            pool.clone(),
+            "auth.example.test",
+            "https://auth.example.test",
+        )
+        .await
+        .expect("initialize auth and migrate owner fixture");
         sqlx::query(
             "INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('test-owner','owner',1,'fixture-hash','owner','owner')",
         )
         .execute(&pool)
         .await
         .expect("persist existing owner fixture");
-        pool.close().await;
 
         let path = data_dir.join("setup-token.sock");
         drop(StdUnixListener::bind(&path).expect("create crash-left socket fixture"));
-        assert!(path.exists());
-        let (socket, _peer) = UnixStream::pair().expect("restart infraternal agent socketpair");
-        let (app, setup_token) =
-            super::build_router(configuration, Some(EmbeddedAgent::from_test_socket(socket)))
+        assert!(
+            start_setup_token_socket(&data_dir, &auth)
                 .await
-                .expect("startup with existing owner");
-        let removed = !path.exists();
-        let no_token = setup_token.is_none();
-        drop(app);
-        std::fs::remove_dir_all(&data_dir).expect("remove owner startup fixture");
-
-        assert!(
-            no_token,
-            "an existing owner must not receive a setup capability"
+                .expect("check owner")
+                .is_none()
         );
-        assert!(
-            removed,
-            "startup with an owner must unlink its stale CLI socket"
-        );
+        assert!(!path.exists());
+        auth.shutdown_recovery_clock()
+            .await
+            .expect("stop recovery clock");
+        pool.close().await;
     }
 
     #[cfg(unix)]
@@ -3253,60 +3301,51 @@ mod tests {
         std::fs::remove_dir_all(data_dir).expect("remove socket cleanup fixture");
     }
 
-    /// A newly created data directory supports a private, explicitly requested setup token.
+    /// Invalid socket requests leave the database empty. Each valid request replaces its token.
     #[cfg(unix)]
     #[tokio::test]
     async fn setup_token_socket_is_private_and_requires_explicit_request() {
         use std::os::unix::fs::PermissionsExt;
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::UnixStream,
-        };
 
         let data_dir = temp_dir();
-        create_data_directory(&data_dir).expect("create private data directory");
-        assert_eq!(
-            std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        let pool = super::open_database(&data_dir)
+            .await
+            .expect("open private database");
+        let auth = crate::auth::Auth::new(
+            pool.clone(),
+            "auth.example.test",
+            "https://auth.example.test",
+        )
+        .await
+        .expect("open auth");
         let path = data_dir.join("setup-token.sock");
-        start_setup_token_socket(&data_dir, "test-capability".to_owned())
-            .expect("start token control socket");
+        let listener = start_setup_token_socket(&data_dir, &auth)
+            .await
+            .expect("start token control socket")
+            .expect("owner is absent");
         let mode = std::fs::metadata(&path)
             .expect("control socket metadata")
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+        assert_eq!(setup_socket_request(&path, b"NOPE").await.len(), 0);
+        assert_eq!(setup_row_count(&data_dir).await, 0);
 
-        let mut client = UnixStream::connect(&path)
+        let old = setup_socket_request(&path, b"GET\n").await;
+        let new = setup_socket_request(&path, b"GET\n").await;
+        let now = super::unix_seconds().expect("current time");
+        assert_eq!(old.len(), 44);
+        assert_eq!(new.len(), 44);
+        assert!(auth.setup_check(old.trim(), now).await.is_err());
+        assert!(auth.setup_check(new.trim(), now).await.is_ok());
+        assert_eq!(setup_row_count(&data_dir).await, 1);
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+        auth.shutdown_recovery_clock()
             .await
-            .expect("connect to private token socket");
-        client
-            .write_all(b"GET\n")
-            .await
-            .expect("request setup capability");
-        let mut token = Vec::new();
-        client
-            .read_to_end(&mut token)
-            .await
-            .expect("read setup capability");
-        assert_eq!(token, b"test-capability\n");
-
-        let mut invalid = UnixStream::connect(&path)
-            .await
-            .expect("connect for invalid request");
-        invalid
-            .write_all(b"NOPE")
-            .await
-            .expect("send invalid token request");
-        let mut rejected = Vec::new();
-        invalid
-            .read_to_end(&mut rejected)
-            .await
-            .expect("read invalid request response");
-        assert_eq!(rejected.as_slice(), b"");
-        std::fs::remove_dir_all(data_dir).expect("remove temporary data directory");
+            .expect("stop recovery clock");
+        pool.close().await;
     }
 
     /// Proxy mode refuses to start until an explicit allowlist of peers is configured.

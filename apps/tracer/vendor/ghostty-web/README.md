@@ -55,10 +55,15 @@ cell dimensions to device pixels. `link-underline.patch` paints temporary link
 underlines with the active theme cursor colour while preserving batched text
 rendering. `renderer-disposal.patch` removes global mouse handlers during
 ordinary disposal and partial-open failure, including disposable sign-in
-warm-up. `buffered-writes.patch` adds synchronous ordered input slices backed by one temporary
-allocation, with checked bounds, scoped callback lifetime and one paint/effects
-pass. It changes no parser or WASM ABI. The TypeScript patches apply to the `ghostty-web` checkout in the order above, with
-`web-api-names.patch` last. The script runs the upstream locked install and its
+warm-up. `buffered-writes.patch` adds synchronous ordered input slices backed by one
+temporary allocation, with checked bounds, scoped callback lifetime and one paint/effects
+pass. It changes no parser or WASM ABI. `block-elements.patch` draws the Block Elements
+characters (U+2580 to U+259F, shades and quadrants included) as rectangles snapped
+to device pixels instead of font glyphs, because a font glyph is as wide as its
+advance and the cell is that width rounded, which left hairline seams between cells
+(#691). Ordinary text takes the same path as before, behind one range test.
+The TypeScript patches apply to the `ghostty-web` checkout in the order above, with
+`block-elements.patch` last. The script runs the upstream locked install and its
 constituent steps (clean, our offline Zig build, `vite build`, copy of the WASM). It
 does not use the upstream aggregate `build` task, because that task invokes a second,
 non-frozen `prebuild` install and a `build-wasm.sh` that patches a git submodule.

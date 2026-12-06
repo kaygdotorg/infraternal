@@ -92,6 +92,14 @@ const NETWORKMANAGER_PATHS: &[&str] = &[
 /// The directory where `NetworkManager` reads dnsmasq plugin drop-ins.
 #[cfg(target_os = "linux")]
 const NETWORKMANAGER_DNSMASQ_DIRECTORY: &str = "/etc/NetworkManager/dnsmasq.d";
+/// A non-recursive query for this local TXT record proves dnsmasq loaded the split routes.
+#[cfg(target_os = "linux")]
+const NETWORKMANAGER_ROUTE_PROOF: &str = "infraternal-route.localhost";
+
+/// Test hook after publishing the actual drop-in, before reloading dnsmasq.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub static BEFORE_NM_DNS_RELOAD: crate::node::TransactionSeam = std::sync::Mutex::new(None);
+
 /// The one `NetworkManager` dnsmasq drop-in owned by mesh DNS.
 #[cfg(target_os = "linux")]
 const NETWORKMANAGER_MESH_DNS_FILE: &str = "infraternal-mesh.conf";
@@ -359,9 +367,119 @@ pub struct DnsIntegration {
     /// Active Linux resolver mechanism and its last accepted route.
     #[cfg(target_os = "linux")]
     linux: Option<LinuxInstall>,
+    /// The dnsmasq route stays aimed at this local listener across mesh address changes.
+    #[cfg(target_os = "linux")]
+    forwarder: std::sync::Arc<LinuxForwarder>,
+    /// The saved route must stay pending if its resolver is unavailable after a restart.
+    #[cfg(target_os = "linux")]
+    recovering_mode: Option<LinuxMode>,
     /// Suffixes and address currently represented by the Mac resolver files.
     #[cfg(target_os = "macos")]
     macos: MacosDns,
+}
+
+/// A local endpoint shared by the policy publisher and the blocking resolver worker.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct LinuxForwarder(std::sync::Mutex<ForwarderState>);
+
+/// Keeps the latest names until a backend first needs the local socket.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ForwarderState {
+    records: Option<Records>,
+    listener: Option<crate::dns::Resolver>,
+    /// The suffixes this process currently publishes to the native hosts fallback.
+    hosts: Option<Vec<String>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxForwarder {
+    /// Updates both the live listener and the view a later backend bind will use.
+    pub(crate) fn publish(&self, records: &Records) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let local = records.clone().for_local_listener(Ipv4Addr::LOCALHOST);
+        if let Some(listener) = &state.listener {
+            listener.publish(local.clone());
+        }
+        state.records = Some(local);
+    }
+
+    /// Starts the stable host-only socket before a resolver can send queries to it.
+    pub(crate) fn ensure(&self) -> io::Result<()> {
+        in_host_network_namespace()?;
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.listener.is_none() {
+            let records = state.records.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+            state.listener = Some(crate::dns::Resolver::bind_host_forwarder(records.clone())?);
+        }
+        Ok(())
+    }
+
+    /// Withdraws queued replies synchronously before the packet path can give names new owners.
+    pub(crate) fn withdraw(&self) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.records = None;
+        if let Some(listener) = &state.listener {
+            listener.withdraw();
+        }
+    }
+
+    /// Writes the latest policy to an exact hosts scope and remembers who owns the block.
+    fn set_hosts(&self, suffixes: Option<&[String]>) -> io::Result<String> {
+        let records = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .records
+            .clone();
+        let block = suffixes
+            .and_then(|suffixes| {
+                records
+                    .as_ref()
+                    .map(|records| render_hosts_block(records, suffixes))
+            })
+            .unwrap_or_default();
+        write_hosts_block(Path::new(HOSTS_PATH), &block, 0)?;
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hosts = suffixes.map(<[String]>::to_vec);
+        Ok(block)
+    }
+
+    /// Verifies the hosts file without holding the packet-policy publisher's lock during I/O.
+    fn refresh_hosts(&self) -> io::Result<()> {
+        let (hosts, records) = {
+            let state = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.hosts.clone(), state.records.clone())
+        };
+        let block = match (hosts.as_deref(), records.as_ref()) {
+            (Some(suffixes), Some(records)) => render_hosts_block(records, suffixes),
+            _ => String::new(),
+        };
+        write_hosts_block(Path::new(HOSTS_PATH), &block, 0)
+    }
+
+    /// Drops the owned listener when removing the host integration.
+    fn remove(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ForwarderState::default();
+    }
 }
 
 /// Resolver state kept across failed macOS route and file operations.
@@ -378,8 +496,8 @@ struct MacosDns {
 
 /// The Linux DNS mechanism currently owning the mesh suffix route.
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LinuxMode {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum LinuxMode {
     /// systemd-resolved has a per-link DNS server and a routing-only domain.
     Resolved,
     /// Last resort: a marked block in `/etc/hosts` lists the mesh names. It needs no resolver
@@ -625,7 +743,7 @@ impl DnsIntegration {
                     format!(
                         "NetworkManager's dnsmasq forwards {} to {}:{}",
                         install.suffixes.join(", "),
-                        install.address,
+                        Ipv4Addr::LOCALHOST,
                         crate::dns::DNS_PORT
                     ),
                 ),
@@ -712,12 +830,7 @@ impl DnsIntegration {
     fn verify_hosts_for_lookup(&self, effective_uid: u32) -> io::Result<()> {
         let path = Path::new(HOSTS_PATH);
         if effective_uid == 0 {
-            let expected = self
-                .linux
-                .as_ref()
-                .filter(|install| install.mode == LinuxMode::Hosts)
-                .map_or("", |install| install.hosts_block.as_str());
-            return write_hosts_block(path, expected, 0);
+            return self.forwarder.refresh_hosts();
         }
         let mut file = match open_owned_hosts_file(path, 0) {
             Ok(file) => file,
@@ -734,6 +847,127 @@ impl DnsIntegration {
                 "an owned mesh hosts block requires root to check or remove",
             ))
         }
+    }
+
+    /// Supplies the active resolver choice for the durable handoff record.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn installed_linux_mode(&self) -> Option<LinuxMode> {
+        self.linux
+            .as_ref()
+            .map(|install| install.mode)
+            .or(self.recovering_mode)
+    }
+
+    /// Retries the last resolver's route after a process restart.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recover_linux_mode(&mut self, mode: Option<LinuxMode>) {
+        self.recovering_mode = mode;
+    }
+
+    /// Shares the cheap listener publisher without sharing the resolver command lock.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn forwarder(&self) -> std::sync::Arc<LinuxForwarder> {
+        self.forwarder.clone()
+    }
+
+    /// Configures the host stub to use the stable loopback forwarder.
+    ///
+    /// A node outside the host network namespace has no host route to switch.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn handoff(
+        &mut self,
+        records: &Records,
+        withdrawals: &[crate::node_dns_reuse::Withdrawal],
+        refresh_cache: bool,
+    ) -> io::Result<()> {
+        if self.linux.is_none() && in_host_network_namespace().is_err() {
+            return Ok(());
+        }
+        let uid = nix::unistd::Uid::effective().as_raw();
+        if uid == 0
+            && self.recovering_mode == Some(LinuxMode::NetworkManager)
+            && (!withdrawals.is_empty() || refresh_cache)
+        {
+            // The loaded route already targets loopback. Replace its stale cache once
+            // the restored listener can answer, even if a suffix reload later fails.
+            self.forwarder.ensure()?;
+            if let Err(error) = Self::clear_resolver_cache(LinuxMode::NetworkManager) {
+                tracing::debug!(%error, "mesh DNS: the old NetworkManager stub could not clear its cache");
+            }
+        }
+        self.configure(crate::wireguard::INTERFACE, records, uid, true)?;
+        self.confirm_withdrawal(withdrawals, refresh_cache)
+    }
+
+    /// Clears the native stub cache synchronously through its trusted control tool.
+    #[cfg(target_os = "linux")]
+    fn clear_resolver_cache(mode: LinuxMode) -> io::Result<()> {
+        match mode {
+            LinuxMode::NetworkManager => {
+                let busctl = trusted_program(
+                    "busctl",
+                    &[
+                        "/nix/var/nix/profiles/default/bin/busctl",
+                        "/run/current-system/sw/bin/busctl",
+                        "/usr/bin/busctl",
+                        "/bin/busctl",
+                    ],
+                )?;
+                run_commands(
+                    &busctl,
+                    &[[
+                        "--system",
+                        "--timeout=2s",
+                        "call",
+                        "org.freedesktop.NetworkManager.dnsmasq",
+                        "/uk/org/thekelleys/dnsmasq",
+                        "org.freedesktop.NetworkManager.dnsmasq",
+                        "ClearCache",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()],
+                )
+            }
+            LinuxMode::Resolved => {
+                let resolvectl = trusted_program("resolvectl", RESOLVECTL_PATHS)?;
+                run_commands(&resolvectl, &[vec!["flush-caches".to_owned()]])
+            }
+            LinuxMode::Hosts => Ok(()),
+        }
+    }
+
+    /// Clears and checks the live host cache before it can permit another owner of an address.
+    #[cfg(target_os = "linux")]
+    fn confirm_withdrawal(
+        &self,
+        withdrawals: &[crate::node_dns_reuse::Withdrawal],
+        refresh_cache: bool,
+    ) -> io::Result<()> {
+        if (withdrawals.is_empty() && !refresh_cache) || self.unprivileged {
+            return Ok(());
+        }
+        let running = self.linux.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        Self::clear_resolver_cache(running.mode)?;
+        let stub = match running.mode {
+            LinuxMode::NetworkManager => Ipv4Addr::LOCALHOST,
+            LinuxMode::Resolved => Ipv4Addr::new(127, 0, 0, 53),
+            LinuxMode::Hosts => return hosts_withdrawn(withdrawals),
+        };
+        for old in withdrawals {
+            let fqdn = old.name.trim_end_matches('.');
+            let recursion = running
+                .suffixes
+                .iter()
+                .any(|suffix| suffix_is_strict_parent_of_host(suffix, fqdn));
+            if !stub_withdrawn((stub, 53).into(), old, recursion)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "host resolver still has an old mesh address",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Does the work of [`Self::configure`]; the wrapper keeps the status error current.
@@ -820,11 +1054,17 @@ impl DnsIntegration {
     pub(crate) fn remove(&mut self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
+            self.recovering_mode = None;
             if let Some(install) = self.linux.as_mut() {
                 install.valid = false;
-                remove_linux_install(install)?;
+                if install.mode == LinuxMode::Hosts {
+                    self.forwarder.set_hosts(None)?;
+                } else {
+                    remove_linux_install(install)?;
+                }
                 self.linux = None;
             }
+            self.forwarder.remove();
             // The stale cleanups edit host-wide files that a node in another network namespace
             // (a test fixture, a container sharing /etc) never wrote, so they run only from the
             // host's own namespace (#584).
@@ -863,49 +1103,65 @@ impl DnsIntegration {
         let search = search_domain_requested();
         let protected = protected_dns_hosts();
         let exact_names = needs_exact_hosts(suffixes, &protected);
+        if let Some(current) = self.linux.as_mut()
+            && !exact_names
+            && current.mode == LinuxMode::NetworkManager
+            && current.valid
+        {
+            self.forwarder.ensure()?;
+            if current.address != address
+                || current.suffixes != suffixes
+                || !linux_install_is_intact(current)?
+            {
+                let nmcli = trusted_program("nmcli", NMCLI_PATHS)?;
+                // Keep the loaded rules in place until a replacement is confirmed.
+                install_networkmanager_dns(&nmcli, suffixes)?;
+            }
+            current.address = address;
+            current.suffixes = suffixes.to_vec();
+            current.search = search;
+            return Ok(());
+        }
         // Names change with every snapshot, so the hosts block is rewritten whenever it differs.
         if let Some(current) = self.linux.as_mut()
             && current.mode == LinuxMode::Hosts
             && current.valid
             && needs_exact_hosts(&current.suffixes, &protected) == exact_names
         {
-            let block = render_hosts_block(records, suffixes);
-            if block != current.hosts_block || current.suffixes != suffixes {
-                current.valid = false;
-                write_hosts_block(Path::new(HOSTS_PATH), &block, 0)?;
-                current.hosts_block = block;
-                current.suffixes = suffixes.to_vec();
-                current.valid = true;
-            }
+            current.hosts_block = self.forwarder.set_hosts(Some(suffixes))?;
+            current.suffixes = suffixes.to_vec();
+            current.address = address;
             return Ok(());
         }
         if let Some(current) = self.linux.as_mut()
             && !exact_names
             && current.interface == interface
-            && current.address == address
-            && current.suffixes == suffixes
-            && current.search == search
+            && current.mode == LinuxMode::Resolved
             && current.valid
-            && current.mode != LinuxMode::Hosts
+            && linux_install_is_intact(current)?
         {
-            // Invalidate before any fallible inspection: an unsafe or missing file is not success.
-            current.valid = false;
-            current.valid = linux_install_is_intact(current)?;
-            if current.valid {
-                return Ok(());
+            if current.suffixes != suffixes || current.search != search {
+                let ifindex = current.ifindex.ok_or(io::ErrorKind::NotConnected)?;
+                let program = trusted_program("resolvectl", RESOLVECTL_PATHS)?;
+                run_commands(
+                    &program,
+                    &resolved_route_commands(ifindex, suffixes, search),
+                )?;
+                current.suffixes = suffixes.to_vec();
+                current.search = search;
             }
-        }
-
-        // A previous process may have left a marked dnsmasq drop-in without an in-memory install.
-        // Reconcile it before selecting this process's resolver, including when the mode changed.
-        if self.linux.is_none() {
-            clear_stale_networkmanager_dns()?;
+            current.address = address;
+            return Ok(());
         }
 
         if let Some(current) = self.linux.as_mut() {
             // Retain the cleanup recipe on error, never its previous success shortcut.
             current.valid = false;
-            remove_linux_install(current)?;
+            if current.mode == LinuxMode::Hosts {
+                self.forwarder.set_hosts(None)?;
+            } else {
+                remove_linux_install(current)?;
+            }
             self.linux = None;
         }
 
@@ -937,13 +1193,16 @@ impl DnsIntegration {
             }
         };
         if exact_names {
+            clear_stale_networkmanager_dns()?;
             // The native resolver can combine default links and VPN routing policy. A
             // public suffix on the mesh listener would intercept that choice.
             if resolved_available && let Ok(program) = &resolvectl {
                 let ifindex = resolved_link(interface)?;
                 run_commands(program, &[vec!["revert".to_owned(), ifindex.to_string()]])?;
             }
-            return self.install_exact_hosts(interface, records, suffixes, search);
+            self.install_exact_hosts(interface, records, suffixes, search)?;
+            self.recovering_mode = None;
+            return Ok(());
         }
         let nmcli = trusted_program("nmcli", NMCLI_PATHS);
         if let Err(error) = &nmcli {
@@ -975,11 +1234,25 @@ impl DnsIntegration {
             dnsmasq_enabled: nm_dnsmasq,
             nmcli_available: nmcli.is_ok(),
         };
-        let mode = select_linux_mode(resolved_available, nm_support);
+        let discovered = select_linux_mode(resolved_available, nm_support);
+        let mode = match self.recovering_mode {
+            Some(LinuxMode::Resolved) if !resolved_available => {
+                return Err(resolver_setup_error(&failures));
+            }
+            Some(LinuxMode::NetworkManager) if !nm_support.usable() => {
+                return Err(resolver_setup_error(&failures));
+            }
+            Some(mode) => Some(mode),
+            None => discovered,
+        };
 
-        if mode.is_none() {
+        if matches!(mode, None | Some(LinuxMode::Hosts)) {
+            if self.recovering_mode.is_none() {
+                clear_stale_networkmanager_dns()?;
+            }
             return self
                 .install_exact_hosts(interface, records, suffixes, search)
+                .inspect(|()| self.recovering_mode = None)
                 .map_err(|error| {
                     failures.push(format!(
                         "could not list mesh names in {HOSTS_PATH}: {error}"
@@ -997,7 +1270,8 @@ impl DnsIntegration {
             // be proven to be ours and visible to it, refuse outright: falling back to
             // NetworkManager or /etc/hosts would change the host's DNS from the wrong place.
             let ifindex = resolved_link(interface)?;
-            let commands = resolved_route_commands(ifindex, address, suffixes, search);
+            self.forwarder.ensure()?;
+            let commands = resolved_route_commands(ifindex, suffixes, search);
             match run_commands(resolvectl, &commands) {
                 Ok(()) => {
                     self.linux = Some(LinuxInstall {
@@ -1010,6 +1284,8 @@ impl DnsIntegration {
                         search,
                         hosts_block: String::new(),
                     });
+                    self.recovering_mode = None;
+                    clear_stale_networkmanager_dns()?;
                     return Ok(());
                 }
                 Err(error) => {
@@ -1018,6 +1294,9 @@ impl DnsIntegration {
                         resolvectl.display(),
                         RESOLVECTL_PATHS.join(", ")
                     ));
+                    if self.recovering_mode.is_some() {
+                        return Err(resolver_setup_error(&failures));
+                    }
                     if let Err(revert_error) = run_commands(
                         resolvectl,
                         &[vec!["revert".to_owned(), ifindex.to_string()]],
@@ -1036,7 +1315,8 @@ impl DnsIntegration {
             && fallback_mode == Some(LinuxMode::NetworkManager)
             && let Ok(nmcli) = &nmcli
         {
-            match install_networkmanager_dns(nmcli, address, suffixes) {
+            self.forwarder.ensure()?;
+            match install_networkmanager_dns(nmcli, suffixes) {
                 Ok(()) => {
                     self.linux = Some(LinuxInstall {
                         valid: true,
@@ -1048,6 +1328,7 @@ impl DnsIntegration {
                         search,
                         hosts_block: String::new(),
                     });
+                    self.recovering_mode = None;
                     return Ok(());
                 }
                 Err(error) => {
@@ -1056,7 +1337,9 @@ impl DnsIntegration {
                         nmcli.display(),
                         NMCLI_PATHS.join(", ")
                     ));
-                    if let Err(cleanup_error) = clear_networkmanager_dns(nmcli) {
+                    if self.recovering_mode.is_none()
+                        && let Err(cleanup_error) = clear_networkmanager_dns(nmcli)
+                    {
                         failures.push(format!(
                             "nmcli at {} could not clean up the failed mesh DNS update: {cleanup_error}",
                             nmcli.display()
@@ -1078,8 +1361,7 @@ impl DnsIntegration {
         suffixes: &[String],
         search: bool,
     ) -> io::Result<()> {
-        let block = render_hosts_block(records, suffixes);
-        write_hosts_block(Path::new(HOSTS_PATH), &block, 0)?;
+        let block = self.forwarder.set_hosts(Some(suffixes))?;
         self.linux = Some(LinuxInstall {
             valid: true,
             interface: interface.to_owned(),
@@ -1136,12 +1418,7 @@ impl Drop for DnsIntegration {
 /// look a name up in its own network namespace and then hand systemd-resolved a bare index,
 /// which resolved applies to whichever of its links has that number (#584).
 #[cfg(target_os = "linux")]
-fn resolved_route_commands(
-    ifindex: u32,
-    address: Ipv4Addr,
-    suffixes: &[String],
-    search: bool,
-) -> Vec<Vec<String>> {
+fn resolved_route_commands(ifindex: u32, suffixes: &[String], search: bool) -> Vec<Vec<String>> {
     let link = ifindex.to_string();
     let mut domains = vec!["domain".to_owned(), link.clone()];
     for suffix in suffixes {
@@ -1152,12 +1429,18 @@ fn resolved_route_commands(
     }
     vec![
         vec!["default-route".to_owned(), link.clone(), "no".to_owned()],
-        vec![
-            "dns".to_owned(),
-            link,
-            format!("{address}:{}", crate::dns::DNS_PORT),
-        ],
+        resolved_dns_command(ifindex),
         domains,
+    ]
+}
+
+/// Sets the DNS server for a proved mesh link while preserving its domain routing settings.
+#[cfg(target_os = "linux")]
+fn resolved_dns_command(ifindex: u32) -> Vec<String> {
+    vec![
+        "dns".to_owned(),
+        ifindex.to_string(),
+        format!("{}:{}", Ipv4Addr::LOCALHOST, crate::dns::DNS_PORT),
     ]
 }
 
@@ -1185,10 +1468,7 @@ fn networkmanager_dns_reload_commands() -> Vec<Vec<String>> {
 
 /// Renders `NetworkManager` dnsmasq routes without changing the host's search list.
 #[cfg(target_os = "linux")]
-fn render_networkmanager_dnsmasq_config(
-    address: Ipv4Addr,
-    suffixes: &[String],
-) -> io::Result<String> {
+fn render_networkmanager_dnsmasq_config(suffixes: &[String]) -> io::Result<String> {
     // Only suffix servers belong here; NetworkManager keeps its existing search list and upstreams.
     let mut contents = format!("{NETWORKMANAGER_MESH_DNS_MARKER}\n");
     for suffix in suffixes {
@@ -1196,27 +1476,224 @@ fn render_networkmanager_dnsmasq_config(
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid mesh DNS suffix"))?;
         writeln!(
             &mut contents,
-            "server=/{suffix}/{address}#{}",
+            "server=/{suffix}/127.0.0.1#{}",
             crate::dns::DNS_PORT
         )
         .map_err(|_| io::Error::other("could not render mesh DNS forwarding rule"))?;
     }
+    writeln!(
+        &mut contents,
+        "txt-record={NETWORKMANAGER_ROUTE_PROOF},{}",
+        suffixes.join(",")
+    )
+    .map_err(io::Error::other)?;
     Ok(contents)
 }
 
 /// Writes and applies the one `NetworkManager` dnsmasq file owned by mesh DNS.
 #[cfg(target_os = "linux")]
-fn install_networkmanager_dns(
-    nmcli: &Path,
-    address: Ipv4Addr,
-    suffixes: &[String],
-) -> io::Result<()> {
-    let contents = render_networkmanager_dnsmasq_config(address, suffixes)?;
+fn install_networkmanager_dns(nmcli: &Path, suffixes: &[String]) -> io::Result<()> {
+    let contents = render_networkmanager_dnsmasq_config(suffixes)?;
     let directory = Path::new(NETWORKMANAGER_DNSMASQ_DIRECTORY);
     ensure_networkmanager_directory(directory, 0)?;
     let path = directory.join(NETWORKMANAGER_MESH_DNS_FILE);
-    write_networkmanager_dns_file(&path, contents.as_bytes(), 0)?;
-    run_commands(nmcli, &networkmanager_route_commands())
+    let matches =
+        networkmanager_dns_file_is_managed(&path, 0)? && fs::read(&path)? == contents.as_bytes();
+    if matches && networkmanager_dns_is_loaded(suffixes) {
+        return Ok(());
+    }
+    if !matches {
+        write_networkmanager_dns_file(&path, contents.as_bytes(), 0)?;
+    }
+    #[cfg(feature = "test-support")]
+    crate::node::run_transaction_seam(&BEFORE_NM_DNS_RELOAD)?;
+    run_commands(nmcli, &networkmanager_route_commands())?;
+    // The reload reply can precede the new plugin accepting connections. Retry
+    // only during activation, with a bound independent of coordinator replay.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    while std::time::Instant::now() < deadline {
+        if networkmanager_dns_is_loaded(suffixes) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotConnected,
+        "dnsmasq did not load the mesh DNS routes",
+    ))
+}
+
+/// Reads the loaded suffix list from dnsmasq itself. The question has recursion disabled.
+#[cfg(target_os = "linux")]
+fn networkmanager_dns_is_loaded(suffixes: &[String]) -> bool {
+    use hickory_proto::rr::{Name, RData, RecordType};
+
+    let Ok(name) = Name::from_ascii(format!("{NETWORKMANAGER_ROUTE_PROOF}.")) else {
+        return false;
+    };
+    let Ok(reply) = query_dns_stub(
+        (Ipv4Addr::LOCALHOST, 53).into(),
+        StubTransport::Tcp,
+        &name,
+        RecordType::TXT,
+        false,
+    ) else {
+        return false;
+    };
+    reply.answers.iter().any(|answer| {
+        answer.name == name
+            && matches!(&answer.data, RData::TXT(txt)
+            if txt.txt_data.iter().map(AsRef::as_ref).eq(suffixes.iter().map(String::as_bytes)))
+    })
+}
+
+/// How a probe reaches a local DNS stub. The stub may keep separate state per transport.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StubTransport {
+    /// One datagram each way, as most applications ask.
+    Udp,
+    /// A length-prefixed stream, used after truncation and by some resolvers.
+    Tcp,
+}
+
+/// Asks a local DNS stub to show its current view. Never follows referrals or redirects.
+///
+/// The reply must echo the question's ID and question section, so a late or stray reply to
+/// another probe cannot stand in for this one. Each call uses a fresh socket and an 80 ms bound.
+#[cfg(target_os = "linux")]
+fn query_dns_stub(
+    stub: std::net::SocketAddr,
+    transport: StubTransport,
+    name: &hickory_proto::rr::Name,
+    kind: hickory_proto::rr::RecordType,
+    recursion: bool,
+) -> io::Result<hickory_proto::op::Message> {
+    use hickory_proto::op::{Message, MessageType, Query};
+    use std::{
+        io::{Read, Write},
+        net::{TcpStream, UdpSocket},
+        time::Duration,
+    };
+    let mut query = Message::query();
+    query.metadata.recursion_desired = recursion;
+    query.add_query(Query::query(name.clone(), kind));
+    let body = query.to_vec().map_err(io::Error::other)?;
+    let timeout = Duration::from_millis(80);
+    let bytes = match transport {
+        StubTransport::Udp => {
+            let local: std::net::SocketAddr = if stub.is_ipv4() {
+                (Ipv4Addr::UNSPECIFIED, 0).into()
+            } else {
+                (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+            };
+            let socket = UdpSocket::bind(local)?;
+            // A connected socket only accepts datagrams from the stub's own address and port.
+            socket.connect(stub)?;
+            socket.set_read_timeout(Some(timeout))?;
+            socket.send(&body)?;
+            let mut buffer = [0; 4096];
+            let length = socket.recv(&mut buffer)?;
+            buffer[..length].to_vec()
+        }
+        StubTransport::Tcp => {
+            let size = u16::try_from(body.len())
+                .map_err(io::Error::other)?
+                .to_be_bytes();
+            let mut socket = TcpStream::connect_timeout(&stub, timeout)?;
+            socket.set_read_timeout(Some(timeout))?;
+            socket.set_write_timeout(Some(timeout))?;
+            socket.write_all(&size)?;
+            socket.write_all(&body)?;
+            let mut size = [0; 2];
+            socket.read_exact(&mut size)?;
+            let mut bytes = vec![0; usize::from(u16::from_be_bytes(size))];
+            socket.read_exact(&mut bytes)?;
+            bytes
+        }
+    };
+    let reply = Message::from_vec(&bytes).map_err(io::Error::other)?;
+    if reply.id != query.id
+        || reply.metadata.message_type != MessageType::Response
+        || reply.queries != query.queries
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(reply)
+}
+
+/// Confirms both address families through the live stub, without forwarding retired suffixes.
+///
+/// Every family is asked over UDP and over TCP (#761, J1743b). A stub can answer the two
+/// transports from different state, for example while one listener still serves an old cache,
+/// and most applications ask over UDP only. Reuse waits until both transports stop returning an
+/// old address. A truncated UDP reply is judged by the answers it carries: a client that gets it
+/// asks again over TCP, which this check also covers. Any probe error ends the check with that
+/// error, so the caller's existing retry path tries again later; nothing here waits or polls.
+#[cfg(target_os = "linux")]
+fn stub_withdrawn(
+    stub: std::net::SocketAddr,
+    old: &crate::node_dns_reuse::Withdrawal,
+    recursion: bool,
+) -> io::Result<bool> {
+    use hickory_proto::{
+        op::ResponseCode,
+        rr::{Name, RData, RecordType},
+    };
+    let name = Name::from_ascii(&old.name).map_err(io::Error::other)?;
+    for transport in [StubTransport::Udp, StubTransport::Tcp] {
+        for kind in [RecordType::A, RecordType::AAAA] {
+            let reply = query_dns_stub(stub, transport, &name, kind, recursion)?;
+            if !(matches!(
+                reply.metadata.response_code,
+                ResponseCode::NXDomain | ResponseCode::NoError
+            ) || !recursion && reply.metadata.response_code == ResponseCode::Refused)
+                || reply.answers.iter().any(|answer| {
+                    let ip = match &answer.data {
+                        RData::A(a) => a.0.into(),
+                        RData::AAAA(a) => a.0.into(),
+                        _ => return false,
+                    };
+                    old.addresses.contains(&ip)
+                })
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Checks the native hosts data after the backend worker publishes it.
+#[cfg(target_os = "linux")]
+fn hosts_withdrawn(withdrawals: &[crate::node_dns_reuse::Withdrawal]) -> io::Result<()> {
+    let mut data = String::new();
+    open_owned_hosts_file(Path::new(HOSTS_PATH), 0)?.read_to_string(&mut data)?;
+    for line in data.lines() {
+        let mut fields = line
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .split_ascii_whitespace();
+        let Some(address) = fields.next().and_then(|ip| ip.parse().ok()) else {
+            continue;
+        };
+        for host in fields {
+            if withdrawals.iter().any(|entry| {
+                entry.addresses.contains(&address)
+                    && entry
+                        .name
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(host.trim_end_matches('.'))
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "hosts still lists an old mesh address",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Creates the dnsmasq drop-in directory only beneath an already safe parent.
@@ -1713,8 +2190,7 @@ fn linux_install_is_intact(install: &LinuxInstall) -> io::Result<bool> {
     if !networkmanager_dns_file_is_managed(&path, 0)? {
         return Ok(false);
     }
-    Ok(fs::read_to_string(path)?
-        == render_networkmanager_dnsmasq_config(install.address, &install.suffixes)?)
+    Ok(fs::read_to_string(path)? == render_networkmanager_dnsmasq_config(&install.suffixes)?)
 }
 
 /// Removes the resolver mechanism recorded for one Linux node.
@@ -2425,7 +2901,6 @@ mod tests {
     fn resolved_route_is_per_link_and_covers_default_and_custom_suffixes() {
         let commands = resolved_route_commands(
             7,
-            Ipv4Addr::new(10, 254, 0, 2),
             &["internal".to_owned(), "mesh.kayg.org".to_owned()],
             false,
         );
@@ -2435,7 +2910,7 @@ mod tests {
             commands,
             vec![
                 vec!["default-route", "7", "no"],
-                vec!["dns", "7", "10.254.0.2:1053"],
+                vec!["dns", "7", "127.0.0.1:1053"],
                 vec!["domain", "7", "~internal", "~mesh.kayg.org"],
             ]
             .into_iter()
@@ -2560,13 +3035,13 @@ mod tests {
     #[test]
     fn networkmanager_dnsmasq_config_routes_suffixes_to_mesh_listener() {
         assert_eq!(
-            render_networkmanager_dnsmasq_config(
-                Ipv4Addr::new(10, 254, 0, 2),
-                &["internal".to_owned(), "mesh.kayg.org".to_owned()],
-            )
+            render_networkmanager_dnsmasq_config(&[
+                "internal".to_owned(),
+                "mesh.kayg.org".to_owned()
+            ],)
             .expect("valid mesh DNS suffixes"),
             format!(
-                "{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/internal/10.254.0.2#1053\nserver=/mesh.kayg.org/10.254.0.2#1053\n"
+                "{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/internal/127.0.0.1#1053\nserver=/mesh.kayg.org/127.0.0.1#1053\ntxt-record=infraternal-route.localhost,internal,mesh.kayg.org\n"
             )
         );
     }
@@ -2575,11 +3050,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn networkmanager_dnsmasq_config_rejects_invalid_suffixes() {
-        let error = render_networkmanager_dnsmasq_config(
-            Ipv4Addr::new(10, 254, 0, 2),
-            &["internal\nlisten-address=0.0.0.0".to_owned()],
-        )
-        .expect_err("invalid DNS text must not reach the root-owned plugin config");
+        let error =
+            render_networkmanager_dnsmasq_config(&["internal\nlisten-address=0.0.0.0".to_owned()])
+                .expect_err("invalid DNS text must not reach the root-owned plugin config");
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
@@ -2594,11 +3067,11 @@ mod tests {
         ensure_networkmanager_directory(&directory, owner_uid)
             .expect("create owned dnsmasq directory");
         let path = directory.join("infraternal-mesh.conf");
-        let first = format!("{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/internal/10.254.0.2#1053\n");
+        let first = format!("{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/internal/127.0.0.1#1053\n");
         write_networkmanager_dns_file(&path, first.as_bytes(), owner_uid)
             .expect("write the owned dnsmasq file");
         let second =
-            format!("{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/mesh.kayg.org/10.254.0.2#1053\n");
+            format!("{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/mesh.kayg.org/127.0.0.1#1053\n");
         write_networkmanager_dns_file(&path, second.as_bytes(), owner_uid)
             .expect("replace the owned dnsmasq file");
         assert_eq!(
@@ -2729,12 +3202,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn resolved_search_domain_is_opt_in() {
-        let commands = resolved_route_commands(
-            7,
-            Ipv4Addr::new(10, 254, 0, 2),
-            &["internal".to_owned()],
-            true,
-        );
+        let commands = resolved_route_commands(7, &["internal".to_owned()], true);
         assert_eq!(commands[2], ["domain", "7", "~internal", "internal"]);
     }
 
@@ -2980,16 +3448,16 @@ mod tests {
             &protected,
         )
         .expect("D165 suffix and internal survive filtering");
-        let commands = resolved_route_commands(7, Ipv4Addr::new(10, 254, 0, 2), &suffixes, false);
+        let commands = resolved_route_commands(7, &suffixes, false);
         assert_eq!(
             commands[2],
             ["domain", "7", "~test.ssh.kayg.org", "~internal"]
         );
 
-        let dnsmasq = render_networkmanager_dnsmasq_config(Ipv4Addr::new(10, 254, 0, 2), &suffixes)
-            .expect("valid dnsmasq config");
-        assert!(dnsmasq.contains("server=/test.ssh.kayg.org/10.254.0.2#1053\n"));
-        assert!(dnsmasq.contains("server=/internal/10.254.0.2#1053\n"));
+        let dnsmasq =
+            render_networkmanager_dnsmasq_config(&suffixes).expect("valid dnsmasq config");
+        assert!(dnsmasq.contains("server=/test.ssh.kayg.org/127.0.0.1#1053\n"));
+        assert!(dnsmasq.contains("server=/internal/127.0.0.1#1053\n"));
         assert!(!dnsmasq.contains("server=/kayg.org/"));
     }
 
@@ -3353,6 +3821,140 @@ mod tests {
         assert_eq!(state.installed, None);
         assert_eq!(saw_force_refresh, Some(true));
         assert_eq!(removed_routes, vec![("utun4".to_owned(), resolver)]);
+    }
+
+    /// Answers that a fake stub returns for one transport: an IPv4 and an IPv6 address.
+    #[cfg(target_os = "linux")]
+    type FakeAnswers = std::sync::Arc<std::sync::Mutex<(Ipv4Addr, std::net::Ipv6Addr)>>;
+
+    /// Builds the fake stub's reply to one question from the answers for its transport.
+    #[cfg(target_os = "linux")]
+    fn fake_stub_reply(query: &[u8], answers: &FakeAnswers) -> Option<Vec<u8>> {
+        use hickory_proto::{
+            op::{Message, OpCode},
+            rr::{RData, Record, RecordType},
+        };
+        let query = Message::from_vec(query).ok()?;
+        let question = query.queries.first()?.clone();
+        let (ipv4, ipv6) = *answers.lock().expect("fake stub answers");
+        let mut reply = Message::response(query.metadata.id, OpCode::Query);
+        let data = match question.query_type() {
+            RecordType::A => RData::A(ipv4.into()),
+            RecordType::AAAA => RData::AAAA(ipv6.into()),
+            _ => return None,
+        };
+        reply
+            .answers
+            .push(Record::from_rdata(question.name().clone(), 60, data));
+        reply.queries = query.queries;
+        reply.to_vec().ok()
+    }
+
+    /// Serves A and AAAA questions on one loopback port, with separate answers for UDP and TCP.
+    ///
+    /// Returns the port and the two threads. A non-DNS datagram stops the UDP thread, and a
+    /// connection closed before its length prefix stops the TCP thread.
+    #[cfg(target_os = "linux")]
+    fn spawn_split_stub(
+        udp: FakeAnswers,
+        tcp: FakeAnswers,
+    ) -> (u16, [std::thread::JoinHandle<()>; 2]) {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, UdpSocket};
+        // The two listeners need one port. Another process can hold the TCP side of a
+        // free UDP port, so try a few ports instead of failing on the first collision.
+        let (datagrams, streams) = (0..16)
+            .find_map(|_| {
+                let datagrams = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let port = datagrams.local_addr().ok()?.port();
+                let streams = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+                Some((datagrams, streams))
+            })
+            .expect("one loopback port for UDP and TCP");
+        let port = datagrams.local_addr().expect("fake stub port").port();
+        let udp_thread = std::thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Ok((length, source)) = datagrams.recv_from(&mut bytes) {
+                let Some(reply) = fake_stub_reply(&bytes[..length], &udp) else {
+                    break;
+                };
+                datagrams.send_to(&reply, source).expect("fake UDP reply");
+            }
+        });
+        let tcp_thread = std::thread::spawn(move || {
+            for stream in streams.incoming() {
+                let mut stream = stream.expect("fake TCP accept");
+                let mut size = [0; 2];
+                if stream.read_exact(&mut size).is_err() {
+                    break;
+                }
+                let mut query = vec![0; usize::from(u16::from_be_bytes(size))];
+                stream.read_exact(&mut query).expect("fake TCP question");
+                let reply = fake_stub_reply(&query, &tcp).expect("fake TCP reply");
+                let size = u16::try_from(reply.len())
+                    .expect("reply size")
+                    .to_be_bytes();
+                stream
+                    .write_all(&[size.as_slice(), &reply].concat())
+                    .expect("fake TCP write");
+            }
+        });
+        (port, [udp_thread, tcp_thread])
+    }
+
+    /// Reuse waits while UDP still returns an old address, even when TCP is already fresh (#761).
+    ///
+    /// Most applications ask over UDP, so a stale UDP answer after reuse would send their
+    /// traffic to the address's new owner. The check must hold for both families on both
+    /// transports, and it must pass once every transport is fresh.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn withdrawal_check_waits_for_fresh_udp_and_tcp_answers() {
+        use std::net::{Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+        use std::sync::{Arc, Mutex};
+        let old = (
+            Ipv4Addr::new(10, 254, 0, 4),
+            "fd01::4".parse::<Ipv6Addr>().expect("v6"),
+        );
+        let fresh = (
+            Ipv4Addr::new(10, 254, 0, 5),
+            "fd01::5".parse::<Ipv6Addr>().expect("v6"),
+        );
+        let udp = Arc::new(Mutex::new(old));
+        let tcp = Arc::new(Mutex::new(fresh));
+        let (port, threads) = spawn_split_stub(udp.clone(), tcp.clone());
+        let stub = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let withdrawal = crate::node_dns_reuse::Withdrawal {
+            name: "reenrolled.internal.".to_owned(),
+            addresses: vec![old.0.into(), old.1.into()],
+        };
+        let withdrawn = || super::stub_withdrawn(stub, &withdrawal, true).expect("stub probe");
+
+        assert!(
+            !withdrawn(),
+            "TCP is fresh, but UDP still returns both old addresses"
+        );
+        *udp.lock().expect("udp") = (fresh.0, old.1);
+        assert!(!withdrawn(), "UDP still returns the old IPv6 address");
+        *udp.lock().expect("udp") = (old.0, fresh.1);
+        assert!(!withdrawn(), "UDP still returns the old IPv4 address");
+        *udp.lock().expect("udp") = fresh;
+        *tcp.lock().expect("tcp") = old;
+        assert!(
+            !withdrawn(),
+            "UDP is fresh, but TCP still returns both old addresses"
+        );
+        *tcp.lock().expect("tcp") = fresh;
+        assert!(withdrawn(), "both transports are fresh for both families");
+
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("stop socket")
+            .send_to(b"stop", stub)
+            .expect("stop fake UDP stub");
+        drop(TcpStream::connect(stub).expect("stop fake TCP stub"));
+        for thread in threads {
+            thread.join().expect("fake stub thread");
+        }
     }
 }
 

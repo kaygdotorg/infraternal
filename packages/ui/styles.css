@@ -1262,7 +1262,9 @@
 .ui-sp-hint { color: var(--ui-text-secondary); }
 /* A group's explanation sits below its card, aligned to the row contents, rather than making a second row line. */
 .ui-row-card-note {
-  display: grid; gap: 0.25rem; margin: 0; padding: 0.375rem var(--ui-row-separator-inset, 0.75rem) 0;
+  /* The note is the card's sibling, so it cannot read the card's own inset or border: the card's 1px border and 0.75rem inset
+     together put the names on the same left edge as this text (settings-rows.spec.ts measures it). */
+  display: grid; gap: 0.25rem; margin: 0; padding: 0.375rem calc(var(--ui-row-separator-inset, 0.75rem) + 1px) 0;
   color: var(--ui-text-secondary); font-size: var(--text-secondary); font-weight: var(--fw-secondary, 400);
   line-height: 1.4; letter-spacing: var(--ui-tracking);
 }

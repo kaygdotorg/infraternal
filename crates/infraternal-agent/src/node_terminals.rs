@@ -1,0 +1,377 @@
+//! The terminal service of the node listener: a new shell or an existing one, for
+//! a client connected directly to this node [D10 amended, D416], #580.
+//!
+//! The contract is contracts/node-service.md §4. [`crate::node_service`] has
+//! already checked the permission, the proof and the person's login refusal.
+//! This handler opens the shell through the server path's own ordered login
+//! admission and then serves the connection with the ordinary terminal relay, so
+//! resume, flow control, repaint and ending behave as on the server path. It
+//! makes no call to the coordinator.
+
+use crate::{
+    daemon::{self, Viewer},
+    node_service::{Admitted, Handler, Served},
+    reply_arbiter::DirectViewer,
+    sessions,
+};
+use infraternal_plugin_api::{admission::NodeContext, login_access::LoginGrant};
+use infraternal_plugin_remote::node_permission::{Grant, Permission, Scope, Subject};
+use infraternal_protocol::Frame;
+use openssl::sha::Sha256;
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+};
+use tokio::sync::OnceCell;
+use uuid::Uuid;
+
+/// Domain separation for the shim writer identity of a direct attachment.
+const WRITER_DOMAIN: &[u8] = b"infraternal.session-writer.v1\0";
+
+/// What a terminal client asks for: the size of a new shell.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Size {
+    cols: u16,
+    rows: u16,
+}
+
+/// One `terminal_open` permission's shell: filled once it exists, forgotten when
+/// the permission has expired.
+struct Opening {
+    done: Arc<OnceCell<()>>,
+    expires_at: u64,
+}
+
+/// The terminal handler; one per infraternal agent process.
+pub struct Terminals {
+    state: PathBuf,
+    executable: PathBuf,
+    /// The host's component admission, which every terminal open passes.
+    plugins: Option<crate::plugin_control::Registry>,
+    /// Opens in progress or done, so a repeated admission gives the same shell.
+    opening: Mutex<HashMap<Uuid, Opening>>,
+    /// Tests count the opens that reached shell creation.
+    #[cfg(test)]
+    attempted_opens: std::sync::atomic::AtomicUsize,
+}
+
+/// The shim writer identity of `client_key`'s attachment to `session`.
+///
+/// It is odd, and the server only ever assigns even identities (wire.md §5), so
+/// a direct writer never takes over a server path writer's input cursor. It
+/// depends only on the key and the session, so a reconnect resumes the same
+/// cursor on any node build, with nothing stored.
+#[must_use]
+pub fn writer_id(client_key: &[u8; 32], session: Uuid) -> u32 {
+    let mut digest = Sha256::new();
+    digest.update(WRITER_DOMAIN);
+    digest.update(client_key);
+    digest.update(session.as_bytes());
+    let digest = digest.finish();
+    u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) | 1
+}
+
+/// A fixed refusal that is also logged: it carries nothing the client sent.
+fn refused(reason: &'static str) -> io::Error {
+    eprintln!("Direct terminal refused: {reason}");
+    io::Error::new(io::ErrorKind::PermissionDenied, reason)
+}
+
+/// Whether the shell at `socket` has already ended on this host.
+fn ended(socket: &Path) -> io::Result<bool> {
+    Ok(infraternal_shim::ended::read(socket)?.is_some())
+}
+
+impl Terminals {
+    /// A handler that keeps sessions under `state` and starts shims from the
+    /// `executable` image.
+    #[must_use]
+    pub fn new(state: PathBuf, executable: PathBuf) -> Self {
+        Self {
+            state,
+            executable,
+            plugins: None,
+            opening: Mutex::default(),
+            #[cfg(test)]
+            attempted_opens: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Pass every new shell through this host's component admission.
+    #[must_use]
+    pub(crate) fn with_plugins(mut self, plugins: crate::plugin_control::Registry) -> Self {
+        self.plugins = Some(plugins);
+        self
+    }
+
+    /// The cell that serialises opens of `session` until `expires_at`.
+    fn opening(&self, session: Uuid, expires_at: u64, now: u64) -> Arc<OnceCell<()>> {
+        let mut opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        // Bounded by the permissions that can still be presented.
+        opening.retain(|_, entry| {
+            entry
+                .expires_at
+                .saturating_add(infraternal_plugin_remote::node_permission::CLOCK_SKEW)
+                > now
+        });
+        Arc::clone(
+            &opening
+                .entry(session)
+                .or_insert_with(|| Opening {
+                    done: Arc::default(),
+                    expires_at,
+                })
+                .done,
+        )
+    }
+
+    /// Open the shell a `terminal_open` permission names, or find it already
+    /// open. A shell that ended is never opened again under the same id.
+    async fn open(
+        &self,
+        permission: &Permission,
+        person: Uuid,
+        session: Uuid,
+        account: Option<String>,
+        login: LoginGrant,
+        size: Size,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        self.attempted_opens
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let socket = sessions::rendezvous(&self.state, session.into_bytes());
+        let cell = self.opening(session, permission.expires_at, crate::node_service::now());
+        cell.get_or_try_init(|| async {
+            if ended(&socket)? {
+                return Err(refused("the session has ended"));
+            }
+            // A live shim: a lost reply, or this agent restarted since.
+            if socket.try_exists()? {
+                return Ok(());
+            }
+            if let Some(plugins) = &self.plugins {
+                let session_count =
+                    std::fs::read_dir(infraternal_shim::runtime_dir::session_dir(&self.state))?
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "sock"))
+                        .count();
+                plugins
+                    .admit(
+                        "terminal.open",
+                        NodeContext {
+                            session_count,
+                            background_session_count: 0,
+                        },
+                    )
+                    .await
+                    .map_err(|_| refused("this host refused a new terminal"))?;
+            }
+            // The coordinator recorded this account as the one the shell runs as, and
+            // authorizes later attaches against it. A host that does not have the
+            // account would fall back to root, a different account than recorded, so
+            // a direct open refuses instead.
+            if let Some(name) = &account
+                && crate::logins::account_uid(name).is_none()
+            {
+                return Err(refused("this host has no such account"));
+            }
+            daemon::open_direct_shell(
+                &self.executable,
+                &self.state,
+                person,
+                account,
+                login,
+                session,
+                size.cols,
+                size.rows,
+            )
+            .await
+            .inspect_err(|error| {
+                eprintln!("Direct terminal open failed: {:?}", error.kind());
+            })
+        })
+        .await?;
+        if ended(&socket)? {
+            return Err(refused("the session has ended"));
+        }
+        Ok(())
+    }
+
+    /// Refuse unless the shell of `session` is running on this host and has not ended.
+    fn require_live(&self, session: Uuid) -> io::Result<()> {
+        let socket = sessions::rendezvous(&self.state, session.into_bytes());
+        if !socket.try_exists()? {
+            return Err(refused("there is no such terminal on this host"));
+        }
+        if ended(&socket)? {
+            return Err(refused("the session has ended"));
+        }
+        Ok(())
+    }
+
+    /// Serve one admitted terminal connection until it detaches.
+    async fn run(&self, admitted: Admitted) -> io::Result<()> {
+        let Subject::Person(person) = admitted.permission.subject else {
+            return Err(refused("terminals admit people only"));
+        };
+        if !admitted.permission.allows(Scope::Read) {
+            return Err(refused("the permission does not allow viewing"));
+        }
+        // Everything that spends authority (finding or creating the shell and
+        // accepting the connection) runs against the connection's cut and bound: the
+        // moment either resolves, the work stops and nothing more is admitted or
+        // created. The same watcher then guards the served connection below.
+        let setup = async {
+            let session = match &admitted.permission.grant {
+                Grant::TerminalAttach { session } => {
+                    // An attach needs a shell that is alive and not ended; the
+                    // coordinator signed the permission only for its owner.
+                    self.require_live(*session)?;
+                    *session
+                }
+                Grant::TerminalOpen { session, .. } if admitted.resumed => {
+                    // A permission that expired may only reconnect to the shell it
+                    // opened. It never creates one, so an expired open cannot start a
+                    // shell that was never started or that has ended.
+                    self.require_live(*session)?;
+                    *session
+                }
+                Grant::TerminalOpen {
+                    session,
+                    account,
+                    login,
+                } => {
+                    let size = serde_json::from_value(admitted.request.clone())
+                        .map_err(|_| refused("a new terminal needs its size"))?;
+                    self.open(
+                        &admitted.permission,
+                        person,
+                        *session,
+                        account.clone(),
+                        login.clone(),
+                        size,
+                    )
+                    .await?;
+                    *session
+                }
+            };
+            admitted
+                .accept(&serde_json::json!({ "session_id": session }))
+                .await?;
+            io::Result::Ok(session)
+        };
+        let session = match admitted.signed_out.clone() {
+            Some(mut watch) => {
+                // Biased: a cut or an elapsed bound that is already known is looked at
+                // first on every poll, so setup is never given another turn (no shell
+                // found or created, no connection accepted) once access has ended.
+                tokio::select! { biased;
+                    _ = watch.ended() => return Err(refused("access ended, sign in again")),
+                    result = setup => result?,
+                }
+            }
+            None => setup.await?,
+        };
+        let Admitted {
+            permission,
+            mut connection,
+            receive,
+            signed_out,
+            ..
+        } = admitted;
+        let writer = writer_id(&permission.client_key, session);
+        connection.bind(writer);
+        let id = session.into_bytes();
+        // Query replies are arbitrated from the output this viewer is sent.
+        let viewer = DirectViewer::new(id);
+        connection.tap(move |frame| {
+            if let &Frame::Output { out_seq, bytes } = frame {
+                viewer.observe(out_seq, bytes);
+            }
+        });
+        let served = daemon::run_bound_terminal_mode(
+            &connection,
+            Some(self.state.clone()),
+            false,
+            receive,
+            #[cfg(any(test, feature = "native-streams"))]
+            None,
+            Viewer::Direct {
+                session: id,
+                writer,
+                input: permission.allows(Scope::Write),
+            },
+        );
+        // When a cut or the connection's bound ends it, the person is told the
+        // truth (access ended, sign in again), not that the session ended: the shell
+        // keeps running on the machine.
+        let Some(mut signed_out) = signed_out else {
+            return served.await;
+        };
+        // The relay stays alive (pinned, not dropped) while the goodbye is written:
+        // dropping it closes the connection first.
+        tokio::pin!(served);
+        // Biased for the same reason: once access has ended, the served connection
+        // is not polled again (no input, no output). The goodbye below only writes
+        // the final close; it spends no authority.
+        tokio::select! { biased;
+            ended = signed_out.ended() => {
+                let mut bytes = Vec::new();
+                if infraternal_protocol::encode_frame_into(
+                    &Frame::Close { code: infraternal_protocol::CLOSE_ACCESS_ENDED, reason: ended.reason() },
+                    &mut bytes,
+                )
+                .is_ok()
+                {
+                    let _ = crate::channel::Channel::write(&connection, &bytes).await;
+                }
+                Ok(())
+            }
+            result = &mut served => result,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Terminals {
+    /// How many opens reached shell creation, for tests.
+    pub(crate) fn attempted_opens(&self) -> usize {
+        self.attempted_opens
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Handler for Terminals {
+    fn serves(&self, grant: &Grant) -> bool {
+        matches!(
+            grant,
+            Grant::TerminalOpen { .. } | Grant::TerminalAttach { .. }
+        )
+    }
+
+    fn serve(self: Arc<Self>, admitted: Admitted) -> Served {
+        Box::pin(async move { self.run(admitted).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Direct writer identities never collide with the server's.
+    use super::writer_id;
+    use uuid::Uuid;
+
+    /// A direct writer identity is odd stable and per key and session.
+    #[test]
+    fn a_direct_writer_identity_is_odd_stable_and_per_key_and_session() {
+        let session = Uuid::from_bytes([3; 16]);
+        let writer = writer_id(&[1; 32], session);
+        assert_eq!(writer & 1, 1);
+        assert_eq!(writer, writer_id(&[1; 32], session));
+        assert_ne!(writer, writer_id(&[2; 32], session));
+        assert_ne!(writer, writer_id(&[1; 32], Uuid::from_bytes([4; 16])));
+    }
+}

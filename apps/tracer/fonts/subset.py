@@ -124,6 +124,9 @@ def main() -> None:
         "martian-mono": ("martianvf/MartianMonoVF.ttf", None, {"wdth": 100}, {}, "IFR Web 12"),
         "inconsolata": ("inconsolata/Inconsolata-VF.ttf", None, {"wdth": 100}, {}, "IFR Web 16"),
         "lilex": ("lilex/variable/Lilex[wght].ttf", "lilex/variable/Lilex-Italic[wght].ttf", {}, {}, "IFR Web 18"),
+        # Paper Mono (#691, J1841): one upright variable face (upstream has no italic), weight axis 100-800 cut to 400-700. Its OFL names no
+        # Reserved Font Name, so the internal name stays "Paper Mono". The stylistic sets (ss01 ligatures, ss02 duospace, ...) are dropped.
+        "paper-mono": ("papermono/variable/PaperMono[wght].ttf", None, {}, {}, None),
     }
     for family, (roman, italic, roman_pins, italic_pins, rename) in families.items():
         if only is not None and family not in only:

@@ -257,6 +257,71 @@ pub(super) fn preserves_admin_rules(current: Option<&HostTable>, desired: &HostT
     })
 }
 
+/// Name prior application paths that may need a fresh connection from their former source.
+/// A local table comparison can flag changed permissions even before networking is up.
+pub(super) fn report_changed_listener_ingress(
+    current: &HostTable,
+    desired: &HostTable,
+    policy: &Policy,
+    output: &mut String,
+) {
+    let mut previous_paths = HostTable::default();
+    for previous in &current.rules {
+        if previous.verdict.as_deref() != Some("accept") {
+            continue;
+        }
+        if let [Selector::Interface(interfaces)] = previous.selectors.as_slice() {
+            for interface in interfaces {
+                for listener in &policy.listeners {
+                    // A broad accept covered this socket from every source on the
+                    // old interface, regardless of the listener rule's selectors.
+                    previous_paths.push_listener(&Listener {
+                        interface: Some(interface.clone()),
+                        address: listener.address,
+                        protocol: listener.protocol,
+                        sources: Vec::new(),
+                    });
+                }
+            }
+            continue;
+        }
+        let still_listening = policy.listeners.iter().any(|listener| {
+            let protocol = listener.protocol.to_string();
+            previous.selectors.iter().all(|selector| match selector {
+                Selector::DestinationPort {
+                    protocol: transport,
+                    port,
+                } => transport == &protocol && *port == listener.address.port(),
+                Selector::Destination(prefix) => {
+                    listener.address.ip().is_unspecified() || prefix.contains(listener.address.ip())
+                }
+                Selector::Interface(_) | Selector::Source(_) => true,
+                _ => false,
+            }) && previous
+                .selectors
+                .iter()
+                .any(|selector| matches!(selector, Selector::DestinationPort { .. }))
+        });
+        if still_listening {
+            previous_paths.push_rule(previous.clone());
+        }
+    }
+    for previous in &previous_paths.rules {
+        if !desired.rules.iter().any(|rule| rule.covers(previous))
+            && !previous_paths
+                .rules
+                .iter()
+                .any(|wider| wider != previous && wider.covers(previous))
+        {
+            let _ = writeln!(
+                output,
+                "host firewall: check changed listener ingress: {}",
+                previous.describe()
+            );
+        }
+    }
+}
+
 /// Add one product rule only when no earlier setting already rendered the same match.
 impl HostTable {
     /// Keep product output duplicate-free just like [`super::render`].
@@ -616,6 +681,27 @@ fn selector_sort_key(selector: &Selector) -> String {
 /// Port 22 is the only port a live table identifies as sshd's; a session on
 /// another port is protected by the live `SSH_CONNECTION` check instead.
 impl HostRule {
+    /// Check whether this one accept covers every packet matched by the previous rule.
+    fn covers(&self, previous: &Self) -> bool {
+        self.verdict.as_deref() == Some("accept")
+            && self.selectors.iter().all(|required| {
+                previous
+                    .selectors
+                    .iter()
+                    .any(|actual| match (required, actual) {
+                        (Selector::Source(wider), Selector::Source(narrower))
+                        | (Selector::Destination(wider), Selector::Destination(narrower)) => {
+                            wider.prefix() <= narrower.prefix()
+                                && wider.contains(narrower.address())
+                        }
+                        (Selector::Interface(wider), Selector::Interface(narrower)) => {
+                            narrower.iter().all(|name| wider.contains(name))
+                        }
+                        _ => required == actual,
+                    })
+            })
+    }
+
     /// Return whether this direct rule admits an administrator SSH path.
     fn is_admin_ssh(&self) -> bool {
         self.verdict.as_deref() == Some("accept")

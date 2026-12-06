@@ -36,6 +36,8 @@ test("the review shows who gains reach before the rule is removed, and the delet
 
 test("a large removal opens one page and confirms without asking for the rest", async ({ page }) => {
   await openRemoval(page, { removalReviewPairs: 1_000 });
+  // The whole count is on the first page, above the lines and before Remove.
+  await expect(page.locator(".sh-content").first()).toContainText("1,000 directed pairs to review.");
   await expect(page.locator(".sh-content").first()).toContainText("Builder 1 loses access");
   await expect(page.locator(".sh-content").first()).not.toContainText("Builder 9 loses access");
   expect(await called(page, "mesh.rule.preview")).toHaveLength(1);
@@ -54,4 +56,10 @@ test("optional impact pages keep the first receipt", async ({ page }) => {
   expect(previews[1]).toMatchObject({ continuation: receipt });
   await page.getByRole("button", { name: "Remove rule", exact: true }).click();
   await expect.poll(() => called(page, "mesh.grant.delete")).toEqual([{ name: "build-01-to-nix-cache", review: receipt }]);
+});
+
+test("a removal past the server's count says there are more pairs than it counted", async ({ page }) => {
+  await openRemoval(page, { removalReviewPairs: 1_001 });
+  await expect(page.locator(".sh-content").first()).toContainText("More than 1,000 directed pairs to review.");
+  await expect(page.getByRole("button", { name: "Remove rule", exact: true })).toBeVisible();
 });

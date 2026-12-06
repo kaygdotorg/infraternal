@@ -134,7 +134,7 @@ fn replacement_rejects_the_previous_process_host_certificate() {
 #[test]
 fn unauthenticated_connections_are_bounded_per_source_and_in_total() {
     // J181 M2: a peer with no key cannot exhaust the agent's descriptors.
-    let pending = Pending::default();
+    let pending = PendingBound::new(PENDING_PER_SOURCE, PENDING_TOTAL);
     let a: IpAddr = "10.254.0.7".parse().unwrap();
     let b: IpAddr = "10.254.0.8".parse().unwrap();
     let held: Vec<_> = (0..PENDING_PER_SOURCE)
