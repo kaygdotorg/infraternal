@@ -813,7 +813,7 @@ fn finish(stream: Stream, dialed: bool) -> io::Result<Connection> {
 }
 
 /// Wrap an accepted TLS stream as a channel that can be retired.
-fn channel(stream: Stream) -> TcpTls {
+pub(crate) fn channel(stream: Stream) -> TcpTls {
     let (reader, writer) = tokio::io::split(stream);
     TcpTls {
         retired: tokio::sync::watch::channel(false).0,

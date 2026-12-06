@@ -555,6 +555,8 @@ pub enum Dispatch {
 }
 // Four queued requests, one active call and four buffered replies bound admission.
 const MAX_PENDING_CALLS: usize = 9;
+/// Topic discovery retains its existing bound when a plugin admits larger calls or events.
+const MAX_SUBSCRIPTION_DISCOVERY_BYTES: usize = 64 * 1024;
 struct SocketEntry {
     entry: Arc<Entry>,
     epoch: u64,
@@ -1267,7 +1269,8 @@ impl SocketPlugins {
                     .clone()
                     .map(|entry| entry.plugin.descriptor().max_frame_len)
                     .max()
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .min(MAX_SUBSCRIPTION_DISCOVERY_BYTES);
                 if limit == 0 {
                     return Dispatch::Unhandled;
                 }
@@ -1439,7 +1442,7 @@ pub async fn compiled(pool: &sqlx::SqlitePool) -> Result<PluginRuntime, PluginEr
     compiled_with_hosts(
         pool,
         None,
-        #[cfg(feature = "release")]
+        #[cfg(any(feature = "release", feature = "secrets"))]
         None,
         #[cfg(feature = "remote")]
         crate::remote_runtime::RemoteHosts::default(),
@@ -1469,7 +1472,9 @@ fn control_plane(
 pub(crate) async fn compiled_with_hosts(
     pool: &sqlx::SqlitePool,
     public_origin: Option<&str>,
-    #[cfg(feature = "release")] database: Option<&infraternal_db::Database>,
+    #[cfg(any(feature = "release", feature = "secrets"))] database: Option<
+        &infraternal_db::Database,
+    >,
     #[cfg(feature = "remote")] hosts: crate::remote_runtime::RemoteHosts,
 ) -> Result<PluginRuntime, PluginError> {
     #[cfg(feature = "mesh")]
@@ -1512,12 +1517,23 @@ pub(crate) async fn compiled_with_hosts(
         #[cfg(feature = "desktop")]
         Arc::new(infraternal_plugin_desktop::server::DesktopServer::new(50)),
         #[cfg(all(feature = "ssh", feature = "mesh", feature = "remote"))]
-        Arc::new(crate::mesh_ssh::MeshSshPlugin::new(
-            pool.clone(),
-            hosts.ca_source(),
-            public_origin,
-        )),
+        Arc::new(
+            crate::mesh_ssh::MeshSshPlugin::new(pool.clone(), hosts.ca_source(), public_origin)
+                .with_ends(hosts.grant_keys().ends().clone()),
+        ),
     ];
+    #[cfg(feature = "secrets")]
+    let plugins = if let Some(database) = database {
+        let mut plugins = plugins;
+        plugins.push(Arc::new(
+            crate::workspace_store::WorkspacePlugin::open(database.clone())
+                .await
+                .map_err(|_| PluginError::Storage)?,
+        ));
+        plugins
+    } else {
+        plugins
+    };
     let runtime = PluginRuntime::new(plugins, "server");
     #[cfg(all(feature = "mesh", feature = "remote"))]
     let runtime = {

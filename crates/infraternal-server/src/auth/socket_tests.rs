@@ -78,6 +78,16 @@ async fn socket_fixture_from_fixture(
     f: Fixture,
     timeout: Option<Duration>,
 ) -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
+    socket_fixture_with_tcp(f, timeout, false).await
+}
+
+/// Select production `TCP_NODELAY` for measurements that also need a Nagle baseline.
+async fn socket_fixture_with_tcp(
+    f: Fixture,
+    timeout: Option<Duration>,
+    nodelay: bool,
+) -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
+    use axum::serve::ListenerExt as _;
     let (socket, _peer) = UnixStream::pair().unwrap();
     let state = crate::websocket::WebSocketState::new(
         f.auth.clone(),
@@ -95,7 +105,12 @@ async fn socket_fixture_from_fixture(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener.tap_io(move |stream| stream.set_nodelay(nodelay).unwrap()),
+            app,
+        )
+        .await
+        .unwrap();
     });
     (f, address, server)
 }
@@ -1086,6 +1101,11 @@ mod stale_resume;
 #[path = "socket_tests/canvas.rs"]
 mod canvas;
 
+/// Encrypted workspace saves and restores over the real control link.
+#[cfg(all(feature = "mesh", feature = "secrets"))]
+#[path = "socket_tests/workspace.rs"]
+mod workspace;
+
 #[path = "socket_tests/review_authority_cap.rs"]
 mod review_authority_cap;
 
@@ -1165,4 +1185,125 @@ async fn recovery_completion_notice_precedes_signed_out_socket() {
         assert!(f.auth.session(&f.session, now).await.is_err());
         server.abort();
     }
+}
+
+/// The Inbox watch precedes its first read and delivers device changes only to
+/// authorized subscribers. A new connection gets a fresh read even
+/// if nothing changed while it was disconnected.
+#[tokio::test(start_paused = true)]
+async fn inbox_waiting_devices_refresh_only_approvers_and_resync_on_reconnect() {
+    let _guard = SERIAL.lock().await;
+    let _clock = FrozenSocketTime::new().await;
+    let (f, address, server) = socket_fixture().await;
+    let now = crate::websocket::now_seconds().unwrap();
+    let member = Uuid::new_v4().to_string();
+    let member_session = random();
+    sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'member',0,'unused','member','Member')")
+        .bind(&member).execute(&f.auth.pool).await.unwrap();
+    let mut tx = f.auth.pool.begin().await.unwrap();
+    insert_session(&mut tx, &member_session, &member, "member", now, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let subscribe = |token: String| async move {
+        let cookie = format!("__Host-infraternal={token}");
+        let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
+            .await
+            .unwrap();
+        assert_server_hello(&mut socket).await;
+        client_ws_send(
+            &mut socket,
+            0,
+            &Frame::Hello {
+                version: 1,
+                caps: 0,
+                client_info: "inbox-test",
+            },
+        )
+        .await;
+        read_welcome(&mut socket).await;
+        client_ws_send(
+            &mut socket,
+            0,
+            &Frame::Subscribe {
+                sub_id: 73,
+                filter_json: br#"{"topic":"auth.device-waiting"}"#,
+            },
+        )
+        .await;
+        socket
+    };
+    let assert_refresh = |wire: Bytes| {
+        assert!(matches!(
+            decode_muxed_frame(&wire).unwrap().frame,
+            Frame::Event {
+                sub_id: 73,
+                event_json: b"{}"
+            }
+        ));
+    };
+    let mut owner = subscribe(f.session.clone()).await;
+    let mut other = subscribe(member_session).await;
+    assert_refresh(read_client_frame(&mut owner).await);
+    assert_refresh(read_client_frame(&mut other).await);
+    for approve in [true, false] {
+        let start = f
+            .auth
+            .device_join_start(
+                "iphone",
+                super::super::devices::JoinMachineRequest {
+                    host_id: Uuid::new_v4(),
+                    hostname: "iphone".into(),
+                    mode: "device".into(),
+                    execution_uid: None,
+                    key_fingerprint: format!(
+                        "SHA256:{}",
+                        FINGERPRINT_B64.encode(rand::random::<[u8; 32]>())
+                    ),
+                },
+                TEST_SOURCE,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_refresh(read_client_frame(&mut owner).await);
+        let list = f.auth.device_waiting(&f.session, now).await.unwrap();
+        assert_eq!(list["devices"].as_array().unwrap().len(), 1);
+        let code = str_field(&start, "user_code");
+        if approve {
+            f.auth.device_inspect(&f.session, code, now).await.unwrap();
+            f.auth
+                .approve_without_passkey_for_tests(&f.session, code, now)
+                .await
+                .unwrap();
+        } else {
+            for _ in 0..super::super::devices::JOIN_INSPECTIONS {
+                f.auth.device_inspect(&f.session, code, now).await.unwrap();
+            }
+        }
+        assert_refresh(read_client_frame(&mut owner).await);
+        assert_eq!(
+            f.auth.device_waiting(&f.session, now).await.unwrap()["devices"],
+            json!([])
+        );
+    }
+    client_ws_send(
+        &mut other,
+        0,
+        &Frame::Ping {
+            nonce: 73,
+            sent_us: 0,
+        },
+    )
+    .await;
+    let wire = read_client_frame(&mut other).await;
+    assert!(matches!(
+        decode_muxed_frame(&wire).unwrap().frame,
+        Frame::Pong { nonce: 73, .. }
+    ));
+    drop(owner);
+    let mut reconnect = subscribe(f.session.clone()).await;
+    assert_refresh(read_client_frame(&mut reconnect).await);
+    server.abort();
 }

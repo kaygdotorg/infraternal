@@ -1,4 +1,20 @@
 # License, advisory, source, and duplicate-version policy for the Rust graph.
+[graph]
+# Check the targets used by the workspace's builds and tests. Apply each
+# target's cfg predicates so the graph follows the same platform edges as Cargo.
+targets = [
+    "aarch64-apple-darwin",
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "wasm32-unknown-unknown",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+]
+
 [advisories]
 version = 2
 # Time-limited exceptions. cargo-deny has no native expiry, so each entry states its date and
@@ -59,4 +75,6 @@ allow-git = [
     "https://github.com/kaygdotorg/http",
     "https://github.com/kaygdotorg/hyper",
     "https://github.com/kaygdotorg/rustls",
+    # Temporary ML-DSA wipe patch and its workspace dependencies (#762).
+    "https://github.com/kaygdotorg/libcrux",
 ]

@@ -116,6 +116,8 @@ let
     outputHashes."http-1.6.0" = "sha256-FFXS5L82wl48RDB91gxN78Oc/rjyYmu1veX8rwfZ5ng=";
     outputHashes."hyper-1.13.0" = "sha256-36UCsX8o9YgId4in9aydGBTDqbNirzGIPhv3CIb80fg=";
     outputHashes."rustls-0.23.47" = "sha256-3ETZjd7syW0l0M9xdYs4jeQi7rvmpmCflrroAb/Y+z0=";
+    # This hash also covers the patched crate's dependencies from the same Git revision.
+    outputHashes."libcrux-ml-dsa-0.0.12" = "sha256-YJzhSkINc7u4fW53fd8uunKAVxHxMxQYRUH1pKDIxME=";
   };
   bunDeps = stdenv.mkDerivation {
     # The name carries the lock's hash, so a changed lock is always fetched again
@@ -168,6 +170,9 @@ let
     buildPhase = ''
       export CARGO_HOME="$TMPDIR/cargo" CARGO_TARGET_DIR="$TMPDIR/target"
       export CARGO_BUILD_JOBS="$NIX_BUILD_CORES" CARGO_NET_OFFLINE=true
+      # Match the pinned Cargo sparse registry's path after the archive build
+      # remaps CARGO_HOME to /cargo. Panic diagnostics embed these paths.
+      export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=${cargoDeps}=/cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
       mkdir -p "$CARGO_HOME"
       sed 's|directory = "cargo-vendor-dir"|directory = "${cargoDeps}"|' \
         ${cargoDeps}/.cargo/config.toml > "$CARGO_HOME/config.toml"
@@ -251,7 +256,10 @@ in stdenv.mkDerivation {
     rm "$TMPDIR/bundle/SHA256SUMS"
     export INFRATERNAL_BUILD_COMMIT=${lib.escapeShellArg revision}
     export INFRATERNAL_BUILD_DATE="$(date -u -d @${toString epoch} +%Y-%m-%dT%H:%M:%S.000Z)"
-    export TRACER_DIST=dist TRACER_SEARCH_ASSETS=${searchWeb}
+    # The web build copies the search directory with its modes, then writes
+    # compression sidecars into that copy. Stage writable modes before the copy.
+    export TRACER_DIST=dist TRACER_SEARCH_ASSETS="$TMPDIR/search-web"
+    bash ${./stage-search-assets.sh} ${searchWeb} "$TRACER_SEARCH_ASSETS"
     cp -R ${bunDeps}/node_modules apps/tracer/node_modules
     chmod -R u+w apps/tracer/node_modules
     (cd apps/tracer && bun run build)

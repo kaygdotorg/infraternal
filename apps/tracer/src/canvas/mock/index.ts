@@ -106,10 +106,12 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
   const accessScene = query.get("accessleft");
   const accessLater = query.get("accesslater") === "1";
   const accessLeft = accessScene ? createAccessReportInbox(core, mockAccessReports(accessScene, world.role === "operator", accessLater)) : undefined;
-  // The mock shows a report arriving after the first read.
-  if (accessLater) window.setTimeout(() => { void accessLeft?.refresh(); }, 3500);
+  void accessLeft?.refresh();
+  // The test double sends one fixture notice after the empty snapshot.
+  const reportArrival = accessLater ? window.setTimeout(() => { void accessLeft?.refresh(); }, 3500) : undefined;
   // `?waiting=1` (#580): two devices waiting to be approved, one with the longest name a device may have.
   const waiting = query.get("waiting") === "1" ? createDevicesWaitingInbox(core, mockDevicesWaiting(), () => undefined) : undefined;
+  void waiting?.refresh();
   const addHost = createAddHost(core, {
     host: createWindowFlowHost(() => canvas.cx, createOverlayFlowHost(core.stage)),
     service: provisioning,
@@ -393,6 +395,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     setCanvasLock: (on: boolean) => cx.nav.setCanvasLock(on),
     /** The fake Mesh server and what the Mesh view has on screen (specs drive and read these). */
     mesh: {
+      measureRemovalDialog: async () => (await import("./measure-removal-dialog")).measureRemovalDialog(mesh.server),
       server: () => mesh.server,
       status: () => mesh.status(),
       pins: () => mesh.pins(),
@@ -422,6 +425,7 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
   return {
     dispose() {
       authority.dispose();
+      window.clearTimeout(reportArrival);
       accessLeft?.dispose();
       waiting?.dispose();
       setupDemo?.dispose();

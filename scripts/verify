@@ -226,6 +226,27 @@ verify_integration() {
     )
 }
 
+# The hidden-work budget uses a production bundle and a private server. Run only its idle row
+# and scheduling canaries here. Full recovery and timing checks belong to verify integration.
+verify_hidden_work() (
+    local repo_dir="$(cd -- "${script_dir}/.." && pwd)"
+    local native_target evidence
+    case "$(uname -m)" in
+        x86_64) native_target=x86_64-unknown-linux-musl ;;
+        aarch64) native_target=aarch64-unknown-linux-musl ;;
+        *) printf 'unsupported hidden-work gate host: %s\n' "$(uname -m)" >&2; return 1 ;;
+    esac
+    export INFRATERNAL_BIN="$VERIFY_TARGET_DIR/$native_target/release/infraternal"
+    evidence="$(mktemp -d)" || return $?
+    trap 'rm -rf -- "$evidence"' EXIT
+    export INFRATERNAL_EVIDENCE_DIR="$evidence"
+    export TRACER_TEST_BROWSER=chromium TRACER_MEASURE_ONLY=0 TRACER_BACKGROUND_LINK_ONLY=0
+    cd -- "$repo_dir/apps/tracer" &&
+        bun x playwright install --only-shell chromium &&
+        bun x playwright test -c playwright.real.config.ts real/background-tab.spec.ts \
+            --grep 'settled hidden tab|hidden work probe'
+)
+
 if [[ $# -ne 1 ]]; then
     printf 'usage: scripts/verify {quick|fast|iterate|nightly|integration|browser|latency|bench}\n' >&2
     exit 2
@@ -250,9 +271,15 @@ case "$1" in
         python3 "${script_dir}/release/deploy_test.py"
         python3 "${script_dir}/release/staging_artifacts_test.py"
         bun test "${script_dir}/release/deploy-review.test.ts"
+        # Check compression of staged release assets before the Rust build.
+        (cd -- "$repo_root/apps/tracer" && bun test ./precompress.test.ts)
         python3 "${script_dir}/latency_proxy.py" self-test --samples 3 --forwarding-only
         CARGO_TARGET_DIR="$target_dir" rust_verify_fast "$mode"
         CARGO_TARGET_DIR="$target_dir" ts_verify_fast
+        if [[ "$mode" == final ]]; then
+            printf '\n==> Required hidden browser app work\n'
+            verify_hidden_work
+        fi
         if [[ "$mode" == iterate ]]; then
             printf '\nITERATE gate passed. This is not the final gate: run scripts/verify fast before reporting done.\n'
         fi
@@ -272,6 +299,14 @@ case "$1" in
                 -- --ignored --nocapture --test-threads=1 2>&1 | tr -c '[:print:]\n' '.'
         }
         CARGO_TARGET_DIR="$target_dir" rust_run_gate "VT nightly corpus" vt_nightly_corpus
+        # The exhaustive node authorization model (#580): millions of states, so it
+        # runs here and not in the workspace row, which runs a bounded search of the
+        # same model. The printed state counts are the receipt.
+        node_model_exhaustive() {
+            cargo test --release --locked -p infraternal-server --features remote --lib node_sign_in::model \
+                -- --ignored --nocapture --test-threads=1 2>&1 | tr -c '[:print:]\n' '.'
+        }
+        CARGO_TARGET_DIR="$target_dir" rust_run_gate "node authorization model (exhaustive)" node_model_exhaustive
         rust_print_summary
         exit "$RUST_GATE_FAILED"
         ;;

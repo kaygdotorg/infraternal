@@ -190,6 +190,7 @@ async fn an_approved_request_has_no_look_left_to_spend() {
         spend_inspection(&mut transaction, &waiting.entry(), NOW)
             .await
             .unwrap()
+            .spent
     );
     transaction.commit().await.unwrap();
     f.auth
@@ -201,6 +202,7 @@ async fn an_approved_request_has_no_look_left_to_spend() {
         !spend_inspection(&mut transaction, &waiting.entry(), NOW)
             .await
             .unwrap()
+            .spent
     );
     transaction.commit().await.unwrap();
     assert_eq!(inspections(&f.auth, &waiting.code).await, 1);

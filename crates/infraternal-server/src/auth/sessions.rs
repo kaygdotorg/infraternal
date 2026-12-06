@@ -56,6 +56,7 @@
 //! until its callers move.
 use super::{Auth, Error, Result, Row, SESSION, Serialize, hash};
 use infraternal_db::rusqlite::{OptionalExtension, Transaction, params};
+use std::sync::Arc;
 
 /// The columns a `Session` is built from, shared by the read and the slide so
 /// both return exactly the same row. A macro, so `concat!` can splice it into
@@ -85,7 +86,7 @@ const SQL_DROP_EXPIRED_PENDING: &str =
     "DELETE FROM sessions WHERE token_hash=? AND unlocked=0 AND expires<=?";
 /// The socket renewal: slide by `SESSION` from SQLite's own clock, only while
 /// still live. Binds: `SESSION`, token hash, user.
-const SQL_RENEW: &str = "UPDATE sessions SET expires=unixepoch()+? WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>unixepoch()";
+const SQL_RENEW: &str = "UPDATE sessions SET expires=unixepoch()+?1 WHERE token_hash=?2 AND user_id=?3 AND unlocked=1 AND expires>unixepoch() AND expires<unixepoch()+?1";
 /// A live row's cookie ordering and deadline. Binds: token hash, now.
 const SQL_COOKIE_STATE: &str =
     "SELECT login_sequence,expires,unlocked FROM sessions WHERE token_hash=? AND expires>?";
@@ -377,12 +378,19 @@ impl Auth {
     async fn slide(&self, token_hash: String, now: i64, pending: bool) -> Result<Option<Slid>> {
         #[cfg(test)]
         self.count_session_write();
-        match &self.db {
-            Some(db) => Ok(db
-                .write(move |tx| slide_on_pool(tx, &token_hash, now, pending))
-                .await?),
-            None => self.slide_on_sqlx(&token_hash, now, pending).await,
+        let row = match &self.db {
+            Some(db) => {
+                db.write(move |tx| slide_on_pool(tx, &token_hash, now, pending))
+                    .await?
+            }
+            None => self.slide_on_sqlx(&token_hash, now, pending).await?,
+        };
+        if row.as_ref().is_some_and(|row| row.unlocked)
+            && let Some(observer) = self.session_extended_observer.get()
+        {
+            observer();
         }
+        Ok(row)
     }
 
     /// Delete the token's expired pending login (`SQL_DROP_EXPIRED_PENDING`,
@@ -544,14 +552,24 @@ impl Auth {
     /// cookie is selected (an ambiguous ordering) is the account the one that all live presented
     /// bearers share; bearers of more than one account then refuse the logout with nothing deleted.
     /// A browser may hold another account's cookie, and logging out here must never end that session.
-    pub async fn logout_presented(&self, selected: Option<&str>, tokens: &[&str]) -> Result<()> {
+    /// Return the extension profiles those committed revocations removed.
+    pub async fn logout_presented(
+        &self,
+        selected: Option<&str>,
+        tokens: &[&str],
+    ) -> Result<Vec<String>> {
         let Some(account) = self.logout_account(selected, tokens).await? else {
-            return Ok(());
+            return Ok(Vec::new());
         };
+        let extension_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
         for token in tokens {
-            self.revoke_session(token, Some(&account)).await?;
+            self.revoke_session(token, Some(&account), Some(extension_ids.clone()))
+                .await?;
         }
-        Ok(())
+        let mut extension_ids = extension_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(std::mem::take(&mut *extension_ids))
     }
 
     /// The account a logout acts for, or `None` when its selected bearer is already gone; see
@@ -588,16 +606,45 @@ impl Auth {
         }
     }
 
+    /// Have `observer` told whenever sign-ins end (a logout, a person's removal, a
+    /// recovery), once per server; a second registration is ignored (#580).
+    pub(crate) fn on_sign_out(&self, observer: super::SessionObserver) {
+        let _ = self.sign_out_observer.set(observer);
+    }
+
+    /// Tell the direct-session engine when activity extends a live sign-in.
+    /// Only the direct lane registers this observer.
+    #[cfg(feature = "remote")]
+    pub(crate) fn on_session_extended(&self, observer: super::SessionObserver) {
+        let _ = self.session_extended_observer.set(observer);
+    }
+
+    /// Tell the observer that sign-ins ended outside a logout (a person's
+    /// removal or a recovery), after the change committed.
+    pub(crate) fn sessions_ended(&self) {
+        if let Some(observer) = self.sign_out_observer.get() {
+            observer();
+        }
+    }
+
     /// Revoke the current session immediately.
     pub async fn logout(&self, token: &str) -> Result<()> {
-        self.revoke_session(token, None).await
+        self.revoke_session(token, None, None).await
     }
 
     /// Delete one session by bearer, only within `account` when given, and publish the revocation.
-    async fn revoke_session(&self, token: &str, account: Option<&str>) -> Result<()> {
+    /// Report profile IDs only after the same session deletion commits.
+    async fn revoke_session(
+        &self,
+        token: &str,
+        account: Option<&str>,
+        extension_ids: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    ) -> Result<()> {
         let session_hash = hash(token);
         let account = account.map(str::to_owned);
         let revocations = self.revocations.clone();
+        let sign_out_observer = self.sign_out_observer.clone();
+        let extension_profiles = self.extension_profiles.clone();
         // Pool waiters remain cancellable. Only work that already owns a connection
         // is detached, so the pool also bounds unfinished logout tasks.
         let mut connection = self.pool.acquire().await?;
@@ -617,6 +664,13 @@ impl Auth {
             .fetch_all(&mut *connection)
             .await?;
             if let Some(user) = users.pop() {
+                let revoked = extension_profiles.revoke_session(&session_hash);
+                if let Some(extension_ids) = extension_ids {
+                    extension_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(revoked);
+                }
+                if let Some(observer) = sign_out_observer.get() {
+                    observer();
+                }
                 revocations.publish(&user, Some(session_hash));
             }
             Ok(())
@@ -689,26 +743,33 @@ impl Auth {
         let db = self.db.clone();
         let token_hash = hash(token);
         let user = user.to_owned();
+        let extended = self.session_extended_observer.get().cloned();
         Box::pin(async move {
             let _hold = hold;
             // SQLite's own clock, read when the statement runs: a renewal that
             // waited behind a writer judges the session at that moment.
-            if let Some(db) = db {
-                let _ = db
-                    .write(move |tx| {
+            let changed = if let Some(db) = db {
+                db.write(move |tx| {
+                    Ok::<_, infraternal_db::Error>(
                         tx.prepare_cached(SQL_RENEW)?
-                            .execute(params![SESSION, token_hash, user])?;
-                        Ok::<_, infraternal_db::Error>(())
-                    })
-                    .await;
-                return;
+                            .execute(params![SESSION, token_hash, user])?
+                            > 0,
+                    )
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                sqlx::query(SQL_RENEW)
+                    .bind(SESSION)
+                    .bind(token_hash)
+                    .bind(user)
+                    .execute(&pool)
+                    .await
+                    .is_ok_and(|result| result.rows_affected() > 0)
+            };
+            if changed && let Some(observer) = extended {
+                observer();
             }
-            let _ = sqlx::query(SQL_RENEW)
-                .bind(SESSION)
-                .bind(token_hash)
-                .bind(user)
-                .execute(&pool)
-                .await;
         })
     }
 
@@ -722,9 +783,19 @@ impl Auth {
         now: i64,
         hold: impl Send + 'static,
     ) -> impl std::future::Future<Output = Result<i64>> + Send + 'static {
+        self.live_expiry_for_hash(hash(token), user, now, hold)
+    }
+
+    /// Check the originating web session without storing its bearer with a browser profile.
+    pub(super) fn live_expiry_for_hash(
+        &self,
+        token_hash: String,
+        user: &str,
+        now: i64,
+        hold: impl Send + 'static,
+    ) -> impl std::future::Future<Output = Result<i64>> + Send + 'static {
         let pool = self.pool.clone();
         let db = self.db.clone();
-        let token_hash = hash(token);
         let user = user.to_owned();
         #[cfg(test)]
         let reads = self.authority_reads.clone();
@@ -755,6 +826,29 @@ impl Auth {
     }
 }
 
+/// Transaction-local authority check shared by the two database drivers.
+const SQL_REQUIRE_LIVE_TX: &str = "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 \
+     AND expires>MAX(?,unixepoch()))";
+
+/// Require a live and unlocked session inside the workspace read or write transaction.
+#[cfg(feature = "secrets")]
+pub(crate) fn require_live_session_rusqlite(
+    tx: &Transaction<'_>,
+    token_hash: &str,
+    user: &str,
+    now: i64,
+) -> Result<()> {
+    let live: bool = tx
+        .prepare_cached(SQL_REQUIRE_LIVE_TX)
+        .map_err(infraternal_db::Error::from)?
+        .query_row(params![token_hash, user, now], |row| row.get(0))
+        .map_err(infraternal_db::Error::from)?;
+    if !live {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+
 /// Check, inside the caller's writer transaction, that this session is still live and unlocked
 /// by both the caller's clock and SQLite's.
 ///
@@ -768,15 +862,12 @@ pub(crate) async fn require_live_session_tx(
     user: &str,
     now: i64,
 ) -> Result<()> {
-    let live: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 \
-         AND expires>MAX(?,unixepoch()))",
-    )
-    .bind(token_hash)
-    .bind(user)
-    .bind(now)
-    .fetch_one(&mut **tx)
-    .await?;
+    let live: bool = sqlx::query_scalar(SQL_REQUIRE_LIVE_TX)
+        .bind(token_hash)
+        .bind(user)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await?;
     if !live {
         return Err(Error::Denied);
     }

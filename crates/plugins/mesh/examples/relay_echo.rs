@@ -184,6 +184,7 @@ async fn main() {
             .relays
             .iter()
             .map(|relay| RelaySpec {
+                lookup_port: None,
                 address: Some(relay.address),
                 websocket: false,
                 name: relay.name.clone(),
@@ -207,6 +208,7 @@ async fn main() {
             say(match event {
                 Event::RelayUp { relay } => json!({"event": "relay_up", "relay": relay}),
                 Event::RelayDown { relay } => json!({"event": "relay_down", "relay": relay}),
+                Event::CarriersChanged => continue,
                 Event::Active { relay, .. } => json!({"event": "active", "relay": relay}),
             });
         }

@@ -653,6 +653,17 @@ impl VaultUnlockSession {
         }
     }
 
+    /// Borrow the workspace key after the existing account unlock, including QR.
+    ///
+    /// Returns `None` while the account is locked.
+    #[must_use]
+    pub fn workspace_key(&self) -> Option<crate::workspace::WorkspaceKey<'_>> {
+        let VaultSessionState::Unlocked(ref dek) = self.state else {
+            return None;
+        };
+        crate::workspace::WorkspaceKey::new(&self.user_id, dek).ok()
+    }
+
     /// Attempts unlock with an optional passkey PRF result and stored passkey wrap.
     ///
     /// If `prf_output` is `None` (the passkey signed in without PRF), transitions
@@ -861,7 +872,11 @@ impl VaultUnlockSession {
 
 /// An AES-256-GCM cipher keyed by HKDF-SHA256 over `ikm`. The key is derived
 /// into one wiped place and never returned by value.
-fn derived_cipher(salt: &[u8], ikm: &[u8], info: &[u8]) -> Result<Aes256Gcm, UnlockError> {
+pub(crate) fn derived_cipher(
+    salt: &[u8],
+    ikm: &[u8],
+    info: &[u8],
+) -> Result<Aes256Gcm, UnlockError> {
     let mut key = Zeroizing::new([0u8; KEY_BYTES]);
     Hkdf::<Sha256>::new(Some(salt), ikm)
         .expand(info, key.as_mut_slice())

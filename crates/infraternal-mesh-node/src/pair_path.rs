@@ -178,6 +178,12 @@ impl PairDirectState {
         self.on
     }
 
+    /// Whether the direct path carries the pair and its engine proof has completed.
+    #[must_use]
+    pub fn confirmed_direct(&self) -> bool {
+        self.on && !self.provisional
+    }
+
     /// Whether `endpoint` has answered at least one probe.
     #[must_use]
     pub fn answered(&self) -> bool {

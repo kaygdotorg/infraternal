@@ -209,7 +209,7 @@ async fn a_question_under_way_is_not_asked_again() {
     let ask = || {
         let (calls, held) = (calls.clone(), held.clone());
         let key = ("w.example".to_owned(), 443, Some(Family::V4));
-        flight.join(key, move || {
+        flight.join(key, false, move || {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // A resolver that answers only when the test lets it.
             held.lock().unwrap().recv().unwrap();
@@ -253,7 +253,7 @@ async fn an_old_question_is_asked_again_on_at_most_two_threads() {
     // Each caller brings a thread that answers once its gate opens; only a caller that
     // gets a thread of its own uses it.
     let ask = |gate: std::sync::mpsc::Receiver<()>| {
-        flight.join(key.clone(), move || {
+        flight.join(key.clone(), false, move || {
             gate.recv().unwrap();
             Ok(vec![V4.parse().unwrap()])
         })
@@ -292,6 +292,35 @@ async fn begin<T>(work: &mut (impl Future<Output = T> + Unpin)) {
     }
 }
 
+/// A fresh dial starts a different question and refuses to join at the thread cap.
+#[tokio::test]
+async fn a_fresh_question_cannot_reuse_a_blocked_answer() {
+    let flight = SingleFlight::default();
+    let key = ("fresh.example".to_owned(), 443, Some(Family::V4));
+    let ask = |fresh| {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let work = Box::pin(flight.join(key.clone(), fresh, move || {
+            let _ = held.recv();
+            Ok(if fresh { Vec::new() } else { addresses(&[V4]) })
+        }));
+        (work, release)
+    };
+    let (mut first, _release_first) = ask(false);
+    begin(&mut first).await;
+    let (mut second, release_second) = ask(true);
+    begin(&mut second).await;
+    assert_eq!(
+        flight
+            .join(key.clone(), true, || panic!("third native worker"))
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock,
+    );
+    release_second.send(()).unwrap();
+    assert_eq!(second.await.unwrap(), Vec::<SocketAddr>::new());
+}
+
 /// J1495-7: the process's questions are joined for one second and asked again after it.
 #[tokio::test]
 async fn a_question_is_joined_for_one_second_by_default() {
@@ -300,7 +329,7 @@ async fn a_question_is_joined_for_one_second_by_default() {
     let key = ("w.example".to_owned(), 443, None);
     let ask = || {
         let (open, gate) = std::sync::mpsc::channel::<()>();
-        let asked = Box::pin(flight.join(key.clone(), move || {
+        let asked = Box::pin(flight.join(key.clone(), false, move || {
             let _ = gate.recv();
             Ok(Vec::new())
         }));

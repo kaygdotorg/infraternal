@@ -92,6 +92,8 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
     let (changes, notice) = watch::channel(());
     let (restarts, restart_notice) = watch::channel(());
     let (inventory, _snapshot) = watch::channel(SessionInventoryState::Pending);
+    #[cfg(feature = "mesh")]
+    let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
     tokio::spawn(run_actor(
         Source::Fixture {
             connections: std::collections::VecDeque::from([link_a, link_b]),
@@ -103,6 +105,8 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
         changes,
         restarts,
         inventory.clone(),
+        #[cfg(feature = "mesh")]
+        relay_wakes.clone(),
     ));
     let agent = EmbeddedAgent {
         commands,
@@ -113,6 +117,8 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
         next_attachment_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         session_inventory: inventory,
         reported_os: tokio::sync::watch::channel(None).0,
+        #[cfg(feature = "mesh")]
+        relay_wakes,
     };
     let attachment = agent.attach(SESSION, 0, 0, STREAM).await.unwrap();
     let (_input, mut output) = attachment.split();

@@ -697,6 +697,18 @@ impl Resolver {
         }
     }
 
+    /// Restores an already committed listener and its records after a process restart.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_snapshot_for_node(records: Records) -> io::Result<Self> {
+        Self::bind_records(records.local_address(), records, system_port_for_node())
+    }
+
+    /// Serves the `NetworkManager` forwarder through a stable loopback endpoint.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_host_forwarder(records: Records) -> io::Result<Self> {
+        Self::bind_records(Ipv4Addr::LOCALHOST, records, false)
+    }
+
     /// Starts serving on `address` with no names, so both protocols and eligible ports are held before publish.
     #[cfg(target_os = "linux")]
     pub(crate) fn bind_empty_for_node(address: Ipv4Addr) -> io::Result<Self> {
@@ -834,6 +846,25 @@ impl Resolver {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(records));
     }
+
+    /// Removes the current snapshot, including any replies queued under it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn withdraw(&self) {
+        *self
+            .records
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Clones the current immutable records without holding a lock during host operations.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn snapshot(&self) -> io::Result<Arc<Records>> {
+        self.records
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or(io::ErrorKind::NotConnected.into())
+    }
 }
 
 /// Root Linux nodes also offer the optional port 53 compatibility listener.
@@ -895,6 +926,33 @@ mod source_tests {
         send_udp_if_active(&published, &active, &tx, rx.local_addr()?, b"active", None);
         let len = rx.recv(&mut received)?;
         assert_eq!(&received[..len], b"active");
+        Ok(())
+    }
+
+    /// A TCP response queued before the owner changed cannot write any bytes.
+    #[test]
+    fn retired_snapshot_cannot_write_a_queued_tcp_response() -> io::Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut reader = TcpStream::connect(listener.local_addr()?)?;
+        let (writer, address) = listener.accept()?;
+        let mut client = TcpClient::new(writer, address);
+        let retired = Arc::new(Records::empty(Ipv4Addr::LOCALHOST));
+        let active = Arc::new(Records::empty(Ipv4Addr::LOCALHOST));
+        let published = Arc::new(Published::new(Some(active)));
+        client.output.extend_from_slice(b"retired");
+        client.reply_snapshot = Some(retired);
+        assert!(!service_tcp_client(
+            &mut client,
+            PollFlags::POLLOUT,
+            &published,
+            &DropLog::default()
+        ));
+        reader.set_nonblocking(true)?;
+        assert!(
+            reader
+                .read(&mut [0])
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        );
         Ok(())
     }
 

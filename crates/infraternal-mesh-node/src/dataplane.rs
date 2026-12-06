@@ -45,10 +45,10 @@ pub struct Identity {
     pub rotation_continuity: bool,
 }
 
-/// Explicit pair rules replace this fallback, so port grants also narrow an open mesh.
+/// The own-machines starter's saved state (D421/D425). Node snapshots
+/// contain the compiled result for each peer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DefaultPolicy {
-    /// A new mesh starts open [216,429].
     #[default]
     Allow,
     Deny,
@@ -97,6 +97,16 @@ pub struct Peer {
 }
 
 impl Peer {
+    /// The key currently owning this peer's routes and relay session.
+    #[must_use]
+    pub fn active_key(&self) -> PublicKey {
+        if self.previous_active {
+            self.previous_key.unwrap_or(self.key)
+        } else {
+            self.key
+        }
+    }
+
     /// The mesh addresses this node should route to the peer: always the IPv4 one, and the IPv6
     /// one unless the peer is [`ipv4_only`](Self::ipv4_only). Every place that installs a peer
     /// route or allowed IP uses this one list, so IPv4-only peers are skipped everywhere alike.

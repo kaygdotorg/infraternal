@@ -18,7 +18,7 @@ remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-root
 default = ["plugin-host-facts"]
 plugin-host-facts = ["dep:infraternal-plugin-host-facts"]
 
-mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns"]
+mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns", "infraternal-plugin-api/native-wire"]
 proxy = ["dep:infraternal-plugin-proxy", "dep:tracing"]
 credential-proxy = ["infraternal-plugin-mesh?/credential-proxy"]
 
@@ -35,7 +35,7 @@ infraternal-protocol.workspace = true
 infraternal-link.workspace = true
 infraternal-plugin-api = { path = "../infraternal-plugin-api", version = "0.1.0" }
 infraternal-shim = { workspace = true, features = ["async-fd"] }
-nix = { workspace = true, features = ["inotify", "event", "dir", "net", "fs"] }
+nix = { workspace = true, features = ["inotify", "event", "dir", "net", "fs", "time"] }
 tokio = { workspace = true, features = ["net", "io-util", "process", "time"] }
 uuid.workspace = true
 serde.workspace = true
@@ -79,7 +79,7 @@ workspace = true
 [dev-dependencies]
 infraternal-test-support.workspace = true
 # Names the link tests make up, so they can say which address family answers late.
-infraternal-plugin-api = { workspace = true, features = ["test-resolver"] }
+infraternal-plugin-api = { workspace = true, features = ["test-resolver", "direct-lane"] }
 # Frozen extension vectors remain covered without adding them to shipping terminals.
 infraternal-protocol = { workspace = true, features = ["desktop"] }
 # Safe monotonic timestamps align opt-in test diagnostics with external profiles.
@@ -96,6 +96,11 @@ ring.workspace = true
 # Real-host proof of the root upgrade's host half (#399); never shipped.
 [[example]]
 name = "privilege-elevate-proof"
+required-features = ["remote"]
+
+# Times key echo on the direct path against the server path (#580); never shipped.
+[[example]]
+name = "direct-echo"
 required-features = ["remote"]
 
 # Opt-in probe driver; never linked into the product binary.

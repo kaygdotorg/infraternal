@@ -7,9 +7,7 @@
 //! or revoked host and malformed row gives the empty grant, which refuses
 //! everything: there is no fallback that widens access.
 
-use infraternal_plugin_api::login_access::{
-    self, Account, HostFacts, HostRef, Hosts, LoginGrant, Rule, Subject,
-};
+use infraternal_plugin_api::login_access::{self, HostFacts, HostRef, LoginGrant, Rule};
 use sqlx::{SqliteConnection, SqlitePool};
 
 /// The stored form of a host: empty for the server's own host, else the 16 ID bytes.
@@ -31,19 +29,7 @@ type RuleRow = (Option<String>, String, Option<String>, Option<Vec<u8>>);
 /// Read one row into a rule; a row the schema should have refused gives `None`.
 fn rule(row: RuleRow) -> Option<Rule> {
     let (subject, kind, account, host) = row;
-    Some(Rule {
-        subject: subject.map_or(Subject::Everyone, Subject::Person),
-        account: match (kind.as_str(), account) {
-            ("own", None) => Account::OwnUsername,
-            ("any", None) => Account::Any,
-            ("named", Some(account)) => Account::Named(account),
-            _ => return None,
-        },
-        hosts: match host {
-            None => Hosts::All,
-            Some(key) => Hosts::Host(host_ref(&key)?),
-        },
-    })
+    Rule::from_storage(subject, &kind, account, host.as_deref())
 }
 
 /// The login grant for `person` on `host` (`None` is the server's own host).

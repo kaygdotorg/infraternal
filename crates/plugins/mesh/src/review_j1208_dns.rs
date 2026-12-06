@@ -244,6 +244,9 @@ fn review_j1208_server_name_is_not_routed_to_resolved() {
 }
 
 /// Checks the host integration with a public mesh suffix and a native resolver fixture.
+///
+/// Needs the `relay` feature: it protects a relay host name from the mesh suffix.
+#[cfg(feature = "relay")]
 #[test]
 #[ignore = "MESH_REVIEW_PROBE: run with scripts/review-j1208-resolved-scope in throwaway namespaces."]
 fn review_j1679_public_suffix_keeps_native_resolver() {
@@ -324,7 +327,6 @@ fn review_j1679_public_suffix_keeps_native_resolver() {
         io::ErrorKind::PermissionDenied
     );
     fs::set_permissions(HOSTS_PATH, mode).expect("restore fixture mode");
-    #[cfg(feature = "relay")]
     assert_native_public_lookup(
         &native,
         &[

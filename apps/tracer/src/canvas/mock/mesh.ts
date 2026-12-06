@@ -90,7 +90,8 @@ export function createMockMesh(world: MockWorld): MockMesh {
     addGrant: (from, to) => inner.addGrant(from, to),
     moveGrant: (g, to) => inner.moveGrant(g, to),
     renameGrant: (g, name) => inner.renameGrant(g, name),
-    removeGrant: (g) => inner.removeGrant(g),
+    reviewGrantRemoval: (g) => inner.reviewGrantRemoval(g),
+    removeGrant: (g, review, onSuccess) => inner.removeGrant(g, review, onSuccess),
     renameNode(name, newName) {
       return inner.renameNode(name, newName).then(() => { const pin = pinned.get(name); if (pin) { pinned.delete(name); pinned.set(newName.trim(), pin); } });
     },
