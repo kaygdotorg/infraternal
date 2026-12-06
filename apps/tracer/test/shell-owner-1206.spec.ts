@@ -163,7 +163,8 @@ test("drawer: every row answers a finger tap [o1206b]", async ({ browser }) => {
   for (const id of ids.slice(0, 20)) {
     await open(page, 393, 852, "#/console");
     await openDrawer();
-    const target = page.locator(`.sh-sidebar [data-id="${id}"]`).first();
+    // A section's id is on its box: press its title, as a finger would, not the middle of the box.
+    const target = page.locator(`.sh-sidebar .bm-sec[data-id="${id}"] > .bm-head, .sh-sidebar .bm-leaf[data-id="${id}"]`).first();
     if ((await target.count()) === 0) continue;
     await target.scrollIntoViewIfNeeded();
     const state = (): Promise<string> => page.evaluate(() => `${document.querySelector(".sh-root")!.hasAttribute("data-phone-sidebar")}|${document.querySelector(".sh-sidebar")!.innerHTML.length}|${location.hash}`);
@@ -175,3 +176,31 @@ test("drawer: every row answers a finger tap [o1206b]", async ({ browser }) => {
   }
   expect(dead, "drawer rows that did nothing when tapped").toEqual([]);
 });
+// [o1206b] Owner, 2026-12-06: "why the white background text build01?" Text never gets a fill of its own, on glass or on the page: walk from every title and
+// heading up to its bar or page and fail on any filled box on the way, whatever rule made it. A row's own title inside a card (`.ui-grouped-title`) is not
+// read: the card is the row's surface, not a fill behind a bar's name or a page heading.
+for (const [where, hash, isPhone] of [["phone bar", "#/console", true], ["phone page", "#/settings/themes", true], ["phone container page", "#/containers", true], ["desktop page", "#/settings/themes", false]] as const) {
+  test(`text: no fill behind a title or heading on the ${where} [o1206b]`, async ({ browser }) => {
+    const page = isPhone ? await phone(browser) : await (await browser.newContext()).newPage();
+    await open(page, isPhone ? 393 : 1440, isPhone ? 852 : 900, hash);
+    // sleep: the bar's own motion has no completion event; 250 ms is longer than any of them
+    await page.waitForTimeout(250);
+    const filled = await page.evaluate(() => {
+      const out: string[] = [];
+      const titles = [...document.querySelectorAll<HTMLElement>(".sh-dock-name, .sh-h1, .ui-window-caption, .sh-pill-heading, .sh-merged-pill, .ui-window-pill")]
+        .filter((e) => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden" && (e.textContent ?? "").trim() !== "");
+      for (const title of titles) {
+        // From the title up to (not including) its bar: a pill's own tint is the bar's control, not a fill behind text, so a pill is only read inside.
+        const stop = title.closest(".sh-float, .sh-body, .ui-window-head");
+        for (let n: Element | null = title; n && n !== stop && n !== document.body; n = n.parentElement) {
+          if (n.matches(".ui-window-pill, .sh-merged-pill, .sh-dock-pill") && n === title) continue;
+          const c = getComputedStyle(n);
+          const alpha = ((): number => { const m = c.backgroundColor.match(/\/\s*([\d.]+)\)|rgba\([^)]*,\s*([\d.]+)\)/); return m ? Number(m[1] ?? m[2]) : c.backgroundColor === "rgba(0, 0, 0, 0)" || c.backgroundColor === "transparent" ? 0 : 1; })();
+          if (alpha > 0.02 || c.backgroundImage !== "none") out.push(`${(title.className || title.tagName).toString().slice(0, 24)} <- ${n.tagName.toLowerCase()}.${[...n.classList].join(".").slice(0, 30)} ${c.backgroundColor}`);
+        }
+      }
+      return [...new Set(out)];
+    });
+    expect(filled, "filled boxes behind titles and headings").toEqual([]);
+  });
+}
