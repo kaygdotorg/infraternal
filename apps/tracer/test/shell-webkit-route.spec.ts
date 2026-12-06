@@ -15,7 +15,7 @@ import { devices, webkit } from "playwright";
  * terminal. This spec guards the real preview build in WebKit. `#/secrets` joins when that section exists.
  */
 const routes = [
-  ["#/settings/themes", /^Presets$/],
+  ["#/settings/themes", /^Appearance$/],
   ["#/mesh", /build-01|nix-cache/],
 ] as const;
 

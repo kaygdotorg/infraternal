@@ -72,3 +72,26 @@ test("the page heading is gone before 45% of its travel and the content keeps fu
   expect(late.h1, "the heading is gone by 46% of its travel").toBeLessThan(0.05);
   expect(late.content, "nothing fades the content").toBe(1);
 });
+
+// [o1206 names] Owner, 2026-12-06: "The second tab bar says Presets and the page title says something else", and "why did appearance become presets instead of
+// presets becoming a nested section?". The window, its tab and its heading say Appearance; Presets is the heading of a section inside it and a leaf in the tree.
+for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900]] as const) {
+  test(`names: the Appearance page, its bar and its heading are one word, and Presets is a section inside it, on the ${label} [o1206 names]`, async ({ browser }) => {
+    const page = label === "phone" ? await phone(browser) : await (await browser.newContext()).newPage();
+    await open(page, width, height, "#/settings/themes");
+    const seen = await page.evaluate(() => {
+      const shown = (sel: string): HTMLElement[] => [...document.querySelectorAll<HTMLElement>(sel)].filter((e) => e.getClientRects().length > 0);
+      const text = (e: HTMLElement | undefined): string => (e?.textContent ?? "").trim();
+      return {
+        h1: text(shown(".sh-body > .sh-h1")[0]),
+        bar: text(shown(".sh-dock-name, .ui-window-pill")[0]).replace(/\s+/g, " "),
+        sections: shown(".sh-content .ui-ts-title").map(text),
+        presets: shown(".sh-content .ui-ts-title").filter((h) => text(h) === "Presets").length,
+      };
+    });
+    expect(seen.h1).toBe("Appearance");
+    expect(seen.bar, "the bar names the page as the heading does").toContain("Appearance");
+    expect(seen.bar).not.toContain("Presets");
+    expect(seen.presets, `a Presets heading inside the page: ${JSON.stringify(seen.sections)}`).toBe(1);
+  });
+}

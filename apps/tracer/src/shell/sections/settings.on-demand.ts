@@ -285,7 +285,9 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
 
   for (const spot of spots(SETTINGS_MAP).filter(supported)) {
     const { comp, group } = spot;
-    const title = titleFor(spot);
+    // The Presets page is the Appearance window's first page: the window, its tab and its heading say Appearance, and Presets is the heading of a section
+    // inside it (owner, 2026-12-06: "why did appearance become presets instead of presets becoming a nested section?"). The sidebar leaf still says Presets.
+    const title = group.themes ? comp.title : titleFor(spot);
     const kind = kindFor(spot);
     const route = suffixRoute(pathFor(spot), "optional");
     /** Checks the current capability before allowing a route or its setting row. */
@@ -304,7 +306,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         },
       },
       async mount(context) {
-        context.setTitle(title, comp.title);
+        context.setTitle(title, group.themes ? undefined : comp.title);
         if (!isAvailable()) {
           status(context.body, "This setting is unavailable.");
           return { dispose() {} };
