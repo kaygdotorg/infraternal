@@ -150,7 +150,10 @@ async fn per_action_changes_still_need_their_own_tap_inside_the_window() {
 /// answer 428 on all of them, so the page can offer the quick passkey renewal instead of a
 /// dead-end 401 or 403 (#563, #498). A new fresh-session route is added here; the source scan
 /// below fails until it is.
-const FRESH_ROUTES: &[(&str, &str)] = &[("remote", "/remote/hosts/forget")];
+const FRESH_ROUTES: &[(&str, &str)] = &[
+    ("remote", "/remote/hosts/forget"),
+    ("extension", "/v1/mesh/browser-extension/approve"),
+];
 
 /// Table-driven proof that no fresh-session route says 401 or 403 for a closed window (#563).
 #[tokio::test]
@@ -177,8 +180,26 @@ async fn every_fresh_session_route_answers_428_when_the_window_has_closed() {
         ),
     );
     let web = crate::auth::http::router(f.auth.clone());
+    let extension = super::extension_profiles::router(f.auth.clone());
     for (router, path) in FRESH_ROUTES {
-        let status = if *router == "auth" {
+        let status = if *router == "extension" {
+            use tower::ServiceExt;
+            extension
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(*path)
+                        .header("origin", ORIGIN)
+                        .header("content-type", "application/json")
+                        .header("cookie", &cookie)
+                        .body(axum::body::Body::from(json!({"public_key": "x"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        } else if *router == "auth" {
             http_post_json_with_cookie(&web, path, json!({"id":"x"}), &cookie)
                 .await
                 .0
@@ -246,6 +267,7 @@ fn admin_window_callers_are_all_known() {
     assert_eq!(
         found,
         [
+            "auth/extension_profiles.rs",
             "auth/sessions.rs",
             "remote_removal.rs",
             "remote_removal_http.rs",

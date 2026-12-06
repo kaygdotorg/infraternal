@@ -26,8 +26,8 @@ describe("extensionRows", () => {
     expect(rows.map((row) => row.value)).toEqual(["Connected", "Firefox, connected 5 Dec 2026.", "Disconnect this browser"]);
   });
   test("each problem has its own plain sentence", () => {
-    const sentence = (problem: "unreachable" | "refused" | "limit") => extensionRows({ kind: "error", problem }, actions)[1]!.value;
-    expect(new Set([sentence("unreachable"), sentence("refused"), sentence("limit")]).size).toBe(3);
+    const sentence = (problem: "unreachable" | "refused" | "passkey" | "limit") => extensionRows({ kind: "error", problem }, actions)[1]!.value;
+    expect(new Set([sentence("unreachable"), sentence("refused"), sentence("passkey"), sentence("limit")]).size).toBe(4);
   });
 });
 
@@ -90,12 +90,12 @@ describe("the controller", () => {
     expect(calls).toEqual(["bridge:status", "bridge:identity", "fetch:approve", "confirm", "fetch:approve", "bridge:redeem"]);
     expect(controller.state().kind).toBe("connected");
   });
-  test("a cancelled passkey, or a second 428, shows the refused sentence and never connects", async () => {
+  test("a cancelled passkey, or a second 428, says the passkey was not confirmed and never connects", async () => {
     for (const script of [{ confirmFails: true, approve: [428] }, { approve: [428, 428] }]) {
       const { calls, controller } = page({ local: {}, ...script });
       controller.actions.connect();
       await new Promise((r) => setTimeout(r, 0)); await settle(controller);
-      expect(controller.state()).toEqual({ kind: "error", problem: "refused" });
+      expect(controller.state()).toEqual({ kind: "error", problem: "passkey" });
       expect(calls).not.toContain("bridge:redeem");
     }
   });

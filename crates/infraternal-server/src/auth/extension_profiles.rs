@@ -135,8 +135,10 @@ pub(super) fn router(auth: Auth) -> Router {
         .with_state(auth)
 }
 
-/// A web page needs the normal unlocked session and the deployment's exact Origin.
-async fn web_session(auth: &Auth, headers: &HeaderMap, now: i64) -> HttpResult<WebSession> {
+/// A web page needs the normal unlocked session and the deployment's exact Origin. With `fresh`, the session must also
+/// be inside the browser admin window (D333, D423): linking a browser is an ordinary admin change. A closed window is
+/// 428 through the one shared check (`Auth::fresh_session`), so the page can ask for the passkey in place and repeat.
+async fn web_session(auth: &Auth, headers: &HeaderMap, now: i64, fresh: bool) -> HttpResult<WebSession> {
     if headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
@@ -145,10 +147,12 @@ async fn web_session(auth: &Auth, headers: &HeaderMap, now: i64) -> HttpResult<W
         return Err(StatusCode::FORBIDDEN);
     }
     let cookie = http::cookie(headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let session = auth
-        .session(cookie, now)
-        .await
-        .map_err(|error| authority_error(&error))?;
+    let session = if fresh {
+        auth.fresh_session(cookie, now).await
+    } else {
+        auth.session(cookie, now).await
+    }
+    .map_err(|error| authority_error(&error))?;
     Ok(WebSession {
         user: session.user_id,
         hash: crypto::hash(cookie),
@@ -159,6 +163,7 @@ async fn web_session(auth: &Auth, headers: &HeaderMap, now: i64) -> HttpResult<W
 fn authority_error(error: &super::Error) -> StatusCode {
     match error {
         super::Error::Denied => StatusCode::UNAUTHORIZED,
+        super::Error::FreshRequired => StatusCode::PRECONDITION_REQUIRED,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
@@ -188,27 +193,6 @@ async fn session_expiry(auth: &Auth, session: &WebSession, time: i64) -> HttpRes
         .map_err(|error| authority_error(&error))
 }
 
-/// Linking a browser is an ordinary admin change (D333), so it needs the browser admin window: a passkey tap within
-/// the configured minutes. A session whose window has closed gets 428 and the product asks for the tap in place, then
-/// repeats the request. The check uses the same predicate as every governed action, so the two cannot disagree.
-async fn require_admin_window(auth: &Auth, session: &WebSession, time: i64) -> HttpResult<()> {
-    let fresh: bool = sqlx::query_scalar(infraternal_plugin_api::FRESH_SESSION_SQL)
-        .bind(&session.hash)
-        .bind(&session.user)
-        .bind(time)
-        .bind(time)
-        .bind(auth.admin_window.seconds())
-        .bind(time)
-        .fetch_one(&auth.pool)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if fresh {
-        Ok(())
-    } else {
-        Err(StatusCode::PRECONDITION_REQUIRED)
-    }
-}
-
 /// Issue a short-lived ticket for a key named by a live product session. Needs the admin window (see above).
 async fn approve(
     State(auth): State<Auth>,
@@ -216,8 +200,7 @@ async fn approve(
     Json(body): Json<Key>,
 ) -> HttpResult<Json<Value>> {
     let time = now(&auth)?;
-    let session = web_session(&auth, &headers, time).await?;
-    require_admin_window(&auth, &session, time).await?;
+    let session = web_session(&auth, &headers, time, true).await?;
     let key = public_key(&body)?;
     PublicKey::from_bytes(&key).map_err(|_| StatusCode::BAD_REQUEST)?;
     let ticket = crypto::random();
@@ -363,7 +346,7 @@ async fn status(
     Json(body): Json<Id>,
 ) -> HttpResult<Json<Value>> {
     let time = now(&auth)?;
-    let caller = web_session(&auth, &headers, time).await?;
+    let caller = web_session(&auth, &headers, time, false).await?;
     let owner = auth
         .extension_profiles
         .grants()
@@ -391,7 +374,7 @@ async fn revoke(
     headers: HeaderMap,
     Json(body): Json<Id>,
 ) -> HttpResult<StatusCode> {
-    let caller = web_session(&auth, &headers, now(&auth)?).await?;
+    let caller = web_session(&auth, &headers, now(&auth)?, false).await?;
     let mut grants = auth.extension_profiles.grants();
     let key = grants
         .profiles

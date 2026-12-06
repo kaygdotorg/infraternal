@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The "Browser extension" rows of Settings → This device (#580, J1879).
+ * The "Browser extension" rows (#580, J1879): in the product, Settings → You → Browser Extension; in the shell mockup and its port, Settings → This device.
  *
  * One person, one page: this module turns the state of the browser extension on THIS browser into the shared
  * key/value rows (`packages/ui` kv-list), so the mockup and the product draw exactly the same thing. It owns the words
  * and the shape of each state. It does not talk to the extension or the server: a controller (the real one in
- * `browser-extension-connect.ts`, a double in the mockup) tells it the state and receives the two actions.
+ * `browser-extension-connect.on-demand.ts`, a double in the mockup) tells it the state and receives the two actions.
  *
  * States (D191: a plain name, the detail in the subtitle):
  * - `missing`: the page cannot reach the extension. Either it is not installed, or it was never allowed on this site.
@@ -25,6 +25,8 @@ export type ExtensionProblem =
   | "unreachable"
   /** The server said no: the session ended, or the profile was not accepted. */
   | "refused"
+  /** The passkey tap that the server asked for was cancelled or did not finish; nothing was linked. */
+  | "passkey"
   /** The account already has the most linked browsers the server keeps. */
   | "limit";
 
@@ -56,6 +58,7 @@ export const EXTENSION_TITLE = "Browser extension";
 const PROBLEM_LINE: Record<ExtensionProblem, string> = {
   unreachable: "The extension did not answer. Check that it is on and allowed on this site.",
   refused: "The server did not accept this browser. Sign in again, then try again.",
+  passkey: "Passkey not confirmed. Try again.",
   limit: "This account has too many linked browsers. Disconnect one, then try again.",
 };
 

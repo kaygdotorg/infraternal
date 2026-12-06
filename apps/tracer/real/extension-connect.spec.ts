@@ -24,6 +24,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { personName, startRealServer } from "./server";
 import { tracerEvidencePath } from "../test/evidence-path";
+import { EXTENSION_CHANNEL } from "../../browser-extension/src/channel";
 
 /** The repository's extension package. */
 const PACKAGE = resolve(fileURLToPath(new URL(".", import.meta.url)), "../../browser-extension");
@@ -60,6 +61,20 @@ function closeAdminWindow(dataDir: string): void {
 function newestTap(dataDir: string): number {
   const run = spawnSync("python3", ["-c", "import sqlite3,sys;print(sqlite3.connect(sys.argv[1],timeout=10).execute('SELECT MAX(fresh) FROM sessions').fetchone()[0])", join(dataDir, "infraternal.sqlite")], { encoding: "utf8" });
   return Number(run.stdout.trim());
+}
+
+/** The extension's own answer to `status`, asked through the same page bridge the product uses: the linked profile id, if any. */
+async function extensionProfileId(page: Page): Promise<string | undefined> {
+  return page.evaluate((channel) => new Promise<string | undefined>((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = ({ data }) => resolve(data?.result?.id);
+    window.postMessage({ channel, request: { type: "status" } }, location.origin, [port2]);
+  }), EXTENSION_CHANNEL);
+}
+
+/** The server's answer to "does this profile id exist for me": 200 linked, 404 not. */
+async function serverStatus(page: Page, id: string): Promise<number> {
+  return page.evaluate(async (profile) => (await fetch("/v1/mesh/browser-extension/status", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: profile }) })).status, id);
 }
 
 /** Opens Settings → You → Browser Extension from the palette and returns its window. */
@@ -127,10 +142,16 @@ test("Connect this browser with the real unpacked extension, inside and after th
     await expect(window.getByText(/Chrome, connected/)).toBeVisible();
     expect(newestTap(server.dataDir)).toBe(before);
     await page.screenshot({ path: join(evidence, "2-connected.png") });
+    const linked = await extensionProfileId(page);
+    expect(linked).toBeTruthy();
+    expect(await serverStatus(page, linked!)).toBe(200);
 
     // 4. Disconnect returns to the first state.
     await window.getByRole("button", { name: /Disconnect this browser/ }).click();
     await expect(connect).toBeVisible({ timeout: 15_000 });
+    // Disconnect forgets the profile on the server and in the extension.
+    expect(await serverStatus(page, linked!)).toBe(404);
+    expect(await extensionProfileId(page)).toBeUndefined();
 
     // 2. The admin window has closed: the server says 428, the page asks for the passkey in place, and the browser connects.
     closeAdminWindow(server.dataDir);
@@ -146,7 +167,9 @@ test("Connect this browser with the real unpacked extension, inside and after th
     closeAdminWindow(server.dataDir);
     await cdp.send("WebAuthn.setUserVerified", { authenticatorId, isUserVerified: false });
     await connect.click();
-    await expect(window.getByText(/did not accept this browser/)).toBeVisible({ timeout: 30_000 });
+    await expect(window.getByText(/Passkey not confirmed/)).toBeVisible({ timeout: 30_000 });
+    // Nothing was linked: the extension holds no profile id.
+    expect(await extensionProfileId(page)).toBeUndefined();
     await page.screenshot({ path: join(evidence, "4-refused.png") });
   } finally {
     try { await context.close(); }

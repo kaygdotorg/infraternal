@@ -109,9 +109,11 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
     let response = await attempt();
     if (response.status === 428) {
       void response.body?.cancel().catch(() => undefined);
-      try { await deps.confirm(); } catch { throw new Stop("refused"); }
+      try { await deps.confirm(); } catch { throw new Stop("passkey"); }
       response = await attempt();
     }
+    // Still 428 after a confirmed tap: the window did not open, which is the same "tap not confirmed" for the person.
+    if (response.status === 428) throw new Stop("passkey");
     if (response.status === 429) throw new Stop("limit");
     if (!response.ok) throw new Stop("refused");
     const ticket = objectOf(await response.json())?.ticket;
