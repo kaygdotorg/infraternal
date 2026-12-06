@@ -40,6 +40,11 @@ pub(super) struct Unreachable {
 /// the list's address. That list address is then not newer: the carrier was selected with
 /// it and the driver chose the fresh answer instead. Without this rule each reconnect would
 /// be followed by one needless swap on a one-way flow (J1870 N4).
+///
+/// Side effect of that rule: when one direction of a one-way flow gets a fresh DNS answer
+/// that differs from the list address, the list address is not reported as newer. The
+/// carrier then keeps its current address until it closes and redials; it does not swap
+/// early.
 pub(super) fn newer_address(
     pool: &Shared,
     selected: &RelaySpec,

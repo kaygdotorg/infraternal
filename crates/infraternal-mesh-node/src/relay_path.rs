@@ -1553,7 +1553,16 @@ impl Shared {
     }
 
     /// Publish a new list revision to the slot watchers and to the receive path.
+    ///
+    /// The revision only grows (wrapping at `u64::MAX`). Slot watchers and the receive
+    /// path compare revisions for equality only, so a step back would make a stale source
+    /// look current; debug builds refuse it.
     fn set_list_revision(&self, revision: u64) {
+        let previous = self.list_revision_now.load(Ordering::Acquire);
+        debug_assert!(
+            revision > previous || previous == u64::MAX,
+            "relay list revision went from {previous} to {revision}"
+        );
         self.list_revision_now.store(revision, Ordering::Release);
         self.list_revision.send_replace(revision);
     }
@@ -1979,7 +1988,11 @@ impl RelayPaths {
                 return;
             }
             *desired = relays;
-            let next = self.shared.list_revision.borrow().wrapping_add(1);
+            let next = self
+                .shared
+                .list_revision_now
+                .load(Ordering::Acquire)
+                .wrapping_add(1);
             self.shared.set_list_revision(next);
             *lock(&self.shared.proved_revision) = None;
         }
