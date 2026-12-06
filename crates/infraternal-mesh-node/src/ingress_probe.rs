@@ -41,7 +41,7 @@ use std::{
     net::{IpAddr, SocketAddr, TcpStream, UdpSocket},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -711,10 +711,14 @@ struct Armed {
 ///
 /// It is one per process ([`expectations`]) because the receive guard and the node actions live
 /// in the same infraternal agent process but are built in different places. An empty table costs
-/// the guard one length test per datagram.
+/// the guard one length test per datagram, and a token-shaped frame one atomic load: the lock is
+/// only taken while a token is armed, so frames sent from outside cannot contend on it.
 pub struct Expectations {
     /// Armed tokens, at most [`MAX_ARMED`] live ones.
     armed: Mutex<Vec<Armed>>,
+    /// How many entries `armed` holds. Written only while the lock is held, after the change, so
+    /// a zero read means no token was armed when the frame was looked at.
+    count: AtomicUsize,
     /// Set once a receive guard has been built in this process.
     guard: AtomicBool,
 }
@@ -724,6 +728,7 @@ impl Expectations {
     const fn new() -> Self {
         Self {
             armed: Mutex::new(Vec::new()),
+            count: AtomicUsize::new(0),
             guard: AtomicBool::new(false),
         }
     }
@@ -747,9 +752,11 @@ impl Expectations {
         armed.retain(|entry| entry.deadline > now);
         if let Some(entry) = armed.iter_mut().find(|entry| entry.token == token) {
             entry.deadline = now + ttl.min(MAX_EXPECT_WAIT);
+            self.count.store(armed.len(), Ordering::Release);
             return true;
         }
         if armed.len() >= MAX_ARMED {
+            self.count.store(armed.len(), Ordering::Release);
             return false;
         }
         armed.push(Armed {
@@ -757,6 +764,7 @@ impl Expectations {
             deadline: now + ttl.min(MAX_EXPECT_WAIT),
             seen: false,
         });
+        self.count.store(armed.len(), Ordering::Release);
         true
     }
 
@@ -766,6 +774,9 @@ impl Expectations {
         let Some(token) = parse_token_frame(payload) else {
             return false;
         };
+        if self.count.load(Ordering::Acquire) == 0 {
+            return true;
+        }
         let mut armed = self.armed.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = armed
             .iter_mut()
@@ -779,11 +790,15 @@ impl Expectations {
     /// Whether `token` arrived; the token is forgotten either way. A token that was never armed
     /// (or expired before arriving) is `false`.
     pub fn take(&self, token: &Token) -> bool {
+        let now = Instant::now();
         let mut armed = self.armed.lock().unwrap_or_else(PoisonError::into_inner);
-        armed
+        let seen = armed
             .iter()
             .position(|entry| entry.token == *token)
-            .is_some_and(|index| armed.swap_remove(index).seen)
+            .is_some_and(|index| armed.swap_remove(index).seen);
+        armed.retain(|entry| entry.deadline > now);
+        self.count.store(armed.len(), Ordering::Release);
+        seen
     }
 
     /// Answer one [`ExpectRequest`].
@@ -978,6 +993,28 @@ mod tests {
         assert!(table.note(&token_frame(&token)));
         assert!(table.take(&token));
         assert!(!table.take(&token), "forgotten after the take");
+    }
+
+    /// With nothing armed, a token-shaped frame from outside is dropped without taking the lock:
+    /// the test holds the lock, and `note` must still return. Once a token is armed and taken,
+    /// the table is back to that lock-free state.
+    #[test]
+    fn an_unarmed_table_drops_token_frames_without_the_lock() {
+        let table: &'static Expectations = Box::leak(Box::new(Expectations::new()));
+        let frame = token_frame(&[5; 16]);
+        let held = table.armed.lock().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(table.note(&frame)).unwrap());
+        assert_eq!(
+            finished.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "note waited for the lock with nothing armed"
+        );
+        drop(held);
+        assert!(table.arm([6; 16], Duration::from_secs(2)));
+        assert_eq!(table.count.load(Ordering::Acquire), 1);
+        assert!(!table.take(&[6; 16]));
+        assert_eq!(table.count.load(Ordering::Acquire), 0);
     }
 
     /// A token that never arrives is not seen, and is forgotten too.
