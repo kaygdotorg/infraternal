@@ -884,7 +884,7 @@ test("closing the last window of a column removes the column, its neighbours clo
 /** The windows of Settings in rows (#304), in order: one row per component, one window per group; the administrator rows come from the owner's map. */
 const SETTINGS_WINDOWS = {
   appearance: ["s-appearance-themes", "s-appearance-layout"],
-  terminal: ["s-terminal-typing", "s-terminal-hosts", "s-terminal-scrollback", "s-terminal-multiplexer"],
+  terminal: ["s-terminal-typing", "s-terminal-hosts", "s-terminal-display", "s-terminal-scrollback", "s-terminal-multiplexer"],
   you: ["s-you-profile", "s-you-passkeys", "s-you-recovery", "s-you-apps", "s-you-devices"],
   machines: ["s-machines-new-machines", "s-machines-updates", "s-machines-app-windows"],
   mesh: ["s-mesh-keys", "s-mesh-names", "s-mesh-access", "s-mesh-networks", "s-mesh-connections"],

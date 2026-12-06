@@ -20,10 +20,10 @@ const SIZES = {
 const HALF = 0.5;
 const near = (a: number, b: number, what: string): void => { expect(Math.abs(a - b), `${what}: ${a.toFixed(2)} vs ${b.toFixed(2)}`).toBeLessThanOrEqual(HALF); };
 /** The Settings windows the docs have no page for yet: they show no "?" (a button that opens nothing is not offered). */
-const WITHOUT_DOCS = ["s-appearance-themes", "s-appearance-layout", "s-terminal-typing", "s-terminal-hosts", "s-terminal-scrollback", "s-you-profile", "s-machines-updates", "s-machines-app-windows", "s-mesh-names", "s-mesh-access", "s-mesh-networks", "s-mesh-connections", "s-sharing-published-services", "s-sharing-certificates", "s-about-version", "s-about-licences"];
+const WITHOUT_DOCS = ["s-appearance-themes", "s-appearance-layout", "s-terminal-typing", "s-terminal-hosts", "s-terminal-display", "s-terminal-scrollback", "s-you-profile", "s-machines-updates", "s-machines-app-windows", "s-mesh-names", "s-mesh-access", "s-mesh-networks", "s-mesh-connections", "s-sharing-published-services", "s-sharing-certificates", "s-about-version", "s-about-licences"];
 const ROWS = ["appearance", "terminal", "you", "machines", "mesh", "sharing", "about"];
-/** Window counts in the admin fixture, in the order of ROWS: You has six since the configurable Admin Window (D423), and Mesh includes its Networks window when the fixture has routes. */
-const WINDOW_COUNTS = [2, 4, 6, 3, 5, 2, 2];
+/** Window counts in the admin fixture, in the order of ROWS: Terminal has five since the Display group (#691); You has six since the configurable Admin Window (D423), and Mesh includes its Networks window when the fixture has routes. */
+const WINDOW_COUNTS = [2, 5, 6, 3, 5, 2, 2];
 /** Total windows expected in the desktop and phone versions of the same fixture. */
 const WINDOW_COUNT = WINDOW_COUNTS.reduce((total, count) => total + count, 0);
 
