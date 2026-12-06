@@ -13,8 +13,8 @@ const published = new Map<string, readonly InboxItem[]>();
 const inbox = { set: (source: string, items: readonly InboxItem[]) => { published.set(source, items); }, count: () => 0, dispose: () => {} };
 mock.module("./inbox-host", () => ({ inboxFor: () => inbox, existingInbox: () => inbox }));
 const { AccessReportError, accessReportItem, accessReportTitle, createAccessReportInbox } = await import("./access-left.on-demand");
-/** The waiting-device list shares the same controlled Inbox. */
-const { createDevicesWaitingInbox } = await import("./devices-waiting.on-demand");
+const { createDevicesWaitingInbox, DevicesWaitingError } = await import("./devices-waiting.on-demand");
+
 /** One waiting report, as the server words it. */
 type Entry = import("./access-left.on-demand").AccessReportEntry;
 
@@ -33,7 +33,7 @@ beforeEach(() => {
   const target = { addEventListener() {}, removeEventListener() {} };
   Object.assign(globalThis, {
     window: { ...target, setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval },
-    document: { ...target, visibilityState: "visible" },
+    document: Object.assign(new EventTarget(), { visibilityState: "visible" }),
   });
 });
 afterEach(() => {
@@ -62,140 +62,232 @@ function fakeCore(): { core: CoreScreen; said: string[] } {
   return { core, said };
 }
 
-test("the subscribed report list owns no clock work at rest", async () => {
-  const { core } = fakeCore();
-  let changed = (): void => {};
-  let wakes = 0;
-  let reads = 0;
+/** Change the tab state and send the same event the production source listens for. */
+function visibility(state: "visible" | "hidden"): void {
+  Object.assign(document, { visibilityState: state });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
+/** Capture the browser's scheduled timeout and let the test fire it without waiting. */
+function retryTimers(): Map<number, { delay: number; fire: () => void }> {
+  let next = 0;
+  const timers = new Map<number, { delay: number; fire: () => void }>();
   Object.assign(window, {
-    setTimeout: () => { wakes++; return wakes; },
-    setInterval: () => { wakes++; return wakes; },
+    setTimeout(handler: TimerHandler, delay = 0): number {
+      if (typeof handler !== "function") throw new Error("expected a timer callback");
+      timers.set(++next, { delay, fire: () => { handler(); } });
+      return next;
+    },
+    clearTimeout(id?: number): void { if (id !== undefined) timers.delete(id); },
   });
-  const source = createAccessReportInbox(core, {
-    list: async () => { reads++; return { reports: [], more: 0 }; },
-    dismiss: async () => {},
-  }, listener => { changed = listener; return () => {}; });
+  return timers;
+}
+
+test("a 503 on the waiting-device read keeps one visible retry and recovers without a new notice", async () => {
+  const { core } = fakeCore();
+  const timers = retryTimers();
+  let reads = 0;
+  let down = true;
+  const source = createDevicesWaitingInbox(core, {
+    list: async () => {
+      reads++;
+      if (down) throw new DevicesWaitingError(503);
+      return [{ request: "A".repeat(43), name: "phone-1", match_words: ["apple", "brick", "cloud"], expires_in: 600 }];
+    },
+  }, () => {});
   try {
-    changed();
     await source.refresh();
     expect(reads).toBe(1);
-    expect(wakes).toBe(0);
+    down = false;
+    expect(timers.size).toBe(1);
+    const [id, timer] = [...timers][0]!;
+    expect(timer.delay).toBe(1000);
+    timers.delete(id);
+    timer.fire();
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    expect(reads).toBe(2);
+    expect(published.get("devices-waiting")).toHaveLength(1);
+    expect(timers.size).toBe(1); // After success only the device expiry remains.
+    expect([...timers.values()][0]!.delay).toBeGreaterThan(599_000);
+  } finally {
+    source.dispose();
+    expect(timers.size).toBe(0);
+  }
+});
+
+test("a failed report read retries with bounded backoff and sleeps while hidden", async () => {
+  const { core } = fakeCore();
+  const timers = retryTimers();
+  let reads = 0;
+  let down = true;
+  const source = createAccessReportInbox(core, {
+    list: async () => {
+      reads++;
+      if (down) throw new AccessReportError("down", 503);
+      return { reports: [entry()], more: 0 };
+    },
+    dismiss: async () => {},
+  });
+  try {
+    await source.refresh();
+    for (const delay of [1000, 2000, 4000, 8000, 16_000, 30_000, 30_000]) {
+      expect(timers.size).toBe(1);
+      const [id, timer] = [...timers][0]!;
+      expect(timer.delay).toBe(delay);
+      timers.delete(id);
+      timer.fire();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    expect(reads).toBe(8);
+    expect(timers.size).toBe(1);
+    // A burst of new socket notices skips the wait, coalesces, and resets the backoff.
+    await Promise.all(Array.from({ length: 20 }, () => source.refresh()));
+    expect(reads).toBe(9);
+    expect([...timers.values()].map(({ delay }) => delay)).toEqual([1000]);
+    visibility("hidden");
+    expect(timers.size).toBe(0);
+    down = false;
+    visibility("visible");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(reads).toBe(10);
+    expect(published.get("access-left")).toHaveLength(1);
+    expect(timers.size).toBe(0);
   } finally {
     source.dispose();
   }
 });
 
-test("an expiring device owns one deadline and its expiry needs no HTTP read", async () => {
+test.each(["disposed", "hidden"] as const)("a dismissal failure waits when the screen is %s", async (state) => {
+  const { core, said } = fakeCore();
+  let reject!: (error: Error) => void;
+  const dismissal = new Promise<void>((_, fail) => { reject = fail; });
+  let reads = 0;
+  const source = createAccessReportInbox(core, {
+    list: async () => { reads++; return { reports: [entry()], more: 0 }; },
+    dismiss: () => dismissal,
+  });
+  try {
+    await source.refresh();
+    pressFirstAction();
+    if (state === "disposed") source.dispose();
+    else visibility("hidden");
+    reject(new AccessReportError("down", 503));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(said).toEqual([]);
+    expect(reads).toBe(1);
+    if (state === "hidden") {
+      visibility("visible");
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(said).toHaveLength(1);
+      expect(reads).toBe(2);
+      expect(published.get("access-left")).toHaveLength(1);
+    }
+  } finally {
+    source.dispose();
+  }
+});
+
+test("only the earliest visible pending device has a timer; expiry rereads the list", async () => {
   const { core } = fakeCore();
   const originalNow = performance.now;
-  const timers = new Map<number, () => void>();
+  const originalSet = window.setTimeout;
+  const originalClear = window.clearTimeout;
+  const visibility = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  Object.assign(globalThis, { document: visibility });
   let now = 0;
   let next = 0;
   let reads = 0;
-  let changed = (): void => {};
+  let wakes = 0;
+  const timers = new Map<number, { at: number; fire: () => void }>();
   performance.now = () => now;
+  // The fixture window has browser timer IDs even though the test runner also declares Bun timers.
   Object.assign(window, {
-    setTimeout(run: () => void, delay: number) {
-      expect(delay).toBe(2000);
-      const id = ++next;
-      timers.set(id, run);
-      return id;
+    setTimeout(handler: TimerHandler, ms = 0): number {
+      if (typeof handler !== "function") throw new Error("expected a timer callback");
+      timers.set(++next, { at: now + ms, fire: () => { handler(); } });
+      return next;
     },
-    clearTimeout(id: number) { timers.delete(id); },
+    clearTimeout(handle?: number): void {
+      if (handle !== undefined) timers.delete(handle);
+    },
   });
   const source = createDevicesWaitingInbox(core, {
     list: async () => {
       reads++;
-      return [{ request: "a".repeat(43), name: "phone", match_words: ["one", "two", "three"], expires_in: 2 }];
+      return [1, 3].filter((seconds) => seconds * 1000 > now).map((seconds) => ({
+        request: String(seconds).repeat(43), name: "Phone", match_words: ["unit", "shock", "unhappy"],
+        expires_in: seconds - now / 1000,
+      }));
     },
-  }, () => {}, listener => { changed = listener; return () => {}; });
+  }, () => {});
   try {
-    changed();
     await source.refresh();
-    expect(published.get("devices-waiting")?.length).toBe(1);
     expect(timers.size).toBe(1);
-    now = 2000;
-    timers.get(1)?.();
-    expect(published.get("devices-waiting")).toEqual([]);
+    expect(published.get("devices-waiting")).toHaveLength(2);
+    visibility.visibilityState = "hidden";
+    visibility.dispatchEvent(new Event("visibilitychange"));
     expect(timers.size).toBe(0);
+    await source.refresh();
     expect(reads).toBe(1);
+    visibility.visibilityState = "visible";
+    visibility.dispatchEvent(new Event("visibilitychange"));
+    expect(timers.size).toBe(1);
+    for (const seconds of [1, 3]) {
+      const pending = timers.entries().next().value;
+      if (!pending) throw new Error("missing expiry");
+      const [id, timer] = pending;
+      expect(timer.at).toBe(seconds * 1000);
+      timers.delete(id);
+      now = timer.at;
+      wakes++;
+      timer.fire();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(timers.size).toBeLessThanOrEqual(1);
+    }
+    expect(timers.size).toBe(0);
+    expect(wakes).toBe(2);
+    expect(reads).toBe(3);
+    expect(published.get("devices-waiting")).toEqual([]);
+    console.log("Inbox expiry probe: 2 deadlines, 2 wakes, 3 reads, 0 timers after expiry");
   } finally {
     source.dispose();
     performance.now = originalNow;
+    window.setTimeout = originalSet;
+    window.clearTimeout = originalClear;
   }
 });
 
-test("a subscribed Inbox recovers on reconnect and keeps a change during a read", async () => {
+test("a burst arriving during a read triggers just one follow-up", async () => {
   const { core } = fakeCore();
-  let changed = (): void => {};
-  let oldResponse: (() => void) | undefined;
+  let releaseFirst!: () => void;
+  let readingFirst!: () => void;
+  const first = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const started = new Promise<void>((resolve) => { readingFirst = resolve; });
   let reads = 0;
-  let reportAvailable = false;
-  let subscribed = true;
   const source = createAccessReportInbox(core, {
     list: async () => {
-      reads++;
-      const reports = reportAvailable ? [entry()] : [];
-      if (reads === 1) await new Promise<void>((resolve) => { oldResponse = resolve; });
-      return { reports, more: 0 };
+      if (++reads === 1) {
+        readingFirst();
+        await first;
+      }
+      return { reports: [], more: 0 };
     },
     dismiss: async () => {},
-  }, listener => { changed = listener; return () => { subscribed = false; }; });
-  try {
-    expect(reads).toBe(0);
-    changed(); // Initial subscription acknowledgement after the server installs its watch.
-    expect(reads).toBe(1);
-    reportAvailable = true;
-    changed(); // The first read has already seen the old state.
-    oldResponse?.();
-    await source.refresh();
-    expect(reads).toBe(2);
-    expect(published.get("access-left")?.length).toBe(1);
-    reportAvailable = false; // The update was missed while the socket was down.
-    changed(); // Acknowledgement of the subscription on the new connection.
-    await source.refresh();
-    expect(reads).toBe(3);
-    expect(published.get("access-left")).toEqual([]);
-  } finally {
-    source.dispose();
-  }
-  expect(subscribed).toBe(false);
-});
-
-test("a transient Inbox read retries on the same subscription and stops after success", async () => {
-  const { core } = fakeCore();
-  let changed = (): void => {};
-  let reads = 0;
-  const scheduled = new Map<number, { run: () => void; delay: number }>();
-  let next = 0;
-  Object.assign(window, {
-    setTimeout(run: () => void, delay: number) { scheduled.set(++next, { run, delay }); return next; },
-    clearTimeout(id: number) { scheduled.delete(id); },
   });
-  const source = createAccessReportInbox(core, {
-    list: async () => {
-      if (++reads < 3) throw new AccessReportError("Unavailable", 503);
-      return { reports: [entry()], more: 0 };
-    },
-    dismiss: async () => {},
-  }, listener => { changed = listener; return () => {}; });
   try {
-    changed();
-    await source.refresh();
-    expect(reads).toBe(1);
-    let delay = 0;
-    for (let id = 1; id <= 2; id++) {
-      expect(scheduled.size).toBe(1);
-      const pending = scheduled.get(id)!;
-      expect(pending.delay).toBeGreaterThan(delay);
-      delay = pending.delay;
-      scheduled.delete(id);
-      pending.run();
-      await source.refresh();
-    }
-    expect(reads).toBe(3);
-    expect(published.get("access-left")?.length).toBe(1);
-    expect(scheduled.size).toBe(0);
+    const refresh = source.refresh();
+    await started;
+    for (let index = 0; index < 100; index++) expect(source.refresh()).toBe(refresh);
+    releaseFirst();
+    await refresh;
+    expect(reads).toBe(2);
   } finally {
     source.dispose();
   }
@@ -270,8 +362,9 @@ test("Dismiss takes the line away at once and tells the server; a failed dismiss
   source.dispose();
 });
 
-test("a refusal (not the owner) withdraws every line and ends the asking; a failed fetch keeps what is shown", async () => {
+test("a refusal withdraws every line; a failed fetch keeps what is shown", async () => {
   const { core } = fakeCore();
+  const timers = retryTimers();
   let asked = 0;
   let outcome: "ok" | "down" | "refused" = "ok";
   const service = {
@@ -288,12 +381,14 @@ test("a refusal (not the owner) withdraws every line and ends the asking; a fail
   outcome = "down";
   await source.refresh();
   expect(published.get("access-left")?.length).toBe(1);
+  expect(timers.size).toBe(1);
   outcome = "refused";
   await source.refresh();
   expect(published.get("access-left")).toEqual([]);
+  expect(timers.size).toBe(0);
   const before = asked;
   await source.refresh();
-  expect(asked).toBe(before);
+  expect(asked).toBe(before + 1);
   source.dispose();
 });
 

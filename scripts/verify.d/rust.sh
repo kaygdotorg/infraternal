@@ -71,6 +71,27 @@ verify_privileged() {
     scripts/verify-privileged
 }
 
+# Run the real carrier fault proof for both engines in every full gate.
+verify_mesh_carriers() (
+    local scratch engine case
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/m.XXXX")" || return
+    trap 'rm -rf -- "$scratch"' EXIT
+    cargo build --locked -p infraternal --no-default-features --features mesh-transport-proof || return
+    cargo build --locked -p infraternal-plugin-mesh --features relay,test-support \
+        --example coordinator_fixture --example relay_fixture || return
+    for engine in kernel gotatun; do
+        for case in restart-linked-handoff restart-dead-saved-relay candidate-idle \
+            successful-handoff unproved-handoff stalled-relay one-way-dead-address; do
+            INFRATERNAL_MESH_ENGINE="$engine" python3 scripts/mesh_nat_censorship_proof.py \
+                --model relay --scenario full-cone-both --direct-cuts 1 --direct-case "$case" \
+                --skip-direct-idle --scratch "$scratch/$engine" \
+                --binary "$CARGO_TARGET_DIR/debug/infraternal" \
+                --coordinator "$CARGO_TARGET_DIR/debug/examples/coordinator_fixture" \
+                --relay-fixture "$CARGO_TARGET_DIR/debug/examples/relay_fixture" || return
+        done
+    done
+)
+
 rust_print_summary() {
     local row
     local name
@@ -422,6 +443,39 @@ rust_check_ios_dependency_guard() {
     return "$failed"
 }
 
+# Require AWS-LC on native builds (D434). Resolve the actual Cargo graph:
+# Cargo.lock also lists optional dependencies used only by other targets.
+rust_check_ring_dependency_guard() {
+    local target manifest failed=0
+    for target in \
+        x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+        x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+        aarch64-apple-darwin x86_64-apple-darwin \
+        aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios \
+        aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android \
+        x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-pc-windows-gnu; do
+        rust_require_no_ring "$target" --target "$target" --workspace || failed=1
+    done
+    for manifest in fuzz/Cargo.toml crates/infraternal-mesh/fuzz/Cargo.toml crates/plugins/mesh/fuzz/Cargo.toml; do
+        rust_require_no_ring "$manifest" --manifest-path "$manifest" || failed=1
+    done
+    return "$failed"
+}
+
+# Check packages with build and dev edges too. Cargo tree must resolve
+# successfully even when its inverse lookup would have nothing to print.
+rust_require_no_ring() {
+    local graph="$1" tree
+    shift
+    tree="$(cargo tree --locked --all-features --prefix none --format '{p}' "$@")" || return 1
+    if grep -q '^ring v' <<<"$tree"; then
+        printf 'ring is forbidden in %s (D434)\n' "$graph" >&2
+        cargo tree --locked --all-features -i ring "$@" >&2
+        return 1
+    fi
+    printf 'ring absent: %s\n' "$graph"
+}
+
 # The "browser core" row (#609). Lints and builds the Secrets unlock core for
 # WebAssembly and runs one unlock through the built module in Node, so a change
 # that breaks the build, the loader or the module fails here.
@@ -616,6 +670,7 @@ rust_verify_fast() {
     # iPhone targets, type-checked from Linux, and what must stay out of their dependency graph (#580).
     rust_run_gate_skippable "iOS compile" rust_check_ios_compile
     rust_run_gate "iOS dependency guard" rust_check_ios_dependency_guard
+    rust_run_gate "native and fuzz crypto providers" rust_check_ring_dependency_guard
     rust_run_gate_skippable "Windows compile" rust_check_windows_compile
     # The Secrets core as the web app runs it (#609).
     rust_run_gate "browser core" rust_check_browser_core
@@ -635,6 +690,7 @@ rust_verify_fast() {
     # This probe is opt-in and stays outside the release feature sets.
     rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
     rust_run_gate "tracer unit suite" ts_verify_units
+    rust_run_gate "browser extension tests" extension_verify_units
     rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
     # The shared host (#205) patches the native engine and its allocator;
     # the workspace run builds neither. Its shim lib tests are the gate.
@@ -648,6 +704,7 @@ rust_verify_fast() {
     rust_run_gate "fixed test waits" python3 scripts/verify.d/diff-practices.py sleeps "${VERIFY_QUICK_BASE:-origin/dev}"
     if [[ "$mode" == final ]]; then
         rust_run_gate_skippable "privileged integration" verify_privileged
+        rust_run_gate "mesh carrier recovery" verify_mesh_carriers
         rust_run_gate "probe release exclusion" python3 scripts/test-runtime-probe-gating.py
         rust_run_gate "nightly fuzz reporter" verify_nightly_fuzz
         rust_run_gate "strict umask fixtures" rust_test_strict_umask

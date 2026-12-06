@@ -26,6 +26,18 @@ pub trait NodeChannel: Send + Sync {
         None
     }
     fn call(&self, action: &str, input: Vec<u8>) -> PluginOperation<'_, Vec<u8>>;
+    /// Subscribe only to private relay wakes from this authenticated channel.
+    #[cfg(feature = "socket-host")]
+    fn relay_wakes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<infraternal_protocol::RelayWake>> {
+        None
+    }
+    /// Offer one wake on this channel with no request/reply or retry state.
+    #[cfg(feature = "socket-host")]
+    fn relay_wake(&self, _wake: infraternal_protocol::RelayWake) -> PluginOperation<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
     /// Lease an alternative source address for this admitted peer. The host
     /// supplies its existing logical tuple and identity; plugins supply routing only.
     /// Dropping the lease removes the alternative without ending the session.

@@ -9,13 +9,14 @@ license.workspace = true
 # Unreliable plugin media routing is opt-in; QUIC terminal streams stay in transport.
 native-streams = ["transport", "infraternal-plugin-api/native-streams", "infraternal-link/native-streams"]
 default = []
-transport = ["infraternal-plugin-api/native-wire", "dep:infraternal-link", "infraternal-link/quic", "dep:aws-lc-rs", "dep:zeroize", "dep:bytes", "dep:openssl", "dep:tokio-rustls", "dep:quinn", "dep:rustls", "dep:tokio", "dep:serde", "dep:serde_json", "dep:infraternal-protocol", "dep:uuid"]
+transport = ["infraternal-plugin-api/native-wire", "dep:base16ct", "dep:infraternal-link", "infraternal-link/quic", "dep:aws-lc-rs", "dep:zeroize", "dep:bytes", "dep:openssl", "dep:tokio-rustls", "dep:quinn", "dep:rustls", "dep:tokio", "dep:serde", "dep:serde_json", "dep:infraternal-protocol", "dep:uuid"]
 agent = ["transport", "dep:infraternal-shim", "dep:nix", "nix/net"]
 server = ["transport", "infraternal-plugin-api/socket-host"]
 test-support = ["transport", "native-streams"]
 
 [dependencies]
 aws-lc-rs = { workspace = true, optional = true }
+base16ct = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }

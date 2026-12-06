@@ -101,8 +101,38 @@ fn issued_leaf_is_short_lived_ordered_and_verifies_for_its_name() {
         "every rotation needs a new key"
     );
     assert_eq!(
-        renew_at(&first.certificate).unwrap(),
+        renew_at(&first.certificate, Kind::LegB).unwrap(),
         at + LIFETIME / 2 - BACKDATE / 2
+    );
+}
+
+/// A grant key uses a 24-hour certificate with time for both clock skew
+/// and publication retries before expiry.
+#[test]
+fn grant_certificate_lasts_one_day_with_a_short_clock_allowance() {
+    use infraternal_plugin_remote::node_permission::{Refused, verify_grant_key};
+
+    let material = crate::ca::tests::test_material();
+    let at = now();
+    let grant = issue_leaf(&material, "", Kind::Grant, None, at).unwrap();
+    let start = seconds(grant.certificate.not_before()).unwrap();
+    let end = seconds(grant.certificate.not_after()).unwrap();
+
+    assert_eq!(end - start, 86_400);
+    assert_eq!(start, at - 120);
+    assert_eq!(
+        renew_at(&grant.certificate, Kind::Grant).unwrap(),
+        at + 43_140
+    );
+    // A clock 60 seconds behind accepts the new certificate at once.
+    let roots = std::slice::from_ref(material.issuer());
+    let slow_clock = u64::try_from(at - 60).unwrap();
+    assert!(verify_grant_key(&grant.certificate, roots, slow_clock).is_ok());
+    let expiry = u64::try_from(end).unwrap();
+    assert!(verify_grant_key(&grant.certificate, roots, expiry - 1).is_ok());
+    assert_eq!(
+        verify_grant_key(&grant.certificate, roots, expiry),
+        Err(Refused::GrantKey)
     );
 }
 
@@ -222,7 +252,7 @@ fn start(
             source,
             directory: directory.to_owned(),
             name: "server.example.test".into(),
-            relay: None,
+            kind: Kind::LegB,
         },
         Some(current),
         move |identity| {
@@ -300,7 +330,7 @@ async fn handoff_start_renews_a_half_life_leaf_and_keeps_a_fresh_one() {
     assert!(
         seconds(rotated.not_before()).unwrap() > seconds(due.certificate.not_before()).unwrap()
     );
-    assert!(renew_at(&rotated).unwrap() > now());
+    assert!(renew_at(&rotated, Kind::LegB).unwrap() > now());
     due_task.abort();
 }
 
@@ -320,7 +350,7 @@ async fn a_leaf_that_cannot_be_stored_is_never_served() {
             source,
             directory: directory.0.clone(),
             name: "server.example.test".into(),
-            relay: None,
+            kind: Kind::LegB,
         },
         Some(retained.certificate),
         move |_| {
@@ -391,7 +421,7 @@ async fn a_first_relay_leaf_waits_for_the_unlock() {
             source: source.clone(),
             directory: directory.0.clone(),
             name: "server.example.test".into(),
-            relay: Some(id),
+            kind: Kind::Relay(id),
         },
         None,
         move |identity| {

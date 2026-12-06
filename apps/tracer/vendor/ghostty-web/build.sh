@@ -89,6 +89,8 @@ git -C "$source_dir" apply "$vendor_dir/buffered-writes.patch"
 git -C "$source_dir" apply "$vendor_dir/web-api-names.patch"
 # Align KeyEncoder calls, option/key enums and GhosttyString UTF-8 ABI with libghostty-vt 1.0.2 (#607).
 git -C "$source_dir" apply "$vendor_dir/key-encoder-102.patch"
+# Block Elements (U+2580-U+259F) are drawn as exact cell rectangles, so no font leaves seams between cells (#691).
+git -C "$source_dir" apply "$vendor_dir/block-elements.patch"
 
 # The core: the signed libghostty-vt release, checked against the same pinned hashes and
 # key as scripts/build-vt, then built offline from its own dependency archive.

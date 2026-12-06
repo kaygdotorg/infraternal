@@ -1184,12 +1184,184 @@ fn host_table_takeover_keeps_ssh_and_bidirectional_mesh_but_drops_other_ingress(
     );
 }
 
+/// Check new TCP sessions and UDP datagrams after each real product firewall edit.
+#[cfg(feature = "test-support")]
+#[test]
+#[ignore = "Run in disposable network namespaces with CAP_NET_ADMIN."]
+fn listener_edits_report_the_paths_they_narrow() {
+    let nft_fixture = NftFixture::new(infraternal_plugin_mesh::host_firewall::nft_candidates());
+    let nft = discover_nft(Some(nft_fixture.path())).expect("sandbox-owned nft executable");
+    let host = "j1798-host";
+    let client = "j1798-client";
+    let _namespaces = NetworkNamespaces::create([host, client]);
+    add_veth(
+        &["fixture-h", host, "fixture0", "198.18.0.1/24"],
+        &["fixture-c", client, "client0", "198.18.0.2/24"],
+    );
+    let listeners = [
+        ("HTTPS", Protocol::Tcp, 18443),
+        ("coordinator TCP", Protocol::Tcp, 18444),
+        ("coordinator UDP", Protocol::Udp, 18444),
+        ("relay UDP", Protocol::Udp, 18445),
+        ("WireGuard UDP", Protocol::Udp, 10254),
+    ];
+    let result = thread::spawn(move || {
+        let _sshd = sshd_on_22();
+        enter_network_namespace(host);
+        let mut sockets = Vec::new();
+        for (name, protocol, port) in listeners {
+            let address = SocketAddr::from(([198, 18, 0, 1], port));
+            sockets.push((name, address, ListenerSocket::bind(protocol, address)));
+        }
+        let mut policy = Policy {
+            admin_rules: vec!["*,*,tcp,22".parse().expect("admin rule")],
+            mesh_enabled: true,
+            listeners: listeners[..4]
+                .iter()
+                .map(|&(_, protocol, port)| Listener {
+                    interface: Some("fixture0".to_owned()),
+                    address: SocketAddr::from(([198, 18, 0, 1], port)),
+                    protocol,
+                    sources: vec!["198.18.0.2".parse().expect("intended source")],
+                })
+                .collect(),
+            ..Policy::default()
+        };
+        let mut reports = Vec::new();
+        for (source, interface, broad, admitted) in [
+            ("198.18.0.2", "fixture0", false, true),
+            ("198.18.0.3", "fixture0", false, false),
+            ("198.18.0.2", "other0", false, false),
+            ("198.18.0.2", "fixture0", false, true),
+            ("198.18.0.3", "fixture0", true, true),
+            ("198.18.0.3", "fixture0", false, false),
+        ] {
+            policy.accept_interfaces = if broad {
+                vec![interface.to_owned()]
+            } else {
+                Vec::new()
+            };
+            for listener in &mut policy.listeners {
+                listener.sources = vec![source.parse().expect("trial source")];
+                listener.interface = Some(interface.to_owned());
+            }
+            let start = std::time::Instant::now();
+            let report = apply_with_ssh_connection(&policy, Some(&nft), None).expect("apply edit");
+            eprintln!("firewall apply {source} {interface}: {:?}", start.elapsed());
+            for (name, address, socket) in &sockets {
+                let reached = socket.reachable(client, *address);
+                eprintln!("{source} {interface} {name}: {reached}");
+                assert_eq!(reached, admitted || *name == "WireGuard UDP", "{name}");
+            }
+            reports.push(report);
+        }
+        reports
+    })
+    .join()
+    .expect("firewall edit trials");
+    for report in [&result[1], &result[2], &result[5]] {
+        let warnings: Vec<_> = report
+            .lines()
+            .filter(|line| line.starts_with("host firewall: check changed listener ingress:"))
+            .collect();
+        assert_eq!(warnings.len(), 4, "{report}");
+        for transport in [
+            "tcp dport 18443",
+            "tcp dport 18444",
+            "udp dport 18444",
+            "udp dport 18445",
+        ] {
+            assert!(
+                warnings.iter().any(|warning| warning.contains(transport)),
+                "{transport}: {report}"
+            );
+        }
+    }
+}
+
+/// A fixture listener that can tell a fresh TCP connection or UDP datagram from a drop.
+#[cfg(feature = "test-support")]
+enum ListenerSocket {
+    /// Keep the listening socket alive for the full edit sequence.
+    Tcp(TcpListener),
+    /// Read each trial's UDP payload on the destination socket.
+    Udp(UdpSocket),
+}
+
+#[cfg(feature = "test-support")]
+impl ListenerSocket {
+    /// Bind in the host namespace and limit waits for a missing UDP packet.
+    fn bind(protocol: Protocol, address: SocketAddr) -> Self {
+        match protocol {
+            Protocol::Tcp => Self::Tcp(TcpListener::bind(address).expect("TCP fixture listener")),
+            Protocol::Udp => {
+                let socket = UdpSocket::bind(address).expect("UDP fixture listener");
+                socket
+                    .set_read_timeout(Some(Duration::from_millis(300)))
+                    .expect("UDP receive timeout");
+                Self::Udp(socket)
+            }
+        }
+    }
+
+    /// Send from a socket created in the intended source namespace after this edit.
+    fn reachable(&self, source_ns: &'static str, address: SocketAddr) -> bool {
+        match self {
+            Self::Tcp(listener) => {
+                let connected = thread::spawn(move || {
+                    enter_network_namespace(source_ns);
+                    match TcpStream::connect_timeout(&address, Duration::from_millis(300)) {
+                        Ok(_) => true,
+                        Err(error) => {
+                            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+                            false
+                        }
+                    }
+                })
+                .join()
+                .expect("TCP probe");
+                if connected {
+                    let _ = listener.accept().expect("fresh TCP connection");
+                }
+                connected
+            }
+            Self::Udp(listener) => {
+                thread::spawn(move || {
+                    enter_network_namespace(source_ns);
+                    let socket = UdpSocket::bind("198.18.0.2:0").expect("UDP fixture source");
+                    assert_eq!(socket.send_to(b"ping", address).expect("UDP probe send"), 4);
+                })
+                .join()
+                .expect("UDP probe");
+                let mut payload = [0; 4];
+                match listener.recv(&mut payload) {
+                    Ok(count) => {
+                        assert_eq!(count, payload.len());
+                        assert_eq!(&payload, b"ping");
+                        true
+                    }
+                    Err(error) => {
+                        assert!(
+                            matches!(
+                                error.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ),
+                            "{error}"
+                        );
+                        false
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Own only the namespaces this test created, and remove them even on assertion failure.
 struct NetworkNamespaces(Vec<String>);
 
 impl NetworkNamespaces {
     /// Create a disposable collection of named network namespaces.
-    fn create(names: [&str; 3]) -> Self {
+    fn create<const N: usize>(names: [&str; N]) -> Self {
         let namespaces = Self(names.into_iter().map(str::to_owned).collect());
         std::fs::create_dir_all("/run/netns").expect("private network namespace directory");
         for name in &namespaces.0 {

@@ -234,15 +234,14 @@ async fn within<T>(step: impl Future<Output = T>) -> io::Result<T> {
 }
 
 /// Preserve socket failures. Only protocol failures count as a TLS refusal.
-fn handshake_failure(error: io::Error) -> io::Error {
+pub(crate) fn handshake_failure(error: io::Error) -> io::Error {
     match error
         .get_ref()
         .and_then(|source| source.downcast_ref::<rustls::Error>())
     {
-        Some(
-            rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon)
-            | rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
-        ) => tls_hybrid::required(),
+        Some(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon)) => {
+            tls_hybrid::required()
+        }
         Some(_) => denied(),
         None if error.kind() == io::ErrorKind::InvalidData => denied(),
         None => error,
@@ -255,7 +254,9 @@ fn roots_der(roots: &[X509]) -> io::Result<rustls::RootCertStore> {
 }
 
 /// Load the local leaf into AWS-LC. The temporary PKCS#8 copy is wiped after import.
-fn certified_identity(identity: &Identity) -> io::Result<Arc<rustls::sign::SingleCertAndKey>> {
+pub(crate) fn certified_identity(
+    identity: &Identity,
+) -> io::Result<Arc<rustls::sign::SingleCertAndKey>> {
     let certificate = CertificateDer::from(identity.certificate.to_der().map_err(|_| denied())?);
     let document =
         zeroize::Zeroizing::new(identity.key.private_key_to_pkcs8().map_err(|_| denied())?);
@@ -469,7 +470,7 @@ async fn connected<T>(connect: impl Future<Output = io::Result<T>>) -> io::Resul
 
 /// Keep connection construction separate so OS liveness can be verified on the
 /// actual outgoing socket before the encrypted channel owns its split halves.
-async fn dial_socket(address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
+pub(crate) async fn dial_socket(address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
     let socket = connected(tokio::net::TcpStream::connect(address)).await?;
     socket.set_nodelay(true)?;
     #[cfg(feature = "agent")]
@@ -850,7 +851,7 @@ fn finish(stream: Stream, dialed: bool) -> io::Result<Connection> {
 }
 
 /// Wrap an accepted TLS stream as a channel that can be retired.
-fn channel(stream: Stream) -> TcpTls {
+pub(crate) fn channel(stream: Stream) -> TcpTls {
     let (reader, writer) = tokio::io::split(stream);
     TcpTls {
         retired: tokio::sync::watch::channel(false).0,
@@ -977,6 +978,15 @@ pub mod tests {
             select_next_proto(protocol, offered).ok_or(AlpnError::ALERT_FATAL)
         });
         Ssl::new(peer.build().context()).unwrap()
+    }
+
+    /// A generic TLS alert can have several causes and carries no group verdict.
+    #[test]
+    fn generic_handshake_alert_does_not_claim_a_group_mismatch() {
+        let alert = rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure);
+        let error = handshake_failure(io::Error::new(io::ErrorKind::InvalidData, alert));
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), denied().to_string());
     }
 
     /// The private tunnel dial refuses a trusted server that offers only X25519.

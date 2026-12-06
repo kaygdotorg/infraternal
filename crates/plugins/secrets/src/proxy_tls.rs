@@ -201,7 +201,9 @@ pub async fn connect(address: SocketAddr, pin: [u8; 32]) -> io::Result<TlsStream
     let socket = TcpStream::connect(address).await?;
     let name = ServerName::IpAddress(address.ip().into());
     TlsConnector::from(Arc::new(config))
-        .connect(name, socket)
+        .connect_with(name, socket, |connection| {
+            connection.enable_receive_buffer_wiping();
+        })
         .await
         .map_err(|_| io::ErrorKind::PermissionDenied.into())
 }

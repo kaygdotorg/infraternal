@@ -7,6 +7,10 @@ license.workspace = true
 
 [features]
 default = []
+# The direct session lane (signed session permissions, the permit endpoint and the
+# node's mesh listener) is switched on only by tests until it meets D434: see
+# `direct_lane_enabled`. No shipping build enables this.
+direct-lane = []
 # Public-root TLS clients opt in to the OpenSSL store helper they actually use.
 tls-roots = ["dep:openssl"]
 # D434 policy for TLS between infraternal peers.
@@ -15,7 +19,7 @@ tls-hybrid = ["dep:rustls"]
 native-streams = ["native-wire", "global-work"]
 # Plugins retaining work beyond a socket opt in to synchronous withdrawal and joining.
 global-work = []
-native-wire = ["dep:bytes", "dep:tokio"]
+native-wire = ["dep:bytes", "dep:infraternal-protocol", "dep:tokio"]
 # Name lookups one address family at a time, for the dials that must not wait (#580).
 name-lookup = ["dep:tokio", "dep:dns-lookup", "upstream-dns"]
 # Shared DNS exchange for host-name lookups and mesh split DNS.
@@ -25,6 +29,8 @@ test-resolver = ["name-lookup"]
 socket-host = ["native-wire", "dep:sqlx"]
 # Also compile commands for components that are not built yet (hidden, D299 C5).
 placeholders = []
+# Exposes parser sample checks to the fuzz harness; never in shipping builds.
+parser-checks = []
 
 [dependencies]
 bytes = { workspace = true, optional = true }
@@ -32,6 +38,7 @@ dns-lookup = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 hickory-proto = { workspace = true, optional = true }
 socket2 = { version = "0.6", features = ["all"], optional = true }
+infraternal-protocol = { workspace = true, optional = true }
 openssl = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 serde.workspace = true
