@@ -97,6 +97,13 @@ text allows. Each commit there carries a `Series-Group: Gnn` trailer and passed
 next sync from that ordered branch.
 [docs/upstream/gotatun.md](../upstream/gotatun.md) §3.0 lists the groups.
 
+On 2026-12-06 (J1861, #755) the product pin moved to `j1861-wasm-aead-pin`
+(`e9fc584a298f`): `7eaa24f385f5` plus one commit that adds the pure-Rust
+`rustcrypto` AEAD backend to `gotatun-crypto` and selects it for
+gotatun-noise's WebAssembly target. That removes the last ring edge
+(the owner removed ring everywhere). The next sync carries that commit
+on top of the ordered branch.
+
 ## Syncing with upstream
 
 `scripts/gotatun-upstream-sync` does the mechanical part. Keep one long-lived
