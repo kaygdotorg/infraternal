@@ -2,7 +2,7 @@
 <!-- Role: how to try the browser extension unpacked, behind the "Steps to load it unpacked" link in Settings → You → Browser Extension (#580, J1879). Published at /docs/you/browser-extension/. -->
 # Try the browser extension (unpacked)
 
-The browser extension links one browser profile to your account. Until it is in a store, you load it by hand.
+The browser extension links one browser profile to your account, and until it is in a store you load it by hand.
 
 ## What you need
 
