@@ -39,7 +39,18 @@ wildcards = "deny"
 # D434 selects the non-FIPS AWS-LC provider.
 deny = [
     { crate = "aws-lc-fips-sys", reason = "D434 selects non-FIPS AWS-LC" },
+    # rustls deprecated ring (rustls#3487). Native builds use AWS-LC and the
+    # browser uses RustCrypto (#755, D434). quinn-proto's manifest lists ring
+    # for wasm32-unknown-unknown even with its ring features off; nothing builds
+    # QUIC for the browser, so that edge never ships. The feature ban below keeps
+    # quinn-proto's ring features off on every other target.
+    { crate = "ring", reason = "#755: deprecated; AWS-LC natively, RustCrypto in the browser", wrappers = ["quinn-proto"] },
 ]
+
+# quinn-proto may wrap ring only through its unconditional browser edge.
+[[bans.features]]
+crate = "quinn-proto"
+deny = ["ring", "rustls", "rustls-ring"]
 
 [licenses]
 version = 2
@@ -57,7 +68,7 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "Zlib",
-    # AWS-LC and the browser-only Secrets provider include ISC code.
+    # AWS-LC includes ISC code.
     "ISC",
 ]
 confidence-threshold = 0.8
