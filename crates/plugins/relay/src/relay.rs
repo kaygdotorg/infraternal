@@ -1561,6 +1561,8 @@ impl StreamAcceptor {
     #[must_use]
     pub fn in_process(limits: Limits, admission: Admission) -> Self {
         Self(Arc::new(Shared {
+            #[cfg(feature = "test-support")]
+            drop_tunnel_data: AtomicBool::new(false),
             table: RwLock::new(Table::default()),
             probes: RwLock::new(HashMap::new()),
             counters: Counters::default(),
