@@ -107,6 +107,9 @@ pub enum PeerError {
     /// A decrypted IPv4/UDP segment failed structural or address validation.
     #[error("malformed tunnel segment")]
     MalformedSegment,
+    /// The platform has no working random source, so no key can be generated safely.
+    #[error("no random source for key generation")]
+    RandomUnavailable,
 }
 
 /// Output produced by [`BrowserPeer::receive_datagram_events`].
@@ -131,17 +134,15 @@ pub struct LocalKey {
 impl LocalKey {
     /// Generate a fresh X25519 key pair from the platform's cryptographic random source.
     ///
-    /// # Panics
-    /// Panics if the platform has no random source (no Web Crypto in a browser, no OS source
-    /// natively). Generating a key without one would be unsafe; the earlier `OsRng` path panicked
-    /// the same way.
-    #[must_use]
-    pub fn generate_native() -> Self {
+    /// # Errors
+    /// Returns [`PeerError::RandomUnavailable`] if the platform has no random source (no Web
+    /// Crypto in a browser, no OS source natively).
+    pub fn generate_native() -> Result<Self, PeerError> {
         let mut seed = zeroize::Zeroizing::new([0_u8; 32]);
-        getrandom::fill(seed.as_mut_slice()).expect("the platform random source must work");
-        Self {
+        getrandom::fill(seed.as_mut_slice()).map_err(|_| PeerError::RandomUnavailable)?;
+        Ok(Self {
             secret: StaticSecret::from(*seed),
-        }
+        })
     }
 
     /// Return the 32-byte X25519 public key corresponding to this local key.
@@ -199,10 +200,12 @@ impl LocalKey {
 #[wasm_bindgen]
 impl LocalKey {
     /// Generate a fresh per-session X25519 key pair using the browser's CSPRNG.
+    ///
+    /// # Errors
+    /// Throws a JavaScript error string if the browser has no Web Crypto random source.
     #[wasm_bindgen(constructor)]
-    #[must_use]
-    pub fn generate() -> Self {
-        Self::generate_native()
+    pub fn generate() -> Result<Self, JsValue> {
+        Self::generate_native().map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
     /// Return the 32-byte X25519 public key to send to the server when requesting a relay lease.
@@ -850,8 +853,8 @@ mod tests {
 
     /// Drive a full Noise handshake between two peers and return them ready for data traffic.
     fn handshake_pair() -> (BrowserPeer, BrowserPeer) {
-        let browser_key = LocalKey::generate_native();
-        let server_key = LocalKey::generate_native();
+        let browser_key = LocalKey::generate_native().expect("key");
+        let server_key = LocalKey::generate_native().expect("key");
         let browser_ip = [10, 254, 1, 2];
         let server_ip = [10, 254, 0, 1];
         let (browser_psk, server_psk) = pq_exchange(&browser_key, &server_key);
@@ -959,8 +962,8 @@ mod tests {
     /// Verify peer construction rejects invalid key and IPv4 address lengths.
     #[test]
     fn key_and_address_lengths_are_validated() {
-        let key = LocalKey::generate_native();
-        let (psk, _) = pq_exchange(&key, &LocalKey::generate_native());
+        let key = LocalKey::generate_native().expect("key");
+        let (psk, _) = pq_exchange(&key, &LocalKey::generate_native().expect("key"));
         assert_eq!(
             key.connect(&[0; 31], &[10, 0, 0, 1], &[10, 0, 0, 2], &psk)
                 .err(),
@@ -977,8 +980,8 @@ mod tests {
     /// preshared keys from two different exchanges, the node refuses the handshake.
     #[test]
     fn mismatched_post_quantum_keys_fail_the_wireguard_handshake() {
-        let browser_key = LocalKey::generate_native();
-        let server_key = LocalKey::generate_native();
+        let browser_key = LocalKey::generate_native().expect("key");
+        let server_key = LocalKey::generate_native().expect("key");
         let (browser_psk, _) = pq_exchange(&browser_key, &server_key);
         let (_, other_server_psk) = pq_exchange(&browser_key, &server_key);
         let mut browser = browser_key
