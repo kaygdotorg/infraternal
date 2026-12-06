@@ -140,7 +140,8 @@
 .sh-root .sh-content > .sh-approval-banner:is([data-state="refused"], [data-state="unavailable"]) { background: color-mix(in oklab, var(--danger) 12%, transparent); }
 .sh-approval-note { margin: var(--sh-space-8) 0 var(--sh-space-12); color: var(--fg-2); font-size: var(--text-secondary); }
 .sh-approval > .ui-impact { margin-block: var(--sh-space-16); }
-@media (pointer: coarse) { .sh-root .ui-row-card { --ui-row-separator-inset: var(--sh-row-pad); } }
+/* A card's help note is the card's sibling, so it takes the card's touch inset too: otherwise the help sat 4 px left of the names it explains. */
+@media (pointer: coarse) { .sh-root :is(.ui-row-card, .ui-row-card-note) { --ui-row-separator-inset: var(--sh-row-pad); } }
 .terminal-screen[data-shell][data-shader-bg] { background: transparent; }
 .terminal-screen[data-shell][data-shader-bg] > .sh-root { z-index: var(--z-content); }
 .terminal-screen[data-shell][data-shader-bg] .sh-sidebar { background: color-mix(in oklab, var(--bg) calc(var(--gradient-window-tint, var(--look-tint, 0.5)) * 100%), transparent); isolation: isolate; }
