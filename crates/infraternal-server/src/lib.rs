@@ -31,7 +31,7 @@ pub mod ca_memory;
 pub mod ca_status;
 #[cfg(feature = "canvas")]
 pub mod canvas_store;
-#[cfg(feature = "cli-plugin")]
+/// Server command rendering and, when enabled, CLI action definitions.
 pub mod cli;
 /// Whether the server's clock can be trusted for certificate decisions (#285).
 #[cfg(feature = "remote")]

@@ -298,6 +298,8 @@ pub struct Auth {
     webauthn: Arc<Webauthn>,
     origin: String,
     system_service: bool,
+    /// The live server paths are shown only before initial enrollment.
+    setup_data_dir: Option<Arc<str>>,
     /// Shared with socket plugins and SQL writers. Ordinary checks do one atomic load.
     pub(crate) admin_window: infraternal_plugin_api::AdminWindow,
     /// Serializes durable admin-window writes and publication to the shared cache.
@@ -398,26 +400,40 @@ impl Auth {
         &self.origin
     }
 
-    /// Mark the server's public setup instructions for its installed service scope.
-    pub(crate) fn with_system_service(mut self, system_service: bool) -> Self {
+    /// Bind setup instructions to the live server's service scope and socket directory.
+    pub(crate) fn with_setup_location(
+        mut self,
+        system_service: bool,
+        data_dir: Option<&str>,
+    ) -> Self {
         self.system_service = system_service;
+        self.setup_data_dir = data_dir.map(Arc::from);
         self
     }
 
-    /// Command shown beside the first-run token, derived from the action definition.
-    fn setup_token_command(&self) -> String {
-        #[cfg(feature = "cli-plugin")]
-        {
-            crate::cli::setup_token_command(self.system_service)
+    /// Show the copyable local command. This page is public, so it names the
+    /// data folder only while setup is open and only where the CLI cannot find
+    /// the folder by itself: a foreground server, a user service, or macOS
+    /// launchd. An installed system service is found from its unit file, so
+    /// its command stays `sudo infraternal server setup-token` (sudo because
+    /// the service's data belongs to root).
+    fn setup_token_command(&self, required: bool) -> String {
+        if self.system_service {
+            return crate::cli::setup_token_command(true, None);
         }
-        #[cfg(not(feature = "cli-plugin"))]
-        {
-            if self.system_service {
-                "sudo infraternal server setup-token".to_owned()
-            } else {
-                "infraternal server setup-token".to_owned()
-            }
+        let data_dir = if required {
+            self.setup_data_dir.as_deref()
+        } else {
+            None
+        };
+        if let Some(data_dir) = data_dir {
+            // Binding can use a short relative socket path even when its
+            // absolute path is too long for connect. Run from the socket directory.
+            let directory = infraternal_plugin_api::present::shell_quote(data_dir);
+            let command = crate::cli::setup_token_command(false, Some("."));
+            return format!("cd {directory} && {command}");
         }
+        crate::cli::setup_token_command(false, None)
     }
 
     /// Subscribe to the successful owner-enrollment event used to retire its CLI socket.
@@ -468,6 +484,7 @@ impl Auth {
             webauthn: Arc::new(webauthn),
             origin: url.origin().ascii_serialization(),
             system_service: false,
+            setup_data_dir: None,
             admin_window,
             admin_window_update: Arc::default(),
             pending: Arc::default(),

@@ -259,10 +259,7 @@ async fn empty() -> (Auth, String) {
 /// Reuse the registered auth fixture with a production-shaped inventory pool.
 async fn empty_with_pool(pool: SqlitePool) -> (Auth, String) {
     let auth = Auth::new(pool, "auth.example.test", ORIGIN).await.unwrap();
-    let mut token = String::new();
-    auth.bootstrap(NOW, |banner| token = banner.lines().nth(1).unwrap().into())
-        .await
-        .unwrap();
+    let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
     (auth, token)
 }
 async fn fixture() -> Fixture {
@@ -516,26 +513,21 @@ async fn rejected_origin_uv_challenge_signature_prf_and_expired_ceremonies() {
     );
 }
 
+/// Reissue during enrollment, then verify exactly one of two concurrent claims commits.
 #[tokio::test]
-async fn setup_restart_rotation_expiry_and_parallel_redemption() {
+async fn setup_reissue_expiry_and_concurrent_redemption() {
     let _guard = SERIAL.lock().await;
     let (auth, old_token) = empty().await;
-    let mut token = String::new();
-    auth.bootstrap(NOW, |banner| token = banner.lines().nth(1).unwrap().into())
-        .await
-        .unwrap();
-    assert!(
-        !token.is_empty(),
-        "restart must issue a fresh setup capability"
-    );
-    assert!(token != old_token, "setup capability must rotate");
+    let stale = auth.legacy_setup(&old_token, "owner", NOW).await.unwrap();
+    let token = auth.issue_setup_token(NOW).await.unwrap();
+    assert!(token.as_str() != old_token, "setup capability must rotate");
     assert!(auth.legacy_setup(&old_token, "owner", NOW).await.is_err());
     assert!(auth.legacy_setup(&token, "owner", NOW + DAY).await.is_err());
     let a = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
     let b = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
     let software = Software::new();
     let dek = rand::random::<[u8; 32]>();
-    for (start, succeeds) in [(&a, true), (&b, false)] {
+    let finish = |start: &Value| {
         let user = str_field(start, "user_id");
         let pw = browser_wrap(&software.prf(start), &dek, user, "passkey");
         let rw = browser_wrap(
@@ -544,20 +536,24 @@ async fn setup_restart_rotation_expiry_and_parallel_redemption() {
             user,
             "recovery",
         );
-        let result = auth
-            .registration_finish(
-                str_field(start, "ceremony"),
-                software.registration(start, ORIGIN, true),
-                pw,
-                Some(rw),
-                NOW,
-            )
-            .await;
-        assert_eq!(result.is_ok(), succeeds);
-    }
-    auth.bootstrap(NOW + 2 * DAY, |_| panic!("owner caused reannouncement"))
-        .await
-        .unwrap();
+        let ceremony = str_field(start, "ceremony").to_owned();
+        let proof = software.registration(start, ORIGIN, true);
+        let auth = &auth;
+        async move {
+            auth.registration_finish(&ceremony, proof, pw, Some(rw), NOW)
+                .await
+        }
+    };
+    assert!(matches!(finish(&stale).await, Err(Error::Denied)));
+    let (first, second) = tokio::join!(finish(&a), finish(&b));
+    assert!(matches!(
+        (first, second),
+        (Ok(_), Err(Error::Denied)) | (Err(Error::Denied), Ok(_))
+    ));
+    assert!(matches!(
+        auth.issue_setup_token(NOW).await,
+        Err(Error::SetupClosed)
+    ));
     let owners: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE owner=1")
         .fetch_one(&auth.pool)
         .await
@@ -2701,12 +2697,28 @@ async fn public_status_and_discoverable_http_login() {
             "setup_token_command":"infraternal server setup-token",
         })
     );
-    let system_app = router(auth.with_system_service(true));
+    let system_app = router(
+        auth.clone()
+            .with_setup_location(true, Some("/srv/owner's data")),
+    );
     assert_eq!(
         http_post_json(&system_app, "status", json!({})).await.2,
         json!({
             "setup_required":true,
+            // A system service is found from its unit file: no data folder is revealed.
             "setup_token_command":"sudo infraternal server setup-token",
+        })
+    );
+    // A foreground or launchd server names its folder, quoted, from that folder.
+    let foreground = router(
+        auth.clone()
+            .with_setup_location(false, Some("/srv/owner's data")),
+    );
+    assert_eq!(
+        http_post_json(&foreground, "status", json!({})).await.2,
+        json!({
+            "setup_required":true,
+            "setup_token_command":"cd '/srv/owner'\\''s data' && infraternal server setup-token --data .",
         })
     );
     assert_eq!(headers[axum::http::header::CACHE_CONTROL], "no-store");
@@ -2717,7 +2729,11 @@ async fn public_status_and_discoverable_http_login() {
         axum::http::StatusCode::BAD_REQUEST
     );
     let mut f = fixture().await;
-    let app = router(f.auth.clone());
+    let app = router(
+        f.auth
+            .clone()
+            .with_setup_location(false, Some("/srv/private")),
+    );
     assert_eq!(
         http_post_json(&app, "status", json!({})).await.2,
         json!({
