@@ -7,7 +7,7 @@
 //! If the new address does not answer, it is remembered in [`Unreachable`] and not tried
 //! again until the list changes, so one-way traffic on a healthy carrier is never cut.
 
-use super::{HostId, Live, RelayPaths, Shared, live, lock, read};
+use super::{HostId, Live, RelayPaths, RelaySpec, Shared, live, lock, read};
 use std::{
     net::SocketAddr,
     sync::{Arc, Weak},
@@ -32,20 +32,31 @@ pub(super) struct Unreachable {
     addresses: Vec<(String, SocketAddr)>,
 }
 
-/// Find a different address the list now names for relay `name`, compared with `dialed`,
-/// the address the carrier actually reached (a fresh DNS answer for a named relay). An
+/// Find a different address the list now names for the relay of `selected`, the spec the
+/// carrier was dialed for, compared with `dialed`, the address it actually reached. An
 /// address that already failed under the current list does not count.
+///
+/// For a relay listed by name, a reconnect dials a fresh DNS answer, which can differ from
+/// the list's address. That list address is then not newer: the carrier was selected with
+/// it and the driver chose the fresh answer instead. Without this rule each reconnect would
+/// be followed by one needless swap on a one-way flow (J1870 N4).
+///
+/// Side effect of that rule: when one direction of a one-way flow gets a fresh DNS answer
+/// that differs from the list address, the list address is not reported as newer. The
+/// carrier then keeps its current address until it closes and redials; it does not swap
+/// early.
 pub(super) fn newer_address(
     pool: &Shared,
-    name: &str,
+    selected: &RelaySpec,
     dialed: Option<SocketAddr>,
 ) -> Option<SocketAddr> {
     let old = dialed?;
+    let name = selected.name.as_str();
     let address = read(&pool.desired)
         .iter()
         .find(|entry| entry.name == name)
         .and_then(|entry| entry.address)
-        .filter(|address| *address != old)?;
+        .filter(|address| *address != old && Some(*address) != selected.address)?;
     // Read after the list: a revision newer than the list snapshot only drops old entries.
     let revision = *pool.list_revision.borrow();
     let failed = lock(&pool.unreachable);
@@ -58,8 +69,15 @@ pub(super) fn newer_address(
 }
 
 /// Remember that `address` for relay `name` failed while the list had `revision`.
+///
+/// A dial that started before a list change reports the older revision. Its failure says
+/// nothing about the newer list, so it neither resets nor joins the newer entries (J1870
+/// N1). Revisions only grow; a `u64` does not wrap in practice.
 pub(super) fn mark_unreachable(pool: &Shared, revision: u64, name: &str, address: SocketAddr) {
     let mut failed = lock(&pool.unreachable);
+    if revision < failed.revision {
+        return;
+    }
     if failed.revision != revision {
         *failed = Unreachable {
             revision,
@@ -87,7 +105,7 @@ impl RelayPaths {
     /// An outbound payload can arm a check only while a newer same-name address is waiting.
     pub fn address_rotation(&self, peer: HostId) -> Option<AddressRotation> {
         let (carrier, _) = read(&self.shared.peers).get(&peer)?.current_relay()?;
-        let replacement = newer_address(&self.shared, &carrier.target.spec.name, carrier.dialed)?;
+        let replacement = newer_address(&self.shared, &carrier.target.spec, carrier.dialed)?;
         Some(AddressRotation {
             pool: Arc::downgrade(&self.shared),
             carrier: Arc::downgrade(&carrier),
@@ -113,8 +131,7 @@ impl AddressRotation {
             return;
         };
         if *pool.list_revision.borrow() != self.revision
-            || newer_address(&pool, &carrier.target.spec.name, carrier.dialed)
-                != Some(self.replacement)
+            || newer_address(&pool, &carrier.target.spec, carrier.dialed) != Some(self.replacement)
             || live(&pool, carrier.index).is_none_or(|current| !Arc::ptr_eq(&carrier, &current))
         {
             return;

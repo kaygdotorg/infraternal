@@ -6,6 +6,7 @@
 use super::{discard_name, invalid, read, word};
 use crate::wire::{PixelFormat, VERSION_3_8};
 use openssl::bn::{BigNum, BigNumContext};
+use openssl::error::ErrorStack;
 use openssl::hash::{DigestBytes, MessageDigest, hash};
 use openssl::rand::rand_bytes;
 use openssl::symm::{Cipher, Crypter, Mode};
@@ -23,6 +24,26 @@ const APPLE_BANNER: &[u8; 12] = b"RFB 003.889\n";
 const APPLE_ACCOUNT_LOGIN: u8 = 30;
 /// Two NUL-terminated account fields with random padding.
 const FIELD_BYTES: usize = 64;
+/// The generator that every allow-listed key group uses.
+const STANDARD_GENERATOR: u16 = 2;
+/// Refusal for a generator or modulus outside [`STANDARD_GROUPS`].
+const UNLISTED_GROUP: &str = "The Mac offered an unsupported Screen Sharing key group";
+/// Key groups the client accepts from a Mac, as published safe primes.
+///
+/// macOS 26.5.2 sends the 1024-bit RFC 2409 Group 2 prime with generator 2 on
+/// every connection (measured in #767). The larger RFC 3526 groups fit the
+/// 128..=512 byte width limit and are accepted too, so a Mac that moves to a
+/// stronger standard group keeps working. Any other modulus is refused: the
+/// client cannot cheaply prove that an arbitrary peer value is a safe prime,
+/// and a composite modulus lets the server weaken the key that hides the
+/// account fields.
+const STANDARD_GROUPS: [fn() -> Result<BigNum, ErrorStack>; 5] = [
+    BigNum::get_rfc2409_prime_1024,
+    BigNum::get_rfc3526_prime_1536,
+    BigNum::get_rfc3526_prime_2048,
+    BigNum::get_rfc3526_prime_3072,
+    BigNum::get_rfc3526_prime_4096,
+];
 
 /// Redacted proof of login and any required session grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,19 +137,20 @@ fn send_credentials(
     let mut parameters = vec![0; 2 * usize::from(width)];
     stream.read_exact(&mut parameters)?;
     let (modulus, peer_value) = parameters.split_at(usize::from(width));
-    let modulus = BigNum::from_slice(modulus).map_err(crypto_error)?;
+    if word(&header[..2]) != STANDARD_GENERATOR {
+        return Err(invalid(UNLISTED_GROUP));
+    }
+    let modulus = standard_modulus(modulus)?;
     let peer_value = BigNum::from_slice(peer_value).map_err(crypto_error)?;
-    let generator = BigNum::from_u32(u32::from(word(&header[..2]))).map_err(crypto_error)?;
+    let generator = BigNum::from_u32(u32::from(STANDARD_GENERATOR)).map_err(crypto_error)?;
     let two = BigNum::from_u32(2).map_err(crypto_error)?;
     let mut upper = modulus.to_owned().map_err(crypto_error)?;
     upper.sub_word(2).map_err(crypto_error)?;
-    if !modulus.is_odd()
-        || modulus.num_bits() < i32::from(width) * 8 - 7
-        || generator < two
-        || generator > upper
-        || peer_value < two
-        || peer_value > upper
-    {
+    // Every allow-listed modulus is a safe prime p = 2q + 1, so its only small
+    // subgroups are {1} and {1, p - 1}. Keeping the peer value in 2..=p-2
+    // therefore leaves it with order q or 2q, and no extra subgroup test is
+    // needed.
+    if peer_value < two || peer_value > upper {
         return Err(invalid("Invalid Screen Sharing exchange parameters"));
     }
 
@@ -182,6 +204,21 @@ fn send_credentials(
             .map_err(crypto_error)?,
     )?;
     stream.flush()
+}
+
+/// Returns the allow-listed prime whose big-endian bytes equal `bytes` exactly.
+///
+/// The width must match the prime's own length, so a padded encoding with
+/// leading zeros is refused too. The modulus is public, so the comparison does
+/// not need to run in constant time.
+fn standard_modulus(bytes: &[u8]) -> io::Result<BigNum> {
+    for group in STANDARD_GROUPS {
+        let prime = group().map_err(crypto_error)?;
+        if usize::try_from(prime.num_bytes()).ok() == Some(bytes.len()) && prime.to_vec() == bytes {
+            return Ok(prime);
+        }
+    }
+    Err(invalid(UNLISTED_GROUP))
 }
 
 /// Clears the digest handed to OpenSSL before returning either setup result.

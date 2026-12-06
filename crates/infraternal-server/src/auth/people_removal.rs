@@ -170,6 +170,7 @@ impl PeopleRemoval {
         let inbox_recipient = inbox_owner.map(|owner| (auth.clone(), owner));
         let service = self.clone();
         let wake = auth.revocations.clone();
+        let ended = auth.clone();
         let machines = hosts.len();
         super::committed::run(Box::pin(async move {
             // Cancellation leaves the finalizer in charge after the first cut.
@@ -193,6 +194,7 @@ impl PeopleRemoval {
                 }
             }
             wake.publish(&user.to_string(), None);
+            ended.sessions_ended();
             service.0.store.2.publish();
             let _ = service.0.changed.try_send(());
             drop(fences);
@@ -282,6 +284,8 @@ async fn erase_credentials(
     ] {
         sqlx::query(sql).bind(person).execute(&mut **tx).await?;
     }
+    // The person's rules are gone: the sessions they held on nodes are owed a check.
+    crate::node_sign_in::bump_rules(tx).await?;
     Ok(())
 }
 

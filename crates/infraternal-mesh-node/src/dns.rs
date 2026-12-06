@@ -169,6 +169,25 @@ impl Records {
         self.local_address
     }
 
+    /// Uses this snapshot on a retiring local listener without changing the addresses it answers.
+    #[must_use]
+    pub fn for_local_listener(mut self, address: Ipv4Addr) -> Self {
+        self.local_address = address;
+        self
+    }
+
+    /// Removes names whose packets can reach a different owner during policy apply.
+    #[must_use]
+    pub fn without_addresses(mut self, retired: &std::collections::BTreeSet<IpAddr>) -> Self {
+        self.names.retain(|_, address| {
+            !retired.contains(&IpAddr::V4(address.ipv4))
+                && address
+                    .ipv6
+                    .is_none_or(|ipv6| !retired.contains(&IpAddr::V6(ipv6)))
+        });
+        self
+    }
+
     /// Every name as `(host label, IPv4 address, IPv6 address)`, in label order.
     ///
     /// The hosts-file fallback uses it to publish the same names the resolver answers when the

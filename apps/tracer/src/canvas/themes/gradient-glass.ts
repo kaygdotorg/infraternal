@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Solves contrast for the translucent window and card materials over built-in gradients (D365, #694). */
-import { GLASS_CEILING, MAX_DRIFT, MAX_SHIFT, hexToRgb, solveGlass, type BackdropRange, type GlassSolution, type Rgb } from "../../../../../packages/ui/src/glass-contrast";
-import { glassFills, glassRoles } from "../../../../../packages/ui/src/glass-rules.on-demand";
-import { rolesOf } from "../../../../../packages/ui/src/theme-audit";
+import { GLASS_CEILING, MAX_DRIFT, MAX_SHIFT, glassColours, glassFills, glassRoles, hexToRgb, solveGlass, type BackdropRange, type GlassSolution, type Rgb } from "../../../../../packages/ui/src/glass-rules.on-demand";
 import { glassTint, mix, type Ansi, type Theme } from "../../../../../packages/ui/src/themes";
-import { gradientsFor } from "./gradients";
+import { gradientsFor, isPaperPreset, paperBackdropBounds, shaderBackdropBounds } from "./gradients";
+import { ANY_BACKDROP, rgbToHex } from "../../../../../packages/ui/src/glass-contrast";
+import { PICTURE_ID } from "./backgrounds";
 
 /** The two glass materials and the terminal palette repaired against the window. */
 export interface GradientGlass {
@@ -17,6 +17,18 @@ export interface GradientGlass {
 /** Reuses answers when the same look is drawn in Settings and on the canvas. */
 const materials = new Map<string, GradientGlass>();
 
+/** Only the mounted shell provides picture data. The canvas never loads its browser-local store. */
+let pictureLook: ((theme: Theme, tint: number) => GradientGlass | undefined) | undefined;
+
+/** Binds the opt-in picture solver for the lifetime of one shell. */
+export function bindPictureLook(solve: NonNullable<typeof pictureLook>): () => void {
+  pictureLook = solve;
+  return () => { if (pictureLook === solve) pictureLook = undefined; };
+}
+
+/** Backdrop bounds depend on colors and background only, even as the tint slider moves. */
+const ranges = new WeakMap<Theme, Map<string, BackdropRange>>();
+
 /** Bounds all sRGB mixtures of the stops under blur. Include the scheme background for cards that overlap a window. */
 function bounds(stops: string[]): BackdropRange {
   const colours = stops.map(hexToRgb);
@@ -24,6 +36,21 @@ function bounds(stops: string[]): BackdropRange {
     pick(...colours.map(([r]) => r)), pick(...colours.map(([, g]) => g)), pick(...colours.map(([, , b]) => b)),
   ];
   return { dark: corner(Math.min), light: corner(Math.max) };
+}
+
+/** Computes a backdrop range once per scheme and built-in background. */
+function rangeOf(theme: Theme, gradient: string): BackdropRange | undefined {
+  let cache = ranges.get(theme);
+  const previous = cache?.get(gradient);
+  if (previous) return previous;
+  const image = gradientsFor(theme).find((row) => row.id === gradient)?.css;
+  if (!image) return undefined;
+  const range = isPaperPreset(gradient) ? paperBackdropBounds(theme)
+    : gradient === "mesh" || gradient === "silk" ? shaderBackdropBounds(theme, gradient)
+      : bounds([theme.bg, ...(image.match(/#[a-f0-9]{6}(?![a-f0-9])/gi) ?? [])]);
+  if (!cache) { cache = new Map(); ranges.set(theme, cache); }
+  cache.set(gradient, range);
+  return range;
 }
 
 /** The colours a terminal can use as foreground over its transparent window. */
@@ -39,7 +66,7 @@ export const isTerminalRole = (role: string): boolean => role.startsWith("ansi "
 
 /** Keep the safe glass tint. Control text can gain lightness over its hover and selection fills. */
 function solveWindow(theme: Theme, nominal: number, range: BackdropRange): GlassSolution {
-  const all = [...rolesOf(theme), { role: "secondary", colour: mix(theme.fg, theme.bg, 0.2), need: 4.5 }];
+  const all = [...glassColours.rolesOf(theme), { role: "secondary", colour: mix(theme.fg, theme.bg, 0.2), need: 4.5 }];
   const tint = hexToRgb(theme.bg);
   const limits = { range, maxAlpha: GLASS_CEILING, maxShift: MAX_SHIFT, maxDrift: MAX_DRIFT };
   const base = solveGlass(tint, nominal, theme.dark, all, limits);
@@ -55,17 +82,37 @@ function solveWindow(theme: Theme, nominal: number, range: BackdropRange): Glass
  */
 export function gradientGlass(theme: Theme, gradient: string, tint: number): GradientGlass | undefined {
   if (tint === 100) return undefined;
+  if (gradient === PICTURE_ID) return pictureLook?.(theme, tint);
   const key = `${theme.name}|${gradient}|${tint}`;
   const saved = materials.get(key);
   if (saved) return saved;
-  const css = gradientsFor(theme).find((row) => row.id === gradient)?.css;
-  if (!css) return undefined;
-  const range = bounds([theme.bg, ...(css.match(/#[a-f0-9]{6}(?![a-f0-9])/gi) ?? [])]);
+  const range = rangeOf(theme, gradient);
+  if (!range) return undefined;
+  const solution = solveFor(theme, tint, range);
+  if (materials.size >= 512) materials.clear();
+  materials.set(key, solution);
+  return solution;
+}
+
+/** Solves both glass materials against the same backdrop range. */
+function solveFor(theme: Theme, tint: number, range: BackdropRange): GradientGlass {
   const limits = { range, maxAlpha: GLASS_CEILING, maxShift: MAX_SHIFT, maxDrift: MAX_DRIFT };
   const nominal = tint / 100;
   const window = solveWindow(theme, nominal, range);
   const overlay = solveGlass(hexToRgb(glassTint(theme)), nominal, theme.dark, glassRoles(theme), { ...limits, fills: glassFills(theme) });
-  const solution = { window, overlay, range, palette: terminalPalette(theme, window.colours) };
+  return { window, overlay, range, palette: terminalPalette(theme, window.colours) };
+}
+/**
+ * The glass for a Picture background. `range` is the picture's own widest colours (`rangeOfPixels`), or unknown (anything may be behind) until it is
+ * loaded. A Fit picture also shows the scheme's colour around it, so that colour joins the range.
+ */
+export function pictureGlass(theme: Theme, tint: number, range: BackdropRange | undefined, fit: boolean): GradientGlass | undefined {
+  if (tint === 100) return undefined;
+  const behind = range ? bounds([rgbToHex(range.dark), rgbToHex(range.light), ...(fit ? [theme.bg] : [])]) : ANY_BACKDROP;
+  const key = `${theme.name}|picture|${tint}|${behind.dark.join(",")};${behind.light.join(",")}`;
+  const saved = materials.get(key);
+  if (saved) return saved;
+  const solution = solveFor(theme, tint, behind);
   if (materials.size >= 512) materials.clear();
   materials.set(key, solution);
   return solution;

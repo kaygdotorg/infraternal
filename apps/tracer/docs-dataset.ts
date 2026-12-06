@@ -74,7 +74,7 @@ export function forDocs<T>(fixture: T): T {
 }
 
 /** Where the mock world lives in the app's source: the only files the transform touches. */
-const MOCK_WORLD = /[\\/](?:canvas[\\/]mock[\\/].*|add-host-prototype|add-host-contract)\.ts$/;
+const MOCK_WORLD = /[\\/](?:canvas[\\/]mock[\\/].*|shell[\\/]sections[\\/](?:records|secrets)-preview)\.ts$/;
 
 /** The build-time transform for `TRACER_DATASET=docs` (build.ts). */
 export const docsDatasetPlugin: BunPlugin = {

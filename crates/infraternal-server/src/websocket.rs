@@ -22,11 +22,12 @@ use crate::{
     auth::Auth,
     plugins::{Dispatch, PluginRuntime, SocketPlugins},
     stream_close::{
-        AGENT_CONNECTION_DROPPED, AGENT_CONNECTION_REFUSED, AGENT_STREAM_ENDED, ATTACH_REFUSED,
-        ATTACH_UNOWNED, AUTHORITY_UNAVAILABLE, CLIENT_WENT_AWAY, CONNECTION_LIMIT, CREDIT_REFUSED,
-        CloseOwner, CloseReason, CloseRecord, CloseWho, HOST_STREAM_LIMIT, INPUT_QUEUE_FULL,
-        NO_SESSION, PROTOCOL_ERROR, RESUME_REFUSED, StreamCloseLog, TAKEN_OVER,
-        classify_terminal_close, safe_agent_close_reason, safe_websocket_reason,
+        ACCESS_ENDED, ACCESS_UNCONFIRMED, AGENT_CONNECTION_DROPPED, AGENT_CONNECTION_REFUSED,
+        AGENT_STREAM_ENDED, ATTACH_REFUSED, ATTACH_UNOWNED, AUTHORITY_UNAVAILABLE,
+        CLIENT_WENT_AWAY, CONNECTION_LIMIT, CREDIT_REFUSED, CloseOwner, CloseReason, CloseRecord,
+        CloseWho, HOST_STREAM_LIMIT, INPUT_QUEUE_FULL, NO_SESSION, PROTOCOL_ERROR, RESUME_REFUSED,
+        StreamCloseLog, TAKEN_OVER, classify_terminal_close, safe_agent_close_reason,
+        safe_websocket_reason,
     },
 };
 use axum::{
@@ -44,7 +45,8 @@ use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
 use infraternal_plugin_api::authority::{ActionCall, ActionError, Surface};
 use infraternal_plugin_api::{ActionDef, Operation, Permission, PluginDescriptor, SocketHost};
 use infraternal_protocol::{
-    CLOSE_SESSION_GONE, DecodeError, Frame, MAX_FRAME_LEN, SESSION_GONE_REASON, decode_muxed_frame,
+    ACCESS_ENDED_REASON, ACCESS_UNCONFIRMED_REASON, CLOSE_ACCESS_ENDED, CLOSE_SESSION_GONE,
+    DecodeError, Frame, MAX_FRAME_LEN, SESSION_GONE_REASON, decode_muxed_frame,
     encode_muxed_frame_into,
 };
 use rand::random;
@@ -58,6 +60,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Semaphore, mpsc, watch};
+
+/// Owner and approver Inbox subscriptions on the control stream.
+mod inbox;
+
+use inbox::{InboxChange, InboxSubscriptions, InboxTopic, send_inbox_refresh};
 
 const CONTROL_STREAM: u32 = 0;
 const RESUME_NEXT: u64 = 1;
@@ -190,6 +197,9 @@ pub(crate) struct WebSocketState {
     plugin_descriptors: &'static [&'static PluginDescriptor],
     #[cfg(feature = "remote")]
     remote_hosts: crate::remote_runtime::RemoteHosts,
+    /// Stops the rule engine a test does not exercise (see [`Self::without_rule_engine`]).
+    #[cfg(all(test, feature = "remote"))]
+    rule_engine: tokio::task::AbortHandle,
     #[cfg(test)]
     handshake_timeout: Duration,
     #[cfg(test)]
@@ -293,6 +303,37 @@ impl WebSocketState {
         #[cfg(feature = "release")]
         crate::update_apply::set_session_inventory(inventory.clone());
         let inventory_pool = pool.clone();
+        // The engine that tells nodes when a sign-in or a session must end
+        // (contracts/node-service.md §7). It reads its work from the database, so
+        // a sign-out only wakes it; it sleeps when nothing is tracked.
+        #[cfg(all(test, feature = "remote"))]
+        let rule_engine;
+        #[cfg(feature = "remote")]
+        {
+            let ends = hosts.grant_keys().ends().clone();
+            ends.bind(pool.clone());
+            let wake = ends.clone();
+            let keys = hosts.grant_keys().clone();
+            ends.set_renewals(crate::node_sign_in::Renewals {
+                send: crate::node_sign_in::renewer(hosts.clone()),
+                cap: Arc::new(move || keys.certificate_end()),
+            });
+            auth.on_sign_out(Arc::new(move || wake.poke()));
+            if infraternal_plugin_api::direct_lane_enabled() {
+                let wake = ends.clone();
+                auth.on_session_extended(Arc::new(move || wake.poke()));
+            }
+            let task = tokio::spawn(ends.run(
+                crate::node_sign_in::sender(hosts.clone()),
+                crate::node_sign_in::grant_reader(pool.clone()),
+            ));
+            #[cfg(test)]
+            {
+                rule_engine = task.abort_handle();
+            }
+            #[cfg(not(test))]
+            drop(task);
+        }
         let inventory_auth = auth.clone();
         let inventory_changes = session_changes.clone();
         tokio::spawn(async move {
@@ -341,6 +382,8 @@ impl WebSocketState {
             plugin_descriptors: &[],
             #[cfg(feature = "remote")]
             remote_hosts: hosts,
+            #[cfg(all(test, feature = "remote"))]
+            rule_engine,
             #[cfg(test)]
             handshake_timeout: HANDSHAKE_TIMEOUT,
             #[cfg(test)]
@@ -449,9 +492,21 @@ impl WebSocketState {
             .copied()
     }
 
+    /// Use `hosts` as this socket state's remote hosts (the rule engine, signer and
+    /// actors the server path and the permit endpoint reach).
     #[cfg(feature = "remote")]
     pub(crate) fn with_remote_hosts(mut self, hosts: crate::remote_runtime::RemoteHosts) -> Self {
         self.remote_hosts = hosts;
+        self
+    }
+
+    /// Stop the background rule engine, for a test that drives one SQLite
+    /// connection by hand and must be the only reader on it: the engine's own
+    /// queries would otherwise take the progress callback the test arms for its read.
+    #[cfg(test)]
+    pub(crate) fn without_rule_engine(self) -> Self {
+        #[cfg(feature = "remote")]
+        self.rule_engine.abort();
         self
     }
 
@@ -823,6 +878,17 @@ async fn run_socket(
         viewer.clone(),
     );
     let mut attachments = HashMap::<u32, ClientAttachment>::new();
+    // Each applied rule revision re-checks this socket's attachments.
+    #[cfg(feature = "remote")]
+    let mut rules_applied = state.remote_hosts.grant_keys().ends().subscribe_applied();
+    // Without remote hosts nothing is ever applied: a closed channel disables the arm.
+    #[cfg(not(feature = "remote"))]
+    let mut rules_applied = tokio::sync::watch::channel(0_i64).1;
+    // A rule revision whose verdict for some stream could not be read stays pending:
+    // the socket looks again after a growing wait, and not at all once every verdict
+    // has been read (no periodic reads once settled).
+    let mut recheck_at: Option<tokio::time::Instant> = None;
+    let mut recheck_wait = RECHECK_FIRST;
     let mut ended = EndedStreams::default();
     let mut loop_result = Ok(());
     let mut teardown_reason = crate::stream_close::SERVER_PROCESSING_FAILED;
@@ -1112,6 +1178,24 @@ async fn run_socket(
                         }
                     }
                 }
+                Ok(()) = rules_applied.changed() => {
+                    recheck_wait = RECHECK_FIRST;
+                    let Ok(pending) = while_authorized_value(&state, &user_id, &session_token, true,
+                        cut_streams_the_rules_no_longer_allow(
+                            &state, &user_id, &mut attachments, &mut ended, &mut sink, &mut encode,
+                        )
+                    ).await else { break; };
+                    recheck_at = pending.then(|| tokio::time::Instant::now() + recheck_wait);
+                }
+                () = tokio::time::sleep_until(recheck_at.unwrap_or_else(tokio::time::Instant::now)), if recheck_at.is_some() => {
+                    recheck_wait = (recheck_wait * 2).min(RECHECK_LAST);
+                    let Ok(pending) = while_authorized_value(&state, &user_id, &session_token, true,
+                        cut_streams_the_rules_no_longer_allow(
+                            &state, &user_id, &mut attachments, &mut ended, &mut sink, &mut encode,
+                        )
+                    ).await else { break; };
+                    recheck_at = pending.then(|| tokio::time::Instant::now() + recheck_wait);
+                }
                 output = output_rx.recv(), if output_open => {
                     let Some((stream_id, output)) = output else {
                         output_open = false;
@@ -1293,6 +1377,10 @@ pub(super) async fn while_authorized(
     .await
 }
 
+/// The coordinator's permission to reach a node directly (D416, #580).
+#[cfg(all(feature = "remote", feature = "mesh"))]
+mod session_permit;
+
 #[cfg(feature = "ssh")]
 mod login_preparation;
 
@@ -1464,147 +1552,6 @@ where
     Ok(())
 }
 
-/// Two Inbox lists share the same invalidation frame and keep distinct read scopes.
-#[derive(Clone, Copy)]
-enum InboxTopic {
-    /// The unassigned waiting device requests that any approver may read.
-    WaitingDevices,
-    /// The current Owner's access reports for their account.
-    AccessReports,
-}
-
-impl InboxTopic {
-    /// Recognize an exact Inbox filter before plugin subscription dispatch.
-    fn parse(filter: &[u8]) -> Option<Self> {
-        let filter = serde_json::from_slice::<serde_json::Value>(filter).ok()?;
-        match filter.get("topic")?.as_str()? {
-            "auth.device-waiting" if filter.as_object()?.len() == 1 => Some(Self::WaitingDevices),
-            "remote.access-reports" if filter.as_object()?.len() == 1 => Some(Self::AccessReports),
-            _ => None,
-        }
-    }
-
-    /// Recheck the current read role before delivering any notice.
-    async fn admits(self, state: &WebSocketState, user: &str) -> Result<bool, ()> {
-        match self {
-            Self::WaitingDevices => {
-                crate::auth::can_approve_devices(&state.pool, user, Some("device"))
-                    .await
-                    .map_err(|_| ())
-            }
-            #[cfg(feature = "remote")]
-            Self::AccessReports => sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
-            )
-            .bind(user)
-            .fetch_one(&state.pool)
-            .await
-            .map_err(|_| ()),
-            #[cfg(not(feature = "remote"))]
-            Self::AccessReports => Ok(false),
-        }
-    }
-}
-
-/// Coalescing cursors for the Inbox. Resubscribing replaces the old cursor.
-#[derive(Default)]
-struct InboxSubscriptions {
-    /// The shared list for people with the approval role.
-    waiting: InboxCursor,
-    /// The authenticated Owner's report list.
-    reports: InboxCursor,
-    /// The account's role remains watched even when the shared list is refused.
-    waiting_role: InboxCursor,
-}
-
-/// The browser's subscription ID and the watch cursor installed for it.
-type InboxCursor = Option<(u32, crate::auth::AccountSubscription)>;
-
-/// An Inbox socket wakes for a list change or a change to its own approval role.
-enum InboxChange {
-    /// Recheck list authority before sending the hint.
-    List(InboxTopic, u32),
-    /// Recompute admission and tell the client to reconcile its rows.
-    Role(u32),
-}
-
-impl InboxSubscriptions {
-    /// Install watches before the initial acknowledgement. A waiting-device refusal
-    /// also acknowledges the subscription so a reconnect clears an older snapshot.
-    async fn subscribe(
-        &mut self,
-        state: &WebSocketState,
-        user: &str,
-        sub_id: u32,
-        topic: InboxTopic,
-    ) -> Result<bool, ()> {
-        match topic {
-            InboxTopic::WaitingDevices => {
-                self.waiting_role = Some((sub_id, state.auth.inbox_role_events(user)));
-                self.sync_waiting(state, user, sub_id).await?;
-                Ok(true)
-            }
-            InboxTopic::AccessReports => {
-                self.reports = if topic.admits(state, user).await? {
-                    Some((sub_id, state.auth.inbox_events(Some(user))))
-                } else {
-                    None
-                };
-                Ok(self.reports.is_some())
-            }
-        }
-    }
-
-    /// Register before checking the role. A commit during admission must reach the
-    /// first HTTPS snapshot or leave a pending wake. A refused cursor is dropped.
-    async fn sync_waiting(
-        &mut self,
-        state: &WebSocketState,
-        user: &str,
-        sub_id: u32,
-    ) -> Result<(), ()> {
-        self.waiting = Some((sub_id, state.auth.inbox_events(None)));
-        if !InboxTopic::WaitingDevices.admits(state, user).await? {
-            self.waiting = None;
-        }
-        Ok(())
-    }
-
-    /// Wait for a list or role to change. A cursor without a subscriber stays idle.
-    async fn changed(&mut self) -> Option<InboxChange> {
-        tokio::select! {
-            sub_id = inbox_cursor_changed(&mut self.waiting_role) => sub_id.map(InboxChange::Role),
-            sub_id = inbox_cursor_changed(&mut self.waiting) => sub_id.map(|id| InboxChange::List(InboxTopic::WaitingDevices, id)),
-            sub_id = inbox_cursor_changed(&mut self.reports) => sub_id.map(|id| InboxChange::List(InboxTopic::AccessReports, id)),
-        }
-    }
-}
-
-/// Watch retains just one unread change even if several commits finish together.
-async fn inbox_cursor_changed(cursor: &mut InboxCursor) -> Option<u32> {
-    match cursor {
-        Some((id, events)) => events.changed().await.ok().map(|()| *id),
-        None => std::future::pending().await,
-    }
-}
-
-/// The subscription ID identifies the read. The event carries no request data.
-async fn send_inbox_refresh<K>(sink: &mut K, sub_id: u32, encode: &mut Vec<u8>) -> Result<(), ()>
-where
-    K: futures_util::Sink<Message, Error = axum::Error> + Unpin,
-{
-    send_frame(
-        sink,
-        CONTROL_STREAM,
-        &Frame::Event {
-            sub_id,
-            event_json: b"{}",
-        },
-        encode,
-    )
-    .await
-}
-
 /// Send only this account's open rows that the embedded infraternal agent reports live.
 async fn send_terminal_sessions_snapshot<K>(
     state: &WebSocketState,
@@ -1698,6 +1645,7 @@ pub(crate) async fn terminal_sessions_snapshot(
     Ok(event)
 }
 
+/// Write one host event to its viewer and advance that viewer's cursors.
 async fn handle_terminal_output<K>(
     state: &WebSocketState,
     user_id: &str,
@@ -1717,6 +1665,17 @@ where
     let Some(attachment) = attachments.get_mut(&stream_id) else {
         return Ok(());
     };
+    if attachment.input.is_none()
+        && !matches!(
+            output,
+            TerminalOutput::Closed {
+                code: CLOSE_SESSION_GONE,
+                ..
+            }
+        )
+    {
+        return Ok(());
+    }
     let sent = match output {
         TerminalOutput::Output { out_seq, bytes } => {
             let Some(end) = out_seq.checked_add(bytes.len() as u64) else {
@@ -1742,7 +1701,7 @@ where
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .observe(
                     attachment.session_id,
-                    attachment.host_id,
+                    attachment.host_id.map(uuid::Uuid::into_bytes),
                     out_seq,
                     &bytes,
                     std::time::Instant::now(),
@@ -2564,6 +2523,34 @@ where
             )
             .await
         }
+        #[cfg(all(feature = "remote", feature = "mesh"))]
+        Frame::Call {
+            call_id,
+            action_id: "session.permit",
+            input_json,
+        } if stream_id == CONTROL_STREAM
+            && input_json.len() <= 8192
+            && pending_plugin_calls.has_room() =>
+        {
+            // A new session is recorded here too, so an update switch must not
+            // miss it (J1085).
+            if crate::update_activity::frozen() {
+                return Err(());
+            }
+            let state = state.clone();
+            let user = user_id.to_owned();
+            let token = session_token.to_owned();
+            let input = input_json.to_vec();
+            pending_plugin_calls.submit(true, async move {
+                let result = while_authorized_value(&state, &user, &token, false, async {
+                    Ok(session_permit::permit(&state, &user, &token, &input).await)
+                })
+                .await
+                .unwrap_or(Err(AgentError::Unavailable));
+                (call_id, result.map_err(BrowserCallError::Agent))
+            });
+            Ok(())
+        }
         Frame::Call {
             call_id,
             action_id: action_id @ ("terminal.startup" | "terminal.end"),
@@ -2699,24 +2686,47 @@ where
                 NO_SESSION
             };
             let host_id = owned_host.flatten();
-            let Ok((input_acked, writer_stream)) = claim_writer(
-                state,
-                user_id,
-                connection_id,
-                stream_id,
-                &session,
-                Some(&crate::auth::hash(session_token)),
-            )
-            .await
-            else {
+            // An attach runs as the account the shell already runs as: when the
+            // rules no longer allow that account, the stream ends like a gone shell.
+            // The rules are read once: a refusal that the rules establish (the
+            // account is not allowed, or is not recorded and only any-account
+            // reaches it) is final, but a read that failed is only a busy server.
+            // It still refuses (fail closed) and is told as unavailable, so the
+            // browser tries again and never sees a final "access ended" for what
+            // was a passing storage error.
+            #[cfg(feature = "remote")]
+            let verdict = match host_id {
+                Some(host) => shell_account_verdict(state, user_id, host, session).await,
+                None => Some(true),
+            };
+            #[cfg(not(feature = "remote"))]
+            let verdict = Some(true);
+            let account_refused = RuleRead::of(verdict).attach_refusal() == Some(true);
+            let account_unreadable = RuleRead::of(verdict).attach_refusal() == Some(false);
+            let claimed = if account_refused || account_unreadable {
+                Err(())
+            } else {
+                claim_writer(
+                    state,
+                    user_id,
+                    connection_id,
+                    stream_id,
+                    &session,
+                    Some(&crate::auth::hash(session_token)),
+                )
+                .await
+            };
+            let Ok((input_acked, writer_stream)) = claimed else {
                 // A session that ended, or one this account never had, gets the final
                 // stream Close instead of losing the whole socket: the browser would
                 // reconnect and attach again at once, forever (#158). Every other
                 // refusal (authority, the writer limit, the database) still closes it.
                 let authority = authority_read(state, user_id, session_token).await;
-                if authority == AuthorityRead::Live
-                    && session_gone(&state.pool, user_id, &session).await?
-                {
+                // A shell that is gone is told as gone first: access it never had to a
+                // missing shell is not "access ended".
+                let shell_gone = authority == AuthorityRead::Live
+                    && session_gone(&state.pool, user_id, &session).await?;
+                if authority == AuthorityRead::Live && (account_refused || shell_gone) {
                     let close = if owned_host.is_some() {
                         let mut close = CloseRecord::new(
                             CloseOwner::of(user_id),
@@ -2741,14 +2751,26 @@ where
                     };
                     state.close_logs.record(&close);
                     ended.insert(stream_id)?;
-                    let gone = Frame::Close {
-                        code: CLOSE_SESSION_GONE,
-                        reason: SESSION_GONE_REASON,
+                    // A refusal by the rules is not an ended session: say access ended.
+                    let gone = if account_refused && !shell_gone {
+                        Frame::Close {
+                            code: CLOSE_ACCESS_ENDED,
+                            reason: refusal_words(state, session).await,
+                        }
+                    } else {
+                        Frame::Close {
+                            code: CLOSE_SESSION_GONE,
+                            reason: SESSION_GONE_REASON,
+                        }
                     };
                     return send_frame(sink, stream_id, &gone, encode).await;
                 }
                 // A read that missed its bound is a busy server, not a refused attach.
-                let refusal = attach_refusal(authority);
+                let refusal = if account_unreadable {
+                    AUTHORITY_UNAVAILABLE
+                } else {
+                    attach_refusal(authority)
+                };
                 let mut close = CloseRecord::new(
                     CloseOwner::of(user_id),
                     CloseWho::Server,
@@ -2901,11 +2923,11 @@ where
             attachments.insert(
                 stream_id,
                 ClientAttachment {
-                    input: crate::websocket_input::InputQueue::new(
+                    input: Some(crate::websocket_input::InputQueue::new(
                         handle.clone(),
                         stream_id,
                         output_tx.clone(),
-                    ),
+                    )),
                     handle,
                     session_id: session,
                     host_id,
@@ -2967,6 +2989,9 @@ where
         }
         Frame::InputReply { query_seq, bytes } if stream_id != 0 && stream_id % 2 == 1 => {
             let attachment = attachments.get(&stream_id).ok_or(())?;
+            let Some(input) = &attachment.input else {
+                return Ok(());
+            };
             let expires = state
                 .queries
                 .lock()
@@ -2977,16 +3002,20 @@ where
                     bytes,
                     std::time::Instant::now(),
                 );
-            if let Some(expires) = expires
-                && !attachment
-                    .input
-                    .reply(query_seq, Bytes::copy_from_slice(bytes), expires)
-            {
+            // One drop is counted for each reply that goes nowhere: refused by
+            // the arbiter, or with no room in the writer's reply slots.
+            if !expires.is_some_and(|expires| {
+                input.reply(query_seq, Bytes::copy_from_slice(bytes), expires)
+            }) {
                 crate::terminal_queries::record_drop();
             }
             Ok(())
         }
         Frame::Input { in_seq, bytes } if stream_id != 0 && stream_id % 2 == 1 => {
+            let attachment = attachments.get_mut(&stream_id).ok_or(())?;
+            let Some(input) = &attachment.input else {
+                return Ok(());
+            };
             // Typing keeps the update quiet window open (D251); one relaxed store. During
             // an update switch the socket closes: the browser keeps the unacknowledged
             // input and sends it to the next process.
@@ -2994,7 +3023,6 @@ where
             if crate::update_activity::frozen() {
                 return Err(());
             }
-            let attachment = attachments.get_mut(&stream_id).ok_or(())?;
             let end = in_seq
                 .checked_add(u64::try_from(bytes.len()).map_err(|_| ())?)
                 .ok_or(())?;
@@ -3005,7 +3033,7 @@ where
                 return Ok(());
             }
             attachment.input_sent_end = attachment.input_sent_end.max(end);
-            if attachment.input.enqueue(passthrough).is_ok() {
+            if input.enqueue(passthrough).is_ok() {
                 return Ok(());
             }
             retire_input_stream(state, stream_id, attachments, ended, sink, encode).await
@@ -3017,11 +3045,14 @@ where
             px_h,
         } if stream_id != 0 && stream_id % 2 == 1 => {
             let attachment = attachments.get(&stream_id).ok_or(())?;
+            let Some(input) = &attachment.input else {
+                return Ok(());
+            };
             if cols == 0 || cols > 500 || rows == 0 || rows > 300 || px_w > 16_384 || px_h > 16_384
             {
                 return Err(());
             }
-            if attachment.input.enqueue(passthrough).is_ok() {
+            if input.enqueue(passthrough).is_ok() {
                 return Ok(());
             }
             retire_input_stream(state, stream_id, attachments, ended, sink, encode).await
@@ -3029,6 +3060,9 @@ where
         Frame::Credit { bytes } if stream_id != 0 && stream_id % 2 == 1 => {
             let refused = {
                 let attachment = attachments.get_mut(&stream_id).ok_or(())?;
+                if attachment.input.is_none() {
+                    return Ok(());
+                }
                 if let Some(credit) = attachment.credit.checked_add(u64::from(bytes))
                     && credit <= MAX_CREDIT
                 {
@@ -3089,7 +3123,11 @@ where
             .retire(close.record.session_id);
     }
     let stream_id = close.record.browser_stream_id;
-    let reason = close.record.reason.client_text;
+    let reason = if close.code == CLOSE_SESSION_GONE {
+        SESSION_GONE_REASON
+    } else {
+        close.record.reason.client_text
+    };
     attachments.remove(&stream_id);
     state.close_logs.record(&close.record);
     ended.insert(stream_id)?;
@@ -3360,9 +3398,12 @@ async fn session_is_live(state: &WebSocketState, user_id: &str, token: &str) -> 
     authority_read(state, user_id, token).await == AuthorityRead::Live
 }
 
+/// A browser's attachment to one terminal, including its routing and cursors.
 struct ClientAttachment {
     handle: AttachmentHandle,
-    input: crate::websocket_input::InputQueue,
+    /// The live input queue. Withdrawal drops it and cancels queued work while
+    /// the attachment waits for its final close code.
+    input: Option<crate::websocket_input::InputQueue>,
     session_id: [u8; 16],
     host_id: Option<uuid::Uuid>,
     /// Rate-limit key of the account that owns this socket, for close lines.
@@ -3710,10 +3751,218 @@ async fn open_terminal(
         eprintln!("remote terminal open stage=session-persist result=unavailable");
         return Err(crate::embedded::AgentError::Unavailable);
     }
+    #[cfg(feature = "remote")]
+    if let Some(host) = host {
+        state
+            .remote_hosts
+            .grant_keys()
+            .ends()
+            .note_shell(
+                uuid::Uuid::from_bytes(session_id),
+                host,
+                user_id,
+                // The account the host resolved (it may differ from the one asked
+                // for: the default account, or a fallback to root), never the request.
+                opened.account.as_deref(),
+                crate::node_sign_in::unix_now(),
+            )
+            .await;
+    }
     state.sessions_changed();
     #[cfg(feature = "remote")]
     drop(terminal_admission);
     Ok(opened)
+}
+
+/// Whether the person's rules, read now, still allow the account the shell
+/// `session` on `host` runs as (an account that is not known is allowed only by
+/// the any-account rule), or `None` when it could not be made (a record or a grant
+/// that could not be read). An attach treats `None` as a refusal; a cut of an
+/// existing stream treats it as no change, as every rule cut does.
+#[cfg(feature = "remote")]
+async fn shell_account_verdict(
+    state: &WebSocketState,
+    user_id: &str,
+    host: uuid::Uuid,
+    session: [u8; 16],
+) -> Option<bool> {
+    state
+        .remote_hosts
+        .grant_keys()
+        .ends()
+        .account_verdict(user_id, host, session)
+        .await
+}
+
+/// The words a refused terminal is told: the next step when its account was never
+/// recorded, otherwise that access ended.
+#[cfg(feature = "remote")]
+async fn refusal_words(state: &WebSocketState, session: [u8; 16]) -> &'static str {
+    if state
+        .remote_hosts
+        .grant_keys()
+        .ends()
+        .account_unrecorded(session)
+        .await
+    {
+        ACCESS_UNCONFIRMED_REASON
+    } else {
+        ACCESS_ENDED_REASON
+    }
+}
+
+/// Without remote hosts no terminal is refused for its account.
+#[cfg(not(feature = "remote"))]
+async fn refusal_words(_state: &WebSocketState, _session: [u8; 16]) -> &'static str {
+    ACCESS_ENDED_REASON
+}
+
+/// What reading one stream's account verdict after a rule change means.
+#[derive(Debug, PartialEq, Eq)]
+enum RuleRead {
+    /// The rules still allow the account.
+    Allowed,
+    /// The rules no longer allow it: the stream is cut.
+    Withdrawn,
+    /// The verdict could not be read: nothing is cut, and the look is owed again.
+    Owed,
+}
+
+impl RuleRead {
+    /// What an attach does with this read: `None` to go on, `Some(true)` to refuse
+    /// for good (the rules establish it: say access ended), `Some(false)` to refuse
+    /// for now (the read failed: fail closed but tell the browser to try again, as
+    /// for a busy server, so a passing storage error is never a final close).
+    const fn attach_refusal(&self) -> Option<bool> {
+        match self {
+            Self::Allowed => None,
+            Self::Withdrawn => Some(true),
+            Self::Owed => Some(false),
+        }
+    }
+
+    /// Classify a verdict (`None` when it could not be read).
+    const fn of(verdict: Option<bool>) -> Self {
+        match verdict {
+            Some(true) => Self::Allowed,
+            Some(false) => Self::Withdrawn,
+            None => Self::Owed,
+        }
+    }
+}
+
+/// An unreadable verdict is never settled: the revision stays owed for that stream.
+#[cfg(test)]
+#[test]
+fn an_unreadable_verdict_is_owed_again_and_never_consumed() {
+    assert_eq!(RuleRead::of(None), RuleRead::Owed);
+    assert_eq!(RuleRead::of(Some(false)), RuleRead::Withdrawn);
+    assert_eq!(RuleRead::of(Some(true)), RuleRead::Allowed);
+}
+
+/// An attach whose account read failed is refused for now and never told "access
+/// ended"; only a verdict the rules establish is final (J1785 P2).
+#[cfg(test)]
+#[test]
+fn an_attach_is_final_only_when_the_rules_establish_the_refusal() {
+    assert_eq!(RuleRead::of(Some(true)).attach_refusal(), None);
+    assert_eq!(RuleRead::of(Some(false)).attach_refusal(), Some(true));
+    assert_eq!(RuleRead::of(None).attach_refusal(), Some(false));
+}
+
+/// The first wait before a stream whose rule verdict could not be read is looked at again.
+const RECHECK_FIRST: std::time::Duration = std::time::Duration::from_secs(2);
+/// The longest wait between those looks.
+const RECHECK_LAST: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Without remote hosts no rule revision is ever applied.
+#[cfg(not(feature = "remote"))]
+async fn cut_streams_the_rules_no_longer_allow<K>(
+    _state: &WebSocketState,
+    _user_id: &str,
+    _attachments: &mut HashMap<u32, ClientAttachment>,
+    _ended: &mut EndedStreams,
+    _sink: &mut K,
+    _encode: &mut Vec<u8>,
+) -> Result<bool, ()> {
+    Ok(false)
+}
+
+/// A rule revision was applied: close each of this socket's terminal streams
+/// whose shell now runs as an account the person's rules no longer allow. The
+/// stream gets the final access-ended Close (4403) an attach-time refusal gets, or
+/// the session-gone Close (4404) when the shell is already gone; the shell itself
+/// keeps running. An unreadable verdict is retried. A confirmed withdrawal
+/// stops the viewer immediately, even if the close reason needs a later read.
+#[cfg(feature = "remote")]
+async fn cut_streams_the_rules_no_longer_allow<K>(
+    state: &WebSocketState,
+    user_id: &str,
+    attachments: &mut HashMap<u32, ClientAttachment>,
+    ended: &mut EndedStreams,
+    sink: &mut K,
+    encode: &mut Vec<u8>,
+) -> Result<bool, ()>
+where
+    K: futures_util::Sink<Message, Error = axum::Error> + Unpin,
+{
+    let mut pending = false;
+    let candidates: Vec<u32> = attachments
+        .iter()
+        .filter_map(|(stream, attachment)| attachment.host_id.map(|_| *stream))
+        .collect();
+    for stream in candidates {
+        let Some(attachment) = attachments.get_mut(&stream) else {
+            continue;
+        };
+        let Some(host) = attachment.host_id else {
+            continue;
+        };
+        let session = attachment.session_id;
+        if attachment.input.is_some() {
+            match RuleRead::of(shell_account_verdict(state, user_id, host, session).await) {
+                RuleRead::Withdrawn => {
+                    // Stop both directions now. The closed-row read only chooses
+                    // the close code, even if a subsequent rule restores access.
+                    attachment.input = None;
+                }
+                RuleRead::Owed => {
+                    pending = true;
+                    continue;
+                }
+                RuleRead::Allowed => continue,
+            }
+        }
+        let (code, reason) = match session_gone(&state.pool, user_id, &session).await {
+            Ok(true) => (
+                CLOSE_SESSION_GONE,
+                classify_terminal_close(SESSION_GONE_REASON),
+            ),
+            Ok(false) => {
+                let reason = if refusal_words(state, session).await == ACCESS_UNCONFIRMED_REASON {
+                    ACCESS_UNCONFIRMED
+                } else {
+                    ACCESS_ENDED
+                };
+                (CLOSE_ACCESS_ENDED, reason)
+            }
+            Err(()) => {
+                pending = true;
+                continue;
+            }
+        };
+        let record = attachment.close_record(stream, CloseWho::Server, reason);
+        close_terminal_stream(
+            state,
+            TerminalClose { record, code },
+            attachments,
+            ended,
+            sink,
+            encode,
+        )
+        .await?;
+    }
+    Ok(pending)
 }
 
 /// The browser identifies the session. Only the account's persisted row selects its host.
@@ -3804,6 +4053,9 @@ async fn terminal_agent(
 ///
 /// Run this before telling a person anything about a host the browser named: a host ID from the
 /// browser is untrusted, and a non-owner must learn nothing about it, not even that it exists.
+///
+/// D421: the person who added a machine no longer decides who may use it. The access-rules slice
+/// replaces this check; do not add other checks on `remote_hosts.owner_id`.
 #[cfg(feature = "remote")]
 async fn owns_remote_host(
     state: &WebSocketState,

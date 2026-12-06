@@ -56,6 +56,11 @@ pick fantasque https://github.com/belluzj/fantasque-sans/releases/download/v1.8.
 pick hack https://github.com/source-foundry/Hack/releases/download/v3.003/Hack-v3.003-ttf.zip 0c2604631b1f055041c68a0e09ae4801acab6c5072ba2db6a822f53c3f8290ac ttf/Hack-Regular.ttf ttf/Hack-Bold.ttf ttf/Hack-Italic.ttf ttf/Hack-BoldItalic.ttf
 pick oxproto https://github.com/0xType/0xProto/releases/download/2.502/0xProto_2_502.zip 402d046b6056111ae5b974892fe2d6d921c66a64681980ec81db051de05851e7 fonts/0xProto-Regular.ttf fonts/0xProto-Bold.ttf fonts/0xProto-Italic.ttf
 pick lilex https://github.com/mishamyrt/Lilex/releases/download/2.630/Lilex.zip c946bf022f22895799eb69bcc5f2318ed4089e4e34b90054dfd78ed5316728e0 'variable/Lilex[wght].ttf' 'variable/Lilex-Italic[wght].ttf'
+# OpenMono ships static weights only (no variable file), so the four regular and bold faces are read (#691).
+pick openmono https://github.com/anomalyco/openmono/releases/download/v1.001/OpenMono-1.001.zip 9432b508cb1e7a839262616e6967c58cdafcf18d1ef6dba46d11ac3695637477 OpenMono-1.001/OFL.txt OpenMono-1.001/ttf/OpenMono-Regular.ttf OpenMono-1.001/ttf/OpenMono-Bold.ttf OpenMono-1.001/ttf/OpenMono-Italic.ttf OpenMono-1.001/ttf/OpenMono-BoldItalic.ttf
+mkdir -p "$here/openmono"
+cp "$work/src/openmono/OpenMono-1.001/OFL.txt" "$here/openmono/OFL.txt"
+pick papermono https://github.com/paper-design/paper-mono/releases/download/v1.000/paper-mono-v1.000.zip 8642652985dc87bf4cfd07c89942899e611c3c774fc25284c0dd4fe86a993a13 'paper-mono-v1.000/fonts/variable/PaperMono[wght].ttf'
 mkdir -p "$work/src/inconsolata"
 curl -fsSL -o "$work/src/inconsolata/Inconsolata-VF.ttf" https://github.com/googlefonts/Inconsolata/releases/download/v3.000/Inconsolata-VF.ttf
 echo "33dd95333e9e51ed75c18ccd340f4f7166773ff5303ddedb9d084a623f829d08  $work/src/inconsolata/Inconsolata-VF.ttf" | sha256sum --check --quiet

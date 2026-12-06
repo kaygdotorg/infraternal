@@ -108,3 +108,14 @@ test("a full look fits in one edit (the server's bound is 8 KiB)", () => {
   while (store.themes().length < MAX_THEMES) { store.add(); store.edit({ name: "A theme with a long name" }); }
   expect(JSON.stringify({ type: "look.set", look: store.snapshot() }).length).toBeLessThan(8 * 1024);
 });
+
+test("shell fonts and accent are validated and travel in one account look edit", () => {
+  const before = { ...empty(), look: look() };
+  const shellAppearance = { interface: "geist-mono", headings: "victor-mono", numbers: "departure-mono", accent: "#123abc" };
+  const after = { ...before, look: { ...before.look, shellAppearance } };
+  expect(parseLook(after.look)).toEqual(after.look);
+  expect(edits(before, after)).toEqual([{ type: "look.set", look: after.look }]);
+  expect(parseLook({ ...after.look, shellAppearance: { ...shellAppearance, accent: "" } })).toBeDefined();
+  expect(parseLook({ ...after.look, shellAppearance: { ...shellAppearance, accent: "red" } })).toBeUndefined();
+  expect(parseLook({ ...after.look, shellAppearance: { ...shellAppearance, numbers: "unshipped-font" } })).toBeUndefined();
+});

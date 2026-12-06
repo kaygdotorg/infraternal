@@ -155,8 +155,14 @@ access (#341 B19).
     *Pointer (2026-11-08, #341 B3):* D113 settles the delay: recovery is
     immediate from a device that already holds a live session, and waits 24
     hours only from a device without one.
-26. **First run.** The server prints a one-time setup token to its logs. You
-    use it to create the owner.
+26. **First run (amended by the owner, 2026-12-05, #765).** On the
+    server host, run `infraternal server setup-token` to issue a one-time
+    token. Use `sudo` for a system service. The server issues the token
+    through its private local socket and stores only the hash. Each request
+    replaces the previous token. Restart clears any unspent token. The
+    first owner's passkey registration consumes the token in the same
+    transaction that creates the owner. The setup state API returns the
+    command and whether setup is required.
 27. **CLI and MCP.** API keys for each device. A signed-in browser approves the
     device with a QR code or a device code.
 28. **Sessions.** 30 days, sliding, on trusted devices. A destructive UI action
@@ -1825,9 +1831,9 @@ access (#341 B19).
      - **The server is the control plane** (sign-in, database, rules, web
        UI), one per deployment. It is created only by an explicit, confirmed
        `infraternal server init` ("This machine will become an infraternal
-       server"; `--yes` for scripts), which prints the setup token; afterwards
-       `infraternal server` runs it as a service. No other command ever
-       creates a server.
+       server"; `--yes` for scripts). Afterwards `infraternal server` runs it
+       as a service. The operator requests the setup token separately (D26,
+       amended 2026-12-05, #765). No other command ever creates a server.
      - **Server features, not modes:** what the server offers (terminals,
        mesh coordination, backups, add-host, …) is a set of features
        switchable at any time in Settings → Server and with `infraternal
@@ -6534,6 +6540,13 @@ access (#341 B19).
        with a wrong clock could extend old rules); auditing every renewal
        (noise without new information); copying buffers out and wiping only
        our copies (the libraries' own buffers would keep plaintext).
+     - **Amendment (owner, 2026-12-05, #609):** the proxy may open DNS, TCP
+       and TLS to the service while the admission audit row is being synced;
+       no key or request bytes leave before the row is durable. When a call
+       fails after the service may already have run it, the CLI says the
+       outcome is unknown and warns against retrying blindly (exact words
+       through a short grill, D452). Copies of received plaintext made while
+       sending (write buffers, forwarded headers) are wiped too.
 
 451. **Release train and first-owner setup wording (owner, 2026-12-05):**
      - Production gets dev "as often as necessary after a test walk": each
@@ -6544,3 +6557,86 @@ access (#341 B19).
        Paste the token", uses the one word "token" on the screen and in the
        CLI, and says "Running it again replaces the old token." Owner:
        "please make sure to maintain our app aesthetic with motion".
+
+452. **Every feature surface is grilled and mocked up before it is built
+     (owner, 2026-12-05; sharpens PROCESS.md section 8):** "please make sure
+     every feature surface needs grilling/mockups before it is implemented".
+     No screen, sheet, menu, row or other user-facing surface goes into the
+     product until its design grill is answered and the owner has seen its
+     mockup in the shell preview. Backend work may still start after the
+     backend grill. A job that finds an ungrilled surface stops and reports
+     it as a question.
+
+453. **Feedback reports: picture, drawing and voice, kept private (owner,
+     2026-12-05, #773; amends D281):**
+     - **Scope.** A report holds a picture of the app taken inside the page,
+       drawing on it, and a voice note. Screen recording comes later, on
+       desktop only, measured first (iPhone Safari cannot record the screen;
+       recording in Chromium raised p95 frame time to 27-59 ms).
+     - **Destination (amends D281).** A report goes to the server owner's
+       Inbox. A copy goes to the project only if the person opts in, and it
+       is private, not a public discussion. Own reports go to a history in
+       Settings; other people's go to the Inbox.
+     - **Voice.** Speech becomes text on the device with moonshine-tiny,
+       only after its licence passes the AGPL check and it runs on a real
+       iPhone. English first.
+     - **Masking.** The Inbox copy hides text that matches secret patterns
+       with solid blocks (never blur); the project copy hides all terminal
+       text.
+     - **Defaults.** The picture is taken when the report toolbar opens. No
+       shake to report (a live motion sensor breaks the zero idle work
+       rule). Reports are kept 90 days; limits are 1.5 MB per picture,
+       2 minutes of voice and 4 MB per report. Sending needs no passkey tap.
+     - The report surfaces follow D452: grill and mockup first.
+     - **Report screens (owner, 2026-12-05):** started from search, the
+       version pill, a desktop shortcut and a "Report a problem" row in the
+       phone's account sheet (no permanent button, as in D281). The report
+       opens as "just another foregrounded window with the feedback reports,
+       which is full-screened": a window kind of its own, maximised and in
+       front. Voice is tap to start, tap to stop, with editable text live.
+       One review step shows exactly what leaves; the private project copy
+       is off by default. The server owner can mark a report Seen or Fixed
+       and write one reply, which the sender sees in their history.
+     - **Tokenizer (owner, 2026-12-05):** moonshine-tiny's tokenizer, which is
+       the Llama 1/2 tokenizer labelled MIT by Moonshine, is accepted under
+       that MIT label and served from the person's own server, with a note
+       in the third-party notices (#773).
+     - **Rejected:** public GitHub Discussions for reports with pictures and
+       voice; picture-only first; a browser speech API (Chrome sends audio
+       to a vendor by default).
+
+454. **Liquid glass bend outside Chromium is measured, not assumed (owner,
+     2026-12-05, #691):** the edge bend runs in Chromium. For Safari
+     (including the iPhone app) and Firefox, a job measures a WebGL2
+     renderer of our own at 120 Hz on real Safari and Firefox. It ships only
+     if it holds 120 fps with no dropped frames; until then those browsers
+     get the glass without the bend. Rejected: the page-copy path in Safari
+     (1.52% late frames against 0.75% without glass) and Chromium-only for
+     good.
+     - **Amendment (owner, 2026-12-05): blur follows the system's Clear look.**
+       Under Liquid glass the blur matches the system's Clear setting (about
+       4 px), so text behind a bar stays a faint ghost: "Match SwiftUI: ~4
+       px, text stays a faint ghost". The owner keeps the system slider on
+       Clear. This replaces the TASTE row "Glass shows colour, never
+       legible text" for Liquid surfaces only; plain glass keeps it.
+     - **Real or nothing (owner, 2026-12-05):** "if liquid glass on the web
+       is not real, real like apple's liquid glass on their devices with
+       refractions, light bending, etc, we might drop it." Liquid glass ships
+       only if it refracts and bends light where the person uses it (the
+       iPhone app is Safari), at 120 fps. If the WebGL2 measurement fails,
+       the orchestrator brings the owner the choice to drop the Liquid option.
+
+455. **Secrets item fields (owner, 2026-12-05):**
+     - **Custom fields.** Any item can add fields of any type: text, hidden,
+       URL, email, phone, one-time code (live, with a countdown ring), date,
+       note and file, reordered by drag.
+     - **Show large.** Every field's menu has "Show large": full screen,
+       monospace, one character per cell with its position number, and
+       digits, letters and symbols in different colours. Hidden fields need
+       a reveal first.
+     - **Show as QR.** Next to it, "Show as QR" makes a QR code on the device
+       when asked. Hidden fields only after a reveal; the code hides when the
+       app loses focus.
+     - These surfaces follow D452: grill and mockup first.
+     - **Rejected:** fixed templates only; a bigger font in place; a QR code
+       always visible on the item page (it shows secrets to any camera).

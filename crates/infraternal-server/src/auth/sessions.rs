@@ -86,7 +86,7 @@ const SQL_DROP_EXPIRED_PENDING: &str =
     "DELETE FROM sessions WHERE token_hash=? AND unlocked=0 AND expires<=?";
 /// The socket renewal: slide by `SESSION` from SQLite's own clock, only while
 /// still live. Binds: `SESSION`, token hash, user.
-const SQL_RENEW: &str = "UPDATE sessions SET expires=unixepoch()+? WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>unixepoch()";
+const SQL_RENEW: &str = "UPDATE sessions SET expires=unixepoch()+?1 WHERE token_hash=?2 AND user_id=?3 AND unlocked=1 AND expires>unixepoch() AND expires<unixepoch()+?1";
 /// A live row's cookie ordering and deadline. Binds: token hash, now.
 const SQL_COOKIE_STATE: &str =
     "SELECT login_sequence,expires,unlocked FROM sessions WHERE token_hash=? AND expires>?";
@@ -378,12 +378,19 @@ impl Auth {
     async fn slide(&self, token_hash: String, now: i64, pending: bool) -> Result<Option<Slid>> {
         #[cfg(test)]
         self.count_session_write();
-        match &self.db {
-            Some(db) => Ok(db
-                .write(move |tx| slide_on_pool(tx, &token_hash, now, pending))
-                .await?),
-            None => self.slide_on_sqlx(&token_hash, now, pending).await,
+        let row = match &self.db {
+            Some(db) => {
+                db.write(move |tx| slide_on_pool(tx, &token_hash, now, pending))
+                    .await?
+            }
+            None => self.slide_on_sqlx(&token_hash, now, pending).await?,
+        };
+        if row.as_ref().is_some_and(|row| row.unlocked)
+            && let Some(observer) = self.session_extended_observer.get()
+        {
+            observer();
         }
+        Ok(row)
     }
 
     /// Delete the token's expired pending login (`SQL_DROP_EXPIRED_PENDING`,
@@ -599,6 +606,27 @@ impl Auth {
         }
     }
 
+    /// Have `observer` told whenever sign-ins end (a logout, a person's removal, a
+    /// recovery), once per server; a second registration is ignored (#580).
+    pub(crate) fn on_sign_out(&self, observer: super::SessionObserver) {
+        let _ = self.sign_out_observer.set(observer);
+    }
+
+    /// Tell the direct-session engine when activity extends a live sign-in.
+    /// Only the direct lane registers this observer.
+    #[cfg(feature = "remote")]
+    pub(crate) fn on_session_extended(&self, observer: super::SessionObserver) {
+        let _ = self.session_extended_observer.set(observer);
+    }
+
+    /// Tell the observer that sign-ins ended outside a logout (a person's
+    /// removal or a recovery), after the change committed.
+    pub(crate) fn sessions_ended(&self) {
+        if let Some(observer) = self.sign_out_observer.get() {
+            observer();
+        }
+    }
+
     /// Revoke the current session immediately.
     pub async fn logout(&self, token: &str) -> Result<()> {
         self.revoke_session(token, None, None).await
@@ -615,6 +643,7 @@ impl Auth {
         let session_hash = hash(token);
         let account = account.map(str::to_owned);
         let revocations = self.revocations.clone();
+        let sign_out_observer = self.sign_out_observer.clone();
         let extension_profiles = self.extension_profiles.clone();
         // Pool waiters remain cancellable. Only work that already owns a connection
         // is detached, so the pool also bounds unfinished logout tasks.
@@ -638,6 +667,9 @@ impl Auth {
                 let revoked = extension_profiles.revoke_session(&session_hash);
                 if let Some(extension_ids) = extension_ids {
                     extension_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(revoked);
+                }
+                if let Some(observer) = sign_out_observer.get() {
+                    observer();
                 }
                 revocations.publish(&user, Some(session_hash));
             }
@@ -711,26 +743,33 @@ impl Auth {
         let db = self.db.clone();
         let token_hash = hash(token);
         let user = user.to_owned();
+        let extended = self.session_extended_observer.get().cloned();
         Box::pin(async move {
             let _hold = hold;
             // SQLite's own clock, read when the statement runs: a renewal that
             // waited behind a writer judges the session at that moment.
-            if let Some(db) = db {
-                let _ = db
-                    .write(move |tx| {
+            let changed = if let Some(db) = db {
+                db.write(move |tx| {
+                    Ok::<_, infraternal_db::Error>(
                         tx.prepare_cached(SQL_RENEW)?
-                            .execute(params![SESSION, token_hash, user])?;
-                        Ok::<_, infraternal_db::Error>(())
-                    })
-                    .await;
-                return;
+                            .execute(params![SESSION, token_hash, user])?
+                            > 0,
+                    )
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                sqlx::query(SQL_RENEW)
+                    .bind(SESSION)
+                    .bind(token_hash)
+                    .bind(user)
+                    .execute(&pool)
+                    .await
+                    .is_ok_and(|result| result.rows_affected() > 0)
+            };
+            if changed && let Some(observer) = extended {
+                observer();
             }
-            let _ = sqlx::query(SQL_RENEW)
-                .bind(SESSION)
-                .bind(token_hash)
-                .bind(user)
-                .execute(&pool)
-                .await;
         })
     }
 

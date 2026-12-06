@@ -221,7 +221,7 @@ class BuildHarnessTest(unittest.TestCase):
         parts = lock.read_text().split("\n[[package]]\n")
         main = next(b for b in parts[1:] if b.startswith('name = "gotatun"\n'))
         source = re.search(r'^source = "([^"]+)"', main, re.M).group(1)
-        for name in ("gotatun-crypto", "gotatun-packet"):
+        for name in ("gotatun-crypto", "gotatun-noise", "gotatun-packet"):
             matching = [b for b in parts[1:] if b.startswith(f'name = "{name}"\n')]
             if split and not matching:
                 parts.append(f'name = "{name}"\nversion = "0.1.0"\nsource = "{source}"\n')
@@ -254,14 +254,14 @@ class BuildHarnessTest(unittest.TestCase):
     )
 
     def test_split_crates_move_together_on_either_mirror(self) -> None:
-        """All three fork packages may move, with the pinned repository identity preserved."""
+        """All fork packages may move, with the pinned repository identity preserved."""
         for url in ("https://github.com/kaygdotorg/gotatun", "https://git.kayg.org/kayg/gotatun-fork"):
             with self.subTest(url=url), tempfile.TemporaryDirectory() as tmp:
                 src, shim = self.fixture(Path(tmp), self.GOOD_LOCK, fork_url=url)
                 run = self.swap(src, shim)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 blocks = (src / "Cargo.lock").read_text().split("\n[[package]]\n")
-                for name in ("gotatun", "gotatun-crypto", "gotatun-packet"):
+                for name in ("gotatun", "gotatun-crypto", "gotatun-noise", "gotatun-packet"):
                     block = next(b for b in blocks if b.startswith(f'name = "{name}"\n'))
                     self.assertIn(f'{url}?rev=abcdef1234567#abcdef1234567', block)
 

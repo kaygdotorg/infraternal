@@ -101,6 +101,13 @@ pub enum TerminalEvent {
     InputUnconfirmed,
     /// The terminal ended. The view can still show its retained scrollback.
     Ended,
+    /// This person's access to the terminal ended (a sign-out or a rule); the shell
+    /// itself keeps running. Final for this attachment: the socket stays open and the
+    /// view must not attach again until the person signs in.
+    AccessEnded {
+        /// What to tell the person: the standard words, or the written next step.
+        reason: String,
+    },
     /// The new-terminal action was refused by the server.
     OpenRefused,
     /// The socket must be reopened, possibly after checking session authority.
@@ -559,6 +566,21 @@ impl State {
         {
             self.attachment = None;
             update.events.push(TerminalEvent::Ended);
+            return Ok(());
+        }
+        // Access ended is final for this stream too, but the shell lives on: drop the
+        // attachment (so the next welcome does not attach it again) and keep the
+        // control socket. Treating it as a disconnect would reconnect and be refused
+        // again, forever.
+        if let Frame::Close {
+            code: infraternal_protocol::CLOSE_ACCESS_ENDED,
+            reason,
+        } = frame
+        {
+            self.attachment = None;
+            update.events.push(TerminalEvent::AccessEnded {
+                reason: (*reason).to_owned(),
+            });
             return Ok(());
         }
         if attachment.receive(frame, self.grid, &mut self.resize_pace_counter, update)? {
@@ -1074,6 +1096,44 @@ mod tests {
                 in_seq: 1,
                 bytes: b"y"
             }
+        );
+    }
+
+    /// A final access-ended close drops the attachment without a disconnect: the next
+    /// welcome does not attach it again, and the person is told why.
+    #[test]
+    fn access_ended_is_final_for_the_stream_and_keeps_the_socket() {
+        let client = TerminalClient::new();
+        client.select(SHELL.into()).unwrap();
+        client.connect().unwrap();
+        welcome(&client, 1);
+        let update = receive(
+            &client,
+            1,
+            &Frame::Close {
+                code: infraternal_protocol::CLOSE_ACCESS_ENDED,
+                reason: infraternal_protocol::ACCESS_ENDED_REASON,
+            },
+        );
+        assert!(matches!(
+            update.events.as_slice(),
+            [TerminalEvent::AccessEnded { reason }] if reason == infraternal_protocol::ACCESS_ENDED_REASON
+        ));
+        assert!(
+            !update
+                .events
+                .iter()
+                .any(|e| matches!(e, TerminalEvent::Disconnected)),
+            "no disconnect: the control socket stays"
+        );
+        // A new welcome (a fresh writer) must not attach the ended terminal again.
+        let next = welcome(&client, 2);
+        assert!(
+            next.messages.iter().all(|message| !matches!(
+                decode_muxed_frame(message).unwrap().frame,
+                Frame::AttachTerm { .. }
+            )),
+            "the ended attachment is not sent again"
         );
     }
 

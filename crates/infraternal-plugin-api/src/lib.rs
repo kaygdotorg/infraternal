@@ -46,6 +46,8 @@ pub const RELEASE_USER_AGENT: &str = concat!("infraternal/", env!("INFRATERNAL_V
 #[cfg(any(test, feature = "native-wire"))]
 pub mod datagrams;
 pub mod path;
+/// Bounds unauthenticated connections to an agent listener (#580).
+pub mod pending;
 pub mod routing;
 pub mod server_path;
 /// When each step of this process's start first happened (#580).
@@ -54,6 +56,8 @@ pub mod stop_hook;
 #[cfg(feature = "socket-host")]
 pub mod storage;
 pub mod streams;
+/// One reply per terminal query, whichever viewer or path answers first [307].
+pub mod terminal_queries;
 /// Shared list of system TLS root bundles, including the macOS one (#483).
 pub mod tls_roots;
 
@@ -958,6 +962,13 @@ pub struct ActionReply {
     pub after_write: Option<AfterReply>,
 }
 
+/// A public read that can answer from applied state while its plugin owns a slow write.
+pub type ConcurrentRead =
+    std::sync::Arc<dyn Fn(&[u8]) -> Option<Result<Vec<u8>, PluginError>> + Send + Sync>;
+
+/// Notifies the dispatcher that concurrent reads can use a new applied view.
+pub type ReadReady = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// A plugin implementation that can be routed without feature-specific agent code.
 pub trait AgentPlugin: Send {
     /// Propose an applied server address; disabled components return none.
@@ -1012,6 +1023,14 @@ pub trait AgentPlugin: Send {
     /// # Errors
     /// Returns a bounded plugin error for a rejected action, unknown action, or oversized body.
     fn call(&mut self, action_id: &str, input: &[u8]) -> Result<Vec<u8>, PluginError>;
+    /// Optionally reads a public snapshot without calling the serialized worker.
+    ///
+    /// The reader must return `None` to defer to normal dispatch when it has no
+    /// suitable snapshot. Readers may neither mutate state nor depend on session context.
+    /// Call `ready` after publishing a view so reads already queued can use it as well.
+    fn concurrent_read(&self, _action_id: &str, _ready: ReadReady) -> Option<ConcurrentRead> {
+        None
+    }
     /// Optional owned asynchronous action. Returning a static future releases
     /// registry admission before native I/O; existing synchronous plugins keep
     /// their behavior and deferred-after-write contract.
@@ -1329,6 +1348,29 @@ impl PluginRegistry {
             .map(std::convert::AsRef::as_ref)
             .ok_or(PluginError::UnknownAction)
     }
+    /// Collects opt-in readers only for declared public read actions.
+    #[must_use]
+    pub fn concurrent_reads(
+        &self,
+        ready: &ReadReady,
+    ) -> std::collections::BTreeMap<&'static str, ConcurrentRead> {
+        self.plugins
+            .iter()
+            .flat_map(|plugin| {
+                plugin
+                    .descriptor()
+                    .actions
+                    .iter()
+                    .filter(|action| action.effect == Effect::Read)
+                    .filter_map(|action| {
+                        plugin
+                            .concurrent_read(action.id, ready.clone())
+                            .map(|reader| (action.id, reader))
+                    })
+            })
+            .collect()
+    }
+
     /// Dispatch only public node actions from a local operator surface.
     /// # Errors
     /// Machine control actions remain available only through the admitted channel adapter.
@@ -1499,4 +1541,19 @@ impl PluginDescriptor {
             }),
         )
     }
+}
+
+/// Whether the direct session lane may run: the coordinator's signed session
+/// permissions and renewals, the permit endpoint, and the node's mesh listener.
+///
+/// It is off in every shipping build. D434 makes post-quantum cryptography the
+/// default everywhere the product uses crypto, with no switch to weaken it. The
+/// permit and renewal signatures are Ed25519 only and the listener's TLS lane
+/// uses OpenSSL without the hybrid key-exchange group, so this lane must not run
+/// until the shared hybrid signer (`infraternal-sig`) and the AWS-LC TLS path are
+/// on `dev` and replace them. The code and its tests stay: tests enable the
+/// `direct-lane` feature, and removing this gate is part of that conversion.
+#[must_use]
+pub const fn direct_lane_enabled() -> bool {
+    cfg!(feature = "direct-lane")
 }

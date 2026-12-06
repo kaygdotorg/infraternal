@@ -1009,7 +1009,7 @@ prefixes and a final `shard` line with their exit status. A shard that crashes d
 the night is still reported, each spec issue says which shard ran it, and the roll-up gets one note, for
 example "shard 1 of 2: 700 of 700 tests ran, finished (exit 1); shard 2 of 2: crashed (exit 2): none
 of its 90 assigned spec files ran". Tests tagged
-`@perf` (frame budgets and benchmarks, for example `clusters-bench`) are left out with
+`@perf` (frame budgets and benchmarks, for example `motion-audit`) are left out with
 `--grep-invert=@perf` and run on the performance VM.
 
 The system service bounds the queue, checkout, build and tests at 07:45 IST.

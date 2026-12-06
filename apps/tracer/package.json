@@ -13,8 +13,10 @@
     "test": "bun x playwright test"
   },
   "dependencies": {
+    "@paper-design/shaders": "0.0.83",
     "@scure/bip39": "2.4.0",
-    "geist": "1.9.2"
+    "geist": "1.9.2",
+    "torph": "0.1.4"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",

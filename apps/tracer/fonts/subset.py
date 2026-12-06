@@ -124,6 +124,9 @@ def main() -> None:
         "martian-mono": ("martianvf/MartianMonoVF.ttf", None, {"wdth": 100}, {}, "IFR Web 12"),
         "inconsolata": ("inconsolata/Inconsolata-VF.ttf", None, {"wdth": 100}, {}, "IFR Web 16"),
         "lilex": ("lilex/variable/Lilex[wght].ttf", "lilex/variable/Lilex-Italic[wght].ttf", {}, {}, "IFR Web 18"),
+        # Paper Mono (#691, J1841): one upright variable face (upstream has no italic), weight axis 100-800 cut to 400-700. Its OFL names no
+        # Reserved Font Name, so the internal name stays "Paper Mono". The stylistic sets (ss01 ligatures, ss02 duospace, ...) are dropped.
+        "paper-mono": ("papermono/variable/PaperMono[wght].ttf", None, {}, {}, None),
     }
     for family, (roman, italic, roman_pins, italic_pins, rename) in families.items():
         if only is not None and family not in only:
@@ -140,6 +143,8 @@ def main() -> None:
         "fantasque-sans-mono": ("fantasque/TTF", "FantasqueSansMono-{}", "IFR Web 14"),
         "hack": ("hack/ttf", "Hack-{}", "IFR Web 15"),
         "0xproto": ("oxproto/fonts", "0xProto-{}", "IFR Web 17"),
+        # OpenMono's licence declares no Reserved Font Name, so its names stay as upstream made them.
+        "openmono": ("openmono/OpenMono-1.001/ttf", "OpenMono-{}", None),
     }
     # The styles each static family has: 0xProto ships no bold italic, so its bold italic is the browser's slant of the bold.
     faces = {"roman-400": "Regular", "roman-700": "Bold", "italic-400": "Italic", "italic-700": "BoldItalic"}

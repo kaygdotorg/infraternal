@@ -306,12 +306,21 @@ function deviceApprovalError(error: unknown, kind: ApprovalReview["kind"]): unkn
   return error;
 }
 
+/** Matches one absolute path emitted by the server's POSIX shell argument formatter. */
+const setupPath = String.raw`(?:/[A-Za-z0-9_./-]*|'/[^']*(?:'\\''[^']*)*')`;
+
+/** Allow only the setup CLI: plain, with sudo for a system service, or run from the data directory. */
+const setupCommand = new RegExp(
+  String.raw`^(?:infraternal server setup-token|sudo infraternal server setup-token|cd ${setupPath} && infraternal server setup-token --data \.)$`,
+  "u",
+);
+
 /** Reads the public first-run state before choosing an access screen. */
 export async function checkStatus(): Promise<AuthStatus> {
   const status = await post<{ setup_required: unknown; setup_token_command?: unknown }>("status", {});
   if (typeof status.setup_required !== "boolean") throw new AuthError("Received an invalid response from the server. Reload the page or update the server.");
   const setupTokenCommand = status.setup_token_command ?? "infraternal server setup-token";
-  if (setupTokenCommand !== "infraternal server setup-token" && setupTokenCommand !== "sudo infraternal server setup-token") {
+  if (typeof setupTokenCommand !== "string" || !setupCommand.test(setupTokenCommand)) {
     throw new AuthError("Received an invalid setup command from the server. Reload the page or update the server.");
   }
   return { setupRequired: status.setup_required, setupTokenCommand };
@@ -784,7 +793,7 @@ function takeEarlyAuth(action: string, body: unknown, headers: Readonly<Record<s
 }
 
 /** Sends a same-origin JSON POST to `/auth/<action>`, reusing an early startup fetch when available. */
-async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}): Promise<Result> {
+export async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}, signal?: AbortSignal): Promise<Result> {
   let response: Response;
   try {
     response = await (takeEarlyAuth(action, body, headers) ?? fetch(`/auth/${action}`, {
@@ -793,6 +802,7 @@ async function post<Result = unknown>(action: string, body: unknown, headers: Re
       cache: "no-store",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     }));
   } catch {
     throw new AuthError("Couldn't reach the infraternal server. Check your connection and try again.");
@@ -831,7 +841,8 @@ function creationOptions(value: Record<string, unknown>): PublicKeyCredentialCre
   return options as unknown as PublicKeyCredentialCreationOptions;
 }
 
-function requestOptions(value: Record<string, unknown>): PublicKeyCredentialRequestOptions {
+/** Decodes server-issued options for a browser passkey assertion. */
+export function requestOptions(value: Record<string, unknown>): PublicKeyCredentialRequestOptions {
   return normalizePublicKey(value, false) as unknown as PublicKeyCredentialRequestOptions;
 }
 
@@ -924,7 +935,8 @@ function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
   }
 }
 
-function credentialProof(credential: PublicKeyCredential): Record<string, unknown> {
+/** Serializes a browser credential for the auth endpoint that issued its challenge. */
+export function credentialProof(credential: PublicKeyCredential): Record<string, unknown> {
   const response = credential.response;
   const fields: Record<string, string | string[] | null> = {
     clientDataJSON: base64url(copyBytes(response.clientDataJSON, "clientDataJSON")),
