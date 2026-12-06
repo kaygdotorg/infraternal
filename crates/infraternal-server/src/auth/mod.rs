@@ -285,6 +285,9 @@ impl Pending {
     }
 }
 
+/// Signals that sign-in state changed. The listener reads the committed state.
+pub(crate) type SessionObserver = Arc<dyn Fn() + Send + Sync>;
+
 /// Shared auth library state. Configure the public HTTPS origin explicitly; proxy headers cannot change it.
 #[derive(Clone)]
 pub struct Auth {
@@ -297,6 +300,11 @@ pub struct Auth {
     db: Option<infraternal_db::Database>,
     webauthn: Arc<Webauthn>,
     origin: String,
+    /// Told when sign-ins ended, so direct node connections under them can be cut (#580).
+    sign_out_observer: Arc<std::sync::OnceLock<SessionObserver>>,
+    /// Told when activity moves a sign-in's deadline, so a direct connection
+    /// waiting on that deadline can renew without an idle timer.
+    session_extended_observer: Arc<std::sync::OnceLock<SessionObserver>>,
     system_service: bool,
     /// The live server paths are shown only before initial enrollment.
     setup_data_dir: Option<Arc<str>>,
@@ -483,6 +491,8 @@ impl Auth {
             db,
             webauthn: Arc::new(webauthn),
             origin: url.origin().ascii_serialization(),
+            sign_out_observer: Arc::default(),
+            session_extended_observer: Arc::default(),
             system_service: false,
             setup_data_dir: None,
             admin_window,

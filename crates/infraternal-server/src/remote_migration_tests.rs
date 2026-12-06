@@ -1129,6 +1129,23 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     ] {
         expected.push(("index".into(), index.into()));
     }
+    // The node authorization record of the direct session path (#580).
+    for table in [
+        "node_authorizations",
+        "node_ends",
+        "node_generations",
+        "node_rule_state",
+        "node_shells",
+    ] {
+        expected.push(("table".into(), table.into()));
+    }
+    for index in [
+        "node_authorizations_hash",
+        "node_authorizations_person_host",
+        "node_ends_due",
+    ] {
+        expected.push(("index".into(), index.into()));
+    }
     // The credential proxy adds these objects after the host-mode migration.
     expected.push(("table".into(), "credential_proxy_grants".into()));
     expected.push(("table".into(), "credential_proxy_nodes".into()));
