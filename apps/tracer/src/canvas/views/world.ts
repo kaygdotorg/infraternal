@@ -28,6 +28,10 @@ import { viewIcon } from "./icons";
 import { groupsLoaded, loadGroups, type Groups } from "../layout/groups-handle";
 
 
+/**
+ * What the canvas does with its views: where each is drawn, building and rebuilding them, placing new ones beside the others
+ * and removing them. `createViews` makes it, and the canvas reaches it as `cx.view`.
+ */
 export interface ViewsModule {
   contentRect(c: ViewRec): Rect;
   /** The region's frame: the content plus the 16 px the region draws around it. */
