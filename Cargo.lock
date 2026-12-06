@@ -1124,21 +1124,6 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "curve25519-dalek-derive",
- "fiat-crypto 0.2.9",
- "rustc_version",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "curve25519-dalek"
 version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
@@ -1147,7 +1132,7 @@ dependencies = [
  "cpufeatures 0.3.1",
  "curve25519-dalek-derive",
  "digest 0.11.3",
- "fiat-crypto 0.3.0",
+ "fiat-crypto",
  "rand_core 0.10.1",
  "rustc_version",
  "subtle",
@@ -1336,7 +1321,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.1.0",
+ "curve25519-dalek",
  "ed25519",
  "rand_core 0.10.1",
  "serde",
@@ -1413,7 +1398,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1474,12 +1459,6 @@ dependencies = [
  "rand_core 0.10.1",
  "subtle",
 ]
-
-[[package]]
-name = "fiat-crypto"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "fiat-crypto"
@@ -1765,44 +1744,37 @@ dependencies = [
 
 [[package]]
 name = "gotatun"
-version = "0.10.3"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=cfb799f3609bbe9611ce0c692b4eb653d2ca5652#cfb799f3609bbe9611ce0c692b4eb653d2ca5652"
+version = "0.11.0"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49#7eaa24f385f5f179947262ad839f2df53db85d49"
 dependencies = [
- "aead",
  "base64 0.22.1",
  "bitfield-struct",
- "blake2",
  "bytes",
- "chacha20poly1305",
  "concurrent-queue",
- "constant_time_eq",
  "duplicate",
  "either",
  "eyre",
  "foldhash",
  "futures",
  "gotatun-crypto",
+ "gotatun-noise",
  "gotatun-packet",
- "hmac",
  "ip_network",
  "ip_network_table",
  "ipnetwork",
  "libc",
  "nix 0.31.4",
  "parking_lot",
- "portable-atomic",
+ "rand 0.10.4",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
- "rand_core 0.6.4",
  "socket2",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
  "tracing",
  "typed-builder",
- "web-time",
  "windows-sys 0.61.2",
- "x25519-dalek",
  "zerocopy",
  "zeroize",
 ]
@@ -1810,16 +1782,39 @@ dependencies = [
 [[package]]
 name = "gotatun-crypto"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=cfb799f3609bbe9611ce0c692b4eb653d2ca5652#cfb799f3609bbe9611ce0c692b4eb653d2ca5652"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49#7eaa24f385f5f179947262ad839f2df53db85d49"
 dependencies = [
  "ring",
  "x25519-dalek",
 ]
 
 [[package]]
+name = "gotatun-noise"
+version = "0.1.0"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49#7eaa24f385f5f179947262ad839f2df53db85d49"
+dependencies = [
+ "aead",
+ "blake2",
+ "bytes",
+ "chacha20poly1305",
+ "constant_time_eq",
+ "gotatun-crypto",
+ "gotatun-packet",
+ "hmac",
+ "nix 0.31.4",
+ "parking_lot",
+ "portable-atomic",
+ "rand 0.10.4",
+ "tracing",
+ "web-time",
+ "zerocopy",
+ "zeroize",
+]
+
+[[package]]
 name = "gotatun-packet"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=cfb799f3609bbe9611ce0c692b4eb653d2ca5652#cfb799f3609bbe9611ce0c692b4eb653d2ca5652"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49#7eaa24f385f5f179947262ad839f2df53db85d49"
 dependencies = [
  "bitfield-struct",
  "bytes",
@@ -3529,7 +3524,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3695,7 +3690,7 @@ checksum = "d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f"
 dependencies = [
  "ecdsa",
  "elliptic-curve",
- "fiat-crypto 0.3.0",
+ "fiat-crypto",
  "primefield",
  "primeorder",
  "sha2",
@@ -4111,7 +4106,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4339,7 +4334,7 @@ dependencies = [
  "cipher",
  "crypto-bigint",
  "ctr",
- "curve25519-dalek 5.1.0",
+ "curve25519-dalek",
  "data-encoding",
  "delegate",
  "der",
@@ -4479,7 +4474,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5288,10 +5283,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6232,7 +6227,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6477,13 +6472,13 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "x25519-dalek"
-version = "2.0.1"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277"
+checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek 4.1.3",
- "rand_core 0.6.4",
- "serde",
+ "curve25519-dalek",
+ "getrandom 0.4.3",
+ "rand_core 0.10.1",
  "zeroize",
 ]
 
