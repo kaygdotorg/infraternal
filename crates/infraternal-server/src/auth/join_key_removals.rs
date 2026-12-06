@@ -201,7 +201,7 @@ impl Auth {
                 .execute(&mut *tx)
                 .await?;
             }
-            self.join_keys_events.commit(tx, true).await?;
+            self.commit_join_key_inbox(tx, true).await?;
         }
     }
 }

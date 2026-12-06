@@ -1547,13 +1547,15 @@ where
     Ok(())
 }
 
-/// Two Inbox lists share the same invalidation frame and keep distinct read scopes.
+/// Inbox lists share the same invalidation frame and keep distinct read scopes.
 #[derive(Clone, Copy)]
 enum InboxTopic {
     /// The unassigned waiting device requests that any approver may read.
     WaitingDevices,
     /// The current Owner's access reports for their account.
     AccessReports,
+    /// Join-key admissions and offline removals visible to the current Owner.
+    JoinKeys,
 }
 
 impl InboxTopic {
@@ -1563,6 +1565,7 @@ impl InboxTopic {
         match filter.get("topic")?.as_str()? {
             "auth.device-waiting" if filter.as_object()?.len() == 1 => Some(Self::WaitingDevices),
             "remote.access-reports" if filter.as_object()?.len() == 1 => Some(Self::AccessReports),
+            "auth.api-join-inbox" if filter.as_object()?.len() == 1 => Some(Self::JoinKeys),
             _ => None,
         }
     }
@@ -1576,7 +1579,7 @@ impl InboxTopic {
                     .map_err(|_| ())
             }
             #[cfg(feature = "remote")]
-            Self::AccessReports => sqlx::query_scalar(
+            Self::AccessReports | Self::JoinKeys => sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
             )
             .bind(user)
@@ -1584,7 +1587,7 @@ impl InboxTopic {
             .await
             .map_err(|_| ()),
             #[cfg(not(feature = "remote"))]
-            Self::AccessReports => Ok(false),
+            Self::AccessReports | Self::JoinKeys => Ok(false),
         }
     }
 }
@@ -1596,6 +1599,8 @@ struct InboxSubscriptions {
     waiting: InboxCursor,
     /// The authenticated Owner's report list.
     reports: InboxCursor,
+    /// The authenticated Owner's join-key activity.
+    join_keys: InboxCursor,
     /// The account's role remains watched even when the shared list is refused.
     waiting_role: InboxCursor,
 }
@@ -1635,6 +1640,17 @@ impl InboxSubscriptions {
                 };
                 Ok(self.reports.is_some())
             }
+            #[cfg(feature = "remote")]
+            InboxTopic::JoinKeys => {
+                self.join_keys = if topic.admits(state, user).await? {
+                    Some((sub_id, state.auth.join_key_inbox_events()))
+                } else {
+                    None
+                };
+                Ok(self.join_keys.is_some())
+            }
+            #[cfg(not(feature = "remote"))]
+            InboxTopic::JoinKeys => Ok(false),
         }
     }
 
@@ -1659,6 +1675,7 @@ impl InboxSubscriptions {
             sub_id = inbox_cursor_changed(&mut self.waiting_role) => sub_id.map(InboxChange::Role),
             sub_id = inbox_cursor_changed(&mut self.waiting) => sub_id.map(|id| InboxChange::List(InboxTopic::WaitingDevices, id)),
             sub_id = inbox_cursor_changed(&mut self.reports) => sub_id.map(|id| InboxChange::List(InboxTopic::AccessReports, id)),
+            sub_id = inbox_cursor_changed(&mut self.join_keys) => sub_id.map(|id| InboxChange::List(InboxTopic::JoinKeys, id)),
         }
     }
 }

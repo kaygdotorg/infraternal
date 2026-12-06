@@ -339,9 +339,6 @@ pub struct Auth {
     inbox_role_changes: Arc<account_events::AccountEvents>,
     /// Cap long requests even when clients reuse a valid capability.
     join_approval_waiters: Arc<tokio::sync::Semaphore>,
-    /// Wakes Owner subscriptions when committed join activity changes.
-    #[cfg(feature = "remote")]
-    join_keys_events: Arc<account_events::AccountEvents>,
     recovery_changes: Arc<account_events::AccountEvents>,
     recovery_clock: Arc<recovery::Clock>,
     revocations: Arc<account_events::AccountEvents>,
@@ -522,8 +519,6 @@ impl Auth {
             inbox_changes: Arc::default(),
             inbox_role_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
-            #[cfg(feature = "remote")]
-            join_keys_events: Arc::default(),
             recovery_changes: Arc::default(),
             recovery_clock,
             revocations: Arc::default(),

@@ -1281,7 +1281,7 @@ async fn execute(
                 now,
             )
             .await?;
-            auth.join_keys_events.commit(tx, changed).await?;
+            auth.commit_join_key_inbox(tx, changed).await?;
             json!({"dismissed": changed})
         }
         #[cfg(feature = "remote")]
@@ -1306,7 +1306,7 @@ async fn execute(
                 now,
             )
             .await?;
-            auth.join_keys_events.commit(tx, changed).await?;
+            auth.commit_join_key_inbox(tx, changed).await?;
             json!({"dismissed": changed})
         }
         #[cfg(feature = "remote")]

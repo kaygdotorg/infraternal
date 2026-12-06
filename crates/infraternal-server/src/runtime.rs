@@ -1495,7 +1495,6 @@ async fn source_admission(
     let Ok(now) = admission_time(&policy.auth) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let mut unverified_profile = false;
     #[cfg(feature = "remote")]
     if path == "/auth/machine-join" {
         return match policy.auth.admit_join_source(source, now).await {
@@ -1503,6 +1502,7 @@ async fn source_admission(
             Err(refusal) => refusal.into_response(),
         };
     }
+    let mut unverified_profile = false;
     if let Some((token, lane)) = browser_admission_token(&policy.auth, &request) {
         // Cookie syntax grants no capacity. Bound concurrent indexed reads
         // per source, per enclosing network, and globally so unauthenticated

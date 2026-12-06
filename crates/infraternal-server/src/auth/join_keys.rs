@@ -520,7 +520,7 @@ impl Auth {
                 .bind(i64::try_from(last.receipt.generation).map_err(|_| Error::RemoteUnavailable)?)
                 .execute(&mut *tx)
                 .await?;
-            self.join_keys_events.commit(tx, changed).await?;
+            self.commit_join_key_inbox(tx, changed).await?;
         }
     }
 
@@ -830,7 +830,7 @@ impl Auth {
 
         // The keeper owns expiry and renewal. The API row only projects ordered claims.
         let changed = project(&mut tx, &receipt, now).await?;
-        self.join_keys_events.commit(tx, changed).await?;
+        self.commit_join_key_inbox(tx, changed).await?;
         drop(permit);
         Ok(ClaimReceipt {
             generation: receipt.receipt.generation,

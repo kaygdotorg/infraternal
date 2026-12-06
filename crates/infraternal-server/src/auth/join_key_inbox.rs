@@ -12,6 +12,30 @@ const RETENTION_SECONDS: i64 = 30 * 86_400;
 const BATCH_SECONDS: i64 = 10 * 60;
 /// One inbox request returns at most this many items.
 const INBOX_ITEMS: i64 = 32;
+/// Owner-only Inbox list. This key is separate from account IDs and other lists.
+const JOIN_KEY_INBOX_EVENTS: &str = "join-key-inbox";
+
+impl super::Auth {
+    /// Subscribe before the initial read so a concurrent commit can wake the Owner's socket.
+    pub(crate) fn join_key_inbox_events(&self) -> super::AccountSubscription {
+        self.inbox_changes.subscribe(JOIN_KEY_INBOX_EVENTS)
+    }
+
+    /// Publish a wake only after an Inbox row changes and its transaction commits.
+    pub(super) async fn commit_join_key_inbox(
+        &self,
+        tx: Transaction<'static, Sqlite>,
+        changed: bool,
+    ) -> super::Result<()> {
+        if changed {
+            self.inbox_changes
+                .commit(tx, JOIN_KEY_INBOX_EVENTS, None)
+                .await
+        } else {
+            Ok(tx.commit().await?)
+        }
+    }
+}
 
 /// One batch the signed-in owner asks to acknowledge.
 #[derive(Deserialize)]
