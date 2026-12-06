@@ -435,14 +435,96 @@ fn plugin_action_message(error: PluginError, fallback: &'static str) -> &'static
     }
 }
 
-/// Serialises relay tests that change the process-wide protected DNS list.
+/// Who holds the process-wide protected DNS list in tests, and how many guards that holder has.
 #[cfg(all(
     test,
     feature = "mesh-dns",
     feature = "relay",
     any(target_os = "linux", target_os = "macos")
 ))]
-pub(super) static RELAY_DNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct RelayDnsTestOwner {
+    holder: Option<std::thread::ThreadId>,
+    depth: usize,
+}
+
+/// The holder of the protected-list test guard; see [`RelayDnsTestGuard`].
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+static RELAY_DNS_TEST_OWNER: std::sync::Mutex<RelayDnsTestOwner> =
+    std::sync::Mutex::new(RelayDnsTestOwner {
+        holder: None,
+        depth: 0,
+    });
+
+/// Wakes waiting tests when the last guard drops; see [`RelayDnsTestGuard`].
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+static RELAY_DNS_TEST_FREE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Keeps one test the only writer of the process-wide protected DNS list (#705).
+///
+/// Every relay manager rewrites that list when it is built or changes its relays, so a test
+/// that builds a manager while another test asserts on the list makes the second one flake.
+/// [`RelayManager`](relays::RelayManager) takes this guard in its constructor in tests and
+/// keeps it until it drops, so no test can forget the lock. The guard is re-entrant on one
+/// thread (a test may hold it and build several managers) and is `Send`, because a manager
+/// can drop on a runtime worker. A different thread waits until the last guard is gone.
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(super) struct RelayDnsTestGuard(());
+
+/// Take the protected-list test guard, waiting while another thread holds it.
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(super) fn relay_dns_test_guard() -> RelayDnsTestGuard {
+    let me = std::thread::current().id();
+    let mut owner = RELAY_DNS_TEST_OWNER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while owner.holder.is_some_and(|holder| holder != me) {
+        owner = RELAY_DNS_TEST_FREE
+            .wait(owner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    owner.holder = Some(me);
+    owner.depth += 1;
+    RelayDnsTestGuard(())
+}
+
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+impl Drop for RelayDnsTestGuard {
+    fn drop(&mut self) {
+        let mut owner = RELAY_DNS_TEST_OWNER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        owner.depth -= 1;
+        if owner.depth == 0 {
+            owner.holder = None;
+            RELAY_DNS_TEST_FREE.notify_all();
+        }
+    }
+}
 
 /// Make the saved list available before the restore schedule starts its path race. Named
 /// paths also need host DNS, which runs off the owner lock. The caller then runs
@@ -2120,9 +2202,7 @@ mod tests {
     fn mesh_relays_push_update_and_clear_does_not_deadlock_and_updates_protected_hosts() {
         use crate::relay_list::{RelayEntry, RelayList};
 
-        let _guard = RELAY_DNS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = relay_dns_test_guard();
         let directory = crate::node_state::tests::Directory::new();
         let mut plugin = MeshNodePlugin::new(&directory.0);
         let push = |plugin: &mut MeshNodePlugin, names: &[&str]| -> serde_json::Value {
@@ -2281,9 +2361,7 @@ mod tests {
     fn load_protected_dns_relay_hosts_preloads_saved_relays_before_restore() {
         use crate::relay_list::{RelayEntry, RelayList};
 
-        let _guard = RELAY_DNS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = relay_dns_test_guard();
         let directory = crate::node_state::tests::Directory::new();
         let list = RelayList {
             relays: vec![RelayEntry {

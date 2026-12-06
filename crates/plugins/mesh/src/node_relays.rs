@@ -466,6 +466,15 @@ pub(super) struct RelayManager {
     network_watcher: Mutex<Option<tokio::task::AbortHandle>>,
     #[cfg(target_os = "linux")]
     monitor: Mutex<Option<direct_monitor::Monitor>>,
+    /// Test only: keeps this manager the one writer of the process-wide protected DNS list
+    /// until it drops (#705).
+    #[cfg(all(
+        test,
+        feature = "mesh-dns",
+        feature = "relay",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    _protected_list_test_guard: crate::node_actions::RelayDnsTestGuard,
 }
 
 impl Drop for RelayManager {
@@ -627,6 +636,13 @@ impl RelayManager {
             network_watcher: Mutex::new(None),
             #[cfg(target_os = "linux")]
             monitor: Mutex::default(),
+            #[cfg(all(
+                test,
+                feature = "mesh-dns",
+                feature = "relay",
+                any(target_os = "linux", target_os = "macos")
+            ))]
+            _protected_list_test_guard: crate::node_actions::relay_dns_test_guard(),
         })
     }
 
@@ -2451,9 +2467,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     #[test]
     fn listed_udp_relay_survives_failed_dns_refresh() {
-        let _guard = crate::node_actions::RELAY_DNS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::node_actions::relay_dns_test_guard();
         let owner = Arc::new(SharedOwner::new(Owner {
             node: None,
             path: None,
@@ -2538,7 +2552,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     #[test]
     fn j1804_withdrawal_precedes_dns_cleanup() {
-        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let _guard = crate::node_actions::relay_dns_test_guard();
         let (manager, list) = dns_review_fixture();
         assert!(manager.set_list(&list, None, || Ok(true)).accepted);
         let _ = manager.set_list(&RelayList::default(), None, || {
@@ -2557,7 +2571,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     #[test]
     fn j1804_mixed_list_admits_udp_before_dns_refresh() {
-        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let _guard = crate::node_actions::relay_dns_test_guard();
         let (manager, list) = dns_review_fixture();
         assert!(
             manager
@@ -2578,7 +2592,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     #[test]
     fn j1804_stalled_dns_uses_only_current_intent() {
-        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let _guard = crate::node_actions::relay_dns_test_guard();
         let (manager, list) = dns_review_fixture();
         let (entered, running) = std::sync::mpsc::channel();
         let (release, blocked) = std::sync::mpsc::channel::<()>();
@@ -2629,7 +2643,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     #[test]
     fn j1816_same_list_activation_retries_after_blocked_refresh() {
-        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let _guard = crate::node_actions::relay_dns_test_guard();
         let (manager, list) = dns_review_fixture();
         let (first_started, first_running) = std::sync::mpsc::channel();
         let (release_first, first_waiting) = std::sync::mpsc::channel::<()>();
@@ -2704,7 +2718,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     #[test]
     fn stale_dns_failure_after_same_list_retry_keeps_the_list_clean() {
-        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let _guard = crate::node_actions::relay_dns_test_guard();
         let (manager, list) = dns_review_fixture();
         let (started, running) = std::sync::mpsc::channel();
         let (release, waiting) = std::sync::mpsc::channel::<()>();
