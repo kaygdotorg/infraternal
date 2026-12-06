@@ -112,6 +112,24 @@ export function scrollColumn(colEl: HTMLElement, top: number, instant = false): 
   run.sp.set(target);
 }
 
+/**
+ * Where every column of a view is scrolled, by column id (a column of a group records its group's offset). Read before a
+ * view is rebuilt and given back with {@link restoreScrolls}, so a rebuild leaves each column showing what it showed.
+ */
+export function saveScrolls(colsEl: HTMLElement): Map<string, number> {
+  const saved = new Map<string, number>();
+  for (const col of colsEl.querySelectorAll<HTMLElement>(".cl-col[data-id]")) saved.set(col.dataset.id!, scrollerOf(col).scrollTop);
+  return saved;
+}
+
+/** Scrolls the columns of a rebuilt view to the offsets {@link saveScrolls} read, at once; a column that is new keeps the top. */
+export function restoreScrolls(colsEl: HTMLElement, saved: ReadonlyMap<string, number>): void {
+  for (const col of colsEl.querySelectorAll<HTMLElement>(".cl-col[data-id]")) {
+    const top = saved.get(col.dataset.id!);
+    if (top !== undefined) scrollerOf(col).scrollTop = top;
+  }
+}
+
 /** Scrolls a column to the window above (`dir` -1) or below (1) the one the column is at, or is already heading to. */
 export function stepWindow(colEl: HTMLElement, dir: number): void {
   const wins = stepTargets(colEl);
