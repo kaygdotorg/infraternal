@@ -8,8 +8,12 @@ use hyper::{Response, StatusCode};
 #[test]
 fn bearer_headers_use_only_the_reviewed_destination() {
     let key = test_key();
-    let target = url::Url::parse("https://api.example.com/v1/status").unwrap();
-    let request = request(&target, "POST", Bytes::from_static(b"{}")).unwrap();
+    let target = HttpsEndpoint::new(&Destination {
+        method: "POST".into(),
+        url: "https://api.example.com/v1/status".into(),
+    })
+    .unwrap();
+    let request = request(&target, Bytes::from_static(b"{}")).unwrap();
     let (name, injected) = authorization_header(&key).unwrap();
     assert_eq!(name, header::AUTHORIZATION);
     assert!(!request.headers().contains_key(header::AUTHORIZATION));
@@ -20,8 +24,67 @@ fn bearer_headers_use_only_the_reviewed_destination() {
             .strip_prefix(b"Bearer ")
             .is_some_and(|received| received == key.value.as_bytes())
     );
-    assert_eq!(request.uri().to_string(), "/v1/status");
-    assert_eq!(request.headers()[header::HOST], "api.example.com");
+    assert_eq!(request.uri().path(), "/");
+    assert_eq!(target.path.as_ref(), b"/v1/status");
+    assert!(!request.headers().contains_key(header::HOST));
+    assert_eq!(target.host_header.as_ref(), b"api.example.com");
+}
+
+/// The outbound path shares the target storage and reaches only the wiping writer.
+#[tokio::test(flavor = "current_thread")]
+async fn outbound_path_shares_the_validated_target_storage() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    TARGET_ERASED.with(|probe| probe.set(Some(false)));
+    let endpoint = HttpsEndpoint::new(&Destination {
+        method: "GET".into(),
+        url: "https://api.example.com/synthetic-target".into(),
+    })
+    .unwrap();
+    let outgoing = request(&endpoint, Bytes::new()).unwrap();
+    assert_eq!(outgoing.uri().path(), "/");
+    let authority = endpoint.authority.as_str();
+    assert_eq!(
+        endpoint.path.as_ptr(),
+        authority.as_ptr().wrapping_add(authority.len())
+    );
+    let (socket, mut peer) = tokio::io::duplex(256);
+    let mut writer = SensitiveHeaderIo::new(
+        socket,
+        (
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("synthetic"),
+        ),
+    )
+    .with_target(&endpoint);
+    drop(endpoint);
+    drop(outgoing);
+    TARGET_ERASED.with(|probe| assert_eq!(probe.get(), Some(false)));
+    writer.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    TARGET_ERASED.with(|probe| assert_eq!(probe.replace(None), Some(true)));
+    writer.shutdown().await.unwrap();
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).await.unwrap();
+    assert_eq!(
+        wire,
+        b"GET /synthetic-target HTTP/1.1\r\nhost: api.example.com\r\nauthorization: synthetic\r\n\r\n"
+    );
+}
+
+/// A validation error clears the input allocation even after the parser borrowed it.
+#[test]
+fn rejected_target_erases_its_wiping_storage() {
+    TARGET_ERASED.with(|probe| {
+        probe.set(Some(false));
+        assert!(
+            HttpsEndpoint::new(&Destination {
+                method: "GET".into(),
+                url: "https://api.example.com/synthetic?not-a-target".into(),
+            })
+            .is_none()
+        );
+        assert_eq!(probe.replace(None), Some(true));
+    });
 }
 
 /// Bytes inside the TLS buffer cannot be sent once the grant is revoked.
@@ -139,22 +202,54 @@ fn review_requires_a_canonical_https_target() {
         ("GET", "https://api.example.com/v1?next=another.example.com"),
         ("GET", "https://api.example.com/v1#token"),
         ("GET", "https://api.example.com/v1/../debug"),
+        ("GET", "https://api.example.com/v1/.%2E/debug"),
+        ("GET", "https://api.example.com"),
+        ("GET", "https://api.example.com:0/debug"),
+        ("GET", "https://api.example.com:00443/debug"),
+        ("GET", "https://api.example.com:65536/debug"),
+        ("GET", "https://API.example.com/debug"),
+        ("GET", "https://127.1/debug"),
+        ("GET", "https://[0:0::1]/debug"),
     ] {
         assert!(
-            HttpsEndpoint::new(Destination {
+            HttpsEndpoint::new(&Destination {
                 method: method.into(),
                 url: url.into()
             })
             .is_none()
         );
     }
-    assert!(
-        HttpsEndpoint::new(Destination {
+    for (url, origin, wire_host) in [
+        (
+            "https://api.example.com/v1",
+            "https://api.example.com:443",
+            "api.example.com",
+        ),
+        (
+            "https://api.example.com:443/v1",
+            "https://api.example.com:443",
+            "api.example.com",
+        ),
+        (
+            "https://api.example.com:8443/%E2%98%83",
+            "https://api.example.com:8443",
+            "api.example.com:8443",
+        ),
+        ("https://[::1]/v1", "https://[::1]:443", "[::1]"),
+        (
+            "https://[::ffff:c000:201]/v1",
+            "https://[::ffff:c000:201]:443",
+            "[::ffff:c000:201]",
+        ),
+    ] {
+        let endpoint = HttpsEndpoint::new(&Destination {
             method: "POST".into(),
-            url: "https://api.example.com/v1".into(),
+            url: url.into(),
         })
-        .is_some()
-    );
+        .unwrap();
+        assert_eq!(&*endpoint.origin(), origin);
+        assert_eq!(endpoint.host_header.as_ref(), wire_host.as_bytes());
+    }
 }
 
 /// Synthetic high-entropy value, never formatted as a test assertion argument.
@@ -289,4 +384,89 @@ fn credential_header_keeps_one_wiping_owner() {
     let header = wiping_header(input).unwrap();
     assert_eq!(original, header.as_bytes().as_ptr());
     assert!(header.is_sensitive());
+}
+
+/// A hostname stays wipeable through the cloned audit and lookup values.
+#[test]
+fn private_origin_copies_are_erased_on_drop() {
+    crate::proxy_policy::ORIGIN_ERASED.with(|probe| {
+        let endpoint = HttpsEndpoint::new(&Destination {
+            method: "GET".into(),
+            url: "https://synthetic-host.example/probe".into(),
+        })
+        .unwrap();
+        let origin = endpoint.origin();
+        let audit_origin = origin.clone();
+        probe.set(Some(false));
+        drop(origin);
+        assert_eq!(probe.get(), Some(true));
+        assert_eq!(&*audit_origin, "https://synthetic-host.example:443");
+        probe.set(Some(false));
+        drop(audit_origin);
+        assert_eq!(probe.replace(None), Some(true));
+    });
+}
+
+/// Pieces of a slowly delivered body must retire before the receiver asks for more.
+#[tokio::test]
+async fn received_body_releases_each_frame_before_reading_the_next() {
+    use hyper::body::{Body, Frame};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    /// Report when the last view of one frame is dropped.
+    struct ProbeFrame(Arc<AtomicBool>);
+
+    impl AsRef<[u8]> for ProbeFrame {
+        /// Give the reader one byte.
+        fn as_ref(&self) -> &[u8] {
+            b"x"
+        }
+    }
+
+    impl Drop for ProbeFrame {
+        /// Mark this frame's allocation as released.
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// A stream whose every frame has a distinct ownership interval.
+    struct Trickle {
+        remaining: usize,
+        live: Arc<AtomicBool>,
+    }
+
+    impl Body for Trickle {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        /// Allocate the next one-byte frame only after the previous frame retires.
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            assert!(!self.live.load(Ordering::Relaxed));
+            if self.remaining == 0 {
+                return Poll::Ready(None);
+            }
+            self.remaining -= 1;
+            self.live.store(true, Ordering::Relaxed);
+            let frame = Bytes::from_owner(ProbeFrame(Arc::clone(&self.live)));
+            Poll::Ready(Some(Ok(Frame::data(frame))))
+        }
+    }
+
+    let body = Trickle {
+        remaining: 3_000,
+        live: Arc::new(AtomicBool::new(false)),
+    };
+    let (bytes, trailers) = crate::proxy_reply::read_received_body(body, 4_096)
+        .await
+        .unwrap();
+    assert_eq!(bytes.len(), 3_000);
+    assert!(bytes.iter().all(|byte| *byte == b'x'));
+    assert!(trailers.is_none());
 }
