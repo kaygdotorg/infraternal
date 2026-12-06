@@ -1648,12 +1648,14 @@ fn audit_rows_survive_growth_of_the_padding() {
 /// Write bytes at an exact offset, as a disk that persisted only some sectors would.
 #[cfg(target_os = "linux")]
 fn write_audit_bytes_at(path: &std::path::Path, offset: u64, bytes: &[u8]) {
-    use std::os::unix::fs::FileExt as _;
+    use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+    // The audit file must be private, or `Audit::open` refuses it.
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
         .open(path)
         .unwrap();
     file.write_all_at(bytes, offset).unwrap();
@@ -1770,7 +1772,7 @@ async fn audit_open_time_fixture() {
         data.push(b'\n');
     }
     data.resize(data.len() + 1024 * 1024, 0);
-    std::fs::write(&path, &data).unwrap();
+    write_audit_bytes_at(&path, 0, &data);
     for pass in ["cold", "warm"] {
         let file = File::open(&path).unwrap();
         file.sync_all().unwrap();
