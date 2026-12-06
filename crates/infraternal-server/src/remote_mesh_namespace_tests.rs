@@ -15,6 +15,10 @@ use zeroize::Zeroize as _;
 #[path = "remote_mesh_timing.rs"]
 mod timing;
 
+/// Direct sessions to a node with and without the coordinator (#580).
+#[path = "remote_mesh_direct_tests.rs"]
+mod direct;
+
 const PROOF_SCRATCH: &str = "/home/kayg/.cache/codex-scratch/mesh-autoswitch/evidence";
 // The longer evidence directory would make a session socket 108 bytes. This
 // owned sibling keeps kernel sun_path below 107 bytes without changing sessions.
@@ -29,8 +33,11 @@ fn proof_scratch() -> PathBuf {
         .map_or_else(|| PathBuf::from(PROOF_SCRATCH), PathBuf::from)
 }
 
+/// Everything the node process in the second namespace needs, passed over its private pipe.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ClientBundle {
+    /// The enrolled host id, which the host certificate names.
+    host_id: Uuid,
     certificate: String,
     private_key: String,
     root: String,
@@ -59,6 +66,7 @@ async fn mesh_namespace_client() {
     let key = PKey::private_key_from_pem(bundle.private_key.as_bytes()).unwrap();
     bundle.private_key.zeroize();
     let identity = infraternal_agent::remote_client::RemoteIdentity {
+        host_id: bundle.host_id,
         identity: Identity {
             certificate: X509::from_pem(bundle.certificate.as_bytes()).unwrap(),
             key,
@@ -122,6 +130,20 @@ async fn mesh_namespace_client() {
     }
 }
 
+/// Where the node process's own log goes: the file named by `INFRATERNAL_MESH_NODE_LOG`
+/// (appended to, so a restarted node keeps the first one's lines), or nowhere.
+fn node_log() -> Stdio {
+    std::env::var_os("INFRATERNAL_MESH_NODE_LOG")
+        .and_then(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .ok()
+        })
+        .map_or_else(Stdio::null, Stdio::from)
+}
+
 fn command(program: &str, args: &[&str]) {
     let result = Command::new(program).args(args).output().unwrap();
     assert!(
@@ -168,6 +190,8 @@ impl Drop for Processes {
     }
 }
 
+/// Start the node's infraternal agent inside the namespace `namespace_pid`, hand it its
+/// bundle over a private pipe, and wait for the shell it reports.
 async fn node_process(
     namespace_pid: u32,
     bundle: &ClientBundle,
@@ -194,7 +218,7 @@ async fn node_process(
         .env("INFRATERNAL_MESH_TIMING_FD", "3")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(node_log())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -956,6 +980,7 @@ async fn mesh_transport_real_namespaces_preserve_the_terminal() {
     firewall(Some(namespace_pid), 7443, &scratch);
     let private_pem = zeroize::Zeroizing::new(host.key.private_key_to_pem_pkcs8().unwrap());
     let mut bundle = ClientBundle {
+        host_id,
         certificate: String::from_utf8(host.certificate.to_pem().unwrap()).unwrap(),
         private_key: std::str::from_utf8(&private_pem)
             .map_err(|_| "fixture encoding refused")

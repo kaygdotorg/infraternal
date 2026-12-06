@@ -16,8 +16,8 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-/// Owns Linux DNS snapshots and prepares protected relay DNS refreshes.
-#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+/// Linux mesh DNS listener ownership and resolver handoff.
+#[cfg(feature = "mesh-dns")]
 #[path = "node_dns.rs"]
 mod dns;
 
@@ -291,6 +291,9 @@ pub type TransactionSeam = std::sync::Mutex<Option<Box<dyn FnOnce() -> io::Resul
 /// already changed the engine's peers.
 #[cfg(feature = "test-support")]
 pub static BEFORE_TRANSACTION_SAVE: TransactionSeam = std::sync::Mutex::new(None);
+/// Fail the next host DNS update in a disposable namespace without touching the host resolver.
+#[cfg(all(feature = "test-support", feature = "mesh-dns"))]
+pub static BEFORE_HOST_DNS_UPDATE: TransactionSeam = std::sync::Mutex::new(None);
 /// Test seam (#265 J618): runs once in a failed full transaction's rollback right before the
 /// `GotaTun` engine gets its old peers back. An `Err` fails that step, leaving the state a
 /// failed rollback leaves behind for the test to inspect.
@@ -298,7 +301,7 @@ pub static BEFORE_TRANSACTION_SAVE: TransactionSeam = std::sync::Mutex::new(None
 pub static BEFORE_ROLLBACK_ENGINE_APPLY: TransactionSeam = std::sync::Mutex::new(None);
 /// Run and clear one of the fallible transaction test seams above; `Ok` when none is set.
 #[cfg(feature = "test-support")]
-fn run_transaction_seam(seam: &TransactionSeam) -> io::Result<()> {
+pub(crate) fn run_transaction_seam(seam: &TransactionSeam) -> io::Result<()> {
     seam.lock()
         .ok()
         .and_then(|mut hook| hook.take())
@@ -569,6 +572,14 @@ fn restore_gotatun(node: &mut Node, saved_config: Option<Config>) -> io::Result<
     Ok(())
 }
 
+/// Persists accepted policy and the inventory needed by restart recovery.
+#[path = "node_persistence.rs"]
+mod persistence;
+
+/// Lets the isolated fixture stop an actual dnsmasq drop-in installation.
+#[cfg(all(feature = "test-support", feature = "mesh-dns"))]
+pub use crate::dns_integration::BEFORE_NM_DNS_RELOAD;
+
 pub use crate::dataplane::Identity;
 
 /// The component owns its route repair listener while active and closes it on explicit down.
@@ -603,12 +614,18 @@ pub struct Node {
     pub(crate) gotatun: Option<Engine>,
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
     // Only a newly accepted full snapshot replaces DNS names; coordinator loss keeps D166 state.
-    dns_resolver: Option<Arc<crate::dns::Resolver>>,
+    dns_resolver: Option<crate::dns::Resolver>,
+    /// The old DNS socket and address kept live until host forwarding has switched.
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-    dns_integration: Arc<Mutex<crate::dns_integration::DnsIntegration>>,
-    /// Rejects a queued refresh when the accepted node configuration moves on.
+    retiring_dns: Option<(crate::dns::Resolver, crate::policy::model::Addresses)>,
+    /// The alias to restore when the saved policy still owes a DNS switch.
     #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-    dns_epoch: Arc<std::sync::atomic::AtomicU64>,
+    restoring_dns: Option<crate::policy::model::Addresses>,
+    /// A committed host route update still needs confirmation, with or without a retained address.
+    #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+    pending_dns_handoff: Option<dns::PendingDnsHandoff>,
+    #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+    dns_host: dns::HostDns,
     #[cfg(feature = "cutoff-measure")]
     refusing_at_ns: Option<u64>,
     /// Subnet routes this node installs and forwards, rebuilt from the applied snapshot (D197 M3).
@@ -637,9 +654,13 @@ impl Default for Node {
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
             dns_resolver: None,
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-            dns_integration: Arc::default(),
+            retiring_dns: None,
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-            dns_epoch: Arc::default(),
+            restoring_dns: None,
+            #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+            pending_dns_handoff: None,
+            #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+            dns_host: dns::HostDns::default(),
             #[cfg(feature = "cutoff-measure")]
             refusing_at_ns: None,
             subnet: crate::subnet_routes::SubnetState::default(),
@@ -704,6 +725,22 @@ impl Node {
     /// # Errors
     /// Refuses unsafe state, unrelated interface ownership or failed policy recovery.
     pub fn restore(path: &std::path::Path) -> io::Result<Self> {
+        Self::restore_inner(path, false)
+    }
+
+    /// [`Node::restore`], and before returning, wait for a pending mesh DNS handoff to finish.
+    /// For code and tests that read host DNS right after a restore; the agent does not wait.
+    /// # Errors
+    /// The same as [`Node::restore`].
+    pub fn restore_awaiting_dns(path: &std::path::Path) -> io::Result<Self> {
+        Self::restore_inner(path, true)
+    }
+
+    /// The body of [`Node::restore`]; `wait_for_dns` blocks on a pending DNS handoff.
+    fn restore_inner(
+        path: &std::path::Path,
+        #[cfg_attr(not(feature = "mesh-dns"), allow(unused_variables))] wait_for_dns: bool,
+    ) -> io::Result<Self> {
         let (store, mut state) = crate::node_state::Store::open(path)?;
         if let Some(config) = state.config.as_mut() {
             crate::subnet_routes::keep_advertised_served(config, Some(&store));
@@ -737,6 +774,8 @@ impl Node {
         let routes = restore_routes(&store, &state)?;
         let proof = gotatun_owner_proof(&store, snapshot_key)?;
         let persisted = active_link.filter(|link| proven_gotatun_link(link, &proof));
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        let dns = store.pending_dns_handoff(state.config.as_ref())?;
         let mut node = Self {
             routes,
             enabled: state.enabled,
@@ -749,6 +788,10 @@ impl Node {
             firewall: Firewall::for_node(state.backend),
             ..Self::default()
         };
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        if let Some(pending) = dns {
+            node.recover_dns_handoff(pending);
+        }
         // The TUN outlives its process (D332). A live one is this installation's only under the
         // ownership proof; otherwise it is another node's, and so is the shared filter that
         // enforces its policy: never adopt either (#260, D340). One proof decides both.
@@ -762,6 +805,12 @@ impl Node {
             // A stop inside down left our persisted TUN behind with disabled intent: finish
             // that down. The filter and routes follow below, as for any disabled node.
             Device::delete_ifindex(link.ifindex)?;
+        }
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        if node.active()
+            && let Err(error) = node.poll_dns_handoff(wait_for_dns)
+        {
+            tracing::warn!("mesh DNS handoff remains pending after restart: {error}");
         }
         if !node.owned {
             node.routes.clear();
@@ -1024,8 +1073,16 @@ impl Node {
         if self.active()
             && let Some(config) = self.config.as_ref()
         {
-            self.firewall
-                .apply_proxy_ingress(config, &proxy_ingress, confirmed)?;
+            #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+            let alias = self.retiring_dns_address();
+            #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
+            let alias = None;
+            self.firewall.apply_proxy_ingress_with_aliases(
+                config,
+                &proxy_ingress,
+                confirmed,
+                alias.as_slice(),
+            )?;
         }
         if let Some(policy) = policy {
             self.gotatun
@@ -1050,56 +1107,6 @@ impl Node {
         } else {
             Ok(None)
         }
-    }
-    /// Persist the accepted config and local enabled choice without a replacement rollback base.
-    fn save(&self, config: Option<&Config>, enabled: bool) -> io::Result<()> {
-        self.save_with_snapshot_base(config, enabled, None)
-    }
-    /// Persist an accepted config, using the exact old snapshot only for a complete replacement.
-    /// # Errors
-    /// Reports route-journal or public snapshot persistence failures.
-    fn save_with_snapshot_base(
-        &self,
-        config: Option<&Config>,
-        enabled: bool,
-        full_snapshot_base: Option<&Config>,
-    ) -> io::Result<()> {
-        if let Some(store) = &self.store {
-            store.record_routes(&self.routes)?;
-            let state = crate::node_state::State {
-                enabled,
-                config: config.cloned(),
-                authority_reset_pending: full_snapshot_base.is_none()
-                    && self.authority_reset == AuthorityResetState::AwaitingFullSnapshot,
-                backend: self.firewall.backend(),
-            };
-            if let Some(base) = full_snapshot_base {
-                store.save_full_snapshot(&state, base)?;
-            } else {
-                store.save(&state)?;
-            }
-        }
-        Ok(())
-    }
-    /// Persist a stable apply using the prior accepted configuration as the journal base.
-    fn save_applied_revision(
-        &self,
-        config: &Config,
-        snapshot_base: Option<&Config>,
-        changed_routes: bool,
-    ) -> io::Result<()> {
-        if snapshot_base.is_none()
-            && self.authority_reset == AuthorityResetState::Stable
-            && let (Some(store), Some(previous)) = (&self.store, &self.config)
-        {
-            // The access-only path cannot change the route inventory. A topology change
-            // still persists the reduced inventory after the kernel cleanup.
-            if changed_routes {
-                store.record_routes(&self.routes)?;
-            }
-            return store.save_peer_revision(previous, config, self.firewall.backend());
-        }
-        self.save_with_snapshot_base(Some(config), true, snapshot_base)
     }
     /// Read endpoint and traffic statistics for the currently installed peers.
     fn peer_counters(
@@ -1189,14 +1196,19 @@ impl Node {
 
     /// This node's mesh key as a relay [`PairSecret`](crate::relay_path::PairSecret): the
     /// secret both ends of a relayed pair derive their opaque link tokens from (D402 Q8).
-    /// Read from the node's saved private key; the key itself never leaves the secret.
+    /// Read from the node's key file. The key remains in zeroized storage while it is used to
+    /// build the secret.
     /// # Errors
-    /// Fails when the node has no saved key yet (it has never been brought up).
+    /// Fails when the active identity cannot be proved.
     #[cfg(feature = "relay")]
     pub fn relay_pair_secret(&self) -> io::Result<crate::relay_path::PairSecret> {
-        let store = self.store.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let store = self.store.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         let key = store.read_private_key()?.ok_or(io::ErrorKind::NotFound)?;
-        crate::relay_path::PairSecret::from_private(&key)
+        let secret = crate::relay_path::PairSecret::from_private(&key)?;
+        if self.interface_key() != Some(secret.public()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(secret)
     }
 
     /// Return a callback for learned endpoints reported by the `GotaTun` worker.
@@ -1954,13 +1966,11 @@ impl Node {
         self.enabled = false;
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         {
-            self.dns_epoch
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            self.dns_integration
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove()?;
+            self.dns_host.withdraw();
             self.dns_resolver = None;
+            self.retiring_dns = None;
+            self.pending_dns_handoff = None;
+            self.restoring_dns = None;
         }
         self.route_repair.take();
         let mut foreign_live_link = false;
@@ -2036,6 +2046,8 @@ impl Node {
             store.discard_rotation_state()?;
             store.remove_private_key()?;
         }
+        #[cfg(feature = "mesh-dns")]
+        self.dns_host.remove()?;
         Ok(())
     }
     /// The public key this node currently presents as its identity, once it is up.
@@ -2051,6 +2063,16 @@ impl Node {
     /// # Errors
     /// Refuses stale/out-of-order/wrong-node chunks before changing installed state.
     pub fn chunk(&mut self, chunk: Chunk) -> io::Result<bool> {
+        let applied = self.apply_policy_chunk(chunk)?;
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        if applied {
+            self.poll_dns_handoff(true)?;
+        }
+        Ok(applied)
+    }
+
+    /// Applies peer policy and reconciles its routes before host DNS is switched.
+    pub(crate) fn apply_policy_chunk(&mut self, chunk: Chunk) -> io::Result<bool> {
         let applied = self.chunk_inner(chunk);
         // A completed snapshot can add, change or withdraw subnet routes (D197 M3).
         if matches!(applied, Ok(true)) {
@@ -2309,6 +2331,10 @@ impl Node {
         let previous = self.config.clone().ok_or(io::ErrorKind::InvalidData)?;
         let runtime_matches = crate::dataplane::same_runtime_content(&previous, &config)
             && self.runtime_peer_inventory_matches(&config);
+        #[cfg(feature = "mesh-dns")]
+        if !runtime_matches {
+            self.retire_authority_dns(&previous, &config)?;
+        }
         let denied = self.prepare_authority_replacement(&config)?;
         // The fast path keeps peers, but endpoint-derived MTUs can still move with the underlay
         // path (#381). A failed refresh falls back to the full replacement below.
@@ -2375,7 +2401,10 @@ impl Node {
         denied.default_policy = crate::dataplane::DefaultPolicy::Deny;
         denied.peers.clear();
         #[cfg(feature = "mesh-dns")]
-        denied.peer_names.clear();
+        {
+            denied.peer_names.clear();
+            self.fence_authority_local_address(&mut denied);
+        }
         self.pending = None;
         // A new process can still own the same database operation. Its authenticated full
         // snapshot must name the exact UUID and sequence; key binding was checked by stage.
@@ -2394,9 +2423,7 @@ impl Node {
         if let Some(identity) = &self.identity {
             denied.local_key = Some(identity.public_key);
         }
-        self.config = Some(denied.clone());
-        self.authority_reset = AuthorityResetState::AwaitingFullSnapshot;
-        let persistence_error = self.persist_retired_snapshot(&denied).err();
+        let persistence_error = self.save_authority_fence(&denied).err();
         let journal_error =
             if persistence_error.is_none() && rotation_error.is_none() && !continues_rotation {
                 self.store
@@ -2531,6 +2558,9 @@ impl Node {
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         {
             self.dns_resolver = None;
+            self.retiring_dns = None;
+            self.pending_dns_handoff = None;
+            self.restoring_dns = None;
         }
         let mut first_error = None;
         if let Some(mut engine) = self.gotatun.take()
@@ -2835,6 +2865,11 @@ impl Node {
                     && (completes_authority_reset || config.version < old.version)
             })
             .cloned();
+        #[cfg(feature = "mesh-dns")]
+        if full_snapshot && self.is_deferred_dns_replay(&config) {
+            self.promote_confirmed_dns()?;
+            return Ok(true);
+        }
         if self.config.as_ref() == Some(&config) {
             if completes_authority_reset {
                 self.save_with_snapshot_base(Some(&config), true, snapshot_base.as_ref())?;
@@ -2865,6 +2900,9 @@ impl Node {
             }
             return self.upgrade_legacy_binding(config);
         }
+        #[cfg(feature = "mesh-dns")]
+        self.apply_dns_projection(config, snapshot_base.as_ref(), false)?;
+        #[cfg(not(feature = "mesh-dns"))]
         if let Some(base) = snapshot_base.as_ref() {
             self.apply_with_snapshot_base(config, base)?;
         } else {
@@ -2872,24 +2910,7 @@ impl Node {
         }
         Ok(true)
     }
-    fn upgrade_legacy_binding(&mut self, config: Config) -> io::Result<bool> {
-        // The staging fence has already matched a present binding to the enabled
-        // kernel key. Only this previously absent metadata may change at an
-        // accepted revision; compare every prior field after the final chunk.
-        let old = self.config.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-        if old.local_key.is_some() || config.local_key.is_none() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut bound = old.clone();
-        bound.local_key = config.local_key;
-        if bound != config {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        self.save(Some(&config), true)?;
-        self.config = Some(config);
-        Ok(true)
-    }
-    // Keep transition ingress protection available before any address mutation.
+    /// Fences the proposed and previous mesh addresses before changing the live link.
     fn apply_fence(&mut self, fence: &Config, recovery: &Config) -> io::Result<()> {
         let mut aliases: Vec<_> = self
             .config
@@ -2898,10 +2919,15 @@ impl Node {
             .map(|old| old.addresses)
             .into_iter()
             .collect();
-        if self.config.is_none() {
-            // During restart the kernel can retain aliases from an interrupted
-            // replacement that the accepted snapshot never recorded. Fence them
-            // before reconciliation can remove addresses or restore policy.
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        if let Some(address) = self.retiring_dns_address().or(self.restoring_dns) {
+            aliases.push(address);
+        }
+        if self.config.is_none()
+            || self.authority_reset == AuthorityResetState::AwaitingFullSnapshot
+        {
+            // A restart or authority retirement can leave aliases that no longer
+            // appear in the accepted snapshot. Fence them before reconciliation.
             aliases.extend(Device::host_addresses()?.into_iter().filter_map(|address| {
                 let mut alias = fence.addresses;
                 match address {
@@ -2924,6 +2950,7 @@ impl Node {
         self.apply_transaction(config, None, false)
     }
     /// Apply a full snapshot whose exact prior config authorizes a revision replacement.
+    #[cfg(not(feature = "mesh-dns"))]
     fn apply_with_snapshot_base(
         &mut self,
         config: Config,
@@ -2931,12 +2958,15 @@ impl Node {
     ) -> io::Result<()> {
         self.apply_transaction(config, Some(snapshot_base), false)
     }
-    /// Apply a changed authority snapshot while reconciling every live peer against its full set.
+    /// Reconciles every live peer with the new authority.
     fn apply_authority_snapshot(
         &mut self,
         config: Config,
         snapshot_base: &Config,
     ) -> io::Result<()> {
+        #[cfg(feature = "mesh-dns")]
+        return self.apply_dns_projection(config, Some(snapshot_base), true);
+        #[cfg(not(feature = "mesh-dns"))]
         self.apply_transaction(config, Some(snapshot_base), true)
     }
     /// Check complete peer identities and address ownership before any destructive reset.
@@ -3002,6 +3032,14 @@ impl Node {
         #[cfg(feature = "cutoff-measure")]
         let validation = crate::cutoff_measure::Stage::new(config.node, config.version, "validate");
         let desired_keys = self.validate_snapshot(&config)?;
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        let dns_alias = self.dns_alias_for_apply(&config);
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        let dns_reconcile = self.needs_dns_handoff(&config);
+        #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
+        let dns_reconcile = false;
+        #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
+        let dns_alias: Option<crate::policy::model::Addresses> = None;
         let mut packet_policy = self
             .gotatun
             .as_ref()
@@ -3009,10 +3047,6 @@ impl Node {
                 crate::gotatun_node::Engine::prepare_policy(&config, self.proxy_ingress.clone())
             })
             .transpose()?;
-        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-        if self.config.is_some() {
-            self.ensure_dns_resolver(config.addresses.ipv4)?;
-        }
         #[cfg(feature = "cutoff-measure")]
         drop(validation);
         // An IPv4-only node (IPv6 off on its link, #578) skips both fast paths below once the
@@ -3030,6 +3064,8 @@ impl Node {
             && !ipv6_back;
         if let Some(old) = &self.config {
             let endpoints_only = !force_reconcile
+                && !dns_reconcile
+                && dns_alias.is_none()
                 && !ipv6_back
                 && old.node == config.node
                 && old.addresses == config.addresses
@@ -3051,6 +3087,8 @@ impl Node {
                     })
                 });
             if endpoints_only {
+                #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+                let next_dns = self.prepare_dns_resolver(config.addresses.ipv4)?;
                 let mesh_link = self.owned_gotatun_link()?;
                 let mesh_mtu = (
                     mesh_link.ifindex,
@@ -3137,7 +3175,7 @@ impl Node {
                 }
                 self.config = Some(config);
                 #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-                self.publish_dns(dns_records)?;
+                self.publish_dns(dns_records, next_dns)?;
                 return Ok(());
             }
         }
@@ -3175,6 +3213,9 @@ impl Node {
         #[cfg(feature = "cutoff-measure")]
         drop(inventory);
         if changed.is_empty()
+            && !force_reconcile
+            && !dns_reconcile
+            && dns_alias.is_none()
             && !ipv6_back
             && retired_keys.is_empty()
             && route_overrides_to_clear.is_empty()
@@ -3192,7 +3233,7 @@ impl Node {
             let firewall =
                 crate::cutoff_measure::Stage::new(config.node, config.version, "firewall");
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-            self.ensure_dns_resolver(config.addresses.ipv4)?;
+            let next_dns = self.prepare_dns_resolver(config.addresses.ipv4)?;
             // The same nodes keep the same addresses here, so the new grants can reach the
             // packet path first: a revocation is enforced before the firewall, routes or the
             // disk save run, not after them (J592 P2-5). A failure below republishes the old
@@ -3281,7 +3322,7 @@ impl Node {
             let _retire = crate::cutoff_measure::Stage::new(config.node, config.version, "retire");
             self.config = Some(config);
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-            self.publish_dns(dns_records)?;
+            self.publish_dns(dns_records, next_dns)?;
             self.connection_cleanup_pending = true;
             return self.finish_connection_cleanup();
         }
@@ -3320,20 +3361,35 @@ impl Node {
             engine.withdraw_peers(&moved);
         }
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-        let dns_was_running = self.dns_resolver.is_some();
+        let mut next_dns = None;
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        let mut dns_pending = false;
         let mut previous_route_overrides = None;
+        #[cfg(feature = "mesh-dns")]
+        let old_alias = self.retiring_dns_address();
         let result = (|| {
+            #[cfg(feature = "mesh-dns")]
+            let retired_dns = self.fence_dns_ownership(&config);
+            #[cfg(feature = "mesh-dns")]
+            self.release_reassigned_dns_alias(mesh_link.ifindex, dns_alias)?;
             if self
                 .config
                 .as_ref()
                 .is_none_or(|old| old.addresses != config.addresses)
+                || force_reconcile
                 || ipv6_back
             {
-                let ipv6 = Device::addresses(config.addresses)?;
+                let ipv6 = Device::addresses_retaining_dns(
+                    config.addresses,
+                    dns_alias.map(|alias| alias.ipv4),
+                )?;
                 self.note_mesh_ipv6(ipv6);
             }
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-            self.ensure_dns_resolver(config.addresses.ipv4)?;
+            {
+                next_dns =
+                    self.stage_dns_listener(&dns_records, &config, dns_alias, &retired_dns)?;
+            }
             let (ifindex, previous_mtu, requested_mtu) = mesh_mtu;
             // Keep the larger interface until per-peer route metrics are installed. The shared
             // link stays IPv6-safe; its final size follows the largest peer budget.
@@ -3371,13 +3427,18 @@ impl Node {
                 Device::retain_recorded_routes(&self.routes, &retained)?;
             }
             self.set_mesh_mtu(ifindex, requested_mtu)?;
-            self.firewall.install_pending(&config)?;
+            self.firewall
+                .install_pending_with_aliases(&config, dns_alias.as_slice())?;
             #[cfg(feature = "cutoff-measure")]
             {
                 self.refusing_at_ns = crate::cutoff_measure::monotonic_ns();
             }
             // Retire inventory only after kernel cleanup. If accepted-state
             // persistence fails, keep the union available for rollback/restart.
+            #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+            {
+                dns_pending = self.record_dns_handoff(&config, dns_alias)?;
+            }
             let recorded = std::mem::replace(&mut self.routes, desired_routes);
             #[cfg(feature = "test-support")]
             let saved = run_transaction_seam(&BEFORE_TRANSACTION_SAVE)
@@ -3394,8 +3455,11 @@ impl Node {
                 self.restore_peer_route_state(previous);
             }
             #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-            if !dns_was_running && self.config.is_none() {
-                self.dns_resolver = None;
+            {
+                drop(next_dns);
+                if self.restoring_dns.is_some() {
+                    self.retiring_dns = None;
+                }
             }
             // Saving can fail after the permissive policy transaction. Reinstall
             // the fence before rollback so any later error still denies NEW traffic.
@@ -3406,10 +3470,14 @@ impl Node {
             // succeeded. If any rollback step fails, they stay withdrawn (J617 P2).
             self.restore_gotatun_policy(&moved);
             self.apply_fence(&fence, &config)?;
-            if let Some(old) = &self.config {
+            if let Some(old) = self.config.clone() {
                 if old.addresses != config.addresses {
                     // Rollback restores the old state quietly; only accepted changes are logged.
-                    self.mesh_ipv6 = Some(Device::addresses(old.addresses)?);
+                    #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+                    let alias = self.retiring_dns_address().map(|alias| alias.ipv4);
+                    #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
+                    let alias = None;
+                    self.mesh_ipv6 = Some(Device::addresses_retaining_dns(old.addresses, alias)?);
                 }
                 let restore: Vec<_> = old.peers.values().map(|peer| peer.peer.clone()).collect();
                 // If rollback itself fails the restrictive fence remains. Never report an applied version.
@@ -3443,7 +3511,15 @@ impl Node {
                     mesh_mtu.0,
                     mesh_mtu.1.max(crate::mesh_mtu::IPV6_MINIMUM_MTU),
                 )?;
-                self.firewall.apply(old)?;
+                #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+                let previous_dns_alias = old_alias;
+                #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
+                let previous_dns_alias: Option<crate::policy::model::Addresses> = None;
+                #[cfg(feature = "mesh-dns")]
+                self.restore_dns_rollback(&old, old_alias)?;
+                self.firewall
+                    .install_pending_with_aliases(&old, previous_dns_alias.as_slice())?;
+                self.firewall.complete(&old)?;
             } else {
                 // A transition without a rollback config has already retired the previous
                 // authority; the engine keeps no peer.
@@ -3466,9 +3542,11 @@ impl Node {
             self.authority_reset = AuthorityResetState::Stable;
         }
         self.config = Some(config);
-        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-        self.publish_dns(dns_records)?;
         self.connection_cleanup_pending = true;
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        self.commit_dns_handoff(dns_pending, dns_alias);
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        self.publish_dns(dns_records, next_dns)?;
         self.finish_connection_cleanup()
     }
 
@@ -3527,24 +3605,10 @@ impl Node {
             .collect()
     }
 
-    /// What the host resolver integration did, for `mesh status`.
+    /// Reports no host DNS integration when mesh DNS is compiled out.
+    #[cfg(not(feature = "mesh-dns"))]
     pub fn dns_state(&self) -> serde_json::Value {
-        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
-        {
-            match self.dns_integration.try_lock() {
-                Ok(dns) => serde_json::json!(dns.state()),
-                Err(std::sync::TryLockError::Poisoned(dns)) => {
-                    serde_json::json!(dns.into_inner().state())
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    serde_json::json!({"mode": "refreshing", "detail": "updating host DNS", "suffixes": [], "search": false})
-                }
-            }
-        }
-        #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
-        {
-            serde_json::Value::Null
-        }
+        serde_json::Value::Null
     }
 
     fn finish_connection_cleanup(&mut self) -> io::Result<()> {

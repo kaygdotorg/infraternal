@@ -2,6 +2,7 @@
 
 #![allow(clippy::expect_used)]
 use super::*;
+
 /// The default `GotaTun` node treats its kernel-only guard as optional and reports its state.
 #[test]
 fn default_gotatun_node_treats_kernel_guard_as_optional() {

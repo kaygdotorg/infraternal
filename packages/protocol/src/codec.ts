@@ -9,6 +9,14 @@ export const MAX_FRAME_LEN = 4 * 1024 * 1024;
  * never attaches to that session again; every other stream close may be retried (contracts/wire.md §4, #158).
  */
 export const CLOSE_SESSION_GONE = 4404;
+/**
+ * `Close` code on a terminal stream: the person's access ended (sign-out, a withdrawn rule or a pass that ran out)
+ * while the shell keeps running on its host. Final until the person signs in again; the viewer says so and does not
+ * claim the session ended (contracts/wire.md §4).
+ */
+export const CLOSE_ACCESS_ENDED = 4403;
+/** The reason that comes with {@link CLOSE_ACCESS_ENDED} when access ended; any other reason is a written next step to show as it is. */
+export const ACCESS_ENDED_REASON = "access ended, sign in again";
 const MAX_U32 = 0xffff_ffff;
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 const MAX_VARINT_BYTES = 5;

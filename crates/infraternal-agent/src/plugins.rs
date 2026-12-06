@@ -92,6 +92,8 @@ pub(crate) fn registry_at(
         installation,
         #[cfg(feature = "remote")]
         None,
+        #[cfg(all(feature = "mesh", target_os = "linux"))]
+        None,
     )
 }
 
@@ -122,6 +124,9 @@ pub(crate) fn registry_at_with_mesh_state(
     installation: Option<&Installation>,
     #[cfg(feature = "remote")] network_changes: Option<
         &infraternal_plugin_api::network_change::NetworkChanges,
+    >,
+    #[cfg(all(feature = "mesh", target_os = "linux"))] relay_wakes: Option<
+        tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>,
     >,
 ) -> Result<PluginRegistry, PluginError> {
     #[cfg(any(
@@ -159,6 +164,7 @@ pub(crate) fn registry_at_with_mesh_state(
             infraternal_plugin_mesh::node_actions::MeshNodePlugin::default,
             infraternal_plugin_mesh::node_actions::MeshNodePlugin::new,
         );
+        let plugin = plugin.with_relay_wakes(relay_wakes);
         #[cfg(feature = "remote")]
         let plugin = match network_changes {
             Some(changes) => plugin.with_network_changes(changes),
@@ -175,6 +181,14 @@ pub(crate) fn registry_at_with_mesh_state(
     let mesh_observer = mesh_service
         .as_ref()
         .map(|service| service.observer.clone());
+    // A remote node's listener follows the same applied mesh view (#580). The
+    // server's own host has no direct route in this slice.
+    #[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+    let mesh_observer = if mode == ExecutionMode::Remote {
+        Some(publish_to_node_service(mesh_observer))
+    } else {
+        mesh_observer
+    };
     #[cfg(all(feature = "proxy", feature = "mesh", target_os = "linux"))]
     let mesh_plugin = connect_proxy_and_mesh(&proxy_plugin, mesh_plugin, mesh_observer)?;
     #[cfg(all(not(feature = "proxy"), feature = "mesh", target_os = "linux"))]
@@ -532,6 +546,17 @@ fn mesh_view(
     }
 }
 
+/// Hand each applied mesh view to the node listener, then to `next`.
+#[cfg(all(feature = "remote", feature = "mesh", target_os = "linux"))]
+fn publish_to_node_service(next: Option<MeshObserver>) -> MeshObserver {
+    std::sync::Arc::new(move |view| {
+        crate::node_service::publish_mesh_view(view.clone());
+        if let Some(next) = &next {
+            next(view);
+        }
+    })
+}
+
 /// Without the proxy, the mesh service is the only configuration observer.
 #[cfg(all(not(feature = "proxy"), feature = "mesh", target_os = "linux"))]
 fn observe_mesh(
@@ -568,6 +593,9 @@ fn connect_proxy_and_mesh(
     proxy_controller
         .set_mesh_ingress_observer(mesh_plugin.proxy_ingress_observer())
         .map_err(|_| PluginError::Rejected)?;
+    // The service view is only handed to a channel, so it is published in order
+    // while Mesh holds its owner. The proxy may ask Mesh for its ingress exception
+    // while it applies a view, so it follows once Mesh has released the owner.
     Ok(mesh_plugin
         .with_configuration_observer(std::sync::Arc::new(move |config, userspace_filter| {
             if let Some(service) = &service {
@@ -577,6 +605,9 @@ fn connect_proxy_and_mesh(
                         .map(|config| mesh_view(config, userspace_filter)),
                 );
             }
+            Ok(())
+        }))
+        .with_configuration_follower(std::sync::Arc::new(move |config, _| {
             let context = config
                 .as_ref()
                 .and_then(|config| proxy_mesh_context(config).ok());

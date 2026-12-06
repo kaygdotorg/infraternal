@@ -21,6 +21,7 @@ use infraternal_mesh::{
 use infraternal_plugin_mesh::{
     configuration,
     dataplane::{Config, DefaultPolicy, Peer, PeerPolicy},
+    direct_probe::DirectProbes,
     node::Node,
     policy::rules::TrafficPolicy,
     relay_path::{self, Observer, RelayPaths, RelaySpec},
@@ -124,6 +125,7 @@ fn certs() {
     say(json!({"ca": ca.pem(), "hosts": hosts, "relays": relays}));
 }
 
+/// Serve a fixture relay and report its link and forwarding counters on request.
 async fn relay() {
     #[derive(Deserialize)]
     struct Config {
@@ -131,6 +133,9 @@ async fn relay() {
         cert: String,
         key: String,
         ca: String,
+        /// Keep the relay and linked peers up while dropping tunnel data.
+        #[serde(default)]
+        drop_tunnel_data: bool,
     }
     let mut input = lines();
     let config: Config = serde_json::from_str(&input.recv().await.unwrap()).unwrap();
@@ -141,8 +146,15 @@ async fn relay() {
         Arc::new(|_| true),
     )
     .unwrap();
+    if config.drop_tunnel_data {
+        relay.drop_tunnel_data_for_test();
+    }
     say(json!({"event": "ready", "address": relay.local_addr().unwrap()}));
     while let Some(line) = input.recv().await {
+        if line.trim() == "drop-payload" {
+            relay.drop_tunnel_data_for_test();
+            say(json!({"event": "payload-stopped"}));
+        }
         if line.trim() == "stats" {
             let stats = relay.stats();
             say(json!({
@@ -206,7 +218,7 @@ enum Command {
         /// The monotonically increasing coordinator sequence for this operation.
         sequence: u64,
     },
-    /// Commit a prepared rotation through the selected GotaTun engine.
+    /// Commit a prepared rotation through the selected `GotaTun` engine.
     RotationCommit {
         /// The coordinator operation identifier used by the durable local journal.
         operation_id: String,
@@ -317,6 +329,7 @@ async fn node() {
                     relay_path::Event::RelayDown { relay } => {
                         json!({"event": "relay_down", "relay": relay})
                     }
+                    relay_path::Event::CarriersChanged => continue,
                     relay_path::Event::Active { peer, relay } => json!({
                         "event": "active",
                         "peer": names.lock().unwrap().get(&peer).cloned().unwrap_or_else(|| peer.to_string()),
@@ -364,7 +377,7 @@ async fn node() {
                     exposure: None,
                     peers: BTreeMap::default(),
                     #[cfg(feature = "mesh-dns")]
-                    peer_names: Default::default(),
+                    peer_names: BTreeMap::default(),
                 };
                 let installed: Vec<Peer> = list
                     .iter()
@@ -471,7 +484,7 @@ async fn node() {
             }
             Command::DirectState { host: name } => {
                 let direct = paths.direct(host(&name));
-                let counts = probes.as_ref().map(|probes| probes.counts());
+                let counts = probes.as_ref().map(DirectProbes::counts);
                 say(json!({
                     "event": "direct_state",
                     "peer": name,
@@ -540,7 +553,7 @@ async fn node() {
                 }));
             }
             Command::Stats => {
-                let stats = paths.stats();
+                let relay_counters = paths.stats();
                 let counters = node.counters().unwrap();
                 let peer_keys: Vec<String> = counters.keys().map(|key| hex(&key.0)).collect();
                 let kernel: Vec<Value> = peers
@@ -562,16 +575,16 @@ async fn node() {
                     .collect();
                 say(json!({
                     "event": "stats",
-                    "sent": stats.sent,
-                    "received": stats.received,
-                    "unlinked": stats.unlinked,
-                    "too_large": stats.too_large,
-                    "inbound_datagrams": stats.inbound_datagrams,
-                    "malformed_datagrams": stats.malformed_datagrams,
-                    "unknown_links": stats.unknown_links,
-                    "unknown_peers": stats.unknown_peers,
-                    "injection_errors": stats.injection_errors,
-                    "receive_errors": stats.receive_errors,
+                    "sent": relay_counters.sent,
+                    "received": relay_counters.received,
+                    "unlinked": relay_counters.unlinked,
+                    "too_large": relay_counters.too_large,
+                    "inbound_datagrams": relay_counters.inbound_datagrams,
+                    "malformed_datagrams": relay_counters.malformed_datagrams,
+                    "unknown_links": relay_counters.unknown_links,
+                    "unknown_peers": relay_counters.unknown_peers,
+                    "injection_errors": relay_counters.injection_errors,
+                    "receive_errors": relay_counters.receive_errors,
                     "tap_delivered": observer.delivered(),
                     "peer_keys": peer_keys,
                     "peers": kernel,

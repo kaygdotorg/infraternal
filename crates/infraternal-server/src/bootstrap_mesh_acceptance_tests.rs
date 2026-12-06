@@ -1,3 +1,5 @@
+//! Exercises real add-host mesh lifecycles in owned disposable containers [263], #201.
+//!
 //! Real SSH bootstrap, automatic mesh joining and a surviving terminal in owned containers (#201).
 //! Unrestricted Output callbacks are route diagnostics. A readiness PTY created
 //! after the ingress fence and a separate fresh post-join marker supply causal
@@ -364,6 +366,7 @@ async fn mesh_acceptance_real_addhost() {
         issuer: InvitationIssuer::new(auth, pool.clone(), store, service),
         hosts: hosts.clone(),
         attempts: Mutex::default(),
+        sessions_changed: Mutex::default(),
     });
     let transport = Arc::new(super::breakit2_live::FixtureTransport {
         transport: Arc::new(super::breakit2_live::TimedTransport {
@@ -374,9 +377,11 @@ async fn mesh_acceptance_real_addhost() {
                 ssh_keyscan: "/usr/bin/ssh-keyscan".into(),
                 ssh_keygen: "/usr/bin/ssh-keygen".into(),
                 askpass_binary: binary.clone(),
+                tcp_connector: Some(binary.clone()),
                 scratch: scratch.clone(),
                 command_timeout: Duration::from_secs(30),
             },
+            test_https_root: None,
         }),
         private: Mutex::new(Some(Secret::new(private))),
     });

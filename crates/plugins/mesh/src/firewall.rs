@@ -404,8 +404,19 @@ impl Firewall {
         proxy_ingress: &infraternal_mesh::proxy_ports::MeshProxyIngress,
         confirmed: bool,
     ) -> io::Result<()> {
+        self.apply_proxy_ingress_with_aliases(config, proxy_ingress, confirmed, &[])
+    }
+
+    /// Refreshes proxy policy without dropping guards for addresses still serving DNS.
+    pub(crate) fn apply_proxy_ingress_with_aliases(
+        &mut self,
+        config: &Config,
+        proxy_ingress: &infraternal_mesh::proxy_ports::MeshProxyIngress,
+        confirmed: bool,
+        aliases: &[crate::policy::model::Addresses],
+    ) -> io::Result<()> {
         if self.guard_only() {
-            self.install(config, &[], false, config, proxy_ingress)?;
+            self.install(config, aliases, false, config, proxy_ingress)?;
             self.proxy_ingress = proxy_ingress.clone();
             self.accepted = Some(config.clone());
             if confirmed {
@@ -414,7 +425,7 @@ impl Firewall {
             return Ok(());
         }
         if self.proxy_ingress != *proxy_ingress || self.accepted.as_ref() != Some(config) {
-            self.install(config, &[], false, config, proxy_ingress)?;
+            self.install(config, aliases, false, config, proxy_ingress)?;
         }
         let previous = std::mem::replace(&mut self.proxy_ingress, proxy_ingress.clone());
         let reference = self.proxy_config.clone().or_else(|| self.accepted.clone());
@@ -430,10 +441,19 @@ impl Firewall {
         }
         Ok(())
     }
-    // The node persists public intent between installation and irreversible retirement.
+    /// Installs new grants before the node persists them and retires revoked connections.
     pub(crate) fn install_pending(&mut self, config: &Config) -> io::Result<()> {
+        self.install_pending_with_aliases(config, &[])
+    }
+
+    /// Installs new grants while the old DNS address still needs the delivery and spoofing guards.
+    pub(crate) fn install_pending_with_aliases(
+        &mut self,
+        config: &Config,
+        aliases: &[crate::policy::model::Addresses],
+    ) -> io::Result<()> {
         let proxy_ingress = self.proxy_ingress.clone();
-        self.install(config, &[], false, config, &proxy_ingress)
+        self.install(config, aliases, false, config, &proxy_ingress)
     }
     /// Retire revoked conntrack entries after the full policy snapshot has committed.
     pub(crate) fn complete(&mut self, config: &Config) -> io::Result<()> {
@@ -927,7 +947,7 @@ fn publish_host_listener(udp_port: Option<u16>) -> io::Result<()> {
 ///
 /// A refused batch reports the tool, its path and the tool's own stderr, so a
 /// rejected rule names its cause instead of a bare permission error.
-fn run(program: &Path, args: &[&str], script: &str) -> io::Result<()> {
+pub(crate) fn run(program: &Path, args: &[&str], script: &str) -> io::Result<()> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -1005,6 +1025,10 @@ fn render_with_aliases(
         " set proxy_ingress_ports {{ type inet_service;{proxy_ingress_ports} }}"
     );
     for (direction, inbound) in [("incoming", true), ("outgoing", false)] {
+        #[cfg(feature = "relay")]
+        if !fence {
+            render_link_check_peers(&mut script, config, direction, inbound);
+        }
         for (family, ipv6) in [("ipv4_addr", false), ("ipv6_addr", true)] {
             let suffix = if ipv6 { "6" } else { "4" };
             for protocol in [None, Some(Protocol::Tcp), Some(Protocol::Udp)] {
@@ -1074,6 +1098,10 @@ fn render_with_aliases(
             }
         }
         let _ = writeln!(script, " chain {direction} {{");
+        #[cfg(feature = "relay")]
+        if !fence {
+            render_link_check(&mut script, config.addresses.ipv4, direction, inbound);
+        }
         // Exact retirement removes both kernel tuple directions. Loose TCP
         // tracking can nevertheless classify a continuation as a fresh flow.
         // Only an initiating SYN may create replacement TCP state [164,242].
@@ -1114,7 +1142,7 @@ fn render_with_aliases(
                 }
             }
         }
-        // ICMP errors are RELATED; unsolicited ICMP and all other protocols obey All or deny.
+        // Related errors follow their flow. Other ICMP obeys the ordinary application grant.
         let _ = writeln!(script, "  drop\n }}");
     }
     render_connection_checks(&mut script, connections);
@@ -1170,6 +1198,63 @@ fn render_with_aliases(
         " chain ingress {{ type filter hook prerouting priority -310; policy accept; {delivery} }}\n}}"
     );
     script
+}
+
+/// Scope the exception to the authorised peer and echo types ordinary policy would refuse.
+#[cfg(feature = "relay")]
+fn render_link_check_peers(script: &mut String, config: &Config, direction: &str, inbound: bool) {
+    use infraternal_mesh_node::link_check::{Kind, needs_exception};
+
+    let peers = config
+        .peers
+        .values()
+        .filter(|peer| peer.has_network_access())
+        .flat_map(|peer| {
+            [(Kind::Request, "echo-request"), (Kind::Reply, "echo-reply")]
+                .into_iter()
+                .filter(move |(kind, _)| {
+                    needs_exception(inbound, *kind, &peer.inbound, &peer.outbound)
+                })
+                .map(move |(_, name)| format!("{} . {name}", peer.peer.addresses.ipv4))
+        })
+        .collect::<Vec<_>>();
+    let elements = if peers.is_empty() {
+        String::new()
+    } else {
+        format!(" elements = {{ {} }};", peers.join(", "))
+    };
+    let _ = writeln!(
+        script,
+        " set link_check_{direction}_peers {{ type ipv4_addr . icmp_type;{elements} }}"
+    );
+}
+
+/// Permit only the bounded host-to-host D235 echo, ahead of application conntrack checks.
+/// The meter has no expiry timer. Only installed peer addresses and two types can add keys.
+#[cfg(feature = "relay")]
+fn render_link_check(
+    script: &mut String,
+    local: std::net::Ipv4Addr,
+    direction: &str,
+    inbound: bool,
+) {
+    use infraternal_mesh_node::link_check::{IDENTIFIER, MAGIC, PACKET_LEN, RATE};
+
+    let (peer, local_field) = if inbound {
+        ("saddr", "daddr")
+    } else {
+        ("daddr", "saddr")
+    };
+    let shape = format!(
+        "ip {local_field} {local} ip {peer} . icmp type @link_check_{direction}_peers ip hdrlength 5 ip length {PACKET_LEN} \
+         ip frag-off & 0x3fff == 0 icmp type {{ echo-request, echo-reply }} icmp code 0 \
+         icmp id {IDENTIFIER} icmp sequence 0 @th,64,32 {:#010x}",
+        u32::from_be_bytes(MAGIC),
+    );
+    let _ = writeln!(
+        script,
+        "  {shape} meter link_check_{direction} size 8192 {{ ip {peer} . icmp type limit rate {RATE}/second burst 1 packets }} accept\n  {shape} drop"
+    );
 }
 
 /// Rules that drop packets for this node's own mesh addresses unless they came in on the mesh
@@ -1940,16 +2025,20 @@ mod tests {
             );
         }
     }
+    /// App grants change set elements and the D235 checks add a fixed rule pair per direction.
     #[test]
     fn rule_count_is_independent_of_membership_and_policy_data_is_in_sets() {
         let mut config = config();
         let rules = render(&config, false);
+        let link_check_directions = if cfg!(feature = "relay") { 2 } else { 0 };
+        let accept_rules = 46 + link_check_directions;
+        let drop_rules = 14 + link_check_directions;
         assert_eq!(
             rules.matches(" accept").count(),
-            46,
-            "the fixed rule set includes proxy listener accepts for IPv4 and IPv6"
+            accept_rules,
+            "the fixed accepts cover both proxy families and both link-check directions"
         );
-        assert_eq!(rules.matches(" drop").count(), 14);
+        assert_eq!(rules.matches(" drop").count(), drop_rules);
         assert_eq!(
             rules
                 .matches("ct state new tcp flags & (fin | syn | rst | ack) != syn drop")
@@ -1964,6 +2053,8 @@ mod tests {
             },
         ]));
         let rules = render(&config, true);
+        assert_eq!(rules.matches(" accept").count(), accept_rules);
+        assert_eq!(rules.matches(" drop").count(), drop_rules);
         assert!(rules.contains("10.254.0.2 . 5432"));
         assert!(rules.starts_with("delete table inet infraternal_mesh\n"));
     }

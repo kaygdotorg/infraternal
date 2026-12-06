@@ -251,6 +251,9 @@ enum WorkerCommand {
         reply: sync::SyncSender<io::Result<()>>,
     },
     Counters(sync::SyncSender<io::Result<CounterMap>>),
+    /// Read a peer's authenticated receive address instead of its configured send address.
+    #[cfg(feature = "relay")]
+    ConfirmedEndpoint(PublicKey, sync::SyncSender<Option<SocketAddr>>),
     /// Return installed identities outside the next snapshot, including rotation aliases.
     RetiredPeerKeys {
         /// All identities the next snapshot still knows, whether admitted or denied.
@@ -612,6 +615,16 @@ impl Engine {
             .send(WorkerCommand::Counters(reply))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         result.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
+    }
+
+    /// Return the authenticated receive source for the peer's stable route key.
+    #[cfg(feature = "relay")]
+    pub(crate) fn confirmed_endpoint(&self, key: PublicKey) -> Option<SocketAddr> {
+        let (reply, result) = sync::sync_channel(1);
+        self.commands
+            .send(WorkerCommand::ConfirmedEndpoint(key, reply))
+            .ok()?;
+        result.recv().ok().flatten()
     }
 
     /// Return only installed identities absent from the next snapshot.
@@ -1064,6 +1077,10 @@ async fn run_worker(
                 }
                 Some(WorkerCommand::Counters(reply)) => {
                     let _ = reply.send(state.counters().await);
+                }
+                #[cfg(feature = "relay")]
+                Some(WorkerCommand::ConfirmedEndpoint(key, reply)) => {
+                    let _ = reply.send(state.live_peer_endpoint_snapshot().await.get(&key).copied().flatten());
                 }
                 #[cfg(feature = "relay")]
                 Some(WorkerCommand::PrepareHandshake { key, endpoint, reply }) => {
@@ -4168,12 +4185,17 @@ mod tests {
             .await;
         let _ = held_handshake_response(&direct, &mut peer).await;
         let (first_reply, initiator) = held_handshake_response(&direct, &mut peer).await;
+        let first_attempt = tokio::time::Instant::now();
         let _ = tokio::time::timeout(
             Duration::from_millis(3500),
             held_handshake_response(&direct, &mut peer),
         )
         .await
         .expect("second proof attempt must fire within 3.5 s (ATTEMPT = 2 s)");
+        assert!(
+            first_attempt.elapsed() >= Duration::from_millis(1500),
+            "a queued initiation does not exercise the retry timer"
+        );
         direct
             .send_to(&first_reply, initiator)
             .await
@@ -4185,11 +4207,12 @@ mod tests {
                 .expect("proof channel stays open")
         );
 
-        // Variant 4: `apply` re-addressing a peer drops its running proof after the device write.
+        // Re-addressing a peer cancels the proof. Its late reply must leave the new address set.
         let (answered, proof) = tokio::sync::oneshot::channel();
         state
             .prove_direct(peer_key, direct_addr, None, answered)
             .await;
+        let (stale_reply, initiator) = held_handshake_response(&direct, &mut peer).await;
         let mut next = config.clone();
         next.version = 2;
         next.peers
@@ -4208,6 +4231,21 @@ mod tests {
                 .is_err()
         );
         assert!(state.proofs.is_empty());
+        direct
+            .send_to(&stale_reply, initiator)
+            .await
+            .expect("deliver the obsolete proof reply");
+        // The apply starts a new initiation. This round trip lets the receive worker consume
+        // the stale packet and confirms the new endpoint still carries the handshake.
+        let (current_reply, initiator) = held_handshake_response(&newer, &mut peer).await;
+        newer
+            .send_to(&current_reply, initiator)
+            .await
+            .expect("reply through the new endpoint");
+        assert_eq!(
+            state.counters().await.expect("live counters")[&peer_key].endpoint,
+            Some(newer_addr)
+        );
 
         // Variant 6: `engine_stopped` and `stop` clear running proofs.
         let (answered, proof) = tokio::sync::oneshot::channel();

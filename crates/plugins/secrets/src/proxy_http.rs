@@ -4,22 +4,22 @@
 //! bytes reach the caller.
 
 use super::{
-    proxy_policy::Destination,
+    proxy_policy::{Destination, PrivateOrigin, REQUEST_METHODS},
     proxy_reply::Reply,
     proxy_vault::{Injection, StoredKey},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::{Request, header};
+use hyper::{Method, Request, Uri, header, http::uri::Authority};
 use hyper_util::rt::TokioIo;
 use rustls::{
     RootCertStore,
-    pki_types::{CertificateDer, ServerName},
+    pki_types::{CertificateDer, DnsName, ServerName},
 };
 use std::{
-    io,
-    net::IpAddr,
+    io::{self, Write as _},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs as _},
     pin::Pin,
     task::{Context, Poll, ready},
     time::Duration,
@@ -30,40 +30,169 @@ use tokio::{
     sync::watch,
 };
 use tokio_rustls::TlsConnector;
-use url::{Position, Url};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Bound DNS, connect, TLS and delivery together so a service cannot keep a request open.
 const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Parsed HTTPS request that still needs authorization from the key policy.
+/// Checked HTTPS target. Its path and Host header share one wiping allocation.
 pub struct HttpsEndpoint {
-    /// Requested method and URL, checked before any key is opened.
-    pub(crate) destination: Destination,
-    /// Parsed canonical URL. The caller never controls connection settings.
-    url: Url,
+    /// Parsed authority for the audit, vault policy, DNS and TLS.
+    authority: Authority,
+    /// The request line uses this slice at the TLS writer.
+    path: Bytes,
+    /// Wire authority omits the default port, even when the caller wrote it.
+    host_header: Bytes,
+    /// Port used for both authorization and connection.
+    port: u16,
+    /// A known static method, copied from the allowlist.
+    method: Method,
 }
 
 impl HttpsEndpoint {
-    /// Accept an exact HTTPS URL and method, with no query, user info or fragment.
+    /// Accept a canonical HTTPS URL with an explicit path and no query,
+    /// fragment or user info. Validate bytes while their wiping owner is live.
     #[must_use]
-    pub fn new(destination: Destination) -> Option<Self> {
-        let url = destination.https_url()?;
-        Some(Self { destination, url })
+    pub fn new(destination: &Destination<'_>) -> Option<Self> {
+        const SCHEME: &str = "https://";
+        if destination.url.len() > 2048 {
+            return None;
+        }
+        let method = REQUEST_METHODS
+            .iter()
+            .find(|method| method.as_str() == destination.method.as_ref())?
+            .clone();
+        let bytes = Bytes::from_owner(TargetBytes(destination.url.as_bytes().to_vec()));
+        let authority = Uri::from_maybe_shared(bytes.clone())
+            .ok()?
+            .into_parts()
+            .authority?;
+        let host = authority.host();
+        let path_start = SCHEME.len() + authority.as_str().len();
+        if !bytes.starts_with(SCHEME.as_bytes()) || !canonical_host(host) {
+            return None;
+        }
+        let path = bytes.get(path_start..)?;
+        if !canonical_path(path) {
+            return None;
+        }
+        let port = match authority.as_str().strip_prefix(host)? {
+            "" => 443,
+            suffix => {
+                let digits = suffix.strip_prefix(':')?;
+                if !matches!(digits.as_bytes(), [b'1'..=b'9', ..])
+                    || !digits.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return None;
+                }
+                digits.parse::<u16>().ok()?
+            }
+        };
+        let host_end = if port == 443 {
+            SCHEME.len() + host.len()
+        } else {
+            path_start
+        };
+        Some(Self {
+            authority,
+            path: bytes.slice(path_start..),
+            host_header: bytes.slice(SCHEME.len()..host_end),
+            port,
+            method,
+        })
     }
 
-    /// The approved origin includes the port even when the URL omits it.
-    pub(crate) fn origin(&self) -> Option<String> {
-        super::proxy_policy::https_origin(&self.url)
+    /// The audit and vault use only the host and effective port, without the path.
+    pub(crate) fn origin(&self) -> PrivateOrigin {
+        PrivateOrigin::https(self.authority.host(), self.port)
     }
 
-    /// The parsed hostname compared with the vault's policy.
-    pub(crate) fn host(&self) -> &str {
-        self.url
-            .host_str()
-            .unwrap_or_default()
-            .trim_matches(['[', ']'])
+    /// DNS and TLS use the checked hostname without IPv6 brackets.
+    fn host(&self) -> &str {
+        self.authority.host().trim_matches(['[', ']'])
     }
+}
+
+/// Receive-target slices erase their backing bytes after the last one drops.
+struct TargetBytes(Vec<u8>);
+
+impl AsRef<[u8]> for TargetBytes {
+    /// Expose the initialized target bytes to shared slices.
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for TargetBytes {
+    /// Inspect in-place erasure in tests before releasing the allocation.
+    fn drop(&mut self) {
+        self.0.as_mut_slice().zeroize();
+        #[cfg(test)]
+        TARGET_ERASED.with(|probe| {
+            if probe.get().is_some() {
+                probe.set(Some(self.0.iter().all(|&byte| byte == 0)));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only observation of target storage while it is still owned.
+    static TARGET_ERASED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Accept the canonical spelling of IP literals and lowercase DNS names.
+/// A numeric final label must parse as IPv4, since URL parsers treat it as IP.
+fn canonical_host(host: &str) -> bool {
+    if host.len() > 253 || host.contains('@') {
+        return false;
+    }
+    if let Some(ip) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        let Ok(ip) = ip.parse::<Ipv6Addr>() else {
+            return false;
+        };
+        let mut scratch = Zeroizing::new([0_u8; 41]);
+        let mut remaining = scratch.as_mut_slice();
+        // Host's formatter supplies the canonical URL spelling, including brackets.
+        return write!(remaining, "{}", url::Host::<&str>::Ipv6(ip)).is_ok()
+            && host.len() == 41 - remaining.len()
+            && host.as_bytes() == &scratch[..host.len()];
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let last = host
+        .trim_end_matches('.')
+        .rsplit('.')
+        .next()
+        .unwrap_or_default();
+    DnsName::try_from(host).is_ok()
+        && !host.bytes().any(|byte| byte.is_ascii_uppercase())
+        && !last.bytes().all(|byte| byte.is_ascii_digit())
+        && !last
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// Reject path spellings that an HTTPS URL parser would normalize.
+fn canonical_path(path: &[u8]) -> bool {
+    path.starts_with(b"/")
+        && path.iter().all(|&byte| {
+            matches!(byte, b'!'..=b'~')
+                && !matches!(
+                    byte,
+                    b'"' | b'#' | b'<' | b'>' | b'?' | b'\\' | b'`' | b'{' | b'}'
+                )
+        })
+        && !path.split(|&byte| byte == b'/').any(|segment| {
+            [b".".as_slice(), b"..", b"%2e", b".%2e", b"%2e.", b"%2e%2e"]
+                .iter()
+                .any(|dot| segment.eq_ignore_ascii_case(dot))
+        })
 }
 
 /// Small, non-secret result of the HTTPS request.
@@ -109,28 +238,41 @@ impl Client {
         body: Bytes,
         revocation: watch::Receiver<bool>,
     ) -> Reply {
-        tokio::time::timeout(
-            OUTBOUND_TIMEOUT,
-            self.exchange(endpoint, key, body, revocation),
-        )
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| Reply::fixed(Outcome::UpstreamFailure))
+        match self.prepare(endpoint, revocation).await {
+            Some(connection) => connection.send(endpoint, key, body).await,
+            None => Reply::fixed(Outcome::UpstreamFailure),
+        }
     }
 
-    /// The request credential reaches the wire only after TLS has verified the authorized host.
-    async fn exchange(
+    /// Resolve, dial, and authenticate the reviewed host with no HTTP request to send.
+    pub(crate) async fn prepare(
         &self,
         endpoint: &HttpsEndpoint,
-        key: StoredKey,
-        body: Bytes,
         revocation: watch::Receiver<bool>,
-    ) -> Option<Reply> {
-        let host = endpoint.host();
-        let port = endpoint.url.port_or_known_default()?;
-        let name = ServerName::try_from(host.to_owned()).ok()?;
-        let addresses = tokio::net::lookup_host((host, port)).await.ok()?;
+    ) -> Option<PreparedConnection> {
+        let deadline = tokio::time::Instant::now() + OUTBOUND_TIMEOUT;
+        let stream = tokio::time::timeout_at(deadline, self.connect(endpoint, revocation))
+            .await
+            .ok()??;
+        Some(PreparedConnection { stream, deadline })
+    }
+
+    /// Authenticate TLS and bind transport writes to the grant's live revocation flag.
+    async fn connect(
+        &self,
+        endpoint: &HttpsEndpoint,
+        revocation: watch::Receiver<bool>,
+    ) -> Option<UpstreamTls> {
+        let port = endpoint.port;
+        // Move a sharing authority into the blocking resolver. Tokio's &str
+        // lookup adapter would duplicate the hostname into an ordinary String.
+        let authority = endpoint.authority.clone();
+        let addresses = tokio::task::spawn_blocking(move || {
+            (authority.host().trim_matches(['[', ']']), port).to_socket_addrs()
+        })
+        .await
+        .ok()?
+        .ok()?;
         let mut checked = Vec::new();
         for address in addresses {
             if !unicast_endpoint(address.ip()) || checked.len() == 32 {
@@ -139,24 +281,61 @@ impl Client {
             checked.push(address);
         }
         let socket = TcpStream::connect(checked.as_slice()).await.ok()?;
-        let stream = self
-            .tls
-            .connect(name, UpstreamSocket { socket, revocation })
+        let name = ServerName::try_from(endpoint.host()).ok()?.to_owned();
+        self.tls
+            .connect_with(name, UpstreamSocket { socket, revocation }, |connection| {
+                connection.enable_receive_buffer_wiping();
+            })
             .await
-            .ok()?;
+            .ok()
+    }
+}
+
+/// A verified TLS stream whose writes remain bound to the active grant.
+type UpstreamTls = tokio_rustls::client::TlsStream<UpstreamSocket<TcpStream>>;
+
+/// A TLS connection ready to receive an admitted request. It owns no HTTP bytes or key.
+pub(crate) struct PreparedConnection {
+    /// Keep the authenticated peer and revocation guard from preparation.
+    stream: UpstreamTls,
+    /// Keep one time budget across connection setup and application delivery.
+    deadline: tokio::time::Instant,
+}
+
+impl PreparedConnection {
+    /// Send exactly one authorized HTTP request on the prepared transport.
+    pub(crate) async fn send(self, endpoint: &HttpsEndpoint, key: StoredKey, body: Bytes) -> Reply {
+        tokio::time::timeout_at(
+            self.deadline,
+            Self::exchange(self.stream, endpoint, key, body),
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Reply::fixed(Outcome::UpstreamFailure))
+    }
+
+    /// Inject the credential at the TLS writer once the caller supplies its admitted key.
+    async fn exchange(
+        stream: UpstreamTls,
+        endpoint: &HttpsEndpoint,
+        key: StoredKey,
+        body: Bytes,
+    ) -> Option<Reply> {
         let hybrid = stream
             .get_ref()
             .1
             .negotiated_key_exchange_group()
             .is_some_and(|group| group.name() == rustls::NamedGroup::X25519MLKEM768);
         let header = authorization_header(&key)?;
-        let transport = SensitiveHeaderIo::new(stream, header);
+        let transport = SensitiveHeaderIo::new(stream, header).with_target(endpoint);
         let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
-            .writev(false)
+            .writev(true)
+            .wipe_read_buffers(true)
             .handshake(TokioIo::new(transport))
             .await
             .ok()?;
-        let request = request(&endpoint.url, &endpoint.destination.method, body)?;
+        let request = request(endpoint, body)?;
         let receive = async {
             let response = sender.send_request(request).await.ok()?;
             let mut reply = Reply::from_upstream(response, &key).await;
@@ -257,15 +436,18 @@ fn unicast_endpoint(ip: IpAddr) -> bool {
     }
 }
 
-/// Inject one checked header at the TLS writer, outside Hyper's request buffer.
+/// Insert the checked credential and optional path at the TLS writer.
+/// The wiping head owns them outside Hyper's regular write buffer.
 ///
-/// Use this with Hyper's HTTP/1 client and `writev(false)`. The client presents
-/// the complete HTTP head before its body. A different framing fails closed.
+/// Use this with Hyper's HTTP/1 client and `writev(true)`. The client queues
+/// its complete HTTP head ahead of the body buffers. A split head fails closed.
 pub struct SensitiveHeaderIo<S> {
     /// Only an already authenticated connection should carry this writer.
     socket: S,
     /// Moved out exactly once when the complete request head arrives.
     header: Option<(header::HeaderName, header::HeaderValue)>,
+    /// Keep the received path and host away from Hyper's ordinary write buffer.
+    target: Option<(Bytes, Bytes)>,
     /// The serialized head is wiped on completion, error or cancellation.
     pending: Option<Zeroizing<Vec<u8>>>,
     /// Bytes already accepted by the TLS writer.
@@ -279,9 +461,16 @@ impl<S: Unpin> SensitiveHeaderIo<S> {
         Self {
             socket,
             header: Some(header),
+            target: None,
             pending: None,
             written: 0,
         }
+    }
+
+    /// Send the validated path and host at the same wiping boundary as the key.
+    fn with_target(mut self, endpoint: &HttpsEndpoint) -> Self {
+        self.target = Some((endpoint.path.clone(), endpoint.host_header.clone()));
+        self
     }
 }
 
@@ -319,11 +508,36 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SensitiveHeaderIo<S> {
                 .filter(|end| *end < 8192)
                 .ok_or(io::ErrorKind::InvalidData)?
                 + 2;
+            let start = if self.target.is_some() {
+                Some(
+                    memchr::memchr(b' ', &buf[..end])
+                        .map(|space| space + 1)
+                        .filter(|start| buf[*start..end].starts_with(b"/ HTTP/1.1\r\n"))
+                        .ok_or(io::ErrorKind::InvalidData)?,
+                )
+            } else {
+                None
+            };
             let (name, value) = self.header.take().ok_or(io::ErrorKind::InvalidData)?;
+            let target = self.target.take();
             let mut head = Zeroizing::new(Vec::with_capacity(
-                end + name.as_str().len() + value.len() + 6,
+                end + name.as_str().len()
+                    + value.len()
+                    + 6
+                    + target
+                        .as_ref()
+                        .map_or(0, |(path, host)| path.len() + host.len() + 8),
             ));
-            head.extend_from_slice(&buf[..end]);
+            if let (Some(start), Some((path, host))) = (start, target) {
+                head.extend_from_slice(&buf[..start]);
+                head.extend_from_slice(&path);
+                head.extend_from_slice(&buf[start + 1..end]);
+                head.extend_from_slice(b"host: ");
+                head.extend_from_slice(&host);
+                head.extend_from_slice(b"\r\n");
+            } else {
+                head.extend_from_slice(&buf[..end]);
+            }
             head.extend_from_slice(name.as_str().as_bytes());
             head.extend_from_slice(b": ");
             head.extend_from_slice(value.as_bytes());
@@ -332,6 +546,25 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SensitiveHeaderIo<S> {
             return Poll::Ready(Ok(end + 2));
         }
         Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    /// Replace the leading HTTP head and pass all body slices through without copying.
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.poll_head(cx))?;
+        if self.header.is_some() {
+            let head = buffers.iter().find(|buffer| !buffer.is_empty());
+            return self.poll_write(cx, head.map_or(&[], |head| &head[..]));
+        }
+        Pin::new(&mut self.socket).poll_write_vectored(cx, buffers)
+    }
+
+    /// Let Hyper queue the head and body as separate buffers.
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     /// Flush a completed Hyper head even when there is no request body.
@@ -358,15 +591,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for SensitiveHeaderIo<S> {
     }
 }
 
-/// Use the parsed HTTPS origin and path instead of copying any inbound header or URI.
-fn request(url: &Url, method: &str, body: Bytes) -> Option<Request<Full<Bytes>>> {
+/// Give Hyper a static path. The wiping TLS writer inserts the validated path.
+fn request(endpoint: &HttpsEndpoint, body: Bytes) -> Option<Request<Full<Bytes>>> {
     Request::builder()
-        .method(method)
-        .uri(url.path())
-        .header(
-            header::HOST,
-            &url[Position::BeforeHost..Position::AfterPort],
-        )
+        .method(endpoint.method.clone())
+        .uri("/")
         .header(header::ACCEPT_ENCODING, "identity")
         .body(Full::new(body))
         .ok()
