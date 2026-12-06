@@ -62,6 +62,8 @@ declare global {
       seedPrompt: () => Promise<void>;
       writeText: (text: string) => Promise<void>;
       setPredictiveEcho: (enabled: boolean) => void;
+      /** Flips the account's Ligatures switch for the page, as the Settings row does (J1854). */
+      setLigatures: (enabled: boolean) => void;
       baselineScreenText: (bytes: number[]) => Promise<string>;
       predictiveEcho: () => import("./predictive-echo").PredictiveEchoState | undefined;
       themeHistoryColors: () => { rows: number; indexed: number[]; truecolor: number[] };

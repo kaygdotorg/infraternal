@@ -60,6 +60,10 @@ test("a look out of the server's bounds makes the document unreadable, field by 
   expect(bad((l) => { l.windowSizes!.phone = "tablet" as NonNullable<DocLook["windowSizes"]>["phone"]; })).toBeUndefined();
   expect(bad((l) => { l.windowSizes!.desktop = "compact" as NonNullable<DocLook["windowSizes"]>["desktop"]; })).toBeUndefined();
   expect(bad((l) => { l.extendedInfo = "yes" as unknown as boolean; })).toBeUndefined();
+  expect(bad((l) => { l.ligatures = "yes" as unknown as boolean; })).toBeUndefined();
+  // J1854: the switch is optional, so an account that never touched it stays valid, and an off switch survives a round trip.
+  expect(parseLook({ ...look(), ligatures: false })).toEqual({ ...look(), ligatures: false });
+  expect(parseLook(look())?.ligatures).toBeUndefined();
   const sansUiFont: DocLook = { ...look(), uiFont: "sans" };
   expect(parseLook(sansUiFont)).toEqual(sansUiFont);
   expect(parseLook({ ...look(), uiFont: "mono" })).toEqual({ ...look(), uiFont: "mono" });

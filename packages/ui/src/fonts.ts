@@ -72,6 +72,12 @@ export interface MonoFont {
    * exact on every platform, at the cost of more draw calls (measured in the metrics spec).
    */
   placeGlyphs?: boolean;
+  /**
+   * True when the shipped subset forms coding ligatures (`->` `=>` `!=` `===`) from its `calt` or `liga` lookups. Measured per font by
+   * `apps/tracer/test/font-ligatures.spec.ts`, which fails when this flag and the font disagree. A font with the flag shows them while
+   * the account's Ligatures switch is on (it is, by default), and the font picker says so in the row's note.
+   */
+  ligatures?: boolean;
 }
 
 /** The two faces (upright and italic) of a variable-weight family whose files live in `fonts/<id>/`. */
@@ -99,9 +105,9 @@ const uprightOnly = (id: string): FontFaceSource[] => [{ file: `${id}/roman.lati
  * One of the D329 families from its faces: the body weight is its terminal weight too unless `terminal` says otherwise, bold is 700, and a family with a
  * 700 static face (regular and bold only, `staticPair` or `staticFaces`) snaps its weights to those two.
  */
-const added = (id: string, label: string, body: number, faces: FontFaceSource[], extra: { hint?: string; terminal?: number; placeGlyphs?: boolean } = {}): MonoFont => ({
+const added = (id: string, label: string, body: number, faces: FontFaceSource[], extra: { hint?: string; terminal?: number; placeGlyphs?: boolean; ligatures?: boolean } = {}): MonoFont => ({
   id, label, family: label, hint: extra.hint ?? "", bodyWeight: body, terminalWeight: extra.terminal ?? body, boldWeight: 700, range: [400, 700],
-  ...(faces.some((f) => f.weight === "700") ? { discrete: [400, 700] as const } : {}), ...(extra.placeGlyphs ? { placeGlyphs: true } : {}), faces,
+  ...(faces.some((f) => f.weight === "700") ? { discrete: [400, 700] as const } : {}), ...(extra.placeGlyphs ? { placeGlyphs: true } : {}), ...(extra.ligatures ? { ligatures: true } : {}), faces,
 });
 
 /**
@@ -115,24 +121,24 @@ const added = (id: string, label: string, body: number, faces: FontFaceSource[],
  * capped at 550 so label and title weights keep room below its heaviest face.
  */
 export const FONTS: readonly MonoFont[] = [
-  { id: "maple-mono-nf", label: "Maple Mono NF", family: "Maple Mono NF", hint: "default",
+  { id: "maple-mono-nf", ligatures: true, label: "Maple Mono NF", family: "Maple Mono NF", hint: "default",
     bodyWeight: 500, terminalWeight: 500, boldWeight: 700, range: [400, 700], declared: true,
     metricFallback: "Maple Mono NF Fallback", faces: variable("maple-mono-nf") },
   { id: "geist-mono", label: "Geist Mono", family: "Geist Mono", hint: "",
     bodyWeight: 450, terminalWeight: 450, boldWeight: 700, range: [400, 700], faces: variable("geist-mono") },
-  { id: "jetbrains-mono", label: "JetBrains Mono", family: "JetBrains Mono", hint: "",
+  { id: "jetbrains-mono", ligatures: true, label: "JetBrains Mono", family: "JetBrains Mono", hint: "",
     bodyWeight: 450, terminalWeight: 450, boldWeight: 700, range: [400, 700], faces: variable("jetbrains-mono") },
   { id: "commit-mono", label: "Commit Mono", family: "Commit Mono", hint: "",
     bodyWeight: 400, terminalWeight: 400, boldWeight: 700, range: [400, 700], discrete: [400, 700], faces: staticPair("commit-mono") },
   // Terminal weight 500, not 450: at 450 Chrome measures the advance as 8 px against a true 8.68, so
   // the cell would be narrower than the glyphs; at 500 it measures 9.
-  { id: "monaspace-neon", label: "Monaspace Neon", family: "Monaspace Neon", hint: "",
+  { id: "monaspace-neon", ligatures: true, label: "Monaspace Neon", family: "Monaspace Neon", hint: "",
     bodyWeight: 450, terminalWeight: 500, boldWeight: 700, range: [400, 700], placeGlyphs: true, faces: variable("monaspace-neon") },
   { id: "ibm-plex-mono", label: "IBM Plex Mono", family: "IBM Plex Mono", hint: "",
     bodyWeight: 450, terminalWeight: 450, boldWeight: 700, range: [400, 700], faces: variable("ibm-plex-mono") },
-  { id: "cascadia-code", label: "Cascadia Code", family: "Cascadia Code", hint: "",
+  { id: "cascadia-code", ligatures: true, label: "Cascadia Code", family: "Cascadia Code", hint: "",
     bodyWeight: 400, terminalWeight: 400, boldWeight: 700, range: [400, 700], faces: variable("cascadia-code") },
-  { id: "fira-code", label: "Fira Code", family: "Fira Code", hint: "",
+  { id: "fira-code", ligatures: true, label: "Fira Code", family: "Fira Code", hint: "",
     bodyWeight: 450, terminalWeight: 450, boldWeight: 700, range: [400, 700],
     // Upstream has no italic design; the browser slants the upright face.
     faces: [{ file: "fira-code/roman.latin.woff2", style: "normal", weight: "400 700" }] },
@@ -140,31 +146,39 @@ export const FONTS: readonly MonoFont[] = [
     bodyWeight: 550, terminalWeight: 550, boldWeight: 700, range: [400, 700], faces: variable("source-code-pro") },
   // D329 (#323): fourteen more families, all fetched only when previewed or picked (never on the first load). Their weights are the common
   // defaults, not ink measurements: variable families at 450 like most of the list, static families at their regular (400) with bold at 700.
-  added("iosevka", "Iosevka", 400, staticPair("iosevka")),
-  added("victor-mono", "Victor Mono", 400, staticPair("victor-mono")),
+  added("iosevka", "Iosevka", 400, staticPair("iosevka"), { ligatures: true }),
+  added("victor-mono", "Victor Mono", 400, staticPair("victor-mono"), { ligatures: true }),
   // Departure Mono has one weight (regular); it is shipped as upstream made it, not subset (THIRD_PARTY_NOTICES.md).
   added("departure-mono", "Departure Mono", 400, staticFaces("departure-mono", ["roman-400"])),
   // OpenMono ships regular (400) and bold (700) static faces.
-  added("openmono", "OpenMono", 400, staticPair("openmono")),
+  added("openmono", "OpenMono", 400, staticPair("openmono"), { ligatures: true }),
   // Recursive Mono's true advance is 0.6 em (8.4 px at the default size) while Chrome measures 8 px, so with one draw call per run its lines
   // drift 0.4 px per glyph past their cells (36 px of ink beyond the cursor after 86 cells, font-metrics spec). One glyph per call is exact (`placeGlyphs`).
   added("recursive-mono", "Recursive Mono", 400, variable("recursive-mono"), { placeGlyphs: true }),
-  added("martian-mono", "Martian Mono", 400, uprightOnly("martian-mono"), { hint: "wide" }),
+  added("martian-mono", "Martian Mono", 400, uprightOnly("martian-mono"), { hint: "wide", ligatures: true }),
   added("intel-one-mono", "Intel One Mono", 400, staticPair("intel-one-mono")),
-  added("fantasque-sans-mono", "Fantasque Sans Mono", 400, staticPair("fantasque-sans-mono")),
+  added("fantasque-sans-mono", "Fantasque Sans Mono", 400, staticPair("fantasque-sans-mono"), { ligatures: true }),
   added("hack", "Hack", 400, staticPair("hack")),
   added("inconsolata", "Inconsolata", 500, uprightOnly("inconsolata")),
-  added("0xproto", "0xProto", 400, staticFaces("0xproto", ["roman-400", "roman-700", "italic-400"])),
-  added("lilex", "Lilex", 450, variable("lilex")),
-  // Paper Mono (#691): one upright variable face, no italic design upstream (the browser slants it). Its ligature set (ss01) is not shipped, so nothing in the UI changes.
+  added("0xproto", "0xProto", 400, staticFaces("0xproto", ["roman-400", "roman-700", "italic-400"]), { ligatures: true }),
+  added("lilex", "Lilex", 450, variable("lilex"), { ligatures: true }),
+  // Paper Mono (#691): one upright variable face, no italic design upstream (the browser slants it). Its ligature set lives in ss01, which the subset moves into calt (subset.py), so the Ligatures switch covers it.
   // Its advance is 0.606 em (8.48 px at 14 px) while Chrome measures a 9 px cell, so one draw call per run drifts off the cell grid (86-cell line spec): each glyph is therefore placed on its own cell (`placeGlyphs`).
-  added("paper-mono", "Paper Mono", 400, uprightOnly("paper-mono"), { placeGlyphs: true }),
+  added("paper-mono", "Paper Mono", 400, uprightOnly("paper-mono"), { placeGlyphs: true, ligatures: true }),
   // The other four Monaspace faces share Neon's metrics, so they take its terminal weight and per-glyph placement (see `placeGlyphs`).
-  ...["argon", "xenon", "radon", "krypton"].map((name) => added(`monaspace-${name}`, `Monaspace ${name[0]!.toUpperCase()}${name.slice(1)}`, 450, variable(`monaspace-${name}`), { terminal: 500, placeGlyphs: true })),
+  ...["argon", "xenon", "radon", "krypton"].map((name) => added(`monaspace-${name}`, `Monaspace ${name[0]!.toUpperCase()}${name.slice(1)}`, 450, variable(`monaspace-${name}`), { terminal: 500, placeGlyphs: true, ligatures: true })),
 ];
 
 /** The font used when nothing is saved. It is the one preloaded for the sign-in card. */
 export const DEFAULT_FONT_ID = "maple-mono-nf";
+
+/**
+ * The note on a font's row in the font list and in the command palette: its own hint ("default", "wide") and "ligatures" when the font
+ * forms coding ligatures, so a person can see which fonts the Ligatures switch changes. Empty when there is nothing to say.
+ */
+export function fontHint(font: MonoFont): string {
+  return [font.hint, font.ligatures ? "ligatures" : ""].filter(Boolean).join(" · ");
+}
 
 /** The registered font with this `id`, or `undefined` for an unknown or missing id. */
 export function fontById(id: string | null | undefined): MonoFont | undefined {
