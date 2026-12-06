@@ -1017,6 +1017,26 @@ mod tests {
         assert_eq!(table.count.load(Ordering::Acquire), 0);
     }
 
+    /// The probe action sends packets, so it is declared as a write: a read needs no proof
+    /// (D333) and is shown to tools as read-only. The expect action only arms a local table.
+    #[test]
+    fn the_probe_action_is_not_a_read() {
+        let effect = |id: &str| {
+            crate::node_actions::CONTROL_ACTIONS
+                .iter()
+                .find(|action| action.id == id)
+                .map(|action| action.effect)
+        };
+        assert_eq!(
+            effect(PROBE_ACTION),
+            Some(infraternal_plugin_api::Effect::Write)
+        );
+        assert_eq!(
+            effect(EXPECT_ACTION),
+            Some(infraternal_plugin_api::Effect::Read)
+        );
+    }
+
     /// A token that never arrives is not seen, and is forgotten too.
     #[test]
     fn a_missing_token_is_not_seen() {

@@ -145,7 +145,8 @@ pub const CONTROL_ACTIONS: &[ActionDef] = &[
         "Start or collect an outside reachability check",
         r#"{"type":"object","properties":{"step":{"enum":["start","result"]},"id":{"type":"string","minLength":32,"maxLength":32},"checks":{"type":"array","maxItems":4}},"required":["step","id"],"additionalProperties":false}"#,
         r#"{"type":"object","properties":{"accepted":{"type":"boolean"},"done":{"type":"boolean"},"outcomes":{"type":"array"}},"required":["accepted"],"additionalProperties":false}"#,
-        Effect::Read,
+        // It sends packets to another machine, so it is not a read even though it changes no state.
+        Effect::Write,
         &[
             "The authenticated coordinator asks this node to reach another node's own listener once (#705).",
             "Start answers at once; the checks run on their own thread and are collected by ID.",
