@@ -8,7 +8,6 @@ use crate::{
     direct_activity::{self, Activity},
     direct_monitor_echo as echo,
     policy::model::NodeId,
-    seam::DirectSeam,
 };
 use infraternal_mesh_node::{
     candidate_walks::active_peer_key,
@@ -125,7 +124,7 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
-    /// Subscribe to outbound samples and optionally answer peer latency probes.
+    /// Subscribe to outbound samples. `GotaTun` answers peer latency probes itself (#260).
     pub(super) fn start(
         handle: &tokio::runtime::Handle,
         owner: Arc<SharedOwner>,
@@ -134,7 +133,6 @@ impl Monitor {
         config: &Config,
     ) -> io::Result<Self> {
         let _runtime = handle.enter();
-        let seam = DirectSeam::open(port).ok();
         let echo = echo::Echo::open().ok();
         let mut activity = Activity::open()?;
         activity.replace(config)?;
@@ -143,7 +141,6 @@ impl Monitor {
         let task = handle.spawn(watch(
             owner,
             state,
-            seam,
             echo,
             activity.receiver.clone(),
             refresh_required.clone(),
@@ -226,11 +223,10 @@ struct Seen {
     proved: bool,
 }
 
-/// Wait on traffic, a tunnel echo, or a peer's latency probe. Park the deadline when idle.
+/// Wait on traffic or a tunnel echo. Park the deadline when idle.
 async fn watch(
     owner: Arc<SharedOwner>,
     state: Arc<Mutex<State>>,
-    mut seam: Option<DirectSeam>,
     mut echo: Option<echo::Echo>,
     activity: Arc<direct_activity::Listener>,
     refresh_required: Arc<AtomicBool>,
@@ -312,21 +308,6 @@ async fn watch(
                         tracing::warn!(kind = ?error.kind(), "relay: tunnel echo socket stopped");
                     }
                 }
-            }
-            packet = receive_probe(seam.as_ref()) => {
-                let packet = match packet {
-                    Ok(packet) => packet,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => {
-                        seam = None;
-                        refresh_required.store(true, Ordering::Release);
-                        tracing::warn!(kind = ?error.kind(), "relay: optional latency listener stopped");
-                        continue;
-                    }
-                };
-                // `GotaTun` answers peers' latency probes itself (#260); the monitor only drains
-                // the optional listener so its failures still trigger a refresh.
-                drop(packet);
             }
             () = async {
                 if let Some(deadline) = deadline {
@@ -463,14 +444,6 @@ fn send_check(
 async fn receive_echo(echo: Option<&echo::Echo>) -> io::Result<(Ipv4Addr, u64)> {
     match echo {
         Some(echo) => echo.receive().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Park the listener when the host cannot open a packet tap.
-async fn receive_probe(seam: Option<&DirectSeam>) -> io::Result<crate::seam::DirectPacket> {
-    match seam {
-        Some(seam) => seam.recv().await,
         None => std::future::pending().await,
     }
 }
