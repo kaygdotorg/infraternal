@@ -6,13 +6,18 @@ import { isTerminal } from "../views/body";
 import { onDemand } from "../../on-demand";
 import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source";
 
-/** Flies to a Settings window (canvas-locked, snapped to its column). */
+/**
+ * Flies to a Settings window (canvas-locked, snapped to its column) and makes it the active window.
+ * The Settings view is read only after the target is known. The lookup can load a chunk, and the view can be rebuilt
+ * while it loads (a window appears once the server answers, `settings-rows/rebuild.ts`). A view read before the wait
+ * holds removed windows: the camera then stayed where it was and the real window stayed parked off screen (#580, J1916).
+ */
 export async function openSettings(cx: Ctx, section: string, source?: string): Promise<void> {
-  const c = cx.views.get("settings");
   // Settings as rows of windows (#304): a target is `component`, `component.group` or `component.group.setting`, and the
   // sections of the old Settings are mapped to where they went. A target it does not know opens the first window.
   const outline = cx.adapters.settings.outline;
   const target = outline && ((await outline.locate(section)) ?? (await outline.locate(outline.rows()[0]?.id ?? "")));
+  const c = cx.views.get("settings");
   const rec = (target ? c?.wins.get(target.windowId) : undefined) ?? c?.wins.get(`s-${section}`) ?? [...(c?.wins.values() ?? [])][0];
   if (!rec) return;
   cx.win.setActive(rec);

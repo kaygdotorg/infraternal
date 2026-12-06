@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import type { Ctx, WinRec } from "../context";
 const previousMatchMedia = globalThis.matchMedia;
 globalThis.matchMedia = (() => ({ matches: false })) as unknown as typeof matchMedia;
-const { dispatchCanvasAction } = await import("./palette-actions.on-demand");
+const { dispatchCanvasAction, openSettings } = await import("./palette-actions.on-demand");
 if (previousMatchMedia) globalThis.matchMedia = previousMatchMedia;
 else Reflect.deleteProperty(globalThis, "matchMedia");
 
@@ -30,4 +30,33 @@ test("a rename row flies to the Mesh and asks its card for the name field, with 
   dispatchCanvasAction(cx, { action: `canvas:rename:${encodeURIComponent("build:01 é")}` }, undefined);
   expect(flown).toEqual(["mesh"]);
   expect(asked).toEqual(["build:01 é"]);
+});
+
+/**
+ * #580 (J1916): the Settings view can be rebuilt while a Settings row waits for its lookup chunk (a window appears once the
+ * server answers, `settings-rows/rebuild.ts`). The row must open the rebuilt window. Opening the removed one left the camera
+ * where it was and the real window parked off screen, so the press showed nothing.
+ */
+test("a Settings row opens the rebuilt window when the view is rebuilt during its lookup", async () => {
+  const removed = { model: { id: "s-you-apps" }, label: "removed" } as unknown as WinRec;
+  const rebuilt = { model: { id: "s-you-apps" }, label: "rebuilt" } as unknown as WinRec;
+  const views = new Map([["settings", { wins: new Map([["s-you-apps", removed]]) }]]);
+  let release!: () => void;
+  const loaded = new Promise<void>((resolve) => { release = resolve; });
+  const active: WinRec[] = [], flown: WinRec[] = [];
+  const cx = {
+    views,
+    adapters: { settings: { outline: { rows: () => [], locate: async () => { await loaded; return { windowId: "s-you-apps" }; } } } },
+    win: { setActive: (rec: WinRec) => active.push(rec) },
+    nav: { focusWindow: (rec: WinRec) => flown.push(rec) },
+  } as unknown as Ctx;
+  const opening = openSettings(cx, "you.apps", "pointer");
+  // The rebuild lands while the lookup is still loading, as `cx.view.replace("settings")` does: a new record under the same id.
+  views.set("settings", { wins: new Map([["s-you-apps", rebuilt]]) });
+  release();
+  await opening;
+  expect(active.length).toBe(1);
+  expect(active[0]).toBe(rebuilt);
+  expect(flown.length).toBe(1);
+  expect(flown[0]).toBe(rebuilt);
 });
