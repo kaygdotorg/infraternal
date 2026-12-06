@@ -1,6 +1,6 @@
 /** Verifies how a run of terminal text is split around ligature words, on a recording stand-in for the canvas context (#691, J1854). */
 import { expect, test } from "bun:test";
-import { installLigatureDrawing } from "./terminal-ligatures";
+import { installLigatureDrawing, supportsTextRendering } from "./terminal-ligatures";
 
 /**
  * A canvas context that records what is drawn: each entry says what was drawn, where (device pixels, from the transform), and in which state:
@@ -110,4 +110,15 @@ test("switched off, a run that cannot form a ligature is still one call", () => 
   installLigatureDrawing(context, options({ active: false, suppress: true }));
   context.fillText("hello world", 0, 12);
   expect(calls).toHaveLength(1);
+});
+
+test("support is read from the prototype, so assigning textRendering first does not make a browser without it look as if it had it", () => {
+  class Context {}
+  const context = new Context() as { textRendering?: string };
+  expect(supportsTextRendering(Context.prototype)).toBe(false);
+  context.textRendering = "optimizeSpeed"; // what the renderer does every frame; on such a browser it only adds an own property
+  expect("textRendering" in context).toBe(true);
+  expect(supportsTextRendering(Context.prototype)).toBe(false);
+  class Modern { get textRendering(): string { return "auto"; } }
+  expect(supportsTextRendering(Modern.prototype)).toBe(true);
 });

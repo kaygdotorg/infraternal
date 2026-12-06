@@ -52,6 +52,13 @@ const WORD = /\S+/g;
  */
 const PLAIN_ASCII = /^[ -~]*$/;
 
+/**
+ * Whether the browser's canvas has `textRendering`, asked of the context's prototype. Never ask a context that has been assigned to: where
+ * the property is missing (Safari) an assignment adds it as an own property, and `"textRendering" in context` is then true although the
+ * browser ignores it. Call this once, before the first assignment.
+ */
+export const supportsTextRendering = (prototype: object = CanvasRenderingContext2D.prototype): boolean => "textRendering" in prototype;
+
 /** What the drawing needs to know about the renderer, read afresh on every call because the cell size and font change at run time. */
 export interface LigatureDrawing {
   /** True when ligatures should show now: the switch is on and the font has code ligatures. */

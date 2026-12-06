@@ -19,7 +19,7 @@ import { loadEngine } from "./engine-wasm";
 import { mountTerminalCursorLayer, type TerminalCursorLayer } from "../../../packages/ui/src/terminal-cursor-layer";
 import { replayedSize, StaleScreenWatch, staleWaitMs, type ScreenSize } from "./stale-screen";
 import { DEFAULT_FONT_ID, fontById, fontStack, loadFont, type MonoFont } from "../../../packages/ui/src/fonts";
-import { installLigatureDrawing, ligaturesEnabled, LIGATURES_EVENT } from "./terminal-ligatures";
+import { installLigatureDrawing, ligaturesEnabled, LIGATURES_EVENT, supportsTextRendering } from "./terminal-ligatures";
 import { terminalTouch } from "./terminal-touch";
 import { selectionColors, THEMES } from "../../../packages/ui/src/themes";
 import { installWrapAwareSelection, type SelectableTerminal } from "./terminal-wrap-selection";
@@ -2543,8 +2543,11 @@ export class TerminalClient {
     const context = renderer?.ctx;
     if (!renderer || !context) return;
     const render = renderer.render.bind(renderer);
+    // Asked of the prototype, once, before anything is assigned: on a browser without the property an assignment makes an own property on the
+    // context, and "in context" would then say yes for ever (seen in Safari).
+    const hasTextRendering = supportsTextRendering();
     renderer.render = (...args) => {
-      context.textRendering = "optimizeSpeed";
+      if (hasTextRendering) context.textRendering = "optimizeSpeed";
       render(...args);
     };
     installLigatureDrawing(context, {
@@ -2553,7 +2556,7 @@ export class TerminalClient {
       naturalWidth: () => renderer.naturalCellWidth ?? renderer.getMetrics().width,
       perGlyph: () => this.font.placeGlyphs === true,
       // Safari's canvas has no `textRendering`, so it shapes ligatures whatever the renderer asks; the switch then needs glyph-by-glyph drawing.
-      suppress: () => !ligaturesEnabled() && this.font.ligatures === true && !("textRendering" in context),
+      suppress: () => !ligaturesEnabled() && this.font.ligatures === true && !hasTextRendering,
     });
     window.addEventListener(LIGATURES_EVENT, this.onLigatures);
     this.applyGlyphPlacement();
