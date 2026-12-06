@@ -1445,3 +1445,97 @@ fn write_at_audit_end(path: &std::path::Path, bytes: &[u8]) {
     let end = Audit::data_end(&file).unwrap();
     file.write_all_at(bytes, end).unwrap();
 }
+
+/// Child of the SIGKILL loop below: record rows from four lanes and print each acknowledged ID.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_kill_loop_child() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let Some(path) = std::env::var_os("INFRATERNAL_AUDIT_KILL_PATH") else {
+        return;
+    };
+    let audit = Arc::new(Audit::open(path.into()).unwrap());
+    let next = Arc::new(AtomicU32::new(0));
+    let lanes: Vec<_> = (0..4)
+        .map(|_| {
+            let (audit, next) = (Arc::clone(&audit), Arc::clone(&next));
+            std::thread::spawn(move || loop {
+                let id = next.fetch_add(1, Ordering::SeqCst);
+                let mut row = crash_row(0, UseResult::Started);
+                row.request[..4].copy_from_slice(&id.to_be_bytes());
+                // Long text makes rows cross 4 KiB block edges, where a torn write could show.
+                row.account_name = "x".repeat(usize::try_from(id % 700).unwrap());
+                audit.record(&row).unwrap();
+                println!("ACK {id}");
+            })
+        })
+        .collect();
+    for lane in lanes {
+        lane.join().unwrap();
+    }
+}
+
+/// Parse every committed row of an audit file: it must hold only whole rows, then zero padding.
+#[cfg(target_os = "linux")]
+fn read_all_audit_rows(path: &std::path::Path) -> Vec<AuditRow> {
+    let file = File::open(path).unwrap();
+    let end = Audit::data_end(&file).unwrap();
+    let mut data = vec![0; usize::try_from(end).unwrap()];
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut data, 0).unwrap();
+    assert!(data.is_empty() || data.ends_with(b"\n"), "torn final row");
+    data.split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).expect("whole row"))
+        .collect()
+}
+
+/// SIGKILL a proxy process while four lanes write. Every row it acknowledged must survive,
+/// no row may be torn, and the reopened log must accept new rows.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_kill9_mid_write_keeps_every_acknowledged_row() {
+    use std::io::{BufRead as _, BufReader};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let mut kills = 0;
+    for round in 0..8 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "proxy_service::tests::audit_kill_loop_child", "--nocapture"])
+            .env("INFRATERNAL_AUDIT_KILL_PATH", &path)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut acked = std::collections::BTreeSet::new();
+        let lines = BufReader::new(child.stdout.take().unwrap());
+        let wanted = 150 + round * 37;
+        for line in lines.lines() {
+            let line = line.unwrap();
+            if let Some(id) = line.strip_prefix("ACK ") {
+                acked.insert(id.parse::<u32>().unwrap());
+                if acked.len() >= wanted {
+                    break;
+                }
+            }
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        kills += 1;
+        // Child ids restart at zero each round, so check only this round's rows.
+        let rows = read_all_audit_rows(&path);
+        let round_rows: std::collections::BTreeSet<u32> = rows
+            .iter()
+            .rev()
+            .take_while(|row| row.account_name != "reopen")
+            .map(|row| u32::from_be_bytes(row.request[..4].try_into().unwrap()))
+            .collect();
+        for id in &acked {
+            assert!(round_rows.contains(id), "acknowledged row {id} lost in round {round}");
+        }
+        let audit = Audit::open(path.clone()).unwrap();
+        let mut marker = crash_row(0, UseResult::Failed);
+        marker.account_name = "reopen".into();
+        audit.record(&marker).unwrap();
+        assert_eq!(read_all_audit_rows(&path).last().unwrap().account_name, "reopen");
+    }
+    assert_eq!(kills, 8);
+}
