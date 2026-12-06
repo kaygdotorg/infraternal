@@ -17,7 +17,7 @@ import { mountChipInput, type ChipInputController } from "../../../../../package
 import { onDemand } from "../../on-demand";
 import { el } from "../dom";
 import type { SettingsPanelContext } from "../views/settings-body.on-demand";
-import type { GroupDef, KeyDef, PanelId } from "./catalog";
+import type { GroupDef, PanelId } from "./catalog";
 import { SETTING_DEFS, type SettingDef } from "./definitions.on-demand";
 import { filterChip, filterKeys, keyFacts, scopeChips, type KeyGroup, type KeysSource } from "./keys";
 import type { Spot } from "./model";
