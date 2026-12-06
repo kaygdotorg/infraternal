@@ -207,17 +207,7 @@
 .sh-root .ui-window-pill[data-heading] > :not(.sh-pill-heading) { opacity: 0; }
 /* The heading whose words are in the pill's place is not drawn, but stays for assistive technology (frame.ts). */
 .sh-root [data-handed] { opacity: 0 !important; }
-/* Rows are gone before they touch the header: the page's mask is clear down to the header's end and ramps in over one run. */
-.sh-root [data-edge-head][data-edge-top-on] { -webkit-mask-image: linear-gradient(rgb(0 0 0 / calc(1 - var(--sh-top-k, 1))) calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px)); mask-image: linear-gradient(rgb(0 0 0 / calc(1 - var(--sh-top-k, 1))) calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px)); }
-/* The top fade comes in with the scroll, never at the first pixel (J1751, owner, 2026-12-03: "while the page hasn't scrolled at all, there shouldn't be a blur
-   band under the H1 ... it's putting some fade on items/rows like in secrets"). Rows that start right under the header sit inside the fade's ramp, and an iPhone
-   settles at about 0.5 px after a bounce. The mask's top end is opaque at the top of the page and reaches its full fade over the first 24 px, scroll-linked (no
-   script, no frame loop). Where scroll timelines are missing it stays as before (on or off). */
-@property --sh-top-k { syntax: "<number>"; inherits: false; initial-value: 1; }
-@keyframes sh-top-k { from { --sh-top-k: 0; } to { --sh-top-k: 1; } }
-@supports (animation-timeline: scroll()) {
-  .sh-root[data-phone] [data-edge-top-on] { animation: sh-top-k linear both; animation-timeline: scroll(self block); animation-range: 0px 24px; }
-}
+/* No mask or fade lies over a page's content: the only thing under a header is the light blur of its edge (owner, 2026-12-04: "remove the fade, keep only the progressive blur"; 2026-12-06: "why is there a fade at the top again"). */
 .ui-follow-mark .ui-host-mark { width: 100%; height: 100%; fill: currentColor; stroke: none; overflow: visible; } /* the machine's filled mark */
 .sh-root .sh-body > .sh-content { box-sizing: border-box; flex: 1; min-width: 0; min-height: 0; padding: var(--sh-clear) var(--sh-inset) var(--sh-inset); overflow: hidden auto; overscroll-behavior-y: contain; isolation: isolate; outline: none; }
 /* A documentation page: the reader's text on the shell's inset, title scale and edges. The content box is its container. */

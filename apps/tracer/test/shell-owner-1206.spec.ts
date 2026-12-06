@@ -51,6 +51,9 @@ for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900
     expect(seen.count, "the top edge draws its blur layers").toBeGreaterThan(0);
     expect(seen.max, `the top blur reaches ${seen.max} px (the limit is 6)`).toBeLessThanOrEqual(6.01);
     expect(seen.wash, "a wash of the page colour over the top edge").toEqual([]);
+    // No mask over the content either: a mask is a fade of the content itself (owner, 2026-12-04: "remove the fade, keep only the progressive blur").
+    const masks = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".sh-root .sh-body, .sh-root .sh-content, .sh-root [data-edge-keep]")].filter((e) => e.getClientRects().length).map((e) => getComputedStyle(e).maskImage).filter((m) => m !== "none"));
+    expect(masks, "a mask that fades the content at the top").toEqual([]);
   });
 }
 

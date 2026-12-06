@@ -351,11 +351,12 @@ for (const width of [390, 1440]) {
     await pill.click();
     await expect(page.getByRole("menuitem").first()).toBeVisible();
     await page.keyboard.press("Escape");
-    // Rows are gone before they touch the header, which hands its wheel on to the page.
+    // The header hands its wheel on to the page.
     const gone = await body.evaluate((el) => Number.parseFloat(getComputedStyle(el).getPropertyValue("--ui-edge-top")) - Number.parseFloat(getComputedStyle(el).getPropertyValue("--ui-edge-top-run")));
     const header = (await page.locator(".ui-window-head:visible").first().boundingBox())!;
     expect(Math.abs((await body.boundingBox())!.y + gone - header.y - header.height)).toBeLessThanOrEqual(1);
-    await expect(body).toHaveCSS("mask-image", /linear-gradient/);
+    // Owner, 2026-12-04: no fade over the content, only the blur.
+    await expect(body).toHaveCSS("mask-image", "none");
     await scrollTo(400);
     await page.mouse.move(header.x + header.width / 2, header.y + header.height / 2);
     await page.mouse.wheel(0, -80);
