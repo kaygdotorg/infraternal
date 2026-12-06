@@ -313,7 +313,7 @@ async fn assert_api_key_upgrade_state(pool: &SqlitePool) {
     )
     .fetch_all(pool)
     .await
-    .unwrap();
+    .expect("query active API keys after migrations");
     assert_eq!(
         active.len(),
         1,
@@ -335,7 +335,7 @@ async fn assert_api_key_upgrade_state(pool: &SqlitePool) {
     )
     .fetch_one(pool)
     .await
-    .unwrap();
+    .expect("check whether the stale API-key verifier remains");
     assert!(
         !stale_verifier_remains,
         "the stale ended key loses its verifier"
@@ -345,7 +345,7 @@ async fn assert_api_key_upgrade_state(pool: &SqlitePool) {
     )
     .fetch_one(pool)
     .await
-    .unwrap();
+    .expect("check whether ended-key history has a verifier column");
     assert!(
         !ended_has_verifier,
         "ended-key history has no verifier column"
