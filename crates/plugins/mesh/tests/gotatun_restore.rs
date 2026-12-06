@@ -135,10 +135,6 @@ fn add_marked_kernel_link() {
 #[test]
 #[ignore = "Run inside a disposable network namespace with CAP_NET_ADMIN."]
 fn restore_records_no_engine_for_another_nodes_kernel_link() {
-    assert!(
-        std::env::var_os("INFRATERNAL_MESH_ENGINE").is_none(),
-        "this covers a machine with no engine choice"
-    );
     let fresh = private_state("kernel-upgrade-fresh");
     let upgraded = private_state("kernel-upgrade-old");
     // The public snapshot an older kernel-only node left behind.

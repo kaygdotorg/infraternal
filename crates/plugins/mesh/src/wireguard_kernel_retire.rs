@@ -39,7 +39,9 @@ struct KernelLink {
 /// device's private key goes to `save_key` before the link is deleted. Returns whether a link
 /// was retired.
 /// # Errors
-/// Reports netlink failures, a refused key save, or a device key that is not ours.
+/// Reports netlink failures or a refused key save. A link whose marker names one of our keys
+/// but whose device holds another key is refused with `InvalidData`, after a notice on stderr
+/// that names the link and the command that removes it.
 pub(crate) fn retire(
     accepted: &[PublicKey],
     carry: bool,
@@ -59,6 +61,9 @@ pub(crate) fn retire(
                 if link.owner.is_none() {
                     return Ok(false);
                 }
+                // Our marker on a link that holds another key: never adopt or delete it, but say
+                // how to clear it, so a failing start is not left without a clue.
+                eprintln!("{}", mismatch_notice(link.ifindex));
                 return Err(io::ErrorKind::InvalidData.into());
             }
             if carry {
@@ -77,6 +82,17 @@ pub(crate) fn retire(
          it now runs the GotaTun engine with the same mesh key"
     );
     Ok(true)
+}
+
+/// The notice for a kernel link that carries this machine's marker but holds a key this
+/// installation cannot prove. It names the link and the exact command that removes it.
+fn mismatch_notice(ifindex: u32) -> String {
+    format!(
+        "infraternal mesh: the kernel WireGuard link infraternal0 (index {ifindex}) carries this \
+         machine's marker but holds a different key, so the mesh cannot start. Nothing was \
+         changed. If no other program uses that link, remove it and start again: \
+         sudo ip link delete dev infraternal0"
+    )
 }
 
 /// Read the kernel `WireGuard` link under the shared mesh name, if one carries our marker.
@@ -143,3 +159,8 @@ fn private_key(ifindex: u32) -> io::Result<Zeroizing<[u8; 32]>> {
     }
     Ok(key)
 }
+
+/// Retirement against real kernel links in a disposable namespace (J1932).
+#[cfg(test)]
+#[path = "wireguard_kernel_retire_tests.rs"]
+mod tests;
