@@ -26,11 +26,16 @@ import { expectKeyValueWrapping } from "./helpers/key-value-wrapping";
 import { expectInlineSettingCard } from "./settings-card-row-audit";
 import { QUERY_OUTPUT } from "./terminal-query-fixture";
 
+/** Where this spec saves its screenshots. */
 const captures = tracerEvidencePath("shell-settings");
 mkdirSync(captures, { recursive: true });
+/** Half a pixel: the tolerance for sub-pixel layout differences. */
 const HALF = 0.5;
+/** Asserts two numbers are within half a pixel of each other, with a message naming what was measured. */
 const near = (a: number, b: number, what: string): void => { expect(Math.abs(a - b), `${what}: ${a.toFixed(2)} vs ${b.toFixed(2)}`).toBeLessThanOrEqual(HALF); };
+/** The two phone sizes. */
 const PHONE_SIZES = [{ w: 375, h: 667 }, { w: 393, h: 852 }] as const;
+/** The three viewport sizes the rows specs run at: two phones and one desktop. */
 const SIZES = [{ w: 375, h: 667, touch: true, dpr: 3 }, { w: 393, h: 852, touch: true, dpr: 3 }, { w: 1440, h: 900, touch: false, dpr: 2 }] as const;
 
 /** Opens the shell on one Settings page (`themes`, `terminal/hosts`, ...) and waits until its window and fonts are drawn. */
@@ -47,6 +52,7 @@ async function openPage(page: Page, path: string, theme = "ink"): Promise<void> 
 async function goTo(page: Page, path: string): Promise<void> {
   await page.evaluate((hash) => { location.hash = hash; }, `#/settings/${path}`);
   await expect(page.locator(".sh-root .ui-window[aria-current]")).toBeVisible();
+  // sleep: the shell's first paint finishes its entrance after the window is current; wait it out before measuring.
   await page.waitForTimeout(500);
 }
 
@@ -181,6 +187,7 @@ const EDGE_PAGES = [
   { path: "about", types: ["fact"] },
 ] as const;
 
+/** The left and right edge of one measured element. */
 interface Mark { left: number; right: number }
 /** The card a row lives in: its outer box and the inner edges the row's marks must sit on. */
 interface CardEdges { outerLeft: number; outerRight: number; innerLeft: number; innerRight: number }
@@ -273,6 +280,7 @@ for (const theme of ["ink", "paper"]) for (const { w, h, touch, dpr } of [SIZES[
       const wanted = entry.types.filter((t) => !(touch && t === "shortcut"));
       // A page with rows to hold waits for them; a page that has none yet (its only line is drawn later) just needs its body.
       await expect.poll(() => measure(page).then((m) => m !== undefined && (wanted.length === 0 || m.rows.length > 0)), { timeout: 10_000 }).toBe(true);
+      // sleep: the page's rows settle after the first measure; one half second lets late layout land before the edges are read.
       await page.waitForTimeout(500);
       const m = (await measure(page))!;
       const where = `${entry.path} ${theme} ${w}`;
@@ -500,11 +508,17 @@ for (const [name, viewport, scale, mobile] of [["desktop", { width: 1440, height
 // The terminal while Settings is used (the canvas' settings-query-roundtrip.spec.ts)
 // ---------------------------------------------------------------------------------------------------------------------
 
+/** The counters the test double reports about the terminal session. */
 type MockState = { attach_count: number; accepted_input_bytes: number; output_sequence: string; session_id: string; active_socket_count: number; attached_stream_ids?: number[]; attach_history?: Array<{ last_out_seq: string; output_sequence: string }> };
+/** Port of the test double that backs the tracer build; one above the web port unless overridden. */
 const testDoublePort = Number(process.env.TRACER_BACKEND_PORT ?? String(Number(process.env.TRACER_TEST_PORT ?? "4621") + 1));
+/** Builds a URL on the test double from a path. */
 const mockUrl = (path: string): string => new URL(path, `http://localhost:${testDoublePort}`).toString();
+/** The text the query fixture sends into the terminal: a printed marker, then the query output. */
 const SHELL_QUERY_OUTPUT = `\r\n$ printf 'VT_QUERY_FIXTURE\\n'\r\nVT_QUERY_FIXTURE\r\n${QUERY_OUTPUT}\r\n`;
+/** Fetches the test double's session counters (attach count and accepted input bytes). */
 const mockState = async (request: APIRequestContext): Promise<MockState> => (await (await request.get(mockUrl("/__mock/state"))).json()) as MockState;
+/** Reads the terminal's renderer state from the page; tolerates a getter that throws while the terminal remounts. */
 const probe = (page: Page) => page.evaluate(() => {
   const p = window.__tracerProductTestDouble;
   // The hook reads the live terminal; while its window is parked or opening there is nothing to read yet.
@@ -512,6 +526,7 @@ const probe = (page: Page) => page.evaluate(() => {
   try { connected = p?.isConnected() ?? false; screen = p?.screenText().replace(/\n+$/, "") ?? ""; } catch { /* not ready */ }
   return { connected, screen };
 });
+/** Counts the drawn (non-transparent) pixels of the terminal surface, so a blank remount is detectable. */
 const surfacePixels = (page: Page): Promise<number> => page.evaluate(() => {
   const canvas = document.querySelector<HTMLCanvasElement>(".sh-root .terminal-host canvas");
   return canvas ? canvas.width * canvas.height : -1;
@@ -528,6 +543,7 @@ for (const viewport of [{ name: "mobile", width: 393, height: 852, mobile: true 
     /** The terminal is back on screen, attached, and the server has stopped sending to it. */
     const settled = async (): Promise<void> => {
       await expect.poll(() => surfacePixels(page), { timeout: 30_000 }).toBeGreaterThan(0);
+      // sleep: attach_count is sampled twice, 700 ms apart; a stable count means no re-attach is under way.
       await expect.poll(async () => { const a = (await mockState(request)).attach_count; await page.waitForTimeout(700); return a === (await mockState(request)).attach_count; }, { timeout: 30_000 }).toBe(true);
     };
     try {
@@ -544,6 +560,7 @@ for (const viewport of [{ name: "mobile", width: 393, height: 852, mobile: true 
       await expect.poll(async () => (await mockState(request)).accepted_input_bytes, { timeout: 15_000 }).toBeGreaterThan(0);
       await expect.poll(async () => (await probe(page)).screen, { timeout: 30_000 }).toContain("VT_QUERY_FIXTURE");
       // The fixture's own output has finished arriving once the screen stops changing.
+      // sleep: the screen is sampled twice, 500 ms apart; equality of the two samples is the settled condition.
       await expect.poll(async () => { const a = (await probe(page)).screen; await page.waitForTimeout(500); return a === (await probe(page)).screen; }, { timeout: 30_000 }).toBe(true);
       const live = await mockState(request);
       /** The PTY took no new input: no device reply from the restored terminal reached it. */
@@ -554,6 +571,7 @@ for (const viewport of [{ name: "mobile", width: 393, height: 852, mobile: true 
       const attachHistoryCount = live.attach_history?.length ?? 0;
       for (let cycle = 0; cycle < 5; cycle++) {
         // Move between Settings pages while the terminal is parked, then return to its window.
+          // sleep: the page needs one beat after the hash change for the Settings page to mount before the next move.
         for (const path of ["shortcuts", "about"]) { await page.evaluate((hash) => { location.hash = hash; }, `#/settings/${path}`); await page.waitForTimeout(300); }
         await page.evaluate((hash) => { location.hash = hash; }, terminalAddress);
         await expect.poll(() => surfacePixels(page), { timeout: 15_000 }).toBeGreaterThan(0);
