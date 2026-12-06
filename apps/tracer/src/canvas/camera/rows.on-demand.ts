@@ -8,7 +8,7 @@
  * - `windowInView`: the window the person sees. Its column is the camera's stop (a window at the first or last stop sits at the screen's
  *   edge, not its middle) and its row is the band drawn nearest the middle of the screen. The breadcrumb names it.
  * - `follow`: once a scroll or a flight has come to rest, the camera goes back inside the row's end, and an active window that is
- *   less than half on screen hands over to the window in view (D323).
+ *   less than half on screen hands over to the window in view (D323). A column still scrolling to a window has not come to rest.
  */
 import type { Ctx, ViewRec } from "../context";
 import { clamp } from "./camera";
@@ -114,6 +114,11 @@ export function createRows(cx: Ctx, stopsFor: (c: ViewRec) => Stops, goStop: (c:
   const follow = (): void => {
     const c = views.get(state.currentView);
     if (!c || !state.canvasLock || !grouped(c) || camera.isMoving) return;
+    // A column or group still scrolling to a window (its scroll spring marks it `data-wheel`, layout/columns.ts) has not arrived:
+    // the row drawn in the middle is one it is passing, not the one it goes to. On a busy page the spring's frames can be further
+    // apart than the settle delay, and reading the half-way row here pulled the camera back to that row's end and handed the
+    // active window to it (#580, J1916). Its next scroll event arms this again.
+    if (c.el.querySelector("[data-wheel]")) return;
     const st = stopsFor(c), band = bandInView(c);
     const resized = resizedStops(c, st, band);
     const end = resized ? resized.lefts.at(-1) : limit(c, st, band);
