@@ -731,6 +731,10 @@ async fn build_router_core(
         .await
         .map_err(ServerError::Auth)?
         .with_setup_location(system_service, setup_data_dir.to_str());
+    #[cfg(feature = "remote")]
+    let auth = auth
+        .with_join_keeper(config.data_dir.join("roster-keeper"))
+        .await;
     #[cfg(not(feature = "remote"))]
     let ca_api = Router::new();
     let now = unix_seconds()?;
@@ -1513,6 +1517,13 @@ async fn source_admission(
     let Ok(now) = admission_time(&policy.auth) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    #[cfg(feature = "remote")]
+    if request.uri().path() == "/auth/machine-join" {
+        return match policy.auth.admit_join_source(source, now).await {
+            Ok(()) => next.run(request).await,
+            Err(refusal) => refusal.into_response(),
+        };
+    }
     let mut unverified_profile = false;
     if let Some((token, lane)) = browser_admission_token(&policy.auth, &request) {
         // Cookie syntax grants no capacity. Bound concurrent indexed reads
@@ -1638,6 +1649,12 @@ fn browser_admission_token<'a>(
         | "/auth/security-settings-update"
         | "/auth/api-list"
         | "/auth/api-revoke"
+        | "/auth/api-join-review"
+        | "/auth/api-join-create"
+        | "/auth/api-join-revoke"
+        | "/auth/api-join-inbox"
+        | "/auth/api-join-dismiss"
+        | "/auth/api-join-removal-dismiss"
         // The signed-in page polls this while it is visible (#580).
         | "/auth/device-waiting" => BrowserSessionLane::Browser,
         path if auth::extension_profile_route(path) == Some(auth::ExtensionProfileRoute::Browser) => {

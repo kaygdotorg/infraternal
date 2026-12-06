@@ -1150,6 +1150,29 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     expected.push(("table".into(), "credential_proxy_grants".into()));
     expected.push(("table".into(), "credential_proxy_nodes".into()));
     expected.push(("index".into(), "credential_proxy_grants_program".into()));
+    // The setup-key migration adds the display tables and their retention indexes.
+    for table in [
+        "api_join_claim_replay",
+        "api_join_hosts",
+        "api_join_inbox",
+        "api_join_inbox_networks",
+        "api_join_networks",
+        "api_join_policies",
+        "api_join_policy_tags",
+        "api_join_receipts",
+        "api_join_removals",
+        "mesh_roster_tags",
+    ] {
+        expected.push(("table".into(), table.into()));
+    }
+    for index in [
+        "api_join_inbox_prune",
+        "api_join_networks_prune",
+        "api_join_receipts_prune",
+        "api_join_removals_unread",
+    ] {
+        expected.push(("index".into(), index.into()));
+    }
     expected.sort();
     assert_eq!(
         schema_objects(&pool).await,

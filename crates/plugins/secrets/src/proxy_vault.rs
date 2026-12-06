@@ -6,14 +6,17 @@
 use crate::{
     SecretsNodeStore, StorageError, TransferAction, TransferAuthority, VaultId, VaultKey,
     kdbx::{self, EditableField},
-    proxy_policy::{Destination, HostChoice},
+    proxy_policy::{HostChoice, PrivateOrigin},
     verify_and_open_vault_envelope,
 };
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit},
 };
-use keepass::{Database, db::fields};
+use keepass::{
+    Database,
+    db::{Value, fields},
+};
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -81,7 +84,7 @@ pub struct HostPolicy {
     pub hosts: BTreeMap<String, HostDecision>,
     /// Existing review requests, one per key and host while a decision is pending.
     #[serde(default, deserialize_with = "pending_reviews")]
-    pending: BTreeMap<String, i64>,
+    pending: BTreeMap<PrivateOrigin, i64>,
     /// A once approval is bound to its immutable grant ID.
     #[serde(default, with = "spent_choices")]
     spent: BTreeMap<[u8; 16], i64>,
@@ -137,11 +140,11 @@ mod spent_choices {
 /// Legacy reviews had no deadline. Let their callers ask again.
 fn pending_reviews<'de, D: serde::Deserializer<'de>>(
     input: D,
-) -> Result<BTreeMap<String, i64>, D::Error> {
+) -> Result<BTreeMap<PrivateOrigin, i64>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum ReviewTimes {
-        Deadlines(BTreeMap<String, i64>),
+        Deadlines(BTreeMap<PrivateOrigin, i64>),
         Legacy(Vec<serde::de::IgnoredAny>),
     }
     match ReviewTimes::deserialize(input)? {
@@ -395,10 +398,10 @@ impl ProxyVault {
         }
         let entry = kdbx::add_login_entry(&mut db, name, "", "", value)
             .map_err(|_| VaultFailure::Invalid)?;
-        let metadata = serde_json::to_string(&policy).map_err(|_| VaultFailure::Invalid)?;
+        let metadata = protected_policy(&policy).map_err(|_| VaultFailure::Invalid)?;
         db.entry_mut(entry)
             .ok_or(VaultFailure::Write)?
-            .set_unprotected(fields::NOTES, &metadata);
+            .set(fields::NOTES, metadata);
         self.save(&mut db, generation, now)
     }
 
@@ -454,7 +457,7 @@ impl ProxyVault {
                 generation: version,
             },
         );
-        policy.host_policy.pending.remove(&approval.origin);
+        policy.host_policy.pending.remove(approval.origin.as_str());
         self.save_policy(&mut db, generation, entry, &policy, now)
     }
 
@@ -463,31 +466,30 @@ impl ProxyVault {
     pub(crate) fn for_destination(
         &self,
         name: &str,
-        destination: &Destination,
+        destination: &crate::proxy_policy::Destination<'_>,
         approval: Option<([u8; 16], i64)>,
         now: i64,
     ) -> Result<StoredKey, VaultFailure> {
-        self.for_destination_until(name, destination, approval, now, i64::MAX)
+        let endpoint =
+            crate::proxy_http::HttpsEndpoint::new(destination).ok_or(VaultFailure::Invalid)?;
+        self.for_origin_until(name, &endpoint.origin(), approval, now, i64::MAX)
     }
 
-    /// Check the request deadline again after taking the vault lock. Keep the
-    /// spent record through the independent approval deadline.
-    pub(crate) fn for_destination_until(
+    /// Authorize the origin already checked at the HTTP boundary.
+    /// Check the request deadline again under the lock. Keep the spent record
+    /// through the independent approval deadline.
+    pub(crate) fn for_origin_until(
         &self,
         name: &str,
-        destination: &Destination,
+        origin: &str,
         approval: Option<([u8; 16], i64)>,
         now: i64,
         request_deadline: i64,
     ) -> Result<StoredKey, VaultFailure> {
         let began = std::time::Instant::now();
-        let origin = destination
-            .https_url()
-            .and_then(|url| crate::proxy_policy::https_origin(&url))
-            .ok_or(VaultFailure::Invalid)?;
         // Stored hosts need only a read. Unknown hosts and app choices retry
         // under the file lock before they change persistent key policy.
-        if let Some(key) = self.read_key(name, &origin, approval.is_some(), now) {
+        if let Some(key) = self.read_key(name, origin, approval.is_some(), now) {
             return key;
         }
         let _guard = self.edit_guard()?;
@@ -498,7 +500,7 @@ impl ProxyVault {
         if now >= request_deadline {
             return Err(VaultFailure::Unavailable);
         }
-        let decision = policy.use_host(&origin, approval, now);
+        let decision = policy.use_host(origin, approval, now);
         if matches!(decision, Err(VaultFailure::HostApprovalRequired)) {
             policy
                 .host_policy
@@ -507,16 +509,16 @@ impl ProxyVault {
             if policy.host_policy.pending.len() >= MAX_PENDING_ORIGINS {
                 return Err(VaultFailure::HostApprovalPending);
             }
-            policy
-                .host_policy
-                .pending
-                .insert(origin, now.saturating_add(PENDING_SECS));
+            policy.host_policy.pending.insert(
+                PrivateOrigin::from(origin),
+                now.saturating_add(PENDING_SECS),
+            );
             self.save_policy(&mut db, generation, entry, &policy, now)?;
             return Err(VaultFailure::HostApprovalRequired);
         }
         let (pass_response, applied) = decision?;
         if applied.is_some() {
-            policy.host_policy.pending.remove(&origin);
+            policy.host_policy.pending.remove(origin);
             self.save_policy(&mut db, generation, entry, &policy, now)?;
         }
         Self::stored(&db, entry, policy, pass_response, applied)
@@ -554,10 +556,10 @@ impl ProxyVault {
         policy: &KeyPolicy,
         now: i64,
     ) -> Result<(), VaultFailure> {
-        let metadata = serde_json::to_string(policy).map_err(|_| VaultFailure::Write)?;
+        let metadata = protected_policy(policy).map_err(|_| VaultFailure::Write)?;
         db.entry_mut(entry)
             .ok_or(VaultFailure::Write)?
-            .set_unprotected(fields::NOTES, metadata);
+            .set(fields::NOTES, metadata);
         self.save(db, generation, now)
     }
 
@@ -645,6 +647,23 @@ impl ProxyVault {
         Ok((self.open_envelope(&envelope)?, envelope.generation))
     }
 
+    /// Confirm a cached host policy against the current encrypted vault.
+    ///
+    /// This reads no credential and spends no approval. A cold key or a new
+    /// vault generation leaves connection setup to the normal admitted path.
+    pub(crate) fn confirms_cached_origin(&self, name: &str, origin: &str, now: i64) -> bool {
+        let Ok(cache) = self.cache.lock() else {
+            return false;
+        };
+        let Some(key) = cache.keys.get(name) else {
+            return false;
+        };
+        matches!(key.policy.read_host(origin, false, now), Some(Ok(())))
+            && self
+                .read_envelope(now)
+                .is_ok_and(|envelope| envelope == cache.envelope)
+    }
+
     /// Read a checked key or return `None` when host policy needs a durable update.
     fn read_key(
         &self,
@@ -720,6 +739,33 @@ impl ProxyVault {
             .map_err(|_| VaultFailure::Unavailable)?;
         kdbx::open_kdbx_bytes(&contents, &key).map_err(|_| VaultFailure::Unavailable)
     }
+}
+
+/// Serialize origins into one wiping allocation, then move it into a protected field.
+fn protected_policy(policy: &KeyPolicy) -> Result<Value<String>, VaultFailure> {
+    let injection_len = match &policy.injection {
+        Injection::Header { name } => name.len(),
+        Injection::Bearer => 0,
+        Injection::Basic { username } => username.len(),
+    };
+    let host_policy = &policy.host_policy;
+    let origins = host_policy
+        .hosts
+        .keys()
+        .map(String::as_str)
+        .chain(host_policy.pending.keys().map(|origin| &**origin));
+    // Bound JSON escaping and leave room for each decision or deadline.
+    let capacity = 512
+        + 6 * injection_len
+        + 128 * host_policy.spent.len()
+        + origins.map(|origin| 96 + 6 * origin.len()).sum::<usize>();
+    let mut json = Zeroizing::new(Vec::with_capacity(capacity));
+    serde_json::to_writer(&mut *json, policy).map_err(|_| VaultFailure::Write)?;
+    let text = String::from_utf8(std::mem::take(&mut *json)).map_err(|invalid| {
+        drop(Zeroizing::new(invalid.into_bytes()));
+        VaultFailure::Write
+    })?;
+    Ok(Value::protected(text))
 }
 
 impl KeyPolicy {
