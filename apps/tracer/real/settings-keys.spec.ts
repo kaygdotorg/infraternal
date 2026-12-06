@@ -1,13 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Settings → You → Apps against the real server (J1814, D343, D370): a key made through the real device-approval flow is listed
  * under "Sign-in keys", and Revoke removes it on the server. No test double: the server's own `/auth/api-list` and
- * `/auth/api-revoke` answer, so the page and the server cannot drift apart unnoticed.
+ * `/auth/api-revoke` answer, so the page and the server cannot drift apart unnoticed. The page lives in the shell
+ * (`#/settings/you/apps`, #691) and is opened by its address, as a link would.
  */
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, test } from "playwright/test";
 import { tracerEvidencePath } from "../test/evidence-path";
-import { paletteOpen } from "../test/settings-palette";
 import { enrolOwner } from "./addhost-flow";
 import { startRealServer } from "./server";
 
@@ -51,11 +52,10 @@ for (const size of sizes) {
         throw error;
       }
       await expect.poll(async () => (await post("device-redeem", { token: poll })).status, { timeout: 60_000, intervals: [2_000, 4_000, 8_000] }).toBe(200);
-      await page.goto(server.origin);
-      await page.locator(".cl-viewport").waitFor();
+      await page.goto(`${server.origin}/#/settings/you/apps`);
+      await page.locator(".sh-root").waitFor();
 
-      await paletteOpen(page, "Apps", "you.apps");
-      const live = page.locator(".ui-window[data-window-id='s-you-apps'] .cl-keys-live");
+      const live = page.locator(".sh-root .ui-window[aria-current] .cl-keys-live");
       await expect(live.locator("h3.ui-ts-title")).toHaveText(["Sign-in keys"], { timeout: 20_000 });
       const row = live.locator(".ui-sp-device", { hasText: "j1814-laptop" });
       await expect(row).toHaveCount(1);

@@ -6,7 +6,7 @@
 import { expect, type BrowserContext, type Page } from "playwright/test";
 import { personName, type RealServer } from "./server";
 
-/** Signs up the first-run owner `name` on `server` in `page` (virtual PRF authenticator) and waits for the canvas. */
+/** Signs up the first-run owner `name` on `server` in `page` (virtual PRF authenticator) and waits for the shell (#691). */
 export async function enrolOwner(context: BrowserContext, page: Page, server: RealServer, name: string): Promise<void> {
   const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable");
@@ -24,7 +24,7 @@ export async function enrolOwner(context: BrowserContext, page: Page, server: Re
   await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
   await page.locator(".auth-check").click();
   await page.getByRole("button", { name: "Open infraternal" }).click();
-  await page.locator(".cl-viewport").waitFor();
+  await page.locator(".sh-root").waitFor();
 }
 
 /**
