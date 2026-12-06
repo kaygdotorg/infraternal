@@ -49,6 +49,9 @@ export class LocalKey {
     [Symbol.dispose](): void;
     /**
      * Generate a fresh per-session X25519 key pair using the browser's CSPRNG.
+     *
+     * # Errors
+     * Throws a JavaScript error string if the browser has no Web Crypto random source.
      */
     constructor();
     /**
@@ -120,13 +123,12 @@ export interface InitOutput {
     readonly browserpeer_poll_timer: (a: number, b: number) => void;
     readonly browserpeer_receive_datagram: (a: number, b: number, c: number, d: number) => void;
     readonly browserpeer_send_message: (a: number, b: number, c: number, d: number) => void;
-    readonly localkey_generate: () => number;
+    readonly localkey_generate: (a: number) => void;
     readonly localkey_peer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly localkey_public_bytes: (a: number, b: number) => void;
     readonly pqhandshake_hello: (a: number, b: number) => void;
     readonly pqhandshake_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => void;
     readonly pqhandshake_receive: (a: number, b: number, c: number, d: number) => void;
-    readonly ring_core_0_17_14__bn_mul_mont: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly __wbindgen_export: (a: number) => void;
     readonly __wbindgen_export2: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
