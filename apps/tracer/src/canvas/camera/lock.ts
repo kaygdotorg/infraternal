@@ -96,7 +96,16 @@ export function createNav(cx: Ctx): Nav {
     paintLock();
     cx.pill.paint();
   };
-  const goStop = (c: ViewRec, i: number, instant = false, band?: number): void => { camera.flyTo(() => snapCam(c, i, band), instant); };
+  /**
+   * Flies to stop `i` of view `c`. The target is worked out again on every frame of the flight, from the view's record as it
+   * is in `views` at that frame: a view rebuilt during the flight (`cx.view.replace`, the Settings view when a window appears)
+   * has a new record, and the old one's windows are gone from the page, so stops read from it collapsed onto the first column
+   * and the camera landed on the wrong window (#580, J1916).
+   */
+  const goStop = (c: ViewRec, i: number, instant = false, band?: number): void => {
+    const id = c.view.id;
+    camera.flyTo(() => snapCam(views.get(id) ?? c, i, band), instant);
+  };
   const overviewCam = (): Cam => {
     const frames = [...views.values()].map(cx.view.frameOf);
     if (!frames.length) return camera.fit({ x: 0, y: 0, w: 1, h: 1 }, 0.92, 1);

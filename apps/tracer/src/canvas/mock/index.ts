@@ -385,6 +385,11 @@ export async function mountMockup(core: CoreScreen, options: MockupOptions = {})
     act: (action: string) => cx.core.act(action),
     overview: () => cx.nav.showOverview(),
     openSession: (host: string, container?: string) => cx.win.open(host, container),
+    /**
+     * Rebuilds the Settings view in place, as a window that appears once the server answers does (`settings-rows/rebuild.ts`),
+     * even when its set of windows is the same. Specs use it to land a rebuild in the middle of a flight (#580, J1916).
+     */
+    rebuildSettings: () => { cx.view.replace("settings"); cx.view.settle("settings"); cx.toolbar.update(); },
     openSettings: (section: string) => { window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action: `canvas:settings:${section}`, source: "pointer" } })); },
     showContinueChip,
     float: () => cx.float.info(),

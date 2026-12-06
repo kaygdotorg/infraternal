@@ -49,7 +49,11 @@ export interface ViewsModule {
   /** After a view changed size: push neighbours aside; display-only placement keeps saved cells intact. */
   settle(fixedId: ViewId, at?: { x: number; y: number }, displayOnly?: boolean): void;
   paintEmpty(c: ViewRec): void;
-  /** Rebuilds a view from its model, in place in the order. */
+  /**
+   * Rebuilds a view from its model, in place in the order. The active window, when it was in this view and is still in the
+   * model, stays active as its rebuilt window and stays framed, so the window the person is looking at (or flying to) keeps
+   * the keys, stays on screen and is never parked (#580, J1916).
+   */
   replace(id: ViewId): void;
   /** Adds a view next to the others (right, or below on a phone) before `beforeId`, never over anything. */
   addBeside(view: ViewModel, beforeId?: ViewId): ViewRec;
@@ -354,10 +358,28 @@ export function createViews(cx: Ctx): ViewsModule {
       const old = views.get(id);
       if (!old) return;
       const view = old.view;
+      // The old records go away with their elements; anything still holding the active one would point at a removed window.
+      const activeId = state.activeWin?.owner === old ? state.activeWin.model.id : undefined;
       disposeRec(old);
       const entries = [...views.entries()];
       views.clear();
       for (const [k, v] of entries) views.set(k, k === id ? build(view) : v);
+      if (activeId !== undefined) {
+        // Cleared first: the removed card is not told anything, and the rebuilt window is marked active as a press would.
+        state.activeWin = undefined;
+        const next = views.get(id)?.wins.get(activeId);
+        if (next) cx.win.setActive(next);
+        // A row of a view of rows is reached by scrolling its group as well as by the camera, and a rebuilt group starts at
+        // the top. While the locked camera rests on or flies to this view, frame the window again: at once when the camera
+        // already rests at its aim (nothing on screen moves), and as a new aim otherwise. The aim is read, not the current
+        // view: a flight to Settings can pass over another view on the way. A free camera is the person's and stays.
+        const aim = next && state.canvasLock ? camera.target?.() : undefined;
+        const frame = aim && frameOf(views.get(id)!);
+        if (next && aim && frame && aim.cx >= frame.x && aim.cx <= frame.x + frame.w && aim.cy >= frame.y && aim.cy <= frame.y + frame.h) {
+          const there = !camera.isMoving && Math.abs(aim.cx - camera.cam.cx) < 1 && Math.abs(aim.cy - camera.cam.cy) < 1 && Math.abs(aim.z - camera.cam.z) < 1e-3;
+          cx.nav.focusWindow(next, there);
+        }
+      }
       cx.tree.render();
       cx.pill.paint();
     },
