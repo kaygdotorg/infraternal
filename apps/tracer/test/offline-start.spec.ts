@@ -228,9 +228,11 @@ test("Try again in lie-fi leaves no interval or animation running once the offli
     const live = (): Promise<number> => page.evaluate(() => (window as unknown as Timers).__timers.live());
     const framesIn2s = async (): Promise<number> => {
       const start = await page.evaluate(() => (window as unknown as Timers).__timers.frames());
+      // sleep: the measurement window itself; a still card must draw no frames in it, so there is no event to wait for.
       await page.waitForTimeout(2_000);
       return (await page.evaluate(() => (window as unknown as Timers).__timers.frames())) - start;
     };
+    // sleep: lets the card's own entry animation end, so the count measures only what keeps running afterwards.
     await page.waitForTimeout(500);
     const before = { live: await live(), frames: await framesIn2s() };
     for (let i = 0; i < 3; i++) {
@@ -241,6 +243,7 @@ test("Try again in lie-fi leaves no interval or animation running once the offli
       await expect.poll(() => clicked!.evaluate((element) => element.isConnected), { timeout: 6_000 }).toBe(false);
       await expect(page.getByRole("button", { name: "Try again" })).toBeEnabled();
     }
+    // sleep: lets the last card's entry animation end, as before the first count.
     await page.waitForTimeout(500);
     const after = { live: await live(), frames: await framesIn2s() };
     console.log(`offline-start retries: live intervals ${before.live} -> ${after.live}, frames per 2 s ${before.frames} -> ${after.frames}`);
