@@ -9,6 +9,7 @@
  * link the chunk into the deferred class again and move nothing.
  */
 import type { Ctx, ViewRec, WinRec } from "../context";
+import type { NavCheck } from "../camera/lock";
 import { COLUMN_GAP } from "../layout/geometry";
 import { freshColumnId, columnEls } from "../layout/columns";
 import { setColumnWidth } from "../layout/column-els";
@@ -52,11 +53,11 @@ const fadeIn = (el: HTMLElement): Promise<void> =>
  */
 export interface SplitModule {
   /** Divides a terminal window's own space into two windows (see `WindowsModule.split`). */
-  split(rec: WinRec, direction: "down" | "right"): Promise<boolean>;
+  split(rec: WinRec, direction: "down" | "right", current?: NavCheck): Promise<boolean>;
   /** Opens a new full-size window next to a terminal window (see `WindowsModule.newWindow`). */
-  newWindow(rec: WinRec, side: "right" | "below", session?: string): Promise<void>;
+  newWindow(rec: WinRec, side: "right" | "below", session?: string, current?: NavCheck): Promise<void>;
   /** Splits `rec` with an already made model: the undo of a close puts a split half back this way. */
-  splitInto(rec: WinRec, direction: "down" | "right", nm: WindowModel): Promise<void>;
+  splitInto(rec: WinRec, direction: "down" | "right", nm: WindowModel, current?: NavCheck): Promise<void>;
 }
 
 /** Makes the split actions for the canvas `cx`. Only on-demand code may import this file (see the module comment). */
@@ -81,13 +82,13 @@ export function createSplit(cx: Ctx): SplitModule {
     return !!colEl && colEl.querySelectorAll(":scope > .ui-window").length === 1;
   };
 
-  const split = async (rec: WinRec, direction: "down" | "right"): Promise<boolean> => {
+  const split = async (rec: WinRec, direction: "down" | "right", current?: NavCheck): Promise<boolean> => {
     if (!isTerminal(rec)) return false;
-    await splitInto(rec, direction, cx.adapters.sessions.open(rec.model.host, { from: rec.model }));
+    await splitInto(rec, direction, cx.adapters.sessions.open(rec.model.host, { from: rec.model }), current);
     return true;
   };
 
-  const newWindow = async (rec: WinRec, side: "right" | "below", session?: string): Promise<void> => {
+  const newWindow = async (rec: WinRec, side: "right" | "below", session?: string, current?: NavCheck): Promise<void> => {
     if (!isTerminal(rec)) return;
     const instant = triggeredByKeyboard();
     const nm = session ? { ...cx.adapters.sessions.open(rec.model.host, { session }), splitOf: rec.model.id } : cx.adapters.sessions.open(rec.model.host, { from: rec.model });
@@ -143,7 +144,7 @@ export function createSplit(cx: Ctx): SplitModule {
     rec.binding?.refit();
     // A new window by mouse glides the others aside (FLIP), as a new column always has. A keyboard action is instant.
     if (!instant) flip.play(before, false, SPLIT_GLIDE);
-    land(b, instant);
+    land(b, instant, current);
     b.binding?.refit();
     cx.store.changed();
     if (fading) await fading;
@@ -152,9 +153,11 @@ export function createSplit(cx: Ctx): SplitModule {
   /**
    * Brings a new window in: it becomes the active one, the camera brings it fully into view and it takes the keys.
    * A keyboard action lands in the same frame. The keyboard only follows on a device that has one (a phone is never
-   * asked to open it).
+   * asked to open it). When `current` says a newer navigation started meanwhile (#775), the window stays where it was made: no
+   * camera move and no keys, so the person stays where they went.
    */
-  const land = (b: WinRec, instant: boolean): void => {
+  const land = (b: WinRec, instant: boolean, current?: NavCheck): void => {
+    if (current && !current()) return;
     cx.win.setActive(b);
     cx.nav.focusWindow(b, instant);
     if (!coarse.matches) b.binding?.focus();
@@ -166,7 +169,7 @@ export function createSplit(cx: Ctx): SplitModule {
    * split right, goes through the grid: the windows around it span the new half. Splits are windows in the one structure:
    * no nesting, and the total footprint does not change.
    */
-  const splitInto = async (rec: WinRec, direction: "down" | "right", nm: WindowModel): Promise<void> => {
+  const splitInto = async (rec: WinRec, direction: "down" | "right", nm: WindowModel, current?: NavCheck): Promise<void> => {
     const instant = triggeredByKeyboard();
     cx.store.changed({ windowId: nm.id, anchorId: rec.model.id, axis: direction });
     const c = rec.owner;
@@ -217,7 +220,7 @@ export function createSplit(cx: Ctx): SplitModule {
     const fading = instant ? undefined : fadeIn(b.card.root);
     cx.tree.render();
     rec.binding?.refit();
-    land(b, instant);
+    land(b, instant, current);
     // The new size is final at once, so the terminals refit now and the layout is saved now.
     b.binding?.refit();
     cx.store.changed();

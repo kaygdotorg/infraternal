@@ -39,7 +39,9 @@ const GO_ONLY = new Set(["view", "overview", "settings", "win", "access"]);
  * Runs a `canvas:` palette action (open a view, split, remove a host, and so on); `selected` is the window that was active when
  * the palette opened. `current` is the navigation check taken when an action that moves the camera was sent (Nav.begin). A
  * {@link GO_ONLY} action is dropped when a newer navigation started while its chunk loaded, and one that waits again (a
- * Settings lookup, the Access popover) asks again before it acts (#775). Actions that move nothing have no check.
+ * Settings lookup, the Access popover) asks again before it acts (#775). A create action
+ * always makes its window; when its check is false by the time it does, the camera does not move to it (Nav.hold). Actions that
+ * move nothing have no check.
  */
 export function dispatchCanvasAction(cx: Ctx, detail: CanvasAction, selected: WinRec | undefined, current?: NavCheck): void {
   const { core, views } = cx;
@@ -47,6 +49,15 @@ export function dispatchCanvasAction(cx: Ctx, detail: CanvasAction, selected: Wi
   // Focus can change while the chunk loads; a closed selection must never redirect to another window.
   const active = selected?.owner.wins.get(selected.model.id) === selected ? selected : undefined;
   const still: NavCheck = current ?? (() => true);
+  // A create action whose navigation is no longer the newest still makes its window, but the camera, the active window and the
+  // keyboard focus stay with the newer navigation (#775).
+  const placed = (run: () => void): void => {
+    if (still()) { run(); return; }
+    const was = cx.state.activeWin, focused = typeof document === "undefined" ? null : document.activeElement as HTMLElement | null;
+    cx.nav.hold(run);
+    if (cx.state.activeWin !== was && (!was || was.owner.wins.get(was.model.id) === was)) cx.win.setActive(was);
+    if (focused && document.activeElement !== focused && focused.isConnected) focused.focus?.({ preventScroll: true });
+  };
   if (GO_ONLY.has(kind ?? "") && !still()) return;
   if (kind === "view" && value) { cx.nav.flyView(value as ViewId); }
   else if (kind === "overview") cx.nav.showOverview();
@@ -54,8 +65,8 @@ export function dispatchCanvasAction(cx: Ctx, detail: CanvasAction, selected: Wi
   else if (kind === "windowdocs") { if (active) void onDemand(() => import("../windows/docs-action.on-demand")).then((m) => { m.openWindowDocs(cx, active); }); }
   else if (kind === "share") void cx.sharing?.open();
   else if (kind === "unlink") cx.sharing?.unlinkCurrent();
-  else if (kind === "split") { if (active && isTerminal(active)) void cx.win.split(active, value === "right" ? "right" : "down"); }
-  else if (kind === "new") { if (active && isTerminal(active)) void cx.win.newWindow(active, value === "right" ? "right" : "below"); }
+  else if (kind === "split") { if (active && isTerminal(active)) void cx.win.split(active, value === "right" ? "right" : "down", still); }
+  else if (kind === "new") { if (active && isTerminal(active)) void cx.win.newWindow(active, value === "right" ? "right" : "below", undefined, still); }
   else if (kind === "close") { if (active && active.model.kind !== "node" && active.model.kind !== "settings" && active.model.kind !== "docs") cx.win.closeKey(active); }
   else if (kind === "canvaslock") cx.nav.setCanvasLock(value === "on");
   else if (kind === "inputlock") cx.inputLock.toggle();
@@ -75,7 +86,7 @@ export function dispatchCanvasAction(cx: Ctx, detail: CanvasAction, selected: Wi
   else if (kind === "rename" && value) {
     // Goes to the Mesh view, where the host's card opens its name field as soon as the card is on screen.
     const host = decodeURIComponent(value);
-    cx.nav.flyView("mesh");
+    placed(() => cx.nav.flyView("mesh"));
     beginRename(cx, host);
   }
   else if (kind === "access" && value) {
@@ -99,15 +110,15 @@ export function dispatchCanvasAction(cx: Ctx, detail: CanvasAction, selected: Wi
       press();
     }, 350);
   }
-  else if (kind === "open" && value) cx.win.open(value);
+  else if (kind === "open" && value) placed(() => { cx.win.open(value); });
   else if (kind === "appwin" && value) {
     const loading = cx.appWindows?.load();
-    if (loading) void loading.then((runtime) => runtime?.openFromPalette(value));
+    if (loading) void loading.then((runtime) => { placed(() => runtime?.openFromPalette(value)); });
   }
-  else if (kind === "session" && value) { const [host, sid] = value.split("/"); if (host && sid) cx.win.openSession(host, sid); }
+  else if (kind === "session" && value) { const [host, sid] = value.split("/"); if (host && sid) placed(() => { cx.win.openSession(host, sid); }); }
   else if (kind === "sessions") {
     const anchor = active?.card.header.querySelector<HTMLButtonElement>("[data-action='sessions']");
     if (active) window.setTimeout(() => cx.sessionUi?.toggleManager(active, anchor), 60);
   }
-  else if (kind === "ctr" && value && cx.adapters.containers) cx.win.open(cx.adapters.containers.host, value);
+  else if (kind === "ctr" && value && cx.adapters.containers) { const host = cx.adapters.containers.host; placed(() => { cx.win.open(host, value); }); }
 }

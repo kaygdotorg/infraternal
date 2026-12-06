@@ -57,6 +57,13 @@ export interface Nav {
    * It is one counter: no timer, nothing runs while idle.
    */
   begin(): NavCheck;
+  /**
+   * Runs `run` with every camera move ignored (flyView, focusWindow, goStop, showOverview, setCanvasLock): a window it opens is
+   * made and kept, but the camera stays where the person is. For an action that creates something and finishes after a newer
+   * navigation started (its check from `begin` is false): the newest navigation the person asked for wins (#775). Only the
+   * synchronous part of `run` is held.
+   */
+  hold(run: () => void): void;
 }
 
 /** The check of one navigation request: true while no newer request has started (see {@link Nav.begin}). */
@@ -111,7 +118,9 @@ export function createNav(cx: Ctx): Nav {
     paintLock();
     cx.pill.paint();
   };
-  const goStop = (c: ViewRec, i: number, instant = false, band?: number): void => { camera.flyTo(() => snapCam(c, i, band), instant); };
+  // How many `hold` calls are running: while it is above zero no camera move starts (see Nav.hold).
+  let held = 0;
+  const goStop = (c: ViewRec, i: number, instant = false, band?: number): void => { if (!held) camera.flyTo(() => snapCam(c, i, band), instant); };
   const overviewCam = (): Cam => {
     const frames = [...views.values()].map(cx.view.frameOf);
     if (!frames.length) return camera.fit({ x: 0, y: 0, w: 1, h: 1 }, 0.92, 1);
@@ -121,7 +130,7 @@ export function createNav(cx: Ctx): Nav {
   };
   const flyView = (id: ViewId, instant = false): void => {
     const c = views.get(id);
-    if (!c) return;
+    if (!c || held) return;
     state.currentView = id;
     // A graph too big to snap node by node opens fitted whole and free: zoom into a cluster from there.
     applyCanvasLock(!isFreeView(c.view));
@@ -134,15 +143,18 @@ export function createNav(cx: Ctx): Nav {
   let newest = 0;
   return {
     begin() { const mine = ++newest; return () => mine === newest; },
+    hold(run) { held++; try { run(); } finally { held--; } },
     settled: settle,
     stopsFor, nearestStop, goStop, windowInView: (c) => rows?.windowInView(c), applyCanvasLock, overviewCam, flyView,
     setCanvasLock(on, instant = false) {
+      if (held) return;
       applyCanvasLock(on);
       const c = views.get(state.currentView);
       if (on && c) goStop(c, nearestStop(c, cam.cx), instant);
     },
-    showOverview(instant = false) { applyCanvasLock(false); camera.flyTo(overviewCam, instant); },
+    showOverview(instant = false) { if (held) return; applyCanvasLock(false); camera.flyTo(overviewCam, instant); },
     focusWindow(rec, instant = false, keepFree = false) {
+      if (held) return;
       const c = rec.owner;
       if (keepFree && !state.canvasLock) {
         // The canvas lock stays off until a view switch or a fly-in: centre the window at the current zoom.
