@@ -8,10 +8,12 @@
 import { expect, test } from "playwright/test";
 import { FONTS } from "../../../packages/ui/src/fonts";
 
+/** The port of the test server; `TRACER_TEST_PORT`, default 4621. */
 const port = Number(process.env.TRACER_TEST_PORT ?? "4621");
+/** Where the pages under test are served. */
 const baseURL = `http://localhost:${port}`;
 
-// Row 0 box top, rows 1-2 box sides, row 3 box bottom; rows 4-5 solid blocks; row 6 upper then lower halves; row 7 quadrants; row 8 shades.
+/** The screen under test. Row 0 is a box top, rows 1-2 box sides, row 3 a box bottom; rows 4-5 solid blocks; row 6 upper then lower halves; row 7 quadrants; row 8 shades. */
 const frame = [
   "┌" + "─".repeat(20) + "┐", "│" + " ".repeat(20) + "│", "│" + " ".repeat(20) + "│", "└" + "─".repeat(20) + "┘",
   "█".repeat(20), "█".repeat(20), "▀".repeat(10) + "▄".repeat(10), "▘▝▖▗▚▞▙▛▜▟".repeat(2), "░".repeat(6) + "▒".repeat(6) + "▓".repeat(6), "",
@@ -30,6 +32,7 @@ for (const font of FONTS) for (const dpr of [1, 2]) {
       const { bytes } = await (await context.request.post("/__mock/text-output", { data: { text: frame } })).json() as { bytes: number };
       await expect.poll(() => page.evaluate(() => window.__tracerTestDouble?.rendererMetrics()?.outputSequence), { timeout: 30_000 }).toBe(String(bytes));
       await page.evaluate(() => window.__tracerTestDouble?.freezeCursorForTest());
+      // sleep: the frozen cursor repaints once; there is no event for "the canvas has settled" to wait on.
       await page.waitForTimeout(100);
       const r = await page.evaluate(() => {
         const canvas = document.querySelector<HTMLCanvasElement>("#terminal-host canvas")!;
