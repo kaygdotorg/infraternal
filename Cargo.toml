@@ -244,6 +244,10 @@ opt-level = "z"
 
 # Keep the D289 SSH engine's transport fixes and optional algorithms reviewable.
 [patch.crates-io]
+# Opt-in credential proxy receive-buffer erasure (#609).
+http = { git = "https://github.com/kaygdotorg/http", rev = "acdc6e48e99830123bfa1a82b8bdda44743fc71c" }
+hyper = { git = "https://github.com/kaygdotorg/hyper", rev = "b547ede13e761564fd58e1d0db633c9f3ee46aa7" }
+rustls = { git = "https://github.com/kaygdotorg/rustls", rev = "9256f01b99213c95f066fc5192955c8130c3f032" }
 # Clear temporary ML-DSA key material until a release includes the fix (#762).
 libcrux-ml-dsa = { git = "https://github.com/kaygdotorg/libcrux", rev = "18aae34b52c1b5abe5ce9d9eb216c81c9e9f54bd" }
 russh = { path = "vendor/russh" }
