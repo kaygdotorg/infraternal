@@ -1524,12 +1524,15 @@ async fn a_stalled_reap_of_the_launcher_stays_inside_the_single_deadline() {
     super::cleanup(&mut parts, super::SHUTDOWN).await;
     let spent = started.elapsed();
     REAP_STALLS.with(|stalls| stalls.set(false));
+    // The kernel carries out the kill in real time, but this test's clock is paused: a tokio sleep
+    // here ends at once in virtual time, so on a loaded host the check ran before the launcher was
+    // scheduled to die (#705, J1921). Wait on the real clock, bounded by the iteration limit.
     for _ in 0..200 {
         if !alive(pid) {
             break;
         }
-        // sleep: poll interval between checks; the loop ends on its condition and is bounded by its iteration limit
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        // sleep: real-time poll interval between checks; the loop ends on its condition and is bounded by its iteration limit
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
     let left = alive(pid);
     if left {
