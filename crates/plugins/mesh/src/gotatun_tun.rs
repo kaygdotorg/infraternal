@@ -1913,7 +1913,7 @@ mod tests {
                     plaintext.resize(if full { mtu } else { length + 15 }, 0);
 
                     let Some(WgKind::Data(encrypted)) =
-                        sender.handle_outgoing_packet(segment, Some(&mut watcher))
+                        sender.handle_outgoing_packet(segment, || watcher.get())
                     else {
                         panic!("expected an encrypted data packet");
                     };
