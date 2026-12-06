@@ -235,8 +235,8 @@
 .sh-root .ui-edge, .terminal-screen[data-shell] .palette .ui-edge { z-index: calc(var(--z-content) + 1); }
 :is(.sh-root, .palette) .ui-edge::after { content: none; }
 :is(.sh-root, .palette) .ui-edge { --ui-edge-blur: 9px; } /* short and soft (D432) */
-/* The edge under a window's heading is lighter still (owner, 2026-12-06: "you made the progressive blur too strong again and why is there a fade at the top again"): 4 px at the strongest, no wash. */
-.sh-root .sh-column .ui-edge[data-side="top"] { --ui-edge-blur: 4px; --ui-edge-wash: 0%; }
+/* A top edge (under a window's heading, under the sidebar's wordmark) is lighter still (owner, 2026-12-06: "you made the progressive blur too strong again and why is there a fade at the top again"): 4 px at the strongest, no wash. */
+:is(.sh-root, .palette) .ui-edge[data-side="top"] { --ui-edge-blur: 4px; --ui-edge-wash: 0%; }
 /* An edge at the top or bottom of a window follows the window's rounded corners: it blurs nothing outside them. */
 .sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="top"] { border-radius: var(--sh-radius-window) var(--sh-radius-window) 0 0; }
 .sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="bottom"] { border-radius: 0 0 var(--sh-radius-window) var(--sh-radius-window); }
