@@ -6730,3 +6730,13 @@ access (#341 B19).
      - **Rejected:** moving revoked keys into the shared unknown-bearer
        bucket (one leaked old key could use up everyone's unknown-bearer
        budget).
+464. **Coding ligatures are on by default in the terminal (owner, 2026-12-05,
+     #691; supersedes the terminal part of D175):** "check which fonts have
+     ligatures, enable by default". The terminal draws coding ligatures on
+     the cell grid. A per-account Ligatures switch (with the per-device
+     override) turns them off. The font list marks which fonts form them.
+     D175's rule that the terminal shows ligatures only where every glyph
+     stays on its cell no longer applies. Where the switch lives is still
+     open (Z35).
+     - **Rejected:** keeping terminal ligatures off by default (against the
+       owner's words).
