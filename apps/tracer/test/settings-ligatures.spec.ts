@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The Ligatures switch and the font list's note (#691, J1854). Settings > Terminal > Display has one row, "Ligatures", on by default;
- * turning it off is remembered across a reload and redraws the terminal at once. Settings > Appearance > Themes names the fonts that have
- * coding ligatures in each row's note, and no other. Runs on the production tracer build at a desktop and a phone viewport.
+ * The Ligatures switch and the terminal font list's note on the shell (#691, J1854). Settings > Terminal > Display has one row,
+ * "Ligatures", on by default; turning it off is remembered across a reload. The Terminal font choice in Settings > Themes names the
+ * fonts that have coding ligatures in its list, and no other. Runs on the production tracer build at a desktop and a phone viewport.
  */
 import { expect, test, type Page } from "playwright/test";
 import { mkdirSync } from "node:fs";
@@ -17,11 +17,13 @@ const VIEWPORTS = [
 /** Where the screenshots go (outside the checkout). */
 const OUT = tracerEvidencePath("ligatures-settings");
 
-/** Opens the clusters mock and then the named Settings window. */
-async function open(page: Page, section: string, theme = "ink"): Promise<void> {
-  await page.goto(`/?mock=1&proto=clusters&scene=3&theme=${theme}&bg=soft`);
-  await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
-  await page.evaluate((s) => (window as unknown as { __tracerClusters: { openSettings(section: string): void } }).__tracerClusters.openSettings(s), section);
+/** Opens the shell on one Settings page (`terminal/display`, `themes`) and waits until its window is drawn. */
+async function open(page: Page, path: string, theme: string, reset = true): Promise<void> {
+  if (reset) await page.request.post("/__mock/reset");
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.goto(`/?mock=1&proto=product&fresh=1&theme=${theme}&bg=none#/settings/${path}`);
+  await expect(page.locator(".sh-root .ui-window:visible").first()).toBeVisible({ timeout: 20_000 });
+  await page.evaluate(() => document.fonts.ready);
 }
 
 for (const viewport of VIEWPORTS) for (const theme of ["ink", "paper"]) {
@@ -30,38 +32,35 @@ for (const viewport of VIEWPORTS) for (const theme of ["ink", "paper"]) {
 
     test("Terminal > Display has the Ligatures switch, on by default; off is remembered", async ({ page }) => {
       mkdirSync(OUT, { recursive: true });
-      await open(page, "terminal.display", theme);
+      await open(page, "terminal/display", theme);
       const input = page.getByRole("switch", { name: "Ligatures" });
       await expect(input).toHaveCount(1, { timeout: 15_000 });
-      await expect(page.locator('.ui-window[data-window-id="s-terminal-display"]')).toContainText("Display");
       await expect(input).toBeChecked();
-      await page.locator('.ui-window[data-window-id="s-terminal-display"]').screenshot({ path: `${OUT}/${viewport.name}-${theme}-ligatures-on.png` });
+      const win = page.locator(".sh-root .ui-window[aria-current]").first();
+      await win.screenshot({ path: `${OUT}/${viewport.name}-${theme}-ligatures-on.png` });
       await input.click();
       await expect(input).not.toBeChecked();
-      await page.locator('.ui-window[data-window-id="s-terminal-display"]').screenshot({ path: `${OUT}/${viewport.name}-${theme}-ligatures-off.png` });
+      await win.screenshot({ path: `${OUT}/${viewport.name}-${theme}-ligatures-off.png` });
       await page.reload();
-      await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
-      await page.evaluate(() => (window as unknown as { __tracerClusters: { openSettings(section: string): void } }).__tracerClusters.openSettings("terminal.display"));
+      await expect(page.locator(".sh-root .ui-window:visible").first()).toBeVisible({ timeout: 20_000 });
       await expect(page.getByRole("switch", { name: "Ligatures" })).not.toBeChecked({ timeout: 15_000 });
     });
 
-    test("the font list says which fonts have ligatures", async ({ page }) => {
-      await open(page, "appearance.themes", theme);
-      const rows = page.locator('.ui-window[data-window-id="s-appearance-themes"] [data-kind="font"] .ui-sp-row');
-      await expect(rows.first()).toBeVisible({ timeout: 15_000 });
-      for (const font of FONTS) {
-        const hint = await rows.filter({ has: page.locator(`.ui-sp-label:text-is("${font.label}")`) }).first().getAttribute("data-hint");
-        expect(hint ?? "", font.id).toBe([font.hint, font.ligatures ? "ligatures" : ""].filter(Boolean).join(" · "));
+    test("the Terminal font list says which fonts have ligatures", async ({ page }) => {
+      mkdirSync(OUT, { recursive: true });
+      await open(page, "themes", theme);
+      await page.getByRole("button", { name: /^Terminal:/ }).click();
+      const options = page.locator(".ui-select-option");
+      await expect(options.first()).toBeVisible({ timeout: 15_000 });
+      for (const option of await options.all()) {
+        const name = await option.evaluate((el) => el.firstElementChild?.textContent ?? el.textContent ?? "");
+        const label = name.replace(/ligatures$/, "").trim();
+        const font = FONTS.find((f) => f.label === label);
+        expect(font, `a font named ${label}`).toBeDefined();
+        const noted = (await option.locator(".ui-select-note").count()) === 1;
+        expect(noted, font!.id).toBe(font!.ligatures === true);
       }
-      // Picking a font shows its note under the list: "Fira Code" says ligatures, "Geist Mono" says nothing.
-      const win = page.locator('.ui-window[data-window-id="s-appearance-themes"]');
-      await rows.filter({ has: page.locator('.ui-sp-label:text-is("Fira Code")') }).first().click();
-      const note = win.locator('[data-kind="font"] .ui-row-card-note');
-      await expect(note).toContainText("ligatures");
-      await note.scrollIntoViewIfNeeded();
-      await win.screenshot({ path: `${OUT}/${viewport.name}-${theme}-font-note-fira.png` });
-      await rows.filter({ has: page.locator('.ui-sp-label:text-is("Geist Mono")') }).first().click();
-      await expect(note).not.toContainText("ligatures");
+      await page.locator(".ui-select-list").screenshot({ path: `${OUT}/${viewport.name}-${theme}-font-list.png` });
     });
   });
 }
