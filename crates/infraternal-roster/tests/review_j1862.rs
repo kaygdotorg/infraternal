@@ -68,10 +68,14 @@ fn issue(fx: &Fixture, keeper: &mut Keeper, max_uses: u32) -> (PolicyId, SetupSe
         issuer: fx.admin.admin_id(),
         not_before: 0,
         not_after: 10_000,
+        inactivity_seconds: None,
+        initial_deadline: 10_000,
         max_uses,
         allowed_kinds: 1,
         allowed_modes: 1,
         tags: vec![],
+        settings_digest: [0; 32],
+        offline_seconds: None,
         secret_commitment: commit(&policy_id, &secret).0,
     };
     let p = propose(
