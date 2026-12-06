@@ -193,7 +193,12 @@ impl ServerCertVerifier for NodeVerifier {
         }
         let trusted = X509StoreContext::new()
             .and_then(|mut context| {
-                context.init(&self.roots, &leaf, &chain, |context| context.verify_cert())
+                context.init(
+                    &self.roots,
+                    &leaf,
+                    &chain,
+                    openssl::x509::X509StoreContextRef::verify_cert,
+                )
             })
             .map_err(refused)?;
         if !trusted {
