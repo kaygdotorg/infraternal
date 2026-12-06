@@ -77,23 +77,12 @@ async function serverStatus(page: Page, id: string): Promise<number> {
   return page.evaluate(async (profile) => (await fetch("/v1/mesh/browser-extension/status", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: profile }) })).status, id);
 }
 
-/** Opens Settings → You → Browser Extension from the palette and returns its window. */
+/** Opens Settings → You → Browser Extension by its shell address and returns the shell, whose page holds the rows. */
 async function openWindow(page: Page) {
-  await page.keyboard.press("Control+Shift+K");
-  await expect(page.locator("#palette")).toBeVisible({ timeout: 10_000 });
-  await page.locator("#palette-input").fill("Browser Extension");
-  await page.locator('#palette-results [data-action="canvas:settings:you.browser-extension"]').click();
-  const window = page.locator('[data-window-id="s-you-browser-extension"]');
-  await expect(window).toBeVisible({ timeout: 10_000 });
-  // Opening a window flies the camera to it: wait until the window stops moving before anything is pressed.
-  let last = "";
-  await expect.poll(async () => {
-    const now = JSON.stringify(await window.boundingBox());
-    const still = now === last;
-    last = now;
-    return still;
-  }, { timeout: 10_000, intervals: [150] }).toBe(true);
-  return window;
+  await page.evaluate(() => { location.hash = "#/settings/you/browser-extension"; });
+  const shell = page.locator(".sh-root");
+  await expect(shell.getByText("This browser", { exact: true })).toBeVisible({ timeout: 15_000 });
+  return shell;
 }
 
 test("Connect this browser with the real unpacked extension, inside and after the admin window", async () => {
@@ -127,7 +116,7 @@ test("Connect this browser with the real unpacked extension, inside and after th
     await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
     await page.locator(".auth-check").click();
     await page.getByRole("button", { name: "Open infraternal" }).click();
-    await page.locator(".cl-viewport").waitFor();
+    await page.locator(".sh-root").waitFor({ timeout: 60_000 });
 
     const window = await openWindow(page);
     const connect = window.getByRole("button", { name: /Connect this browser/ });
