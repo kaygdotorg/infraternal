@@ -5,7 +5,7 @@ use hickory_proto::{
     op::{Message, Query},
     rr::{Name, RData, RecordType},
 };
-use infraternal_plugin_mesh::node::{EngineKind, Node};
+use infraternal_plugin_mesh::node::Node;
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
@@ -271,7 +271,7 @@ fn hosts_file_refusal_does_not_delay_revocation() {
     };
     let state = Path::new("/run/j1743/hosts");
     fs::DirBuilder::new().mode(0o700).create(state).unwrap();
-    let mut node = Node::restore_with_engine(state, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore_awaiting_dns(state).unwrap();
     let key = node.up().unwrap().public_key;
     let old_peer = infraternal_plugin_mesh::policy::model::NodeId(9);
     let new_owner = infraternal_plugin_mesh::policy::model::NodeId(10);
@@ -362,7 +362,7 @@ fn dns_host_stub_handoff_and_restart() {
         53,
     ));
     let path = Path::new("/run/j1743");
-    let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore_awaiting_dns(path).unwrap();
     let key = node.up().unwrap().public_key;
     assert!(node.chunk(restart_snapshot(2, key)).unwrap());
     let dns = node.dns_state();
@@ -460,7 +460,7 @@ fn dns_host_stub_handoff_and_restart() {
         assert_eq!(child.wait().unwrap().code(), Some(53));
         let stopped = Instant::now();
         refuse_backend_update();
-        let mut node = Node::restore_with_engine(&child_path, EngineKind::GotaTun).unwrap();
+        let mut node = Node::restore_awaiting_dns(&child_path).unwrap();
         let key = node.config().unwrap().local_key.unwrap();
         let expected = Some([10, 254, 0, 3].into());
         let endpoint = (Ipv4Addr::LOCALHOST, infraternal_plugin_mesh::dns::DNS_PORT).into();

@@ -91,7 +91,6 @@ def soak_environment(
     if pipeline_diagnostics and queue_depth_sampling:
         raise ValueError("full pipeline logging and sampled queue depth are mutually exclusive")
     environment = dict(source)
-    environment["INFRATERNAL_MESH_ENGINE"] = "gotatun"
     for name in tuple(environment):
         if name.startswith("GOTATUN_DIAG_"):
             environment.pop(name)

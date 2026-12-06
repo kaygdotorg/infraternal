@@ -574,7 +574,6 @@ impl MeshNodePlugin {
             "side_socket": side_port(node),
             "server_link": self.server_link,
             "engine": engine_health(node),
-            "engine_selection": engine_selection(node),
             "enforcement": access_enforcement(node),
             "kernel_guard": kernel_guard_status(node),
         });
@@ -1706,18 +1705,10 @@ impl AgentPlugin for MeshNodePlugin {
 }
 
 /// Whether this node installs and enforces the subnet routes it receives (D197 M3), so the coordinator may
-/// send them: a Linux node on the default `GotaTun` engine, whose packet filter polices routed and forwarded
-/// flows at the TUN edge (D164, D384), and every Mac. The kernel `WireGuard` fallback (D346) answers like an
-/// older node: it gets no networks, and its kernel table keeps refusing all forwarding.
-#[cfg(target_os = "linux")]
-fn understands_routes(node: &Node) -> bool {
-    node.engine_selection().engine == crate::node::EngineKind::GotaTun
-}
-
-/// A Mac is a client of subnet routes (#580): its `GotaTun` device routes the networks it may reach into its
-/// utun (root mode itself, user mode through the helper), and the shared packet filter polices the routed
-/// flows. It never serves networks, so its forwarding switch stays off.
-#[cfg(target_os = "macos")]
+/// send them: always. A Linux node's `GotaTun` packet filter polices routed and forwarded flows at the TUN
+/// edge (D164, D384). A Mac is a client of subnet routes (#580): its `GotaTun` device routes the networks it
+/// may reach into its utun (root mode itself, user mode through the helper), and never serves networks, so
+/// its forwarding switch stays off. The probe keeps the question for nodes that cannot answer it.
 const fn understands_routes(_node: &Node) -> bool {
     true
 }
@@ -1744,11 +1735,6 @@ fn change_advertised(
     networks: Vec<crate::policy::networks::Network>,
     add: bool,
 ) -> Result<bool, &'static str> {
-    if add && !understands_routes(node) {
-        return Err(
-            "Subnet routes need the GotaTun mesh engine, the default; this machine runs kernel WireGuard.",
-        );
-    }
     let before = node
         .advertised_routes()
         .map_err(|_| "The advertised networks could not be read from this machine's mesh state.")?;
@@ -1884,41 +1870,18 @@ fn engine_health(_node: &Node) -> serde_json::Value {
     serde_json::Value::Null
 }
 
-/// The engine this node runs and why (D346).
-#[cfg(target_os = "linux")]
-fn engine_selection(node: &Node) -> serde_json::Value {
-    json!(node.engine_selection())
-}
-
-/// The Mac node has one engine, `GotaTun`, and no choice to make.
-#[cfg(target_os = "macos")]
-fn engine_selection(_node: &Node) -> serde_json::Value {
-    json!({"engine":"gotatun","reason":"default"})
-}
-
 /// Whether this node's engine walks an ordered candidate list (#515), and so may tell the
-/// coordinator it accepts one: only `GotaTun`. Kernel `WireGuard` installs just the first
-/// candidate, so it answers like an older node and keeps getting one public address. That node
-/// also reports no LAN addresses; its peers still reach it through the reflexive address.
-#[cfg(target_os = "linux")]
-fn walks_candidates(node: &Node) -> bool {
-    node.engine_selection().engine == crate::node::EngineKind::GotaTun
-}
-
-/// The Mac node runs `GotaTun` and walks its candidate lists with the same bookkeeping as Linux
-/// (#515, J704), so it always accepts a list and reports its LAN addresses.
-#[cfg(target_os = "macos")]
+/// coordinator it accepts one: always, because `GotaTun` walks its candidate lists with the same
+/// bookkeeping on Linux and the Mac (#515, J704), and reports its LAN addresses.
 const fn walks_candidates(_node: &Node) -> bool {
     true
 }
 
-/// Name the packet path that actually enforces this node's access rules.
+/// Name the packet path that actually enforces this node's access rules: the `GotaTun` TUN
+/// boundary in userspace (D384).
 #[cfg(target_os = "linux")]
-fn access_enforcement(node: &Node) -> &'static str {
-    match node.engine_selection().engine {
-        crate::gotatun_node::EngineKind::GotaTun => "userspace",
-        crate::gotatun_node::EngineKind::Kernel => "kernel",
-    }
+fn access_enforcement(_node: &Node) -> &'static str {
+    "userspace"
 }
 
 /// macOS always enforces access rules at the userspace `GotaTun` TUN boundary.
@@ -2653,13 +2616,12 @@ mod tests {
         plugin.call("mesh.down", b"{}").expect("cleanup");
     }
 
-    /// `mesh.peers` reads its counters from the `GotaTun` engine when that is the selected engine.
+    /// `mesh.peers` reads its counters from the running `GotaTun` engine.
     #[test]
     #[ignore = "Run inside a disposable network namespace with CAP_NET_ADMIN."]
     fn mesh_peers_action_reads_counters_from_the_selected_gotatun_engine() {
         use crate::{
             dataplane::{DefaultPolicy, Peer, PeerPolicy},
-            node::EngineKind,
             policy::{
                 model::{Addresses, NodeId},
                 rules::TrafficPolicy,
@@ -2674,12 +2636,8 @@ mod tests {
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
             .expect("restrict state directory");
         let mut plugin = MeshNodePlugin::new(&directory);
-        // GotaTun is selectable but not the default, so select it here, before the first action
-        // would restore the node with the default engine.
-        plugin.owner.lock().expect("node owner").node = Some(
-            Node::restore_with_engine(&directory, EngineKind::GotaTun)
-                .expect("restore with GotaTun"),
-        );
+        plugin.owner.lock().expect("node owner").node =
+            Some(Node::restore(&directory).expect("restore with GotaTun"));
         let (_, peer_key) = Key::generate().expect("peer key");
         let chunk = Chunk {
             authority_epoch: None,
@@ -2754,32 +2712,6 @@ mod tests {
         assert!(stopped.is_ok(), "mesh cleanup failed: {stopped:?}");
     }
 
-    /// D346: the status names the engine and why: `GotaTun` by default, and an engine chosen in
-    /// code as chosen. Built from fresh nodes, so the host's links and packet filter play no part.
-    #[test]
-    fn status_reports_the_default_engine_when_nothing_was_chosen() {
-        assert_eq!(
-            engine_selection(&Node::default()),
-            serde_json::json!({"engine":"gotatun","reason":"default"})
-        );
-        assert_eq!(
-            engine_selection(&Node::default().with_engine(crate::node::EngineKind::Kernel)),
-            serde_json::json!({"engine":"kernel","reason":"chosen"})
-        );
-    }
-
-    /// J585 F5 (#515): only an engine that walks candidates may say it accepts them. A node that
-    /// installs just the first candidate would aim at a LAN address on another network when two
-    /// sites share a public address, and never try the reflexive address an older node gets.
-    #[test]
-    fn only_the_walking_engine_offers_candidates() {
-        assert!(walks_candidates(&Node::default()), "GotaTun walks");
-        assert!(
-            !walks_candidates(&Node::default().with_engine(crate::node::EngineKind::Kernel)),
-            "kernel WireGuard installs only the first candidate"
-        );
-    }
-
     #[test]
     fn node_actions_register_without_kernel_work_and_hide_machine_calls() {
         let mut registry = infraternal_plugin_api::PluginRegistry::default();
@@ -2832,103 +2764,6 @@ mod tests {
                 "forwarding drops",
                 "public TCP/80 and TCP/443 gate"
             ])
-        );
-    }
-    /// D386 lets mesh cleanup remove a recreated table in the product-owned namespace.
-    ///
-    /// It runs on the kernel `WireGuard` engine, where nft holds the full peer policy (D346), so
-    /// the recreated table is the one the grants live in.
-    #[test]
-    #[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
-    fn mesh_down_removes_a_recreated_product_table_and_keeps_explicit_off() {
-        use crate::{
-            dataplane::DefaultPolicy,
-            policy::model::{Addresses, NodeId},
-        };
-        use std::{
-            io::Write as _,
-            process::{Command, Stdio},
-        };
-        let _nft_override = crate::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
-        let nft = crate::host_firewall::discover_nft(None).expect("fixed-path nft fixture");
-        let mut plugin = MeshNodePlugin::from_node(
-            Node::default().with_engine(crate::gotatun_node::EngineKind::Kernel),
-        );
-        plugin.call("mesh.up", b"{}").expect("start");
-        let chunk = Chunk {
-            access_updates: Vec::new(),
-            authority_epoch: None,
-            rotation_operation: None,
-            local_key: None,
-            server: None,
-            node: NodeId(1),
-            #[cfg(feature = "mesh-dns")]
-            name: None,
-            #[cfg(feature = "mesh-dns")]
-            dns_suffix: crate::dataplane::DEFAULT_DNS_SUFFIX.to_owned(),
-            from_version: None,
-            version: 1,
-            index: 0,
-            last: true,
-            addresses: Addresses {
-                ipv4: "10.254.0.1".parse().expect("IPv4"),
-                ipv6: "fd01::1".parse().expect("IPv6"),
-            },
-            default_policy: DefaultPolicy::Allow,
-            exposure: None,
-            upserted: std::collections::BTreeMap::new(),
-            merged: std::collections::BTreeMap::new(),
-            removed: Vec::new(),
-            #[cfg(feature = "mesh-dns")]
-            peer_names: std::collections::BTreeMap::new(),
-            #[cfg(feature = "mesh-dns")]
-            removed_peer_names: Vec::new(),
-        };
-        plugin
-            .call(
-                "mesh.configure",
-                &serde_json::to_vec(&chunk).expect("chunk"),
-            )
-            .expect("configure");
-        let mut child = Command::new(&nft)
-            .args(["-f", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("fixture");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(b"delete table inet infraternal_mesh\nadd table inet infraternal_mesh\n")
-            .expect("fixture batch");
-        assert!(child.wait().expect("fixture status").success());
-        let down: serde_json::Value =
-            serde_json::from_slice(&plugin.call("mesh.down", b"{}").expect("mesh down"))
-                .expect("JSON");
-        assert_eq!(down["state"], "Off");
-        let status: serde_json::Value =
-            serde_json::from_slice(&plugin.call("mesh.status", b"{}").expect("status"))
-                .expect("JSON");
-        assert_eq!(status["state"], "Off");
-        assert!(
-            !Command::new(&nft)
-                .args(["-j", "list", "table", "inet", "infraternal_mesh"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .expect("inspect product table")
-                .success(),
-            "D386 cleanup removes the product-owned table even without its old marker"
-        );
-        assert_eq!(
-            plugin.call("mesh.identity", b"{}").expect("reconnect"),
-            b"null"
-        );
-        assert_eq!(
-            infraternal_plugin_api::ComponentPlugin::status(&plugin).active_work,
-            0
         );
     }
 }
