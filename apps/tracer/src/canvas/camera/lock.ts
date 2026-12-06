@@ -18,6 +18,7 @@ import { isFreeView, nearestStop as nearest, stopsFor as stops, type Stops } fro
 import { onDemand } from "../../on-demand";
 import { bounds, clamp, type Cam } from "./camera";
 
+/** Every way the camera is sent somewhere, the canvas lock and its stops; built once per canvas by {@link createNav} and shared as `cx.nav`. */
 export interface Nav {
   stopsFor(c: ViewRec): Stops;
   nearestStop(c: ViewRec, cx: number): number;

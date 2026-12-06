@@ -8,8 +8,11 @@
 import { afterAll, expect, test } from "bun:test";
 import type { Ctx, ViewRec, WinRec } from "../context";
 
+/** The globals this file replaces, put back after the last test. */
 const realWindow = globalThis.window;
+/** The real `matchMedia`, if the runner has one. */
 const realMatchMedia = globalThis.matchMedia;
+/** Stands in for `window`: the palette listens on it and the tests dispatch on it. */
 const events = new EventTarget();
 globalThis.window = Object.assign(events, { setTimeout: globalThis.setTimeout.bind(globalThis), clearTimeout: globalThis.clearTimeout.bind(globalThis) }) as unknown as Window & typeof globalThis;
 globalThis.matchMedia = (() => ({ matches: false })) as unknown as typeof matchMedia;
@@ -61,6 +64,7 @@ function rig(): Rig {
   };
 }
 
+/** Sends one canvas action the way the palette and the preview do. */
 const send = (action: string): void => { window.dispatchEvent(new CustomEvent("tracer:canvas-action", { detail: { action, source: "keyboard" } })); };
 /** Lets every queued chunk load and continuation run. */
 const drain = async (): Promise<void> => { for (let i = 0; i < 20; i++) await Promise.resolve(); await new Promise((r) => setTimeout(r, 0)); };

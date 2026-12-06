@@ -18,6 +18,7 @@ import { onDemand } from "../../on-demand";
  */
 const NAVIGATIONS = new Set(["view", "overview", "settings", "windowdocs", "win", "rename", "access", "open", "appwin", "session", "ctr", "split", "new"]);
 
+/** Puts the canvas rows into the command palette and runs their `canvas:` actions; returns the teardown. */
 export function installPalette(cx: Ctx): () => void {
   const { core, signal, state } = cx;
   // The rows are an on-demand module (palette-rows.on-demand.ts, D188), fetched as the palette is installed: a few KB, so it is

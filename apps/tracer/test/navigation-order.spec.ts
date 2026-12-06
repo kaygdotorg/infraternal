@@ -7,11 +7,15 @@
  */
 import { expect, test } from "playwright/test";
 
+/** The preview with the test double, on the Console scene, so a Settings window and a Console window both exist. */
 const URL = "/?mock=1&proto=clusters&docs=1&scene=3&theme=ink&bg=none";
 
+/** The part of the preview probe this spec reads. */
 interface Probe { canvasLock(): { view: string } }
+/** The view the camera is on now. */
 const view = (page: import("playwright/test").Page): Promise<string> =>
   page.evaluate(() => (window as unknown as { __tracerClusters: Probe }).__tracerClusters.canvasLock().view);
+/** The id of the active Settings window, if any. */
 const activeSettings = (page: import("playwright/test").Page): Promise<string | undefined> =>
   page.evaluate(() => document.querySelector<HTMLElement>('.cl[data-view="settings"] .ui-window[data-active]')?.dataset.windowId);
 
