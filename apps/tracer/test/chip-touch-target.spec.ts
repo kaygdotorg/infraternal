@@ -30,13 +30,13 @@ const open = async (page: Page): Promise<void> => {
   });
 };
 
-/** Each chip's visible box, and its `::after` slop read from computed style (px). */
+/** Each chip's visible box, and its `::after` target height read from computed style (px). */
 const measure = (page: Page) => page.evaluate(() => [...document.querySelectorAll<HTMLElement>("#chip-row .ui-chip")].map((c) => {
   const r = c.getBoundingClientRect();
   const a = getComputedStyle(c, "::after");
-  const slop = a.content === "none" || a.content === "normal" ? 0 : Math.abs(parseFloat(a.top)) + Math.abs(parseFloat(a.bottom));
+  const slop = a.content === "none" || a.content === "normal" ? 0 : parseFloat(a.height);
   const hit = document.elementFromPoint(r.left + r.width / 2, r.top - 4); // 4 px above the edge: inside the 5 px slop
-  return { label: c.textContent, height: r.height, hit: r.height + slop, aboveHits: hit === c };
+  return { label: c.textContent, height: r.height, hit: Math.max(r.height, slop), aboveHits: hit === c };
 }));
 
 test.describe("touch", () => {

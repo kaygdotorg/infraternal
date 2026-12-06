@@ -1307,9 +1307,10 @@
 .ui-chip[aria-pressed] { padding-right: 0.625rem; cursor: pointer; }
 .ui-chip[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 /* On a touch screen the chip is 34 px tall (2.125rem). The press target is 44 px (TASTE, design-foundations): an invisible
-   ::after adds 5 px above and below, so the look stays and the chip needs no extra height or margin. Chips in one row are
+   ::after, centred on the chip and at least 2.75rem tall, is the target, so the look stays and the chip needs no extra height
+   or margin (it is sized from its own centre, not from insets, which follow the chip's padding box and its border). Chips in one row are
    0.375rem apart, so the slop of two rows meets and the one later in the DOM takes the overlap. */
-@media (pointer: coarse) { .ui-chip[aria-pressed] { position: relative; } .ui-chip[aria-pressed]::after { content: ""; position: absolute; inset: -0.3125rem 0; } }
+@media (pointer: coarse) { .ui-chip[aria-pressed] { position: relative; } .ui-chip[aria-pressed]::after { content: ""; position: absolute; top: 50%; left: 0; right: 0; min-height: 2.75rem; translate: 0 -50%; } }
 
 /* Item states (branched.ts `state` and `mark`, and the session manager): an item is open (filled dot), detached
    (hollow dot) or exited (hollow square). A mark follows: new output is a quiet dot, a finished command a tick
