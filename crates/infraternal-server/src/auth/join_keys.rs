@@ -830,7 +830,9 @@ impl Auth {
 
         // The keeper owns expiry and renewal. The API row only projects ordered claims.
         let changed = project(&mut tx, &receipt, now).await?;
-        self.commit_join_key_inbox(tx, changed).await?;
+        self.commit_join_key_inbox(tx, changed)
+            .await
+            .map_err(|_| ClaimRefusal::Unavailable)?;
         drop(permit);
         Ok(ClaimReceipt {
             generation: receipt.receipt.generation,

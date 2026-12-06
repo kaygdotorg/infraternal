@@ -1496,7 +1496,7 @@ async fn source_admission(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     #[cfg(feature = "remote")]
-    if path == "/auth/machine-join" {
+    if request.uri().path() == "/auth/machine-join" {
         return match policy.auth.admit_join_source(source, now).await {
             Ok(()) => next.run(request).await,
             Err(refusal) => refusal.into_response(),
