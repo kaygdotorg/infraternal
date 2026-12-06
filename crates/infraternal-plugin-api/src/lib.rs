@@ -359,6 +359,17 @@ pub fn is_api_key_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// A join key keeps its row for its signed policy, so its ID stays the 32-byte bearer digest
+/// as unpadded base64url. The signed policy and its review receipts bind this exact value.
+/// Every other key uses the random ID that [`is_api_key_id`] accepts.
+#[must_use]
+pub fn is_join_key_id(id: &str) -> bool {
+    id.len() == 43
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Read visibility may follow any management action without introducing a view-only role [187].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Permission {

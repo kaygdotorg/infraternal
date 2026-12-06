@@ -12,7 +12,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use infraternal_plugin_api::{is_api_key_id, storage::begin_immediate};
+use infraternal_plugin_api::{is_join_key_id, storage::begin_immediate};
 use infraternal_roster::{
     AccountId, AdminId, Delta, InstallMode, MachineKind, MachineRecord, Operation, PolicyId,
     RequestId, RosterError, SetupPolicy, TagId,
@@ -542,7 +542,7 @@ impl Auth {
     ) -> Result<Value> {
         self.join_keeper.as_ref().ok_or(Error::RemoteUnavailable)?;
         let session = self.session(token, now).await?;
-        if !session.owner || !is_api_key_id(&review.key_id) || review.policy_id.is_nil() {
+        if !session.owner || !is_join_key_id(&review.key_id) || review.policy_id.is_nil() {
             return Err(Error::Denied);
         }
         review.settings.validate(now)?;
@@ -583,7 +583,7 @@ impl Auth {
     ) -> Result<Value> {
         let authority = self.join_keeper.as_ref().ok_or(Error::RemoteUnavailable)?;
         let session = self.session(token, now).await?;
-        if !session.owner || !is_api_key_id(&request.key_id) {
+        if !session.owner || !is_join_key_id(&request.key_id) {
             return Err(Error::Denied);
         }
         request.settings.validate(now)?;
@@ -654,7 +654,7 @@ impl Auth {
     ) -> Result<Value> {
         let authority = self.join_keeper.clone().ok_or(Error::RemoteUnavailable)?;
         let session = self.session(token, now).await?;
-        if !session.owner || !is_api_key_id(&request.key_id) {
+        if !session.owner || !is_join_key_id(&request.key_id) {
             return Err(Error::Denied);
         }
         let proposal = B64.decode(request.proposal).map_err(|_| Error::Invalid)?;
@@ -701,8 +701,10 @@ impl Auth {
             if !key.dead {
                 auth.revocations.publish(&session.user_id, None);
             }
-            Ok(json!({"id": key.id, "name": key.name, "device": key.name, "active": false,
-                "revoked": !key.dead, "generation": receipt.generation}))
+            Ok(
+                json!({"id": key.id, "name": key.name, "device": key.name, "active": false,
+                "revoked": !key.dead, "generation": receipt.generation}),
+            )
         }))
         .on_runtime(Handle::current())
         .await

@@ -1,7 +1,9 @@
 //! Same-account API key inventory and revocation for sessions and scoped clients (#741).
 
 use super::{Auth, Error, Result, hash, require_live_session_tx, reviews::REVIEW_TOKEN_SECONDS};
-use infraternal_plugin_api::{KEYS_LIST, KEYS_REVOKE, is_api_key_id, storage::begin_immediate};
+use infraternal_plugin_api::{
+    KEYS_LIST, KEYS_REVOKE, is_api_key_id, is_join_key_id, storage::begin_immediate,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::{Row as _, Sqlite, Transaction};
@@ -571,7 +573,7 @@ impl Auth {
         id: &str,
         now: i64,
     ) -> Result<Option<Value>> {
-        if !is_api_key_id(id) {
+        if !is_api_key_id(id) && !is_join_key_id(id) {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
@@ -616,7 +618,7 @@ impl Auth {
         audit_id: Option<i64>,
         now: i64,
     ) -> Result<Option<Value>> {
-        if !is_api_key_id(id) {
+        if !is_api_key_id(id) && !is_join_key_id(id) {
             return Err(Error::Invalid);
         }
         let auth = self.clone();
