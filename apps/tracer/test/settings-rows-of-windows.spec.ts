@@ -369,7 +369,7 @@ test("desktop: a row of windows for each component, breadcrumb, sidebar, \"?\", 
   // The breadcrumb navigates: Machines lists the components, New Machines the groups of this one.
   await page.locator('.cl-crumb[data-level="row"]').click();
   const items = page.locator(".cl-crumb-menu .cl-crumb-item");
-  await expect(items).toHaveCount(7);
+  await expect(items).toHaveCount(ROWS.length);
   await page.waitForTimeout(450);
   await shot(page, "05-breadcrumb-menu");
   await items.filter({ hasText: "Sharing" }).click();
