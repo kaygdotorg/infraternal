@@ -6690,9 +6690,9 @@ access (#341 B19).
        the Transparency setting do nothing).
 
 459. **The phone drawer lists every section (owner, 2026-12-06, #691):**
-     "b", out of a) a short drawer of main sections and b) every section,
-     as on the desktop sidebar. The Inbox sits below the list. Every row is
-     44 px high and tappable.
+     "b": the phone drawer lists every section, as the desktop sidebar
+     does. The Inbox sits below the list. Every row is 44 px high and
+     tappable.
 
 460. **Terminal sign-in shows match words and where the request came from
      (owner, 2026-12-06, #768; extends the terminal sign-in of D311):**
