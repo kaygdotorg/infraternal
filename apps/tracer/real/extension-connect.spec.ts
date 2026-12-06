@@ -3,7 +3,7 @@
  * "Connect this browser" with the real unpacked extension on a real server (#580, J1879).
  *
  * Chromium loads the extension built for this server's own origin, a person signs in with a virtual passkey, opens
- * Settings → You → Browser Extension from the palette, and connects, disconnects and tries the obvious mistakes:
+ * Settings → You → Browser Extension by its address, and connects, disconnects and tries the obvious mistakes:
  *
  *   1. inside the admin window: Connect finishes with no tap;
  *   2. after the admin window closed: the server answers 428 and the page asks for the passkey in place, then connects;
