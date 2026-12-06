@@ -67,6 +67,13 @@ export declare class CanvasRenderer {
      */
     private renderCellBackground;
     /**
+     * Draws a Block Elements character (U+2580 to U+259F: halves, eighths, shades, quadrants) as rectangles that
+     * fill the cell exactly, in the current fill colour. Every edge is snapped to a device pixel, and a shared edge
+     * snaps to the same pixel from both cells, so neighbouring cells meet with no seam. Returns false for any other
+     * character, which then takes the font path; the cost for ordinary text is one range test.
+     */
+    private drawBlockElement;
+    /**
      * Render a cell's text and decorations (Pass 2 of two-pass rendering)
      * Selection foreground color is applied here to match the selection background.
      */
