@@ -17,8 +17,6 @@ import { Spring } from "../../../../../packages/ui/src/spring";
 import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source";
 import type { Ctx, ViewRec } from "../context";
 import { columnEls, setColumnWidth } from "../layout/column-els";
-import { restoreScrolls, saveScrolls } from "../layout/columns";
-import { reaimAfterRebuild } from "./rebuild-aim";
 import { MARGIN, boxOf, contentSize, defaultWidth, isDefaultWidth, resolve, type Box, type Metrics, type Rect } from "../layout/geometry";
 import type { ColumnModel, ViewId, ViewModel, WindowModel } from "../model/types";
 import { el } from "../dom";
@@ -30,10 +28,6 @@ import { viewIcon } from "./icons";
 import { groupsLoaded, loadGroups, type Groups } from "../layout/groups-handle";
 
 
-/**
- * What the canvas does with its views: where each is drawn, building and rebuilding them, placing new ones beside the others
- * and removing them. `createViews` makes it, and the canvas reaches it as `cx.view`.
- */
 export interface ViewsModule {
   contentRect(c: ViewRec): Rect;
   /** The region's frame: the content plus the 16 px the region draws around it. */
@@ -55,12 +49,7 @@ export interface ViewsModule {
   /** After a view changed size: push neighbours aside; display-only placement keeps saved cells intact. */
   settle(fixedId: ViewId, at?: { x: number; y: number }, displayOnly?: boolean): void;
   paintEmpty(c: ViewRec): void;
-  /**
-   * Rebuilds a view from its model, in place in the order. Every column keeps its scroll offset. The active window, when it
-   * was in this view and is still in the model, stays active as its rebuilt window, and a flight heading to it keeps heading
-   * to it, so the window the person is looking at (or flying to) keeps the keys, stays on screen and is never parked. A camera
-   * at rest never moves because of a rebuild (#580, J1916).
-   */
+  /** Rebuilds a view from its model, in place in the order. */
   replace(id: ViewId): void;
   /** Adds a view next to the others (right, or below on a phone) before `beforeId`, never over anything. */
   addBeside(view: ViewModel, beforeId?: ViewId): ViewRec;
@@ -365,26 +354,10 @@ export function createViews(cx: Ctx): ViewsModule {
       const old = views.get(id);
       if (!old) return;
       const view = old.view;
-      // The old records go away with their elements; anything still holding the active one would point at a removed window.
-      const activeId = state.activeWin?.owner === old ? state.activeWin.model.id : undefined;
-      // Rebuilt columns start at the top; each gets back the offset it had, so a rebuild moves nothing on screen.
-      const scrolled = saveScrolls(old.colsEl);
       disposeRec(old);
       const entries = [...views.entries()];
       views.clear();
       for (const [k, v] of entries) views.set(k, k === id ? build(view) : v);
-      const rebuilt = views.get(id)!;
-      restoreScrolls(rebuilt.colsEl, scrolled);
-      if (activeId !== undefined) {
-        // Cleared first: the removed card is not told anything, and the rebuilt window is marked active as a press would.
-        state.activeWin = undefined;
-        const next = rebuilt.wins.get(activeId);
-        if (next) cx.win.setActive(next);
-        // A flight still heading to the active window heads to the rebuilt one (`rebuild-aim.ts`); a resting camera and an aim
-        // elsewhere are left alone. The aim is read, not the current view: a flight to Settings can pass over another view.
-        const aim = next && state.canvasLock ? camera.target?.() : undefined;
-        if (next && reaimAfterRebuild({ aim, cam: camera.cam, moving: camera.isMoving, frame: frameOf(rebuilt), win: camera.worldRect(next.card.root), vw: camera.vw })) cx.nav.focusWindow(next);
-      }
       cx.tree.render();
       cx.pill.paint();
     },

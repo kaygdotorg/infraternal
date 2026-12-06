@@ -12,7 +12,7 @@
 import type { Ctx, ViewRec, WinRec } from "../context";
 import type { ViewId } from "../model/types";
 import { COLUMN_GAP, type Rect } from "../layout/geometry";
-import { SCROLL_REST, columnEls, scrollToWindow } from "../layout/columns";
+import { columnEls, scrollToWindow } from "../layout/columns";
 import { drawnWidthOf } from "../layout/column-els";
 import { isFreeView, nearestStop as nearest, stopsFor as stops, type Stops } from "../layout/stops";
 import { onDemand } from "../../on-demand";
@@ -96,16 +96,7 @@ export function createNav(cx: Ctx): Nav {
     paintLock();
     cx.pill.paint();
   };
-  /**
-   * Flies to stop `i` of view `c`. The target is worked out again on every frame of the flight, from the view's record as it
-   * is in `views` at that frame: a view rebuilt during the flight (`cx.view.replace`, the Settings view when a window appears)
-   * has a new record, and the old one's windows are gone from the page, so stops read from it collapsed onto the first column
-   * and the camera landed on the wrong window (#580, J1916).
-   */
-  const goStop = (c: ViewRec, i: number, instant = false, band?: number): void => {
-    const id = c.view.id;
-    camera.flyTo(() => snapCam(views.get(id) ?? c, i, band), instant);
-  };
+  const goStop = (c: ViewRec, i: number, instant = false, band?: number): void => { camera.flyTo(() => snapCam(c, i, band), instant); };
   const overviewCam = (): Cam => {
     const frames = [...views.values()].map(cx.view.frameOf);
     if (!frames.length) return camera.fit({ x: 0, y: 0, w: 1, h: 1 }, 0.92, 1);
@@ -124,8 +115,6 @@ export function createNav(cx: Ctx): Nav {
   let settleTimer = 0;
   const settle = (): void => { window.clearTimeout(settleTimer); settleTimer = window.setTimeout(() => { rows?.follow(); }, 160); };
   viewport.addEventListener("scroll", settle, { capture: true, passive: true, signal: cx.signal });
-  // A column's scroll spring can arrive on a frame that does not move it (no scroll event): its arrival re-arms the timer too.
-  viewport.addEventListener(SCROLL_REST, settle, { capture: true, passive: true, signal: cx.signal });
   return {
     settled: settle,
     stopsFor, nearestStop, goStop, windowInView: (c) => rows?.windowInView(c), applyCanvasLock, overviewCam, flyView,
