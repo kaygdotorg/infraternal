@@ -292,12 +292,15 @@ test("a maximised window covers the app and Escape brings it back", async ({ pag
   await expect(page.locator(".ui-window[data-maximised]")).toHaveCount(0);
 });
 
-test("the phone's sidebar is a panel over the page, leaves a strip of it, and lists the section", async ({ browser }) => {
+test("the phone's sidebar is a panel over the page, leaves a strip of it, and lists every section", async ({ browser }) => {
   const context = await browser.newContext({ hasTouch: true });
   const page = await context.newPage();
   await open(page, 390, "#/mesh");
   await page.getByRole("button", { name: "Show sidebar" }).click();
-  await expect(page.locator(".sh-sidebar-title")).toHaveText("Mesh");
+  // Owner, 2026-12-06: the drawer is the desktop sidebar's list, the section on screen open; the heading above it is not drawn.
+  await expect(page.locator(".sh-sidebar .bm-head:visible").first()).toBeVisible();
+  expect(await page.locator(".sh-sidebar .bm-head:visible").count(), "every section is listed").toBeGreaterThan(1);
+  await expect(page.locator(".sh-sidebar .bm-sec[data-open] > .bm-head")).toContainText("Mesh");
   // Owner, 2026-12-04: a slide-over, not a separate page. The page stays where it is and a 56 px strip of it shows beside the panel.
   await expect.poll(() => page.locator(".sh-sidebar").evaluate((el) => Math.round(el.getBoundingClientRect().right))).toBe(390 - 56);
   expect(await page.locator(".sh-main").evaluate((el) => el.getBoundingClientRect().left), "the page is not pushed aside").toBe(0);

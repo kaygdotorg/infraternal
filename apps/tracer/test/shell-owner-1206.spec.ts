@@ -95,3 +95,83 @@ for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900
     expect(seen.presets, `a Presets heading inside the page: ${JSON.stringify(seen.sections)}`).toBe(1);
   });
 }
+
+// [o1206b] Owner, 2026-12-06, on the iPhone: "why did the sidebar layout completely change on mobile? wtf. some rows are not tappable." The drawer lists every
+// section like the desktop's sidebar, with the touch row of 44 px, and the Inbox card is below the list's scroll, never over a row.
+test("drawer: it lists every section in the desktop's order with 44 px rows, and no row is under the Inbox [o1206b]", async ({ browser }) => {
+  const page = await phone(browser);
+  await open(page, 393, 852, "#/console");
+  await page.getByRole("button", { name: "Show sidebar" }).first().click();
+  await expect(page.locator(".sh-root[data-phone-sidebar]")).toHaveCount(1);
+  // sleep: the drawer's slide has no completion event; 400 ms is longer than its 300 ms
+  await page.waitForTimeout(400);
+  const seen = await page.evaluate(async () => {
+    const heads = [...document.querySelectorAll<HTMLElement>(".sh-sidebar .bm-head")].filter((h) => h.getClientRects().length > 0 && !h.closest(".sh-block-workspaces"));
+    const row = document.querySelector<HTMLElement>(".sh-sidebar .bm-leaf");
+    const scroller = document.querySelector<HTMLElement>(".sh-sidebar .sh-scroll")!, card = document.querySelector<HTMLElement>(".sh-sidebar .sh-block-inbox");
+    const bad: string[] = [];
+    if (card && card.getClientRects().length) {
+      const cardTop = card.getBoundingClientRect().top, scrollerBottom = scroller.getBoundingClientRect().bottom;
+      if (scrollerBottom > cardTop + 0.5) bad.push(`the list runs ${Math.round(scrollerBottom - cardTop)} px under the Inbox`);
+    }
+    // Scroll through the list: whatever row is in view must be what a finger would hit.
+    for (let y = 0; y <= scroller.scrollHeight; y += 120) {
+      scroller.scrollTop = y;
+      await new Promise((done) => requestAnimationFrame(() => done(0)));
+      for (const r of scroller.querySelectorAll<HTMLElement>(".bm-head, .bm-leaf")) {
+        if (r.closest(".bm-sec:not([data-open])") && r.matches(".bm-leaf")) continue;
+        const b = r.getBoundingClientRect(), s = scroller.getBoundingClientRect();
+        if (b.height === 0 || b.top < s.top + 8 || b.bottom > s.bottom - 8) continue;
+        const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+        if (!hit || !r.contains(hit)) bad.push(`${r.textContent!.trim().slice(0, 20)} at ${y} is covered by ${hit?.className}`);
+      }
+    }
+    return { heads: heads.map((h) => h.textContent!.trim().replace(/\d+$/, "").trim()), row: Math.round(row?.getBoundingClientRect().height ?? 0), rem: parseFloat(getComputedStyle(document.documentElement).fontSize), bad: bad.slice(0, 6) };
+  });
+  expect(seen.heads.length, `the sections in the drawer: ${seen.heads.join(", ")}`).toBeGreaterThanOrEqual(4);
+  expect(seen.heads[0], "the order is the desktop's").toBe("Console");
+  expect(seen.row, "a drawer row has a 44 px touch target").toBeGreaterThanOrEqual(Math.round(2.75 * seen.rem));
+  expect(seen.bad, "rows covered or under the Inbox").toEqual([]);
+});
+
+// A tap on another section's title goes to it and opens its list in the drawer, so the person sees what is in it before choosing a row.
+test("drawer: tapping another section's title opens its list in the drawer, and a row closes it [o1206b]", async ({ browser }) => {
+  const page = await phone(browser);
+  await open(page, 393, 852, "#/console");
+  await page.getByRole("button", { name: "Show sidebar" }).first().click();
+  await expect(page.locator(".sh-root[data-phone-sidebar]")).toHaveCount(1);
+  await page.locator(".sh-sidebar .bm-sec", { has: page.locator(".bm-head", { hasText: "Mesh" }) }).locator(".bm-head").tap();
+  await expect(page.locator(".sh-root[data-phone-sidebar]"), "the drawer stays open").toHaveCount(1);
+  await expect(page.locator(".sh-sidebar .bm-sec[data-open] > .bm-head", { hasText: "Mesh" })).toHaveCount(1);
+  await expect(page.locator(".sh-sidebar .bm-sec[data-open] .bm-leaf").first()).toBeVisible();
+  await page.locator(".sh-sidebar .bm-sec[data-open] .bm-leaf").first().tap();
+  await expect(page.locator(".sh-root[data-phone-sidebar]"), "a row closes the drawer").toHaveCount(0);
+});
+
+// A tap on any row of the drawer does what its row says (owner: "some rows are not tappable").
+test("drawer: every row answers a finger tap [o1206b]", async ({ browser }) => {
+  const page = await phone(browser);
+  await open(page, 393, 852, "#/console");
+  const openDrawer = async (): Promise<void> => {
+    await page.getByRole("button", { name: "Show sidebar" }).first().click();
+    await expect(page.locator(".sh-root[data-phone-sidebar]")).toHaveCount(1);
+  };
+  await openDrawer();
+  const ids = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".sh-sidebar .bm-head, .sh-sidebar .bm-leaf")].filter((r) => r.getClientRects().length > 0 && !(r.matches(".bm-leaf") && r.closest(".bm-sec:not([data-open])"))).map((r) => (r.dataset.id ?? r.parentElement?.dataset.id ?? "")).filter(Boolean));
+  expect(ids.length, `only ${ids.length} rows in the drawer`).toBeGreaterThanOrEqual(6);
+  const dead: string[] = [];
+  for (const id of ids.slice(0, 20)) {
+    await open(page, 393, 852, "#/console");
+    await openDrawer();
+    const target = page.locator(`.sh-sidebar [data-id="${id}"]`).first();
+    if ((await target.count()) === 0) continue;
+    await target.scrollIntoViewIfNeeded();
+    const state = (): Promise<string> => page.evaluate(() => `${document.querySelector(".sh-root")!.hasAttribute("data-phone-sidebar")}|${document.querySelector(".sh-sidebar")!.innerHTML.length}|${location.hash}`);
+    const before = await state();
+    await target.tap();
+    // sleep: the drawer closes or redraws with a short motion and no completion event
+    await page.waitForTimeout(350);
+    if ((await state()) === before) dead.push(id);
+  }
+  expect(dead, "drawer rows that did nothing when tapped").toEqual([]);
+});

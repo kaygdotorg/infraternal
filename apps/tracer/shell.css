@@ -56,12 +56,13 @@
 /* The other way to centre (`items=fixed`): the closed list is centred and stays; an opened section grows downwards. */
 .sh-sidebar[data-items="fixed"] .sh-block-app > .sh-tree { margin-block: max(0px, calc(50cqh - var(--sh-section-count) * var(--row) / 2)) auto; }
 /* A short window or a phone: one scroll for everything, and the Inbox is one row with its count. */
-.sh-sidebar[data-one-scroll] .sh-blocks { overflow-y: auto; overscroll-behavior: contain; }
+.sh-scroll { display: contents; }
+.sh-sidebar[data-one-scroll] .sh-scroll { display: block; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.sh-sidebar[data-one-scroll] .sh-block-workspaces { margin-bottom: var(--sh-space-12); }
 .sh-sidebar[data-one-scroll] .sh-block { flex: none; min-height: auto; max-height: none; overflow: visible; container-type: normal; contain: none; }
 .sh-sidebar[data-one-scroll] .sh-block-app > .sh-tree { margin-block: 0; }
-/* In one scroll the Inbox stays above the foot, whatever the scroll. */
-/* Held there as a card of glass over the list, not a solid strip. */
-.sh-sidebar[data-one-scroll] .sh-block-inbox { position: sticky; z-index: calc(var(--z-content) + 1); bottom: 0; margin-top: auto; border-radius: var(--sh-radius); background: color-mix(in oklab, var(--sh-sidebar-bg) 70%, transparent); -webkit-backdrop-filter: blur(var(--sh-bar-blur)); backdrop-filter: blur(var(--sh-bar-blur)); }
+/* In one scroll the Inbox is below the list's scroller, never over it: no row is ever under the card (owner, 2026-12-06: the Inbox covered "notes"). */
+.sh-sidebar[data-one-scroll] .sh-block-inbox { margin-top: 0; border-radius: var(--sh-radius); background: color-mix(in oklab, var(--sh-sidebar-bg) 70%, transparent); -webkit-backdrop-filter: blur(var(--sh-bar-blur)); backdrop-filter: blur(var(--sh-bar-blur)); }
 /* The sidebar's lists scroll under the wordmark and above the Inbox and the foot: the shared edge, in the sidebar's colour. */
 .sh-sidebar .sh-blocks { position: relative; }
 .sh-sidebar .ui-sidebar-name { line-height: 1.3; } /* room for descenders, which the name's overflow would cut */
@@ -269,9 +270,7 @@
 .sh-root[data-phone-sidebar] .sh-sidebar { visibility: visible; transform: none; transition: transform var(--t-panel) var(--ease-drawer); }
 .sh-root[data-phone]::after { content: ""; position: absolute; z-index: calc(var(--z-sidebar) - 1); inset: 0; background: color-mix(in oklab, #000 38%, transparent); opacity: 0; pointer-events: none; transition: opacity var(--t-panel) var(--ease-out); }
 .sh-root[data-phone-sidebar]::after { opacity: 1; pointer-events: auto; }
-.sh-root[data-phone] .sh-sidebar-title { display: block; padding: var(--sh-title-gap) var(--sh-space-8) 0; }
-/* The title says the section, so its head is only for the tree's own structure. */
-.sh-root[data-phone] .sh-tree .bm-head { position: absolute; visibility: hidden; height: 0; overflow: hidden; }
+/* The drawer is the desktop sidebar's list: every section, in its order, with the desktop's compact text and the phone's 44 px touch row (owner, 2026-12-06: "why did the sidebar layout completely change on mobile? wtf."). */
 .sh-root[data-phone] :is(.sh-sidebar-edge, .sh-sidebar-open, .sh-tree .bm-marker) { display: none; }
 @media (prefers-reduced-motion: reduce) { .sh-root[data-phone] :is(.sh-sidebar, .sh-main, .sh-dock), .sh-root[data-phone]::after { transition: none; } }
 
