@@ -234,6 +234,8 @@
 .sh-root .ui-edge, .terminal-screen[data-shell] .palette .ui-edge { z-index: calc(var(--z-content) + 1); }
 :is(.sh-root, .palette) .ui-edge::after { content: none; }
 :is(.sh-root, .palette) .ui-edge { --ui-edge-blur: 9px; } /* short and soft (D432) */
+/* The edge under a window's heading is lighter still (owner, 2026-12-06: "you made the progressive blur too strong again and why is there a fade at the top again"): 4 px at the strongest, no wash. */
+.sh-root .sh-column .ui-edge[data-side="top"] { --ui-edge-blur: 4px; --ui-edge-wash: 0%; }
 /* An edge at the top or bottom of a window follows the window's rounded corners: it blurs nothing outside them. */
 .sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="top"] { border-radius: var(--sh-radius-window) var(--sh-radius-window) 0 0; }
 .sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="bottom"] { border-radius: 0 0 var(--sh-radius-window) var(--sh-radius-window); }
@@ -602,7 +604,7 @@
    edge, so the row needs only a small gap there. */
 @media (display-mode: standalone) { .sh-root[data-phone] { --sh-row-top: 0.375rem; } }
 .sh-root[data-phone] .sh-compact-title { position: absolute; top: 0; left: 0; z-index: calc(var(--z-content) + 2); display: block; box-sizing: border-box; width: 100%; height: var(--sh-row-h); margin: 0; padding: 0; border: 0; background: none; color: var(--fg); pointer-events: none; }
-.sh-root .sh-compact-title .sh-compact-band { inset: 0; z-index: 0; visibility: visible; --ui-edge-run: calc(var(--sh-row-h) / 1.15); --ui-edge-blur: 4px; --ui-edge-wash: 46%; } /* soft: the title under it reads as plain text */
+.sh-root .sh-compact-title .sh-compact-band { inset: 0; z-index: 0; visibility: visible; --ui-edge-run: calc((var(--sh-row-h) + 1.25rem) / 1.15); --ui-edge-blur: 4px; --ui-edge-wash: 0%; bottom: -1.25rem; } /* 4 px at the strongest and no wash of the page colour: nothing dims the content under the header (owner, 2026-12-06). The band reaches 1.25 rem below the words so the blur starts just under them and fades out. */
 .sh-root .sh-compact-band::after { content: ""; }
 .sh-compact-band > i, .sh-compact-band::after { opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
 .sh-compact-title[data-on] .sh-compact-band > i, .sh-compact-title[data-on] .sh-compact-band::after { opacity: 1; }
@@ -622,14 +624,14 @@
 @keyframes sh-words-in { from { opacity: 0; transform: translateY(0.4rem); } to { opacity: 1; transform: none; } }
 @keyframes sh-band-in { from { opacity: 0; } to { opacity: 1; } }
 @supports (animation-timeline: scroll()) {
-  .sh-root[data-phone] .sh-body { timeline-scope: --sh-scroll; --sh-h1-shift: calc(-1 * var(--sh-travel, 0px)); }
+  .sh-root[data-phone] .sh-body { timeline-scope: --sh-scroll; --sh-h1-shift: calc(-0.45 * var(--sh-travel, 0px)); }
   .sh-root[data-phone] .sh-body > .sh-content { scroll-timeline: --sh-scroll block; }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) > .sh-h1 { animation: sh-h1-out linear both; animation-timeline: --sh-scroll; animation-range: 0px var(--sh-travel, 1px); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) > .sh-h1 { animation: sh-h1-out linear both; animation-timeline: --sh-scroll; animation-range: 0px calc(var(--sh-travel, 1px) * 0.45); }
   .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; animation-timeline: --sh-scroll; animation-fill-mode: both; animation-timing-function: linear; }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) .sh-compact-text { animation-name: sh-words-in; animation-range: calc(var(--sh-travel, 1px) * 0.3) var(--sh-travel, 1px); }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-band > i, .sh-compact-band::after) { animation-name: sh-band-in; animation-range: 0px calc(var(--sh-travel, 1px) * 0.7); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) .sh-compact-text { animation-name: sh-words-in; animation-range: calc(var(--sh-travel, 1px) * 0.05) calc(var(--sh-travel, 1px) * 0.4); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-band > i, .sh-compact-band::after) { animation-name: sh-band-in; animation-range: 0px calc(var(--sh-travel, 1px) * 0.45); }
 }
 @supports not (animation-timeline: scroll()) {
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) > .sh-h1 { opacity: calc(1 - var(--handoff, 0)); }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; opacity: var(--handoff, 0); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) > .sh-h1 { opacity: max(0, calc(1 - var(--handoff, 0) * 2.2)); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; opacity: clamp(0, calc((var(--handoff, 0) - 0.05) * 2.86), 1); }
 }

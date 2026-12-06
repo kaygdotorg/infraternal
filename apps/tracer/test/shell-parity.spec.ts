@@ -318,10 +318,10 @@ for (const width of [390, 1440]) {
     await expect(heading).toHaveCSS("opacity", "1");
     // The blur is one short run at the very top: what stands at the header's end is nearly sharp.
     await scrollTo(200);
-    // A phone's page edge is not drawn (shell.css, as in the mockup): the sticky row's own band is the blur, one short run as tall as the row (18 px + 44 px).
+    // A phone's page edge is not drawn (shell.css, as in the mockup): the sticky row's own band is the blur, one short run as tall as the row (18 px + 44 px) plus its 20 px blur run.
     const edge = width < PHONE ? page.locator(".sh-compact-title[data-on] .sh-compact-band").first() : page.locator('.sh-body > .ui-edge[data-side="top"][data-on]').first();
     await expect(edge).toBeVisible();
-    expect((await edge.boundingBox())!.height).toBeLessThanOrEqual(width < PHONE ? 64 : 48); // owner, 2026-12-04: the desktop edge fades over 48 (was 32); the phone band is unchanged
+    expect((await edge.boundingBox())!.height).toBeLessThanOrEqual(width < PHONE ? 88 : 48); // owner, 2026-12-04: the desktop edge fades over 48 (was 32); the phone band is the row (62) and its 20 px run (2026-12-06)
     if (width < PHONE) {
       // A phone has no pill: the dock names the page, and scrolling does not change its words.
       await expect(page.locator(".sh-dock-name").first()).toContainText("Themes");

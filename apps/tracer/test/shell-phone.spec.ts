@@ -60,9 +60,11 @@ test("the sticky row is one box with the band under the words, and its words are
   expect(row.wordsOpacity).toBeCloseTo(1, 1);
   expect(row.wordsZ, "the words are above the band").toBeGreaterThan(row.bandZ);
   expect(row.bandTop).toBe(0);
-  expect(row.bandHeight, "the band is as tall as the row").toBeCloseTo(row.boxHeight, 0);
+  // The band reaches 1.25 rem (20 px) below the words, so the blur starts just under them and fades out (J1951, owner, 2026-12-06).
+  expect(row.bandHeight, "the band is the row and its 20 px of blur run").toBeGreaterThanOrEqual(row.boxHeight);
+  expect(row.bandHeight, "the band reaches at most 24 px below the row").toBeLessThanOrEqual(row.boxHeight + 24);
   expect(row.blur.trim(), "the top blur is soft").toBe("4px");
-  expect(row.wash.trim()).toBe("46%");
+  expect(row.wash.trim(), "nothing dims the content under the header (owner, 2026-12-06: no fade at the top)").toBe("0%");
 });
 
 test("the title row starts below Safari's own top edge", async ({ browser }) => {
