@@ -855,10 +855,13 @@ impl Service {
                 lifetime,
                 ..registry
             };
-            #[cfg(all(feature = "remote", feature = "mesh", target_os = "macos"))]
-            {
-                // Restore the local utun and root-only identity before dialing, so startup
-                // remains independent of coordinator availability.
+            #[cfg(feature = "remote")]
+            if matches!(mode, crate::plugins::ExecutionMode::Remote) {
+                // Restore the node's saved Mesh view (and on macOS its local utun
+                // and root-only identity) as the service starts, so startup stays
+                // independent of the coordinator and of which server link is used:
+                // an HTTPS-only start never reaches the dial that otherwise asks, and
+                // the direct listener would stay closed after a restart (D416).
                 registry
                     .initialize_paths()
                     .await
@@ -1777,6 +1780,63 @@ mod tests {
             }
             serde_json::to_vec(&self.link).map_err(|_| PluginError::Rejected)
         }
+    }
+    /// Counts how often the registry asks its plugin for the path it prefers.
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    struct CountsAsks(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    impl AgentPlugin for CountsAsks {
+        fn descriptor(&self) -> &'static PluginDescriptor {
+            &DESCRIPTOR
+        }
+        fn preferred_server(&self) -> Option<std::net::IpAddr> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // What a restored node does as it comes up: hand its applied view to
+            // the listener's channel.
+            crate::node_service::publish_mesh_view(Some(
+                infraternal_plugin_api::mesh_view::MeshView {
+                    node: 1,
+                    addresses: vec!["10.254.0.2".parse().unwrap()],
+                    interface: "mesh0".into(),
+                    userspace_filter: false,
+                    peers: std::collections::BTreeMap::new(),
+                },
+            ));
+            None
+        }
+        fn call(&mut self, _: &str, _: &[u8]) -> Result<Vec<u8>, PluginError> {
+            Err(PluginError::Rejected)
+        }
+    }
+    /// A restart restores the node's retained view as the service starts, with no
+    /// coordinator and no plugin action: the listener is told what the node
+    /// restored before anything dials (D416, J1680).
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    #[tokio::test]
+    async fn the_service_restores_the_retained_view_when_it_starts_without_any_action() {
+        let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut plugins = PluginRegistry::default();
+        plugins
+            .register(Box::new(CountsAsks(asks.clone())))
+            .unwrap();
+        let directory = std::env::temp_dir().join(format!("j1527-restore-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::set_permissions(
+            &directory,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let service = Service::with_registry(&directory, Registry::new(plugins))
+            .await
+            .unwrap();
+        assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            crate::node_service::mesh_views().borrow().is_some(),
+            "the listener's view is published before any dial or action"
+        );
+        crate::node_service::publish_mesh_view(None);
+        drop(service);
+        let _ = std::fs::remove_dir_all(&directory);
     }
     #[tokio::test]
     async fn retained_path_and_observed_transport_cross_the_lazy_worker() {

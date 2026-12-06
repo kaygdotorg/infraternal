@@ -72,4 +72,6 @@ internal kit; this harness exists so that anyone can reproduce a claim in an aft
 
 GotaTun's CLI needs `WG_SUDO=1` when run as root without a login session (it looks up the sudo user); `run.sh` sets it.
 
-Worked examples in `results/`: stock 0.10.3 vs a patched fork vs kernel on a busy shared VM (`compute01-*`, noisy, ping latency), and stock vs the fork pin on a quiet, exclusively held 6-vCPU VM with the TCP round-trip probe (`backup01-*`; A/A floor 0.8 to 5.8% on Gbit/s).
+Worked examples in `results/`: stock 0.10.3 vs a patched fork vs kernel on a busy shared VM (`compute01-*`, noisy, ping latency), and stock vs the fork pin on a quiet, exclusively held 6-vCPU VM with the TCP round-trip probe (`backup01-2026-11-24-*`; A/A floor 0.8 to 5.8% on Gbit/s). `backup01-2026-12-05-*` is the J1860 sync A/B: the pin against the fork synced onto upstream `7e93838`, with stock `7e93838` and kernel WireGuard, compared with the J1371 kit on the same VM; `compute01-2026-12-05-*` is the same four arms on a second, unlike host.
+
+The upstream-ready copy of these three scripts is `bench/` on the fork branch `j1860-bench-harness` (on upstream `main`). Keep the two copies identical.

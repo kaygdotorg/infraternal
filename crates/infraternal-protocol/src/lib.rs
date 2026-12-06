@@ -24,6 +24,18 @@ pub const CLOSE_SESSION_GONE: u16 = 4404;
 /// The reason sent with [`CLOSE_SESSION_GONE`]; logs read it, people never do.
 pub const SESSION_GONE_REASON: &str = "session ended";
 
+/// `Close` code on a terminal stream meaning the person's access ended (a
+/// sign-out, a withdrawn rule or a pass that ran out) while the shell goes on
+/// running on its host. A viewer shows "access ended, sign in again" and must not
+/// retry without a new sign-in; it is not "session ended" ([`CLOSE_SESSION_GONE`]).
+pub const CLOSE_ACCESS_ENDED: u16 = 4403;
+/// The reason sent with [`CLOSE_ACCESS_ENDED`].
+pub const ACCESS_ENDED_REASON: &str = "access ended, sign in again";
+/// The reason sent with [`CLOSE_ACCESS_ENDED`] when the rules cannot be applied because
+/// the terminal started before the account it runs as was recorded. It says what to do:
+/// there is nothing to sign in again for, and a new terminal records its account.
+pub const ACCESS_UNCONFIRMED_REASON: &str = "This terminal started before the update, so its access can't be confirmed. Open a new terminal on this machine.";
+
 const MAX_VARINT_BYTES: usize = 5;
 
 /// Leg B control close sent before Hello by the authenticated server for a retired installation.

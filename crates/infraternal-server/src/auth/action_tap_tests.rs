@@ -97,16 +97,45 @@ impl Shown {
 /// Sign in again with a tap bound to `bound`, or a plain sign-in for `None`.
 async fn tap(f: &mut Fixture, bound: Option<&Shown>, now: i64) -> String {
     let action = bound.map(Shown::action);
-    let start = f
-        .auth
-        .login_start_for(&f.user, action.as_ref(), now)
-        .await
-        .unwrap();
+    action_tap(f, action.as_ref(), now).await
+}
+
+/// Complete a passkey ceremony for an arbitrary action.
+async fn action_tap(f: &mut Fixture, action: Option<&TapAction>, now: i64) -> String {
+    let start = f.auth.login_start_for(&f.user, action, now).await.unwrap();
     let proof = f.software.login(&start, ORIGIN, true);
     f.auth
         .login_finish(str_field(&start, "ceremony"), proof, "browser", now)
         .await
         .unwrap()
+}
+
+/// A tap for one join-key settings digest cannot create a different key or be spent twice.
+#[tokio::test]
+async fn join_key_tap_spends_only_the_reviewed_settings() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    let action = TapAction::CreateJoinKey {
+        settings_digest: hash("one-use"),
+    };
+    let changed = TapAction::CreateJoinKey {
+        settings_digest: hash("unlimited"),
+    };
+    let token = hash(&action_tap(&mut f, Some(&action), NOW).await);
+    let mut tx = infraternal_plugin_api::storage::begin_immediate(&f.auth.pool)
+        .await
+        .unwrap();
+    let spend = super::super::require_tap_tx;
+    denied(
+        &spend(&mut tx, &token, &f.user, &changed, NOW).await,
+        "different settings",
+    );
+    spend(&mut tx, &token, &f.user, &action, NOW).await.unwrap();
+    denied(
+        &spend(&mut tx, &token, &f.user, &action, NOW).await,
+        "second use",
+    );
+    tx.commit().await.unwrap();
 }
 
 fn denied(result: &Result<()>, why: &str) {

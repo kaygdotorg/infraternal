@@ -69,6 +69,9 @@ async function openWithDuplicates(page: Page, theme: "ink" | "paper"): Promise<{
   const actions = page.waitForResponse((response) => response.url().endsWith("/remote/hosts/actions"));
   await page.goto(`/?mock=1&proto=product&fresh=1&theme=${theme}&bg=none`);
   await (await actions).finished();
+  // The palette's host rows belong to the shell, so it must be up (and the hosts listed in it) before the palette opens.
+  await expect(page.locator(".sh-root")).toBeVisible({ timeout: 20_000 });
+
   await expect.poll(() => subscribed).toBe(true);
   return { startedIds };
 }

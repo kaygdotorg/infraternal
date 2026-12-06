@@ -903,6 +903,17 @@ fn not_refused(root: &Path, person: uuid::Uuid) -> io::Result<()> {
     }
 }
 
+/// Refuse a person whose host login revocation is pending or saved here.
+///
+/// A direct attachment opens no login, so it asks this before it joins a
+/// running shell (#580). A signed permission never clears a refusal.
+/// # Errors
+/// Returns `PermissionDenied` for a refused person, or a registry read failure.
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub(crate) fn refused(state: &Path, person: uuid::Uuid) -> io::Result<()> {
+    not_refused(runtime_root(state, Uid::effective()), person)
+}
+
 /// Restore access only at the trusted server's explicit authority transition.
 /// # Errors
 /// Refuses unsafe marker or registry objects and pending person revocations;

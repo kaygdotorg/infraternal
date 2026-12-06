@@ -71,6 +71,20 @@ pub(crate) enum TapAction {
     /// Approve an immutable command submitted by a scoped CLI key.
     #[serde(rename = "people.command")]
     PeopleCommand { request: String },
+    /// Create an API join key with the exact settings shown before the tap.
+    #[serde(rename = "keys.create-join")]
+    CreateJoinKey {
+        /// Canonical digest of the immutable join settings.
+        settings_digest: String,
+    },
+    /// Retire the exact API key and its signed setup policy together.
+    #[serde(rename = "keys.revoke-join")]
+    RevokeJoinKey {
+        /// Public ID from the key's revoke review.
+        key_id: String,
+        /// Roster policy named in that review.
+        policy_id: super::Uuid,
+    },
     /// Approve exactly the immutable scope named by this request.
     #[cfg(feature = "credential-proxy")]
     #[serde(rename = "secrets.proxy.grant")]
@@ -102,6 +116,12 @@ impl TapAction {
                 Err(Error::PeopleUsernameInvalid)
             }
             Self::PeopleCommand { request } => super::crypto::valid_secret(request),
+            Self::CreateJoinKey { settings_digest } => super::crypto::valid_secret(settings_digest),
+            Self::RevokeJoinKey { key_id, policy_id }
+                if !infraternal_plugin_api::is_api_key_id(key_id) || policy_id.is_nil() =>
+            {
+                Err(Error::Invalid)
+            }
             #[cfg(feature = "credential-proxy")]
             Self::ProxyGrant {
                 request,
@@ -160,6 +180,12 @@ pub(crate) fn digest(action: &TapAction) -> String {
         TapAction::RemovePerson { id } => format!("infraternal/tap/v1|people.remove|{id}"),
         TapAction::PeopleCommand { request } => {
             format!("infraternal/tap/v1|people.command|{request}")
+        }
+        TapAction::CreateJoinKey { settings_digest } => {
+            format!("infraternal/tap/v1|keys.create-join|{settings_digest}")
+        }
+        TapAction::RevokeJoinKey { key_id, policy_id } => {
+            format!("infraternal/tap/v1|keys.revoke-join|{key_id}|{policy_id}")
         }
         #[cfg(feature = "credential-proxy")]
         TapAction::ProxyGrant {

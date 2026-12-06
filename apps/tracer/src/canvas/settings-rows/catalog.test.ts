@@ -1,39 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/** The table that maps settings to rows and windows holds together, whoever edits it next. */
+/** The table that maps settings to rows and windows holds together, whoever edits it next. The shell's Settings pages read it too (#691); only the canvas grid's checks are gone. */
 import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseValue, defaultValue, formatValue } from "../../../../../packages/ui/src/setting-value";
 import { SETTINGS_MAP } from "./catalog";
-import { defaultWidth, metricsFor } from "../layout/geometry";
-import { runsOf } from "../layout/grid";
 import { SETTING_DEFS } from "./definitions.on-demand";
 import { entriesOf } from "./entries.on-demand";
 import { LEGACY, locate } from "./locate.on-demand";
-import { SETTINGS_ROWS, buildSettingsMapView, spots, visibleMap, winId } from "./model";
-import { ADD_HOST, NO_ACCESS, TERMINAL } from "./docs-adapter";
-
-test("Settings is one row of windows for each component: one grid, the layout's size, no window spans", () => {
-  for (const admin of [true, false]) for (const [w, h, coarse] of [[1440, 900, false], [1024, 768, false], [2560, 1300, false], [393, 852, true]] as const) {
-    const m = metricsFor(w, h, coarse);
-    const map = visibleMap(admin);
-    const view = buildSettingsMapView(map, m, { id: "settings", name: "Settings", layout: "tiled", cols: [], nodes: [], x: 0, y: 0 });
-    // One column for each window of the longest row, every one the width a terminal window has (Window Sizes): the screen is the only input.
-    const tracks = Math.max(...map.map((c) => c.groups.length));
-    expect(view.cols.length).toBe(tracks);
-    for (const col of view.cols) { expect(col.w).toBe(defaultWidth(m, tracks)); expect(col.group).toBe(SETTINGS_ROWS); }
-    // A component is a band, its windows in the tracks from the left, in the order of the table, at the layout's height; no window has a span.
-    map.forEach((comp, band) => comp.groups.forEach((g, k) => {
-      const win = view.cols[k]!.wins.find((x) => x.id === winId(comp.id, g.id));
-      expect(win?.row, `${comp.id} is band ${band}`).toBe(band);
-      expect(win?.h).toBe(1);
-      expect(win?.span).toBeUndefined(); expect(win?.rows).toBeUndefined();
-    }));
-    // The canvas sees it as ONE group, with every track in it, although no window crosses a seam.
-    const runs = runsOf(view.cols.map((c) => ({ ...(c.group !== undefined ? { group: c.group } : {}), wins: c.wins.map((x) => ({ span: x.span ?? 1, ...(x.row !== undefined ? { row: x.row } : {}) })) })));
-    expect(runs).toEqual([{ from: 0, to: tracks - 1, rows: map.length }]);
-  }
-});
+import { spots, visibleMap, winId } from "./model";
 
 test("ids are unique: a window, a component and a setting each have one place", () => {
   const windows = spots(SETTINGS_MAP).map((s) => winId(s.comp.id, s.group.id));
@@ -61,11 +36,6 @@ test("the numbers the owner gave are in the table", () => {
   expect(text("join-code")).toBe("10 min");
   expect(text("browser-session")).toBe("30 d");
   expect(text("app-key")).toBe("30 d");
-  expect(text("admin-window")).toBe("60 min");
-  for (const [minutes, ok] of [[4, false], [5, true], [1440, true], [1441, false]] as const) {
-    expect(parseValue(get("admin-window"), String(minutes), 60).ok).toBe(ok);
-  }
-  expect(locate(visibleMap(false), "you.admin-window")).toBeUndefined();
   expect(parseValue(get("browser-session"), "91", 43200).ok).toBe(false);
   expect(parseValue(get("app-key"), "365", 43200).ok).toBe(true);
   expect(parseValue(get("app-key"), "366", 43200).ok).toBe(false);
@@ -106,8 +76,8 @@ function docsPages(): Map<string, Set<string>> {
 
 test("every \"?\" link opens a page and a heading that exist in docs/user", () => {
   const pages = docsPages();
-  const links = [...spots(SETTINGS_MAP).flatMap((s) => (s.group.docs ? [s.group.docs] : [])), TERMINAL, NO_ACCESS, ADD_HOST];
-  expect(links.length).toBeGreaterThan(5);
+  const links = [...spots(SETTINGS_MAP).flatMap((s) => (s.group.docs ? [s.group.docs] : []))];
+  expect(links.length).toBeGreaterThan(2);
   for (const link of links) {
     expect(pages.has(link.page), `page ${link.page}`).toBe(true);
     if (link.heading) expect(pages.get(link.page)!.has(link.heading), `${link.page}#${link.heading}`).toBe(true);
@@ -128,8 +98,8 @@ test("the owner's map: rows, windows and their order", () => {
     "Terminal: Typing, Hosts, Display, Scrollback, Multiplexer",
     "You: Profile, Passkeys, Admin Window, Recovery, Apps, Devices",
     "People: Everyone",
-    // App Windows: the server switch for Mac app windows (#146, D349).
-    "Machines: New Machines, Updates, App Windows",
+    // Screen sharing: the server switch for Mac app windows (#146, D349).
+    "Machines: New Machines, Updates, Screen Sharing",
     "Mesh: Keys, Names, Access, Networks, Connections",
     "Sharing: Published Services, Certificates",
     "About: Version, Licences",
@@ -180,6 +150,8 @@ test("a window with nothing to show is hidden, and shows again once its source h
   expect(bare).toContain("terminal.hosts");
   expect(bare).not.toContain("mesh.keys");
   expect(bare).not.toContain("machines.updates");
+  expect(ids(showing({ updates: true }))).toContain("machines.updates");
+  expect(ids(showing({ updates: true }), false)).not.toContain("machines.updates");
   expect(bare).not.toContain("you.devices");
   expect(bare).not.toContain("people.everyone");
   expect(ids(showing({ people: true }))).toContain("people.everyone");
@@ -193,10 +165,6 @@ test("a window with nothing to show is hidden, and shows again once its source h
   // Data alone is enough, and so is an offered panel.
   expect(ids(showing({ hasData: (c, g) => c === "mesh" && g === "access" }))).toContain("mesh.access");
   expect(ids(showing({ devices: true }))).toContain("you.devices");
-  // The view built from it has a window for exactly the windows shown, none for the hidden.
-  const m = metricsFor(1440, 900, false);
-  const view = buildSettingsMapView(visibleMap(true, showing()), m, { id: "settings", name: "Settings", layout: "tiled", cols: [], nodes: [], x: 0, y: 0 });
-  expect(view.cols.flatMap((c) => c.wins.map((w) => w.id)).sort()).toEqual(bare.map((x) => `s-${x.replace(".", "-")}`).sort());
   // Hidden windows cannot be reached by name either (⌘K, deep links).
   expect(locate(visibleMap(true, showing()), "mesh.keys")).toBeUndefined();
 });

@@ -10,8 +10,7 @@ import type { CoreScreen } from "../../core-screen";
 import { glassTint, THEMES } from "../../../../../packages/ui/src/themes";
 import { backgroundCss } from "./gradients";
 import { gradientGlass } from "./gradient-glass";
-import { GLASS_ROLE_VARS } from "../../../../../packages/ui/src/glass-rules.on-demand";
-import { hexToRgb } from "../../../../../packages/ui/src/glass-contrast";
+import { GLASS_ROLE_VARS, hexToRgb } from "../../../../../packages/ui/src/glass-rules.on-demand";
 import { grainImage } from "./grain";
 import type { AppearanceTheme } from "./model";
 

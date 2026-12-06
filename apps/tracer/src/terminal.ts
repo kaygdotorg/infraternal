@@ -1,4 +1,5 @@
 /** Owns Ghostty rendering, leg-A mux frames, bounded stream queues, and resumable input. */
+import { keepHostFreeOfCaretRange } from "./terminal-caret-range";
 import { keyboardIsOpen, watchKeyboard } from "./keyboard-viewport";
 import { exitStatusText } from "./canvas/status";
 import { keysIn } from "./input-keys";
@@ -25,7 +26,7 @@ import { selectionColors, THEMES } from "../../../packages/ui/src/themes";
 import { installWrapAwareSelection, type SelectableTerminal } from "./terminal-wrap-selection";
 import { pulseActivity } from "./perf-activity";
 import { PredictiveEcho, type PredictionPosition, type PredictiveEchoState } from "./predictive-echo";
-import { CLOSE_SESSION_GONE, type WireFrame } from "../../../packages/protocol/src/codec";
+import { ACCESS_ENDED_REASON, CLOSE_ACCESS_ENDED, CLOSE_SESSION_GONE, type WireFrame } from "../../../packages/protocol/src/codec";
 import { MuxConnection, reconnectDelay, STABLE_CONNECTION_MS, type StreamHandler } from "./connection";
 import { onDemand } from "./on-demand";
 import { captureFocusIntent } from "../../../packages/ui/src/focus-intent";
@@ -415,6 +416,8 @@ export class TerminalClient {
   private inputAtCapacityMessageShown = false;
   private connectionIsResume = false;
   /** Existing-session restores suppress parser replies until the server's replay fence has painted. */
+  /** Stops the watch that keeps the host free of a native caret range (terminal-caret-range.ts). */
+  private stopCaretRange: (() => void) | undefined;
   private suppressReplayResponses = false;
   private replayResponseFence: bigint | undefined;
   /** The size the replay was captured at, from the same fence; absent from an older server. */
@@ -639,6 +642,7 @@ export class TerminalClient {
       if (config.hooks?.onSessionGone) config.hooks.onSessionGone(ended.status);
       else this.setStatus("This session has ended. Open a new shell to continue.");
     }
+    this.stopCaretRange = keepHostFreeOfCaretRange(config.host);
     config.host.addEventListener("focusin", () => { this.setTypingReady(true); this.restartCursorBlink(); });
     config.host.addEventListener("focusout", (event) => {
       if (!config.host.contains(event.relatedTarget as Node | null)) this.cursorLayer?.stopBlink();
@@ -1155,6 +1159,7 @@ export class TerminalClient {
     window.removeEventListener(LIGATURES_EVENT, this.onLigatures);
     window.removeEventListener("blur", this.onBlinkEnvironment);
     window.removeEventListener("focus", this.onBlinkEnvironment);
+    this.stopCaretRange?.();
     this.cursorLayer?.dispose();
     this.cursorLayer = undefined;
     this.staleWatch?.reset();
@@ -1348,6 +1353,7 @@ export class TerminalClient {
         return;
       case "Close":
         if (frame.code === CLOSE_SESSION_GONE) { this.endSession(); return; }
+        if (frame.code === CLOSE_ACCESS_ENDED) { this.endAccess(frame.reason); return; }
         // Every other stream close reattaches by itself, so its status never reads as an ending.
         this.setStatus(reattachReason(frame.reason));
         if (this.ownsConnection) this.conn.forceClose(frame.code, frame.reason);
@@ -1584,6 +1590,30 @@ export class TerminalClient {
     this.conn.closeStream(this.streamId);
     if (this.config.hooks?.onSessionGone) { this.setStatus(""); this.config.hooks.onSessionGone(this.sessionGoneStatus); }
     else this.setStatus("This session has ended. Open a new shell to continue.");
+  }
+
+  /**
+   * The person's access ended (the server's final Close 4403) while the shell keeps running on its host. Stop
+   * attaching like {@link endSession}, but say the truth: not that the session ended, and no "open a new shell"
+   * action, since the person must sign in again to reach the same shell.
+   */
+  private endAccess(reason: string): void {
+    if (this.sessionGone || this.closed) return;
+    this.sessionGone = true;
+    this.cancelStreamRetry();
+    if (this.attachmentConfirmed) this.conn.streamAttached(false);
+    this.attached = false;
+    this.attachmentConfirmed = false;
+    this.attachRequested = false;
+    this.staleWatch?.reset();
+    this.conn.closeStream(this.streamId);
+    // The standard reason keeps the fixed words; any other is a written next step from the server
+    // (a terminal whose access cannot be confirmed), shown as it is.
+    this.setStatus(
+      reason === ACCESS_ENDED_REASON || reason === ""
+        ? "Access ended, sign in again. The session keeps running on its machine."
+        : reason,
+    );
   }
 
   /**

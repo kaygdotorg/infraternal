@@ -355,7 +355,12 @@ test("a prolonged outage inside the fast-recovery window does not leave recovery
 
 test("online and foreground events cancel delays and preserve handshakes in progress", () => {
   const globals = globalThis as unknown as Record<string, unknown>;
-  const original = { window: globals.window, location: globals.location, WebSocket: globals.WebSocket, document: globals.document, random: Math.random };
+  const original = { window: globals.window, location: globals.location, WebSocket: globals.WebSocket, document: globals.document, random: Math.random, now: performance.now };
+  // A frozen clock: the probe's deadline and the timer that waits for it read `performance.now()` a few real milliseconds apart, so with the
+  // live clock the armed delay is 2000 minus that gap (1994 to 1998 seen) and an exact check is a flake. Frozen, the delay is the contract: 2000.
+  // The frozen value is a whole number: `deadline - now` is then exact, where a fractional reading (123456.789) gives 1999.9999999999998.
+  const frozen = 1_000_000;
+  performance.now = () => frozen;
   let nextTimerId = 1;
   const timers = new Map<number, { callback: () => void; delay: number }>();
   const windowListeners = new Map<string, Set<() => void>>();
@@ -455,7 +460,7 @@ test("online and foreground events cancel delays and preserve handshakes in prog
     admit(sockets[3]!);
     expect(connection.isWelcomed).toBe(true);
     // Welcome probes at once; its only timer is that probe's startup-grace deadline, never a recurring tick [#317].
-    expect([...timers.values()].map((timer) => Math.round(timer.delay))).toEqual([2000]);
+    expect([...timers.values()].map((timer) => timer.delay)).toEqual([2000]);
     // Retry hints end at Welcome. The focus and page-show lifecycle listeners survive it, like visibilitychange.
     expect([...windowListeners].filter(([type]) => type !== "focus" && type !== "pageshow").every(([, handlers]) => handlers.size === 0)).toBe(true);
     expect([windowListeners.get("focus")?.size, windowListeners.get("pageshow")?.size]).toEqual([1, 1]);
@@ -466,6 +471,7 @@ test("online and foreground events cancel delays and preserve handshakes in prog
   } finally {
     connection?.dispose();
     Math.random = original.random;
+    performance.now = original.now;
     for (const key of ["window", "location", "WebSocket", "document"] as const) {
       if (original[key] === undefined) delete globals[key]; else globals[key] = original[key];
     }

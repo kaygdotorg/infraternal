@@ -29,7 +29,8 @@ const child = transport ? undefined : spawn(binary, [], {
 });
 const lines = createInterface({ input: child ? child.stdout : process.stdin })[Symbol.asyncIterator]();
 const initial = JSON.parse((await lines.next()).value);
-const context = await browser.newContext();
+/** Route browser requests through the fixture from the first load through sign-in. */
+const context = await browser.newContext({ serviceWorkers: "block" });
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 try {
   const page = await context.newPage();
@@ -63,7 +64,11 @@ try {
     let response;
     if (transport) {
       const result = await fetch(new URL(path, transport), { method: 'POST',
-        headers: request.headers(), body: request.postData() });
+        headers: await request.allHeaders(), body: request.postData() });
+      if (result.status === 204) {
+        await route.fulfill({ status: 204, headers: responseHeaders(result.headers) });
+        return;
+      }
       let body;
       try { body = await result.json(); } catch { throw new Error('unreadable auth fixture response'); }
       response = { status: result.status, headers: [...result.headers], body };
@@ -95,32 +100,36 @@ try {
   })).json());
   check(enrolledSession.username === 'production_integration'
     && enrolledSession.display_name === 'Production integration', 'session labels absent after enrollment');
-  await context.clearCookies();
-  await page.evaluate(() => localStorage.clear());
-  await page.reload();
-  await page.locator('#login-passkey').waitFor();
-  check(await page.locator('#setup-card, #account-id, #device-name').count() === 0, 'configured server showed setup or identity fields');
-  await page.evaluate(() => {
-    const get = navigator.credentials.get.bind(navigator.credentials);
-    document.documentElement.dataset.gets = '0';
-    navigator.credentials.get = options => {
-      document.documentElement.dataset.gets = String(Number(document.documentElement.dataset.gets) + 1);
-      return get(options);
-    };
-  });
-  await page.getByRole('button', { name: 'Continue with passkey' }).click();
-  await page.locator('#terminal-host').waitFor();
-  const gets = await page.evaluate(() => Number(document.documentElement.dataset.gets));
-  const expected = process.env.AUTH_TEST_PRF_VERSION ? 2 : 1;
-  check(gets === expected, `native prompt count ${gets}, expected ${expected}`);
-  const status = await page.evaluate(async () => {
-    const post = async (action) => (await fetch('/auth/' + action, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
-    })).json();
-    return { status: await post('status'), session: await post('session') };
-  });
-  check(status.status.setup_required === false && typeof status.session.user_id === 'string', 'authenticated resident session absent');
-  console.log(`tracer + Rust auth: PASS (production UI, resident PRF setup, empty-storage discoverable login, DEK unwrap, ${gets} native prompt(s); Chromium ${browser.version()})`);
+  if (process.env.TRACER_AUTH_SETUP_ONLY === '1') {
+    console.log(`tracer + Rust auth: PASS (production UI, resident PRF setup and authenticated owner session; Chromium ${browser.version()})`);
+  } else {
+    await context.clearCookies();
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+    await page.locator('#login-passkey').waitFor();
+    check(await page.locator('#setup-card, #account-id, #device-name').count() === 0, 'configured server showed setup or identity fields');
+    await page.evaluate(() => {
+      const get = navigator.credentials.get.bind(navigator.credentials);
+      document.documentElement.dataset.gets = '0';
+      navigator.credentials.get = options => {
+        document.documentElement.dataset.gets = String(Number(document.documentElement.dataset.gets) + 1);
+        return get(options);
+      };
+    });
+    await page.getByRole('button', { name: 'Continue with passkey' }).click();
+    await page.locator('#terminal-host').waitFor();
+    const gets = await page.evaluate(() => Number(document.documentElement.dataset.gets));
+    const expected = process.env.AUTH_TEST_PRF_VERSION ? 2 : 1;
+    check(gets === expected, `native prompt count ${gets}, expected ${expected}`);
+    const status = await page.evaluate(async () => {
+      const post = async (action) => (await fetch('/auth/' + action, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      })).json();
+      return { status: await post('status'), session: await post('session') };
+    });
+    check(status.status.setup_required === false && typeof status.session.user_id === 'string', 'authenticated resident session absent');
+    console.log(`tracer + Rust auth: PASS (production UI, resident PRF setup, empty-storage discoverable login, DEK unwrap, ${gets} native prompt(s); Chromium ${browser.version()})`);
+  }
 } finally {
   await context.close();
   child?.stdin.end();

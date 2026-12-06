@@ -14,7 +14,7 @@
  * The flag becomes true when the person selects a theme or changes its Colour, and from then on D352 applies: the account's theme wins on every device.
  */
 import type { CoreScreen, PaletteEntry } from "../../core-screen";
-import { parseLook, type DocLook, type DocWindowSizes } from "../model/schema";
+import { parseLook, parseShellAppearance, type DocLook, type DocWindowSizes, type ShellAppearance } from "../model/schema";
 import { THEMES } from "../../../../../packages/ui/src/themes";
 import { applyStoredUiSize, bindUiSizePreference, readUiSize, UI_SIZE_EVENT } from "../../../../../packages/ui/src/ui-scale";
 import { fontById } from "../../../../../packages/ui/src/fonts";
@@ -73,9 +73,20 @@ export interface LookAdapter {
   /** Whether the terminal shows coding ligatures (on by default) and the way to change it for the account. */
   ligatures(): boolean;
   setLigatures(on: boolean): void;
+  /** Returns the shell's saved font families and accent, or their defaults on a fresh account. */
+  shellAppearance(): Readonly<ShellAppearance>;
+  /** Edits a shell preference through the same whole-look operation as themes. */
+  setShellAppearance<K extends keyof ShellAppearance>(key: K, value: ShellAppearance[K]): void;
+  /** Calls the listener after a local or canonical shell preference change. */
+  onShellAppearance(listener: () => void): () => void;
   /** Calls `listener` after a local change, not after `apply`; returns its remover. */
   onChange(listener: () => void): () => void;
 }
+
+/** The shell's starting fonts and its default accent from the selected theme. */
+export const DEFAULT_SHELL_APPEARANCE: Readonly<ShellAppearance> = Object.freeze({
+  interface: "maple-mono-nf", headings: "victor-mono", numbers: "departure-mono", accent: "",
+});
 
 /** The account that owns this page's canvas look and an optional mock-only preview. */
 interface StartThemesOptions {
@@ -197,6 +208,8 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
     ? "mono"
     : requestedUiFont === "mono" || requestedUiFont === "sans" ? requestedUiFont : undefined;
   let uiFont = cachedLook?.uiFont ?? readLegacyUiFont(accountId, cachedLook?.uiFont) ?? "mono";
+  let shellAppearance = cachedLook?.shellAppearance;
+  const shellListeners = new Set<() => void>();
   const selected = selectedTheme(cachedLook);
   const uiSize = (accountId ? readLegacyUiSize(legacy) : undefined) ?? selected?.uiSize ?? (accountId ? 100 : readUiSize());
   const now = core.appearance();
@@ -257,7 +270,7 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
 
   const listeners = new Set<() => void>();
   let cacheTimer = 0, announceTimer = 0;
-  const snapshot = (): DocLook => ({ ...store.snapshot(), uiFont, windowSizes: { ...defaults.windowSizes }, extendedInfo: defaults.extendedInfo, ...(defaults.ligatures ? {} : { ligatures: false }), themeChosen });
+  const snapshot = (): DocLook => ({ ...store.snapshot(), uiFont, ...(shellAppearance ? { shellAppearance: { ...shellAppearance } } : {}), windowSizes: { ...defaults.windowSizes }, extendedInfo: defaults.extendedInfo, ...(defaults.ligatures ? {} : { ligatures: false }), themeChosen });
   const flushCache = (): void => { cacheTimer = 0; if (!previewing) writeCache(accountId, snapshot()); };
   const announce = (): void => { announceTimer = 0; for (const listener of [...listeners]) listener(); };
   const scheduleChange = (): void => {
@@ -325,7 +338,7 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
       const changedWindowSizes = nextDefaults.windowSizes.phone !== defaults.windowSizes.phone
         || nextDefaults.windowSizes.desktop !== defaults.windowSizes.desktop;
       const changedExtendedInfo = nextDefaults.extendedInfo !== defaults.extendedInfo;
-      const next: DocLook = { ...restored, uiFont: nextUiFont, ...nextDefaults, themeChosen: chosenByAccount };
+      const next: DocLook = { ...restored, uiFont: nextUiFont, ...(canonical.shellAppearance ? { shellAppearance: canonical.shellAppearance } : {}), ...nextDefaults, themeChosen: chosenByAccount };
       if (localLookPending && !sameLook(next, snapshot())) {
         // Preserve the unsent local look until DocumentSync captures it. Its operation then uses the canvas journal's
         // current base revision and op id, so the server's ordinary document order decides the winner.
@@ -339,12 +352,15 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
       defaults.ligatures = nextDefaults.ligatures;
       setLigaturesEnabled(defaults.ligatures);
       uiFont = nextUiFont;
+      const changedShellAppearance = JSON.stringify(shellAppearance) !== JSON.stringify(canonical.shellAppearance);
+      shellAppearance = canonical.shellAppearance;
       themeChosen = chosenByAccount;
       try {
         // Loading emits synchronously, so the store listener already renders this remote look once.
         store.load(restored);
       } finally { applyingDocument = false; }
       applyUiFont();
+      if (changedShellAppearance) for (const listener of shellListeners) listener();
       if (changedWindowSizes) window.dispatchEvent(new CustomEvent(SIZE_EVENT));
       if (changedExtendedInfo) window.dispatchEvent(new CustomEvent(EXTENDED_INFO_EVENT));
       writeCache(accountId, snapshot());
@@ -384,6 +400,17 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
       setLigaturesEnabled(on);
       scheduleChange();
     },
+    shellAppearance: () => shellAppearance ?? DEFAULT_SHELL_APPEARANCE,
+    setShellAppearance(key, value) {
+      const current = mine.shellAppearance();
+      if (current[key] === value) return;
+      const next = parseShellAppearance({ ...current, [key]: value });
+      if (!next) return;
+      shellAppearance = next;
+      scheduleChange();
+      for (const listener of shellListeners) listener();
+    },
+    onShellAppearance(listener) { shellListeners.add(listener); return () => { shellListeners.delete(listener); }; },
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
   };
   bridge = mine;
@@ -408,7 +435,9 @@ export function startThemes(core: CoreScreen, options: StartThemesOptions = {}):
   window.addEventListener("tracer:ui-font", onUiFont);
 
   const removeProvider = core.addPaletteProvider((): PaletteEntry[] => store.themes().map((theme) => ({
-    group: "Theme", glyph: "◫", label: `Theme: ${theme.name}`, hint: `${theme.tint}% tint · ${theme.blur}% blur`, action: `themes:${theme.id}`,
+    group: "Theme", glyph: "◫", label: `Theme: ${theme.name}`, hint: `${theme.tint}% tint, ${theme.blur}% blur`, action: `themes:${theme.id}`,
+    // The row's icon is the theme's colour sample, as on the Colour rows.
+    swatch: THEMES[theme.colors] ?? THEMES.mocha!,
   })));
   const onAction = (event: Event): void => { const id = (event as CustomEvent<{ id?: string }>).detail?.id; if (id) store.select(id); };
   window.addEventListener("tracer:themes-action", onAction);

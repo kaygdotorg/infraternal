@@ -346,6 +346,14 @@ pub struct MeshNodePlugin {
     configure_failed: bool,
     server_link: infraternal_plugin_api::server_path::ServerLink,
     configuration_observer: Option<ConfigurationObserver>,
+    /// Told each published view after the owner is released; it may call back into
+    /// this plugin (see [`MeshNodePlugin::with_configuration_follower`]).
+    configuration_follower: Option<ConfigurationObserver>,
+    /// Counts ordered publications, so a follower never delivers a view that a
+    /// newer publication replaced.
+    published: std::sync::atomic::AtomicU64,
+    /// Serializes the followers' delivery and the staleness check before it.
+    follow_gate: Mutex<()>,
     proxy_containment: Option<ProxyContainmentProbe>,
     /// The relay role and relay paths (D402); enabled on Linux and macOS nodes built with relays.
     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
@@ -427,14 +435,96 @@ fn plugin_action_message(error: PluginError, fallback: &'static str) -> &'static
     }
 }
 
-/// Serialises relay tests that change the process-wide protected DNS list.
+/// Who holds the process-wide protected DNS list in tests, and how many guards that holder has.
 #[cfg(all(
     test,
     feature = "mesh-dns",
     feature = "relay",
     any(target_os = "linux", target_os = "macos")
 ))]
-pub(super) static RELAY_DNS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct RelayDnsTestOwner {
+    holder: Option<std::thread::ThreadId>,
+    depth: usize,
+}
+
+/// The holder of the protected-list test guard; see [`RelayDnsTestGuard`].
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+static RELAY_DNS_TEST_OWNER: std::sync::Mutex<RelayDnsTestOwner> =
+    std::sync::Mutex::new(RelayDnsTestOwner {
+        holder: None,
+        depth: 0,
+    });
+
+/// Wakes waiting tests when the last guard drops; see [`RelayDnsTestGuard`].
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+static RELAY_DNS_TEST_FREE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Keeps one test the only writer of the process-wide protected DNS list (#705).
+///
+/// Every relay manager rewrites that list when it is built or changes its relays, so a test
+/// that builds a manager while another test asserts on the list makes the second one flake.
+/// [`RelayManager`](relays::RelayManager) takes this guard in its constructor in tests and
+/// keeps it until it drops, so no test can forget the lock. The guard is re-entrant on one
+/// thread (a test may hold it and build several managers) and is `Send`, because a manager
+/// can drop on a runtime worker. A different thread waits until the last guard is gone.
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(super) struct RelayDnsTestGuard(());
+
+/// Take the protected-list test guard, waiting while another thread holds it.
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(super) fn relay_dns_test_guard() -> RelayDnsTestGuard {
+    let me = std::thread::current().id();
+    let mut owner = RELAY_DNS_TEST_OWNER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while owner.holder.is_some_and(|holder| holder != me) {
+        owner = RELAY_DNS_TEST_FREE
+            .wait(owner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    owner.holder = Some(me);
+    owner.depth += 1;
+    RelayDnsTestGuard(())
+}
+
+#[cfg(all(
+    test,
+    feature = "mesh-dns",
+    feature = "relay",
+    any(target_os = "linux", target_os = "macos")
+))]
+impl Drop for RelayDnsTestGuard {
+    fn drop(&mut self) {
+        let mut owner = RELAY_DNS_TEST_OWNER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        owner.depth -= 1;
+        if owner.depth == 0 {
+            owner.holder = None;
+            RELAY_DNS_TEST_FREE.notify_all();
+        }
+    }
+}
 
 /// Make the saved list available before the restore schedule starts its path race. Named
 /// paths also need host DNS, which runs off the owner lock. The caller then runs
@@ -601,10 +691,15 @@ impl MeshNodePlugin {
         if let Some(relays) = &self.relays {
             relays.configured(result.config.as_ref(), started, result.counters.as_ref());
         }
+        // Every publication is numbered, so a follower never delivers a view that
+        // a newer one replaced; the follower runs here with the live node released.
+        let generation = self.publishing();
         if let Some(observer) = &self.configuration_observer {
-            observer(result.config, result.userspace_filter)
+            observer(result.config.clone(), result.userspace_filter)
                 .map_err(|error| node_action_error(&error))?;
         }
+        self.follow(generation, result.config, result.userspace_filter)
+            .map_err(|error| node_action_error(&error))?;
         #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
         if applied {
             let version = reply["version"].as_u64().ok_or(PluginError::Rejected)?;
@@ -659,6 +754,9 @@ impl MeshNodePlugin {
             configure_failed: false,
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
+            configuration_follower: None,
+            published: std::sync::atomic::AtomicU64::new(0),
+            follow_gate: Mutex::new(()),
             proxy_containment: None,
             #[cfg(all(feature = "credential-proxy", target_os = "linux"))]
             credential_proxy: None,
@@ -686,6 +784,9 @@ impl MeshNodePlugin {
             configure_failed: false,
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
+            configuration_follower: None,
+            published: std::sync::atomic::AtomicU64::new(0),
+            follow_gate: Mutex::new(()),
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
@@ -750,6 +851,9 @@ impl MeshNodePlugin {
             configure_failed: false,
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
+            configuration_follower: None,
+            published: std::sync::atomic::AtomicU64::new(0),
+            follow_gate: Mutex::new(()),
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays,
@@ -873,6 +977,45 @@ impl MeshNodePlugin {
         self
     }
 
+    /// Notify a sibling that may call back into Mesh, after the view is published.
+    ///
+    /// The observer above runs while the owner may be held, so it must only hand the
+    /// view to a channel. A follower runs with no Mesh lock held, so it may enter the
+    /// proxy, which in turn asks Mesh for its ingress exception. It runs once for each
+    /// published view and never with a view a newer publication replaced.
+    #[must_use]
+    pub fn with_configuration_follower(mut self, follower: ConfigurationObserver) -> Self {
+        self.configuration_follower = Some(follower);
+        self
+    }
+
+    /// Note that a view was published, under the lock that ordered it; the number
+    /// goes to [`Self::follow`].
+    fn publishing(&self) -> u64 {
+        self.published.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Deliver `config` to the follower, unless a newer view was published since
+    /// publication `generation`. Called with no Mesh lock held.
+    fn follow(
+        &self,
+        generation: u64,
+        config: Option<Config>,
+        userspace_filter: bool,
+    ) -> std::io::Result<()> {
+        let Some(follower) = &self.configuration_follower else {
+            return Ok(());
+        };
+        let _gate = self
+            .follow_gate
+            .lock()
+            .map_err(|_| std::io::Error::other("Mesh follower unavailable"))?;
+        if self.published.load(Ordering::Acquire) != generation {
+            return Ok(());
+        }
+        follower(config, userspace_filter)
+    }
+
     /// Report the proxy's process containment in `mesh.status`, because the proxy's Mesh
     /// listener is part of what this node exposes to its peers.
     #[must_use]
@@ -913,6 +1056,9 @@ impl Default for MeshNodePlugin {
             configure_failed: false,
             server_link: infraternal_plugin_api::server_path::ServerLink::default(),
             configuration_observer: None,
+            configuration_follower: None,
+            published: std::sync::atomic::AtomicU64::new(0),
+            follow_gate: Mutex::new(()),
             proxy_containment: None,
             #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
             relays: None,
@@ -1085,14 +1231,60 @@ impl AgentPlugin for MeshNodePlugin {
     }
 
     fn preferred_server(&self) -> Option<std::net::IpAddr> {
-        let preferred = self.owner.view(true)?.preferred_server;
-        #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
-        if let Some(manager) = &self.relays
-            && let Ok(owner) = self.owner.state.try_lock()
-            && let Some(node) = owner.node.as_ref()
-        {
-            activate_restored_relays(manager, node);
-        }
+        let preferred = (|| {
+            // The owner's mutex alone, not `SharedOwner::lock`: discovery must not
+            // wait for an in-flight configure and its firewall subprocesses.
+            let mut owner = self.owner.state.lock().ok()?;
+            // A configure holds the live node outside the mutex: answer from its
+            // applied view. The node slot is empty then, so it must never be read
+            // as "not yet restored".
+            if let Some(view) = owner.applying {
+                return view.preferred_server;
+            }
+            // The first call restores the node from its own saved state, with no
+            // coordinator involved: observers must learn what it restored, or a node
+            // that restarts while the coordinator is away serves nothing that follows
+            // the mesh (D416).
+            let restoring = owner.node.is_none();
+            let node = owner.node().ok()?;
+            let view = OwnerView::capture(node);
+            let running = node.enabled() && view.active;
+            // Saved relay intent starts only after DNS is refreshed for the active node.
+            #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
+            if running && let Some(manager) = &self.relays {
+                activate_restored_relays(manager, node);
+            }
+            let restored = (restoring
+                && (self.configuration_observer.is_some()
+                    || self.configuration_follower.is_some()))
+            .then(|| {
+                (
+                    running.then(|| node.config().cloned()).flatten(),
+                    access_enforcement(node) == "userspace",
+                )
+            });
+            // Published while the owner is still held: a concurrent `mesh.configure` or
+            // `mesh.down` waits for this, so its newer view is published after the
+            // restored one and never overwritten by it. The observer only hands the
+            // view to a watch channel and takes no plugin lock. Followers that may
+            // enter Mesh again (the proxy) run below, once the owner is released.
+            let generation = restored.as_ref().map(|_| self.publishing());
+            if let Some((config, userspace_filter)) = &restored
+                && let Some(observer) = &self.configuration_observer
+                && let Err(error) = observer(config.clone(), *userspace_filter)
+            {
+                eprintln!("Mesh node: the restored configuration could not be published ({error})");
+            }
+            drop(owner);
+            // The followers may enter Mesh again (the proxy asks for its ingress
+            // exception), so they run only once the owner is free.
+            if let (Some((config, userspace_filter)), Some(generation)) = (restored, generation)
+                && let Err(error) = self.follow(generation, config, userspace_filter)
+            {
+                eprintln!("Mesh node: the restored configuration could not be followed ({error})");
+            }
+            view.preferred_server
+        })();
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
         if let Some(relays) = &self.relays {
             relays.restore_schedule();
@@ -1500,10 +1692,14 @@ impl AgentPlugin for MeshNodePlugin {
         {
             relays.refresh_direct();
         }
-        if let Some((config, userspace_filter)) = observed_config
-            && let Some(observer) = &self.configuration_observer
-        {
-            observer(config, userspace_filter).map_err(|error| node_action_error(&error))?;
+        if let Some((config, userspace_filter)) = observed_config {
+            let generation = self.publishing();
+            if let Some(observer) = &self.configuration_observer {
+                observer(config.clone(), userspace_filter)
+                    .map_err(|error| node_action_error(&error))?;
+            }
+            self.follow(generation, config, userspace_filter)
+                .map_err(|error| node_action_error(&error))?;
         }
         serde_json::to_vec(&result).map_err(|_| PluginError::Rejected)
     }
@@ -1793,16 +1989,25 @@ impl infraternal_plugin_api::ComponentPlugin for MeshNodePlugin {
                     access_enforcement(node) == "userspace",
                 )
             };
+            let generation = self.publishing();
+            let refused = |error: std::io::Error| {
+                node_action_message(&error, "Mesh publication routes could not be updated.")
+            };
             if let Some(observer) = &self.configuration_observer {
-                observer(config, userspace_filter).map_err(|error| {
-                    node_action_message(&error, "Mesh publication routes could not be updated.")
-                })?;
+                observer(config.clone(), userspace_filter).map_err(refused)?;
             }
+            self.follow(generation, config, userspace_filter)
+                .map_err(refused)?;
             self.changed.store(true, Ordering::Release);
             Ok(())
         })
     }
 }
+
+/// A restored view is published before any later change can be, and only once.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "node_restore_publication_tests.rs"]
+mod restore_publication_tests;
 
 /// Node action checks that need a Linux kernel or network namespace.
 #[cfg(all(test, target_os = "linux"))]
@@ -1997,9 +2202,7 @@ mod tests {
     fn mesh_relays_push_update_and_clear_does_not_deadlock_and_updates_protected_hosts() {
         use crate::relay_list::{RelayEntry, RelayList};
 
-        let _guard = RELAY_DNS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = relay_dns_test_guard();
         let directory = crate::node_state::tests::Directory::new();
         let mut plugin = MeshNodePlugin::new(&directory.0);
         let push = |plugin: &mut MeshNodePlugin, names: &[&str]| -> serde_json::Value {
@@ -2158,9 +2361,7 @@ mod tests {
     fn load_protected_dns_relay_hosts_preloads_saved_relays_before_restore() {
         use crate::relay_list::{RelayEntry, RelayList};
 
-        let _guard = RELAY_DNS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = relay_dns_test_guard();
         let directory = crate::node_state::tests::Directory::new();
         let list = RelayList {
             relays: vec![RelayEntry {

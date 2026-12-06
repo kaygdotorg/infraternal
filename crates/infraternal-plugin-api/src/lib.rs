@@ -46,6 +46,8 @@ pub const RELEASE_USER_AGENT: &str = concat!("infraternal/", env!("INFRATERNAL_V
 #[cfg(any(test, feature = "native-wire"))]
 pub mod datagrams;
 pub mod path;
+/// Bounds unauthenticated connections to an agent listener (#580).
+pub mod pending;
 pub mod routing;
 pub mod server_path;
 /// When each step of this process's start first happened (#580).
@@ -54,6 +56,8 @@ pub mod stop_hook;
 #[cfg(feature = "socket-host")]
 pub mod storage;
 pub mod streams;
+/// One reply per terminal query, whichever viewer or path answers first [307].
+pub mod terminal_queries;
 /// Shared list of system TLS root bundles, including the macOS one (#483).
 pub mod tls_roots;
 
@@ -1537,4 +1541,19 @@ impl PluginDescriptor {
             }),
         )
     }
+}
+
+/// Whether the direct session lane may run: the coordinator's signed session
+/// permissions and renewals, the permit endpoint, and the node's mesh listener.
+///
+/// It is off in every shipping build. D434 makes post-quantum cryptography the
+/// default everywhere the product uses crypto, with no switch to weaken it. The
+/// permit and renewal signatures are Ed25519 only and the listener's TLS lane
+/// uses OpenSSL without the hybrid key-exchange group, so this lane must not run
+/// until the shared hybrid signer (`infraternal-sig`) and the AWS-LC TLS path are
+/// on `dev` and replace them. The code and its tests stay: tests enable the
+/// `direct-lane` feature, and removing this gate is part of that conversion.
+#[must_use]
+pub const fn direct_lane_enabled() -> bool {
+    cfg!(feature = "direct-lane")
 }

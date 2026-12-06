@@ -615,6 +615,7 @@ async fn failed_launch_stops_the_process_it_started_and_no_other() {
         None,
         false,
         &[],
+        None,
     )
     .await;
     LAUNCH_BOUND.with(|bound| bound.set(None));
@@ -820,6 +821,7 @@ async fn launch_detached(
         person,
         false,
         &[],
+        None,
     )
     .await
 }

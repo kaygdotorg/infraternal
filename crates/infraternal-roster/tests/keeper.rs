@@ -1,0 +1,665 @@
+//! Roster keeper tests: ordering, setup uses, durability and fail-closed
+//! continuity (D449 owner choice Q1 a, #763).
+
+#![cfg(feature = "keeper")]
+#![allow(clippy::unwrap_used)]
+
+/// Shared fixtures: a one-admin genesis, machine keys and keeper signing.
+mod common;
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use common::{Fixture, machine};
+use infraternal_roster::keeper::{Continuity, Keeper, KeeperError, SetupClaim, TrustedClock};
+use infraternal_roster::object::{
+    Delta, Header, ObjectType, RawSignature, claim_statement, contexts,
+};
+use infraternal_roster::setup::{SetupSecret, commit};
+use infraternal_roster::{
+    MachineRecord, Offer, Operation, PolicyId, RequestId, RosterError, SetupClaimOp, SetupPolicy,
+    TagId, Verifier, propose, prove_possession,
+};
+
+/// A clock the test sets by hand; `None` means untrusted.
+struct TestClock(Cell<Option<u64>>);
+
+/// Reports the time the test set.
+impl TrustedClock for TestClock {
+    fn now(&self) -> Option<u64> {
+        self.0.get()
+    }
+}
+
+/// A signed revoke blocks fresh claims at the keeper and at a peer replaying the roster.
+#[test]
+fn revoked_setup_policy_refuses_keeper_and_peer_claims() {
+    let (fx, mut keeper, _dir) = keeper();
+    let clock = TestClock(Cell::new(Some(1_000)));
+    let (policy, secret) = issue_policy(&fx, &mut keeper, (500, 2_000), 2, vec![]);
+    let previously_admitted = claim(&fx, policy, vec![]);
+    keeper
+        .claim_setup_use(&previously_admitted, &secret, &clock)
+        .unwrap();
+    let proposal = propose(
+        &keeper.view(),
+        Operation::RevokeSetupPolicy(policy),
+        &fx.admin,
+        None,
+    )
+    .unwrap();
+    let revoked = keeper.order(&proposal.to_bytes()).unwrap();
+    assert_eq!(keeper.order(&proposal.to_bytes()).unwrap(), revoked);
+    let next = claim(&fx, policy, vec![]);
+    assert!(matches!(
+        keeper.claim_setup_use(&next, &secret, &clock),
+        Err(KeeperError::UnknownPolicy)
+    ));
+    assert!(matches!(
+        keeper.claim_setup_use(&previously_admitted, &secret, &clock),
+        Err(KeeperError::UnknownPolicy)
+    ));
+
+    let mut peer = fx.verifier();
+    for bytes in keeper.changes_after(0).unwrap() {
+        assert_eq!(peer.offer(&bytes).unwrap(), Offer::Applied);
+    }
+    let admission = Delta {
+        header: Header {
+            deployment: fx.deployment,
+            generation: revoked.generation + 1,
+            parent: revoked.digest,
+            object_type: ObjectType::Delta,
+        },
+        op: Operation::ClaimSetupUse(SetupClaimOp {
+            policy_id: policy,
+            request_id: next.request_id,
+            use_number: 2,
+            accepted_at: 1_001,
+            record: next.record.clone(),
+        }),
+        admin_id: None,
+        keeper_id: fx.keeper.delegation_id,
+        subject_sig: Some(next.proof),
+        admin_sig: None,
+        keeper_sig: None,
+    };
+    assert!(matches!(
+        peer.offer(&common::order(admission, &fx.keeper)),
+        Err(RosterError::Refused("setup policy is not active"))
+    ));
+    assert!(peer.view().machine(&next.record.installation_id).is_none());
+    assert!(
+        peer.view()
+            .machine(&previously_admitted.record.installation_id)
+            .is_some()
+    );
+}
+
+/// A keeper in a temporary directory, its fixture and the directory.
+fn keeper() -> (Fixture, Keeper, tempfile::TempDir) {
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let key = infraternal_roster::RoleKey {
+        delegation_id: fx.keeper.delegation_id,
+        secret: infraternal_sig::SecretKey::from_seed_bytes(zeroize::Zeroizing::new(
+            *fx.keeper.secret.seed_bytes(),
+        )),
+    };
+    let keeper = Keeper::create(dir.path().join("k"), &fx.genesis, &fx.pin, key).unwrap();
+    (fx, keeper, dir)
+}
+
+/// An admin proposal adding a fresh machine on the keeper's head.
+fn add_proposal(fx: &Fixture, keeper: &Keeper) -> (Vec<u8>, MachineRecord) {
+    let (record, secret) = machine(vec![]);
+    let op = Operation::AddMachine(record.clone());
+    let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
+    let proposal = propose(&keeper.view(), op, &fx.admin, Some(proof)).unwrap();
+    (proposal.to_bytes(), record)
+}
+
+/// Commit a setup policy through the keeper and return it with its secret.
+fn issue_policy(
+    fx: &Fixture,
+    keeper: &mut Keeper,
+    window: (u64, u64),
+    max_uses: u32,
+    tags: Vec<TagId>,
+) -> (PolicyId, SetupSecret) {
+    issue_policy_with_window(fx, keeper, window, max_uses, tags, None)
+}
+
+/// Commit an optional offline window as part of the signed policy.
+fn issue_policy_with_window(
+    fx: &Fixture,
+    keeper: &mut Keeper,
+    window: (u64, u64),
+    max_uses: u32,
+    tags: Vec<TagId>,
+    offline_seconds: Option<std::num::NonZeroU32>,
+) -> (PolicyId, SetupSecret) {
+    issue_configured_policy(fx, keeper, window, max_uses, tags, |policy| {
+        policy.offline_seconds = offline_seconds;
+    })
+}
+
+/// Order a policy after the test sets the fields it wants to exercise.
+fn issue_configured_policy(
+    fx: &Fixture,
+    keeper: &mut Keeper,
+    window: (u64, u64),
+    max_uses: u32,
+    tags: Vec<TagId>,
+    configure: impl FnOnce(&mut SetupPolicy),
+) -> (PolicyId, SetupSecret) {
+    let policy_id = PolicyId::random().unwrap();
+    let secret = SetupSecret::generate().unwrap();
+    let mut policy = SetupPolicy {
+        policy_id,
+        issuer: infraternal_roster::AdminSigner::admin_id(&fx.admin),
+        not_before: window.0,
+        not_after: window.1,
+        inactivity_seconds: None,
+        initial_deadline: window.1,
+        max_uses,
+        allowed_kinds: 0b01,
+        allowed_modes: 0b01,
+        tags,
+        settings_digest: [3; 32],
+        offline_seconds: None,
+        secret_commitment: commit(&policy_id, &secret).0,
+    };
+    configure(&mut policy);
+    let proposal = propose(
+        &keeper.view(),
+        Operation::IssueSetupPolicy(policy),
+        &fx.admin,
+        None,
+    )
+    .unwrap();
+    keeper.order(&proposal.to_bytes()).unwrap();
+    (policy_id, secret)
+}
+
+/// Committed uses renew a signed idle deadline. Retries never renew it.
+#[test]
+fn idle_expiry_uses_only_signed_policy_and_committed_claim_times() {
+    let (fx, mut keeper, dir) = keeper();
+    let (policy_id, secret) =
+        issue_configured_policy(&fx, &mut keeper, (1_000, 1_220), 0, vec![], |policy| {
+            policy.inactivity_seconds = std::num::NonZeroU32::new(100);
+            policy.initial_deadline = 1_100;
+        });
+    let clock = TestClock(Cell::new(Some(1_099)));
+    let first = claim(&fx, policy_id, vec![]);
+    let receipt = keeper.claim_setup_use(&first, &secret, &clock).unwrap();
+    clock.0.set(Some(1_150));
+    assert_eq!(
+        keeper.claim_setup_use(&first, &secret, &clock).unwrap(),
+        receipt
+    );
+    drop(keeper);
+    let mut keeper = Keeper::open(dir.path().join("k")).unwrap();
+    let second = claim(&fx, policy_id, vec![]);
+    let mut peer = fx.verifier();
+    for bytes in keeper.changes_after(0).unwrap() {
+        assert_eq!(peer.offer(&bytes).unwrap(), Offer::Applied);
+    }
+    let (checkpoint, pin) = peer.checkpoint();
+    let mut peer = Verifier::from_checkpoint(&checkpoint, &pin).unwrap();
+    let mut expired = Delta::from_bytes(&receipt.change).unwrap();
+    expired.header.generation += 1;
+    expired.header.parent = receipt.digest;
+    expired.op = Operation::ClaimSetupUse(SetupClaimOp {
+        policy_id,
+        request_id: second.request_id,
+        use_number: 2,
+        accepted_at: 1_199,
+        record: second.record.clone(),
+    });
+    expired.subject_sig = Some(second.proof.clone());
+    expired.keeper_sig = None;
+    assert!(matches!(
+        peer.offer(&common::order(expired, &fx.keeper)),
+        Err(RosterError::Refused(
+            "setup claim outside the policy window"
+        ))
+    ));
+    clock.0.set(Some(1_198));
+    let second_receipt = keeper.claim_setup_use(&second, &secret, &clock).unwrap();
+    assert_eq!(peer.offer(&second_receipt.change).unwrap(), Offer::Applied);
+    clock.0.set(Some(1_220));
+    assert!(matches!(
+        keeper.claim_setup_use(&claim(&fx, policy_id, vec![]), &secret, &clock),
+        Err(KeeperError::Refused(RosterError::Refused(
+            "setup claim outside the policy window"
+        )))
+    ));
+    clock.0.set(Some(1_219));
+    assert!(matches!(
+        keeper.claim_setup_use(&claim(&fx, policy_id, vec![]), &secret, &clock),
+        Err(KeeperError::ClockWentBack)
+    ));
+    assert_eq!(keeper.view().policy(&policy_id).unwrap().uses, 2);
+}
+
+/// Advance wall and monotonic clocks independently, without waiting in tests.
+struct PresenceClock {
+    /// Wall time for signed removal records.
+    wall: Cell<u64>,
+    /// Monotonic time for checking how long a host was offline.
+    monotonic: Cell<Instant>,
+}
+
+impl TrustedClock for PresenceClock {
+    fn now(&self) -> Option<u64> {
+        Some(self.wall.get())
+    }
+
+    fn monotonic_now(&self) -> Instant {
+        self.monotonic.get()
+    }
+}
+
+/// A removal cannot cross policy boundaries, benefit from a wall jump, or
+/// retire a machine that reconnected. Peers can replay a valid removal.
+#[test]
+fn ephemeral_removal_stays_with_its_policy_and_continuous_offline_window() {
+    let (fx, mut keeper, dir) = keeper();
+    let start = Instant::now();
+    let clock = PresenceClock {
+        wall: Cell::new(1_000),
+        monotonic: Cell::new(start),
+    };
+    let window = std::num::NonZeroU32::new(600);
+    let (policy, secret) =
+        issue_policy_with_window(&fx, &mut keeper, (500, 1_100), 1, vec![], window);
+    let (other, other_secret) =
+        issue_policy_with_window(&fx, &mut keeper, (500, 1_100), 1, vec![], window);
+    let first = claim(&fx, policy, vec![]);
+    let second = claim(&fx, other, vec![]);
+    let first_id = first.record.installation_id;
+    let other_id = second.record.installation_id;
+    keeper.claim_setup_use(&first, &secret, &clock).unwrap();
+    keeper
+        .claim_setup_use(&second, &other_secret, &clock)
+        .unwrap();
+    keeper.observe_setup_offline(first_id, &clock).unwrap();
+    keeper.observe_setup_offline(other_id, &clock).unwrap();
+
+    clock.wall.set(1_600);
+    clock.monotonic.set(start + Duration::from_secs(599));
+    assert!(
+        keeper
+            .remove_offline_setup_machine(policy, first_id, &clock)
+            .is_err()
+    );
+    clock.monotonic.set(start + Duration::from_mins(10));
+    assert!(
+        keeper
+            .remove_offline_setup_machine(policy, other_id, &clock)
+            .is_err()
+    );
+    keeper.observe_setup_online(first_id);
+    assert!(
+        keeper
+            .remove_offline_setup_machine(policy, first_id, &clock)
+            .is_err()
+    );
+    keeper.observe_setup_offline(first_id, &clock).unwrap();
+    assert!(
+        keeper
+            .remove_offline_setup_machine(policy, first_id, &clock)
+            .is_err()
+    );
+    clock.wall.set(2_200);
+    clock.monotonic.set(start + Duration::from_mins(20));
+    let receipt = keeper
+        .remove_offline_setup_machine(policy, first_id, &clock)
+        .unwrap();
+    assert_eq!(keeper.view().policy(&policy).unwrap().uses, 1);
+    assert!(keeper.view().machine(&other_id).is_some());
+    assert!(keeper.view().machine(&first_id).is_none());
+    let Operation::RemoveOfflineSetupMachine(removal) =
+        Delta::from_bytes(&receipt.change).unwrap().op
+    else {
+        panic!("expected an auditable offline removal");
+    };
+    assert_eq!(
+        (removal.policy_id, removal.installation_id),
+        (policy, first_id)
+    );
+    assert_eq!((removal.offline_since, removal.removed_at), (1_600, 2_200));
+    let mut peer = fx.verifier();
+    for bytes in keeper.changes_after(0).unwrap() {
+        assert_eq!(peer.offer(&bytes).unwrap(), Offer::Applied);
+    }
+    assert!(peer.view().machine(&first_id).is_none());
+    assert!(peer.view().machine(&other_id).is_some());
+    drop(keeper);
+    let mut keeper = Keeper::open(dir.path().join("k")).unwrap();
+    assert_eq!(
+        keeper
+            .remove_offline_setup_machine(policy, first_id, &clock)
+            .unwrap(),
+        receipt
+    );
+    assert!(keeper.next_setup_removal().is_none());
+    assert!(
+        keeper
+            .remove_offline_setup_machine(other, other_id, &clock)
+            .is_err()
+    );
+    keeper
+        .begin_setup_presence(&HashSet::from([other_id]), &clock)
+        .unwrap();
+    assert!(keeper.next_setup_removal().is_none());
+    keeper
+        .begin_setup_presence(&HashSet::new(), &clock)
+        .unwrap();
+    assert!(
+        keeper
+            .remove_offline_setup_machine(other, other_id, &clock)
+            .is_err()
+    );
+    clock.wall.set(2_800);
+    clock.monotonic.set(start + Duration::from_mins(30));
+    keeper
+        .begin_setup_presence(&HashSet::new(), &clock)
+        .unwrap();
+    assert!(
+        keeper
+            .remove_offline_setup_machine(other, other_id, &clock)
+            .is_err()
+    );
+    clock.wall.set(3_395);
+    clock.monotonic.set(start + Duration::from_mins(40));
+    assert!(!keeper.process_due_setup_removal(&clock).unwrap());
+    assert_eq!(
+        keeper.next_setup_removal(),
+        Some((
+            clock.monotonic.get() + Duration::from_secs(5),
+            other,
+            other_id
+        ))
+    );
+    clock.wall.set(3_400);
+    clock
+        .monotonic
+        .set(clock.monotonic.get() + Duration::from_secs(5));
+    assert!(keeper.process_due_setup_removal(&clock).unwrap());
+    assert!(keeper.next_setup_removal().is_none());
+}
+
+/// A claim with a valid possession proof for a fresh machine.
+fn claim(fx: &Fixture, policy_id: PolicyId, tags: Vec<TagId>) -> SetupClaim {
+    let (record, secret) = machine(tags);
+    let request_id = RequestId::random().unwrap();
+    let statement = claim_statement(&fx.deployment, &policy_id, &request_id, &record);
+    let proof = RawSignature::from_sig(&secret.sign(contexts::CLAIM, &statement.0).unwrap());
+    SetupClaim {
+        policy_id,
+        request_id,
+        record,
+        proof,
+    }
+}
+
+/// Ordering commits one child per parent, retries return the same receipt,
+/// and peers accept the keeper's output.
+#[test]
+fn orders_one_child_per_parent() {
+    let (fx, mut keeper, _dir) = keeper();
+    let mut peer = fx.verifier();
+    let (first, record) = add_proposal(&fx, &keeper);
+    let (sibling, _) = add_proposal(&fx, &keeper);
+
+    let receipt = keeper.order(&first).unwrap();
+    assert_eq!(receipt.generation, 1);
+    assert_eq!(
+        keeper.order(&first).unwrap(),
+        receipt,
+        "retry returns the receipt"
+    );
+    assert!(matches!(
+        keeper.order(&sibling),
+        Err(KeeperError::Conflict { head }) if head.generation == 1
+    ));
+
+    assert_eq!(peer.offer(&receipt.change).unwrap(), Offer::Applied);
+    assert!(
+        peer.view()
+            .authorizes(&record.installation_id, &record.identity_key)
+    );
+    assert_eq!(
+        keeper.changes_after(0).unwrap(),
+        vec![receipt.change.clone()]
+    );
+
+    // A proposal the roster refuses is not ordered.
+    let (again, _) = add_proposal(&fx, &keeper);
+    let mut forged = infraternal_roster::Delta::from_bytes(&again).unwrap();
+    forged.subject_sig = Some(common::junk_signature());
+    assert!(matches!(
+        keeper.order(&forged.to_bytes()),
+        Err(KeeperError::Refused(RosterError::Signature(_)))
+    ));
+}
+
+/// Setup uses: exact counting, idempotent retries, and every refusal.
+#[test]
+fn setup_claims_count_exactly() {
+    let (fx, mut keeper, _dir) = keeper();
+    let tag = TagId([5; 16]);
+    let clock = TestClock(Cell::new(Some(1_000)));
+    let (policy_id, secret) = issue_policy(&fx, &mut keeper, (500, 2_000), 2, vec![tag]);
+
+    let first = claim(&fx, policy_id, vec![tag]);
+    let receipt = keeper.claim_setup_use(&first, &secret, &clock).unwrap();
+    assert_eq!(keeper.view().policy(&policy_id).unwrap().uses, 1);
+    // A retry with the same request and record spends nothing.
+    assert_eq!(
+        keeper.claim_setup_use(&first, &secret, &clock).unwrap(),
+        receipt
+    );
+    assert_eq!(keeper.view().policy(&policy_id).unwrap().uses, 1);
+    // The same request with other keys is refused.
+    let mut reused = claim(&fx, policy_id, vec![tag]);
+    reused.request_id = first.request_id;
+    assert!(matches!(
+        keeper.claim_setup_use(&reused, &secret, &clock),
+        Err(KeeperError::RequestReused)
+    ));
+
+    // Wrong secret, bad proof, wrong tags, unknown policy.
+    let wrong = SetupSecret::generate().unwrap();
+    assert!(matches!(
+        keeper.claim_setup_use(&claim(&fx, policy_id, vec![tag]), &wrong, &clock),
+        Err(KeeperError::WrongSecret)
+    ));
+    let mut bad = claim(&fx, policy_id, vec![tag]);
+    bad.proof = common::junk_signature();
+    assert!(matches!(
+        keeper.claim_setup_use(&bad, &secret, &clock),
+        Err(KeeperError::BadProof)
+    ));
+    assert!(matches!(
+        keeper.claim_setup_use(&claim(&fx, policy_id, vec![]), &secret, &clock),
+        Err(KeeperError::Refused(_))
+    ));
+    assert!(matches!(
+        keeper.claim_setup_use(
+            &claim(&fx, PolicyId::random().unwrap(), vec![tag]),
+            &secret,
+            &clock
+        ),
+        Err(KeeperError::UnknownPolicy)
+    ));
+
+    // Clock rules: untrusted, and going back below a used time.
+    clock.0.set(None);
+    assert!(matches!(
+        keeper.claim_setup_use(&claim(&fx, policy_id, vec![tag]), &secret, &clock),
+        Err(KeeperError::ClockUntrusted)
+    ));
+    clock.0.set(Some(999));
+    assert!(matches!(
+        keeper.claim_setup_use(&claim(&fx, policy_id, vec![tag]), &secret, &clock),
+        Err(KeeperError::ClockWentBack)
+    ));
+
+    // The second use succeeds; the third is refused.
+    clock.0.set(Some(1_100));
+    keeper
+        .claim_setup_use(&claim(&fx, policy_id, vec![tag]), &secret, &clock)
+        .unwrap();
+    assert!(matches!(
+        keeper.claim_setup_use(&claim(&fx, policy_id, vec![tag]), &secret, &clock),
+        Err(KeeperError::Refused(_))
+    ));
+
+    // Peers replay the claims and agree on the count.
+    let mut peer = fx.verifier();
+    for change in keeper.changes_after(0).unwrap() {
+        assert_eq!(peer.offer(&change).unwrap(), Offer::Applied);
+    }
+    assert_eq!(peer.view().policy(&policy_id).unwrap().uses, 2);
+    assert!(
+        peer.view()
+            .authorizes(&first.record.installation_id, &first.record.identity_key)
+    );
+
+    // Outside the window.
+    let (late, late_secret) = issue_policy(&fx, &mut keeper, (5_000, 6_000), 0, vec![]);
+    assert!(matches!(
+        keeper.claim_setup_use(&claim(&fx, late, vec![]), &late_secret, &clock),
+        Err(KeeperError::Refused(_))
+    ));
+}
+
+/// A stored setup receipt still requires the bearer and the bound machine proof.
+#[test]
+fn setup_receipt_retries_require_authentication() {
+    let (fx, mut keeper, _dir) = keeper();
+    let clock = TestClock(Cell::new(Some(1_000)));
+    let (policy, secret) = issue_policy(&fx, &mut keeper, (500, 2_000), 1, vec![]);
+    let original = claim(&fx, policy, vec![]);
+    let receipt = keeper.claim_setup_use(&original, &secret, &clock).unwrap();
+    let mut bad_proof = original.clone();
+    bad_proof.proof = common::junk_signature();
+    let wrong_secret = SetupSecret::generate().unwrap();
+
+    let rejected_secret = keeper.claim_setup_use(&original, &wrong_secret, &clock);
+    let rejected_proof = keeper.claim_setup_use(&bad_proof, &secret, &clock);
+    assert!(matches!(rejected_secret, Err(KeeperError::WrongSecret)));
+    assert!(matches!(rejected_proof, Err(KeeperError::BadProof)));
+    clock.0.set(None);
+    assert_eq!(
+        keeper.claim_setup_use(&original, &secret, &clock).unwrap(),
+        receipt
+    );
+    assert_eq!(keeper.view().policy(&policy).unwrap().uses, 1);
+}
+
+/// Reopening replays the chain; a restored older database stays read-only;
+/// a stranger's key file is refused.
+#[test]
+fn reopen_and_continuity() {
+    let (fx, mut keeper, dir) = keeper();
+    let path = dir.path().join("k");
+    let (proposal, _) = add_proposal(&fx, &keeper);
+    keeper.order(&proposal).unwrap();
+    let head = keeper.head();
+    drop(keeper);
+
+    let reopened = Keeper::open(&path).unwrap();
+    assert_eq!(reopened.head(), head);
+    assert_eq!(reopened.continuity(), &Continuity::Proven);
+    // Closing the last connection folds the WAL into the database file, so
+    // a copy of that file is a complete file-level backup at generation 1.
+    drop(reopened);
+    let backup = dir.path().join("backup.db");
+    std::fs::copy(path.join("keeper.db"), &backup).unwrap();
+
+    let mut reopened = Keeper::open(&path).unwrap();
+    let (proposal, _) = add_proposal(&fx, &reopened);
+    reopened.order(&proposal).unwrap();
+    drop(reopened);
+
+    // Restore the old database: it is behind its continuity record.
+    std::fs::copy(&backup, path.join("keeper.db")).unwrap();
+    let _ = std::fs::remove_file(path.join("keeper.db-wal"));
+    let _ = std::fs::remove_file(path.join("keeper.db-shm"));
+    let mut restored = Keeper::open(&path).unwrap();
+    assert_eq!(restored.head().generation, 1);
+    assert!(matches!(restored.continuity(), Continuity::Unproven(_)));
+    let (proposal, _) = add_proposal(&fx, &restored);
+    assert!(matches!(
+        restored.order(&proposal),
+        Err(KeeperError::Unproven(_))
+    ));
+
+    // A missing continuity record also blocks writes.
+    drop(restored);
+    std::fs::remove_file(path.join("keeper.head")).unwrap();
+    assert!(matches!(
+        Keeper::open(&path).unwrap().continuity(),
+        Continuity::Unproven(_)
+    ));
+
+    // A key file readable by others is refused.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            path.join("keeper.key"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(matches!(Keeper::open(&path), Err(KeeperError::Key(_))));
+    }
+}
+
+/// A change ordered by this keeper that its database lacks halts it, and
+/// the halt survives a restart.
+#[test]
+fn observing_a_foreign_commit_halts_for_good() {
+    let (fx, mut keeper, dir) = keeper();
+    // Build a change ordered with the keeper's key outside this database,
+    // as a second writer restored from the same key would.
+    let (proposal, _) = add_proposal(&fx, &keeper);
+    let rogue = common::order(
+        infraternal_roster::Delta::from_bytes(&proposal).unwrap(),
+        &fx.keeper,
+    );
+    // Gossip of an unrelated or unsigned change proves nothing.
+    assert!(!keeper.observe(&proposal).unwrap());
+    assert!(!keeper.observe(b"not a change").unwrap());
+
+    assert!(keeper.observe(&rogue).unwrap());
+    assert!(matches!(keeper.continuity(), Continuity::Halted(_)));
+    let (next, _) = add_proposal(&fx, &keeper);
+    assert!(matches!(keeper.order(&next), Err(KeeperError::Halted(_))));
+    drop(keeper);
+    let reopened = Keeper::open(dir.path().join("k")).unwrap();
+    assert!(matches!(reopened.continuity(), Continuity::Halted(_)));
+    // Reads still work for existing members.
+    let _ = Verifier::from_genesis(&fx.genesis, &fx.pin).unwrap();
+    assert_eq!(reopened.head().generation, 0);
+}
+
+/// A keeper directory can be created only once, for its own key.
+#[test]
+fn create_refuses_reuse_and_wrong_key() {
+    let (fx, keeper, dir) = keeper();
+    drop(keeper);
+    let key = infraternal_roster::RoleKey::generate().unwrap();
+    assert!(Keeper::create(dir.path().join("k"), &fx.genesis, &fx.pin, key).is_err());
+    let key = infraternal_roster::RoleKey::generate().unwrap();
+    assert!(matches!(
+        Keeper::create(dir.path().join("other"), &fx.genesis, &fx.pin, key),
+        Err(KeeperError::Refused(_))
+    ));
+}

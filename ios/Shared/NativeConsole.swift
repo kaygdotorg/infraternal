@@ -598,6 +598,11 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                 ready = false
                 status = "Terminal ended."
                 if let key = selectionKey { UserDefaults.standard.removeObject(forKey: key) }
+            case let .accessEnded(reason):
+                // Final for this terminal, but the shell keeps running: keep the
+                // remembered selection so the person can come back after signing in.
+                ready = false
+                status = reason
             case .openRefused: status = "This server couldn’t open a terminal."
             case .disconnected: socket?.cancel(with: .goingAway, reason: nil)
             }
