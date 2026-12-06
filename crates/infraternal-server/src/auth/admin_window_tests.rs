@@ -150,9 +150,13 @@ async fn per_action_changes_still_need_their_own_tap_inside_the_window() {
 /// answer 428 on all of them, so the page can offer the quick passkey renewal instead of a
 /// dead-end 401 or 403 (#563, #498). A new fresh-session route is added here; the source scan
 /// below fails until it is.
+///
+/// Order matters: the remote router reads the real clock, and its session read pulls this fixture's future-dated
+/// deadline back to real time plus one session, which is already over at the fixed test time. Routes that use the
+/// fixed test time go first.
 const FRESH_ROUTES: &[(&str, &str)] = &[
-    ("remote", "/remote/hosts/forget"),
     ("extension", "/v1/mesh/browser-extension/approve"),
+    ("remote", "/remote/hosts/forget"),
 ];
 
 /// Table-driven proof that no fresh-session route says 401 or 403 for a closed window (#563).
@@ -193,7 +197,9 @@ async fn every_fresh_session_route_answers_428_when_the_window_has_closed() {
                         .header("origin", ORIGIN)
                         .header("content-type", "application/json")
                         .header("cookie", &cookie)
-                        .body(axum::body::Body::from(json!({"public_key": "x"}).to_string()))
+                        .body(axum::body::Body::from(
+                            json!({"public_key": "x"}).to_string(),
+                        ))
                         .unwrap(),
                 )
                 .await

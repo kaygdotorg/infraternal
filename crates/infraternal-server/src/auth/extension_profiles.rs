@@ -138,7 +138,12 @@ pub(super) fn router(auth: Auth) -> Router {
 /// A web page needs the normal unlocked session and the deployment's exact Origin. With `fresh`, the session must also
 /// be inside the browser admin window (D333, D423): linking a browser is an ordinary admin change. A closed window is
 /// 428 through the one shared check (`Auth::fresh_session`), so the page can ask for the passkey in place and repeat.
-async fn web_session(auth: &Auth, headers: &HeaderMap, now: i64, fresh: bool) -> HttpResult<WebSession> {
+async fn web_session(
+    auth: &Auth,
+    headers: &HeaderMap,
+    now: i64,
+    fresh: bool,
+) -> HttpResult<WebSession> {
     if headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
