@@ -16,7 +16,7 @@ import { onDemand } from "../../on-demand";
  * Whether the action itself may be dropped is the dispatcher's rule: only actions that create nothing are. Other kinds
  * (input lock, share, remove a host, close) move nothing and cancel nothing.
  */
-const NAVIGATIONS = new Set(["view", "overview", "settings", "windowdocs", "win", "rename", "access", "open", "appwin", "session", "ctr", "split", "new"]);
+const NAVIGATIONS = new Set(["view", "overview", "settings", "win", "rename", "access", "open", "appwin", "session", "ctr", "split", "new"]);
 
 /** Puts the canvas rows into the command palette and runs their `canvas:` actions; returns the teardown. */
 export function installPalette(cx: Ctx): () => void {

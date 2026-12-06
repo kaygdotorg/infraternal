@@ -104,7 +104,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
       ? `The infraternal agent on ${who} runs without special privileges now. ${targets().length === 2 ? "Both" : "All"} let ${env.loginOf(host)} use sudo, so one password does it for all. ${left().length ? `${listJoin(left())} ${left().length > 1 ? "don't" : "doesn't"} allow sudo and ${left().length > 1 ? "are" : "is"} left out.` : ""}`
       : `Right now the infraternal agent on ${host} runs without special privileges. With them it can manage a lot more. Do you consent to privileged access?`;
     const body = text("ui-confirm-tip-detail", lines.trim());
-    const docs = iconButton("cl-pv-docs", "What changes? Read the docs", QUESTION, () => { if (cx.views.has("docs")) { close(); cx.nav.flyView("docs"); } else cx.toast.show({ message: "The documentation is not available on this instance.", icon: ICON_INFO }); });
+    const docs = iconButton("cl-pv-docs", "What changes? Read the docs", QUESTION, () => { if (cx.views.has("docs")) { close(); cx.nav.begin(); cx.nav.flyView("docs"); } else cx.toast.show({ message: "The documentation is not available on this instance.", icon: ICON_INFO }); });
     const no = iconButton("ui-confirm-no", "Not now", CROSS, () => close());
     const yes = iconButton("ui-confirm-yes", many ? `Apply to all ${targets().length} hosts that allow sudo` : "Continue", TICK, () => { passwordStep(1); });
     go(pane(title, body, bar(docs, no, yes)), direction, () => no.focus({ preventScroll: true }));

@@ -15,6 +15,7 @@
  * of the canvas chunk. The page itself is fetched when its window is drawn, so a Docs view nobody visits costs nothing.
  */
 import type { Ctx } from "../context";
+import type { NavCheck } from "../camera/lock";
 import { enhanceDoc } from "./doc-enhance";
 
 /** A docs page drawn in a window: its scroller, its article, and a promise that settles when the page text has loaded. */
@@ -53,10 +54,15 @@ export function showHeading(slug: string, id: string | undefined): void {
   else wanted.set(slug, id);
 }
 
-/** Goes to a page of the Docs view: its window is focused and fully in view (the camera settles on it), at the heading if one is given. */
-export function openDocsPage(cx: Ctx, slug: string, heading: string | undefined): boolean {
+/**
+ * Goes to a page of the Docs view: its window is focused and fully in view (the camera settles on it), at the heading if one is given.
+ * `current` is the request's navigation check (Nav.begin), taken by the caller when the person asked, before any wait: when a newer
+ * navigation started since, the page is found but the camera stays where the person went (#775). Returns false when there is no such page.
+ */
+export function openDocsPage(cx: Ctx, slug: string, heading: string | undefined, current?: NavCheck): boolean {
   const rec = cx.views.get("docs")?.wins.get(`d-${slug}`);
   if (!rec) return false;
+  if (current && !current()) return true;
   showHeading(slug, heading);
   cx.win.setActive(rec);
   cx.nav.focusWindow(rec);
@@ -76,7 +82,7 @@ function keepInCanvas(cx: Ctx, slug: string, page: Mounted, event: MouseEvent): 
   const target = docs ? docs[1] || "index" : undefined;
   if (docs && target && target !== slug && cx.views.get("docs")?.wins.has(`d-${target}`)) {
     event.preventDefault();
-    openDocsPage(cx, target, docs[2] ? decodeURIComponent(docs[2]) : undefined);
+    openDocsPage(cx, target, docs[2] ? decodeURIComponent(docs[2]) : undefined, cx.nav.begin());
     return;
   }
   link.target = "_blank";

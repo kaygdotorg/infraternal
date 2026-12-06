@@ -408,16 +408,16 @@ export function createWindows(cx: Ctx): WindowsModule {
     },
     openSession, open, openFlow, pulse, flat,
     step(dir) {
-      cx.nav.begin();
       const list = flat();
       if (!list.length) return;
       const at = state.activeWin ? list.indexOf(state.activeWin) : -1;
       const next = list[clamp((at < 0 ? (dir > 0 ? -1 : list.length) : at) + dir, 0, list.length - 1)]!;
+      // A person's navigation (#775): it cancels an older one that is still waiting, taken only when the camera does move.
+      cx.nav.begin();
       setActive(cx, next);
       cx.nav.focusWindow(next, triggeredByKeyboard(), true);
     },
     move(dir) {
-      cx.nav.begin();
       const instant = triggeredByKeyboard();
       const list = flat();
       const from = state.activeWin;
@@ -425,6 +425,7 @@ export function createWindows(cx: Ctx): WindowsModule {
       if (!from) {
         const first = list.length ? (dir === "left" || dir === "up" ? list[list.length - 1]! : list[0]!) : undefined;
         if (!first) return;
+        cx.nav.begin();
         setActive(cx, first);
         cx.nav.focusWindow(first, instant, true);
         return;
@@ -446,6 +447,7 @@ export function createWindows(cx: Ctx): WindowsModule {
         if (score < bestScore) { bestScore = score; best = rec; }
       }
       if (!best) return;
+      cx.nav.begin();
       setActive(cx, best);
       cx.nav.focusWindow(best, instant, true);
     },

@@ -63,10 +63,12 @@ export function installDocsSource(core: CoreScreen, cx: Ctx): DocsSource {
   const timer = idle ? idle(begin, { timeout: 5000 }) : window.setTimeout(begin, 2000);
   return {
     async open(slug, heading) {
+      // The ticket is taken when the person asks, before the index and the reader load (#775).
+      const current = cx.nav.begin();
       await start();
       if (!pages?.some((page) => page.slug === slug)) return false;
       const module = await onDemand(() => import("./docs-body.on-demand"));
-      return module.openDocsPage(cx, slug, heading);
+      return module.openDocsPage(cx, slug, heading, current);
     },
     async lookup(slug, heading) {
       await start();

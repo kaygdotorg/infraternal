@@ -70,8 +70,10 @@ export function installGestures(cx: Ctx): void {
         // on, which does not move. (It used to be nudged 36 px past the end and fly back; that elastic bump is the overshoot
         // the owner asked to remove, TASTE section 3.) It never crosses into another view (that is the pill swipe, the number
         // keys, the switcher and the sidebar).
-        cx.nav.begin();
-        cx.nav.goStop(c, state.snapIdx + dir);
+        // Only a step that reaches another stop is a navigation (#775): at the first or last window the camera does not move.
+        const to = state.snapIdx + dir;
+        if (to >= 0 && to < cx.nav.stopsFor(c).lefts.length) cx.nav.begin();
+        cx.nav.goStop(c, to);
       }
     } else {
       const colEl = columnAt(e.target as Element, e.clientX);
