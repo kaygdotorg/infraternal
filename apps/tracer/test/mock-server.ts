@@ -871,6 +871,11 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
   await serveDist(url.pathname, request.method === "HEAD", response);
 }
 
+/** The owner's two security limits at their defaults: how long an API key may sit unused (days) and how long the browser admin window stays open (minutes). */
+const DEFAULT_SECURITY_SETTINGS = { api_key_lifetime_days: 30, admin_window_minutes: 15 };
+/** What the double answers to `security-settings`; `/__mock/reset` puts the defaults back. */
+let securitySettings = { ...DEFAULT_SECURITY_SETTINGS };
+
 /** Answers one `/auth/<action>` request of the double: the passkey ceremonies, the session check, wraps, unlock and logout. */
 async function authAction(
   action: string,
@@ -902,6 +907,19 @@ async function authAction(
     case "unlock-session":
       if (!isAuthenticated(request) || !owner) return sendJson(response, 401, { error: "authorization failed" });
       return sendJson(response, 200, { user_id: owner.userId, username: owner.username, display_name: owner.displayName, device: "test-double", fresh: 1, hostname: DOCS_DATASET ? "home-server" : hostnameOverride ?? DOUBLE_HOSTNAME });
+    case "security-settings":
+      if (!isAuthenticated(request) || !owner) return sendJson(response, 401, { error: "authorization failed" });
+      return sendJson(response, 200, { ...securitySettings });
+    case "security-settings-update": {
+      // The owner's two limits (Settings, You): whole numbers only, as the server holds them. The double keeps what it is given until the next reset.
+      if (!isAuthenticated(request) || !owner) return sendJson(response, 401, { error: "authorization failed" });
+      for (const key of Object.keys(securitySettings) as Array<keyof typeof securitySettings>) {
+        if (body[key] === undefined) continue;
+        if (typeof body[key] !== "number" || !Number.isInteger(body[key])) return sendJson(response, 400, { error: "invalid request" });
+        securitySettings[key] = body[key] as number;
+      }
+      return sendJson(response, 200, {});
+    }
     case "account-summary":
       if (!DOCS_DATASET) return sendJson(response, 404, { error: "not found" });
       if (!isAuthenticated(request) || !owner) return sendJson(response, 401, { error: "authorization failed" });
@@ -1570,6 +1588,7 @@ function sendShares(stream: ServerResponse, person: string): void {
 let accountToolbar: unknown;
 /** Puts the double back to a fresh state for the next test: no owner, no sessions, no sockets or counters, and the setup token renewed. */
 function resetMockState(): void {
+  securitySettings = { ...DEFAULT_SECURITY_SETTINGS };
   hostnameOverride = undefined;
   mockShares.length = 0;
   for (const [stream, person] of shareStreams) sendShares(stream, person);
