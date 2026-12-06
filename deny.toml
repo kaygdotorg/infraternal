@@ -39,15 +39,24 @@ wildcards = "deny"
 # D434 selects the non-FIPS AWS-LC provider.
 deny = [
     { crate = "aws-lc-fips-sys", reason = "D434 selects non-FIPS AWS-LC" },
-    # rustls deprecated ring (rustls#3487). Native builds use AWS-LC and the
-    # browser uses RustCrypto (#755, D434). quinn-proto's manifest lists ring
-    # for wasm32-unknown-unknown even with its ring features off; nothing builds
-    # QUIC for the browser, so that edge never ships. The feature ban below keeps
-    # quinn-proto's ring features off on every other target.
+    # rustls deprecated ring (rustls#3487), and the owner removed it everywhere:
+    # AWS-LC natively, RustCrypto and libcrux in the browser (#755, D434).
+    #
+    # Why quinn-proto may still wrap it: cargo-deny resolves every workspace
+    # crate for every target in [graph].targets, wasm32-unknown-unknown
+    # included. The native crates that use QUIC (agent, server, link) depend on
+    # quinn, so that check puts quinn-proto in the wasm32 graph although those
+    # crates are never built for it. quinn-proto 0.11.19 declares ring as a
+    # plain target dependency for wasm32-unknown-unknown, outside any feature,
+    # so ring appears there with every ring feature off. Quinn #2930 makes it
+    # optional; drop this wrapper once a release with it is in Cargo.lock.
+    # A browser crate must not depend on quinn: this exception would hide that
+    # ring. The feature ban below keeps quinn-proto's ring features off on
+    # every target.
     { crate = "ring", reason = "#755: deprecated; AWS-LC natively, RustCrypto in the browser", wrappers = ["quinn-proto"] },
 ]
 
-# quinn-proto may wrap ring only through its unconditional browser edge.
+# quinn-proto may wrap ring only through its unconditional wasm32 edge.
 [[bans.features]]
 crate = "quinn-proto"
 deny = ["ring", "rustls", "rustls-ring"]
