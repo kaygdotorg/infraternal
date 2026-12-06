@@ -260,8 +260,10 @@ pub fn parse_token_frame(payload: &[u8]) -> Option<Token> {
 /// Refused: every private scope from [`crate::candidates::is_private_scope`] (RFC 1918, shared
 /// carrier `100.64.0.0/10`, unique local, link-local, loopback, unspecified), multicast,
 /// broadcast, `0.0.0.0/8`, the documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`,
-/// `203.0.113.0/24`, `2001:db8::/32`), the benchmark range `198.18.0.0/15` and the reserved
-/// `240.0.0.0/4`. The probe exists to test the public path; these addresses are not on it, and
+/// `203.0.113.0/24`, `2001:db8::/32`), the benchmark range `198.18.0.0/15`, the reserved
+/// `240.0.0.0/4`, the IPv6 transition prefixes that carry an IPv4 address (`64:ff9b::/96`
+/// NAT64, `2002::/16` 6to4, `2001::/32` Teredo) and the discard prefix `100::/64`. The probe
+/// exists to test the public path; these addresses are not on it, and
 /// the network hygiene rule forbids sending to them from a host network namespace.
 #[must_use]
 pub fn allowed_destination(ip: IpAddr) -> bool {
@@ -281,8 +283,15 @@ pub fn allowed_destination(ip: IpAddr) -> bool {
                 || (a == 198 && (b & 0xfe) == 18))
         }
         IpAddr::V6(ip) => {
-            let [first, second, ..] = ip.segments();
-            !(first == 0x2001 && second == 0x0db8)
+            let segments = ip.segments();
+            !(segments[..2] == [0x2001, 0x0db8]
+                // 2001::/32 (Teredo) and 2002::/16 (6to4) embed an IPv4 address and are relayed;
+                // 64:ff9b::/96 (NAT64) is translated to the embedded IPv4 address, which can be
+                // private. 100::/64 is the discard prefix.
+                || segments[..2] == [0x2001, 0]
+                || segments[0] == 0x2002
+                || segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
+                || segments[..4] == [0x0100, 0, 0, 0])
         }
     }
 }
@@ -861,6 +870,12 @@ mod tests {
             "2001:db8::1",
             "::ffff:10.0.0.1",
             "::ffff:203.0.113.1",
+            "64:ff9b::a00:1",
+            "64:ff9b::808:808",
+            "2002:a00:1::1",
+            "2001:0:4136:e378::1",
+            "100::1",
+            "100::ffff:ffff:ffff:ffff",
         ] {
             let ip: IpAddr = refused.parse().unwrap();
             assert!(!allowed_destination(ip), "{refused} must be refused");
@@ -871,6 +886,9 @@ mod tests {
             "198.20.0.1",
             "2a01:4f8::1",
             "::ffff:8.8.8.8",
+            "2001:4860::8888",
+            "64:ff9b:1::1",
+            "100:0:0:1::1",
         ] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(allowed_destination(ip), "{allowed} must be allowed");
