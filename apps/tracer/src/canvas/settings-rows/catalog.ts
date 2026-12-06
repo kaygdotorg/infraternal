@@ -101,7 +101,7 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "machines", title: "Machines", icon: "machines", admin: true, groups: [
     { id: "new-machines", title: "New Machines", docs: { page: "reference/keys", heading: "add-link-lasts" }, settings: ["add-link", "join-code", "install-mode", "sign-in-account", "join-mesh"], rowCard: true },
     { id: "updates", title: "Updates", updates: true },
-    { id: "app-windows", title: "App Windows", settings: ["app-windows"], rowCard: true },
+    { id: "app-windows", title: "Screen Sharing", settings: ["app-windows"], rowCard: true },
   ] },
   { id: "mesh", title: "Mesh", icon: "mesh", admin: true, groups: [
     { id: "keys", title: "Keys", docs: { page: "reference/keys", heading: "connection-keys" }, settings: ["connection-keys", "machine-identity", "renewal-window"], rowCard: true },

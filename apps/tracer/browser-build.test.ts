@@ -20,7 +20,7 @@ test("the browser renderer has no unresolved Vite Node-file shim request", async
   expect(outputs.join("\n")).not.toMatch(/data:application\/wasm;base64,[A-Za-z0-9+/=]{100}/);
 });
 
-test("layout review fixtures ship only in explicitly enabled preview builds", async () => {
+test("the removed canvas layout-review fixtures ship in neither the production nor the preview build", async () => {
   const parent = resolve(process.env.CARGO_TARGET_DIR ?? join(homedir(), ".cache", "codex-scratch", "tracer-build-tests"));
   await mkdir(parent, { recursive: true });
   const root = await mkdtemp(join(parent, "layout-bundle-"));
@@ -34,8 +34,8 @@ test("layout review fixtures ship only in explicitly enabled preview builds", as
       const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
       expect({ code, diagnostics: code === 0 ? "" : stdout + stderr }).toEqual({ code: 0, diagnostics: "" });
       const scripts = await Promise.all((await readdir(dist)).filter((name) => name.endsWith(".js")).map((name) => readFile(join(dist, name), "utf8")));
-      // This controlled peer edit exists only in the review transport, never in the shipped product.
-      expect(scripts.some((script) => script.includes("Skipped peer edit"))).toBe(preview);
+      // The canvas review transport that held this peer edit is gone (#691); the string coming back means its code did.
+      expect(scripts.some((script) => script.includes("Skipped peer edit"))).toBe(false);
     }
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 120_000);
