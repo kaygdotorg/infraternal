@@ -66,11 +66,9 @@ export async function startDocs(core: CoreScreen, cx: Ctx, signal: AbortSignal, 
     const target = parseDocsAction((event as CustomEvent<{ action?: string }>).detail?.action);
     if (!target || !pages.some((page) => page.slug === target.slug)) return;
     offerView();
-    // The ticket is taken now, when the action is sent, not when the reader arrives (#775).
-    const current = cx.nav.begin();
     // The page reader's code loads when a page is first opened (D188); it is not part of the canvas.
     void onDemand(() => import("./docs-body.on-demand")).then(
-      (module) => { if (!module.openDocsPage(cx, target.slug, target.heading, current)) core.toast.show({ message: "That page isn't available right now.", tone: "error" }); },
+      (module) => { if (!module.openDocsPage(cx, target.slug, target.heading)) core.toast.show({ message: "That page isn't available right now.", tone: "error" }); },
       () => core.toast.show({ message: "The page couldn't load. Check your connection and try again.", tone: "error" }),
     );
   }, { signal });

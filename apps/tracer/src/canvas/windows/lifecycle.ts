@@ -22,7 +22,6 @@ import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source
 import type { HostPlatform } from "../../../../../packages/ui/src/host-icons";
 import { clamp } from "../camera/camera";
 import type { Ctx, ViewRec, WinRec } from "../context";
-import type { NavCheck } from "../camera/lock";
 import { COLUMN_GAP } from "../layout/geometry";
 import { columnEls, freshColumnId, topItem } from "../layout/columns";
 import { groupsLoaded, inGroup } from "../layout/groups-handle";
@@ -57,15 +56,13 @@ export interface WindowsModule {
    * width. A new shell takes the other half. Works in a stacked column too: the windows around it span the new half.
    * Started by a key (its chord or a palette row) it has no motion at all: the layout and the focus land in the same frame.
    */
-  split(rec: WinRec, direction: "down" | "right", current?: NavCheck): Promise<boolean>;
+  split(rec: WinRec, direction: "down" | "right"): Promise<boolean>;
   /**
    * Opens a new full-size window next to a terminal window (D212): `right` in a new column of the same width, `below`
    * under it, which grows the column and leaves the others as they were. Opening never divides anything. With
    * `session`, the window shows that existing session of the host (the session manager's "beside") instead of a shell.
-   * `current` (here and for `split`) is the request's navigation check (Nav.begin): when a newer navigation started before the
-   * window lands, the window is still made but the camera does not move to it (#775).
    */
-  newWindow(rec: WinRec, side: "right" | "below", session?: string, current?: NavCheck): Promise<void>;
+  newWindow(rec: WinRec, side: "right" | "below", session?: string): Promise<void>;
   /** Points a terminal window at another session of its host; the old one keeps running (detached). */
   attach(rec: WinRec, sessionId: string): void;
   /** Brings a window's name and screen in line with its session in the inventory (a rename, a run again). */
@@ -275,8 +272,8 @@ export function createWindows(cx: Ctx): WindowsModule {
 
   // Splitting and opening beside live in their own module (split.on-demand.ts, D188): warmed when the canvas is up, started in the
   // same task when it has arrived, and fetched on the first press when it has not.
-  const split = async (rec: WinRec, direction: "down" | "right", current?: NavCheck): Promise<boolean> => (splitReady() ?? await loadSplit(cx)).split(rec, direction, current);
-  const newWindow = async (rec: WinRec, side: "right" | "below", session?: string, current?: NavCheck): Promise<void> => (splitReady() ?? await loadSplit(cx)).newWindow(rec, side, session, current);
+  const split = async (rec: WinRec, direction: "down" | "right"): Promise<boolean> => (splitReady() ?? await loadSplit(cx)).split(rec, direction);
+  const newWindow = async (rec: WinRec, side: "right" | "below", session?: string): Promise<void> => (splitReady() ?? await loadSplit(cx)).newWindow(rec, side, session);
 
   /** Makes the window's model, title and body agree with its session in the inventory. */
   const syncSession = (rec: WinRec, force = false): void => {
@@ -412,8 +409,6 @@ export function createWindows(cx: Ctx): WindowsModule {
       if (!list.length) return;
       const at = state.activeWin ? list.indexOf(state.activeWin) : -1;
       const next = list[clamp((at < 0 ? (dir > 0 ? -1 : list.length) : at) + dir, 0, list.length - 1)]!;
-      // A person's navigation (#775): it cancels an older one that is still waiting, taken only when the camera does move.
-      cx.nav.begin();
       setActive(cx, next);
       cx.nav.focusWindow(next, triggeredByKeyboard(), true);
     },
@@ -425,7 +420,6 @@ export function createWindows(cx: Ctx): WindowsModule {
       if (!from) {
         const first = list.length ? (dir === "left" || dir === "up" ? list[list.length - 1]! : list[0]!) : undefined;
         if (!first) return;
-        cx.nav.begin();
         setActive(cx, first);
         cx.nav.focusWindow(first, instant, true);
         return;
@@ -447,7 +441,6 @@ export function createWindows(cx: Ctx): WindowsModule {
         if (score < bestScore) { bestScore = score; best = rec; }
       }
       if (!best) return;
-      cx.nav.begin();
       setActive(cx, best);
       cx.nav.focusWindow(best, instant, true);
     },

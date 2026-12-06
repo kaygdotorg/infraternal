@@ -2,7 +2,7 @@
 /** Keeps the browser's selectable theme, font and background ids aligned with the canvas server's accepted account-look ids. */
 import { readFileSync } from "node:fs";
 import { expect, test } from "bun:test";
-import { CUSTOM_ID, GRADIENT_IDS, SOLID_CUSTOM_ID, SOLID_IDS } from "../../../apps/tracer/src/canvas/themes/backgrounds";
+import { CUSTOM_ID, GRADIENT_IDS, PICTURE_ID, SOLID_CUSTOM_ID, SOLID_IDS } from "../../../apps/tracer/src/canvas/themes/backgrounds";
 import { FONTS } from "./fonts";
 import { THEMES } from "./themes";
 
@@ -28,5 +28,5 @@ test("theme and font ids stay identical in the browser and canvas server", () =>
 test("background ids stay identical in the browser and canvas server", () => {
   const server = serverIds("BACKGROUND_IDS");
   expect(new Set(server).size, "the server background list has no duplicate ids").toBe(server.length);
-  expect(server.sort(), "every client background is accepted and no unknown background is stored").toEqual([CUSTOM_ID, SOLID_CUSTOM_ID, ...SOLID_IDS, ...GRADIENT_IDS].sort());
+  expect(server.sort(), "every client background is accepted and no unknown background is stored").toEqual([CUSTOM_ID, SOLID_CUSTOM_ID, PICTURE_ID, ...SOLID_IDS, ...GRADIENT_IDS].sort());
 });

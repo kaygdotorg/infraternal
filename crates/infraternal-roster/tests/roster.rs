@@ -362,10 +362,14 @@ fn policy(
         issuer: infraternal_roster::AdminSigner::admin_id(issuer),
         not_before,
         not_after,
+        inactivity_seconds: None,
+        initial_deadline: not_after,
         max_uses,
         allowed_kinds: 0b01,
         allowed_modes: 0b11,
         tags,
+        settings_digest: [3; 32],
+        offline_seconds: None,
         secret_commitment: commit(&policy_id, &secret).0,
     }
 }

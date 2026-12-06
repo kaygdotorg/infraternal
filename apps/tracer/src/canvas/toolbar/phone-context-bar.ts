@@ -110,13 +110,11 @@ export function createPhoneContextBar(
     const consoleView = views.get("console");
     if (!consoleView) return;
     if (!state.canvasLock) {
-      cx.nav.begin();
       const win = focused() ?? [...consoleView.wins.values()].find((item) => !item.closing);
       if (win) { cx.win.setActive(win); cx.nav.focusWindow(win); }
       else cx.nav.flyView("console");
       return;
     }
-    cx.nav.begin();
     collapse();
     cx.nav.applyCanvasLock(false);
     camera.flyTo(() => camera.fit(cx.view.frameOf(consoleView)));
@@ -174,14 +172,13 @@ export function createPhoneContextBar(
   const previous = button("previous", "Previous window", ICONS.previous, () => cx.win.step(-1));
   const next = button("next", "Next window", ICONS.next, () => cx.win.step(1));
   const back = button("back", "Back to Console", ICONS.previous, () => {
-    cx.nav.begin();
     const { first, windowId } = settingsGroup();
     if (first && first.model.id !== windowId) { cx.win.setActive(first); cx.nav.focusWindow(first); }
     else selectView("console");
   }, "Back");
   const section = el("span", "phone-context-section");
   const addHost = button("add-host", "Add host", ICONS.plus, () => cx.adapters.addHost?.(), "Add host");
-  const fitMesh = button("fit", "Fit Mesh", ICONS.overview, () => { cx.nav.begin(); cx.nav.flyView("mesh"); }, "Fit");
+  const fitMesh = button("fit", "Fit Mesh", ICONS.overview, () => cx.nav.flyView("mesh"), "Fit");
   const hosts = button("hosts", "Show hosts", ICONS.sidebar, () => stage.querySelector<HTMLButtonElement>("#sidebar-toggle")?.click());
   const compactFull = button("keyboard-fullscreen", "Full screen", ICONS.expandPage, toggleFullscreen);
   const compactSplit = button("keyboard-split", "Split terminal", ICONS.splitDown, split);
@@ -192,8 +189,6 @@ export function createPhoneContextBar(
   /** View tabs fly directly to their view. A second Console tap alternates between the window and Canvas. */
   const selectView = (id: ViewId): void => {
     if (id === "console" && state.currentView === id) { arrange(); return; }
-    // A person's navigation (#775), taken here, after the second Console tap went to `arrange` (which takes its own).
-    cx.nav.begin();
     collapse();
     const view = views.get(id);
     const last = id === "console" ? state.recent.get(id)?.top(1, (key) => {

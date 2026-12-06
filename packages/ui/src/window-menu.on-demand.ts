@@ -16,6 +16,8 @@ export interface WindowMenuItem {
   danger?: boolean;
   /** The menu stays open when the row is pressed, so the row can answer in place; the action closes it itself. */
   keepOpen?: boolean;
+  /** A second, quieter line under the label (a machine row: its status and address). The row gets two lines. */
+  detail?: string;
 }
 
 /** How a window menu is named, sized and placed. */
@@ -40,6 +42,8 @@ export interface WindowMenuOptions {
   glassBed?: boolean;
   /** An extra class on the menu, for a variant's own sizing. */
   className?: string;
+  /** Uses the stage for available space. */
+  withinWindow?: boolean;
 }
 
 /** Opens a menu of actions next to `anchor`, one row per action (icon and label). */
@@ -54,6 +58,7 @@ export function openWindowMenu(stage: HTMLElement, anchor: HTMLElement, items: W
     ...(options.avoid ? { avoid: options.avoid } : {}),
     ...(options.atBelow !== undefined ? { atBelow: options.atBelow } : {}),
     ...(options.glassBed ? { glassBed: true } : {}),
+    ...(options.withinWindow === false ? { withinWindow: false } : {}),
   }, onClosed);
   menu.root.setAttribute("role", "menu");
   const rows: HTMLButtonElement[] = [];
@@ -71,7 +76,15 @@ export function openWindowMenu(stage: HTMLElement, anchor: HTMLElement, items: W
     if (item.danger) row.classList.add("is-danger");
     row.setAttribute("role", "menuitem");
     row.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${item.icon}</svg><span></span>`;
-    row.querySelector("span")!.textContent = item.label;
+    const text = row.querySelector("span")!;
+    text.textContent = item.label;
+    if (item.detail) {
+      row.classList.add("has-detail");
+      const detail = document.createElement("small");
+      detail.className = "ui-window-menu-detail";
+      detail.textContent = item.detail;
+      text.append(detail);
+    }
     row.addEventListener("click", (event) => { if (!item.keepOpen) menu.close(); item.run(event); });
     rows.push(row);
     menu.root.append(row);

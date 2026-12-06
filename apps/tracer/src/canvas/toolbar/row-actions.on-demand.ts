@@ -129,7 +129,6 @@ export function createRowActions(cx: Ctx, tree: HTMLElement, hooks: RowActionsHo
       { id: "open", label: "Open", icon: OPEN_ICON, run: () => {
         if (!rec) return;
         cx.win.setActive(rec);
-        cx.nav.begin();
         if (rec.model.kind === "node") cx.nav.flyView("mesh"); else cx.nav.focusWindow(rec);
         afterOpen();
       } },

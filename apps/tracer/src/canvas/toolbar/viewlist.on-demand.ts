@@ -43,7 +43,7 @@ export function createViewListPanel(cx: Ctx): ViewList {
       (b.querySelector(".cl-viewrow-meta") as HTMLElement).textContent = c.view.layout === "graph" ? `${c.view.nodes.filter((v) => v.kind === "host").length} hosts` : c.view.id === "settings" && count === 0 ? "" : `${count} ${c.view.id === "docs" ? (count === 1 ? "page" : "pages") : count === 1 ? "window" : "windows"}`;
       const keys = b.querySelector(".cl-viewrow-keys") as HTMLElement;
       for (const cap of keyCaps(viewKeys(i))) keys.append(el("kbd", "", cap));
-      b.addEventListener("click", () => { close(); cx.nav.begin(); cx.nav.flyView(c.view.id); });
+      b.addEventListener("click", () => { close(); cx.nav.flyView(c.view.id); });
       li.append(b);
       list.append(li);
     });

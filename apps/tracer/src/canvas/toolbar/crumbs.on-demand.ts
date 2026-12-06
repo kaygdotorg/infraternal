@@ -155,7 +155,6 @@ export function createCrumbs(cx: Ctx): Crumbs {
     const rec = windowId ? views.get("settings")?.wins.get(windowId) : undefined;
     if (!rec) return;
     cx.win.setActive(rec);
-    cx.nav.begin();
     cx.nav.focusWindow(rec);
   };
   const phone = matchMedia(PHONE);

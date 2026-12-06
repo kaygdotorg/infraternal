@@ -68,10 +68,14 @@ fn issue(fx: &Fixture, keeper: &mut Keeper, max_uses: u32) -> (PolicyId, SetupSe
         issuer: fx.admin.admin_id(),
         not_before: 0,
         not_after: 10_000,
+        inactivity_seconds: None,
+        initial_deadline: 10_000,
         max_uses,
         allowed_kinds: 1,
         allowed_modes: 1,
         tags: vec![],
+        settings_digest: [0; 32],
+        offline_seconds: None,
         secret_commitment: commit(&policy_id, &secret).0,
     };
     let p = propose(
@@ -190,10 +194,9 @@ fn replaced_keeper_key_is_retired() {
     assert!(propose(&v.view(), op, &fx.admin, Some(proof)).is_err());
 }
 
-/// R7: a claim retry after the key is spent and revoked returns the same
-/// receipt and spends nothing.
+/// R7: a spent key can recover its receipt until its signed policy is revoked.
 #[test]
-fn retry_after_spent_and_revoked_returns_receipt() {
+fn retry_after_spent_returns_receipt_until_revoked() {
     let fx = Fixture::new();
     let dir = tempfile::tempdir().unwrap();
     let mut k = new_keeper(&fx, &dir.path().join("k"));
@@ -201,6 +204,8 @@ fn retry_after_spent_and_revoked_returns_receipt() {
     let clock = Clock(Cell::new(Some(100)));
     let c = claim(&fx, policy_id);
     let first = k.claim_setup_use(&c, &secret, &clock).unwrap();
+    assert_eq!(k.claim_setup_use(&c, &secret, &clock).unwrap(), first);
+    assert_eq!(k.head().generation, first.generation);
     let p = propose(
         &k.view(),
         Operation::RevokeSetupPolicy(policy_id),
@@ -210,7 +215,10 @@ fn retry_after_spent_and_revoked_returns_receipt() {
     .unwrap();
     k.order(&p.to_bytes()).unwrap();
     let head = k.head().generation;
-    assert_eq!(k.claim_setup_use(&c, &secret, &clock).unwrap(), first);
+    assert!(matches!(
+        k.claim_setup_use(&c, &secret, &clock),
+        Err(KeeperError::UnknownPolicy)
+    ));
     assert_eq!(k.head().generation, head);
 }
 

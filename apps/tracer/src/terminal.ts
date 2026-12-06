@@ -1,4 +1,5 @@
 /** Owns Ghostty rendering, leg-A mux frames, bounded stream queues, and resumable input. */
+import { keepHostFreeOfCaretRange } from "./terminal-caret-range";
 import { keyboardIsOpen, watchKeyboard } from "./keyboard-viewport";
 import { exitStatusText } from "./canvas/status";
 import { keysIn } from "./input-keys";
@@ -414,6 +415,8 @@ export class TerminalClient {
   private inputAtCapacityMessageShown = false;
   private connectionIsResume = false;
   /** Existing-session restores suppress parser replies until the server's replay fence has painted. */
+  /** Stops the watch that keeps the host free of a native caret range (terminal-caret-range.ts). */
+  private stopCaretRange: (() => void) | undefined;
   private suppressReplayResponses = false;
   private replayResponseFence: bigint | undefined;
   /** The size the replay was captured at, from the same fence; absent from an older server. */
@@ -638,6 +641,7 @@ export class TerminalClient {
       if (config.hooks?.onSessionGone) config.hooks.onSessionGone(ended.status);
       else this.setStatus("This session has ended. Open a new shell to continue.");
     }
+    this.stopCaretRange = keepHostFreeOfCaretRange(config.host);
     config.host.addEventListener("focusin", () => { this.setTypingReady(true); this.restartCursorBlink(); });
     config.host.addEventListener("focusout", (event) => {
       if (!config.host.contains(event.relatedTarget as Node | null)) this.cursorLayer?.stopBlink();
@@ -1153,6 +1157,7 @@ export class TerminalClient {
     this.cancelHiddenSnapshot();
     window.removeEventListener("blur", this.onBlinkEnvironment);
     window.removeEventListener("focus", this.onBlinkEnvironment);
+    this.stopCaretRange?.();
     this.cursorLayer?.dispose();
     this.cursorLayer = undefined;
     this.staleWatch?.reset();

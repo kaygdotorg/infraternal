@@ -114,7 +114,7 @@ export function createRowPill(cx: Ctx, tree: HTMLElement, menu: RowMenu, actions
     const found = available(hit.row, hit.id).find((a) => a.act === act);
     if (act === "info") {
       const rec = windowOf(hit.id);
-      if (rec) { cx.win.setActive(rec); cx.nav.begin(); cx.nav.focusWindow(rec); cx.details?.toggle(rec, "pointer"); closeSidebar(); }
+      if (rec) { cx.win.setActive(rec); cx.nav.focusWindow(rec); cx.details?.toggle(rec, "pointer"); closeSidebar(); }
     } else if (found?.action) menu.perform(hit.row, found.action, event instanceof MouseEvent && event.detail === 0 ? "keyboard" : "pointer");
   }, { signal, capture: true });
 

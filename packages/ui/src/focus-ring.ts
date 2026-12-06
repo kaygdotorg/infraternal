@@ -9,7 +9,9 @@
  *
  * - Tab and Shift+Tab turn it on. So do arrow, Home and End keys pressed inside a
  *   composite widget (tablist, listbox, menu, radiogroup, tree, grid, toolbar), where
- *   arrows move focus between items.
+ *   arrows move focus between items. A screen where arrows move the selection, which already
+ *   shows where the person is, sets `data-focus-arrows="off"` on the root: there those keys
+ *   turn the ring off, so that only Tab ever draws it (owner, 2026-12-01).
  * - Any pointer press turns it off, and so does any shortcut (a key held with Cmd, Ctrl
  *   or Alt, or Escape), because those move focus in script rather than by navigation.
  * - Keys inside an element marked `data-captures-keys` (the terminal, which sends Tab
@@ -38,7 +40,9 @@ export function installFocusRing(root: HTMLElement = document.documentElement): 
     if (event.metaKey || event.ctrlKey || event.altKey || event.key === "Escape") { off(); return; }
     if (event.target instanceof Element && event.target.closest("[data-captures-keys]")) return;
     if (event.key === "Tab") { on(); return; }
-    if (NAVIGATION_KEYS.has(event.key) && event.target instanceof Element && event.target.closest(COMPOSITE)) on();
+    if (!NAVIGATION_KEYS.has(event.key)) return;
+    if (root.dataset.focusArrows === "off") off();
+    else if (event.target instanceof Element && event.target.closest(COMPOSITE)) on();
   };
 
   window.addEventListener("keydown", keydown, { capture: true, passive: true });

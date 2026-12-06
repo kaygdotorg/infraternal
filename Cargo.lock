@@ -2832,6 +2832,7 @@ dependencies = [
  "infraternal-plugin-secrets",
  "infraternal-plugin-ssh",
  "infraternal-protocol",
+ "infraternal-roster",
  "infraternal-shim",
  "infraternal-sig",
  "infraternal-sign-in",
