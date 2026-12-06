@@ -324,6 +324,7 @@ impl Audit {
 
     /// Append one row. Roll back a partial write before a later row can follow it.
     fn append(&self, row: &AuditRow, check_admission: bool) -> io::Result<()> {
+        use std::os::unix::fs::FileExt as _;
         let text_len = row.account_name.len()
             + row.node_name.len()
             + row.key_name.len()
@@ -351,7 +352,7 @@ impl Audit {
         }
         if let Err(error) = writer.file.write_all_at(&data, writer.tail) {
             // Best effort: zero what may have landed so the tail stays at a row boundary.
-            let _ = writer.file.write_all_at(&vec![0; data.len()], writer.tail);
+            let _ = writer.file.write_all_at(&vec![0_u8; data.len()], writer.tail);
             return Err(error);
         }
         writer.tail = end;
@@ -365,7 +366,7 @@ impl Audit {
     fn grow(file: &File) -> io::Result<()> {
         use std::os::unix::fs::FileExt as _;
         let length = file.metadata()?.len();
-        file.write_all_at(&vec![0; AUDIT_CHUNK as usize], length)?;
+        file.write_all_at(&vec![0_u8; AUDIT_CHUNK as usize], length)?;
         file.sync_data()
     }
 
@@ -395,7 +396,7 @@ impl Audit {
     /// file from the start, so it runs at open and after a torn tail, never per row.
     fn find_tail(file: &File) -> io::Result<u64> {
         use std::os::unix::fs::FileExt as _;
-        let mut block = zeroize::Zeroizing::new(vec![0; 1024 * 1024]);
+        let mut block = zeroize::Zeroizing::new(vec![0_u8; 1024 * 1024]);
         let mut offset = 0;
         let end = loop {
             let count = file.read_at(&mut block, offset)?;
@@ -417,7 +418,7 @@ impl Audit {
         } else {
             // A row was cut short. Keep the complete prefix.
             let start = end.saturating_sub(4096);
-            let mut tail = zeroize::Zeroizing::new(vec![0; (end - start) as usize]);
+            let mut tail = zeroize::Zeroizing::new(vec![0_u8; (end - start) as usize]);
             file.read_exact_at(&mut tail, start)?;
             match tail.iter().rposition(|byte| *byte == b'\n') {
                 Some(index) => start + index as u64 + 1,
@@ -426,7 +427,7 @@ impl Audit {
             }
         };
         if complete < end {
-            file.write_all_at(&vec![0; (end - complete) as usize], complete)?;
+            file.write_all_at(&vec![0_u8; (end - complete) as usize], complete)?;
         }
         Ok(complete)
     }
@@ -435,7 +436,7 @@ impl Audit {
     fn data_end(file: &File) -> io::Result<u64> {
         use std::os::unix::fs::FileExt as _;
         let length = file.metadata()?.len();
-        let mut block = zeroize::Zeroizing::new(vec![0; 64 * 1024]);
+        let mut block = zeroize::Zeroizing::new(vec![0_u8; 64 * 1024]);
         let mut end = length;
         while end > 0 {
             let start = end.saturating_sub(block.len() as u64);

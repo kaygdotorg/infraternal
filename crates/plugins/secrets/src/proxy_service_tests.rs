@@ -1480,7 +1480,7 @@ fn audit_kill_loop_child() {
 fn read_all_audit_rows(path: &std::path::Path) -> Vec<AuditRow> {
     let file = File::open(path).unwrap();
     let end = Audit::data_end(&file).unwrap();
-    let mut data = vec![0; usize::try_from(end).unwrap()];
+    let mut data = vec![0_u8; usize::try_from(end).unwrap()];
     std::os::unix::fs::FileExt::read_exact_at(&file, &mut data, 0).unwrap();
     assert!(data.is_empty() || data.ends_with(b"\n"), "torn final row");
     data.split(|byte| *byte == b'\n')
