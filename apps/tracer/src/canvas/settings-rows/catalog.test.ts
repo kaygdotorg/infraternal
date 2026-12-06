@@ -94,7 +94,7 @@ test("the table holds no invented data: no lists of facts or keys, and every pan
 
 test("the owner's map: rows, windows and their order", () => {
   expect(SETTINGS_MAP.map((c) => `${c.title}: ${c.groups.map((g) => g.title).join(", ")}`)).toEqual([
-    "Appearance: Themes, Layout",
+    "Appearance: Presets, Layout",
     "Terminal: Typing, Hosts, Scrollback, Multiplexer",
     "You: Profile, Passkeys, Admin Window, Recovery, Apps, Devices",
     "People: Everyone",

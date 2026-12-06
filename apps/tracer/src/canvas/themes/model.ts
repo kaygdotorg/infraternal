@@ -156,7 +156,7 @@ export function restore(saved: unknown): SavedThemes | undefined {
   for (const item of raw.themes.slice(0, MAX_THEMES) as Array<Partial<Record<keyof AppearanceTheme, unknown>>>) {
     if (typeof item !== "object" || item === null || typeof item.id !== "string" || !item.id || themes.some((t) => t.id === item.id)) continue;
     const builtId = (BUILT_IN_IDS as readonly string[]).includes(item.id) ? (item.id as (typeof BUILT_IN_IDS)[number]) : undefined;
-    const base = builtId ? builtIn(builtId, basics) : { ...builtIn("tinted", basics), id: item.id, name: "Theme" };
+    const base = builtId ? builtIn(builtId, basics) : { ...builtIn("tinted", basics), id: item.id, name: "Preset" };
     const custom = item.custom as Partial<CustomGradient> | undefined;
     const stops = Array.isArray(custom?.stops) ? custom.stops.filter(isHex).slice(0, MAX_STOPS) : [];
     themes.push({
@@ -231,7 +231,7 @@ export function createThemeStore(basics: Basics, saved?: unknown, start: string 
       if (list.length >= MAX_THEMES) return find(current)!;
       const serial = nextSerial(list);
       const source = find(current)!;
-      const made: AppearanceTheme = { ...copyTheme(source), id: `custom-${serial}`, name: `Theme ${list.length + 1}` };
+      const made: AppearanceTheme = { ...copyTheme(source), id: `custom-${serial}`, name: `Preset ${list.length + 1}` };
       list = [...list, made];
       current = made.id;
       emit();

@@ -60,16 +60,16 @@ export function renderThemeEditor(pane: HTMLElement, showFonts = true, allowPict
   // The page follows the selected theme from the moment the screen mounts (`startThemes`), not only while this window exists: a window
   // that is scrolled out of the grid is taken down, and the look must stay.
   const store = themeStore();
-  if (!store) { pane.append(el("p", "cl-settings-later", "Themes are not available on this screen.")); return () => undefined; }
+  if (!store) { pane.append(el("p", "cl-settings-later", "Presets are not available on this screen.")); return () => undefined; }
   const disposers: Array<() => void> = [];
   const look = lookBridge();
 
   // ---- the strip ---------------------------------------------------------------------------------------
   const top = el("div", "cl-theme-top");
   const strip = createThemeStrip({
-    label: "Themes",
+    label: "Presets",
     behind: BEHIND,
-    addTip: (selected) => (store.themes().length >= MAX_THEMES ? `An account keeps at most ${MAX_THEMES} themes` : selected ? `New theme from ${selected.name}` : "New theme"),
+    addTip: (selected) => (store.themes().length >= MAX_THEMES ? `An account keeps at most ${MAX_THEMES} presets` : selected ? `New preset from ${selected.name}` : "New preset"),
     onSelect: (id) => store.select(id),
     onReset: (id) => store.reset(id),
     onAdd: () => {
@@ -100,7 +100,7 @@ export function renderThemeEditor(pane: HTMLElement, showFonts = true, allowPict
   const nameInput = el("input", "ui-setting-input cl-theme-name-input");
   nameInput.type = "text";
   nameInput.maxLength = 24;
-  nameInput.setAttribute("aria-label", "Theme name");
+  nameInput.setAttribute("aria-label", "Preset name");
   nameInput.autocomplete = "off";
   nameInput.spellcheck = false;
   nameInput.addEventListener("input", () => { if (nameInput.value.trim()) store.edit({ name: nameInput.value.trim() }); });

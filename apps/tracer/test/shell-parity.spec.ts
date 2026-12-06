@@ -324,14 +324,14 @@ for (const width of [390, 1440]) {
     expect((await edge.boundingBox())!.height).toBeLessThanOrEqual(width < PHONE ? 88 : 48); // owner, 2026-12-04: the desktop edge fades over 48 (was 32); the phone band is the row (62) and its 20 px run (2026-12-06)
     if (width < PHONE) {
       // A phone has no pill: the dock names the page, and scrolling does not change its words.
-      await expect(page.locator(".sh-dock-name").first()).toContainText("Themes");
+      await expect(page.locator(".sh-dock-name").first()).toContainText("Presets");
       await context.close();
       return;
     }
     const pill = page.locator(".ui-window-pill:visible").first();
     const label = await pill.getAttribute("aria-label");
     const words = (await topBand(page)).pill;
-    for (const [top, want] of [[120, "Themes"], [400, "Colour"], [99_999, ""]] as const) {
+    for (const [top, want] of [[120, "Presets"], [400, "Colour"], [99_999, ""]] as const) {
       await scrollTo(top);
       await expect.poll(async () => (await topBand(page)).place, String(top)).toContain(want);
       // The words are on screen once: the heading they came from is not drawn, but stays in the page.

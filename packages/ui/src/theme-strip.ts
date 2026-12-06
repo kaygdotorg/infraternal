@@ -161,7 +161,7 @@ export function createThemeStrip(options: ThemeStripOptions): ThemeStrip {
   const add = document.createElement("button");
   add.type = "button";
   add.className = "ui-theme-add";
-  add.setAttribute("aria-label", "Add a theme");
+  add.setAttribute("aria-label", "Add a preset");
   add.innerHTML = SVG(ICONS.plus);
   root.append(add);
 
