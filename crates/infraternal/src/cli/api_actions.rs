@@ -276,7 +276,10 @@ fn command_input(
         "keys.revoke" => {
             let id = matches
                 .get_one::<String>("id")
-                .filter(|id| infraternal_plugin_api::is_api_key_id(id))
+                .filter(|id| {
+                    infraternal_plugin_api::is_api_key_id(id)
+                        || infraternal_plugin_api::is_join_key_id(id)
+                })
                 .ok_or_else(|| {
                     ActionFailure::new(Exit::Usage, "Choose a key ID from `infraternal keys list`.")
                 })?;
