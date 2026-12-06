@@ -1392,6 +1392,20 @@ impl AgentPlugin for MeshNodePlugin {
         }
         let request = match parse_action(action, input)? {
             Request::Configure(chunk) => return self.apply_configuration(*chunk),
+            // Outside reachability checks (#705) touch no mesh state and must never wait on this
+            // thread: both answer at once, before the owner lock.
+            Request::IngressProbe(probe) => {
+                return serde_json::to_vec(
+                    &infraternal_mesh_node::ingress_probe::probes().answer(probe),
+                )
+                .map_err(|_| PluginError::Rejected);
+            }
+            Request::IngressExpect(expect) => {
+                return serde_json::to_vec(
+                    &infraternal_mesh_node::ingress_probe::expectations().answer(&expect),
+                )
+                .map_err(|_| PluginError::Rejected);
+            }
             request => request,
         };
         #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
@@ -1518,6 +1532,9 @@ impl AgentPlugin for MeshNodePlugin {
                 }
                 Request::Status => self.status_value(node, owner_path.as_deref()),
                 Request::Configure(_) => return Err(PluginError::Rejected),
+                Request::IngressProbe(_) | Request::IngressExpect(_) => {
+                    return Err(PluginError::Rejected);
+                }
                 Request::PublishAssignment(assignment) => {
                     let path = owner_path.as_deref().ok_or(PluginError::Rejected)?;
                     // A storage failure is retryable. A peer that predates this action refuses it.
