@@ -308,15 +308,7 @@ impl Removal {
         if !session.owner {
             return Err(crate::auth::Error::Denied);
         }
-        Ok(crate::access_report::dismiss(
-            &self.pool,
-            &self.auth.access_reports_events,
-            &session.user_id,
-            host,
-            person,
-            now,
-        )
-        .await?)
+        Ok(crate::access_report::dismiss(&self.auth, &session.user_id, host, person, now).await?)
     }
 
     /// Freeze the reviewed browser request and ask for its exact passkey tap.

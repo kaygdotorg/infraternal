@@ -719,6 +719,29 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
             "INSERT INTO ca_copy_retirements(user_id, generation) VALUES (?, ?)",
             ("u-alice", 1),
         )
+    if "node_authorizations" in table_names(conn):
+        # One terminal of Bob's sign-in on a node, with its ordered generation, an
+        # unacknowledged cut and the account its shell runs as (#580).
+        sign_in, session, host = b"\x01" * 16, b"\x02" * 16, b"\x03" * 16
+        conn.execute(
+            "INSERT INTO node_authorizations(sign_in, session, host, person, session_hash, account, "
+            "grant_json, created_at, generation, rule_rev, stream_until, renew_at, named_account) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (sign_in, session, host, "u-bob", "synthetic-session-digest", "deploy", "{}", T0,
+             1, 1, T0 + 7 * 86_400, T0 + 6 * 86_400, "deploy"),
+        )
+        conn.execute(
+            "INSERT INTO node_generations(session, generation) VALUES (?, ?)", (session, 1)
+        )
+        conn.execute(
+            "INSERT INTO node_shells(session, host, person, account, created_at) VALUES (?, ?, ?, ?, ?)",
+            (session, host, "u-bob", "deploy", T0),
+        )
+        conn.execute(
+            "INSERT INTO node_ends(sign_in, session, host, due_at, attempts, give_up_at, through) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (sign_in, session, host, T0 + 5, 0, T0 + 8 * 86_400, 1),
+        )
     conn.commit()
 
 

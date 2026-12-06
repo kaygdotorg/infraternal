@@ -131,9 +131,17 @@ fn stock_ssh_applies_the_block_only_to_mesh_hosts() {
     for mesh in ["db-01.internal", "10.254.0.9"] {
         let output = resolved(mesh);
         if !supports_mesh {
+            let settings = String::from_utf8_lossy(&output.stdout);
             assert!(
-                !output.status.success(),
+                !output.status.success()
+                    || settings
+                        .lines()
+                        .any(|line| line.trim_end() == "kexalgorithms"),
                 "a client without the hybrid accepted {mesh}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("update OpenSSH to 9.9 or later, or use the built-in client")
             );
             continue;
         }
@@ -174,6 +182,46 @@ fn stock_ssh_applies_the_block_only_to_mesh_hosts() {
         );
     }
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Print the refusal advice for a mesh host when the client's query lacks the hybrid.
+#[test]
+fn stock_ssh_explains_a_missing_hybrid_only_for_mesh_hosts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shell_path = std::env::var_os("PATH").unwrap();
+    let Some(ssh) = std::env::split_paths(&shell_path)
+        .map(|directory| directory.join("ssh"))
+        .find(|candidate| candidate.is_file())
+    else {
+        eprintln!("SKIP: ssh is not installed");
+        return;
+    };
+    let directory = infraternal_test_support::SocketTempDir::new("config").unwrap();
+    let config_path = directory.path().join("config");
+    std::fs::write(&config_path, config()).unwrap();
+    let query = directory.path().join("ssh");
+    std::fs::write(&query, "#!/bin/sh\necho curve25519-sha256\n").unwrap();
+    std::fs::set_permissions(&query, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(directory.path().to_path_buf()).chain(std::env::split_paths(&shell_path)),
+    )
+    .unwrap();
+    for (host, expects_advice) in [("db-01.internal", true), ("outside.example", false)] {
+        let output = std::process::Command::new(&ssh)
+            .args(["-G", "-F"])
+            .arg(&config_path)
+            .arg(host)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("update OpenSSH to 9.9 or later, or use the built-in client"),
+            expects_advice,
+            "{host}: {stderr}"
+        );
+    }
 }
 
 /// Mesh names resolve through the file itself, with no DNS: plain

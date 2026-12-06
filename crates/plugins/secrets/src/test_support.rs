@@ -47,3 +47,7 @@ pub fn seal_vault_envelope(
 ) -> Result<VaultEnvelope, EnvelopeError> {
     crate::envelope::seal_vault_envelope(vault_id, generation, vault_key, request_id, payload)
 }
+
+/// Loopback-only HTTPS forwarding fixture for plaintext release tests.
+#[cfg(all(target_os = "linux", feature = "credential-proxy"))]
+pub mod proxy;

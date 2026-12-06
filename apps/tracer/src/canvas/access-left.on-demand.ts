@@ -10,14 +10,13 @@
  * deletes infraternal and its state and nothing else.
  *
  * A report that arrives while the page is open is also said once in a toast; when the toast is gone the item stays in
- * the Inbox until it is dismissed. The control connection tells the page when to read it, including on reconnect.
- * A refusal withdraws everything and stops asking.
+ * the Inbox until it is dismissed. The connection signals report changes. A refusal withdraws the list.
  */
 import { ICON_ALERT, ICON_CIRCLE_CHECK } from "../../../../packages/ui/src/icons";
 import type { InboxItem } from "../../../../packages/ui/src/inbox";
 import type { CoreScreen } from "../core-screen";
 import { existingInbox, inboxFor } from "./inbox-host";
-import { inboxRefresh, type InboxChanges } from "./inbox-refresh";
+import { createInboxReads } from "./inbox-refresh";
 
 /** One waiting report, as the server words it. Nothing here is reworded in the page. */
 export interface AccessReportEntry {
@@ -104,18 +103,25 @@ export interface AccessReportInbox {
   dispose(): void;
 }
 
-/** Read the Inbox after the server installs its watch and when it reports a change. */
-export function createAccessReportInbox(core: CoreScreen, service: AccessReportService, subscribe?: InboxChanges): AccessReportInbox {
+/** Read the report list when the connection invalidates it or a dismissal needs reconciliation. */
+export function createAccessReportInbox(core: CoreScreen, service: AccessReportService): AccessReportInbox {
   let entries: AccessReportEntry[] = [];
   let known = new Set<string>();
   let loaded = false;
-  let stopped = false;
   let disposed = false;
+  let dismissalFailed = false;
   const keyOf = (entry: AccessReportEntry): string => `${entry.host_id}:${entry.person_id}`;
   const publish = (): void => {
     const items = entries.map((entry) => accessReportItem(entry, dismiss));
     const inbox = items.length ? inboxFor(core) : existingInbox(core);
     inbox?.set("access-left", items);
+  };
+  /** Show a failed dismissal only while this screen is alive and visible. */
+  const showDismissalFailure = (): void => {
+    if (!dismissalFailed) return;
+    dismissalFailed = false;
+    core.toast.show({ message: "Couldn't dismiss this report. Check your connection and try again.", tone: "error", duration: 6000 });
+    void reads.refresh();
   };
   const dismiss = (entry: AccessReportEntry): void => {
     // Gone at once; a failed call brings it back on the next ask, so a dismissal never looks done when it is not.
@@ -123,36 +129,34 @@ export function createAccessReportInbox(core: CoreScreen, service: AccessReportS
     publish();
     void service.dismiss(entry.host_id, entry.person_id).catch(() => {
       if (disposed) return;
-      core.toast.show({ message: "Couldn't dismiss this report. Check your connection and try again.", tone: "error", duration: 6000 });
-      void reads.refresh();
+      dismissalFailed = true;
+      if (document.visibilityState === "visible") showDismissalFailure();
     });
   };
-  const reads = inboxRefresh(async () => {
-    if (stopped || disposed) return;
-    try {
-      const answer = await service.list();
-      if (disposed) return;
-      entries = answer.reports;
-      // The first answer says nothing aloud when the person already knew (no toast for what waited before this page);
-      // later answers say what is new.
-      const fresh = loaded ? entries.filter((entry) => !known.has(keyOf(entry))) : [];
-      known = new Set(entries.map(keyOf));
-      loaded = true;
-      publish();
-      if (fresh.length) core.toast.show({ message: arrivalMessage(fresh), duration: TOAST_MS, dismissible: true, icon: fresh.some((entry) => entry.outcome !== "unchanged") ? ICON_ALERT : ICON_CIRCLE_CHECK });
-    } catch (error) {
-      if (disposed) return;
-      // The next hint or retry can restore a failed read. A refusal withdraws the list for this reader.
-      if (!(error instanceof AccessReportError) || (error.status !== 401 && error.status !== 403)) throw error;
-      stopped = true;
-      entries = []; publish();
-    }
-  }, subscribe);
+  const reads = createInboxReads(() => service.list(), (answer) => {
+    entries = answer.reports;
+    // The first answer says nothing aloud when the person already knew (no toast for what waited before this page);
+    // later answers say what is new.
+    const fresh = loaded ? entries.filter((entry) => !known.has(keyOf(entry))) : [];
+    known = new Set(entries.map(keyOf));
+    loaded = true;
+    publish();
+    if (fresh.length) core.toast.show({ message: arrivalMessage(fresh), duration: TOAST_MS, dismissible: true, icon: fresh.some((entry) => entry.outcome !== "unchanged") ? ICON_ALERT : ICON_CIRCLE_CHECK });
+  }, () => {
+    entries = [];
+    publish();
+  });
+  /** Show any deferred failure when the tab can present it. */
+  const onVisibility = (): void => {
+    if (document.visibilityState === "visible") showDismissalFailure();
+  };
+  document.addEventListener("visibilitychange", onVisibility);
   return {
     refresh: reads.refresh,
     dispose() {
       disposed = true;
       reads.dispose();
+      document.removeEventListener("visibilitychange", onVisibility);
       existingInbox(core)?.set("access-left", []);
     },
   };

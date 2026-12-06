@@ -212,7 +212,7 @@ fn peer(node: u64) -> MeshPeer {
 
 /// A fixture-only enrollment key, distinct from an upstream credential.
 fn test_key() -> RenewalKey {
-    RenewalKey::from_bytes([4; 32])
+    RenewalKey::from_bytes(&[4; 32])
 }
 
 /// Build a grant for one named account and key.
@@ -343,4 +343,17 @@ fn assignment_transfer_requires_a_complete_ordered_revision() {
     let applied = transfer.receive(chunk(1, 2)).unwrap().unwrap();
     assert_eq!(applied.generation, 2);
     assert_eq!(applied.grants.len(), 2);
+}
+
+/// A borrowed proof stays live in its caller and erases the constructed key on drop.
+#[test]
+fn borrowed_renewal_proof_is_erased_on_drop() {
+    RENEWAL_ERASED.with(|probe| {
+        let input = [17; 32];
+        probe.set(Some(false));
+        let key = RenewalKey::from_bytes(&input);
+        assert_eq!(key.as_bytes(), &input);
+        drop(key);
+        assert_eq!(probe.replace(None), Some(true));
+    });
 }

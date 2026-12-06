@@ -67,6 +67,7 @@ release or the repository on 2026-11-04. Each font is fetched by a browser only 
 | Inconsolata | github.com/googlefonts/Inconsolata v3.000 | SIL OFL 1.1 |
 | 0xProto | github.com/0xType/0xProto 2.502 | SIL OFL 1.1 |
 | Lilex | github.com/mishamyrt/Lilex 2.630 | SIL OFL 1.1 |
+| Paper Mono | github.com/paper-design/paper-mono v1.000 | SIL OFL 1.1 |
 | Monaspace Argon, Xenon, Radon, Krypton | github.com/githubnext/monaspace v1.400 (the archive Monaspace Neon already comes from) | SIL OFL 1.1 |
 
 ## Earlier fonts

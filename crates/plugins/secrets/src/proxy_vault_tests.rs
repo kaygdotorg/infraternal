@@ -1,6 +1,7 @@
 //! Persistent vault checks for the credential proxy role.
 
 use super::*;
+use crate::proxy_policy::Destination;
 
 /// Reopening the node vault preserves the key and its approved hosts.
 #[test]
@@ -136,10 +137,10 @@ fn key_policy(host: Option<&str>) -> KeyPolicy {
 }
 
 /// Construct a request URL without opening an upstream connection.
-fn endpoint(method: &str, url: &str) -> Destination {
+fn endpoint<'a>(method: &'a str, url: &'a str) -> Destination<'a> {
     Destination {
-        method: method.to_owned(),
-        url: url.to_owned(),
+        method: method.into(),
+        url: url.into(),
     }
 }
 

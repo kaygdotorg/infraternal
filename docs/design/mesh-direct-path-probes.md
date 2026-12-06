@@ -82,3 +82,39 @@ the step that turns the measured choice on for real nodes.
 | probes of the bound port | `crates/plugins/mesh/src/gotatun_node.rs` |
 | direct candidate in the pair rule, standby relays | `crates/plugins/mesh/src/relay_path.rs` |
 | netns + `tc netem` proof | `scripts/mesh-direct-path-proof.py` with the `relay_fixture` example |
+
+## Silent loss on an established Linux path (#705)
+
+The Linux mesh interface reports the first outbound packet for a peer to the
+relay manager. The observer uses a kernel rate limit and copies metadata only.
+No packet bytes leave the kernel through this observer. Both Linux engines use
+the same trigger. WireGuard keepalives do not pass through it.
+
+After the 5.5-second install grace, an outbound sample starts an 800 ms
+window for receive progress. The monitor reads the current peer's WireGuard
+receive counter at the start and end of the window. Real progress keeps
+the direct path. A change of peer, endpoint, or engine counter invalidates
+the old check. The packet tap continues to answer peer latency probes,
+which can arrive before input filtering and do not decide silent loss.
+
+Receive silence starts a local relay request and sends a private wake
+over the authenticated coordinator connection. The message carries a
+selector derived from the mesh public keys and the existing relay session
+token. The coordinator checks pair access and limits notices per node and
+pair. The receiver checks its applied configuration and verifies the token.
+
+Setup remains pending until a relay link is installed in the engine.
+Later outbound samples retry pending setup and repeat a needed notice.
+The retry delay doubles from 250 ms to a four-second cap. It sets the
+earliest time a sample can retry and arms no timer. Both sending peers
+can recover while the coordinator is down. A passive peer can join when
+a later notice reaches it. A confirmed return to direct clears the relay
+marker and enables checks for the next outage.
+
+The namespace proof covers `ingress`, `check-only-loss`,
+`coordinator-resumes`, and `second-cut`, in addition to the original
+one-sided and two-sided cases.
+
+[nftables log and rate limit rules](https://netfilter.org/projects/nftables/manpage.html)
+and [Linux NFLOG metadata mode](https://github.com/torvalds/linux/blob/master/include/uapi/linux/netfilter/nfnetlink_log.h)
+define the observer interface.

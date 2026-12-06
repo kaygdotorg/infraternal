@@ -1,9 +1,11 @@
 /**
  * Every row of every Settings section shares two edges (owner, 2026-11-02, #306: "align the switch and status rows too
- * ... and every other non-option row type in Settings"). Each row's first mark sits on the section's left edge, the
- * heading's own left edge (or, for a section with no heading such as Devices, the pane's content edge); each row's last
- * mark (a switch, a button, key caps, a value, a slider readout) sits on the right edge the option descriptions end at:
- * before the tick column in a window that has option lists, at the pane's far right edge where there is none. All within
+ * ... and every other non-option row type in Settings"). Since the grouped cards (#700; docs/design/TASTE.md, "A grouped row tints to the edges", owner 2026-11-30) most rows live
+ * in a row card, so the edges are two levels deep: the card itself spans the section's content edges (the heading's own
+ * left edge, or the pane's content edge for a section with no heading such as Devices), and each row's first and last
+ * marks (a switch, a button, key caps, a value, a glyph) sit on the card's inner edges, inset by the row's own padding
+ * (12 px for a setting row, 8 px for a toolbar row). A row outside a card (a slider) spans the content edges, and stops
+ * short of the far edge by the tick column (`--ui-sp-end`) in a window that has option lists with ticks. All within
  * 0.5 px, at desktop and phone size, in the ink and paper themes. A "mark" is what you see (a glyph, a text run, a
  * switch), not the hit box that holds it: icon buttons keep their 44 px targets and still show their glyph on the edge.
  * Review screenshots land in the external job evidence directory.
@@ -36,8 +38,12 @@ const EXPECTED: Record<string, string[]> = {
 };
 
 interface Mark { left: number; right: number }
-interface RowEdges { section: string; type: string; name: string; firstLeft: number; lastRight: number; lastKind: string }
-interface SectionEdges { section: string; left: number; right: number; ticks: boolean; headingLeft?: number | undefined; overflow: number; rows: RowEdges[] }
+/** The card a row lives in: its outer box and the inner edges the row's marks must sit on. */
+interface CardEdges { outerLeft: number; outerRight: number; innerLeft: number; innerRight: number }
+/** One measured row: its first and last marks, how far it stops short of the far edge (`end`, outside cards) and its card, if any. */
+interface RowEdges { section: string; type: string; name: string; firstLeft: number; lastRight: number; lastKind: string; end: number; card?: CardEdges | undefined }
+/** One measured Settings window: its content edges, its heading, sideways overflow and every row. */
+interface SectionEdges { section: string; left: number; farRight: number; headingLeft?: number | undefined; overflow: number; rows: RowEdges[] }
 
 /** Measures every row of one Settings window in the page, in CSS pixels. */
 const measure = (page: Page, id: string): Promise<SectionEdges | undefined> => page.evaluate((sectionId) => {
@@ -67,20 +73,33 @@ const measure = (page: Page, id: string): Promise<SectionEdges | undefined> => p
     const left = r.left + parseFloat(b.left);
     return { left, right: left + parseFloat(b.width) + borders };
   };
-  const tick = pane.querySelector<HTMLElement>(".ui-sp-text");
-  const ticks = pane.querySelector(".ui-sp-tick") !== null && tick !== null;
-  // Where an option's description ends: the right edge every other row's last mark shares in a window with ticks.
-  const right = ticks ? tick!.getBoundingClientRect().right : farRight;
+  /** How far a row outside a card stops short of the far edge: the tick column of its window's option lists (0 without ticks). */
+  const endOf = (row: Element): number => {
+    const probe = document.createElement("div");
+    probe.style.cssText = "position:absolute;visibility:hidden;padding-right:var(--ui-sp-end)";
+    row.append(probe);
+    const end = parseFloat(getComputedStyle(probe).paddingRight);
+    probe.remove();
+    return end;
+  };
   const heading = pane.querySelector(".ui-ts-title, .ui-kv-group");
   const rows: RowEdges[] = [];
   const add = (type: string, row: Element, name: string, first: Mark | null, last: { m: Mark; kind: string } | null): void => {
-    rows.push({ section: sectionId, type, name, firstLeft: first?.left ?? NaN, lastRight: last?.m.right ?? NaN, lastKind: last?.kind ?? "" });
+    const c = row.closest<HTMLElement>(".ui-row-card");
+    let card: CardEdges | undefined;
+    if (c) {
+      const q = c.getBoundingClientRect(), cs = getComputedStyle(c), rs = getComputedStyle(row);
+      card = { outerLeft: q.left, outerRight: q.right, innerLeft: q.left + parseFloat(cs.borderLeftWidth) + parseFloat(rs.paddingLeft), innerRight: q.right - parseFloat(cs.borderRightWidth) - parseFloat(rs.paddingRight) };
+    }
+    rows.push({ section: sectionId, type, name, firstLeft: first?.left ?? NaN, lastRight: last?.m.right ?? NaN, lastKind: last?.kind ?? "", end: card ? 0 : endOf(row), card });
   };
   for (const row of pane.querySelectorAll(".ui-sp-switch")) add("switch", row, row.querySelector(".ui-sp-label")!.textContent!, text(row.querySelector(".ui-sp-label")), { m: track(row.querySelector(".ui-switch")), kind: "switch" });
   for (const row of pane.querySelectorAll(".ui-sp-status")) {
     const action = row.querySelector<HTMLElement>(".ui-sp-status-action, .ui-window-action");
     const icon = action?.querySelector("svg");
-    add("status", row, row.querySelector(".ui-sp-label")!.textContent!, text(row.querySelector(".ui-sp-label")), action ? { m: rect(icon ?? action), kind: icon ? "glyph" : "button" } : null);
+    // A flat row puts the action's glyph on the edge (its hit box reaches past it); a card keeps the whole hit box inside the card's inset (packages/ui styles).
+    const glyph = icon && !row.closest(".ui-row-card");
+    add("status", row, row.querySelector(".ui-sp-label")!.textContent!, text(row.querySelector(".ui-sp-label")), action ? { m: rect(glyph ? icon : action), kind: glyph ? "glyph" : "button" } : null);
   }
   for (const row of pane.querySelectorAll(".ui-ts-item")) add("toolbar", row, row.querySelector(".ui-ts-label")!.textContent!, rect(row.querySelector(".ui-ts-grip svg")), { m: track(row.querySelector(".ui-ts-switch")), kind: "switch" });
   // A changed row keeps its caps on the edge too (its mark is a dot on the caps, not a button beside them); "Reset all" has no caps.
@@ -97,7 +116,7 @@ const measure = (page: Page, id: string): Promise<SectionEdges | undefined> => p
   for (const row of pane.querySelectorAll(".ui-kv-row")) add("fact", row, row.querySelector(".ui-kv-key")?.textContent ?? "", text(row.querySelector(".ui-kv-key")), { m: text(row.querySelector(".ui-kv-value")), kind: "value" });
   for (const row of pane.querySelectorAll(".ui-slider")) add("slider", row, "slider", rect(row.querySelector(".ui-slider-input")), { m: text(row.querySelector(".ui-slider-value")), kind: "value" });
   for (const row of pane.querySelectorAll(".ui-tabs")) add("tabs", row, row.getAttribute("aria-label") ?? "tabs", rect(row), { m: rect(row), kind: "tabs" });
-  return { section: sectionId, left, right, ticks, headingLeft: heading ? heading.getBoundingClientRect().left : undefined, overflow: pane.scrollWidth - pane.clientWidth, rows };
+  return { section: sectionId, left, farRight, headingLeft: heading ? heading.getBoundingClientRect().left : undefined, overflow: pane.scrollWidth - pane.clientWidth, rows };
 }, id);
 
 async function open(page: Page, theme: string): Promise<void> {
@@ -140,10 +159,18 @@ for (const theme of ["ink", "paper"]) for (const { w, h, touch, dpr } of SIZES) 
       expect.soft(m.overflow, `${where}: the pane never scrolls sideways`).toBeLessThanOrEqual(1);
       if (m.headingLeft !== undefined) expect.soft(Math.abs(m.headingLeft - m.left), `${where}: the heading is on the content edge`).toBeLessThanOrEqual(0.5);
       for (const type of (EXPECTED[section.id] ?? []).filter((t) => !(touch && t === "shortcut"))) expect.soft(m.rows.filter((r) => r.type === type).length, `${where}: has ${type} rows to measure`).toBeGreaterThan(0);
+      const cards = new Set<string>();
       for (const r of m.rows) {
-        expect.soft(Math.abs(r.firstLeft - m.left), `${where}: ${r.type} "${r.name}" starts on the left edge`).toBeLessThanOrEqual(0.5);
+        // A row in a card: the card spans the content edges and the marks sit on its inner edges. Any other row sits on the content edges.
+        const first = r.card?.innerLeft ?? m.left, last = r.card?.innerRight ?? m.farRight - r.end;
+        if (r.card && !cards.has(`${r.card.outerLeft}:${r.card.outerRight}`)) {
+          cards.add(`${r.card.outerLeft}:${r.card.outerRight}`);
+          expect.soft(Math.abs(r.card.outerLeft - m.left), `${where}: the card starts on the left edge`).toBeLessThanOrEqual(0.5);
+          expect.soft(Math.abs(r.card.outerRight - m.farRight), `${where}: the card ends on the right edge`).toBeLessThanOrEqual(0.5);
+        }
+        expect.soft(Math.abs(r.firstLeft - first), `${where}: ${r.type} "${r.name}" starts on the ${r.card ? "card's inner" : "left"} edge`).toBeLessThanOrEqual(0.5);
         // A segmented control is a control, not a value: only its left edge belongs to the shared edges.
-        if (r.type !== "tabs") expect.soft(Math.abs(r.lastRight - m.right), `${where}: ${r.type} "${r.name}" (${r.lastKind}) ends on the right edge`).toBeLessThanOrEqual(0.5);
+        if (r.type !== "tabs") expect.soft(Math.abs(r.lastRight - last), `${where}: ${r.type} "${r.name}" (${r.lastKind}) ends on the ${r.card ? "card's inner" : "right"} edge`).toBeLessThanOrEqual(0.5);
       }
       await page.locator(`.ui-window[data-window-id="s-${section.id}"]`).screenshot({ path: resolve(captures, `${section.id}-${theme}-${w}x${h}.png`) }).catch(() => undefined);
     }

@@ -36,6 +36,9 @@ mod locale;
 pub mod login;
 #[cfg(all(feature = "host-login", target_os = "linux"))]
 pub mod login_handoff;
+/// Observe cleared synthetic HTTP and TLS bytes in Linux integration tests.
+#[cfg(all(target_os = "linux", feature = "plaintext-probe"))]
+pub mod plaintext_probe;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 /// Short foreground process and directory reports (D236).
 mod process_label;

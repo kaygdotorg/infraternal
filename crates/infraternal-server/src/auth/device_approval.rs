@@ -22,6 +22,9 @@ use super::{
     hash, json,
 };
 
+/// Waiting devices are shared by approvers and have no account before approval.
+const WAITING_DEVICES: &str = "";
+
 /// Most waiting devices one answer lists; the newest come first.
 const MAX_LISTED: i64 = 50;
 
@@ -180,9 +183,41 @@ pub(super) async fn record_approval(
 
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
-    /// Whether an active account may see the waiting phone and tablet list.
-    pub(crate) async fn may_see_waiting_devices(&self, user: &str) -> Result<bool> {
-        can_approve_devices(&self.pool, user, Some("device")).await
+    /// Register before acknowledging a subscription. The socket gates the shared
+    /// approval list by role and uses the authenticated account for report changes.
+    pub(crate) fn inbox_events(&self, account: Option<&str>) -> super::AccountSubscription {
+        self.inbox_changes
+            .subscribe(account.unwrap_or(WAITING_DEVICES))
+    }
+
+    /// Wake just the owner whose authorized report list changed.
+    #[cfg(feature = "remote")]
+    pub(crate) fn publish_access_inbox(&self, owner: &str) {
+        self.inbox_changes.publish(owner, None);
+    }
+
+    /// Finish the write and publish both affected views even if an HTTP caller leaves.
+    pub(super) async fn commit_device_inbox(
+        &self,
+        tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+        waiting_changed: bool,
+        poll_hash: Option<String>,
+    ) -> Result<()> {
+        if !waiting_changed && poll_hash.is_none() {
+            return Ok(tx.commit().await?);
+        }
+        let auth = self.clone();
+        super::committed::run(Box::pin(async move {
+            tx.commit().await?;
+            if waiting_changed {
+                auth.inbox_changes.publish(WAITING_DEVICES, None);
+            }
+            if let Some(poll_hash) = poll_hash {
+                auth.join_approval_changes.publish(&poll_hash, None);
+            }
+            Ok(())
+        }))
+        .await
     }
 
     /// The phones and tablets waiting to be approved, newest first, with the
@@ -194,7 +229,7 @@ impl Auth {
     /// them.
     pub(crate) async fn device_waiting(&self, session_token: &str, now: i64) -> Result<Value> {
         let session = self.session(session_token, now).await?;
-        if !self.may_see_waiting_devices(&session.user_id).await? {
+        if !can_approve_devices(&self.pool, &session.user_id, Some("device")).await? {
             return Err(Error::Denied);
         }
         let rows = sqlx::query(

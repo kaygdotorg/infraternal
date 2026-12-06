@@ -118,7 +118,6 @@ pub struct EnrollmentStore(
     pub(crate) SqlitePool,
     pub(crate) std::sync::Arc<crate::remote_guard::Revocations>,
     pub(crate) crate::remote_inventory::InventoryChanges,
-    pub(crate) crate::inbox_events::InboxEvents,
 );
 
 impl EnrollmentStore {
@@ -139,7 +138,6 @@ impl EnrollmentStore {
             pool,
             std::sync::Arc::new(crate::remote_guard::Revocations::default()),
             crate::remote_inventory::InventoryChanges::default(),
-            crate::inbox_events::InboxEvents::default(),
         )
     }
 

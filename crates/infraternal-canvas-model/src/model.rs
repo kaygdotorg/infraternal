@@ -211,6 +211,7 @@ const FONT_IDS: &[&str] = &[
     "inconsolata",
     "0xproto",
     "lilex",
+    "paper-mono",
     "monaspace-argon",
     "monaspace-xenon",
     "monaspace-radon",
