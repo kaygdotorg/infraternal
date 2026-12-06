@@ -71,19 +71,19 @@ for (const size of sizes) {
         const pressed = (await chip.getAttribute("aria-pressed")) === "true";
         const field = live.locator(".ui-chip-field .ui-chip");
         const held = await field.count();
-        if (size.touch) {
-          // A finger lands where the chip is, without first scrolling it into view the way a scripted tap does.
-          // It waits until the chip has stopped moving (the field above it may still be settling), as a finger would.
-          let box = (await chip.boundingBox())!;
-          for (let again = 0; again < 40; again += 1) {
-            await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
-            const next = (await chip.boundingBox())!;
-            const still = next.x === box.x && next.y === box.y && next.width === box.width;
-            box = next;
-            if (still) break;
-          }
-          await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
-        } else await chip.click();
+        // It waits until the chip has stopped moving (the field above it may still be settling), as a finger or a hand would.
+        let box = (await chip.boundingBox())!;
+        for (let again = 0; again < 40; again += 1) {
+          await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+          const next = (await chip.boundingBox())!;
+          const still = next.x === box.x && next.y === box.y && next.width === box.width;
+          box = next;
+          if (still) break;
+        }
+        // The press lands where the chip is, without first scrolling it into view the way a scripted click or tap does.
+        const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
+        if (size.touch) await page.touchscreen.tap(x, y);
+        else await page.mouse.click(x, y);
         // The chip in the field arrives or leaves (it may animate out) before the next tap, so the layout is settled.
         await expect(chip).toHaveAttribute("aria-pressed", pressed ? "false" : "true");
         await expect(field).toHaveCount(held + (pressed ? -1 : 1));
