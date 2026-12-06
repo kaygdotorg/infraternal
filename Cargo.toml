@@ -171,6 +171,23 @@ opt-level = 3
 [profile.test.package.blake2]
 opt-level = 3
 
+# AWS-LC, the native TLS, QUIC, SSH and mesh crypto provider (D434), builds its C core with the
+# profile's opt-level, so debug and test builds ran every hybrid X25519MLKEM768 handshake at -O0.
+# In the mesh carrier recovery fixture that moved post-cut relay replies from a 1,647 ms to a
+# 1,840 ms median against its 2,000 ms window (#755, J1934). Optimizing only the provider keeps
+# test timings close to production without slowing the rest of the debug build.
+[profile.dev.package.aws-lc-sys]
+opt-level = 3
+
+[profile.test.package.aws-lc-sys]
+opt-level = 3
+
+[profile.dev.package.aws-lc-rs]
+opt-level = 3
+
+[profile.test.package.aws-lc-rs]
+opt-level = 3
+
 # Debug and test builds keep only line tables for GotaTun, the mesh engine (#260). Its full
 # debug info pushed the debug `infraternal` test binary past the 512 MiB bound the restart
 # admission code allows for a running development image. Release builds carry no debug info.
