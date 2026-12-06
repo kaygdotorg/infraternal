@@ -12,7 +12,7 @@
 //! first zero byte. Rows are written by offset over the padding, never appended.
 //!
 //! Why a sync is cheap. The padding is real written zeros, not a hole, and the file
-//! grows by one `AUDIT_CHUNK` at a time. Between growths a row only overwrites blocks
+//! grows by one `AUDIT_CHUNK_LEN` at a time. Between growths a row only overwrites blocks
 //! that already exist, so `fdatasync` has no file size or block map to commit and
 //! ext4 skips the journal commit. A growth is written without a sync of its own. The
 //! next sync after it flushes the zeros, the new size and the row together, so no
@@ -155,9 +155,6 @@ struct Audit {
 ///
 /// Rows are written over zeroed, already allocated blocks. A sync of such a
 /// block needs no file-size or block-map change, so ext4 skips the journal commit.
-const AUDIT_CHUNK: u64 = 1024 * 1024;
-
-/// `AUDIT_CHUNK` as a buffer length.
 const AUDIT_CHUNK_LEN: usize = 1024 * 1024;
 
 /// The open audit file and the offset of its first unused byte.
@@ -403,7 +400,7 @@ impl Audit {
     /// Add zero padding at the end of the file. It does not sync.
     ///
     /// This is the only append-path step that changes file metadata, and it runs once
-    /// per `AUDIT_CHUNK` bytes of rows. Writing the zeros only fills the page cache
+    /// per `AUDIT_CHUNK_LEN` bytes of rows. Writing the zeros only fills the page cache
     /// (about a tenth of a millisecond), so the writer lock is held briefly. The next
     /// sync of a row flushes the zeros and the new size with it, so no request pays a
     /// separate disk wait inside the lock.
