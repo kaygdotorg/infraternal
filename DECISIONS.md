@@ -3760,6 +3760,11 @@ access (#341 B19).
        (owner "agreed"; J1852 measured 0 idle wakeups, 3.1 MiB, +385 KiB;
        OpenTUI and vercel-labs/tui were rejected for size, runtime or idle
        wakeups).
+     - **Amendment (owner, 2026-12-05, #768, #564):** the TUI signs in like
+       the iPhone app: it shows a code or QR, the person approves with a
+       passkey tap on a signed-in device, and the TUI gets a person
+       session. Every signed-in app and terminal is listed in Settings
+       with Sign out (also for signing out other devices, #564).
 312. **Layout edits live per tab; the server is the only saved copy
      (owner, 2026-10-30, #250; replaces the multi-tab layout journal):**
      - Each tab keeps its unconfirmed canvas layout edits in memory and
@@ -3780,6 +3785,20 @@ access (#341 B19).
      *Pointer (2026-12-01, #691):* D418 supersedes the canvas layout saving
      model here: Workspaces save automatically, and layouts and Workspaces
      are saved on the coordinators end-to-end encrypted.
+     - **Amendment (owner, 2026-12-05, #769):** "our app (and sub apps)
+       must work offline fully as far as it makes sense" and "read
+       everything offline, queue safe edits". The app opens offline with
+       the last layout and the cached lists, without a local unlock, kept
+       on the device encrypted and erased at sign-out. Unsent edits that
+       have no security effect (layouts and Workspaces, Secrets items,
+       dismissing Inbox reports, renaming a machine) are queued on the
+       device, encrypted, and shown as "not sent yet", never "saved".
+       Nothing with a security effect or a passkey tap is queued. Terminal
+       screens are never written to disk. This replaces "Opening the app
+       offline shows 'Connect to load your layout'" and "no layout edits in
+       browser storage" above. Secrets unlock offline after a restart only
+       with a passkey tap on the device (recovery key as fallback), after a
+       real-device airplane-mode proof (owner "agreed"; D419 stands).
 313. **Mesh direct paths and relays: grill round 1 (owner, 2026-10-30, #220;
      extends D163, D176, D185, D196, D197, D201):** answers to the #220 design
      questions Q1–Q7; Q8 (port mapping and connection checklist code) waits
@@ -4069,6 +4088,8 @@ access (#341 B19).
      name, `<os>-<first 6 characters of the id>`, used only when the reported
      hostname is empty or `localhost`. It is not the removed `unnamed-<id>`
      scheme.
+     - **Amendment (owner, 2026-12-05, #691):** add Paper Mono (SIL OFL
+       1.1, one variable upright face, no italic) to the curated fonts.
 330. **Rootless proxy may still publish publicly (owner, 2026-11-03,
      #281):** "can't userspace daemons bind to public IPs for ports >1024?
      I think we can still do --public but just alert the user that the
@@ -4772,6 +4793,12 @@ access (#341 B19).
      D339 does for root installs. `keys:write` revokes keys without a tap
      and requests new ones only through an approval link. Rejected: one
      `admin` scope on top of today's six.
+     - **Amendment (owner, 2026-12-05, #763, D449):** revoking a join key
+       takes one passkey tap, because the revocation is signed into the
+       roster (a RevokeSetupPolicy) so that neither the keeper nor any
+       machine accepts the policy afterwards. Without it, a compromised
+       server could still admit machines with a "revoked" key, which
+       D449 forbids. Other key revocations stay tap-free.
 
 372. **UI consistency answers (owner grill, 2026-11-08, #345):** the
      owner chose "Merge fixes, ask the 10": the 114 accidental fixes on
@@ -6507,3 +6534,103 @@ access (#341 B19).
        with a wrong clock could extend old rules); auditing every renewal
        (noise without new information); copying buffers out and wiping only
        our copies (the libraries' own buffers would keep plaintext).
+     - **Amendment (owner, 2026-12-05, #609):** the proxy may open DNS, TCP
+       and TLS to the service while the admission audit row is being synced;
+       no key or request bytes leave before the row is durable. When a call
+       fails after the service may already have run it, the CLI says the
+       outcome is unknown and warns against retrying blindly (exact words
+       through a short grill, D452). Copies of received plaintext made while
+       sending (write buffers, forwarded headers) are wiped too.
+
+451. **Release train and first-owner setup wording (owner, 2026-12-05):**
+     - Production gets dev "as often as necessary after a test walk": each
+       release goes to the test deploy first, is walked on desktop and the
+       iPhone simulator, and the owner approves production.
+     - The first-owner setup screen (#765, amends D26/D201 wording) shows
+       the command first ("1. On the server, run: <command>"), then "2.
+       Paste the token", uses the one word "token" on the screen and in the
+       CLI, and says "Running it again replaces the old token." Owner:
+       "please make sure to maintain our app aesthetic with motion".
+
+452. **Every feature surface is grilled and mocked up before it is built
+     (owner, 2026-12-05; sharpens PROCESS.md section 8):** "please make sure
+     every feature surface needs grilling/mockups before it is implemented".
+     No screen, sheet, menu, row or other user-facing surface goes into the
+     product until its design grill is answered and the owner has seen its
+     mockup in the shell preview. Backend work may still start after the
+     backend grill. A job that finds an ungrilled surface stops and reports
+     it as a question.
+
+453. **Feedback reports: picture, drawing and voice, kept private (owner,
+     2026-12-05, #773; amends D281):**
+     - **Scope.** A report holds a picture of the app taken inside the page,
+       drawing on it, and a voice note. Screen recording comes later, on
+       desktop only, measured first (iPhone Safari cannot record the screen;
+       recording in Chromium raised p95 frame time to 27-59 ms).
+     - **Destination (amends D281).** A report goes to the server owner's
+       Inbox. A copy goes to the project only if the person opts in, and it
+       is private, not a public discussion. Own reports go to a history in
+       Settings; other people's go to the Inbox.
+     - **Voice.** Speech becomes text on the device with moonshine-tiny,
+       only after its licence passes the AGPL check and it runs on a real
+       iPhone. English first.
+     - **Masking.** The Inbox copy hides text that matches secret patterns
+       with solid blocks (never blur); the project copy hides all terminal
+       text.
+     - **Defaults.** The picture is taken when the report toolbar opens. No
+       shake to report (a live motion sensor breaks the zero idle work
+       rule). Reports are kept 90 days; limits are 1.5 MB per picture,
+       2 minutes of voice and 4 MB per report. Sending needs no passkey tap.
+     - The report surfaces follow D452: grill and mockup first.
+     - **Report screens (owner, 2026-12-05):** started from search, the
+       version pill, a desktop shortcut and a "Report a problem" row in the
+       phone's account sheet (no permanent button, as in D281). The report
+       opens as "just another foregrounded window with the feedback reports,
+       which is full-screened": a window kind of its own, maximised and in
+       front. Voice is tap to start, tap to stop, with editable text live.
+       One review step shows exactly what leaves; the private project copy
+       is off by default. The server owner can mark a report Seen or Fixed
+       and write one reply, which the sender sees in their history.
+     - **Tokenizer (owner, 2026-12-05):** moonshine-tiny's tokenizer, which is
+       the Llama 1/2 tokenizer labelled MIT by Moonshine, is accepted under
+       that MIT label and served from the person's own server, with a note
+       in the third-party notices (#773).
+     - **Rejected:** public GitHub Discussions for reports with pictures and
+       voice; picture-only first; a browser speech API (Chrome sends audio
+       to a vendor by default).
+
+454. **Liquid glass bend outside Chromium is measured, not assumed (owner,
+     2026-12-05, #691):** the edge bend runs in Chromium. For Safari
+     (including the iPhone app) and Firefox, a job measures a WebGL2
+     renderer of our own at 120 Hz on real Safari and Firefox. It ships only
+     if it holds 120 fps with no dropped frames; until then those browsers
+     get the glass without the bend. Rejected: the page-copy path in Safari
+     (1.52% late frames against 0.75% without glass) and Chromium-only for
+     good.
+     - **Amendment (owner, 2026-12-05): blur follows the system's Clear look.**
+       Under Liquid glass the blur matches the system's Clear setting (about
+       4 px), so text behind a bar stays a faint ghost: "Match SwiftUI: ~4
+       px, text stays a faint ghost". The owner keeps the system slider on
+       Clear. This replaces the TASTE row "Glass shows colour, never
+       legible text" for Liquid surfaces only; plain glass keeps it.
+     - **Real or nothing (owner, 2026-12-05):** "if liquid glass on the web
+       is not real, real like apple's liquid glass on their devices with
+       refractions, light bending, etc, we might drop it." Liquid glass ships
+       only if it refracts and bends light where the person uses it (the
+       iPhone app is Safari), at 120 fps. If the WebGL2 measurement fails,
+       the orchestrator brings the owner the choice to drop the Liquid option.
+
+455. **Secrets item fields (owner, 2026-12-05):**
+     - **Custom fields.** Any item can add fields of any type: text, hidden,
+       URL, email, phone, one-time code (live, with a countdown ring), date,
+       note and file, reordered by drag.
+     - **Show large.** Every field's menu has "Show large": full screen,
+       monospace, one character per cell with its position number, and
+       digits, letters and symbols in different colours. Hidden fields need
+       a reveal first.
+     - **Show as QR.** Next to it, "Show as QR" makes a QR code on the device
+       when asked. Hidden fields only after a reveal; the code hides when the
+       app loses focus.
+     - These surfaces follow D452: grill and mockup first.
+     - **Rejected:** fixed templates only; a bigger font in place; a QR code
+       always visible on the item page (it shows secrets to any camera).

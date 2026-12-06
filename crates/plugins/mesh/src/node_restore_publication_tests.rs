@@ -78,7 +78,7 @@ fn a_follower_runs_after_the_owner_is_released_and_only_once() {
         .with_configuration_observer(Arc::new(move |_, _| {
             // Still ordered by the owner: nothing else may be inside Mesh.
             assert!(
-                during.try_lock().is_err(),
+                during.state.try_lock().is_err(),
                 "the owner is held while publishing"
             );
             published.lock().unwrap().push("published");
@@ -86,7 +86,10 @@ fn a_follower_runs_after_the_owner_is_released_and_only_once() {
         }))
         .with_configuration_follower(Arc::new(move |_, _| {
             // The proxy's follow-up asks Mesh for the owner; it must be free.
-            assert!(after.try_lock().is_ok(), "the owner is free when following");
+            assert!(
+                after.state.try_lock().is_ok(),
+                "the owner is free when following"
+            );
             followed.lock().unwrap().push("followed");
             Ok(())
         }));

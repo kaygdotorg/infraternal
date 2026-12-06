@@ -724,8 +724,7 @@ async fn run_socket(
     let mut recovery_snapshot = RecoverySnapshot::Unread;
     let mut session_changes = state.session_changes.subscribe();
     let mut terminal_sessions_subscribed = None;
-    let mut waiting_devices = InboxSubscription::new(state.auth.waiting_devices_events.subscribe());
-    let mut access_reports = InboxSubscription::new(state.auth.access_reports_events.subscribe());
+    let mut inbox = InboxSubscriptions::default();
     let mut revocations = state.auth.revocation_events(&user_id);
     let (mut sink, mut source) = socket.split();
     let mut receive = BytesMut::with_capacity(4096);
@@ -942,25 +941,26 @@ async fn run_socket(
                             send_terminal_sessions_snapshot(&state, &user_id, sub_id, &mut sink, &mut encode)
                         ).await.is_err() { break; }
                 }
-                changed = waiting_devices.changed() => {
-                    let Ok(sub_id) = changed else { break; };
-                    match while_authorized_value(&state, &user_id, &session_token, false,
-                        send_inbox_change(&state, &user_id, owner, InboxTopic::WaitingDevices, sub_id, &mut sink, &mut encode)
-                    ).await {
-                        Ok(true) => {},
-                        Ok(false) => waiting_devices.sub_id = None,
-                        Err(()) => break,
-                    }
-                }
-                changed = access_reports.changed() => {
-                    let Ok(sub_id) = changed else { break; };
-                    match while_authorized_value(&state, &user_id, &session_token, false,
-                        send_inbox_change(&state, &user_id, owner, InboxTopic::AccessReports, sub_id, &mut sink, &mut encode)
-                    ).await {
-                        Ok(true) => {},
-                        Ok(false) => access_reports.sub_id = None,
-                        Err(()) => break,
-                    }
+                update = inbox.changed() => {
+                    let Some(update) = update else { break };
+                    let visible = viewer.hidden_since().is_none();
+                    if !visible && matches!(update, InboxChange::List(..)) { continue; }
+                    if while_authorized(&state, &user_id, &session_token, false, async {
+                        match update {
+                            InboxChange::Role(sub_id) => {
+                                inbox.sync_waiting(&state, &user_id, sub_id).await?;
+                                if visible {
+                                    send_inbox_refresh(&mut sink, sub_id, &mut encode).await?;
+                                }
+                            }
+                            InboxChange::List(topic, sub_id) => {
+                                if topic.admits(&state, &user_id).await? {
+                                    send_inbox_refresh(&mut sink, sub_id, &mut encode).await?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    }).await.is_err() { break; }
                 }
                 changed = revocations.changed() => {
                     if changed.is_err() { break; }
@@ -1088,20 +1088,14 @@ async fn run_socket(
                         if let Ok(decoded) = decode_muxed_frame(&wire)
                             && decoded.stream_id == CONTROL_STREAM
                             && let Frame::Subscribe { sub_id, filter_json } = decoded.frame
-                            && let Some(topic) = InboxTopic::from_filter(filter_json) {
-                            let subscription = match topic {
-                                InboxTopic::WaitingDevices => &mut waiting_devices,
-                                InboxTopic::AccessReports => &mut access_reports,
-                            };
-                            // Mark the generation before telling the browser to read. Any
-                            // mutation that races that first read remains visible to the next select.
-                            subscription.changes.borrow_and_update();
-                            match while_authorized_value(&state, &user_id, &session_token, true,
-                                send_inbox_change(&state, &user_id, owner, topic, sub_id, &mut sink, &mut encode)
-                            ).await {
-                                Ok(permitted) => subscription.sub_id = permitted.then_some(sub_id),
-                                Err(()) => break,
-                            }
+                            && let Some(topic) = InboxTopic::parse(filter_json) {
+                            if while_authorized(&state, &user_id, &session_token, false, async {
+                                let acknowledged = inbox.subscribe(&state, &user_id, sub_id, topic).await?;
+                                if acknowledged && viewer.hidden_since().is_none() {
+                                    send_inbox_refresh(&mut sink, sub_id, &mut encode).await?;
+                                }
+                                Ok(())
+                            }).await.is_err() { break; }
                             continue;
                         }
                         if let Ok(decoded) = decode_muxed_frame(&wire)
@@ -1509,88 +1503,6 @@ async fn while_authorized_operation(
     result
 }
 
-/// The server-owned lists that send a change hint instead of repeating a read at idle.
-#[derive(Clone, Copy)]
-enum InboxTopic {
-    WaitingDevices,
-    AccessReports,
-}
-
-impl InboxTopic {
-    /// Recognize only the exact built-in subscription filters.
-    fn from_filter(filter: &[u8]) -> Option<Self> {
-        let value = serde_json::from_slice::<serde_json::Value>(filter).ok()?;
-        if value == json!({"topic": "auth.device-waiting"}) {
-            Some(Self::WaitingDevices)
-        } else if value == json!({"topic": "remote.access-reports"}) {
-            Some(Self::AccessReports)
-        } else {
-            None
-        }
-    }
-}
-
-/// A socket observes only the Inbox topics on which it was admitted.
-struct InboxSubscription {
-    changes: watch::Receiver<()>,
-    sub_id: Option<u32>,
-}
-
-impl InboxSubscription {
-    /// Keep the watch silent until Subscribe admits it.
-    fn new(changes: watch::Receiver<()>) -> Self {
-        Self {
-            changes,
-            sub_id: None,
-        }
-    }
-
-    /// Wait for one coalesced change. An unregistered subscription never wakes the socket.
-    async fn changed(&mut self) -> Result<u32, ()> {
-        let Some(id) = self.sub_id else {
-            return std::future::pending().await;
-        };
-        self.changes.changed().await.map_err(|_| ())?;
-        Ok(id)
-    }
-}
-
-/// A hint carries no record details. Apply the authority used by the HTTPS list before sending even its timing.
-async fn send_inbox_change<K>(
-    state: &WebSocketState,
-    user: &str,
-    owner: bool,
-    topic: InboxTopic,
-    sub_id: u32,
-    sink: &mut K,
-    encode: &mut Vec<u8>,
-) -> Result<bool, ()>
-where
-    K: futures_util::Sink<Message, Error = axum::Error> + Unpin,
-{
-    let permitted = match topic {
-        InboxTopic::WaitingDevices => state
-            .auth
-            .may_see_waiting_devices(user)
-            .await
-            .map_err(|_| ())?,
-        InboxTopic::AccessReports => cfg!(feature = "remote") && owner,
-    };
-    if permitted {
-        send_frame(
-            sink,
-            CONTROL_STREAM,
-            &Frame::Event {
-                sub_id,
-                event_json: br#"{"type":"inbox.changed"}"#,
-            },
-            encode,
-        )
-        .await?;
-    }
-    Ok(permitted)
-}
-
 // Initial subscription must distinguish an unread state from a known absence.
 #[derive(PartialEq)]
 enum RecoverySnapshot {
@@ -1598,7 +1510,7 @@ enum RecoverySnapshot {
     Read(Option<i64>),
 }
 
-// Reuse the existing event frame; account scope comes only from socket authority.
+/// Send changed recovery state using the authenticated socket account.
 async fn send_recovery_snapshot<K>(
     state: &WebSocketState,
     user: &str,
@@ -1633,6 +1545,147 @@ where
     .await?;
     *last = RecoverySnapshot::Read(pending);
     Ok(())
+}
+
+/// Two Inbox lists share the same invalidation frame and keep distinct read scopes.
+#[derive(Clone, Copy)]
+enum InboxTopic {
+    /// The unassigned waiting device requests that any approver may read.
+    WaitingDevices,
+    /// The current Owner's access reports for their account.
+    AccessReports,
+}
+
+impl InboxTopic {
+    /// Recognize an exact Inbox filter before plugin subscription dispatch.
+    fn parse(filter: &[u8]) -> Option<Self> {
+        let filter = serde_json::from_slice::<serde_json::Value>(filter).ok()?;
+        match filter.get("topic")?.as_str()? {
+            "auth.device-waiting" if filter.as_object()?.len() == 1 => Some(Self::WaitingDevices),
+            "remote.access-reports" if filter.as_object()?.len() == 1 => Some(Self::AccessReports),
+            _ => None,
+        }
+    }
+
+    /// Recheck the current read role before delivering any notice.
+    async fn admits(self, state: &WebSocketState, user: &str) -> Result<bool, ()> {
+        match self {
+            Self::WaitingDevices => {
+                crate::auth::can_approve_devices(&state.pool, user, Some("device"))
+                    .await
+                    .map_err(|_| ())
+            }
+            #[cfg(feature = "remote")]
+            Self::AccessReports => sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
+            )
+            .bind(user)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|_| ()),
+            #[cfg(not(feature = "remote"))]
+            Self::AccessReports => Ok(false),
+        }
+    }
+}
+
+/// Coalescing cursors for the Inbox. Resubscribing replaces the old cursor.
+#[derive(Default)]
+struct InboxSubscriptions {
+    /// The shared list for people with the approval role.
+    waiting: InboxCursor,
+    /// The authenticated Owner's report list.
+    reports: InboxCursor,
+    /// The account's role remains watched even when the shared list is refused.
+    waiting_role: InboxCursor,
+}
+
+/// The browser's subscription ID and the watch cursor installed for it.
+type InboxCursor = Option<(u32, crate::auth::AccountSubscription)>;
+
+/// An Inbox socket wakes for a list change or a change to its own approval role.
+enum InboxChange {
+    /// Recheck list authority before sending the hint.
+    List(InboxTopic, u32),
+    /// Recompute admission and tell the client to reconcile its rows.
+    Role(u32),
+}
+
+impl InboxSubscriptions {
+    /// Install watches before the initial acknowledgement. A waiting-device refusal
+    /// also acknowledges the subscription so a reconnect clears an older snapshot.
+    async fn subscribe(
+        &mut self,
+        state: &WebSocketState,
+        user: &str,
+        sub_id: u32,
+        topic: InboxTopic,
+    ) -> Result<bool, ()> {
+        match topic {
+            InboxTopic::WaitingDevices => {
+                self.waiting_role = Some((sub_id, state.auth.inbox_role_events(user)));
+                self.sync_waiting(state, user, sub_id).await?;
+                Ok(true)
+            }
+            InboxTopic::AccessReports => {
+                self.reports = if topic.admits(state, user).await? {
+                    Some((sub_id, state.auth.inbox_events(Some(user))))
+                } else {
+                    None
+                };
+                Ok(self.reports.is_some())
+            }
+        }
+    }
+
+    /// Register before checking the role. A commit during admission must reach the
+    /// first HTTPS snapshot or leave a pending wake. A refused cursor is dropped.
+    async fn sync_waiting(
+        &mut self,
+        state: &WebSocketState,
+        user: &str,
+        sub_id: u32,
+    ) -> Result<(), ()> {
+        self.waiting = Some((sub_id, state.auth.inbox_events(None)));
+        if !InboxTopic::WaitingDevices.admits(state, user).await? {
+            self.waiting = None;
+        }
+        Ok(())
+    }
+
+    /// Wait for a list or role to change. A cursor without a subscriber stays idle.
+    async fn changed(&mut self) -> Option<InboxChange> {
+        tokio::select! {
+            sub_id = inbox_cursor_changed(&mut self.waiting_role) => sub_id.map(InboxChange::Role),
+            sub_id = inbox_cursor_changed(&mut self.waiting) => sub_id.map(|id| InboxChange::List(InboxTopic::WaitingDevices, id)),
+            sub_id = inbox_cursor_changed(&mut self.reports) => sub_id.map(|id| InboxChange::List(InboxTopic::AccessReports, id)),
+        }
+    }
+}
+
+/// Watch retains just one unread change even if several commits finish together.
+async fn inbox_cursor_changed(cursor: &mut InboxCursor) -> Option<u32> {
+    match cursor {
+        Some((id, events)) => events.changed().await.ok().map(|()| *id),
+        None => std::future::pending().await,
+    }
+}
+
+/// The subscription ID identifies the read. The event carries no request data.
+async fn send_inbox_refresh<K>(sink: &mut K, sub_id: u32, encode: &mut Vec<u8>) -> Result<(), ()>
+where
+    K: futures_util::Sink<Message, Error = axum::Error> + Unpin,
+{
+    send_frame(
+        sink,
+        CONTROL_STREAM,
+        &Frame::Event {
+            sub_id,
+            event_json: b"{}",
+        },
+        encode,
+    )
+    .await
 }
 
 /// Send only this account's open rows that the embedded infraternal agent reports live.
