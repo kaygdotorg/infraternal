@@ -137,6 +137,7 @@ leg B only, contracts/bootstrap.md §4).
 | 0x31 | `Result` | u32 call_id, u8 ok, JSON output or error | |
 | 0x32 | `Subscribe` | u32 sub_id, JSON filter | events (contracts/plugin.md §5) |
 | 0x33 | `Event` | u32 sub_id, JSON event | |
+| 0x34 | `MeshRelayWake` | 16-byte opaque pair selector, 16-byte relay session token | authenticated leg B, stream 0, both directions (#705, D313) |
 
 The browser terminal server accepts `Resize` with 1–500 columns, 1–300 rows,
 and 0–16,384 pixels per axis. The viewer fits its grid within these bounds
@@ -146,16 +147,28 @@ cell size even when the grid is capped.
 
 The Inbox uses `Subscribe` on control stream 0 with
 `{"topic":"auth.device-waiting"}` or `{"topic":"remote.access-reports"}`.
-The device topic is for the owner and administrators. The access report topic
-is for the owner. The server installs the watch, then sends
-`{"type":"inbox.changed"}` on that subscription, and sends the same hint after
-a committed change. A hint carries no item details. Read the matching HTTPS list
-on the first hint, on changes and after a new connection's first hint. An update
-during a read may require one more read, even when the browser already read once.
+Device list changes go to the owner and administrators. The device topic
+acknowledges each visible subscriber and also sends a hint when that
+account's approval role changes. The authorized list returns a refusal on
+demotion so the client can clear earlier rows. Report hints go to the owner
+account whose authorized list changed. The server installs the watch
+before sending an empty JSON object on that subscription, and sends the same
+hint after a change commits. Read the matching HTTPS list on the first hint,
+after a change, and after reconnecting or returning to a visible tab. A hint
+received during a read can require one follow-up read.
 
 The core Mesh inventory uses `Subscribe` and `Event` on control stream 0 with
 the additive JSON contract in contracts/mesh-api.md. It does not allocate new
 frame IDs or change the frozen frame codec.
+
+`MeshRelayWake` has a fixed 32-byte body. The admitted leg B connection
+supplies the sender identity. The coordinator checks current pair access
+before forwarding it to the peer. The receiver accepts it only for an
+installed peer and a locally verified relay session token. The wake carries
+no addresses or mesh traffic and produces no protocol reply.
+
+Update the coordinator and all mesh nodes in the same rollout. Older versions
+cannot read this control frame.
 
 `Close` on stream 0 closes the connection. On a nonzero mux stream it retires
 only that logical stream; code 1000 is a normal detach. This lets a socketpair

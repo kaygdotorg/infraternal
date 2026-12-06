@@ -1,0 +1,11 @@
+{
+  "name": "@infraternal/browser-extension",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "build": "bun run build.ts",
+    "test": "bun test"
+  }
+}

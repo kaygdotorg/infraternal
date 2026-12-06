@@ -208,6 +208,7 @@ async fn main() {
             say(match event {
                 Event::RelayUp { relay } => json!({"event": "relay_up", "relay": relay}),
                 Event::RelayDown { relay } => json!({"event": "relay_down", "relay": relay}),
+                Event::CarriersChanged => continue,
                 Event::Active { relay, .. } => json!({"event": "active", "relay": relay}),
             });
         }

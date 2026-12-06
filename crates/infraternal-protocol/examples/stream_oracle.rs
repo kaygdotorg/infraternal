@@ -179,6 +179,8 @@ fn fields(frame: &Frame<'_>) -> Value {
         Frame::Event { sub_id, event_json } => {
             json!({ "type": "Event", "subId": sub_id, "eventJson": event_json })
         }
+        // The browser never receives this private control frame. Keep its tokens out of the JSON.
+        Frame::MeshRelayWake(_) => json!({ "type": "MeshRelayWake" }),
     }
 }
 

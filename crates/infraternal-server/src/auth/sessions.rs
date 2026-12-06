@@ -56,6 +56,7 @@
 //! until its callers move.
 use super::{Auth, Error, Result, Row, SESSION, Serialize, hash};
 use infraternal_db::rusqlite::{OptionalExtension, Transaction, params};
+use std::sync::Arc;
 
 /// The columns a `Session` is built from, shared by the read and the slide so
 /// both return exactly the same row. A macro, so `concat!` can splice it into
@@ -544,14 +545,24 @@ impl Auth {
     /// cookie is selected (an ambiguous ordering) is the account the one that all live presented
     /// bearers share; bearers of more than one account then refuse the logout with nothing deleted.
     /// A browser may hold another account's cookie, and logging out here must never end that session.
-    pub async fn logout_presented(&self, selected: Option<&str>, tokens: &[&str]) -> Result<()> {
+    /// Return the extension profiles those committed revocations removed.
+    pub async fn logout_presented(
+        &self,
+        selected: Option<&str>,
+        tokens: &[&str],
+    ) -> Result<Vec<String>> {
         let Some(account) = self.logout_account(selected, tokens).await? else {
-            return Ok(());
+            return Ok(Vec::new());
         };
+        let extension_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
         for token in tokens {
-            self.revoke_session(token, Some(&account)).await?;
+            self.revoke_session(token, Some(&account), Some(extension_ids.clone()))
+                .await?;
         }
-        Ok(())
+        let mut extension_ids = extension_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(std::mem::take(&mut *extension_ids))
     }
 
     /// The account a logout acts for, or `None` when its selected bearer is already gone; see
@@ -590,14 +601,21 @@ impl Auth {
 
     /// Revoke the current session immediately.
     pub async fn logout(&self, token: &str) -> Result<()> {
-        self.revoke_session(token, None).await
+        self.revoke_session(token, None, None).await
     }
 
     /// Delete one session by bearer, only within `account` when given, and publish the revocation.
-    async fn revoke_session(&self, token: &str, account: Option<&str>) -> Result<()> {
+    /// Report profile IDs only after the same session deletion commits.
+    async fn revoke_session(
+        &self,
+        token: &str,
+        account: Option<&str>,
+        extension_ids: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    ) -> Result<()> {
         let session_hash = hash(token);
         let account = account.map(str::to_owned);
         let revocations = self.revocations.clone();
+        let extension_profiles = self.extension_profiles.clone();
         // Pool waiters remain cancellable. Only work that already owns a connection
         // is detached, so the pool also bounds unfinished logout tasks.
         let mut connection = self.pool.acquire().await?;
@@ -617,6 +635,10 @@ impl Auth {
             .fetch_all(&mut *connection)
             .await?;
             if let Some(user) = users.pop() {
+                let revoked = extension_profiles.revoke_session(&session_hash);
+                if let Some(extension_ids) = extension_ids {
+                    extension_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(revoked);
+                }
                 revocations.publish(&user, Some(session_hash));
             }
             Ok(())
@@ -722,9 +744,19 @@ impl Auth {
         now: i64,
         hold: impl Send + 'static,
     ) -> impl std::future::Future<Output = Result<i64>> + Send + 'static {
+        self.live_expiry_for_hash(hash(token), user, now, hold)
+    }
+
+    /// Check the originating web session without storing its bearer with a browser profile.
+    pub(super) fn live_expiry_for_hash(
+        &self,
+        token_hash: String,
+        user: &str,
+        now: i64,
+        hold: impl Send + 'static,
+    ) -> impl std::future::Future<Output = Result<i64>> + Send + 'static {
         let pool = self.pool.clone();
         let db = self.db.clone();
-        let token_hash = hash(token);
         let user = user.to_owned();
         #[cfg(test)]
         let reads = self.authority_reads.clone();

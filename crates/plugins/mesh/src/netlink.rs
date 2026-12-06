@@ -382,6 +382,12 @@ impl AsFd for Socket {
 }
 
 impl Socket {
+    /// Give a configured notification socket to the async reader without its request buffers.
+    #[cfg(feature = "relay")]
+    pub(crate) fn into_fd(self) -> OwnedFd {
+        self.fd
+    }
+
     /// Opens and binds a raw netlink socket for `protocol` (for example route
     /// or generic netlink) in the calling thread's network namespace.
     ///

@@ -58,6 +58,15 @@ pub fn token_seed() -> u64 {
             since.as_secs().rotate_left(32) ^ u64::from(since.subsec_nanos())
         })
 }
+
+/// An unpredictable token for a check whose answer can switch an established path.
+#[must_use]
+pub fn challenge() -> Option<u64> {
+    let bytes = ring::rand::generate(&ring::rand::SystemRandom::new())
+        .ok()?
+        .expose();
+    Some(u64::from_be_bytes(bytes))
+}
 /// Length of every probe: kind, three zero bytes, a big-endian 64-bit token.
 pub const PROBE_LEN: usize = 12;
 /// Length of a `WireGuard` keepalive: a data packet with an empty payload, a 16-byte header

@@ -82,6 +82,7 @@ url.workspace = true
 uuid.workspace = true
 webauthn-rs.workspace = true
 openssl.workspace = true
+infraternal-sig.workspace = true
 infraternal-agent = { path = "../infraternal-agent", version = "0.1.0", default-features = false }
 quinn = { workspace = true, optional = true }
 # `/remote/agent` owns its WebSocket so it can cap reads before the host proof

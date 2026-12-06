@@ -253,28 +253,39 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
     hasRemoteHosts: () => sessions.hosts().some((entry) => entry.id !== "embedded"),
     onHostsChange: (listener) => sessions.onChange(listener),
   });
-  const subscribeInbox = (topic: "auth.device-waiting" | "remote.access-reports") => (changed: () => void) =>
-    connection.subscribe({ topic }, (event) => { if (event.type === "inbox.changed") changed(); });
-  // What a revoked person left behind (D398): the owner's Inbox reports. Loaded when the browser is idle; the server
-  // answers anyone but the owner with a refusal, which ends the asking.
-  let accessLeft: import("./access-left.on-demand").AccessReportInbox | undefined;
-  let accessLeftDisposed = false;
+  // The server acknowledges after installing each authorized watch, including on reconnect.
+  // On return to the tab, resubscribe to cover changes the hidden viewer did not receive.
+  const inboxSources = new Set<() => void>();
+  let inboxDisposed = false;
+  /** Turn one payload-free subscription into visible reads. */
+  const bindInbox = (topic: string, source: { refresh(): Promise<void>; dispose(): void }): void => {
+    const subscription = connection.subscribe({ topic }, () => {
+      if (document.visibilityState === "visible") void source.refresh();
+    });
+    const onVisibility = (): void => {
+      if (document.visibilityState === "visible") subscription.resync();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    inboxSources.add(() => {
+      subscription();
+      document.removeEventListener("visibilitychange", onVisibility);
+      source.dispose();
+    });
+  };
   whenIdle(() => {
     void onDemand(() => import("./access-left.on-demand")).then((module) => {
-      if (!accessLeftDisposed) accessLeft = module.createAccessReportInbox(core, module.serverAccessReports(), subscribeInbox("remote.access-reports"));
+      if (!inboxDisposed) bindInbox("remote.access-reports", module.createAccessReportInbox(core, module.serverAccessReports()));
     }).catch(() => undefined);
-  }, 1000);
-  const disposeAccessLeft = (): void => { accessLeftDisposed = true; accessLeft?.dispose(); };
-  // Phones and tablets waiting to be approved (#580), as Inbox lines. Like the reports above, the server refuses anyone
-  // who may not approve them, which ends the asking.
-  let waiting: import("./devices-waiting.on-demand").DevicesWaitingInbox | undefined;
-  let waitingDisposed = false;
-  whenIdle(() => {
     void onDemand(() => import("./devices-waiting.on-demand")).then((module) => {
-      if (!waitingDisposed) waiting = module.createDevicesWaitingInbox(core, module.serverDevicesWaiting(), undefined, subscribeInbox("auth.device-waiting"));
+      if (!inboxDisposed) bindInbox("auth.device-waiting", module.createDevicesWaitingInbox(core, module.serverDevicesWaiting()));
     }).catch(() => undefined);
   }, 1000);
-  const disposeWaiting = (): void => { waitingDisposed = true; waiting?.dispose(); };
+  /** Release both Inbox subscriptions when the product canvas goes away. */
+  const disposeInbox = (): void => {
+    inboxDisposed = true;
+    for (const dispose of inboxSources) dispose();
+    inboxSources.clear();
+  };
   let welcomedOnce = false;
   const offAuthorityWelcome = connection.onWelcome(() => {
     // A restart can lock the CA while this page retains its old unlocked state.
@@ -300,7 +311,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
   /** Ends the takeover toast and its listeners (both teardown paths). */
   const disposeTakeover = (): void => { offTakeoverWelcome(); document.removeEventListener("visibilitychange", onTakeoverVisibility); takeover.dispose(); };
   if (options.isCurrent?.() === false) {
-    disposed = true; disposeTakeover(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose(); store.dispose?.(); offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose(); disposeAccessLeft(); disposeWaiting(); addHost.dispose(); inventory.dispose(); sessions.dispose(); pool.dispose(); connection.dispose();
+    disposed = true; disposeTakeover(); offPending?.(); pendingWatch.dispose(); pendingNotice.dispose(); store.dispose?.(); offRoundTrip(); offSessionInventory(); offAuthorityWelcome(); authority.dispose(); disposeInbox(); addHost.dispose(); inventory.dispose(); sessions.dispose(); pool.dispose(); connection.dispose();
     throw Error("The signed-in screen changed while layout was loading.");
   }
   // Positions the person pinned in the Mesh graph come back from the canvas document (D180).
@@ -532,8 +543,7 @@ export async function mountProductCanvas(core: CoreScreen, options: ProductCanva
       offSessionInventory();
       offAuthorityWelcome();
       authority.dispose();
-      disposeAccessLeft();
-      disposeWaiting();
+      disposeInbox();
       startupHints.dispose();
       offMeshView();
       offRoutes(); offUpdates();
