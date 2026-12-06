@@ -35,8 +35,6 @@ use aes_gcm::{
 use aws_lc_rs::agreement;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use hkdf::Hkdf;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-use ring::{agreement, rand::SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
@@ -330,9 +328,9 @@ impl Seal {
     }
 }
 
-/// An owned agreement key consumed by the QR unlock exchange.
+/// A one-time P-256 key from the browser backend, consumed by the QR unlock exchange.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-type EphemeralKey = agreement::EphemeralPrivateKey;
+type EphemeralKey = crate::browser_crypto::P256Key;
 
 /// An owned agreement key created from native OS entropy.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -341,8 +339,7 @@ type EphemeralKey = agreement::PrivateKey;
 /// Draw a fresh one-time P-256 key from Web Crypto.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn fresh_private_key() -> Result<EphemeralKey, UnlockError> {
-    agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &SystemRandom::new())
-        .map_err(|_| UnlockError::CryptoFailed)
+    crate::browser_crypto::P256Key::generate().ok_or(UnlockError::CryptoFailed)
 }
 
 /// Draw the scalar from the OS. Imports can reject the rare out-of-range
@@ -368,20 +365,30 @@ fn agree_once<T>(
     rejected: UnlockError,
     derive: impl FnOnce(&[u8]) -> Result<T, UnlockError>,
 ) -> Result<T, UnlockError> {
-    let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, peer);
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
-        agreement::agree_ephemeral(private, &peer, derive).map_err(|_| rejected)?
+        let shared = private.agree(peer).ok_or(rejected)?;
+        derive(shared.as_ref())
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
+        let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, peer);
         let result = agreement::agree(&private, peer, rejected, derive);
         drop(private);
         result
     }
 }
 
-/// A fresh one-time P-256 key pair and its uncompressed public point.
+/// A fresh one-time P-256 key pair and its uncompressed public point, from the browser backend.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn one_time_key() -> Result<(EphemeralKey, [u8; P256_PUBLIC_KEY_BYTES]), UnlockError> {
+    let private = fresh_private_key()?;
+    let public = private.public_key();
+    Ok((private, public))
+}
+
+/// A fresh one-time P-256 key pair and its uncompressed public point, from AWS-LC.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn one_time_key() -> Result<(EphemeralKey, [u8; P256_PUBLIC_KEY_BYTES]), UnlockError> {
     let private = fresh_private_key()?;
     let public = private

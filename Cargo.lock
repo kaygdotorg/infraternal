@@ -1390,6 +1390,7 @@ dependencies = [
  "digest 0.11.3",
  "ff",
  "group",
+ "hkdf",
  "hybrid-array",
  "pem-rfc7468",
  "pkcs8",
@@ -2727,6 +2728,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "hkdf",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2737,7 +2739,7 @@ dependencies = [
  "memchr",
  "nix 0.32.0",
  "openssl",
- "ring",
+ "p256",
  "rustls",
  "serde",
  "serde_cbor_2",
@@ -2809,9 +2811,7 @@ dependencies = [
 name = "infraternal-secrets-wasm"
 version = "0.1.0"
 dependencies = [
- "getrandom 0.4.3",
  "infraternal-plugin-secrets",
- "ring",
  "serde",
  "serde_json",
  "wasm-bindgen",

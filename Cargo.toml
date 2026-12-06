@@ -95,8 +95,13 @@ quinn = { version = "0.11.12", default-features = false, features = ["runtime-to
 rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 aws-lc-rs = "1.19.0"
 getrandom = "0.4"
-# The browser Secrets build targets wasm32-unknown-unknown, which AWS-LC does not support.
-ring = { version = "0.17.14", default-features = false }
+# The browser Secrets build targets wasm32-unknown-unknown, which AWS-LC does not
+# support, so it uses RustCrypto HMAC and P-256 there (#755, D434). The
+# precomputed base-point table (built once on first use; it needs `std`) brings
+# key generation in WebAssembly from 650 to 175 µs, level with the old backend,
+# for 353 bytes of brotli download (#755 J1861 measurement).
+hmac = "0.13"
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "precomputed-tables", "std"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 hkdf = "0.13"
 serde_cbor_2 = "0.13"
