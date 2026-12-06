@@ -132,11 +132,12 @@ distribution alongside this AGPL-3.0-only application when each font keeps its
 own terms and attribution. This notice does not relicense those assets as AGPL.
 Attribution and complete licence texts ship with the production build.
 
-- `gotatun` (Rust crate, built into the infraternal agent's mesh engine on Linux):
+- `gotatun` (Rust crate, built into the infraternal agent's mesh engine on Linux and into the
+  browser mesh peer's WebAssembly module):
   - Licence: MPL-2.0. infraternal builds it, unchanged, from our fork. Under MPL-2.0
     §3.2, its Source Code Form is available from
     <https://github.com/kaygdotorg/gotatun> at commit
-    `7eaa24f385f5f179947262ad839f2df53db85d49`, the commit pinned in the
+    `e9fc584a298fc283f25847f80a38c9122abc9662`, the commit pinned in the
     workspace `Cargo.toml`. The licence text is the file `LICENSE`
     there, and at <https://www.mozilla.org/MPL/2.0/>.
   - Code contributed before 5 March 2026 is also under the BSD 3-Clause licence

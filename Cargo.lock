@@ -1413,7 +1413,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1811,7 +1811,7 @@ dependencies = [
 [[package]]
 name = "gotatun"
 version = "0.11.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49#7eaa24f385f5f179947262ad839f2df53db85d49"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=e9fc584a298fc283f25847f80a38c9122abc9662#e9fc584a298fc283f25847f80a38c9122abc9662"
 dependencies = [
  "base64 0.22.1",
  "bitfield-struct",
@@ -1822,9 +1822,9 @@ dependencies = [
  "eyre",
  "foldhash",
  "futures",
- "gotatun-crypto 0.1.0 (git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49)",
+ "gotatun-crypto 0.1.0 (git+https://github.com/kaygdotorg/gotatun?rev=e9fc584a298fc283f25847f80a38c9122abc9662)",
  "gotatun-noise",
- "gotatun-packet 0.1.0 (git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49)",
+ "gotatun-packet 0.1.0 (git+https://github.com/kaygdotorg/gotatun?rev=e9fc584a298fc283f25847f80a38c9122abc9662)",
  "ip_network",
  "ip_network_table",
  "ipnetwork",
@@ -1848,15 +1848,6 @@ dependencies = [
 [[package]]
 name = "gotatun-crypto"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49#7eaa24f385f5f179947262ad839f2df53db85d49"
-dependencies = [
- "ring",
- "x25519-dalek 3.0.0",
-]
-
-[[package]]
-name = "gotatun-crypto"
-version = "0.1.0"
 source = "git+https://github.com/kaygdotorg/gotatun?rev=cfb799f3609bbe9611ce0c692b4eb653d2ca5652#cfb799f3609bbe9611ce0c692b4eb653d2ca5652"
 dependencies = [
  "ring",
@@ -1864,17 +1855,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "gotatun-crypto"
+version = "0.1.0"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=e9fc584a298fc283f25847f80a38c9122abc9662#e9fc584a298fc283f25847f80a38c9122abc9662"
+dependencies = [
+ "chacha20poly1305",
+ "ring",
+ "x25519-dalek 3.0.0",
+]
+
+[[package]]
 name = "gotatun-noise"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49#7eaa24f385f5f179947262ad839f2df53db85d49"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=e9fc584a298fc283f25847f80a38c9122abc9662#e9fc584a298fc283f25847f80a38c9122abc9662"
 dependencies = [
  "aead",
  "blake2",
  "bytes",
  "chacha20poly1305",
  "constant_time_eq",
- "gotatun-crypto 0.1.0 (git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49)",
- "gotatun-packet 0.1.0 (git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49)",
+ "gotatun-crypto 0.1.0 (git+https://github.com/kaygdotorg/gotatun?rev=e9fc584a298fc283f25847f80a38c9122abc9662)",
+ "gotatun-packet 0.1.0 (git+https://github.com/kaygdotorg/gotatun?rev=e9fc584a298fc283f25847f80a38c9122abc9662)",
  "hmac",
  "nix 0.31.4",
  "parking_lot",
@@ -1889,7 +1890,7 @@ dependencies = [
 [[package]]
 name = "gotatun-packet"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49#7eaa24f385f5f179947262ad839f2df53db85d49"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=cfb799f3609bbe9611ce0c692b4eb653d2ca5652#cfb799f3609bbe9611ce0c692b4eb653d2ca5652"
 dependencies = [
  "bitfield-struct",
  "bytes",
@@ -1903,7 +1904,7 @@ dependencies = [
 [[package]]
 name = "gotatun-packet"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=cfb799f3609bbe9611ce0c692b4eb653d2ca5652#cfb799f3609bbe9611ce0c692b4eb653d2ca5652"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=e9fc584a298fc283f25847f80a38c9122abc9662#e9fc584a298fc283f25847f80a38c9122abc9662"
 dependencies = [
  "bitfield-struct",
  "bytes",
@@ -3649,7 +3650,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4231,7 +4232,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4599,7 +4600,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5411,7 +5412,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6352,7 +6353,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
