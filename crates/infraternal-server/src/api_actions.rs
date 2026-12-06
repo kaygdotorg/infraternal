@@ -128,6 +128,8 @@ const KEY_CALLS_PER_WINDOW: u16 = 30;
 /// Calls per minute shared by every bearer that names no stored key. These are refused from
 /// a read, never take the writer and write no audit row; the bucket only bounds that read load.
 const UNKNOWN_CALLS_PER_WINDOW: u16 = 60;
+/// How long a key hash may identify a private action bucket after its database row is gone.
+const RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
 
 /// Fixed one-minute window. A backward clock jump cannot give a key extra attempts.
 #[derive(Debug, Default)]
@@ -139,11 +141,11 @@ struct RateLimit {
 }
 
 impl RateLimit {
+    /// Allow a call while this fixed window has capacity.
     fn admit(&mut self, now: i64, max_calls: u16) -> bool {
-        const WINDOW_SECONDS: i64 = 60;
         if self.used == 0 {
             self.start = now;
-        } else if now >= self.start.saturating_add(WINDOW_SECONDS) {
+        } else if now >= self.start.saturating_add(RATE_LIMIT_WINDOW_SECONDS) {
             self.start = now;
             self.used = 0;
             self.denial_audited = false;
@@ -161,8 +163,9 @@ impl RateLimit {
         !std::mem::replace(&mut self.denial_audited, true)
     }
 
+    /// Return whether this bucket has passed its one-minute window.
     fn stale(&self, now: i64) -> bool {
-        self.used == 0 || now >= self.start.saturating_add(60)
+        self.used == 0 || now >= self.start.saturating_add(RATE_LIMIT_WINDOW_SECONDS)
     }
 }
 
@@ -219,11 +222,42 @@ fn review_fields(input: &mut Value) -> Result<(bool, Option<String>, String), St
     Ok((dry_run, token, binding))
 }
 
+/// Per-process action limits. Key buckets use only bearer hashes, never bearer text.
 #[derive(Default)]
 struct Limits {
-    /// Only stored keys get an entry, so random bearers cannot fill or evict this map.
+    /// Stored keys and recently ended keys keep their own bucket for the current window.
     keys: HashMap<String, RateLimit>,
     unknown: RateLimit,
+}
+
+impl Limits {
+    /// Drop stale hashes when another request arrives, without an idle timer or wakeup.
+    fn prune_stale_keys(&mut self, now: i64) {
+        self.keys.retain(|_, limit| !limit.stale(now));
+    }
+
+    /// Charge a key found in storage, keeping the map bounded to 4096 active windows.
+    fn admit_stored_key(&mut self, key_hash: &str, now: i64) -> bool {
+        self.prune_stale_keys(now);
+        if self.keys.len() >= 4096 && !self.keys.contains_key(key_hash) {
+            return false;
+        }
+        self.keys
+            .entry(key_hash.to_owned())
+            .or_default()
+            .admit(now, KEY_CALLS_PER_WINDOW)
+    }
+
+    /// Charge a missing key to its recent private bucket, or to the shared unknown bucket.
+    /// The private hash expires with its one-minute window after the database row is removed.
+    fn admit_missing_key(&mut self, key_hash: &str, now: i64) -> bool {
+        self.prune_stale_keys(now);
+        if let Some(limit) = self.keys.get_mut(key_hash) {
+            limit.admit(now, KEY_CALLS_PER_WINDOW)
+        } else {
+            self.unknown.admit(now, UNKNOWN_CALLS_PER_WINDOW)
+        }
+    }
 }
 
 /// Safe identity for audit rows. The bearer value is never retained in the request state.
@@ -353,12 +387,7 @@ impl ActionGuard {
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let Some((person_id, dead, expires_at)) = row else {
-            let admitted = self
-                .limits
-                .lock()
-                .await
-                .unknown
-                .admit(now, UNKNOWN_CALLS_PER_WINDOW);
+            let admitted = self.limits.lock().await.admit_missing_key(&key_id, now);
             return Err(if admitted {
                 StatusCode::FORBIDDEN
             } else {
@@ -506,20 +535,9 @@ impl ActionGuard {
         Ok(())
     }
 
+    /// Charge a stored key hash against its private action window.
     async fn admit(&self, key_id: &str, now: i64) -> bool {
-        let mut limits = self.limits.lock().await;
-        // Entries exist only for stored keys; the cap is a backstop, not a working limit.
-        if limits.keys.len() >= 4096 {
-            limits.keys.retain(|_, limit| !limit.stale(now));
-        }
-        if limits.keys.len() >= 4096 && !limits.keys.contains_key(key_id) {
-            return false;
-        }
-        limits
-            .keys
-            .entry(key_id.to_owned())
-            .or_default()
-            .admit(now, KEY_CALLS_PER_WINDOW)
+        self.limits.lock().await.admit_stored_key(key_id, now)
     }
 
     /// Write one `denied` row for a stored key in the current window. The first expiry or
@@ -1339,6 +1357,7 @@ async fn forget_host(
 #[cfg(test)]
 mod tests {
     use super::{KEY_CALLS_PER_WINDOW, RateLimit, bearer_only, bearer_token};
+    use super::{Limits, UNKNOWN_CALLS_PER_WINDOW};
     use axum::http::{HeaderMap, HeaderValue, header};
 
     /// The shared catalogue exposes Forget only with hosts:write and a required review.
@@ -1652,5 +1671,27 @@ mod tests {
             limit.first_denial(),
             "a new window may audit one denial again"
         );
+    }
+
+    /// An ended key keeps its hash-only bucket for the current window, then joins the unknown pool.
+    #[test]
+    fn ended_key_bucket_expires_and_unknown_bearers_still_share_a_limit() {
+        let mut limits = Limits::default();
+        let ended_hash = "hash-of-ended-key";
+
+        assert!(limits.admit_stored_key(ended_hash, 100));
+        for _ in 1..KEY_CALLS_PER_WINDOW {
+            assert!(limits.admit_missing_key(ended_hash, 100));
+        }
+        assert!(!limits.admit_missing_key(ended_hash, 100));
+
+        assert!(limits.admit_missing_key("unknown-one", 100));
+        assert!(limits.admit_missing_key("unknown-two", 100));
+        assert!(limits.admit_missing_key(ended_hash, 160));
+        assert!(!limits.keys.contains_key(ended_hash));
+        for _ in 1..UNKNOWN_CALLS_PER_WINDOW {
+            assert!(limits.admit_missing_key("another-unknown", 160));
+        }
+        assert!(!limits.admit_missing_key("last-unknown", 160));
     }
 }
