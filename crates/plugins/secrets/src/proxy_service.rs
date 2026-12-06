@@ -25,16 +25,30 @@
 //! atomically, as an append-only log does when it rewrites the last partial block.
 //!
 //! What a power loss can leave behind. Rows that were written but not yet
-//! acknowledged may reach the disk in any subset of sectors. Three outcomes exist:
-//! the row is complete (the outcome is unknown, as for an interrupted append); the
-//! row is a prefix followed by zeros, so it has no newline; or a sector inside it is
-//! zero while later sectors are present. Every reader and the writer treat the first
-//! zero byte as the end of data, so the last two outcomes are never parsed: bytes
-//! after the zero are ignored, and a prefix with no newline is dropped. The writer
-//! zeroes both when it reopens the file. A row cut at the first zero cannot be taken
-//! for a valid one, because a whole row needs its closing newline and its JSON to
-//! parse. A zero or damaged byte inside the committed part makes the listing fail
-//! with an error rather than show a changed row.
+//! acknowledged may reach the disk in any subset of sectors, so the file can hold a
+//! row cut short, a hole of zeros, and complete or partial rows after the hole.
+//!
+//! How the writer recovers when it opens the file. It reads the zero padding from the
+//! end of the file backwards and then at most one `AUDIT_CHUNK_LEN` of data before it
+//! (an unsynced group cannot leave more). The committed rows end at the last newline
+//! before the first zero byte in that window. Every byte after it is leftover and is
+//! zeroed, so a new row never joins it. Zeroing is always safe when the leftover holds
+//! no whole row that parses, because only unacknowledged rows are cut or scattered:
+//! a row is acknowledged only after its sync, and a sync covers all earlier bytes.
+//!
+//! When the leftover does hold a whole row that parses, the file is not a plain crash
+//! leftover but possibly damage by the disk or file system that moved an acknowledged
+//! row. The writer then never erases it. It renames the file to
+//! `<name>.damaged-<UTC time>`, starts a new file, and writes a first row with result
+//! `log_set_aside` whose key name is the kept file. The listing therefore shows that
+//! an earlier log was set aside. A write after open that meets such a file fails with
+//! an error until the next open.
+//!
+//! How readers behave. A reader takes the window of the last 256 KiB of data and cuts
+//! it at the first zero byte inside that window. It does not look beyond the window
+//! for an earlier zero, so behind a hole it can show unacknowledged rows that the next
+//! open will clear. A damaged complete line before the zero makes the listing fail
+//! with an error. It is never shown as a row, and a prefix with no newline is dropped.
 
 use crate::{
     proxy_http::{Client, HttpsEndpoint, Outcome, PreparedConnection},
@@ -99,6 +113,9 @@ pub enum UseResult {
     HostAllowedOnce,
     /// The host or global key policy refused this use.
     HostDenied,
+    /// Recovery found a damaged log, kept it under another name and started this one.
+    /// The row's key name is the kept file's name.
+    LogSetAside,
     /// Durable intent before changing the key's global mode.
     KeyModeChangeStarted(HostMode),
     /// The local operator changed the key's global host mode.
@@ -156,6 +173,14 @@ struct Audit {
 /// Rows are written over zeroed, already allocated blocks. A sync of such a
 /// block needs no file-size or block-map change, so ext4 skips the journal commit.
 const AUDIT_CHUNK_LEN: usize = 1024 * 1024;
+
+/// Where recovery found the end of the committed rows.
+enum Tail {
+    /// New rows go at this offset. Anything after it has been cleared.
+    At(u64),
+    /// Bytes after a hole hold a whole row. Keep the file as it is.
+    Damaged,
+}
 
 /// The open audit file and the offset of its first unused byte.
 ///
@@ -284,25 +309,67 @@ impl Drop for AuditSync {
 impl Audit {
     /// Open a new or previous log in the operator's private state directory.
     fn open(path: PathBuf) -> io::Result<Self> {
-        let file = Self::open_file(&path, true)?;
+        let mut file = Self::open_file(&path, true)?;
         let directory = path
             .parent()
             .ok_or_else(|| io::Error::other("missing audit directory"))?;
         File::open(directory)?.sync_all()?;
-        let disk = file.try_clone()?;
-        let tail;
-        {
+        let mut set_aside = None;
+        let tail = {
             let _guard = Self::lock_disk(&file, FlockArg::LockExclusive)?;
             // A process may have died before it could finish its last row.
             // Keep the complete prefix. Recovery never retries an upstream action.
-            tail = Self::find_tail(&file)?;
-        }
+            match Self::find_tail(&file)? {
+                Tail::At(tail) => tail,
+                Tail::Damaged => {
+                    // Never erase what may be an acknowledged row: keep the file and start a new one.
+                    set_aside = Some(Self::set_aside(&path)?);
+                    file = Self::open_file(&path, true)?;
+                    0
+                }
+            }
+        };
+        File::open(directory)?.sync_all()?;
         file.sync_data()?;
-        Ok(Self {
+        let disk = file.try_clone()?;
+        let audit = Self {
             path,
             file: Mutex::new(AuditFile { file, tail }),
             sync: AuditSync::start(move || disk.sync_data())?,
-        })
+        };
+        if let Some(name) = set_aside {
+            // The first row of the new file names the old one, so the listing shows it.
+            audit.record_admitted(&AuditRow {
+                request: crate::os_random::array().map_err(|_| io::Error::other("random source unavailable"))?,
+                uid: 0,
+                account_name: String::new(),
+                node_name: String::new(),
+                node: 0,
+                key_name: name,
+                host: None,
+                time: now().map_err(|_| io::Error::other("clock unavailable"))?,
+                result: UseResult::LogSetAside,
+            })?;
+        }
+        Ok(audit)
+    }
+
+    /// Rename a damaged log to `<name>.damaged-<UTC time>` and return the new file name.
+    fn set_aside(path: &std::path::Path) -> io::Result<String> {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("audit file name is not text"))?;
+        let stamp = utc_stamp(now().map_err(|_| io::Error::other("clock unavailable"))?);
+        let mut target = format!("{name}.damaged-{stamp}");
+        for attempt in 1..100 {
+            if !path.with_file_name(&target).exists() {
+                break;
+            }
+            target = format!("{name}.damaged-{stamp}-{attempt}");
+        }
+        std::fs::rename(path, path.with_file_name(&target))?;
+        Ok(target)
     }
 
     /// Check the opened file before using it. A read never creates or repairs the log.
@@ -375,7 +442,11 @@ impl Audit {
         }
         // Another process may have appended, or a torn row may sit at the end.
         if !Self::tail_is_current(&writer.file, writer.tail)? {
-            writer.tail = Self::find_tail(&writer.file)?;
+            writer.tail = match Self::find_tail(&writer.file)? {
+                Tail::At(tail) => tail,
+                // Only the next open sets the file aside. Until then, refuse to write.
+                Tail::Damaged => return Err(io::Error::other("proxy audit log is damaged")),
+            };
         }
         let end = writer.tail + data.len() as u64;
         if end > writer.file.metadata()?.len() {
@@ -430,49 +501,65 @@ impl Audit {
         Flock::lock(file.try_clone()?, mode).map_err(|(_, error)| io::Error::from(error))
     }
 
-    /// Find the end of committed rows and zero any interrupted row after it.
+    /// Find the end of committed rows and clear any interrupted write after it.
     ///
-    /// Call it while holding the cross-process writer lock. The scan reads the
-    /// file from the start, so it runs at open and after a torn tail, never per row.
-    fn find_tail(file: &File) -> io::Result<u64> {
+    /// Call it while holding the cross-process writer lock. It reads the zero padding
+    /// backwards from the end of the file, then the last `AUDIT_CHUNK_LEN` bytes of
+    /// data before it. That is the most an unsynced group of rows can leave behind, so
+    /// the cost does not grow with the age of the log.
+    ///
+    /// The committed rows end at the last newline before the first zero byte. Every
+    /// byte after that, up to the last data byte, is leftover and is zeroed so a later
+    /// row cannot join it. If the leftover holds a whole row that parses, it may be an
+    /// acknowledged row that a damaged disk or file system moved: it is not zeroed and
+    /// the caller sets the file aside.
+    fn find_tail(file: &File) -> io::Result<Tail> {
         use std::os::unix::fs::FileExt as _;
-        let mut block = zeroize::Zeroizing::new(vec![0_u8; 1024 * 1024]);
-        let mut offset = 0;
-        let end = loop {
-            let count = file.read_at(&mut block, offset)?;
-            if count == 0 {
-                break offset;
-            }
-            if let Some(zero) = block[..count].iter().position(|byte| *byte == 0) {
-                break offset + zero as u64;
-            }
-            offset += count as u64;
-        };
+        let end = Self::data_end(file)?;
         if end == 0 {
-            return Ok(0);
+            return Ok(Tail::At(0));
         }
-        let mut last = [0];
-        file.read_exact_at(&mut last, end - 1)?;
-        let complete = if last[0] == b'\n' {
-            end
-        } else {
-            // A row was cut short. Keep the complete prefix.
-            let start = end.saturating_sub(4096);
-            let mut tail = zeroize::Zeroizing::new(vec![0_u8; Self::span(start, end)?]);
-            file.read_exact_at(&mut tail, start)?;
-            match tail.iter().rposition(|byte| *byte == b'\n') {
-                Some(index) => start + index as u64 + 1,
-                None if start == 0 => 0,
-                None => return Err(io::ErrorKind::InvalidData.into()),
-            }
+        let start = end.saturating_sub(AUDIT_CHUNK_LEN as u64);
+        let mut window = zeroize::Zeroizing::new(vec![0_u8; Self::span(start, end)?]);
+        file.read_exact_at(&mut window, start)?;
+        let before_zero = window
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(window.len());
+        let complete = match window[..before_zero]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+        {
+            Some(index) => start + index as u64 + 1,
+            None if start == 0 => 0,
+            // A row longer than the window cannot be told apart from damage.
+            None => return Err(io::ErrorKind::InvalidData.into()),
         };
-        if complete < end {
-            // Clear every byte after the cut, also data that sits beyond a zero hole,
-            // so later rows never join leftovers of an interrupted write.
-            let last = Self::data_end(file)?;
-            file.write_all_at(&vec![0_u8; Self::span(complete, last)?], complete)?;
+        if complete == end {
+            return Ok(Tail::At(end));
         }
-        Ok(complete)
+        let leftover = &window[Self::span(start, complete)?..];
+        if Self::holds_whole_row(leftover) {
+            return Ok(Tail::Damaged);
+        }
+        file.write_all_at(&vec![0_u8; leftover.len()], complete)?;
+        Ok(Tail::At(complete))
+    }
+
+    /// Say whether bytes after a hole contain a newline-ended row that parses as one.
+    ///
+    /// A row has no zero byte, so a line is cut at its last zero: what follows is the
+    /// only part that could be a whole row.
+    fn holds_whole_row(leftover: &[u8]) -> bool {
+        let Some(last_newline) = leftover.iter().rposition(|byte| *byte == b'\n') else {
+            return false;
+        };
+        leftover[..last_newline]
+            .split(|byte| *byte == b'\n')
+            .any(|line| {
+                let row = line.rsplit(|byte| *byte == 0).next().unwrap_or_default();
+                serde_json::from_slice::<AuditRow>(row).is_ok()
+            })
     }
 
     /// Return the end of committed data by skipping the zero padding from the file end.
@@ -977,6 +1064,33 @@ pub(crate) fn read_audit(path: &std::path::Path) -> io::Result<Vec<AuditRow>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         result => result,
     }
+}
+
+/// Format Unix seconds as `YYYYMMDDTHHMMSSZ` (UTC) for a file name.
+fn utc_stamp(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let rest = seconds.rem_euclid(86_400);
+    // Days since 1970-01-01 to a calendar date, by the standard civil-date method.
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }
 
 /// Convert the local clock to Unix seconds for credential expiry and audit records.

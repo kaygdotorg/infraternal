@@ -1644,3 +1644,148 @@ fn audit_rows_survive_growth_of_the_padding() {
     assert_eq!(rows[8999].request[..4], 8999_u32.to_be_bytes());
     assert_eq!(audit.recent().unwrap().len(), 100);
 }
+
+/// Write bytes at an exact offset, as a disk that persisted only some sectors would.
+#[cfg(target_os = "linux")]
+fn write_audit_bytes_at(path: &std::path::Path, offset: u64, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt as _;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap();
+    file.write_all_at(bytes, offset).unwrap();
+}
+
+/// A row with text of the given length, so a test can make it longer than leftovers.
+#[cfg(target_os = "linux")]
+fn long_row(id: u8, text: usize) -> AuditRow {
+    let mut row = crash_row(id, UseResult::Started);
+    row.account_name = "y".repeat(text);
+    row
+}
+
+/// A hole that starts right after a newline leaves the later sectors of an unacknowledged
+/// row behind. A longer new row must not run into them (J1953 finding 1).
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_reopen_clears_leftovers_after_a_hole_at_a_row_boundary() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    {
+        let audit = Audit::open(path.clone()).unwrap();
+        audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    }
+    let end = Audit::data_end(&File::open(&path).unwrap()).unwrap();
+    // 64 zero bytes, then the tail of a row that never parsed as a whole.
+    let fragment = b"\"account_name\":\"fixture\",\"node\":1}\n";
+    write_audit_bytes_at(&path, end + 64, fragment);
+    let audit = Audit::open(path.clone()).unwrap();
+    let longer = long_row(4, 400);
+    audit.record(&longer).unwrap();
+    let rows = read_all_audit_rows(&path);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].request, [4; 16]);
+    assert!(audit_data(&path).iter().all(|byte| *byte != 0));
+    assert_eq!(audit.recent().unwrap().len(), 2);
+}
+
+/// The same hole at offset 0, with leftovers longer than the new row.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_reopen_clears_leftovers_after_a_hole_at_offset_zero() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let mut leftover = b"\"account_name\":\"".to_vec();
+    leftover.extend(std::iter::repeat_n(b'z', 600));
+    leftover.extend_from_slice(b"\"}\n");
+    write_audit_bytes_at(&path, 48, &leftover);
+    let audit = Audit::open(path.clone()).unwrap();
+    audit.record(&crash_row(5, UseResult::Started)).unwrap();
+    let rows = read_all_audit_rows(&path);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].request, [5; 16]);
+    assert!(audit_data(&path).iter().all(|byte| *byte != 0));
+}
+
+/// A whole row after a hole may be an acknowledged row that damage moved. Reopening keeps
+/// the file under a new name, starts a fresh one, and the listing says so.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_reopen_sets_a_damaged_log_aside_instead_of_erasing_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit.jsonl");
+    {
+        let audit = Audit::open(path.clone()).unwrap();
+        audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    }
+    let end = Audit::data_end(&File::open(&path).unwrap()).unwrap();
+    let mut whole = serde_json::to_vec(&crash_row(2, UseResult::Acknowledged)).unwrap();
+    whole.push(b'\n');
+    write_audit_bytes_at(&path, end + 32, &whole);
+    let before = std::fs::read(&path).unwrap();
+    let audit = Audit::open(path.clone()).unwrap();
+    let kept: Vec<_> = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("audit.jsonl.damaged-"))
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        std::fs::read(directory.path().join(&kept[0])).unwrap(),
+        before
+    );
+    let rows = audit.recent().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].result, UseResult::LogSetAside);
+    assert_eq!(rows[0].key_name, kept[0]);
+    audit.record(&crash_row(3, UseResult::Started)).unwrap();
+    assert_eq!(read_audit(&path).unwrap().len(), 2);
+}
+
+/// The set-aside file name uses a UTC stamp.
+#[test]
+fn utc_stamp_formats_known_instants() {
+    assert_eq!(utc_stamp(0), "19700101T000000Z");
+    assert_eq!(utc_stamp(1_000_000_000), "20010909T014640Z");
+    assert_eq!(utc_stamp(1_709_164_799), "20240228T235959Z");
+    assert_eq!(utc_stamp(1_709_164_800), "20240229T000000Z");
+}
+
+/// Time `Audit::open` on a 100 MiB log, with the file's pages dropped from the cache first
+/// for the cold figure.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "latency measurement, run explicitly on the performance host"]
+async fn audit_open_time_fixture() {
+    use std::os::fd::AsFd as _;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let row = serde_json::to_vec(&long_row(1, 150)).unwrap();
+    let mut data = Vec::new();
+    while data.len() < 100 * 1024 * 1024 {
+        data.extend_from_slice(&row);
+        data.push(b'\n');
+    }
+    data.resize(data.len() + 1024 * 1024, 0);
+    std::fs::write(&path, &data).unwrap();
+    for pass in ["cold", "warm"] {
+        let file = File::open(&path).unwrap();
+        file.sync_all().unwrap();
+        if pass == "cold" {
+            nix::fcntl::posix_fadvise(
+                file.as_fd(),
+                0,
+                0,
+                nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+            )
+            .unwrap();
+        }
+        let start = std::time::Instant::now();
+        let audit = Audit::open(path.clone()).unwrap();
+        println!("J1922_OPEN {pass} us={}", start.elapsed().as_micros());
+        drop(audit);
+    }
+}
