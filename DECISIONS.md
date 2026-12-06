@@ -6640,3 +6640,93 @@ access (#341 B19).
      - These surfaces follow D452: grill and mockup first.
      - **Rejected:** fixed templates only; a bigger font in place; a QR code
        always visible on the item page (it shows secrets to any camera).
+
+456. **GotaTun is the only mesh engine; kernel WireGuard is removed (owner,
+     2026-12-05, #260; amends D169, D346 and D384):**
+     - **Owner's words.** "WTF lol that should have been the case when we
+       switched to GotaTun", answering whether to remove the kernel
+       WireGuard fallback.
+     - **One engine.** Every machine runs the GotaTun userspace engine.
+       The per-machine kernel opt-out from D346 and the
+       `INFRATERNAL_MESH_ENGINE` variable are removed. The netlink kernel
+       WireGuard driver from D169 is deleted. Netlink stays for TUN links,
+       addresses and routes.
+     - **Update path.** A stored "kernel" engine record is replaced at the
+       next start. A kernel link left by an earlier version is retired once:
+       its marker and device key must both be keys this installation can
+       prove, its private key becomes the GotaTun key, and the link is
+       deleted, so peers see the same public key. A link marked with our key
+       but holding another key is refused with a notice that names the link
+       and the command to remove it. This one-time code goes once every
+       machine has updated.
+     - **Enforcement.** GotaTun enforces access in userspace (D384). The nft
+       table stays an optional kernel guard only.
+     - **Rejected:** a hidden kernel fallback (two engines double the test
+       matrix for no product gain), and refusing to start a node with a
+       kernel record (an update must not break a working machine).
+
+457. **ring is removed everywhere, the browser included (owner, 2026-12-05,
+     #755; supersedes the browser exception of the 2026-12-04 choice 3a):**
+     "remove ring everywhere" ("deprecated anyways"). Native builds use
+     AWS-LC (D434). The browser channel uses the owner's choice e from the
+     same day, "agreed": libcrux for post-quantum operations plus dalek and
+     RustCrypto, and GotaTun's RustCrypto backend in the browser. cargo-deny
+     bans ring. A browser build has no C compiler, so a C dependency fails
+     the build.
+     - **Rejected:** keeping ring only in the browser WASM build (3a), and a
+       separate crypto stack per browser crate.
+
+458. **Liquid glass is dropped (owner, 2026-12-06, #691; ends D454):**
+     "agreed", to dropping the Liquid glass option after the bend outside
+     Chromium did not hold up under D454's "real or nothing" rule. There is
+     one glass material for every surface. The Liquid glass toggle, its tint
+     slider and the lens and refraction code are removed. The Transparency
+     levels (Solid, Frosted, Tinted, Clear) keep their own blur. The phone's
+     bars use the light Clear blur (about 4 px) that Liquid gave them, and
+     their tint adapts: 44 % at rest, raised or solid only where the page
+     behind needs it for 4.5:1 contrast.
+     - **Rejected:** keeping Liquid in Chromium only (a look that depends on
+       the browser), and one blur strength for every level (it would make
+       the Transparency setting do nothing).
+
+459. **The phone drawer lists every section (owner, 2026-12-06, #691):**
+     "b", out of a) a short drawer of main sections and b) every section,
+     as on the desktop sidebar. The Inbox sits below the list. Every row is
+     44 px high and tappable.
+
+460. **Terminal sign-in shows match words and where the request came from
+     (owner, 2026-12-06, #768; extends the terminal sign-in of D311):**
+     "agreed". The terminal and the approval page show the same three words,
+     derived from the user code and the terminal's private poll token. A
+     link from someone else's sign-in shows words your terminal does not
+     show. The page says "Asked N min ago from <address>", and a caution
+     note appears when the request is older than 2 minutes or came from
+     another address. The words protect against a swapped link, not against
+     a person who started no sign-in; for that, the page says to approve only
+     a sign-in you started. The passkey tap stays the real approval.
+
+461. **The push signing key lives in a 0600 file (owner, 2026-12-06, #770):**
+     "agreed", and the owner asked "why not PQC?". The Web Push VAPID key
+     moves out of the database into `<data dir>/push-vapid.key` (mode
+     0600, written atomically, read without following links). The server
+     refuses a key file other accounts can read. Web Push fixes the
+     cryptography (RFC 8292 and 8291: P-256), so this key cannot be
+     post-quantum; under D434's platform limits it stays classical, and a
+     push message carries no content: only a type and a random id, with the
+     content fetched over post-quantum TLS. A server backup or move must
+     include the key file, or every browser has to subscribe again.
+
+462. **The browser extension links through the admin window (owner,
+     2026-12-06, #580; applies D333):** "agreed, most things should be
+     covered by the admin window". Approving a browser extension needs a
+     fresh admin window, like other sensitive changes. A closed window
+     answers that the window must be opened first.
+
+463. **A revoked API key keeps its own rate bucket (owner, 2026-12-06,
+     #580):** "agreed" (choice a). After revocation, requests with that key
+     are limited in a bucket of their own, keyed by a per-window hash held in
+     memory only. Neither the bearer nor its verifier is stored. They do not
+     share the bucket of unknown bearers.
+     - **Rejected:** moving revoked keys into the shared unknown-bearer
+       bucket (one leaked old key could use up everyone's unknown-bearer
+       budget).
