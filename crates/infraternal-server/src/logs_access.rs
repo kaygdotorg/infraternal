@@ -114,7 +114,7 @@ async fn may_read<'e>(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
     }
-    crate::websocket::remote_host_belongs_to(db, user, machine)
+    crate::websocket::remote_host_access::remote_host_belongs_to(db, user, machine)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
