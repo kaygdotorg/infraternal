@@ -211,7 +211,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         return items.length ? [{ id: comp.id, heading: comp.title, items }] : [];
       });
       definitions.set("device", device);
-      groups.push({ id: "device", items: [{ id: "device", title: "This device", icon: ICONS.terminal }] });
+      groups.push({ id: "device", items: [{ id: "device", title: "This device", icon: ICON.device }] });
       definitions.set("developer", developer);
       groups.push({ id: "developer", items: [{ id: "developer", title: "Developer", icon: ICONS.code }] });
       if (deps.phoneBar) {
@@ -249,7 +249,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
   }
   // What belongs to this device alone. The Home Screen guide is here for good: the nudge in an iPhone Safari tab can be dismissed, this cannot go away.
   registry.register({
-    section: "settings", kind: "device", title: "This device", icon: ICONS.terminal, order: 70,
+    section: "settings", kind: "device", title: "This device", icon: ICON.device, order: 70,
     route: suffixRoute(["this-device"]), navigation: () => "",
     mount(context) {
       context.setTitle("This device", "Settings");
