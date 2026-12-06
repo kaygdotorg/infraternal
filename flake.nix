@@ -136,15 +136,8 @@
           # The research kit builds a Go helper and tmux's yacc parser. Keep
           # those pinned tools out of the default shell to avoid widening it.
           head-to-head-kit = mkDevShell [ pkgs.go pkgs.bison ];
-          # Adds brotli, to size the browser modules (#609, #580), and the C compiler for the
-          # browser mesh peer's ring dependency (owner decision 3a, J1764: the browser WASM keeps
-          # ring). The wrapped clang in nixpkgs adds host flags that wasm32 rejects, so the shell
-          # names the unwrapped clang and llvm-ar from this flake's nixpkgs pin for the wasm32
-          # target only. scripts/build-secrets-wasm sets its own compiler and is not affected.
-          wasm = (mkDevShell [ pkgs.brotli ]).overrideAttrs (_: {
-            CC_wasm32_unknown_unknown = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
-            AR_wasm32_unknown_unknown = "${pkgs.llvmPackages.llvm}/bin/llvm-ar";
-          });
+          # Adds brotli, to size the browser module of the Secrets core (#609).
+          wasm = mkDevShell [ pkgs.brotli ];
         });
     };
 }
