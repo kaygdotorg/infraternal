@@ -1,0 +1,963 @@
+//! The roster keeper: orders roster changes and counts setup uses.
+//!
+//! Owner choice Q1 a (2026-12-05): the keeper is a built-in role of the
+//! infraternal server. It runs in the server process by default, with its
+//! own small key and its own database, and it holds no admin power.
+//!
+//! What it does:
+//!
+//! - **Ordering.** [`Keeper::order`] commits at most one child per parent.
+//!   It checks an admin-signed proposal against the head, countersigns it,
+//!   and stores it in one durable transaction. A proposal for an old parent
+//!   loses the compare-and-swap ([`KeeperError::Conflict`]) and the admin
+//!   signs a new proposal on the new head. A retry of a committed proposal
+//!   returns its exact receipt.
+//! - **Setup uses.** [`Keeper::claim_setup_use`] checks a join key's bearer
+//!   secret against the committed policy, the machine's possession proof,
+//!   and its own trusted clock, then commits the use count and the machine
+//!   in one transaction keyed by (policy ID, request ID). A retry with the
+//!   same record returns the same receipt; another record under that request
+//!   ID is refused. No use is ever given back: a lost reply cannot spend a
+//!   second use, and removing a machine does not restore one.
+//!
+//! What it cannot do: sign an admin change, add a machine outside a
+//! committed setup policy's scope, or change a committed generation. Every
+//! peer checks the keeper's work with the same rules
+//! ([`crate::Verifier::offer`]).
+//!
+//! **Fail closed.** The keeper refuses writes ([`KeeperError::Unproven`])
+//! when it cannot show that its state continued from its last committed
+//! head:
+//!
+//! - after each commit it replaces a small continuity record (`keeper.head`)
+//!   next to the database; on open, the database head must equal that record
+//!   (or be exactly one commit ahead of it, the crash window between the two
+//!   writes). A database restored from an older backup is behind the record
+//!   and stays read-only;
+//! - [`Keeper::observe`] takes any change seen in gossip. A change this
+//!   keeper's key ordered that its database does not hold proves a rollback
+//!   or a second writer: the keeper halts for good (the halt is stored, so a
+//!   restart does not clear it). Recovery is an explicit admin action:
+//!   [`Keeper::recover`] with a [`KeeperRecovery`] an admin signed for the
+//!   head the keeper resumes from (#763 F11).
+//!
+//! - after an admin replaces the keeper delegation, this keeper refuses
+//!   every write ([`KeeperError::Replaced`]): its key no longer orders
+//!   changes peers accept. Committed receipts stay readable.
+//!
+//! Setup claims also need trustworthy time: a [`TrustedClock`] that reports
+//! no trusted time, or a time below the stored high-water mark, refuses the
+//! claim. A restore of both the database and the continuity record together
+//! is caught only by [`Keeper::observe`]; there is no automatic failover and
+//! one writer per deployment.
+//!
+//! **One process.** The keeper holds an exclusive lock on `keeper.lock` in
+//! its directory for its whole life. A second keeper on the same directory,
+//! in this or another process, is refused with [`KeeperError::Busy`]
+//! (#763 F6), so the continuity record and its temporary file have one
+//! writer.
+//!
+//! The keeper is a library in slice 1: the server will open it once a
+//! genesis exists. It runs no timer and no background task.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use crate::fsutil::{create_private_dir, private_file, sync_dir, write_atomic};
+use std::sync::Arc;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use zeroize::Zeroizing;
+
+use crate::apply::{check_change, check_order};
+use crate::build::RoleKey;
+use crate::error::RosterError;
+use crate::gossip::HeadTuple;
+use crate::ids::{DelegationId, Digest, PolicyId, RequestId};
+use crate::object::{
+    Delta, GenesisPin, Header, ObjectType, Operation, RawSignature, SetupClaimOp, claim_statement,
+    contexts, verify_with,
+};
+use crate::record::MachineRecord;
+use crate::setup::SetupSecret;
+use crate::state::RosterState;
+use crate::verify::{Offer, Verifier};
+
+/// Schema version of the keeper database. There are no migrations (owner,
+/// 2026-12-02): a different version is refused.
+const SCHEMA_VERSION: i64 = 1;
+
+/// The keeper's source of trustworthy wall time.
+pub trait TrustedClock {
+    /// Current Unix time in seconds, or `None` when the time is not
+    /// trustworthy (for example after a reboot without a time source).
+    fn now(&self) -> Option<u64>;
+}
+
+/// Whether the keeper may write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Continuity {
+    /// The database continues from the last committed head.
+    Proven,
+    /// Continuity is not shown; writes are refused, reads still work.
+    Unproven(&'static str),
+    /// A rollback or second writer was proven; writes stop for good.
+    Halted(&'static str),
+}
+
+/// Why the keeper refused a request.
+#[derive(Debug, thiserror::Error)]
+pub enum KeeperError {
+    /// Continuity is not proven; nothing is written.
+    #[error("roster keeper continuity is not proven: {0}")]
+    Unproven(&'static str),
+    /// The keeper halted after proof of a rollback or second writer.
+    #[error("roster keeper halted: {0}")]
+    Halted(&'static str),
+    /// The roster names another keeper delegation or key: this keeper was
+    /// replaced and never orders again. Its committed receipts stay
+    /// readable.
+    #[error("this roster keeper was replaced and no longer orders changes")]
+    Replaced,
+    /// The proposal's parent is not the head. Sign again on this head.
+    #[error("roster head moved; propose again on the current head")]
+    Conflict {
+        /// The current head.
+        head: HeadTuple,
+    },
+    /// The change breaks a roster rule.
+    #[error(transparent)]
+    Refused(#[from] RosterError),
+    /// The keeper has no trustworthy time.
+    #[error("roster keeper clock is not trustworthy")]
+    ClockUntrusted,
+    /// The clock is below a time already used.
+    #[error("roster keeper clock went back")]
+    ClockWentBack,
+    /// No active setup policy has this ID (unknown, revoked or cancelled).
+    #[error("join key is not active")]
+    UnknownPolicy,
+    /// The bearer secret does not match the policy.
+    #[error("join key secret does not match")]
+    WrongSecret,
+    /// The machine's possession proof does not verify.
+    #[error("machine possession proof does not verify")]
+    BadProof,
+    /// The request ID was already used with another record.
+    #[error("request ID already used with other machine keys")]
+    RequestReused,
+    /// The keeper's database failed.
+    #[error("roster keeper database failed: {0}")]
+    Database(#[from] rusqlite::Error),
+    /// A keeper file operation failed.
+    #[error("roster keeper file failed: {0}")]
+    Io(#[from] io::Error),
+    /// Another keeper holds this directory's lock.
+    #[error("another roster keeper has this directory open")]
+    Busy,
+    /// The key file is missing, malformed or readable by others.
+    #[error("roster keeper key refused: {0}")]
+    Key(&'static str),
+}
+
+/// The committed change returned to the requester and gossiped to peers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    /// Generation the change produced.
+    pub generation: u64,
+    /// Its generation ID.
+    pub digest: Digest,
+    /// The exact change bytes, keeper countersignature included.
+    pub change: Vec<u8>,
+}
+
+/// One setup claim as an installer submits it (with the bearer secret
+/// passed separately).
+#[derive(Debug, Clone)]
+pub struct SetupClaim {
+    /// The join key's policy.
+    pub policy_id: PolicyId,
+    /// The installer's request ID; retries reuse it.
+    pub request_id: RequestId,
+    /// The record the machine asks to be admitted with.
+    pub record: MachineRecord,
+    /// The machine's signature over [`claim_statement`].
+    pub proof: RawSignature,
+}
+
+/// An admin's signed confirmation of the head an Unproven or Halted keeper
+/// resumes from. See [`Keeper::recover`].
+///
+/// The admin checks the head against an independent source (another
+/// admin device or peers' pins) before signing. The signature covers
+/// [`recovery_statement`] under [`contexts::KEEPER_RECOVERY`], so it cannot
+/// be replayed as any other roster signature, for another keeper, or for
+/// another head.
+#[derive(Debug, Clone)]
+pub struct KeeperRecovery {
+    /// The admin key that signed; it must be live at `head`.
+    pub admin_id: crate::ids::AdminId,
+    /// The keeper delegation that resumes.
+    pub keeper_id: DelegationId,
+    /// The confirmed head.
+    pub head: HeadTuple,
+    /// The admin's signature over [`recovery_statement`].
+    pub signature: RawSignature,
+}
+
+impl KeeperRecovery {
+    /// Sign a recovery for `keeper_id` at `head` with an admin key.
+    ///
+    /// # Errors
+    ///
+    /// The signer's error (locked, cancelled, failed).
+    pub fn sign(
+        admin: &dyn crate::admin::AdminSigner,
+        keeper_id: DelegationId,
+        head: HeadTuple,
+    ) -> Result<Self, crate::admin::SignError> {
+        let statement = recovery_statement(&keeper_id, &head);
+        Ok(Self {
+            admin_id: admin.admin_id(),
+            keeper_id,
+            head,
+            signature: admin.sign(contexts::KEEPER_RECOVERY, &statement.0)?,
+        })
+    }
+}
+
+/// The digest an admin signs to recover a keeper: deployment, keeper
+/// delegation ID, head generation and head digest.
+#[must_use]
+pub fn recovery_statement(keeper_id: &DelegationId, head: &HeadTuple) -> Digest {
+    Digest::of(
+        crate::object::domains::KEEPER_RECOVERY,
+        &[
+            &head.deployment.0,
+            &keeper_id.0,
+            &head.generation.to_be_bytes(),
+            &head.digest.0,
+        ],
+    )
+}
+
+/// The roster keeper for one deployment.
+pub struct Keeper {
+    /// The keeper directory (database, key, continuity record).
+    dir: PathBuf,
+    /// The keeper database.
+    db: Connection,
+    /// The keeper's role key.
+    key: RoleKey,
+    /// Public half of `key`, compared with the roster's keeper delegation.
+    public: crate::record::CompositeKey,
+    /// Verified state at the committed head.
+    verifier: Verifier,
+    /// Whether writes are allowed.
+    continuity: Continuity,
+    /// Open `keeper.lock`, holding the exclusive lock until drop.
+    _lock: File,
+}
+
+impl Keeper {
+    /// Create a keeper directory for a newly signed genesis.
+    ///
+    /// The genesis must name `key` as its keeper. The directory must not
+    /// already hold a keeper.
+    ///
+    /// # Errors
+    ///
+    /// [`KeeperError::Refused`] when genesis does not verify or names
+    /// another keeper, or a file or database error.
+    pub fn create(
+        dir: impl Into<PathBuf>,
+        genesis: &[u8],
+        pin: &GenesisPin,
+        key: RoleKey,
+    ) -> Result<Self, KeeperError> {
+        let dir = dir.into();
+        create_private_dir(&dir)?;
+        let lock = lock_dir(&dir)?;
+        if dir.join("keeper.db").exists() || dir.join("keeper.key").exists() {
+            return Err(KeeperError::Key("keeper directory is already in use"));
+        }
+        let verifier = Verifier::from_genesis(genesis, pin)?;
+        let public = crate::record::CompositeKey::from_public(key.secret.public_key());
+        if !is_current_keeper(&verifier.view(), &key, &public) {
+            return Err(RosterError::Signature("genesis names another keeper").into());
+        }
+        write_key(&dir, &key)?;
+        let db = open_db(&dir)?;
+        db.execute(
+            "INSERT INTO meta (name, value) VALUES ('genesis', ?1), ('genesis_digest', ?2), ('deployment', ?3)",
+            params![genesis, &pin.digest.0[..], &pin.deployment.0[..]],
+        )?;
+        let keeper = Self {
+            dir,
+            db,
+            key,
+            public,
+            verifier,
+            continuity: Continuity::Proven,
+            _lock: lock,
+        };
+        keeper.write_continuity()?;
+        Ok(keeper)
+    }
+
+    /// Open an existing keeper, replay its chain and check continuity.
+    ///
+    /// # Errors
+    ///
+    /// A file, key or database error, or [`KeeperError::Refused`] when the
+    /// stored chain does not verify. A continuity problem does not fail the
+    /// open: the keeper opens read-only and [`Keeper::continuity`] says why.
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self, KeeperError> {
+        let dir = dir.into();
+        if !dir.is_dir() {
+            return Err(KeeperError::Key("keeper directory is missing"));
+        }
+        let lock = lock_dir(&dir)?;
+        let key = read_key(&dir)?;
+        let db = open_db(&dir)?;
+        let genesis: Vec<u8> =
+            meta(&db, "genesis")?.ok_or(KeeperError::Key("keeper has no genesis"))?;
+        let digest =
+            meta(&db, "genesis_digest")?.ok_or(KeeperError::Key("keeper has no genesis digest"))?;
+        let deployment =
+            meta(&db, "deployment")?.ok_or(KeeperError::Key("keeper has no deployment"))?;
+        let pin = GenesisPin {
+            deployment: crate::ids::DeploymentId(fixed(&deployment)?),
+            digest: Digest(fixed(&digest)?),
+        };
+        let mut verifier = Verifier::from_genesis(&genesis, &pin)?;
+        {
+            let mut stmt = db.prepare("SELECT bytes FROM changes ORDER BY generation")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let bytes: Vec<u8> = row.get(0)?;
+                if verifier.offer(&bytes)? != Offer::Applied {
+                    return Err(RosterError::Refused("keeper chain is not contiguous").into());
+                }
+            }
+        }
+        let public = crate::record::CompositeKey::from_public(key.secret.public_key());
+        let mut keeper = Self {
+            dir,
+            db,
+            key,
+            public,
+            verifier,
+            continuity: Continuity::Proven,
+            _lock: lock,
+        };
+        keeper.continuity = keeper.check_continuity()?;
+        Ok(keeper)
+    }
+
+    /// Whether the keeper may write, and why not.
+    #[must_use]
+    pub fn continuity(&self) -> &Continuity {
+        &self.continuity
+    }
+
+    /// The committed head.
+    #[must_use]
+    pub fn head(&self) -> HeadTuple {
+        self.verifier.head()
+    }
+
+    /// The verified state at the committed head.
+    #[must_use]
+    pub fn view(&self) -> Arc<RosterState> {
+        self.verifier.view()
+    }
+
+    /// The keeper's delegation ID.
+    #[must_use]
+    pub fn delegation_id(&self) -> DelegationId {
+        self.key.delegation_id
+    }
+
+    /// Order an admin-signed proposal (a [`Delta`] without the keeper
+    /// signature) and commit it.
+    ///
+    /// # Errors
+    ///
+    /// [`KeeperError::Conflict`] when the head moved,
+    /// [`KeeperError::Refused`] for a rule violation, or a continuity,
+    /// database or file error.
+    pub fn order(&mut self, proposal: &[u8]) -> Result<Receipt, KeeperError> {
+        let mut delta = Delta::from_bytes(proposal).map_err(RosterError::from)?;
+        if matches!(delta.op, Operation::ClaimSetupUse(_)) {
+            return Err(RosterError::Refused("setup claims use claim_setup_use").into());
+        }
+        if delta.keeper_sig.is_some() {
+            return Err(RosterError::Refused("proposal is already ordered").into());
+        }
+        let digest = delta.digest();
+        if let Some(receipt) = self.receipt_by_digest(&digest)? {
+            return Ok(receipt);
+        }
+        self.check_writable()?;
+        if delta.header.parent != self.verifier.view().head() {
+            return Err(KeeperError::Conflict { head: self.head() });
+        }
+        check_change(&self.verifier.view(), &delta, &digest)?;
+        self.commit(&mut delta, digest, None)
+    }
+
+    /// Commit one setup use for a join key.
+    ///
+    /// # Errors
+    ///
+    /// [`KeeperError::UnknownPolicy`], [`KeeperError::WrongSecret`],
+    /// [`KeeperError::BadProof`], [`KeeperError::RequestReused`], clock
+    /// errors, [`KeeperError::Refused`] for a scope, window, limit or key
+    /// rule, or a continuity, database or file error.
+    pub fn claim_setup_use(
+        &mut self,
+        claim: &SetupClaim,
+        secret: &SetupSecret,
+        clock: &dyn TrustedClock,
+    ) -> Result<Receipt, KeeperError> {
+        let record_bytes = claim.record.to_bytes();
+        let existing: Option<(Vec<u8>, i64)> = self
+            .db
+            .query_row(
+                "SELECT record, generation FROM claims WHERE policy_id = ?1 AND request_id = ?2",
+                params![&claim.policy_id.0[..], &claim.request_id.0[..]],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((stored, generation)) = existing {
+            if stored != record_bytes {
+                return Err(KeeperError::RequestReused);
+            }
+            return self
+                .receipt_by_generation(generation)?
+                .ok_or(KeeperError::Key("claim row without its change"));
+        }
+        self.check_writable()?;
+        let view = self.verifier.view();
+        let policy = view
+            .policy(&claim.policy_id)
+            .ok_or(KeeperError::UnknownPolicy)?;
+        if !secret.matches(&claim.policy_id, &policy.policy.secret_commitment) {
+            return Err(KeeperError::WrongSecret);
+        }
+        let statement = claim_statement(
+            &view.deployment(),
+            &claim.policy_id,
+            &claim.request_id,
+            &claim.record,
+        );
+        verify_with(
+            &claim.record.identity_key,
+            contexts::CLAIM,
+            &statement.0,
+            &claim.proof,
+            "claim",
+        )
+        .map_err(|_| KeeperError::BadProof)?;
+        let now = clock.now().ok_or(KeeperError::ClockUntrusted)?;
+        let high_water = self.time_high_water()?;
+        if now < high_water || now < view.last_accepted_at() {
+            return Err(KeeperError::ClockWentBack);
+        }
+        let mut delta = Delta {
+            header: Header {
+                deployment: view.deployment(),
+                generation: view.generation().saturating_add(1),
+                parent: view.head(),
+                object_type: ObjectType::Delta,
+            },
+            op: Operation::ClaimSetupUse(SetupClaimOp {
+                policy_id: claim.policy_id,
+                request_id: claim.request_id,
+                use_number: policy.uses.saturating_add(1),
+                accepted_at: now,
+                record: claim.record.clone(),
+            }),
+            admin_id: None,
+            keeper_id: self.key.delegation_id,
+            subject_sig: Some(claim.proof.clone()),
+            admin_sig: None,
+            keeper_sig: None,
+        };
+        let digest = delta.digest();
+        check_change(&view, &delta, &digest)?;
+        drop(view);
+        self.commit(
+            &mut delta,
+            digest,
+            Some(&(claim.policy_id, claim.request_id, record_bytes, now)),
+        )
+    }
+
+    /// Changes after `generation`, oldest first, for a peer catching up.
+    /// The keeper keeps its full chain, so any peer can catch up from it.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub fn changes_after(&self, generation: u64) -> Result<Vec<Vec<u8>>, KeeperError> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT bytes FROM changes WHERE generation > ?1 ORDER BY generation")?;
+        let rows = stmt.query_map([i64::try_from(generation).unwrap_or(i64::MAX)], |row| {
+            row.get(0)
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Check a change seen in gossip for proof that this keeper's history
+    /// was rolled back or forked. Returns `true` when the keeper halted.
+    ///
+    /// Only a change carrying a valid order signature by this keeper's own
+    /// key counts as proof; a bare head claim from a peer proves nothing.
+    ///
+    /// # Errors
+    ///
+    /// A database or file error while recording the halt.
+    pub fn observe(&mut self, change: &[u8]) -> Result<bool, KeeperError> {
+        let Ok(delta) = Delta::from_bytes(change) else {
+            return Ok(false);
+        };
+        let view = self.verifier.view();
+        if delta.header.deployment != view.deployment() || delta.keeper_id != self.key.delegation_id
+        {
+            return Ok(false);
+        }
+        let digest = delta.digest();
+        let Some(sig) = &delta.keeper_sig else {
+            return Ok(false);
+        };
+        if verify_with(&self.public, contexts::ORDER, &digest.0, sig, "keeper").is_err() {
+            return Ok(false);
+        }
+        if self.receipt_by_digest(&digest)?.is_some() {
+            return Ok(false);
+        }
+        self.db.execute(
+            "INSERT INTO meta (name, value) VALUES ('halt_generation', ?1)
+             ON CONFLICT(name) DO UPDATE SET value = max(value, excluded.value)",
+            params![&delta.header.generation.to_be_bytes()[..]],
+        )?;
+        self.halt("a change ordered by this keeper is missing from its database")?;
+        Ok(true)
+    }
+
+    /// Resume an Unproven or Halted keeper from an admin-confirmed head.
+    ///
+    /// `missing` are the changes after the database head, oldest first,
+    /// that the keeper lacks (for example fetched from peers after a
+    /// restore); pass none when the database already holds the confirmed
+    /// head. Each one is verified like any peer would. The result must be
+    /// exactly `recovery.head`, signed by an admin live at that head.
+    ///
+    /// The keeper never resumes below a generation it may already have
+    /// signed: the head must be at least the generation in its continuity
+    /// record and the generation of the change that halted it. Resuming
+    /// lower could make it sign a second child of a parent, a fork.
+    ///
+    /// On success the changes and their setup claims are stored in one
+    /// transaction, the halt is cleared, the continuity record is
+    /// rewritten, and the keeper may write again.
+    ///
+    /// # Errors
+    ///
+    /// [`KeeperError::Refused`] when the keeper is already proven, a change
+    /// does not extend the head, the head or keeper differs from the
+    /// statement, the admin or signature is wrong, or the head is too old;
+    /// or a database or file error (nothing is cleared then).
+    pub fn recover(
+        &mut self,
+        recovery: &KeeperRecovery,
+        missing: &[Vec<u8>],
+    ) -> Result<HeadTuple, KeeperError> {
+        if self.continuity == Continuity::Proven {
+            return Err(RosterError::Refused("keeper continuity is already proven").into());
+        }
+        if recovery.keeper_id != self.key.delegation_id {
+            return Err(RosterError::Refused("recovery names another keeper").into());
+        }
+        let mut candidate = self.verifier.clone();
+        for change in missing {
+            if candidate.offer(change)? != Offer::Applied {
+                return Err(RosterError::Refused("recovery changes must extend the head").into());
+            }
+        }
+        let head = candidate.head();
+        if recovery.head != head {
+            return Err(RosterError::Refused("recovery statement names another head").into());
+        }
+        let view = candidate.view();
+        let admin = view
+            .admin(&recovery.admin_id)
+            .ok_or(RosterError::Signature(
+                "recovery admin is not in the roster",
+            ))?;
+        let statement = recovery_statement(&recovery.keeper_id, &head);
+        verify_with(
+            &admin.key,
+            contexts::KEEPER_RECOVERY,
+            &statement.0,
+            &recovery.signature,
+            "keeper recovery",
+        )?;
+        if head.generation < self.signed_floor()? {
+            return Err(RosterError::Refused(
+                "recovery head is below a generation this keeper may have signed",
+            )
+            .into());
+        }
+        let tx = self.db.transaction()?;
+        for change in missing {
+            let delta = Delta::from_bytes(change).map_err(RosterError::from)?;
+            let generation = i64::try_from(delta.header.generation)
+                .map_err(|_| RosterError::Refused("generation overflow"))?;
+            tx.execute(
+                "INSERT INTO changes (generation, digest, bytes) VALUES (?1, ?2, ?3)",
+                params![generation, &delta.digest().0[..], change],
+            )?;
+            if let Operation::ClaimSetupUse(claim) = &delta.op {
+                tx.execute(
+                    "INSERT INTO claims (policy_id, request_id, record, generation) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        &claim.policy_id.0[..],
+                        &claim.request_id.0[..],
+                        claim.record.to_bytes(),
+                        generation
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO meta (name, value) VALUES ('time_high_water', ?1)
+                     ON CONFLICT(name) DO UPDATE SET value = max(value, excluded.value)",
+                    params![&claim.accepted_at.to_be_bytes()[..]],
+                )?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM meta WHERE name IN ('halted', 'halt_generation')",
+            [],
+        )?;
+        tx.commit()?;
+        drop(view);
+        self.verifier = candidate;
+        self.write_continuity()?;
+        self.continuity = Continuity::Proven;
+        Ok(head)
+    }
+
+    /// The lowest head this keeper may resume from: the generation in its
+    /// continuity record (when readable) and the generation of the change
+    /// that halted it, whichever is higher.
+    fn signed_floor(&self) -> Result<u64, KeeperError> {
+        let recorded = match fs::read(self.dir.join("keeper.head")) {
+            Ok(bytes) => HeadTuple::from_bytes(&bytes).map_or(0, |h| h.generation),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        let halted = meta(&self.db, "halt_generation")?
+            .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
+            .map_or(0, u64::from_be_bytes);
+        Ok(recorded.max(halted))
+    }
+
+    /// Countersign, store and apply one checked change.
+    ///
+    /// The countersigned change is checked against the head state
+    /// ([`check_order`]) before the transaction commits, so a change peers
+    /// would refuse never reaches the database (#763 F1).
+    fn commit(
+        &mut self,
+        delta: &mut Delta,
+        digest: Digest,
+        claim: Option<&(PolicyId, RequestId, Vec<u8>, u64)>,
+    ) -> Result<Receipt, KeeperError> {
+        delta.keeper_sig = Some(
+            self.key
+                .sign(contexts::ORDER, &digest.0)
+                .map_err(|_| RosterError::Signature("keeper could not sign"))?,
+        );
+        check_order(&self.verifier.view(), delta, &digest)?;
+        let bytes = delta.to_bytes();
+        let generation = i64::try_from(delta.header.generation)
+            .map_err(|_| RosterError::Refused("generation overflow"))?;
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO changes (generation, digest, bytes) VALUES (?1, ?2, ?3)",
+            params![generation, &digest.0[..], &bytes],
+        )?;
+        if let Some((policy_id, request_id, record, now)) = claim {
+            tx.execute(
+                "INSERT INTO claims (policy_id, request_id, record, generation) VALUES (?1, ?2, ?3, ?4)",
+                params![&policy_id.0[..], &request_id.0[..], record, generation],
+            )?;
+            tx.execute(
+                "INSERT INTO meta (name, value) VALUES ('time_high_water', ?1)
+                 ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+                params![&now.to_be_bytes()[..]],
+            )?;
+        }
+        tx.commit()?;
+        if !matches!(self.verifier.offer(&bytes), Ok(Offer::Applied)) {
+            // Unreachable for a change check_change accepted; halt rather
+            // than serve a head the database and memory disagree on.
+            self.halt("committed change did not apply")?;
+            return Err(KeeperError::Halted("committed change did not apply"));
+        }
+        self.write_continuity()?;
+        Ok(Receipt {
+            generation: delta.header.generation,
+            digest,
+            change: bytes,
+        })
+    }
+
+    /// Refuse writes unless continuity is proven and the roster still
+    /// names this keeper's delegation and key. After a keeper replacement
+    /// the old keeper would sign with a key peers no longer accept.
+    fn check_writable(&self) -> Result<(), KeeperError> {
+        match self.continuity {
+            Continuity::Proven => {}
+            Continuity::Unproven(why) => return Err(KeeperError::Unproven(why)),
+            Continuity::Halted(why) => return Err(KeeperError::Halted(why)),
+        }
+        if !is_current_keeper(&self.verifier.view(), &self.key, &self.public) {
+            return Err(KeeperError::Replaced);
+        }
+        Ok(())
+    }
+
+    /// Record a permanent halt in the database and in memory.
+    fn halt(&mut self, why: &'static str) -> Result<(), KeeperError> {
+        self.db.execute(
+            "INSERT INTO meta (name, value) VALUES ('halted', ?1)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            params![why.as_bytes()],
+        )?;
+        self.continuity = Continuity::Halted(why);
+        Ok(())
+    }
+
+    /// Compare the database head with the continuity record.
+    fn check_continuity(&self) -> Result<Continuity, KeeperError> {
+        if meta(&self.db, "halted")?.is_some() {
+            return Ok(Continuity::Halted(
+                "a rollback or second writer was detected",
+            ));
+        }
+        let record = match fs::read(self.dir.join("keeper.head")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Continuity::Unproven("continuity record is missing"));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(recorded) = HeadTuple::from_bytes(&record) else {
+            return Ok(Continuity::Unproven("continuity record is malformed"));
+        };
+        let head = self.head();
+        if recorded.deployment != head.deployment {
+            return Ok(Continuity::Unproven(
+                "continuity record names another deployment",
+            ));
+        }
+        if recorded == head {
+            return Ok(Continuity::Proven);
+        }
+        // The crash window: the database committed one change and the
+        // record was not replaced yet.
+        if recorded.generation.saturating_add(1) == head.generation
+            && let Some(last) = self.verifier.retained().last()
+            && last.parent == recorded.digest
+        {
+            self.write_continuity()?;
+            return Ok(Continuity::Proven);
+        }
+        if recorded.generation > head.generation {
+            return Ok(Continuity::Unproven(
+                "database is behind its continuity record",
+            ));
+        }
+        Ok(Continuity::Unproven(
+            "database and continuity record disagree",
+        ))
+    }
+
+    /// Replace the continuity record with the current head.
+    fn write_continuity(&self) -> Result<(), KeeperError> {
+        write_atomic(&self.dir, "keeper.head", &self.head().to_bytes())?;
+        Ok(())
+    }
+
+    /// The stored time high-water mark.
+    fn time_high_water(&self) -> Result<u64, KeeperError> {
+        Ok(meta(&self.db, "time_high_water")?
+            .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
+            .map_or(0, u64::from_be_bytes))
+    }
+
+    /// A committed change by its generation ID.
+    fn receipt_by_digest(&self, digest: &Digest) -> Result<Option<Receipt>, KeeperError> {
+        let row: Option<(i64, Vec<u8>)> = self
+            .db
+            .query_row(
+                "SELECT generation, bytes FROM changes WHERE digest = ?1",
+                params![&digest.0[..]],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(generation, change)| Receipt {
+            generation: u64::try_from(generation).unwrap_or(0),
+            digest: *digest,
+            change,
+        }))
+    }
+
+    /// A committed change by generation.
+    fn receipt_by_generation(&self, generation: i64) -> Result<Option<Receipt>, KeeperError> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .db
+            .query_row(
+                "SELECT digest, bytes FROM changes WHERE generation = ?1",
+                params![generation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(digest, change)| {
+            Ok(Receipt {
+                generation: u64::try_from(generation).unwrap_or(0),
+                digest: Digest(fixed(&digest)?),
+                change,
+            })
+        })
+        .transpose()
+    }
+}
+
+/// Open `keeper.lock` in `dir` and take its exclusive lock without
+/// waiting. The lock is released when the returned file is dropped, also
+/// when the process dies, so a crash never leaves the directory locked.
+fn lock_dir(dir: &Path) -> Result<File, KeeperError> {
+    let path = dir.join("keeper.lock");
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(KeeperError::Busy),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// True when `state` names `key`'s delegation ID and public key as its
+/// keeper.
+fn is_current_keeper(
+    state: &RosterState,
+    key: &RoleKey,
+    public: &crate::record::CompositeKey,
+) -> bool {
+    let keeper = state.keeper();
+    keeper.delegation_id == key.delegation_id && keeper.key == *public
+}
+
+/// Open the keeper database and create its schema on first use.
+fn open_db(dir: &Path) -> Result<Connection, KeeperError> {
+    let path = dir.join("keeper.db");
+    if !path.exists() {
+        private_file(&path)?;
+    }
+    let db = Connection::open(path)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    // Every commit must survive power loss before the receipt leaves.
+    db.pragma_update(None, "synchronous", "FULL")?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    match version {
+        0 => {
+            db.execute_batch(
+                "BEGIN;
+                 CREATE TABLE meta (name TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT;
+                 CREATE TABLE changes (generation INTEGER PRIMARY KEY, digest BLOB NOT NULL UNIQUE, bytes BLOB NOT NULL) STRICT;
+                 CREATE TABLE claims (policy_id BLOB NOT NULL, request_id BLOB NOT NULL, record BLOB NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (policy_id, request_id)) STRICT;
+                 PRAGMA user_version = 1;
+                 COMMIT;",
+            )?;
+        }
+        SCHEMA_VERSION => {}
+        _ => return Err(KeeperError::Key("keeper database has an unknown schema")),
+    }
+    Ok(db)
+}
+
+/// Read one meta value.
+fn meta(db: &Connection, name: &str) -> Result<Option<Vec<u8>>, KeeperError> {
+    Ok(db
+        .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+/// Convert a stored blob to a fixed array.
+fn fixed<const N: usize>(bytes: &[u8]) -> Result<[u8; N], KeeperError> {
+    <[u8; N]>::try_from(bytes).map_err(|_| KeeperError::Key("keeper metadata is malformed"))
+}
+
+/// Key file layout: delegation ID, then the two composite seeds.
+const KEY_FILE_BYTES: usize = 16 + infraternal_sig::SECRET_KEY_BYTES;
+
+/// Write the keeper key file (owner-only, never overwritten).
+fn write_key(dir: &Path, key: &RoleKey) -> Result<(), KeeperError> {
+    let mut bytes = Zeroizing::new([0u8; KEY_FILE_BYTES]);
+    bytes[..16].copy_from_slice(&key.delegation_id.0);
+    bytes[16..].copy_from_slice(key.secret.seed_bytes());
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(dir.join("keeper.key"))?;
+    file.write_all(&bytes[..])?;
+    file.sync_all()?;
+    sync_dir(dir)?;
+    Ok(())
+}
+
+/// Read the keeper key file, refusing one other users can read or write.
+fn read_key(dir: &Path) -> Result<RoleKey, KeeperError> {
+    let path = dir.join("keeper.key");
+    let mut file = File::open(&path).map_err(|_| KeeperError::Key("keeper key is missing"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            return Err(KeeperError::Key("keeper key is accessible to other users"));
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(KEY_FILE_BYTES + 1));
+    Read::by_ref(&mut file)
+        .take(KEY_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() != KEY_FILE_BYTES {
+        return Err(KeeperError::Key("keeper key file has the wrong size"));
+    }
+    let mut id = [0; 16];
+    id.copy_from_slice(&bytes[..16]);
+    let mut seeds = Zeroizing::new([0; infraternal_sig::SECRET_KEY_BYTES]);
+    seeds.copy_from_slice(&bytes[16..]);
+    Ok(RoleKey {
+        delegation_id: DelegationId(id),
+        secret: infraternal_sig::SecretKey::from_seed_bytes(seeds),
+    })
+}
