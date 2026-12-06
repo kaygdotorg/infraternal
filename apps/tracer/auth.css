@@ -233,7 +233,8 @@
   font: var(--fw-label) var(--ui-size-button)/1 var(--font-face);
   cursor: pointer;
 }
-.auth-back { padding: 0.625rem 0.5rem; margin-left: -0.5rem; }
+/* 44 px high, the touch target (the Refuse button of an approval was 34.8 px). */
+.auth-back { padding: 0.625rem 0.5rem; margin-left: -0.5rem; min-height: max(2.75rem, 44px); }
 .auth-back[hidden] { display: inline; visibility: hidden; }
 .auth-back:hover { color: var(--fg); }
 /* The sign-in card hugs their content. Top and bottom padding are one value
@@ -242,7 +243,7 @@
    under the text equals the gap above the mark. */
 #use-recovery, #device-approval-back, #recovery-card .auth-primary, #recovery-card .auth-back, #recovery-card .icon-action { min-width: 2.75rem; min-height: 2.75rem; }
 .auth-signin { --auth-pad: 2.25rem; --auth-tail: 0.9375rem; padding: var(--auth-pad) 2rem var(--auth-pad); }
-.auth-signin:has(.auth-text-button) { padding-bottom: calc(var(--auth-pad) - var(--auth-tail)); }
+.auth-signin:has(.auth-text-button, > .auth-back:not([hidden])) { padding-bottom: calc(var(--auth-pad) - var(--auth-tail)); }
 .auth-signin .auth-lede { margin-bottom: 1.75rem; }
 /* The last thing in a card never carries a bottom margin: that margin is spacing *between* siblings, and under the
    final line it stacks on --auth-pad and makes a "chin" (the approved/denied/expired result cards, whose text is last,

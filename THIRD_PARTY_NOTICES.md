@@ -59,6 +59,7 @@ release or the repository on 2026-11-04. Each font is fetched by a browser only 
 |---|---|---|
 | Iosevka | github.com/be5invis/Iosevka v34.9.1 | SIL OFL 1.1 |
 | Victor Mono | github.com/rubjo/victor-mono v1.5.6 | SIL OFL 1.1 |
+| Departure Mono | departuremono.com v1.500 (`DepartureMono-1.500.zip`, sha256 `bf3e48059aeef4617ec585bdea81dcc3491c576b3e7a472f52faf40e09ee5c3a`), by Helena Zhang | SIL OFL 1.1; the upstream `woff2` is shipped unmodified, so its names stay, with its licence text in `fonts/departure-mono/OFL.txt` |
 | Recursive Mono | github.com/arrowtype/recursive v1.085 | SIL OFL 1.1 |
 | Martian Mono | github.com/evilmartians/mono v1.1.0 | SIL OFL 1.1 |
 | Intel One Mono | github.com/intel/intel-one-mono V1.4.0 | SIL OFL 1.1 |
@@ -69,6 +70,7 @@ release or the repository on 2026-11-04. Each font is fetched by a browser only 
 | Lilex | github.com/mishamyrt/Lilex 2.630 | SIL OFL 1.1 |
 | Paper Mono | github.com/paper-design/paper-mono v1.000 | SIL OFL 1.1 |
 | Monaspace Argon, Xenon, Radon, Krypton | github.com/githubnext/monaspace v1.400 (the archive Monaspace Neon already comes from) | SIL OFL 1.1 |
+| OpenMono | github.com/anomalyco/openmono v1.001 (`OpenMono-1.001.zip`, sha256 `9432b508cb1e7a839262616e6967c58cdafcf18d1ef6dba46d11ac3695637477`) | SIL OFL 1.1, `fonts/openmono/OFL.txt` |
 
 ## Earlier fonts
 
@@ -168,3 +170,17 @@ Attribution and complete licence texts ship with the production build.
     `/licenses/MIT.txt`).
   - Copyright (c) 2016 keeperofdakeys. Copyright for portions is held by The Rust
     Project Developers as part of The Rust Project.
+
+### Torph
+
+The Tracer title pill uses Torph 0.1.4 under the MIT license. The license
+ships with the Tracer web assets as `licenses/Torph-MIT.txt`.
+
+### Paper Shaders
+
+The Marble, Whirl, Dust, Lava, Ribbon, Smoke and Halo backgrounds use the
+fragment shaders from [Paper Shaders](https://github.com/paper-design/shaders)
+0.0.83 under Apache-2.0. The license ships as `licenses/Apache-2.0.txt`.
+
+> Paper Shaders. Copyright 2026 Paper. Powered by Paper Shaders: https://shaders.paper.design
+[Source](https://github.com/lochie/torph)

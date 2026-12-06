@@ -722,9 +722,9 @@ class Reporter(unittest.TestCase):
         self.assertEqual(sorted(summary), [0, 1, 2])
         self.assertEqual(summary[2]['finished'], 1)
 
-    def test_clusters_bench_is_tagged_perf(self):
+    def test_a_frame_budget_spec_is_tagged_perf(self):
         """Frame budgets run on the perf VM: the spec's test is tagged @perf and the nightly's command excludes the tag."""
-        spec = Path(suite.__file__ if hasattr(suite, '__file__') else Path(__file__).with_name('nightly-browser-suite.py')).resolve().parents[1] / 'apps/tracer/test/clusters-bench.spec.ts'
+        spec = Path(suite.__file__ if hasattr(suite, '__file__') else Path(__file__).with_name('nightly-browser-suite.py')).resolve().parents[1] / 'apps/tracer/test/motion-audit.spec.ts'
         self.assertIn('@perf', spec.read_text())
         self.assertEqual(suite.PERF_TAG, '@perf')
 

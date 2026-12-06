@@ -273,6 +273,10 @@ button { color: inherit; }
    native caret must never show on the host or anything inside it. */
 .terminal-host, .terminal-host [contenteditable], .terminal-host [contenteditable] * {
   caret-color: transparent !important;
+  /* The native caret is invisible, but the engine still repaints it on its blink timer while the input is focused. "manual" stops that
+     (J1730, #727: focused Chrome idle CPU 0.0465% to 0.0035%, wakes 0.477 to 0.044 per second). The visible blinking caret is the
+     terminal's own cursor layer, which this does not touch; a browser without the property ignores it and keeps today's behaviour. */
+  caret-animation: manual;
   outline: none !important;
 }
 /* Keep Ghostty's hidden input present without iOS zoom or its large native caret. */
@@ -280,6 +284,7 @@ button { color: inherit; }
   opacity: 0 !important;
   color: transparent !important;
   caret-color: transparent !important;
+  caret-animation: manual;
   font-size: 1rem !important;
   background: transparent !important;
   width: 1px !important;
@@ -660,7 +665,7 @@ button { color: inherit; }
 .keyblur.is-away { opacity: 0; }
 
 .terminal-host textarea, .terminal-host input {
-  opacity: 0 !important; color: transparent !important; caret-color: transparent !important; font-size: 1rem !important;
+  opacity: 0 !important; color: transparent !important; caret-color: transparent !important; caret-animation: manual; font-size: 1rem !important;
   background: transparent !important; width: 1px !important; height: 1px !important; line-height: 1px !important;
   max-height: 1px !important; resize: none !important; overflow: hidden !important;
 }

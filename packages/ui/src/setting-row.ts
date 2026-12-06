@@ -32,6 +32,9 @@ import { createCapsuleTabs, type CapsuleTabs } from "./capsule-tabs";
 import { enhanceSwitch, type UiSwitch } from "./switch";
 import { captionFor, defaultValue, formatValue, isTyped, parseValue, type SettingValue, type ValueSpec } from "./setting-value";
 
+/** The same value labels and defaults used by both a row and its Search entry. */
+export const settingDisplay = { defaultValue, formatValue };
+
 /** What a setting row needs: its id, plain title and help, the rules for its value, where it starts and what happens on a save. */
 export interface SettingRowOptions {
   id: string;

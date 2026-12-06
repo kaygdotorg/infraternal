@@ -237,6 +237,21 @@ pub enum Operation {
     RevokeSetupPolicy(PolicyId),
     /// One setup use, committed by the keeper without an admin present.
     ClaimSetupUse(SetupClaimOp),
+    /// Remove one continuously offline setup machine under its signed policy.
+    RemoveOfflineSetupMachine(OfflineSetupRemoval),
+}
+
+/// The reason and timing stored in the signed roster for an unattended removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineSetupRemoval {
+    /// Policy that authorized this installation and its offline window.
+    pub policy_id: PolicyId,
+    /// The admitted machine to retire.
+    pub installation_id: InstallationId,
+    /// Trusted Unix second when the keeper started the offline window.
+    pub offline_since: u64,
+    /// Trusted Unix second when the keeper retired the installation.
+    pub removed_at: u64,
 }
 
 /// The committed form of one setup use.
@@ -268,14 +283,18 @@ impl Operation {
             Self::IssueSetupPolicy(_) => 8,
             Self::RevokeSetupPolicy(_) => 9,
             Self::ClaimSetupUse(_) => 10,
+            Self::RemoveOfflineSetupMachine(_) => 11,
         }
     }
 
-    /// True when an administrator must sign the change. Only a setup claim
-    /// commits without one: its admin signature is on the policy.
+    /// True when an administrator must sign the change. A setup claim or
+    /// offline removal uses the administrator signature on the policy.
     #[must_use]
     pub fn needs_admin(&self) -> bool {
-        !matches!(self, Self::ClaimSetupUse(_))
+        !matches!(
+            self,
+            Self::ClaimSetupUse(_) | Self::RemoveOfflineSetupMachine(_)
+        )
     }
 
     /// True when the change carries a possession proof from a new key.
@@ -310,6 +329,12 @@ impl Operation {
                 w.u64(claim.accepted_at);
                 claim.record.write(w);
             }
+            Self::RemoveOfflineSetupMachine(removal) => {
+                w.raw(&removal.policy_id.0);
+                w.raw(&removal.installation_id.0);
+                w.u64(removal.offline_since);
+                w.u64(removal.removed_at);
+            }
         }
     }
 
@@ -335,6 +360,12 @@ impl Operation {
                 use_number: r.u32()?,
                 accepted_at: r.u64()?,
                 record: MachineRecord::read(r)?,
+            }),
+            11 => Self::RemoveOfflineSetupMachine(OfflineSetupRemoval {
+                policy_id: PolicyId(r.array()?),
+                installation_id: InstallationId(r.array()?),
+                offline_since: r.u64()?,
+                removed_at: r.u64()?,
             }),
             _ => return Err(DecodeError::InvalidValue("operation")),
         })

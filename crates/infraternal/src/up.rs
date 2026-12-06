@@ -27,6 +27,11 @@ pub(crate) mod macos_user;
 #[path = "up_termination.rs"]
 mod termination;
 
+/// Exercise private setup-key input while the roster installer handoff is being built.
+#[cfg(test)]
+#[path = "up_setup_key.rs"]
+mod setup_key_input;
+
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},

@@ -23,7 +23,6 @@ import { heading } from "../../../../../packages/ui/src/settings-panels";
 import type { SettingValue, ValueSpec } from "../../../../../packages/ui/src/setting-value";
 import { mountConfirmTip } from "../../../../../packages/ui/src/tooltip";
 import { el } from "../dom";
-import type { Ctx } from "../context";
 import type { Channel, UpdatesSource } from "./source";
 import { ago, buttons, edgeConfirm, historyLine, rollbackConfirm, rollbackOffered, statusLine } from "./words";
 
@@ -47,7 +46,7 @@ function button(label: string, kind: "primary" | "secondary"): HTMLButtonElement
 }
 
 /** Draws the Updates window into `pane`. Returns the cleanup. */
-export function renderUpdates(cx: Ctx, pane: HTMLElement, source: UpdatesSource): () => void {
+export function renderUpdates(pane: HTMLElement, source: UpdatesSource): () => void {
   const root = el("div", "ui-sp cl-up");
   const status = createKeyValueList("Updates");
   const detail = el("p", "cl-up-detail");

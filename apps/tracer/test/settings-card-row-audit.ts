@@ -3,7 +3,7 @@
 import { expect, type Locator } from "playwright/test";
 
 /** Checks that grouped setting rows keep their label and control inset, share one line, and leave help below the card. */
-export async function expectInlineSettingCard(card: Locator): Promise<void> {
+export async function expectInlineSettingCard(card: Locator, options: { note?: boolean } = {}): Promise<void> {
   const metrics = await card.evaluate((element) => {
     const cardBounds = element.getBoundingClientRect();
     const style = getComputedStyle(element);
@@ -60,6 +60,7 @@ export async function expectInlineSettingCard(card: Locator): Promise<void> {
   expect(metrics.rows.every((row) => row.stacked ? Math.abs(row.controlLeft - row.titleLeft) <= 1 : row.gap >= 0), "controls sit beside labels or below them at the same leading edge").toBe(true);
   expect(metrics.rows.every((row) => row.stacked ? row.centerDelta > 2 : row.centerDelta <= 2), "fitting controls share the label line; other controls use the next line").toBe(true);
   expect(metrics.rows.every((row) => !row.explanationInRow && !row.rangeInRow), "help and range are not extra row lines").toBe(true);
-  expect(metrics.noteText, "the card has a help note below it").not.toBe("");
-  expect(metrics.noteAfterCard, "the help note follows the card").toBe(true);
+  // A card whose rows have nothing to explain (a plain choice) has no note; when it has one, it sits below the card.
+  if (options.note ?? true) expect(metrics.noteText, "the card has a help note below it").not.toBe("");
+  if (metrics.noteText) expect(metrics.noteAfterCard, "the help note follows the card").toBe(true);
 }

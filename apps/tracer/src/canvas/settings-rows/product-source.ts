@@ -14,7 +14,6 @@ import type { SettingsSource } from "../views/settings-body.on-demand";
 import { onDemand } from "../../on-demand";
 import { createRowsSource } from "./source";
 import { appWindowsBacking, type FeatureLink } from "./server-features";
-import { isBrowserMeshPeerEnabled, setBrowserMeshPeerEnabled } from "../../browser-peer-flag";
 
 /** Durations are held in minutes (packages/ui/src/setting-value.ts); the server stores whole days. */
 const DAY = 1440;
@@ -50,20 +49,13 @@ const data: NonNullable<SettingsSource["data"]> = (component, group) => componen
   ? { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }] }] }
   : undefined;
 
-/** The "Browser mesh peer" developer switch (D163, #580): stored per browser, off by default. */
-const browserMeshPeer: NonNullable<ReturnType<NonNullable<SettingsSource["backing"]>>> = {
-  read: async () => isBrowserMeshPeerEnabled(),
-  write: async (value) => { setBrowserMeshPeerEnabled(value === true); },
-};
-
 /**
  * The rows of Settings with what the product can store. `admin` is whether the viewer sees the administrator rows; `features`
  * reaches the server's feature switches (App Windows) over the canvas connection, and without it those rows show no control.
  */
 export const createProductRows = (admin: () => boolean, features?: FeatureLink, people = false) => {
   const appWindows = features ? appWindowsBacking(features) : undefined;
-  const backing: NonNullable<SettingsSource["backing"]> = (id) =>
-    id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : id === "app-windows" ? appWindows : id === "browser-mesh-peer" ? browserMeshPeer : undefined;
+  const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : id === "app-windows" ? appWindows : undefined;
   return createRowsSource({ admin, backing, data, ...(people ? { people: renderPeople } : {}) });
 };
 

@@ -179,9 +179,11 @@ async function exerciseBackgroundTab(browser: Browser, check: "idle" | "resume")
     await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
     await page.locator(".auth-check").click();
     await page.getByRole("button", { name: "Open infraternal" }).click();
-    await page.locator(".cl-viewport").waitFor();
-    const terminal = page.locator('.cl[data-view="console"] .ui-window').first();
+    await page.locator(".sh-root").waitFor();
+    const terminal = page.locator(".sh-root .ui-window:has(.terminal-host)").first();
     if (!linkOnly) {
+      // The shell opens on the Console list: the first "New terminal" row starts a shell on this server's own host.
+      await page.getByRole("option", { name: "New terminal" }).first().click();
       await expect(terminal).toHaveAttribute("data-status", "live", { timeout: 30_000 });
       await terminal.locator(".terminal-host").click({ position: { x: 40, y: 40 } });
       await terminal.locator(".terminal-host textarea").focus();
@@ -214,7 +216,7 @@ async function exerciseBackgroundTab(browser: Browser, check: "idle" | "resume")
         const shownAt = performance.now();
         document.dispatchEvent(new Event("visibilitychange"));
         const step = (): void => {
-          if (!needLive || document.querySelector('.cl[data-view="console"] .ui-window[data-status="live"]')) done(performance.now() - shownAt);
+          if (!needLive || document.querySelector('.sh-root .ui-window[data-status="live"] .terminal-host')) done(performance.now() - shownAt);
           else requestAnimationFrame(step);
         };
         requestAnimationFrame(step);
