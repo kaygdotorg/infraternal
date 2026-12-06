@@ -115,9 +115,26 @@ struct Audit {
     /// Reopened read-only to list rows without moving the writer.
     path: PathBuf,
     /// Serializes writes and hides an uncommitted tail from readers.
-    file: Mutex<File>,
+    file: Mutex<AuditFile>,
     /// The disk barrier runs independently of kernel writes and request cancellation.
     sync: AuditSync,
+}
+
+/// Bytes added to the audit file whenever its zero padding runs out.
+///
+/// Rows are written over zeroed, already allocated blocks. A sync of such a
+/// block needs no file-size or block-map change, so ext4 skips the journal commit.
+const AUDIT_CHUNK: u64 = 1024 * 1024;
+
+/// The open audit file and the offset of its first unused byte.
+///
+/// The file is a run of complete newline-ended rows followed by zero padding.
+/// JSON text never holds a zero byte, so the first zero byte is the end of data.
+struct AuditFile {
+    /// The shared descriptor. It is not opened for append: rows go to `tail` by offset.
+    file: File,
+    /// Cached end of data. Verified against the file before each append.
+    tail: u64,
 }
 
 /// The group barrier tracks the highest appended and durable rows.
@@ -236,22 +253,23 @@ impl Drop for AuditSync {
 impl Audit {
     /// Open a new or previous log in the operator's private state directory.
     fn open(path: PathBuf) -> io::Result<Self> {
-        let mut file = Self::open_file(&path, true)?;
+        let file = Self::open_file(&path, true)?;
         let directory = path
             .parent()
             .ok_or_else(|| io::Error::other("missing audit directory"))?;
         File::open(directory)?.sync_all()?;
         let disk = file.try_clone()?;
+        let tail;
         {
             let _guard = Self::lock_disk(&file, FlockArg::LockExclusive)?;
             // A process may have died before it could finish its last row.
             // Keep the complete prefix. Recovery never retries an upstream action.
-            Self::repair_tail(&mut file)?;
+            tail = Self::find_tail(&file)?;
         }
         file.sync_data()?;
         Ok(Self {
             path,
-            file: Mutex::new(file),
+            file: Mutex::new(AuditFile { file, tail }),
             sync: AuditSync::start(move || disk.sync_data())?,
         })
     }
@@ -261,7 +279,7 @@ impl Audit {
         #[cfg(unix)]
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
         let mut options = OpenOptions::new();
-        options.read(true).append(writer).create(writer);
+        options.read(true).write(writer).create(writer);
         #[cfg(unix)]
         options
             .mode(0o600)
@@ -300,6 +318,7 @@ impl Audit {
         self.file
             .lock()
             .map_err(|_| io::Error::other("proxy audit unavailable"))?
+            .file
             .sync_data()
     }
 
@@ -313,20 +332,56 @@ impl Audit {
         let mut data = zeroize::Zeroizing::new(Vec::with_capacity(512 + 6 * text_len));
         serde_json::to_writer(&mut *data, row)?;
         data.push(b'\n');
-        let mut file = self
+        let mut guard = self
             .file
             .lock()
             .map_err(|_| io::Error::other("proxy audit unavailable"))?;
-        let _disk_guard = Self::lock_disk(&file, FlockArg::LockExclusive)?;
+        let writer = &mut *guard;
+        let _disk_guard = Self::lock_disk(&writer.file, FlockArg::LockExclusive)?;
         if check_admission {
             self.sync.check_admission()?;
         }
-        let old_length = Self::repair_tail(&mut file)?;
-        if let Err(error) = file.write_all(&data) {
-            file.set_len(old_length)?;
+        // Another process may have appended, or a torn row may sit at the end.
+        if !Self::tail_is_current(&writer.file, writer.tail)? {
+            writer.tail = Self::find_tail(&writer.file)?;
+        }
+        let end = writer.tail + data.len() as u64;
+        if end > writer.file.metadata()?.len() {
+            Self::grow(&writer.file)?;
+        }
+        if let Err(error) = writer.file.write_all_at(&data, writer.tail) {
+            // Best effort: zero what may have landed so the tail stays at a row boundary.
+            let _ = writer.file.write_all_at(&vec![0; data.len()], writer.tail);
             return Err(error);
         }
+        writer.tail = end;
         Ok(())
+    }
+
+    /// Add zero padding and make the new blocks and the file size durable at once.
+    ///
+    /// This is the only append-path step that changes file metadata. It runs once
+    /// per `AUDIT_CHUNK` bytes of rows, so its cost is spread over thousands of rows.
+    fn grow(file: &File) -> io::Result<()> {
+        use std::os::unix::fs::FileExt as _;
+        let length = file.metadata()?.len();
+        file.write_all_at(&vec![0; AUDIT_CHUNK as usize], length)?;
+        file.sync_data()
+    }
+
+    /// Check that the cached tail still sits right after a committed row.
+    fn tail_is_current(file: &File, tail: u64) -> io::Result<bool> {
+        use std::os::unix::fs::FileExt as _;
+        let mut byte = [0];
+        if tail > 0 && (file.read_exact_at(&mut byte, tail - 1).is_err() || byte[0] != b'\n') {
+            return Ok(false);
+        }
+        match file.read_exact_at(&mut byte, tail) {
+            Ok(()) => Ok(byte[0] == 0),
+            // The file ends exactly at the tail: no padding is left.
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     /// Hold an advisory lock for complete appends and a consistent view of the tail.
@@ -334,31 +389,64 @@ impl Audit {
         Flock::lock(file.try_clone()?, mode).map_err(|(_, error)| io::Error::from(error))
     }
 
-    /// Discard an interrupted append while holding the cross-process writer lock.
-    fn repair_tail(file: &mut File) -> io::Result<u64> {
+    /// Find the end of committed rows and zero any interrupted row after it.
+    ///
+    /// Call it while holding the cross-process writer lock. The scan reads the
+    /// file from the start, so it runs at open and after a torn tail, never per row.
+    fn find_tail(file: &File) -> io::Result<u64> {
         use std::os::unix::fs::FileExt as _;
-
-        let length = file.metadata()?.len();
-        if length == 0 {
+        let mut block = zeroize::Zeroizing::new(vec![0; 1024 * 1024]);
+        let mut offset = 0;
+        let end = loop {
+            let count = file.read_at(&mut block, offset)?;
+            if count == 0 {
+                break offset;
+            }
+            if let Some(zero) = block[..count].iter().position(|byte| *byte == 0) {
+                break offset + zero as u64;
+            }
+            offset += count as u64;
+        };
+        if end == 0 {
             return Ok(0);
         }
-        // A newline commits the row. Scan the bounded tail only after a torn write.
-        let mut last = zeroize::Zeroizing::new([0]);
-        file.read_exact_at(last.as_mut(), length - 1)?;
-        if last[0] == b'\n' {
-            return Ok(length);
-        }
-        let start = length.saturating_sub(4096);
-        file.seek(SeekFrom::Start(start))?;
-        let mut tail = zeroize::Zeroizing::new(Vec::with_capacity(4097));
-        file.take(4096).read_to_end(&mut tail)?;
-        let complete = match tail.iter().rposition(|byte| *byte == b'\n') {
-            Some(index) => start + index as u64 + 1,
-            None if start == 0 => 0,
-            None => return Err(io::ErrorKind::InvalidData.into()),
+        let mut last = [0];
+        file.read_exact_at(&mut last, end - 1)?;
+        let complete = if last[0] == b'\n' {
+            end
+        } else {
+            // A row was cut short. Keep the complete prefix.
+            let start = end.saturating_sub(4096);
+            let mut tail = zeroize::Zeroizing::new(vec![0; (end - start) as usize]);
+            file.read_exact_at(&mut tail, start)?;
+            match tail.iter().rposition(|byte| *byte == b'\n') {
+                Some(index) => start + index as u64 + 1,
+                None if start == 0 => 0,
+                None => return Err(io::ErrorKind::InvalidData.into()),
+            }
         };
-        file.set_len(complete)?;
+        if complete < end {
+            file.write_all_at(&vec![0; (end - complete) as usize], complete)?;
+        }
         Ok(complete)
+    }
+
+    /// Return the end of committed data by skipping the zero padding from the file end.
+    fn data_end(file: &File) -> io::Result<u64> {
+        use std::os::unix::fs::FileExt as _;
+        let length = file.metadata()?.len();
+        let mut block = zeroize::Zeroizing::new(vec![0; 64 * 1024]);
+        let mut end = length;
+        while end > 0 {
+            let start = end.saturating_sub(block.len() as u64);
+            let count = (end - start) as usize;
+            file.read_exact_at(&mut block[..count], start)?;
+            if let Some(index) = block[..count].iter().rposition(|byte| *byte != 0) {
+                return Ok(start + index as u64 + 1);
+            }
+            end = start;
+        }
+        Ok(0)
     }
 
     /// Read a bounded page of recent audit records.
@@ -372,10 +460,10 @@ impl Audit {
         let start = {
             let mut file = Self::open_file(path, false)?;
             let _disk_guard = Self::lock_disk(&file, FlockArg::LockShared)?;
-            let length = file.metadata()?.len();
+            let length = Self::data_end(&file)?;
             let start = length.saturating_sub(MAX_RECENT_AUDIT_BYTES);
             file.seek(SeekFrom::Start(start))?;
-            file.take(MAX_RECENT_AUDIT_BYTES).read_to_end(&mut tail)?;
+            file.take(length - start).read_to_end(&mut tail)?;
             start
         };
         let Some(last) = tail.iter().rposition(|byte| *byte == b'\n') else {
