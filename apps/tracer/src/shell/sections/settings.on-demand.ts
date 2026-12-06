@@ -22,6 +22,7 @@ import { suffixRoute } from "../route";
 import { quickTerminalEnabled, setQuickTerminalEnabled } from "./quick-terminal.on-demand";
 import { onPicturesChange, picturesEnabled, setPicturesEnabled } from "../../canvas/themes/pictures";
 import { mountFrameMeter } from "../settings-meter";
+import { isHomeScreenApp } from "../../../../../packages/ui/src/home-screen-nudge";
 
 /** The existing signed-in Settings services and the shell's opener. */
 export interface SettingsDependencies extends SettingsPanelContext {
@@ -177,6 +178,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
   const overview = (context: ViewContext): MountedView => {
     const definitions = new Map<string, WindowTarget>();
     const developer = { section: "settings", kind: "developer", ref: "" };
+    const device = { section: "settings", kind: "device", ref: "" };
     /** Opens the selected item in the shell. */
     const open = (id: string): void => {
       const target = definitions.get(id);
@@ -208,6 +210,8 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         });
         return items.length ? [{ id: comp.id, heading: comp.title, items }] : [];
       });
+      definitions.set("device", device);
+      groups.push({ id: "device", items: [{ id: "device", title: "This device", icon: ICONS.terminal }] });
       definitions.set("developer", developer);
       groups.push({ id: "developer", items: [{ id: "developer", title: "Developer", icon: ICONS.code }] });
       if (deps.phoneBar) {
@@ -243,6 +247,23 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
       },
     });
   }
+  // What belongs to this device alone. The Home Screen guide is here for good: the nudge in an iPhone Safari tab can be dismissed, this cannot go away.
+  registry.register({
+    section: "settings", kind: "device", title: "This device", icon: ICONS.terminal, order: 70,
+    route: suffixRoute(["this-device"]), navigation: () => "",
+    mount(context) {
+      context.setTitle("This device", "Settings");
+      const group = createInsetGroup("Home Screen");
+      const show = document.createElement("button");
+      show.type = "button";
+      show.className = "ui-list-tint ui-a2hs-row";
+      show.textContent = isHomeScreenApp() ? "You are using the Home Screen app. Show the steps anyway" : "Show me how to add it to the Home Screen";
+      show.addEventListener("click", () => { void onDemand(() => import("../home-nudge.on-demand")).then(({ showHomeScreenGuide }) => showHomeScreenGuide(context.stage, false)); });
+      group.card.append(show);
+      context.body.append(group.root);
+      return { dispose() { group.root.remove(); } };
+    },
+  });
   registry.register({
     section: "settings", kind: "developer", title: "Developer", icon: ICONS.code, order: 80,
     route: suffixRoute(["developer"]), navigation: () => "",
@@ -362,6 +383,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         const spot = live.find((item) => item.comp.id === page && item.group.id === group);
         return spot ? [entry(row.label, row.icon, targetFor(spot, id), row.hint)] : [];
       }),
+      entry("This device", ICONS.terminal, { section: "settings", kind: "device", ref: "" }, "Home Screen"),
       entry("Developer", ICONS.code, { section: "settings", kind: "developer", ref: "" }, "Frame rate meter"),
       ...(deps.phoneBar ? [entry("Tab bar", ICONS.gear, tabBarTarget, "Phone navigation")] : []),
     ];

@@ -1642,3 +1642,26 @@
 .ui-theme-strip[data-fade~="right"] { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - var(--ui-theme-pad)), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - var(--ui-theme-pad)), transparent); }
 .ui-theme-strip[data-fade="left right"] { -webkit-mask-image: linear-gradient(90deg, transparent, #000 var(--ui-theme-pad), #000 calc(100% - var(--ui-theme-pad)), transparent); mask-image: linear-gradient(90deg, transparent, #000 var(--ui-theme-pad), #000 calc(100% - var(--ui-theme-pad)), transparent); }
 
+
+/* The Add to Home Screen guide (home-screen-nudge.ts): a friendly heading, the reason, three pictured steps, two buttons.
+   The guide is three rows: the words, the steps, the buttons. The sheet caps its height, so on a small phone the steps are the part that scrolls and the
+   buttons stay whole on the sheet below them, in the sheet's own material (owner, 2026-12-06: no band behind them; J1911: they were cut off at 667 pt). */
+.ui-a2hs { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 0; gap: 0.75rem; padding: 0.25rem 1.25rem calc(0.5rem + env(safe-area-inset-bottom)); }
+.ui-a2hs-title { margin: 0; font: var(--ui-type-h2, 600 1.25rem/1.25 var(--font-ui)); color: var(--fg); }
+.ui-a2hs-why { margin: 0.375rem 0 0; color: var(--fg-2); font: var(--ui-type-body, 400 0.9375rem/1.4 var(--font-ui)); }
+.ui-a2hs-steps { display: grid; align-content: start; gap: 0.5rem; min-height: 0; margin: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; list-style: none; }
+.ui-a2hs-step { display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 0.75rem; border-radius: var(--r-lg, 1rem); background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.ui-a2hs-pic { position: relative; flex: none; display: grid; place-items: center; width: 2.75rem; height: 2.75rem; border-radius: 0.75rem; background: var(--accent-soft, color-mix(in oklab, var(--accent) 16%, transparent)); color: var(--accent); }
+.ui-a2hs-pic svg { width: 1.5rem; height: 1.5rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.ui-a2hs-pic b { position: absolute; top: -0.3125rem; left: -0.3125rem; display: grid; place-items: center; width: 1.125rem; height: 1.125rem; border-radius: 50%; background: var(--accent); color: var(--bg); font: 600 0.6875rem/1 var(--font-ui); }
+.ui-a2hs-words { display: grid; gap: 0.125rem; min-width: 0; color: var(--fg-2); font: var(--ui-type-small, 400 0.8125rem/1.35 var(--font-ui)); }
+.ui-a2hs-words strong { color: var(--fg); font-weight: 600; font-size: 0.9375rem; }
+/* The buttons stand in the sheet's own material, with no band behind them (owner, 2026-12-06: a solid black band behind "Don't show again / Later"). */
+.ui-a2hs-buttons { display: flex; gap: 0.5rem; justify-content: flex-end; padding-block: 0.5rem; background: none; }
+.ui-a2hs-press { display: flex; align-items: center; gap: 0.75rem; inline-size: 100%; min-height: 2.75rem; margin: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: start; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.ui-a2hs-press:active { transform: scale(var(--ui-press-scale, 0.97)); }
+.ui-a2hs-buttons button { min-height: 2.75rem; padding: 0 1rem; border: 1px solid var(--overlay-line, transparent); border-radius: var(--r-pill, 999px); background: transparent; color: var(--fg); font: 500 0.9375rem/1 var(--font-ui); cursor: pointer; }
+.ui-a2hs-buttons .ui-a2hs-done { background: var(--accent); border-color: transparent; color: var(--bg); }
+.ui-a2hs-buttons button:active { transform: scale(var(--ui-press-scale, 0.97)); }
+/* The row of Settings → This device that opens the guide: a plain button across the card, as tall as a touch row. */
+.ui-a2hs-row { display: flex; align-items: center; inline-size: 100%; min-height: 2.75rem; margin: 0; padding: 0.5rem 1rem; border: 0; color: var(--fg); font: inherit; text-align: start; cursor: pointer; }
