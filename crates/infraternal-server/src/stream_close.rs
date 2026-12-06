@@ -143,6 +143,19 @@ pub(crate) const ATTACH_REFUSED: CloseReason = CloseReason::new(
     "terminal_attach_refused",
     "the server refused the terminal attachment",
 );
+/// The rules refused a terminal because they no longer allow the account its shell runs as.
+pub(crate) const ACCESS_ENDED: CloseReason = CloseReason::new(
+    "auth_resume_refusal",
+    "terminal_access_ended",
+    infraternal_protocol::ACCESS_ENDED_REASON,
+);
+/// The rules could not be applied to a terminal because the account it runs as was never
+/// recorded (it started before the update). The words tell the person the next step.
+pub(crate) const ACCESS_UNCONFIRMED: CloseReason = CloseReason::new(
+    "auth_resume_refusal",
+    "terminal_account_unconfirmed",
+    infraternal_protocol::ACCESS_UNCONFIRMED_REASON,
+);
 /// An attach naming a session this account has no record of. The line never carries
 /// the named id: it may be another account's session, and logging it would let a
 /// client write arbitrary ids into the log.

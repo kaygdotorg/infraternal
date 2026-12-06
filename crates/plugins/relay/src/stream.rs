@@ -187,6 +187,9 @@ impl Client {
                 () = write => {}
                 _ = closing.changed() => {}
             }
+            drop(reader);
+            drop(writer);
+            drop(closing);
         });
         (
             Self {
@@ -243,6 +246,11 @@ impl Client {
     /// Stop the driver and release its queues.
     pub fn close(&self) {
         self.closed.send_replace(true);
+    }
+
+    /// Wait for the driver to drop both halves of the transport after close.
+    pub async fn wait_closed(&self) {
+        self.closed.closed().await;
     }
 }
 

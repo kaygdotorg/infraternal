@@ -2266,6 +2266,17 @@ impl Store {
         u64::try_from(id).ok().map(NodeId)
     }
 
+    /// Resolve a stable mesh node to its currently enrolled channel identity.
+    pub(crate) async fn host_for_node(&self, node: NodeId) -> Option<String> {
+        sqlx::query_scalar("SELECT dataplane_host FROM mesh_nodes WHERE id=?")
+            .bind(i64::try_from(node.0).ok()?)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
     /// Check durable membership removal even if the host has no active mesh identity.
     pub(crate) async fn membership_removed(&self, host: &str) -> bool {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mesh_dataplane_removed WHERE host=?)")

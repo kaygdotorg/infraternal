@@ -230,6 +230,8 @@ impl Auth {
             self.recovery_changes
                 .commit(tx, user, Some(self.revocations.clone()))
                 .await?;
+            // The recovery ended every sign-in of the person.
+            self.sessions_ended();
         } else {
             tx.commit().await?;
         }

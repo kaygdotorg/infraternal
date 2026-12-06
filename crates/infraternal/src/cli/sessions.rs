@@ -125,7 +125,7 @@ fn typo_hint(
 /// Keep literal controls out of the diagnostic while preserving the copied shell argument.
 fn retry_argument(argument: &str) -> String {
     if !argument.chars().any(char::is_control) {
-        return crate::shell_quote(argument);
+        return infraternal_plugin_api::present::shell_quote(argument);
     }
     let escaped: String = argument
         .bytes()

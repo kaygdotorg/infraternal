@@ -19,11 +19,14 @@ mod credential_proxy;
 mod crypto;
 /// Who may approve a waiting request, how it is named, and its audit record (#580).
 mod device_approval;
+pub(crate) use device_approval::can_approve_devices;
 mod devices;
 #[cfg(feature = "remote")]
 pub(crate) use devices::ApprovedMachineJoin;
 #[cfg(all(feature = "remote", any(test, feature = "parser-checks")))]
 pub(crate) use devices::check_join_machine_sample;
+/// Browser extension enrollment and session-scoped profile revocation.
+mod extension_profiles;
 mod http;
 /// Same-account API key inventory and revocation.
 pub(crate) mod keys;
@@ -43,6 +46,7 @@ pub(crate) use people_command::{
 /// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
+pub(crate) use extension_profiles::{ExtensionProfileRoute, extension_profile_route};
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
 mod recovery;
 mod recovery_rotation;
@@ -281,6 +285,9 @@ impl Pending {
     }
 }
 
+/// Signals that sign-in state changed. The listener reads the committed state.
+pub(crate) type SessionObserver = Arc<dyn Fn() + Send + Sync>;
+
 /// Shared auth library state. Configure the public HTTPS origin explicitly; proxy headers cannot change it.
 #[derive(Clone)]
 pub struct Auth {
@@ -293,7 +300,14 @@ pub struct Auth {
     db: Option<infraternal_db::Database>,
     webauthn: Arc<Webauthn>,
     origin: String,
+    /// Told when sign-ins ended, so direct node connections under them can be cut (#580).
+    sign_out_observer: Arc<std::sync::OnceLock<SessionObserver>>,
+    /// Told when activity moves a sign-in's deadline, so a direct connection
+    /// waiting on that deadline can renew without an idle timer.
+    session_extended_observer: Arc<std::sync::OnceLock<SessionObserver>>,
     system_service: bool,
+    /// The live server paths are shown only before initial enrollment.
+    setup_data_dir: Option<Arc<str>>,
     /// Shared with socket plugins and SQL writers. Ordinary checks do one atomic load.
     pub(crate) admin_window: infraternal_plugin_api::AdminWindow,
     /// Serializes durable admin-window writes and publication to the shared cache.
@@ -307,15 +321,17 @@ pub struct Auth {
     action_approvals: people_command::PeopleCommands,
     /// Approval commits wake only waiters that hold the matching poll capability.
     join_approval_changes: Arc<account_events::AccountEvents>,
+    /// Committed invalidations for the Inbox approval list and account reports.
+    inbox_changes: Arc<account_events::AccountEvents>,
+    /// Each account's own committed changes to waiting-device approval authority.
+    inbox_role_changes: Arc<account_events::AccountEvents>,
     /// Cap long requests even when clients reuse a valid capability.
     join_approval_waiters: Arc<tokio::sync::Semaphore>,
-    /// Pending device approvals visible to the owner and administrators.
-    pub(crate) waiting_devices_events: crate::inbox_events::InboxEvents,
-    /// Access reports visible to the owner. The remote store shares this source.
-    pub(crate) access_reports_events: crate::inbox_events::InboxEvents,
     recovery_changes: Arc<account_events::AccountEvents>,
     recovery_clock: Arc<recovery::Clock>,
     revocations: Arc<account_events::AccountEvents>,
+    /// Profiles and one-use installation approvals shared by the auth router.
+    extension_profiles: Arc<extension_profiles::Profiles>,
     /// Browser receipts are bound to the session that requested the key review.
     key_reviews: Arc<Mutex<reviews::Reviews>>,
     /// Pace key audit pruning on session-only traffic without an idle worker.
@@ -392,26 +408,40 @@ impl Auth {
         &self.origin
     }
 
-    /// Mark the server's public setup instructions for its installed service scope.
-    pub(crate) fn with_system_service(mut self, system_service: bool) -> Self {
+    /// Bind setup instructions to the live server's service scope and socket directory.
+    pub(crate) fn with_setup_location(
+        mut self,
+        system_service: bool,
+        data_dir: Option<&str>,
+    ) -> Self {
         self.system_service = system_service;
+        self.setup_data_dir = data_dir.map(Arc::from);
         self
     }
 
-    /// Command shown beside the first-run token, derived from the action definition.
-    fn setup_token_command(&self) -> String {
-        #[cfg(feature = "cli-plugin")]
-        {
-            crate::cli::setup_token_command(self.system_service)
+    /// Show the copyable local command. This page is public, so it names the
+    /// data folder only while setup is open and only where the CLI cannot find
+    /// the folder by itself: a foreground server, a user service, or macOS
+    /// launchd. An installed system service is found from its unit file, so
+    /// its command stays `sudo infraternal server setup-token` (sudo because
+    /// the service's data belongs to root).
+    fn setup_token_command(&self, required: bool) -> String {
+        if self.system_service {
+            return crate::cli::setup_token_command(true, None);
         }
-        #[cfg(not(feature = "cli-plugin"))]
-        {
-            if self.system_service {
-                "sudo infraternal server setup-token".to_owned()
-            } else {
-                "infraternal server setup-token".to_owned()
-            }
+        let data_dir = if required {
+            self.setup_data_dir.as_deref()
+        } else {
+            None
+        };
+        if let Some(data_dir) = data_dir {
+            // Binding can use a short relative socket path even when its
+            // absolute path is too long for connect. Run from the socket directory.
+            let directory = infraternal_plugin_api::present::shell_quote(data_dir);
+            let command = crate::cli::setup_token_command(false, Some("."));
+            return format!("cd {directory} && {command}");
         }
+        crate::cli::setup_token_command(false, None)
     }
 
     /// Subscribe to the successful owner-enrollment event used to retire its CLI socket.
@@ -461,7 +491,10 @@ impl Auth {
             db,
             webauthn: Arc::new(webauthn),
             origin: url.origin().ascii_serialization(),
+            sign_out_observer: Arc::default(),
+            session_extended_observer: Arc::default(),
             system_service: false,
+            setup_data_dir: None,
             admin_window,
             admin_window_update: Arc::default(),
             pending: Arc::default(),
@@ -471,12 +504,13 @@ impl Auth {
             #[cfg(feature = "remote")]
             action_approvals: people_command::PeopleCommands::default(),
             join_approval_changes: Arc::default(),
+            inbox_changes: Arc::default(),
+            inbox_role_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
-            waiting_devices_events: crate::inbox_events::InboxEvents::default(),
-            access_reports_events: crate::inbox_events::InboxEvents::default(),
             recovery_changes: Arc::default(),
             recovery_clock,
             revocations: Arc::default(),
+            extension_profiles: Arc::default(),
             key_reviews: Arc::default(),
             key_audit_pruned_at: Arc::default(),
             session_clock_floor: Arc::default(),

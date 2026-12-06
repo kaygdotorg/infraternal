@@ -2503,6 +2503,7 @@ dependencies = [
  "bytes",
  "dns-lookup",
  "hickory-proto",
+ "infraternal-protocol",
  "openssl",
  "ring",
  "serde",
@@ -2670,6 +2671,7 @@ dependencies = [
 name = "infraternal-plugin-remote"
 version = "0.1.0"
 dependencies = [
+ "base16ct",
  "bytes",
  "infraternal-link",
  "infraternal-plugin-api",
@@ -2836,6 +2838,7 @@ dependencies = [
  "infraternal-plugin-ssh",
  "infraternal-protocol",
  "infraternal-shim",
+ "infraternal-sig",
  "infraternal-sign-in",
  "infraternal-test-support",
  "nix 0.32.0",
@@ -2903,6 +2906,16 @@ dependencies = [
  "libcrux-ml-dsa",
  "sha2",
  "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "infraternal-sig-wasm"
+version = "0.1.0"
+dependencies = [
+ "infraternal-sig",
+ "js-sys",
+ "wasm-bindgen",
  "zeroize",
 ]
 

@@ -295,6 +295,8 @@ async fn advance_through_authority_wait<T>(
 mod cap_review_r3 {
     use super::*;
 
+    /// A socket state over an in-memory database with one signed-in person, and that
+    /// person's id; the rule engine is stopped (see `without_rule_engine`).
     async fn fixture() -> (WebSocketState, String) {
         let (pool, user, _) = database().await;
         let auth = Auth::new(
@@ -317,7 +319,9 @@ mod cap_review_r3 {
         let state = WebSocketState::new(auth, pool, EmbeddedAgent::from_test_socket(socket))
             .await
             .unwrap();
-        (state, user)
+        // These tests arm a progress callback on the pool's only connection and
+        // expect the next read to be their own: the rule engine stays out of it.
+        (state.without_rule_engine(), user)
     }
 
     /// Thirty-two simultaneous callers exhaust all four places, but only four

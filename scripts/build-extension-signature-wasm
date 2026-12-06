@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Build the D434 browser extension signer with the pinned browser toolchain.
+set -euo pipefail
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+out="${1:?usage: scripts/build-extension-signature-wasm <out-dir> [--bench]}"
+features=()
+case "${2:-}" in
+    --bench) features=(--features bench) ;;
+    '') ;;
+    *) exit 2 ;;
+esac
+mkdir -p -- "$out"
+out="$(cd -- "$out" && pwd -P)"
+cd -- "$root"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+mkdir -p -- "$CARGO_TARGET_DIR"
+CARGO_TARGET_DIR="$(cd -- "$CARGO_TARGET_DIR" && pwd -P)"
+
+wanted="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)"
+have="$(wasm-bindgen --version | awk '{ print $2 }')"
+[[ "$have" == "$wanted" ]] || {
+    printf 'wasm-bindgen %s is installed; Cargo.lock needs %s\n' "$have" "$wanted" >&2
+    exit 1
+}
+CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_STRIP=false \
+    cargo build --locked --release --target wasm32-unknown-unknown -p infraternal-sig-wasm "${features[@]}"
+
+wasm-bindgen --target web --no-typescript --out-name signature-core --out-dir "$out" \
+    "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/infraternal_sig_wasm.wasm"
+wasm="$out/signature-core_bg.wasm"
+wasm-opt -Os --strip-debug --strip-producers \
+    --enable-bulk-memory --enable-bulk-memory-opt --enable-sign-ext \
+    --enable-mutable-globals --enable-nontrapping-float-to-int \
+    --enable-multivalue --enable-reference-types \
+    "$wasm" -o "$wasm.opt"
+mv -- "$wasm.opt" "$wasm"
+printf 'signature-core_bg.wasm raw=%s gzip=%s\n' "$(wc -c < "$wasm")" "$(gzip -9 -c "$wasm" | wc -c)"

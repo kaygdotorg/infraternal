@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, Write};
 use tower::ServiceExt;
 
+/// Serve a browser auth fixture over private stdio with an explicitly issued setup token.
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -28,22 +29,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs(),
     )?;
-    let mut token = String::new();
-    auth.bootstrap(now, |banner| {
-        banner
-            .lines()
-            .nth(1)
-            .unwrap_or_default()
-            .clone_into(&mut token);
-    })
-    .await?;
+    let token = auth.issue_setup_token(now).await?;
     let app = router(auth);
     let legacy = std::env::var("AUTH_TEST_PRF_VERSION")
         .ok()
         .filter(|version| matches!(version.as_str(), "v1" | "v2"));
     let stdout = io::stdout();
     let mut output = stdout.lock();
-    writeln!(output, "{}", json!({"setup_token":token}))?;
+    writeln!(output, "{}", json!({"setup_token":token.as_str()}))?;
     output.flush()?;
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line?)?;
