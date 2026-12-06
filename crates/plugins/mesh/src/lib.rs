@@ -50,6 +50,12 @@ pub mod netlink;
 #[cfg(all(feature = "agent", target_os = "linux"))]
 pub mod wireguard;
 
+/// Linux packet notifications used to start link checks on outbound traffic.
+#[cfg(all(feature = "relay", target_os = "linux"))]
+mod direct_activity;
+/// Authenticated tunnel echoes for the Linux direct-path monitor.
+#[cfg(all(feature = "relay", target_os = "linux"))]
+mod direct_monitor_echo;
 #[cfg(all(feature = "relay", target_os = "linux"))]
 pub mod seam;
 
@@ -62,6 +68,15 @@ pub mod connection_state;
 #[cfg(all(feature = "agent", target_os = "linux"))]
 pub mod proxy_access;
 
+/// Bounded exact port policies used by access reviews.
+#[cfg(feature = "server")]
+mod review_ports;
+/// Session-bound confirmation receipts for completed access reviews.
+#[cfg(feature = "server")]
+mod review_receipt;
+/// Reports the effective changes when the mesh-wide starter is replaced.
+#[cfg(feature = "server")]
+mod starter_preview;
 #[cfg(feature = "server")]
 pub mod store;
 
@@ -147,6 +162,10 @@ pub mod dns;
 /// Routes mesh DNS suffixes through the host's per-link resolver configuration.
 mod dns_integration;
 
+/// Journals and projects Linux DNS address reuse.
+#[cfg(all(feature = "agent", feature = "mesh-dns", target_os = "linux"))]
+mod node_dns_reuse;
+
 /// Answers DNS queries from the Mac node's tunnel read path (#146, J1027 F2).
 #[cfg(all(feature = "mesh-dns", feature = "agent", target_os = "macos"))]
 use infraternal_mesh_node::tunnel_dns;
@@ -220,6 +239,9 @@ mod test_caller;
 
 #[cfg(feature = "server")]
 pub mod node_coordination;
+/// Forwards path recovery notices between authorized hosts.
+#[cfg(feature = "server")]
+mod wake_coordinator;
 
 /// The coordinator's durable `WireGuard` key rotation driver (D166, #285).
 #[cfg(feature = "server")]

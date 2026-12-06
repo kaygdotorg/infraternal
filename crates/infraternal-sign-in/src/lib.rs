@@ -34,6 +34,8 @@ use zeroize::Zeroizing;
 /// The three words a waiting device and its approval page both show.
 mod match_words;
 pub use match_words::{MATCH_WORD_COUNT, device_match_words, match_words, stored_match_words};
+/// Private-input setup keys and the unattended join request (D370, D449).
+pub mod setup_key;
 
 /// The scopes every sign-in asks for.
 pub const SCOPES: [&str; 3] = ["hosts:read", "sessions:read", "status:read"];
@@ -41,12 +43,14 @@ pub const SCOPES: [&str; 3] = ["hosts:read", "sessions:read", "status:read"];
 pub const ADMIN_WINDOW_SCOPE: &str = "security:admin-window";
 /// Scopes a caller may add on top of [`SCOPES`] when it asks explicitly.
 ///
+/// `access:read` covers rule details and review.
 /// `settings:*` covers the server's update actions and `mesh:*` the publish node actions (D371,
 /// #686); `people:*` covers the People commands (#643); `keys:*` lists and revokes the caller's own
 /// API keys (#741). A passkey tap approves the exact list, and a key's person still needs the
 /// grant: a scope never gives anyone more than they hold.
-pub const ADDITIONAL_SCOPES: [&str; 13] = [
+pub const ADDITIONAL_SCOPES: [&str; 14] = [
     "hosts:write",
+    "access:read",
     "terminal:connect",
     "actions:dry-run",
     "people:read",

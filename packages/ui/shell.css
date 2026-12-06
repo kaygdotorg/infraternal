@@ -1,0 +1,468 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Shared components loaded with the app shell. Sizes use shell and shared UI tokens. */
+
+/* ---- Split handle (split-handle.ts) ---------------------------------------------------------------------------- */
+.ui-split { display: grid; place-items: center; touch-action: none; outline: none; -webkit-user-select: none; user-select: none; }
+.ui-split[data-axis="x"] { width: var(--ui-split-hit); cursor: col-resize; }
+.ui-split[data-axis="y"] { height: var(--ui-split-hit); cursor: row-resize; }
+.ui-split-mark { border-radius: var(--r-pill); background: color-mix(in oklab, var(--fg) 40%, transparent); opacity: 0; transition: opacity var(--t-press) var(--ease-out), background-color var(--t-press) var(--ease-out); }
+.ui-split[data-axis="x"] > .ui-split-mark { width: var(--ui-split-mark-width); height: var(--ui-split-mark-length); }
+.ui-split[data-axis="y"] > .ui-split-mark { height: var(--ui-split-mark-width); width: var(--ui-split-mark-length); }
+.ui-split[data-variant="faded"] > .ui-split-mark { opacity: 0.55; }
+@media (hover: hover) { .ui-split:hover > .ui-split-mark { opacity: 1; } }
+.ui-split[data-dragging] > .ui-split-mark { opacity: 1; background: var(--accent); }
+[data-focus-ring="on"] .ui-split:focus-visible > .ui-split-mark { opacity: 1; background: var(--accent); }
+
+/* ---- Drag shield (drag-shield.ts): one clear sheet takes the pointer during a drag ------------------------------ */
+.ui-drag-shield { position: fixed; z-index: 2147483647; inset: 0; touch-action: none; -webkit-user-select: none; user-select: none; }
+
+/* ---- Grouped list (grouped-list.ts) ---------------------------------------------------------------------------- */
+.ui-grouped-list { display: flex; flex-direction: column; gap: var(--sh-group-gap, 1rem); }
+.ui-grouped-section { display: flex; flex-direction: column; }
+.ui-row-card > .ui-grouped-row.ui-swipe-row { border-radius: 0; }
+/* A finger that starts sideways on a row is the row's swipe and never the browser's pan: said before the first touch,
+   because a browser decides it as the finger goes down. */
+.ui-grouped-row { touch-action: pan-y; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+/* While a row asks for a confirmation, the question stands in the row's place: the row's own words and marks leave. */
+.ui-grouped-row[data-asking] { position: relative; }
+.ui-grouped-row[data-asking] > .ui-grouped-leaf { pointer-events: none; }
+.ui-grouped-row[data-asking] > .ui-grouped-leaf > * { opacity: 0; }
+.ui-row-card > .ui-grouped-row:first-child { border-start-start-radius: var(--ui-row-corner); border-start-end-radius: var(--ui-row-corner); }
+.ui-row-card > .ui-grouped-row:last-child { border-end-start-radius: var(--ui-row-corner); border-end-end-radius: var(--ui-row-corner); }
+.ui-grouped-leaf {
+  display: flex; align-items: center; gap: var(--sh-gap-icon, 0.5rem); box-sizing: border-box; width: 100%; min-height: var(--sh-row-one, 2rem);
+  padding: 0 var(--sh-row-pad, 0.75rem); border: 0; background: none; color: var(--fg);
+  font: var(--sh-type-row, var(--ui-type-body)); letter-spacing: var(--ui-tracking); text-align: start; cursor: default; outline: none;
+}
+/* A row with a switch (grouped-list.ts `toggle`): the switch sits after the tap area, so the two never nest. */
+.ui-grouped-row[data-toggle] { display: flex; align-items: center; }
+.ui-grouped-row[data-toggle] > .ui-grouped-leaf { flex: 1; width: auto; min-width: 0; }
+.ui-grouped-row[data-toggle] > .ui-switch { margin-inline-end: var(--sh-row-pad, 0.75rem); }
+.ui-grouped-empty { padding: 0 var(--sh-row-pad, 0.75rem); min-height: var(--sh-row-one, 2rem); display: flex; align-items: center; color: var(--ui-text-secondary); font: var(--sh-type-detail, var(--ui-type-label)); }
+/* Reorder by drag (grouped-list.ts `onReorder`): the lifted row follows the pointer, a line shows where it will land. */
+.ui-grouped-list[data-reordering] { touch-action: none; cursor: grabbing; }
+.ui-grouped-row[data-dragging] { position: relative; z-index: 2; pointer-events: none; background: var(--bg-2, var(--bg)); box-shadow: 0 0.25rem 0.75rem color-mix(in oklab, var(--fg) 18%, transparent); }
+.ui-grouped-row[data-drop="before"] { box-shadow: inset 0 2px 0 var(--accent); }
+.ui-grouped-row[data-drop="after"] { box-shadow: inset 0 -2px 0 var(--accent); }
+.ui-grouped-section[data-drop-into] .ui-row-card { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ui-grouped-leaf:has(.ui-grouped-detail) { min-height: var(--sh-row-two, 2.75rem); }
+/* The separator starts where the row's text starts (TASTE): after the icon, when rows have one. */
+.ui-grouped-list .ui-row-card:has(.ui-grouped-mark) { --ui-row-separator-inset: calc(var(--sh-row-pad, 0.75rem) + var(--sh-icon, 1rem) + var(--sh-gap-icon, 0.5rem)); }
+/* Selection has a second cue besides the tint, with real contrast: the row's icon takes the accent (J1524 question 3). */
+.ui-grouped-row[data-selected="true"] .ui-grouped-mark { color: var(--accent); }
+.ui-grouped-mark { position: relative; display: grid; flex: none; place-items: center; width: var(--sh-icon, var(--ui-icon)); height: var(--sh-icon, var(--ui-icon)); color: var(--fg-2); }
+.ui-grouped-mark svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: var(--sh-stroke, 1.5); stroke-linecap: round; stroke-linejoin: round; }
+.ui-grouped-mark svg.ui-host-mark { fill: currentColor; stroke: none; }
+.ui-grouped-badge { position: absolute; right: -0.125rem; bottom: -0.125rem; width: 0.4375rem; height: 0.4375rem; border-radius: 50%; box-shadow: 0 0 0 1.5px var(--bg); background: var(--fg-3); }
+.ui-grouped-badge[data-tone="ok"] { background: var(--ok); }
+.ui-grouped-badge[data-tone="warn"] { background: var(--warn); }
+.ui-grouped-badge[data-tone="danger"] { background: var(--danger); }
+.ui-grouped-text { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.ui-grouped-title, .ui-grouped-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-grouped-text { gap: var(--sh-gap-stack, 0.125rem); }
+.ui-grouped-detail { color: var(--ui-text-secondary); font: var(--sh-type-detail, var(--ui-type-label)); }
+.ui-grouped-trailing { flex: none; color: var(--fg-2); font: var(--sh-type-detail, var(--ui-type-label)); font-variant-numeric: tabular-nums; }
+[data-focus-ring="on"] .ui-grouped-leaf:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* ---- One tint under every part of a row (carried over from the J1472 study) ------------------------------------ */
+.ui-list-tint { isolation: isolate; }
+
+/* ---- Item capsule (toolbar-capsule.ts): the header's own pill and buttons -------------------------------------- */
+.ui-capsule[hidden] { display: none; }
+.ui-window-head .ui-capsule { margin-left: auto; }
+.ui-window-head .ui-capsule:not([hidden]) ~ .ui-window-actions { margin-left: 0; }
+.ui-capsule .ui-window-action[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); }
+.ui-capsule .ui-window-action[data-tone="danger"] { color: var(--danger); }
+.ui-capsule .ui-window-action svg { width: var(--ui-icon); height: var(--ui-icon); fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ---- Flat window: the shared window card without elevation ------------------------------------------------------ */
+.ui-window[data-flat] { box-shadow: none; }
+
+/* ---- Floating tab bar: the capsule tabs across a phone's bar. Every tab is labelled (J1524 section 14). --------- */
+/* Each tab is as wide as its label and shares what is left, with a full touch target; the selected mark behind it
+   glides between them (capsule-tabs.ts). */
+.sh-tabbar .ui-tabs { display: flex; flex: 1; min-width: 0; gap: 0; padding: 0; background: transparent; }
+.sh-tabbar .ui-tabs-capsule { top: 0; bottom: 0; background: color-mix(in oklab, var(--fg) 11%, transparent); box-shadow: none; }
+.sh-tabbar .ui-tab { flex: 1 1 0; flex-direction: column; justify-content: center; height: var(--sh-tab-height, 3rem); min-width: 2.75rem; padding: 0; }
+.sh-tabbar .ui-tabs[data-compact] .ui-tab[aria-selected] { padding: 0; }
+.sh-tabbar .ui-tab svg { width: var(--sh-tab-icon, 1.5rem); height: var(--sh-tab-icon, 1.5rem); stroke-width: 1.5; }
+.sh-tabbar .ui-tab[aria-selected="true"], .sh-tabbar .ui-tab[aria-selected="true"] svg { color: var(--accent); }
+/* Icons only: the name is the tab's accessible name and its tooltip. */
+.sh-tabbar .ui-tab > span { display: none; }
+
+
+/* ---- Accent picker (accent-picker.ts, from the J1472 study) ----------------------------------------------------- */
+.ui-accent { min-inline-size: 0; margin: 0; padding: var(--sh-space-12, 0.75rem); border: 0; }
+.ui-accent legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.ui-accent-options { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sh-space-8, 0.5rem); }
+.ui-accent-options :is(button, label) {
+  display: inline-flex; align-items: center; justify-content: center; min-block-size: var(--ui-control-h); min-inline-size: var(--ui-control-h); gap: 0.375rem; padding-inline: 0.5rem;
+  border: 1px solid transparent; border-radius: var(--r-pill); background: none; color: var(--fg); font: var(--ui-type-label); cursor: pointer;
+}
+.ui-accent-theme { border-color: var(--overlay-line) !important; padding-inline: 0.75rem !important; }
+.ui-accent-options button[aria-pressed="true"] { border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent); }
+.ui-accent-swatch::before { content: ""; inline-size: 1.125rem; block-size: 1.125rem; border-radius: 50%; background: var(--swatch); }
+.ui-accent-custom input[type="color"] { inline-size: 1.75rem; block-size: 1.75rem; padding: 0; border: 0; background: transparent; cursor: pointer; }
+.ui-accent-check { display: block; color: var(--ui-text-secondary); font: var(--sh-type-detail, var(--ui-type-label)); }
+.ui-accent-check:not(:empty) { margin-block-start: var(--sh-space-8, 0.5rem); }
+.ui-accent-check[data-low-contrast] { color: var(--warn); }
+
+/* ---- Select (select.ts, from the J1472 study) ------------------------------------------------------------------- */
+.ui-select {
+  display: inline-flex; align-items: center; justify-content: space-between; gap: 0.5rem; min-inline-size: 0; min-block-size: var(--ui-control-h); padding-inline: 0.625rem;
+  border: 1px solid var(--overlay-line); border-radius: var(--r-pill); background: transparent; color: var(--fg); font: var(--ui-type-body); cursor: pointer;
+}
+.ui-select > span:first-child { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-select-chevron, .ui-select-chevron svg { flex: none; display: block; width: var(--ui-icon-sm); height: var(--ui-icon-sm); }
+.ui-select-chevron svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.ui-select-list { z-index: calc(var(--z-overlay) + 6); display: flex; flex-direction: column; padding: 0.25rem; overflow: hidden; }
+.ui-select-options { display: grid; min-block-size: 0; max-block-size: min(19rem, 54vh); gap: 0.125rem; overflow: auto; overscroll-behavior: contain; }
+.ui-select-option { min-block-size: var(--ui-control-h); min-inline-size: 0; padding: 0 0.625rem; border: 0; border-radius: var(--r-xs); background: transparent; color: var(--fg); font: var(--ui-type-body); text-align: start; cursor: pointer; }
+.ui-select-option[aria-selected="true"] { background: var(--ui-row-selected, var(--accent-soft)); }
+.ui-select-option:focus-visible { background: var(--hover); }
+@media (hover: hover) { .ui-select-option:not([aria-selected="true"]):hover { background: var(--hover); } }
+
+/* ---- Semantic line marks in the shared tree (branched.ts) ------------------------------------------------------- */
+.bm-line-mark { position: relative; width: var(--sh-icon, 1rem); height: var(--sh-icon, 1rem); color: var(--fg-2); }
+.bm-line-mark svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: var(--sh-stroke, 1.5); stroke-linecap: round; stroke-linejoin: round; }
+.bm-line-state { position: absolute; inset: auto -0.1875rem -0.1875rem auto; width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--sh-sidebar-bg, var(--bg)); }
+.bm-line-state::before { width: 0.3125rem !important; height: 0.3125rem !important; }
+
+/* ---- Compact switch ---------------------------------------------------------------------------------------------- */
+/* With a pointer, a screen that asks (data-switch="compact" on an ancestor) draws the one switch smaller: a 36 by 20 track
+   inside a 28 px target, so that it never fills a 32 px row (owner, 2026-12-01). Touch keeps the full switch. */
+@media (hover: hover) and (pointer: fine) {
+  [data-switch="compact"] .ui-switch { width: 2.25rem; height: 1.75rem; }
+  [data-switch="compact"] .ui-switch::before { left: 0; width: 2.25rem; height: 1.25rem; box-sizing: border-box; }
+  [data-switch="compact"] .ui-switch::after { left: 0.1875rem; width: 0.875rem; height: 0.875rem; }
+  [data-switch="compact"] .ui-switch:checked::after { transform: translate(1rem, -50%); }
+}
+
+/* The lengths an edge writes on its scroller are read by the scroller's own mask and by nothing inside it: they do not
+   inherit, so that writing one never restyles what the scroller holds. */
+@property --ui-edge-top { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --ui-edge-top-run { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --ui-edge-bottom { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --ui-edge-bottom-run { syntax: "<length>"; inherits: false; initial-value: 0px; }
+/* ---- Edge (edge.ts): content under something fixed blurs more the nearer it is; no band, no line ----------------- */
+.ui-edge { --ui-edge-blur: 12px; --ui-edge-wash: 64%; position: absolute; z-index: var(--z-content); visibility: hidden; pointer-events: none; }
+.ui-edge[data-on] { visibility: visible; }
+/* Three layers: each blurs more over a shorter strip. A mask fades each one out, so their sum has no step. */
+.ui-edge > i { position: absolute; inset: 0; -webkit-mask-image: linear-gradient(var(--ui-edge-way, to top), transparent var(--ui-edge-from), #000 var(--ui-edge-to)); mask-image: linear-gradient(var(--ui-edge-way, to top), transparent var(--ui-edge-from), #000 var(--ui-edge-to)); -webkit-backdrop-filter: blur(var(--ui-edge-step)); backdrop-filter: blur(var(--ui-edge-step)); }
+/* The first fifth of the run, at the edge's far end, stays sharp, so a line that stands just clear of the edge is read whole. The ramp is
+   gentle (owner, 2026-12-04: "it progresses too hard too fast"): each layer is a smaller step of the one above (1/12, 1/4 and the full
+   blur), and each takes a longer way to reach its strength, so the blur grows over about twice the old distance. */
+.ui-edge > i:nth-child(1) { --ui-edge-step: calc(var(--ui-edge-blur) / 12); --ui-edge-from: calc(var(--ui-edge-run) * 0.2); --ui-edge-to: calc(var(--ui-edge-run) * 1.1); }
+.ui-edge > i:nth-child(2) { --ui-edge-step: calc(var(--ui-edge-blur) / 4); --ui-edge-from: calc(var(--ui-edge-run) * 0.55); --ui-edge-to: calc(var(--ui-edge-run) * 1.6); }
+.ui-edge > i:nth-child(3) { --ui-edge-step: var(--ui-edge-blur); --ui-edge-from: calc(var(--ui-edge-run) * 1); --ui-edge-to: calc(var(--ui-edge-run) * 2.4); }
+/* The wash of the page colour, strongest at the screen's edge and gone where the edge ends. */
+.ui-edge::after { content: ""; position: absolute; inset: 0; background: linear-gradient(var(--ui-edge-way, to top), transparent 0, color-mix(in oklab, var(--bg) calc(var(--ui-edge-wash) * 0.4), transparent) var(--ui-edge-run), color-mix(in oklab, var(--bg) var(--ui-edge-wash), transparent) 100%); }
+.ui-edge[data-side="bottom"] { --ui-edge-way: to bottom; }
+/* In place of the blur, a soft fade of the content itself: for reduced transparency, and for a device that cannot keep
+   its frame rate with the blur on (edge.ts sets data-edge="fade"). Never a solid band. */
+:root[data-edge="fade"] .ui-edge { display: none; }
+:root[data-edge="fade"] [data-edge-top] { -webkit-mask-image: linear-gradient(transparent calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px)); mask-image: linear-gradient(transparent calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px)); }
+:root[data-edge="fade"] [data-edge-bottom] { -webkit-mask-image: linear-gradient(#000 calc(100% - var(--ui-edge-bottom, 0px)), transparent calc(100% - var(--ui-edge-bottom, 0px) + var(--ui-edge-bottom-run, 0px))); mask-image: linear-gradient(#000 calc(100% - var(--ui-edge-bottom, 0px)), transparent calc(100% - var(--ui-edge-bottom, 0px) + var(--ui-edge-bottom-run, 0px))); }
+:root[data-edge="fade"] [data-edge-top][data-edge-bottom] { -webkit-mask-image: linear-gradient(transparent calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px), #000 calc(100% - var(--ui-edge-bottom, 0px)), transparent calc(100% - var(--ui-edge-bottom, 0px) + var(--ui-edge-bottom-run, 0px))); mask-image: linear-gradient(transparent calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px), #000 calc(100% - var(--ui-edge-bottom, 0px)), transparent calc(100% - var(--ui-edge-bottom, 0px) + var(--ui-edge-bottom-run, 0px))); }
+@media (prefers-reduced-transparency: reduce) {
+  .ui-edge { display: none; }
+  [data-edge-top] { -webkit-mask-image: linear-gradient(transparent calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px)); mask-image: linear-gradient(transparent calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px)); }
+  [data-edge-bottom] { -webkit-mask-image: linear-gradient(#000 calc(100% - var(--ui-edge-bottom, 0px)), transparent calc(100% - var(--ui-edge-bottom, 0px) + var(--ui-edge-bottom-run, 0px))); mask-image: linear-gradient(#000 calc(100% - var(--ui-edge-bottom, 0px)), transparent calc(100% - var(--ui-edge-bottom, 0px) + var(--ui-edge-bottom-run, 0px))); }
+  [data-edge-top][data-edge-bottom] { -webkit-mask-image: linear-gradient(transparent calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px), #000 calc(100% - var(--ui-edge-bottom, 0px)), transparent calc(100% - var(--ui-edge-bottom, 0px) + var(--ui-edge-bottom-run, 0px))); mask-image: linear-gradient(transparent calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px), #000 calc(100% - var(--ui-edge-bottom, 0px)), transparent calc(100% - var(--ui-edge-bottom, 0px) + var(--ui-edge-bottom-run, 0px))); }
+}
+
+/* ---- Theme card reset (theme-strip.ts): in the card's caption row beside the colour dots, never over the picture (owner, 2026-12-02)  -------------------------------------- */
+/* The product draws the button half outside the card's corner, over the next card on a narrow strip and under 44 px on
+   a phone. Here it stands inside the corner, and on touch its box is the 44 px target with the small mark drawn in it. */
+.ui-theme-reset { top: auto; right: 3.75rem; bottom: 0.4375rem; background: none; box-shadow: none; }
+@media (pointer: coarse) {
+  .ui-theme-reset { top: auto; right: 3.25rem; bottom: 0; width: 2.75rem; height: 2.75rem; border-radius: 0; background: none; box-shadow: none; }
+  .ui-theme-reset::before { content: none; }
+  .ui-theme-reset::after { content: none; }
+}
+
+/* ---- Off switch: a filled grey track, as the system's (owner, 2026-12-01) ---------------------------------------- */
+/* The product's off track is the card's own colour, so in a light theme it nearly vanishes next to a light card. Here the
+   off track is a grey fill with no edge; the knob is white in a light theme. */
+.sh-root .ui-switch:not(:checked)::before { border-color: transparent; background: color-mix(in oklab, var(--fg) 20%, var(--bg)); }
+:root[data-scheme="light"] .sh-root .ui-switch:not(:checked)::after { background: var(--bg); }
+
+/* ---- Key/value list: every value ends at one right edge (owner, 2026-12-02) ------------------------------------------ */
+/* A short value ("2") sits in a cell at least as wide as its touch target; left-aligned inside it, it stopped short of the
+   edge that the longer values reach. A value that shares its line with its key now ends at the cell's end. A stacked value
+   (its own line under the key) starts at the leading edge, as before. */
+.ui-kv-row:not(.ui-kv-wide) > .ui-kv-value { text-align: end; }
+/* ---- J1574 OKLab shader backdrop (Mesh & Silk, drawn once then GL context released) ------------------------------ */
+.ui-shader-backdrop { position: absolute; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; }
+.ui-shader-backdrop[hidden] { display: none; }
+.ui-shader-backdrop-fallback, .ui-shader-backdrop-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.ui-shader-backdrop-canvas[hidden] { display: none; }
+/* ---- The Quick Terminal: one floating card (D428) --------------------------------------------------------------- */
+.ui-follow-root { position: absolute; inset: 0; z-index: var(--z-overlay); pointer-events: none; overflow: hidden; }
+.ui-follow-root[hidden] { display: none; }
+/* The card is placed by transform (left and top stay 0); its size is set by the script, and a morph scales its frame. */
+.ui-follow-panel {
+  position: absolute; left: 0; top: 0; display: block; min-width: 0; min-height: 0; pointer-events: auto; overflow: hidden;
+  transform-origin: 0 0; border: 1px solid var(--overlay-line); border-radius: var(--r-lg); box-shadow: var(--large-shadow, var(--shadow));
+}
+.ui-follow-panel[hidden] { display: none; }
+/* The content layer: the header and the terminal at the card's own size. While the frame morphs it is counter-scaled. */
+.ui-follow-inner { position: absolute; left: 0; top: 0; display: flex; flex-direction: column; width: 100%; height: 100%; transform-origin: 0 0; }
+.ui-follow-ghost { position: absolute; left: 0; top: 0; z-index: 1; transform-origin: 0 0; pointer-events: none; overflow: hidden; border-radius: inherit; }
+/* The resize strips are the windows' own (.ui-window-resize); on the card they sit above its content. */
+.ui-follow-resize { z-index: 2; }
+/* A header drag moves the card: grab cursors, and the hit target is the header's empty part. */
+.ui-follow-root:not([data-sheet="true"]) .ui-follow-head { cursor: grab; }
+.ui-follow-panel[data-dragging] .ui-follow-head { cursor: grabbing; }
+.ui-follow-panel[data-dragging] { box-shadow: var(--large-shadow, var(--shadow)); }
+/* A phone: the card does not fit, so it is a near-full-height sheet from the right edge, above the floating bar. */
+.ui-follow-root[data-sheet="true"] .ui-follow-panel {
+  left: auto; top: max(var(--sh-space-12), env(safe-area-inset-top)); right: max(var(--sh-space-8), env(safe-area-inset-right));
+  width: calc(100% - var(--sh-space-16)); bottom: var(--sh-dock-height, 6rem); height: auto;
+}
+.ui-follow-root[data-sheet="true"] .ui-follow-resize { display: none; }
+
+/* Header and controls */
+.ui-follow-head {
+  display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--sh-space-8);
+  padding: var(--sh-space-8) var(--sh-space-12);
+}
+.ui-follow-pill {
+  display: inline-flex; align-items: center; gap: var(--sh-space-6); min-width: 0; max-width: 100%; height: var(--sh-control);
+  padding-inline: var(--sh-space-8); border: 1px solid var(--overlay-line); border-radius: var(--r-pill); background: transparent;
+  color: var(--fg); font: 500 var(--ui-size-button)/normal var(--font-ui); cursor: pointer;
+}
+.ui-follow-pill:hover { background: var(--hover); }
+.ui-follow-mark, .ui-follow-chevron { display: grid; place-items: center; flex: none; color: var(--fg-2); }
+.ui-follow-mark svg { width: var(--sh-icon); height: var(--sh-icon); fill: none; stroke: currentColor; stroke-width: var(--sh-stroke); stroke-linecap: round; stroke-linejoin: round; }
+.ui-follow-chevron svg { width: var(--ui-icon-sm); height: var(--ui-icon-sm); fill: none; stroke: currentColor; stroke-width: var(--sh-stroke); stroke-linecap: round; stroke-linejoin: round; }
+.ui-follow-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-follow-actions { display: flex; flex: none; align-items: center; gap: var(--sh-space-2); }
+.ui-follow-action[data-active="true"] { color: var(--accent); background: var(--accent-soft); }
+.ui-follow-action[hidden] { display: none; }
+/* The phone has no use for keyboard capture in the header: it lives in the menu. */
+.ui-follow-root[data-sheet="true"] .ui-follow-action[aria-label^="Send all keys"], .ui-follow-root[data-sheet="true"] .ui-follow-action[aria-label^="Stop sending"] { display: none; }
+
+/* Terminal body inside the card */
+.ui-follow-body { display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.ui-follow-body > .sh-body { flex: 1; min-width: 0; min-height: 0; }
+.ui-follow-body .sh-term { padding: var(--sh-space-12) var(--sh-inset); }
+
+/* While dragging or resizing the card, one transparent layer under it takes the pointer: nothing behind it reacts. */
+.ui-follow-shield { position: absolute; inset: 0; pointer-events: auto; }
+.ui-follow-shield[hidden] { display: none; }
+
+@media (prefers-reduced-motion: reduce) { .ui-follow-panel { transition: none; } }
+.ui-follow-title { display: block; min-width: 0; }
+/* On a phone the machine's name is whole; the session part makes way. */
+.sh-root[data-phone] .ui-follow-session { display: none; }
+/* The header is the card's own, above the body, so the terminal starts one content gap below it. */
+.ui-follow-body .sh-body { --sh-title-top: 0px; }
+
+.ui-impact {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sh-space-12);
+}
+.ui-impact-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sh-space-8);
+  padding: var(--sh-space-12);
+  border-radius: var(--sh-radius);
+  border: 1px solid var(--overlay-line);
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+  font: 450 var(--ui-size-label)/1.45 var(--font-ui);
+}
+.ui-impact-notice[data-tone="warn"] {
+  border-color: color-mix(in oklab, var(--warn) 40%, transparent);
+  background: color-mix(in oklab, var(--warn) 10%, transparent);
+}
+.ui-impact-notice[data-tone="danger"] {
+  border-color: color-mix(in oklab, var(--danger) 40%, transparent);
+  background: color-mix(in oklab, var(--danger) 10%, transparent);
+}
+.ui-impact-link {
+  border: 0;
+  padding: var(--sh-space-4) var(--sh-space-8);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--accent);
+  font: 500 var(--ui-size-label)/1 var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ui-impact-section { display: flex; flex-direction: column; gap: var(--sh-space-6); }
+.ui-impact-heading {
+  margin: 0;
+  color: var(--ui-text-secondary);
+  font: var(--sh-type-group);
+  letter-spacing: var(--sh-group-tracking);
+  text-transform: uppercase;
+}
+.ui-impact-points {
+  margin: 0;
+  padding-left: var(--sh-space-16);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sh-space-4);
+  font: 450 var(--ui-size-label)/1.5 var(--font-ui);
+  color: var(--fg);
+}
+.ui-impact-point[data-tone="warn"] { color: var(--warn); }
+.ui-impact-point[data-tone="danger"] { color: var(--danger); }
+.ui-impact-point[data-tone="ok"] { color: var(--ok); }
+
+.ui-impact-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sh-space-6);
+}
+
+.ui-impact-affected { display: flex; flex-direction: column; gap: var(--sh-space-8); align-items: flex-start; }
+.ui-impact-affected-list { width: 100%; }
+.ui-impact-affected-list[hidden] { display: none; }
+.ui-impact-affected-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--sh-space-8);
+  padding: var(--sh-space-8) var(--sh-row-pad);
+  font: 450 var(--ui-size-label)/1.4 var(--font-ui);
+}
+.ui-impact-affected-row + .ui-impact-affected-row { border-top: 1px solid var(--line); }
+.ui-impact-affected-subject { font-weight: 500; color: var(--fg); }
+.ui-impact-affected-detail { color: var(--ui-text-secondary); }
+.ui-impact-affected-row[data-tone="danger"] .ui-impact-affected-detail { color: var(--danger); }
+.ui-impact-affected-row[data-tone="warn"] .ui-impact-affected-detail { color: var(--warn); }
+.ui-impact-affected-row[data-tone="ok"] .ui-impact-affected-detail { color: var(--ok); }
+.ui-note-editor-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sh-space-8);
+  margin-bottom: var(--sh-space-6);
+}
+.ui-note-editor-heading {
+  color: var(--ui-text-secondary);
+  font: var(--sh-type-group);
+  letter-spacing: var(--sh-group-tracking);
+  text-transform: uppercase;
+}
+.ui-note-body {
+  font: 450 var(--ui-size-label)/1.55 var(--font-ui);
+  color: var(--fg);
+}
+.ui-note-p { margin: 0 0 var(--sh-space-6); }
+.ui-note-p:last-child { margin-bottom: 0; }
+.ui-note-list { margin: 0 0 var(--sh-space-6); padding-left: var(--sh-space-16); }
+.ui-note-list:last-child { margin-bottom: 0; }
+.ui-note-code {
+  padding: 0.08em 0.35em;
+  border-radius: var(--r-xs);
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+.ui-note-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.ui-note-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 6.5rem;
+  padding: var(--sh-space-12);
+  border: 1px solid var(--overlay-line);
+  border-radius: var(--sh-radius);
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+  color: var(--fg);
+  font: 450 var(--text-input)/1.5 var(--font-ui);
+  resize: vertical;
+  outline: none;
+}
+.ui-note-input:focus { border-color: var(--accent); }
+.ui-note-preview {
+  min-height: 5rem;
+  padding: var(--sh-space-12);
+  border: 1px solid var(--overlay-line);
+  border-radius: var(--sh-radius);
+  background: color-mix(in oklab, var(--fg) 2.5%, transparent);
+}
+.ui-note-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sh-space-8);
+  padding: var(--sh-space-12);
+  margin-bottom: var(--sh-space-8);
+  border-radius: var(--sh-radius);
+  border: 1px solid color-mix(in oklab, var(--warn) 45%, transparent);
+  background: color-mix(in oklab, var(--warn) 10%, transparent);
+  font: 450 var(--ui-size-label)/1.45 var(--font-ui);
+}
+.ui-note-conflict-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sh-space-8); }
+.ui-note-latest { padding-top: var(--sh-space-8); border-top: 1px solid color-mix(in oklab, var(--line) 70%, transparent); }
+.ui-note-latest[hidden] { display: none; }
+
+.sh-root .ui-window-session::before { content: "→"; }
+
+/* The shield over an edge's band (edge.ts): it takes the pointer so nothing under the blur can be hovered or pressed; a
+   scroll on it is handed on to the scroller. */
+.ui-edge-shield { position: absolute; z-index: calc(var(--z-content) + 1); touch-action: none; }
+.ui-edge-shield[hidden] { display: none; }
+/* ---- Shared buttons and action pairs (TASTE: "A pair of actions stays readable as a pair") ---- */
+.sh-root .ui-action-pair {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sh-space-8);
+  margin-top: var(--sh-space-12);
+}
+
+.sh-root .ui-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sh-space-6);
+  min-height: var(--sh-control);
+  padding: 0 var(--sh-space-12);
+  border: 1px solid transparent;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--fg);
+  font: 500 var(--ui-size-button)/1 var(--font-ui);
+  letter-spacing: var(--ui-tracking);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--t-press) var(--ease-out), border-color var(--t-press) var(--ease-out), color var(--t-press) var(--ease-out), transform var(--t-press) var(--ease-out);
+}
+.sh-root .ui-btn:active:not(:disabled) { transform: scale(var(--ui-press-scale, 0.97)); }
+.sh-root .ui-btn:disabled { opacity: 0.45; cursor: default; }
+[data-focus-ring="on"] .sh-root .ui-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.sh-root .ui-btn-primary { background: var(--accent); color: var(--accent-fg, var(--bg)); }
+.sh-root .ui-btn-secondary { border-color: var(--overlay-line); background: color-mix(in oklab, var(--fg) 4%, transparent); color: var(--fg); }
+.sh-root .ui-btn-quiet { color: var(--ui-text-secondary); padding-inline: var(--sh-space-8); }
+.sh-root .ui-btn-danger { background: var(--danger-fill, var(--danger)); color: #fff; }
+.sh-root .ui-btn-danger-quiet { border-color: color-mix(in oklab, var(--danger) 35%, transparent); color: var(--danger); }
+
+@media (hover: hover) and (pointer: fine) {
+  .sh-root .ui-btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+  .sh-root .ui-btn-secondary:hover:not(:disabled) { background: var(--hover); }
+  .sh-root .ui-btn-quiet:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+  .sh-root .ui-btn-danger:hover:not(:disabled) { filter: brightness(1.06); }
+  .sh-root .ui-btn-danger-quiet:hover:not(:disabled) { background: color-mix(in oklab, var(--danger) 10%, transparent); }
+}
+
+/* Remove middle dots inside in-row confirmation (TASTE 2026-12-02: no middle dots in text). */
+.sh-root .ui-row-ask { gap: var(--sh-space-12); }
+.sh-root .ui-row-ask-dot { display: none; }
+
+/* A select in a row uses the same inset and leading edge as the settings card. */
+.ui-select-row { display: flex; align-items: center; justify-content: space-between; min-width: 0; gap: var(--sh-row-pad, 0.75rem); min-height: var(--sh-row-one, 2rem); padding-inline: var(--sh-row-pad, 0.75rem); }
+.ui-select-row .ui-select { min-block-size: var(--sh-icon-button, 1.75rem); }
+.ui-select-label { font: var(--sh-type-row, var(--ui-type-body)); }
+@media (pointer: coarse) {
+  .ui-select-row { min-height: var(--sh-row-two, 2.75rem); }
+  .ui-select-row .ui-select { min-block-size: var(--sh-control, 2.75rem); }
+}

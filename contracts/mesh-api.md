@@ -27,7 +27,7 @@ uses `Result { ok: true }` with the listed JSON value. A failure uses
 | `mesh.tag.member.remove` | `{"tag":string,"node_id":u64}` | `{"revision":u64}` | `mesh.manage_tags` scoped to `tag`, or global `mesh.manage_tags` |
 | `mesh.grant.create` | `MeshGrantCreate` | `{"grant_id":u64,"revision":u64}` | `mesh.manage_grants`, covering every endpoint's tag scope |
 | `mesh.grant.move` | `MeshGrantMove` | `{"revision":u64}` | `mesh.manage_grants`, covering the old, new and retained endpoints |
-| `mesh.grant.delete` | `{"name":string}` | `{"revision":u64}` | `mesh.manage_grants`, covering both existing endpoints |
+| `mesh.grant.delete` | `{"name":string,"review":string}` | `{"revision":u64}` | `mesh.manage_grants`, covering both existing endpoints. A deleted endpoint needs global authority. |
 | `mesh.grant.rename` | `{"name":string,"new_name":string}` | `{"revision":u64}` | `mesh.manage_grants`, covering both existing endpoints |
 | `mesh.role.define` | `MeshRoleDefinition` | `{"revision":u64}` | Global `mesh.manage_roles` |
 | `mesh.role.assign` | `{"user_id":string,"role":string}` | `{"revision":u64}` | Global `mesh.manage_roles` |
@@ -288,3 +288,87 @@ runtime switching, role dependencies and the future node-component naming
 are specified in [the version-1 plugin binding](plugin.md#9-implemented-mesh-socket-binding-version-1).
 The Rust `infraternal-server::mesh_api` module is a feature-gated compatibility
 re-export; the implementation and parsers live in the plugin crate.
+
+### Rule review and confirmation (D424, D425, D427, D430)
+
+`mesh.rule.explain` accepts the Mesh starter, a network rule name or a login
+rule ID. `mesh.rule.preview` compares effective access using the current
+authorized snapshot. A normal result includes exact directional before and
+after policies. An incomplete result gives a reason and carries no confirmation.
+For a network rule, `total_pairs` is the number of directed pairs in the
+caller's review, including pairs whose reach stays the same. It counts
+overlapping tags once per direction and excludes self-pairs.
+
+A policy of `"All"` or `"None"` keeps its usual meaning. Small port sets use the
+normal `{"Ports":[...]}` form. For a large policy the review uses
+`{"PortBits":{"tcp":...,"udp":...,"count":...}}`. Both strings are unpadded
+standard base64. Port N is bit N modulo 8 in byte N divided by 8, with the
+least significant bit first. Missing trailing bytes contain zero bits.
+`count` is the number of allowed protocol and port combinations. This form
+reproduces the entire policy without splitting a pair across frames.
+
+A browser editing a rule sends both the returned `next_cursor` and
+`continuation` as the next request's `cursor` and `continuation`. The last
+page carries `review` for login removal or a starter change. Network
+removal returns its receipt on the first page. Its digest covers all
+directed before and after policies grouped by equivalent rule membership,
+and the first page puts all-port and SSH gains first. Later network pages
+are optional. Send the receipt
+with the matching write. It binds the exact proposal, current snapshot
+and browser session. Network review uses one slot and one deadline
+across all optional pages. Retry the last requested cursor if its reply was
+lost. Network removal evaluates all classes even when the display reaches
+its limit. When `more_pairs` is true, `total_pairs` is that display limit.
+Creating a rule
+above the threshold returns a `review_summary` explaining the display.
+Deletion recomputes the digest on a SQLite read snapshot. SQLite must
+promote that same snapshot to a writer. A concurrent commit that makes
+it stale aborts the deletion. The receipt deadline is checked before commit.
+It expires after five minutes. Reopening a server requires a new review.
+Read-only key calls can paginate with a cursor and receive no write receipt.
+A starter preview may include `total_pairs` on its first page when the
+explicit index is small enough to count within the page budget.
+
+The visible starter has scope `own_machines`. When open, it adds all
+ports between machines enrolled by the same person. To change it, preview
+the requested `default_policy` and send the resulting receipt with
+`mesh.default.set`.
+For a dormant network rule, the removal preview reports an empty impact and
+still returns a receipt.
+
+### Mesh access changes at update
+
+All meshes use the same access evaluator after the update. With the starter
+open, all ports are reachable between machines enrolled by the same person.
+A port-only rule that used to narrow such a pair can gain ports. Access to
+another person's machines and to routed subnets requires explicit rules.
+Check which paths your services need before updating. To narrow the starter,
+review the impact preview before confirming the change.
+
+To inspect narrower rules on a running D216 server, the owner can run
+`narrowed_pairs /path/to/infraternal.sqlite` on the server host. Build it
+with `cargo build --release -p infraternal-plugin-mesh --example narrowed_pairs`.
+Run the example through a read-only mount of the database directory. On
+Linux, use a private mount namespace so the server keeps its normal view.
+Keep the server running. WAL sources need both the existing `-wal` and
+`-shm` files. Keep the database and both sidecars together.
+
+```sh
+sudo unshare --mount --propagation private sh -eu -c '
+  mount --bind "$2" "$2"
+  mount -o remount,bind,ro "$2"
+  exec "$1" "$2/infraternal.sqlite"
+' sh /absolute/path/to/narrowed_pairs /absolute/path/to/data
+```
+
+The command uses SQLite read locks and includes committed WAL rows. It prints the
+directed machine and subnet pairs with an explicit port list under an
+open default. Each entry names the endpoints and gives the exact port union.
+
+
+For Mesh Publish on another person's node, grant TCP from the client to the
+active proxy listener port and to the published backend port. The client
+checks the listener before sending. The Publish node uses the backend grant
+for the route. In the isolated rollout test, TCP 8080 alone was blocked.
+Adding the selected TCP 10444 listener let the client connect and echo data.
+Use the listener and backend ports of the actual route.

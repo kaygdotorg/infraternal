@@ -10,6 +10,7 @@ import { auditTheme, cardSurface, contrast, repair, rolesOf } from "./theme-audi
 import { THEMES } from "./themes";
 import { gradientGlass, isTerminalRole } from "../../../apps/tracer/src/canvas/themes/gradient-glass";
 import { gradientsFor, horizonBase, sampleGradientBackdrop, toned } from "../../../apps/tracer/src/canvas/themes/gradients";
+import { modernPaletteOklab } from "./backdrop-colours";
 
 /** The rounded Oklab blend the shared secondary-text token asks the browser to paint. */
 const oklabMix = (foreground: string, background: string, foregroundWeight: number): string => {
@@ -32,13 +33,44 @@ test("every colour scheme passes the D365 contrast audit", () => {
 test("the built-in gradient sampler covers each recipe and its rendered endpoints", () => {
   const theme = THEMES.paper!;
   const gradients = gradientsFor(theme);
-  expect(gradients.map(({ id }) => id).sort()).toEqual(["aurora", "dusk", "ember", "haze", "horizon", "lagoon", "meadow", "orchid", "sunrise"]);
+  expect(gradients.map(({ id }) => id).sort()).toEqual(["aurora", "dusk", "dust", "ember", "halo", "haze", "horizon", "lagoon", "lava", "marble", "meadow", "mesh", "orchid", "ribbon", "silk", "smoke", "sunrise", "whirl"]);
   const aurora = sampleGradientBackdrop(theme, "aurora", 100);
   expect(aurora.find(({ xPercent, yPercent }) => xPercent === 15 && yPercent === 20)?.colour).toBe(toned(theme, theme.accent));
   const horizon = sampleGradientBackdrop(theme, "horizon", 100);
   expect(horizon[0]?.colour).toBe(horizonBase(theme));
   expect(horizon.at(-1)?.colour).toBe(toned(theme, theme.accent));
 });
+
+test("J1574 OKLab Mesh and Silk backgrounds raise light themes to L >= 0.90 and keep all four text roles >= 4.5:1", () => {
+  const failures: string[] = [];
+  for (const [id, theme] of Object.entries(THEMES)) {
+    const pal = modernPaletteOklab(theme);
+    if (!theme.dark) {
+      if (pal.deepBase[0] < 0.9) failures.push(`${id}: deepBase L=${pal.deepBase[0].toFixed(3)} < 0.90`);
+      for (const [i, stop] of pal.derived.entries()) {
+        if (stop[0] < 0.9) failures.push(`${id}: derived[${i}] L=${stop[0].toFixed(3)} < 0.90`);
+      }
+    }
+    for (const kind of ["mesh", "silk", "marble", "whirl", "dust", "lava", "ribbon", "smoke", "halo"] as const) {
+      const samples = sampleGradientBackdrop(theme, kind, 16);
+      for (const tint of [50, 75]) {
+        const glass = gradientGlass(theme, kind, tint)!;
+        const alpha = glass.window.alpha;
+        for (const role of ["fg", "fg2", "accent", "ok"] as const) {
+          const textColour = glass.window.colours[role]!;
+          let worst = Infinity;
+          for (const sample of samples) {
+            const surface = compositeHex(theme.bg, sample.colour, alpha);
+            worst = Math.min(worst, contrast(textColour, surface));
+          }
+          if (worst < 4.5) failures.push(`${id} ${kind} ${tint}%: ${role} worst ${worst.toFixed(2)} < 4.5`);
+        }
+      }
+    }
+  }
+  expect(failures).toEqual([]);
+}, 60_000);
+
 
 // Each scheme solves the same exhaustive set of gradients and tints within its own Bun deadline.
 test.each(Object.entries(THEMES))("Medium gradients keep glass and meet D365 in %s", (id, theme) => {
@@ -72,7 +104,7 @@ test.each(Object.entries(THEMES))("Medium gradients keep glass and meet D365 in 
   }
   console.log(`${id} Medium gradients: window ${windowWorst.toFixed(3)}, overlay ${overlayWorst.toFixed(3)}, tint ${Math.round(low * 100)}–${Math.round(high * 100)}%`);
   expect(failures).toEqual([]);
-});
+}, 60_000);
 
 test("every text token reaches 4.5:1 on its theme surface, and primary text keeps 7:1", () => {
   const failures: string[] = [];

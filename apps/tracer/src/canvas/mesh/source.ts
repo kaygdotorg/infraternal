@@ -39,6 +39,8 @@ export interface MeshLayout {
 export interface MeshData {
   /** Changes whenever the mesh does; a cache of anything derived from it is valid while this stays. */
   version: number;
+  /** Whether the coordinator’s visible starter rule adds whole-mesh reach (D425). */
+  starterOpen?: boolean;
   nodes: ReadonlyMap<string, WireNode>;
   /** Tag name (no prefix) to member host names. */
   tags: Readonly<Record<string, readonly string[]>>;
@@ -53,6 +55,19 @@ export interface MeshData {
 
 export const tagNodeId = (tag: string): string => `tag:${tag}`;
 
+/** The server's impact summary and confirmation for one exact removal. */
+export interface GrantRemovalReview {
+  name: string;
+  receipt: string;
+  total: number;
+  morePairs: boolean;
+  next?: () => Promise<GrantRemovalReview>;
+  /** One server-written impact statement per changed pair. */
+  effects: readonly string[];
+  lost: number;
+}
+
+/** Live Mesh inventory and access operations used by the canvas. */
 export interface MeshSource {
   data(): MeshData;
   /** The grants, in a stable order. The array and its objects are live: callers read them, never change them. */
@@ -69,7 +84,8 @@ export interface MeshSource {
   addGrant(from: string, to: string): Grant;
   moveGrant(grant: Grant, to: { from?: string; to?: string }): void;
   renameGrant(grant: Grant, name: string): void;
-  removeGrant(grant: Grant): void;
+  reviewGrantRemoval(grant: Grant): Promise<GrantRemovalReview>;
+  removeGrant(grant: Grant, review: GrantRemovalReview, onSuccess: () => void): void;
   /**
    * Renames a host (`mesh.node.rename`). Settles once the server has answered: it resolves after the new name is on
    * every grant, tag and pin that carried the old one, and rejects with a sentence for the person (a duplicate name,

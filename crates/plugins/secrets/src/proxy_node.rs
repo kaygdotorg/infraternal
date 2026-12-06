@@ -7,14 +7,17 @@
 use crate::{
     VaultId, VaultKey,
     proxy_approval::DeviceVerifier,
-    proxy_policy::{Assignment, Credential, Destination, Grant, GrantScope, MeshPeer, RenewalKey},
+    proxy_policy::{
+        Assignment, Credential, Destination, Grant, GrantScope, MeshPeer, REQUEST_METHODS,
+        RenewalKey,
+    },
     proxy_service::{AuditRow, CredentialProxy, Use},
     proxy_tls,
     proxy_vault::{HostMode, KeyPolicy, ProxyVault, VaultFailure},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Full, Limited};
+use http_body_util::Full;
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use hyper_util::rt::TokioIo;
 use infraternal_plugin_api::mesh_view::MeshView;
@@ -761,9 +764,7 @@ async fn serve(
                         let socket = DeliverySocket {
                             socket, role: role.clone(), delivery: Arc::clone(&delivery),
                         };
-                        let Ok(stream) = tls.accept(socket).await else { return };
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .keep_alive(false).serve_connection(TokioIo::new(stream), handler).await;
+                        serve_http(&tls, socket, handler).await;
                     };
                     let mut close_role = role.clone();
                     tokio::select! {
@@ -776,6 +777,33 @@ async fn serve(
             }
         }
     }
+}
+
+/// Serve one proxy HTTP exchange with wiping at both sides of the TLS boundary.
+pub(crate) async fn serve_http<S, H>(tls: &tokio_rustls::TlsAcceptor, socket: S, handler: H)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    H: hyper::service::Service<
+            Request<Incoming>,
+            Response = Response<Full<Bytes>>,
+            Error = std::convert::Infallible,
+        >,
+{
+    let Ok(stream) = tls
+        .accept_with(socket, |connection| {
+            connection.enable_receive_buffer_wiping();
+        })
+        .await
+    else {
+        return;
+    };
+    let _ = hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
+        .wipe_read_buffers(true)
+        .wipe_write_buffers(true)
+        .allowed_request_methods(REQUEST_METHODS)
+        .serve_connection(TokioIo::new(stream), handler)
+        .await;
 }
 
 /// Drop the whole HTTP connection when its selected grant closes.
@@ -895,18 +923,19 @@ async fn dispatch(
     if let Some(notify) = notify {
         let _ = notify.send(grant.revocations());
     }
-    let auth = one_header(request.headers(), "authorization")?;
     if request.method() == Method::POST && request.uri().path() == "/renew" {
-        let encoded = auth
+        let encoded = one_header(request.headers(), "authorization")?
             .strip_prefix("Renewal ")
             .filter(|value| value.len() == 43)?;
-        let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(encoded).ok()?);
-        let mut key = Zeroizing::new([0; 32]);
-        if bytes.len() != key.len() {
+        let mut decoded = Zeroizing::new([0; 33]);
+        if URL_SAFE_NO_PAD
+            .decode_slice(encoded, decoded.as_mut())
+            .ok()?
+            != 32
+        {
             return None;
         }
-        key.copy_from_slice(&bytes);
-        let proof = RenewalKey::from_bytes(*key);
+        let proof = RenewalKey::from_bytes(decoded[..32].try_into().ok()?);
         let credential = proxy.renew(&grant, peer, &proof).ok()?;
         delivery.limit(credential.expires_at());
         return Some(response(
@@ -917,16 +946,15 @@ async fn dispatch(
     if request.uri().path() != "/use" {
         return None;
     }
+    let (parts, body) = request.into_parts();
+    let auth = one_header(&parts.headers, "authorization")?;
     let destination = Destination {
-        method: request.method().as_str().to_owned(),
-        url: one_header(request.headers(), "x-infraternal-target")?.to_owned(),
+        method: parts.method.as_str().into(),
+        url: one_header(&parts.headers, "x-infraternal-target")?.into(),
     };
     let credential = Credential::decode(auth.strip_prefix("Bearer ")?).ok()?;
-    let body = Limited::new(request.into_body(), MAX_REQUEST_BYTES)
-        .collect()
-        .await
-        .ok()?
-        .to_bytes();
+    let (body, _) = crate::proxy_reply::read_received_body(body, MAX_REQUEST_BYTES).await?;
+    let body = Bytes::from_owner(body);
     let reply = proxy
         .execute_with_delivery(
             &grant,
@@ -1174,11 +1202,14 @@ mod tests {
         assert!(!root.path().join(".assigned.staged").exists());
     }
 
-    /// Role withdrawal closes the port even before the cancelled worker is polled.
+    /// Role withdrawal takes the listener from the worker before it observes cancellation.
     #[tokio::test]
     async fn role_removal_closes_the_listener_synchronously() {
+        use std::future::Future as _;
+
         let socket = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = socket.local_addr().unwrap();
+        let listener = Arc::new(Mutex::new(Some(socket)));
         let scratch = tempfile::tempdir().unwrap();
         let vault = ProxyVault::new(
             scratch.path().join("vaults"),
@@ -1196,12 +1227,21 @@ mod tests {
                 peers: BTreeMap::new(),
             })),
             proxy: Arc::new(CredentialProxy::new(2, vault, scratch.path().join(AUDIT)).unwrap()),
-            listener: Arc::new(Mutex::new(Some(socket))),
+            listener: Arc::clone(&listener),
             worker: tokio::spawn(std::future::pending()),
             closed,
         };
+        // Hold the worker's shared listener and an in-flight accept. Rebinding
+        // after release measures a race for a system-wide ephemeral port. This
+        // checks what the worker can do without yielding to its abort.
+        let mut accept = std::pin::pin!(accept(&listener));
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        assert!(accept.as_mut().poll(&mut context).is_pending());
         drop(proxy);
         assert!(*observer.borrow_and_update());
-        assert!(TcpListener::bind(address).await.is_ok());
+        assert!(matches!(
+            accept.as_mut().poll(&mut context),
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::NotConnected
+        ));
     }
 }

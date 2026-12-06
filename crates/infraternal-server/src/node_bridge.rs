@@ -35,6 +35,26 @@ impl NodeChannel for NodeBridge {
     fn agent_restarts(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         self.server.then(|| self.actor.restarts())
     }
+    #[cfg(feature = "mesh")]
+    fn relay_wakes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<infraternal_protocol::RelayWake>> {
+        Some(self.actor.relay_wakes())
+    }
+    #[cfg(feature = "mesh")]
+    fn relay_wake(&self, wake: infraternal_protocol::RelayWake) -> PluginOperation<'_, ()> {
+        Box::pin(async move {
+            #[cfg(feature = "remote")]
+            if let Some(authority) = &self.authority {
+                authority
+                    .admit_operation()
+                    .await
+                    .map_err(|_| "Node authority ended.")?;
+            }
+            self.actor.offer_relay_wake(wake);
+            Ok(())
+        })
+    }
     fn route_peer(
         &self,
         address: std::net::SocketAddr,

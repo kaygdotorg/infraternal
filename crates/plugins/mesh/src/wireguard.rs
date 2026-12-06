@@ -626,6 +626,14 @@ impl Device {
     /// # Errors
     /// Returns address, interface lookup or route-netlink errors.
     pub fn addresses(addresses: Addresses) -> io::Result<bool> {
+        Self::addresses_retaining_dns(addresses, None)
+    }
+
+    /// Installs the desired link addresses while keeping one IPv4 DNS address until cutover.
+    pub(crate) fn addresses_retaining_dns(
+        addresses: Addresses,
+        dns_alias: Option<std::net::Ipv4Addr>,
+    ) -> io::Result<bool> {
         let index = index()?;
         // Linux rejects IPv6 address installation below 1280 bytes. A prior
         // route update may already have narrowed this owned link to 1200, so
@@ -635,10 +643,12 @@ impl Device {
         }
         let mut route = Socket::open(SockProtocol::NetlinkRoute)?;
         let mut ipv6 = ipv6_enabled_on(&mut route, index)?;
-        for (family, prefix, address) in [
+        let desired = [
             (2_u8, 32, addresses.ipv4.octets().to_vec()),
             (10, 128, addresses.ipv6.octets().to_vec()),
-        ] {
+        ];
+        let alias = dns_alias.map(|addr| (2, 32, addr.octets().to_vec()));
+        for (family, prefix, address) in desired.into_iter().chain(alias) {
             if family == 10 && !ipv6 {
                 continue;
             }
@@ -661,9 +671,12 @@ impl Device {
         // Kernel-managed link-local prefixes are outside this host-address set.
         for address in Self::host_addresses()? {
             let (family, prefix, bytes, retained) = match address {
-                IpAddr::V4(address) => {
-                    (2, 32, address.octets().to_vec(), address == addresses.ipv4)
-                }
+                IpAddr::V4(address) => (
+                    2,
+                    32,
+                    address.octets().to_vec(),
+                    address == addresses.ipv4 || Some(address) == dns_alias,
+                ),
                 IpAddr::V6(address) => (
                     10,
                     128,
@@ -672,19 +685,18 @@ impl Device {
                 ),
             };
             if !retained {
-                let mut payload = vec![family, prefix, 0, 0];
-                payload.extend(index.to_ne_bytes());
-                attribute(&mut payload, 1, &bytes)?;
-                attribute(&mut payload, 2, &bytes)?;
-                if let Err(error) = route.request(21, 4, &payload)
-                    && error.raw_os_error() != Some(99)
-                {
-                    return Err(error);
-                }
+                remove_host_address(&mut route, index, family, prefix, &bytes)?;
             }
         }
         activate(index, Some(crate::mesh_mtu::IPV6_MINIMUM_MTU))?;
         Ok(ipv6)
+    }
+
+    /// Releases the old DNS address on the link the node has just proved it owns.
+    #[cfg(feature = "mesh-dns")]
+    pub(crate) fn remove_dns_alias(index: u32, address: std::net::Ipv4Addr) -> io::Result<()> {
+        let mut route = Socket::open(SockProtocol::NetlinkRoute)?;
+        remove_host_address(&mut route, index, 2, 32, &address.octets())
     }
     /// Whether the mesh link `infraternal0` currently carries IPv6 (#578). It resolves the shared
     /// name like [`Device::addresses`], for the node's check that IPv6 is back and for the mesh
@@ -1172,8 +1184,8 @@ impl Device {
     pub(crate) fn identity_at(ifindex: u32) -> io::Result<(PublicKey, u16)> {
         identity_at(ifindex)
     }
-    /// Read the kernel device's private key, only to carry this node's identity to `GotaTun`
-    /// when it leaves kernel `WireGuard` (D346). The caller must have proven the link is ours.
+    /// Read the kernel device's private key to move its identity (D346), rotate
+    /// it, or derive a relay token. The caller must prove the link is ours.
     /// Every reply buffer is zeroized on drop, and so is the returned key.
     /// # Errors
     /// Refuses a device without a key, or a malformed dump.
@@ -2957,6 +2969,24 @@ impl RouteValidation {
 
 fn index() -> io::Result<u32> {
     Ok(nix::net::if_::if_nametoindex(INTERFACE)?)
+}
+
+/// Deletes one owned host address. Replaying the delete after it succeeded is harmless.
+fn remove_host_address(
+    route: &mut Socket,
+    index: u32,
+    family: u8,
+    prefix: u8,
+    address: &[u8],
+) -> io::Result<()> {
+    let mut payload = vec![family, prefix, 0, 0];
+    payload.extend(index.to_ne_bytes());
+    attribute(&mut payload, 1, address)?;
+    attribute(&mut payload, 2, address)?;
+    match route.request(21, 4, &payload) {
+        Err(error) if error.raw_os_error() == Some(99) => Ok(()),
+        result => result.map(|_| ()),
+    }
 }
 fn header() -> Vec<u8> {
     let mut payload = vec![1, 1, 0, 0];

@@ -14,7 +14,6 @@ import type { SettingsSource } from "../views/settings-body.on-demand";
 import { onDemand } from "../../on-demand";
 import { createRowsSource } from "./source";
 import { appWindowsBacking, type FeatureLink } from "./server-features";
-import { groupKeys, type KeysSource } from "./keys";
 
 /** Durations are held in minutes (packages/ui/src/setting-value.ts); the server stores whole days. */
 const DAY = 1440;
@@ -45,22 +44,6 @@ const adminWindow: typeof keyLifetime = {
   },
 };
 
-/**
- * The signed-in person's API keys, read from and revoked on the server over the same-origin session (`/auth/api-list`,
- * `/auth/api-revoke`). Read once when the window draws and again after a revoke: nothing polls. A refusal becomes one plain
- * sentence, because the generic sign-in wording of `auth.ts` does not fit a key list.
- */
-const keys: KeysSource = {
-  list: async () => {
-    try { return groupKeys(await (await auth()).listApiKeys(), Math.floor(Date.now() / 1000)); }
-    catch { throw new Error("Couldn't load your keys."); }
-  },
-  revoke: async (id) => {
-    try { await (await auth()).revokeApiKey(id); }
-    catch { throw new Error("Couldn't revoke this key. It may already be gone."); }
-  },
-};
-
 /** The open-source licence applies to the software. */
 const data: NonNullable<SettingsSource["data"]> = (component, group) => component === "about" && group === "licences"
   ? { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }] }] }
@@ -73,7 +56,7 @@ const data: NonNullable<SettingsSource["data"]> = (component, group) => componen
 export const createProductRows = (admin: () => boolean, features?: FeatureLink, people = false) => {
   const appWindows = features ? appWindowsBacking(features) : undefined;
   const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : id === "app-windows" ? appWindows : undefined;
-  return createRowsSource({ admin, backing, data, keys: (comp, group) => comp === "you" && group === "apps" ? keys : undefined, ...(people ? { people: renderPeople } : {}) });
+  return createRowsSource({ admin, backing, data, ...(people ? { people: renderPeople } : {}) });
 };
 
 /** Load the roster and its panel only when the administrator opens People. */

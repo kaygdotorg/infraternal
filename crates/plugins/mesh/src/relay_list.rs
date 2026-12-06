@@ -147,6 +147,8 @@ pub(crate) struct Pushed {
     unsupported: bool,
     /// This node accepted a QUIC-only list after refusing the extended format.
     legacy: bool,
+    /// Only a waiting DNS confirmation arms another relay delivery.
+    pub(crate) dns_retry: Option<tokio::time::Instant>,
 }
 
 #[cfg(feature = "server")]
@@ -212,7 +214,7 @@ pub(crate) async fn push(
     channel: &dyn infraternal_plugin_api::node_channel::NodeChannel,
     pushed: &mut Pushed,
 ) {
-    if pushed.unsupported {
+    if pushed.unsupported || pushed.dns_retry.is_some() {
         return;
     }
     let mut list = if channel.is_server() {
@@ -276,6 +278,11 @@ pub(crate) async fn push(
             let Ok(reply) = serde_json::from_slice::<RelaysReply>(&reply) else {
                 return;
             };
+            if reply.dns_pending {
+                pushed.dns_retry =
+                    Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+                return;
+            }
             if !reply.accepted {
                 return;
             }

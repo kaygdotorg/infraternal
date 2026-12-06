@@ -240,6 +240,7 @@ impl Auth {
         let id = console_id(&request.id)?;
         let actor = hash(token);
         let revocations = self.revocations.clone();
+        let sign_out_observer = self.sign_out_observer.clone();
         let pool = self.pool.clone();
         super::committed::run(Box::pin(async move {
             let mut tx = pool.begin().await?;
@@ -266,6 +267,12 @@ impl Auth {
             .await?;
             tx.commit().await?;
             revocations.publish(&owner, Some(target));
+            // The sign-in ended: wake the engine that tells nodes to cut the direct
+            // terminals it carried, as an ordinary logout does. It does not depend on
+            // any plugin being enabled.
+            if let Some(observer) = sign_out_observer.get() {
+                observer();
+            }
             Ok(())
         }))
         .await
@@ -333,5 +340,7 @@ impl Auth {
         for (owner, hint) in per_account {
             self.revocations.publish(&owner, hint);
         }
+        // The same wake an ordinary logout gives the engine that cuts direct terminals.
+        self.sessions_ended();
     }
 }

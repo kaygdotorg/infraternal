@@ -138,6 +138,7 @@ export function keyLifetimeLabel(seconds: number): string {
 export const DEVICE_APPROVAL_SCOPES = new Set([
   "hosts:read",
   "hosts:write",
+  "access:read",
   "sessions:read",
   "status:read",
   "terminal:connect",
@@ -305,12 +306,21 @@ function deviceApprovalError(error: unknown, kind: ApprovalReview["kind"]): unkn
   return error;
 }
 
+/** Matches one absolute path emitted by the server's POSIX shell argument formatter. */
+const setupPath = String.raw`(?:/[A-Za-z0-9_./-]*|'/[^']*(?:'\\''[^']*)*')`;
+
+/** Allow only the setup CLI: plain, with sudo for a system service, or run from the data directory. */
+const setupCommand = new RegExp(
+  String.raw`^(?:infraternal server setup-token|sudo infraternal server setup-token|cd ${setupPath} && infraternal server setup-token --data \.)$`,
+  "u",
+);
+
 /** Reads the public first-run state before choosing an access screen. */
 export async function checkStatus(): Promise<AuthStatus> {
   const status = await post<{ setup_required: unknown; setup_token_command?: unknown }>("status", {});
   if (typeof status.setup_required !== "boolean") throw new AuthError("Received an invalid response from the server. Reload the page or update the server.");
   const setupTokenCommand = status.setup_token_command ?? "infraternal server setup-token";
-  if (setupTokenCommand !== "infraternal server setup-token" && setupTokenCommand !== "sudo infraternal server setup-token") {
+  if (typeof setupTokenCommand !== "string" || !setupCommand.test(setupTokenCommand)) {
     throw new AuthError("Received an invalid setup command from the server. Reload the page or update the server.");
   }
   return { setupRequired: status.setup_required, setupTokenCommand };
@@ -364,46 +374,6 @@ export async function writeAdminWindow(minutes: number, device: string): Promise
   }
 }
 
-/**
- * One API key as the server lists it for the signed-in person (`/auth/api-list`). `id` is the key's public digest, never its
- * secret. `endsAt` is when the key stops working at the latest (its inactivity end or its approved hard end, whichever is
- * first), in Unix seconds. `hardEndsAt` is the approved hard end, or `undefined` for a key with none (D383).
- */
-export interface ApiKeyRow { id: string; device: string; scopes: string[]; endsAt: number; hardEndsAt: number | undefined }
-
-/** Reads the signed-in person's active API keys, following the server's pages. Throws `AuthError` when the server refuses. */
-export async function listApiKeys(): Promise<ApiKeyRow[]> {
-  const rows: ApiKeyRow[] = [];
-  let after: number | undefined;
-  // The server returns at most 64 per page; a person with more than a few pages of keys is not a real case, so the loop is bounded.
-  for (let page = 0; page < 16; page++) {
-    const reply = await post<{ keys?: unknown; next_cursor?: unknown }>("api-list", after === undefined ? {} : { after });
-    for (const raw of Array.isArray(reply.keys) ? reply.keys : []) {
-      const k = raw as Record<string, unknown>;
-      if (typeof k.id !== "string" || typeof k.device !== "string" || typeof k.expires_at !== "number") continue;
-      rows.push({
-        id: k.id, device: k.device, endsAt: k.expires_at,
-        scopes: Array.isArray(k.scopes) ? k.scopes.filter((s): s is string => typeof s === "string") : [],
-        hardEndsAt: typeof k.hard_expires_at === "number" ? k.hard_expires_at : undefined,
-      });
-    }
-    if (typeof reply.next_cursor !== "number") break;
-    after = reply.next_cursor;
-  }
-  return rows;
-}
-
-/**
- * Revokes one API key of the signed-in person. The server wants a review first: the dry run names the exact key and returns a
- * one-time receipt, and the commit spends that receipt. The person already confirmed in the page, so both calls run together.
- * No passkey tap is added (D371: `keys:write` revokes without one, and the browser session is the person's own).
- */
-export async function revokeApiKey(id: string): Promise<void> {
-  const review = await post<{ review_token?: unknown }>("api-revoke", { id, dry_run: true });
-  if (typeof review.review_token !== "string") throw new AuthError("The server did not review this key. Try again.");
-  await post("api-revoke", { id, dry_run: false, review_token: review.review_token });
-}
-
 /** Checks the secure cookie when the app starts or returns to the foreground. */
 export async function checkSession(): Promise<AuthSession | undefined> {
   try {
@@ -441,7 +411,13 @@ export async function readAccountSummary(): Promise<AccountSummary> {
  */
 export async function logout(): Promise<void> {
   try {
-    await post<void>("logout", {});
+    const result = await post<{ extension_profile_ids: readonly string[] } | undefined>("logout", {});
+    if (Array.isArray(result?.extension_profile_ids) && result.extension_profile_ids.length > 0) {
+      // The server already ended the session. Its IDs let any tab clear the matching local key.
+      await onDemand(() => import("./browser-extension.on-demand"))
+        .then(({ revokeSignedOutBrowserProfiles }) => revokeSignedOutBrowserProfiles(result.extension_profile_ids))
+        .catch(() => {});
+    }
   } catch (error: unknown) {
     if (error instanceof AuthError && error.status === 401) return;
     throw error;
@@ -817,7 +793,7 @@ function takeEarlyAuth(action: string, body: unknown, headers: Readonly<Record<s
 }
 
 /** Sends a same-origin JSON POST to `/auth/<action>`, reusing an early startup fetch when available. */
-async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}): Promise<Result> {
+export async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}, signal?: AbortSignal): Promise<Result> {
   let response: Response;
   try {
     response = await (takeEarlyAuth(action, body, headers) ?? fetch(`/auth/${action}`, {
@@ -826,6 +802,7 @@ async function post<Result = unknown>(action: string, body: unknown, headers: Re
       cache: "no-store",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     }));
   } catch {
     throw new AuthError("Couldn't reach the infraternal server. Check your connection and try again.");
@@ -864,7 +841,8 @@ function creationOptions(value: Record<string, unknown>): PublicKeyCredentialCre
   return options as unknown as PublicKeyCredentialCreationOptions;
 }
 
-function requestOptions(value: Record<string, unknown>): PublicKeyCredentialRequestOptions {
+/** Decodes server-issued options for a browser passkey assertion. */
+export function requestOptions(value: Record<string, unknown>): PublicKeyCredentialRequestOptions {
   return normalizePublicKey(value, false) as unknown as PublicKeyCredentialRequestOptions;
 }
 
@@ -957,7 +935,8 @@ function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
   }
 }
 
-function credentialProof(credential: PublicKeyCredential): Record<string, unknown> {
+/** Serializes a browser credential for the auth endpoint that issued its challenge. */
+export function credentialProof(credential: PublicKeyCredential): Record<string, unknown> {
   const response = credential.response;
   const fields: Record<string, string | string[] | null> = {
     clientDataJSON: base64url(copyBytes(response.clientDataJSON, "clientDataJSON")),

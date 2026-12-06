@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 # Development-only bounded parser corpus entrypoint; absent from shipping builds.
-parser-checks = []
+parser-checks = ["infraternal-plugin-api/parser-checks"]
 # A host without global plugin workers keeps socket-scoped lifecycle only.
 global-work = ["infraternal-plugin-api/global-work"]
 # Generic plugin media lanes stay absent from terminal-only builds (#146).
@@ -28,7 +28,7 @@ mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns"]
 proxy = ["infraternal-agent/proxy"]
 # Opt-in namespace proof compiles the existing node engine in this test process.
 mesh-transport-proof = ["mesh", "remote", "infraternal-agent/mesh", "infraternal-plugin-mesh/test-support", "infraternal-plugin-remote/test-support"]
-remote = ["infraternal-shim/ca-handoff", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/server", "infraternal-agent/remote", "dep:quinn", "dep:hyper", "dep:hyper-util", "dep:tokio-tungstenite", "dep:infraternal-link", "infraternal-link/quic"]
+remote = ["infraternal-shim/ca-handoff", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/server", "infraternal-agent/remote", "dep:quinn", "dep:hyper", "dep:hyper-util", "dep:tokio-tungstenite", "dep:infraternal-link", "infraternal-link/quic", "dep:infraternal-roster"]
 
 ssh = ["dep:infraternal-plugin-ssh", "dep:hyper", "dep:hyper-util", "dep:tokio-openssl", "dep:http-body-util"]
 
@@ -68,6 +68,7 @@ qrcodegen = "1.8.0"
 # D379 (#473): the rusqlite pool. Slice 2 runs the session statements on it; the rest still uses sqlx.
 infraternal-db = { path = "../infraternal-db", version = "0.1.0" }
 infraternal-sign-in = { path = "../infraternal-sign-in", version = "0.1.0" }
+infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", features = ["keeper"], optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tower-http.workspace = true
@@ -82,6 +83,7 @@ url.workspace = true
 uuid.workspace = true
 webauthn-rs.workspace = true
 openssl.workspace = true
+infraternal-sig.workspace = true
 infraternal-agent = { path = "../infraternal-agent", version = "0.1.0", default-features = false }
 quinn = { workspace = true, optional = true }
 # `/remote/agent` owns its WebSocket so it can cap reads before the host proof
@@ -111,6 +113,8 @@ infraternal-link = { workspace = true, features = ["quic", "join", "test-support
 infraternal-protocol = { workspace = true, features = ["desktop"] }
 # Native-lane regressions opt in explicitly; shipping remote terminals do not.
 infraternal-agent = { path = "../infraternal-agent", version = "0.1.0", default-features = false, features = ["native-streams"] }
+# The direct session lane is gated off outside tests (D434).
+infraternal-plugin-api = { workspace = true, features = ["socket-host", "direct-lane"] }
 hyper.workspace = true
 hyper-util.workspace = true
 tokio-openssl.workspace = true

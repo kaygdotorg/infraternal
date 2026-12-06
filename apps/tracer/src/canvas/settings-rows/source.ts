@@ -22,8 +22,6 @@ export interface RowsOptions {
   admin(): boolean;
   backing?: SettingsSource["backing"];
   data?: SettingsSource["data"];
-  /** The live API-key list and Revoke for the group that shows keys. */
-  keys?: SettingsSource["keys"];
   /** The section ids the source renders itself; "devices" offers the Devices panel. */
   sections?: readonly string[];
   /** Render the People group for the signed-in administrator. */
@@ -36,14 +34,14 @@ export interface RowsOptions {
  * What the Settings view is built from: the rows and windows this viewer's source has something to show in. The view, the
  * sidebar, the breadcrumb and ⌘K all read it, so a window with nothing in it is hidden everywhere at once (#568).
  */
-export type RowsSource = Pick<SettingsSource, "outline" | "render" | "backing" | "data" | "keys"> & { map(): ComponentDef[] };
+export type RowsSource = Pick<SettingsSource, "outline" | "render" | "backing" | "data"> & { map(): ComponentDef[] };
 
 /** Builds the Settings source (outline, render, `map`) from what `options` back and fill in; the product and the test double both use it. */
 export function createRowsSource(options: RowsOptions): RowsSource {
   const backed = (id: string): boolean => options.backing?.(id) !== undefined;
   const map = () => visibleMap(options.admin(), {
     backed,
-    hasData: (comp, group) => { const d = options.data?.(comp, group); return Boolean(d?.facts?.length || options.keys?.(comp, group)); },
+    hasData: (comp, group) => { const d = options.data?.(comp, group); return Boolean(d?.facts?.length || d?.keys); },
     devices: options.sections?.includes("devices") ?? false,
     networks: routesSource() !== undefined,
     updates: updatesSource() !== undefined,
@@ -56,7 +54,6 @@ export function createRowsSource(options: RowsOptions): RowsSource {
     map,
     ...(options.backing ? { backing: options.backing } : {}),
     ...(options.data ? { data: options.data } : {}),
-    ...(options.keys ? { keys: options.keys } : {}),
     outline: { rows: () => rowsOf(map()), entries: (): OutlineEntry[] => {
       if (entries) return entries.entriesOf(map(), options.value ?? ((_s, standard) => standard), backed);
       if (!loading) {
@@ -77,7 +74,11 @@ export function createRowsSource(options: RowsOptions): RowsSource {
       if (!spot) return undefined;
       if (spot.group.people) return options.people?.(section, pane, cx);
       let gone = false, stop: (() => void) | undefined;
-      void onDemand(() => import("./body.on-demand")).then((mod) => { if (!gone) stop = mod.renderGroup(cx, pane, `s-${section}`, spot); });
+      void onDemand(() => import("./body.on-demand")).then((mod) => {
+        if (!gone) stop = mod.renderGroup(
+          cx, pane, `s-${section}`, spot, () => cx.state.currentView === "settings", undefined, cx.nav.onLockChange,
+        );
+      });
       return () => { gone = true; stop?.(); };
     },
   };

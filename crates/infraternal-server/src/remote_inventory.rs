@@ -190,6 +190,10 @@ impl Inventory for Source {
             let mut inventory = actor.session_inventory();
             let mut available = false;
             loop {
+                // Created before the pass reads anything, so a reservation recorded
+                // while the scan below is blocked or running wakes the next wait
+                // (a future made after the scan would miss it).
+                let reserved = crate::terminal_remote_gone::reservation_recorded();
                 // Read the latest census under the same mutex as output admission:
                 // a newer session cannot be removed by an older parked observation.
                 let snapshot = {
@@ -200,10 +204,27 @@ impl Inventory for Source {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let snapshot = inventory.borrow_and_update().clone();
                     if let crate::embedded::SessionInventoryState::Available(ids) = &snapshot {
-                        queries.reconcile(Some(id), ids);
+                        queries.reconcile(Some(id.into_bytes()), ids);
                     }
                     snapshot
                 };
+                // A direct permission records its row before the node makes the
+                // shell; one nobody used would stay open forever. The host's own
+                // census says which rows have no shell.
+                let mut recheck = None;
+                if let crate::embedded::SessionInventoryState::Available(ids) = &snapshot
+                    && let Ok(now) = crate::runtime::unix_seconds()
+                    && let Ok(expiry) =
+                        crate::terminal_remote_gone::expire_unreported(&self.pool, id, ids, now)
+                            .await
+                {
+                    if expiry.closed > 0 {
+                        self.hosts.5.publish();
+                    }
+                    recheck = expiry.next.map(|at| {
+                        std::time::Duration::from_secs(u64::try_from(at - now).unwrap_or(1).max(1))
+                    });
+                }
                 let current = matches!(
                     snapshot,
                     crate::embedded::SessionInventoryState::Available(_)
@@ -215,6 +236,10 @@ impl Inventory for Source {
                     }
                     self.hosts.5.publish();
                     if current {
+                        // Ends that failed while it was away are due now.
+                        if let Ok(now) = crate::runtime::unix_seconds().map(i64::unsigned_abs) {
+                            let _ = self.hosts.grant_keys().ends().host_reachable(id, now).await;
+                        }
                         let facts = channel
                             .call("host.facts.read", br#"{"includeLive":false}"#.to_vec())
                             .await
@@ -225,8 +250,22 @@ impl Inventory for Source {
                         }
                     }
                 }
-                if inventory.changed().await.is_err() {
-                    break;
+                // A quiet host sends no census, so wake for the next reservation
+                // that can age out; a new census wakes the loop sooner.
+                let wait = async {
+                    match recheck {
+                        Some(after) => tokio::time::sleep(after).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    changed = inventory.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    () = wait => {}
+                    () = reserved => {}
                 }
             }
         })

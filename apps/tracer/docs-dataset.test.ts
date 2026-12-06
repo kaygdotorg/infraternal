@@ -5,8 +5,8 @@
  * tomorrow either gets a rule or fails here.
  */
 import { expect, test } from "bun:test";
-import { readdir, readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { findLeaks, renameDataset } from "./docs-dataset";
 
 test("hosts, people and private addresses are renamed as whole words", () => {
@@ -35,24 +35,22 @@ test("what must not appear in a figure is found", () => {
   expect(findLeaks("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")).not.toEqual([]);
 });
 
-/** Every `.ts` file under a directory. */
-async function sources(dir: string): Promise<string[]> {
-  const found: string[] = [];
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) found.push(...await sources(path));
-    else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")) found.push(path);
-  }
-  return found;
-}
+/** Data sources used by the shell preview and browser test double during figure capture. */
+const fixtureFiles = [
+  "src/shell/sections/records-preview.ts",
+  "src/shell/sections/secrets-preview.ts",
+  "src/canvas/mock/mesh-server.ts",
+  "test/docs-fixtures.ts",
+  "test/prototype-fixtures.ts",
+  "test/session-fixtures.ts",
+];
 
-test("after the rewrite, no internal name or address is left in the mock world or in the test double's fixtures", async () => {
+test("after the rewrite, no internal name or address is left in the shell's figure fixtures", async () => {
   const here = import.meta.dirname;
-  const files = [...await sources(resolve(here, "src/canvas/mock")), resolve(here, "src/add-host-prototype.ts"), resolve(here, "src/add-host-contract.ts"), resolve(here, "test/prototype-fixtures.ts"), resolve(here, "test/session-fixtures.ts")];
   const leftover: string[] = [];
-  for (const file of files) {
-    const found = findLeaks(renameDataset(await readFile(file, "utf8")));
-    if (found.length > 0) leftover.push(`${file.replace(`${here}/`, "")}: ${[...new Set(found)].join(", ")}`);
+  for (const file of fixtureFiles) {
+    const found = findLeaks(renameDataset(await readFile(resolve(here, file), "utf8")));
+    if (found.length > 0) leftover.push(`${file}: ${[...new Set(found)].join(", ")}`);
   }
   expect(leftover).toEqual([]);
 });

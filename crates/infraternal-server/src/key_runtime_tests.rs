@@ -40,6 +40,7 @@ async fn public(router: Router, cookie: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
+/// Enroll an owner and verify the key stays the same and cold-locked across restart.
 async fn configured_startup_generates_once_and_settings_shares_its_cold_lock() {
     let _serial = crate::auth::tests::SERIAL.lock().await;
     let directory = Directory(
@@ -58,7 +59,7 @@ async fn configured_startup_generates_once_and_settings_shares_its_cold_lock() {
     let captured = Arc::new(StdMutex::new(None));
     let receiving = captured.clone();
     let data = directory.0.clone();
-    let (router, setup) = build_router_with_key_setup(
+    let (router, setup_auth) = build_router_with_key_setup(
         config.clone(),
         Some(EmbeddedAgent::spawn(PathBuf::from(
             "target/nonexistent-startup-fixture",
@@ -78,8 +79,12 @@ async fn configured_startup_generates_once_and_settings_shares_its_cold_lock() {
     .await
     .unwrap();
     let (auth, pool, source) = captured.lock().unwrap().take().unwrap();
+    let setup = setup_auth
+        .issue_setup_token(super::unix_seconds().unwrap())
+        .await
+        .unwrap();
     let (_, cookie) =
-        crate::auth::tests::register_over_http(&crate::auth::router(auth), &setup.unwrap()).await;
+        crate::auth::tests::register_over_http(&crate::auth::router(auth), &setup).await;
     let initial = public(router.clone(), &cookie).await;
     assert_eq!(initial["locked"], true);
     assert_eq!(
@@ -101,7 +106,7 @@ async fn configured_startup_generates_once_and_settings_shares_its_cold_lock() {
     drop(pool);
     // An unconfigured restart retains the same durable public identity and stays
     // cold-locked; it cannot choose another identity or an adjacent unwrap key.
-    let (restarted, setup) = build_router_with_key_setup(
+    let (restarted, setup_auth) = build_router_with_key_setup(
         config,
         Some(EmbeddedAgent::spawn(PathBuf::from(
             "target/nonexistent-startup-fixture",
@@ -111,6 +116,6 @@ async fn configured_startup_generates_once_and_settings_shares_its_cold_lock() {
     )
     .await
     .unwrap();
-    assert!(setup.is_none());
+    assert!(!setup_auth.setup_required().await.unwrap());
     assert_eq!(public(restarted, &cookie).await, initial);
 }

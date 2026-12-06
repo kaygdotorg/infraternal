@@ -23,8 +23,8 @@
  */
 import { ICONS, icon } from "../../../../../packages/ui/src/icons";
 import { createSpinner } from "../../../../../packages/ui/src/spinner";
+import type { WindowStatus } from "../../../../../packages/ui/src/window-card";
 import type { VideoInput } from "../../../../../packages/protocol/src/desktop";
-import type { Ctx, WinRec } from "../context";
 import type { SessionBinding } from "../sessions/adapter";
 import { coarse, el } from "../dom";
 import { peekTip, refreshTip } from "../../../../../packages/ui/src/tooltip";
@@ -32,10 +32,33 @@ import { DesktopKeyboard } from "../../../../../packages/protocol/src/desktop-in
 import { containedRect, framePoint, modifierBits, movedEnough, scrollDelta, wireButton } from "./input";
 import { controlLine, describe, type ControlState, type StateView, type StreamState } from "./status";
 import { AppStream } from "./stream";
-import { shapeStreamWindow } from "./shape";
 import { applyPointer } from "./pointer";
 import type { AppTarget } from "./inventory";
 import type { StreamConnection } from "./adapter";
+
+/** The controls a frame supplies to the shared app and screen body. */
+export interface AppBodyFrame {
+  /** The window's title pill, when the frame provides one. */
+  readonly pill?: HTMLElement;
+  /** Shows the stream's state beside its title. */
+  status(value: WindowStatus): void;
+  /** Closes this view and releases its stream. */
+  close(): void;
+  /** Whether input capture is on for this window. */
+  capturesInput(): boolean;
+  /** Fits the frame to the remote picture, returning true if a new layout measurement will follow. */
+  shape?(stage: HTMLElement, aspect: number): boolean;
+}
+
+/** Loads the shared app and screen body styles on first use. */
+export function loadAppWindowStyles(): void {
+  if (document.querySelector("link[data-appwin-css]")) return;
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = new URL("appwin.css", document.baseURI).href;
+  link.dataset.appwinCss = "";
+  document.head.append(link);
+}
 
 /** Options passed to the canvas binding for one app or screen stream. */
 export interface AppBodyOptions {
@@ -113,7 +136,7 @@ export class AppBinding implements SessionBinding {
   private markTouch = false;
 
   /** Builds the window's stream; nothing is shown or started until `mount`. */
-  constructor(private readonly cx: Ctx, private readonly rec: WinRec, private readonly o: AppBodyOptions) {
+  constructor(private readonly frame: AppBodyFrame, private readonly o: AppBodyOptions) {
     this.stream = new AppStream({
       connection: o.connection, hostId: o.hostId, target: o.target, coarse: coarse.matches,
       events: {
@@ -162,7 +185,7 @@ export class AppBinding implements SessionBinding {
 
   /** Puts the icon at `url` in the pill's mark in place of its glyph. */
   private showPillIcon(url: string): void {
-    const mark = this.rec.card.pill.querySelector<HTMLElement>(".ui-window-mark");
+    const mark = this.frame.pill?.querySelector<HTMLElement>(".ui-window-mark");
     const glyph = mark?.querySelector("svg");
     if (!mark || !glyph) return;
     const fallback = glyph.cloneNode(true);
@@ -240,18 +263,19 @@ export class AppBinding implements SessionBinding {
 
   // ---- state ----------------------------------------------------------------------------------------------------
 
+  /** Updates the picture, window status, and input ownership when the stream changes state. */
   private paintState(state: StreamState): void {
     if (this.disposed) return;
     this.lastState = state;
     const view = describe(state, this.words());
-    this.rec.card.setStatus(view.dot);
+    this.frame.status(view.dot);
     this.applyPicture(view);
     this.paintCard(view, state);
     this.paintPillMark();
-    this.cx.sessionUi?.paint(this.rec);
     if (state.kind !== "live") this.stopInput();
   }
 
+  /** Updates the state card while keeping its button and focus when the message is unchanged. */
   private paintCard(view: StateView, state: StreamState): void {
     const card = this.card;
     const spec = view.card;
@@ -272,7 +296,7 @@ export class AppBinding implements SessionBinding {
       act.type = "button";
       act.innerHTML = `<span>${spec.action.label}</span>`;
       const id = spec.action.id;
-      act.addEventListener("click", () => { if (id === "close") this.cx.win.close(this.rec); else this.stream.retry(this.css()); });
+      act.addEventListener("click", () => { if (id === "close") this.frame.close(); else this.stream.retry(this.css()); });
       nodes.push(act);
     }
     card.replaceChildren(...nodes);
@@ -298,7 +322,7 @@ export class AppBinding implements SessionBinding {
       // A tap on a touch screen shows the sentence and does nothing else, as the connection dot beside it does.
       mark.addEventListener("pointerdown", (e) => { this.markTouch = e.pointerType === "touch"; }, true);
       mark.addEventListener("click", (e) => { if (!this.markTouch) return; this.markTouch = false; e.stopPropagation(); e.preventDefault(); peekTip(mark!); });
-      this.rec.card.pill.querySelector(".ui-window-conn")?.before(mark);
+      this.frame.pill?.querySelector(".ui-window-conn")?.before(mark);
       this.pillMark = mark;
     }
     if (mark.dataset.kind === spec.kind && mark.dataset.tip === spec.tip) return;
@@ -430,7 +454,7 @@ export class AppBinding implements SessionBinding {
     on("wheel", (e) => {
       // This adapter sends wheel input only under the input lock. In the unlocked case the canvas router gives active
       // terminal scrollback or program input to the terminal and swallows unused input over the window (D118, D177).
-      if (this.cx.inputLock.state?.win !== this.rec || !this.armed() || e.ctrlKey) return;
+      if (!this.frame.capturesInput() || !this.armed() || e.ctrlKey) return;
       const p = this.point(e);
       if (!p.inside) return;
       e.preventDefault();
@@ -539,7 +563,7 @@ export class AppBinding implements SessionBinding {
     // Shaping ends through the shared resize host, which calls `refit()` again: that nested call is the window following
     // the machine, not a person's resize, so it must not mark the change as by hand.
     this.shaping = true;
-    try { return shapeStreamWindow(this.cx, this.rec, this.stage, aspect); } finally { this.shaping = false; }
+    try { return this.frame.shape?.(this.stage, aspect) ?? false; } finally { this.shaping = false; }
   }
 
   // A resize by hand ends here too: the window settles back into the machine's shape, keeping the height it was given.

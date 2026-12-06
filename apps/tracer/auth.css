@@ -127,15 +127,25 @@
   min-height: 2.75rem;
   align-items: center;
   gap: 0.625rem;
-  margin-top: 0.875rem;
-  padding: 0.25rem 0.25rem 0.25rem 0.75rem;
+  margin: 0;
+  padding: 0 0 0 0.75rem;
   border: 1px dashed var(--line);
   border-radius: var(--r-sm);
   background: var(--wash);
   color: var(--fg-2);
   font-size: 0.78125rem;
 }
-.auth-command code { flex: 1; overflow-x: auto; white-space: nowrap; }
+.auth-command code {
+  flex: 1;
+  min-width: 0;
+  padding-block: 0.6875rem;
+  /* The whole command must be readable before it is copied: wrap, never clip.
+     `anywhere` also breaks a long folder path that has no space in it. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.auth-command .icon-action { align-self: flex-start; flex: none; min-width: 2.75rem; min-height: 2.75rem; }
 .auth-hint { min-height: 1em; margin: 0.375rem 0 0.875rem; color: var(--fg-3); font-size: var(--ui-size-eyebrow); }
 .recovery-word-label { margin-top: 1.125rem; }
 .auth-word-inputs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.375rem; list-style: none; margin: 0; padding: 0; }
@@ -223,7 +233,8 @@
   font: var(--fw-label) var(--ui-size-button)/1 var(--font-face);
   cursor: pointer;
 }
-.auth-back { padding: 0.625rem 0.5rem; margin-left: -0.5rem; }
+/* 44 px high, the touch target (the Refuse button of an approval was 34.8 px). */
+.auth-back { padding: 0.625rem 0.5rem; margin-left: -0.5rem; min-height: max(2.75rem, 44px); }
 .auth-back[hidden] { display: inline; visibility: hidden; }
 .auth-back:hover { color: var(--fg); }
 /* The sign-in card hugs their content. Top and bottom padding are one value
@@ -232,7 +243,7 @@
    under the text equals the gap above the mark. */
 #use-recovery, #device-approval-back, #recovery-card .auth-primary, #recovery-card .auth-back, #recovery-card .icon-action { min-width: 2.75rem; min-height: 2.75rem; }
 .auth-signin { --auth-pad: 2.25rem; --auth-tail: 0.9375rem; padding: var(--auth-pad) 2rem var(--auth-pad); }
-.auth-signin:has(.auth-text-button) { padding-bottom: calc(var(--auth-pad) - var(--auth-tail)); }
+.auth-signin:has(.auth-text-button, > .auth-back:not([hidden])) { padding-bottom: calc(var(--auth-pad) - var(--auth-tail)); }
 .auth-signin .auth-lede { margin-bottom: 1.75rem; }
 /* The last thing in a card never carries a bottom margin: that margin is spacing *between* siblings, and under the
    final line it stacks on --auth-pad and makes a "chin" (the approved/denied/expired result cards, whose text is last,

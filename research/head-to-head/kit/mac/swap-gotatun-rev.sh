@@ -8,9 +8,10 @@
 # 1. Finds the pinned dependency in the workspace manifest or the older plugin manifest,
 #    replaces its revision, and checks that exactly that one line changed.
 # 2. Lets cargo re-resolve Cargo.lock (`cargo metadata`; $CARGO overrides the binary, for tests).
-# 3. Checks that the lock changed ONLY in the three packages from the pinned GotaTun fork.
-#    Upstream extracted gotatun-crypto and gotatun-packet in 0.10.3. Their source must move with
-#    gotatun; a same-named registry package or another repository is never exempt. Any other
+# 3. Checks that the lock changed ONLY in the packages from the pinned GotaTun fork.
+#    Upstream extracted gotatun-crypto and gotatun-packet in 0.10.3, and gotatun-noise in 0.11.0
+#    (J1860). Their source must move with gotatun; a same-named registry package or another
+#    repository is never exempt. A candidate from before a split simply lacks that entry. Any other
 #    added, removed or
 #    changed package (a dependency drift that would make pin and candidate differ in more than
 #    GotaTun) fails with exit 2 and names it. The caller then builds with `--locked` again.
@@ -30,7 +31,7 @@ mv "$TOML.new" "$TOML"
 cp "$SRC/Cargo.lock" "$SRC/Cargo.lock.orig"
 (cd "$SRC" && ${CARGO:-cargo} metadata --format-version 1 > /dev/null)
 if ! python3 -I - "$SRC/Cargo.lock.orig" "$SRC/Cargo.lock" "$REV" <<'EOF'
-"""Allow only a coherent revision change of the existing fork's three packages."""
+"""Allow only a coherent revision change of the existing fork's packages."""
 import sys
 
 def entries(path):
@@ -54,7 +55,7 @@ def packages(entries, fork_source):
     """Exclude only coherent fork components; preserve every other entry for byte comparison."""
     kept, seen = set(), set()
     for name, source, block in entries:
-        if name in {"gotatun", "gotatun-crypto", "gotatun-packet"} and source == fork_source:
+        if name in {"gotatun", "gotatun-crypto", "gotatun-noise", "gotatun-packet"} and source == fork_source:
             if name in seen:
                 sys.exit("duplicate fork package: " + name)
             seen.add(name)

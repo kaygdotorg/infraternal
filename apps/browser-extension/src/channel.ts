@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/** Shared port messages for the product tab, isolated content script, and extension worker. */
+import { MAX_FRAME_LEN } from "../../../packages/protocol/src/codec";
+
+/** Protocol marker used by the top-frame sender and receiver. */
+export const EXTENSION_CHANNEL = "infraternal-browser-peer";
+
+/** Upper bound for the binary mux frame, including its two unsigned varint headers. */
+const MAX_MUX_BYTES = MAX_FRAME_LEN + 10;
+
+/** One logout can name at most the profiles in one account. */
+export const MAX_REVOKED_PROFILES = 64;
+
+/** An opaque scoped admission ticket received by the product from the signed-in server. */
+export const isTicket = (value: unknown): value is string =>
+  typeof value === "string" && /^[A-Za-z0-9_-]{32,1024}$/.test(value);
+
+/** The installation identifier is opaque and separate from the account identifier. */
+export const isProfileId = (value: unknown): value is string =>
+  typeof value === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(value);
+
+/** Borrow the native getter to check a buffer from another browser realm without copying it. */
+const getBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!;
+
+/** Reject empty or oversized buffers and objects that only claim to have a byte length. */
+export function isMuxBuffer(value: unknown): value is ArrayBuffer {
+  try {
+    const length: number = getBufferLength.call(value);
+    return length > 0 && length <= MAX_MUX_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+/** Turn untrusted port payloads into a record for individual field validation. */
+export const record = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null ? value as Record<string, unknown> : undefined;
+
+/** The first message on a product port. Rebuild it before crossing into the extension. */
+export type Request =
+  | { type: "status" }
+  | { type: "identity"; staleId?: string }
+  | { type: "pause" | "signed-out"; id?: string; ids?: never }
+  | { type: "signed-out"; ids: readonly string[]; id?: never }
+  | { type: "resume"; id: string }
+  | { type: "redeem"; ticket: string }
+  | { type: "open"; id: string; ticket: string };
+
+/** Only recognized, size-checked fields cross the page and worker boundary. */
+export function readRequest(value: unknown): Request | undefined {
+  const input = record(value);
+  switch (input?.type) {
+    case "status":
+      return { type: "status" };
+    case "identity":
+      if (input.staleId === undefined) return { type: "identity" };
+      if (isProfileId(input.staleId)) return { type: "identity", staleId: input.staleId };
+      return;
+    case "pause":
+    case "signed-out":
+      if (input.ids !== undefined) {
+        if (input.type === "signed-out" && input.id === undefined && Array.isArray(input.ids) &&
+          input.ids.length > 0 && input.ids.length <= MAX_REVOKED_PROFILES && input.ids.every(isProfileId)) {
+          return { type: "signed-out", ids: input.ids.slice() };
+        }
+        return;
+      }
+      if (input.id === undefined) return { type: input.type };
+      if (isProfileId(input.id)) return { type: input.type, id: input.id };
+      return;
+    case "resume":
+      if (isProfileId(input.id)) return { type: input.type, id: input.id };
+      return;
+    case "redeem":
+      if (isTicket(input.ticket)) return { type: input.type, ticket: input.ticket };
+      return;
+    case "open":
+      if (isProfileId(input.id) && isTicket(input.ticket)) return { type: input.type, id: input.id, ticket: input.ticket };
+  }
+}
+
+/** Stop work has its own capacity so a burst of ordinary requests cannot hold it back. */
+export function requestLane(request: Request): "stop" | "terminal" | "control" {
+  if (request.type === "pause" || request.type === "signed-out") return "stop";
+  return request.type === "open" ? "terminal" : "control";
+}
+
+/** Parse a deployment origin without accepting userinfo, paths, or non-TLS endpoints. */
+export function deploymentOrigin(input: string): string {
+  const url = new URL(input);
+  if (url.protocol !== "https:" || url.username || url.password || url.href !== url.origin + "/") {
+    throw new Error("Enter one HTTPS deployment origin");
+  }
+  return url.origin;
+}
+
+/** Firefox requires a host-only pattern. Chromium can constrain the browser grant to one port. */
+export function hostPattern(origin: string, exactPort = false): string {
+  const url = new URL(origin);
+  return `https://${url.hostname}${exactPort ? ":" + (url.port || "443") : ""}/*`;
+}
