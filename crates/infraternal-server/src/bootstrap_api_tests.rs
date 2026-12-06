@@ -1203,12 +1203,11 @@ async fn fixture_with_direct(
     let auth = Auth::new(pool.clone(), "auth.example.test", ORIGIN)
         .await
         .unwrap();
-    let mut setup = String::new();
-    auth.bootstrap(now().unwrap(), |banner| {
-        setup = banner.lines().nth(1).unwrap().into();
-    })
-    .await
-    .unwrap();
+    let setup = auth
+        .issue_setup_token(now().unwrap())
+        .await
+        .unwrap()
+        .to_string();
     let (owner, cookie) =
         crate::auth::tests::register_over_http(&crate::auth::router(auth.clone()), &setup).await;
     drop(guard);

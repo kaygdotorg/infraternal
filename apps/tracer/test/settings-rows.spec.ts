@@ -1,16 +1,12 @@
 /**
- * Settings option rows never collide (TASTE: "Text never collides"). In every Settings list that uses the shared choice
- * row (appearance, window sizes) an option's name is one line and never meets its hint, at 375 and 393 px phones and on
- * desktop, in the ink and paper themes. A list reads as one: when any row's hint does not fit beside its name, every row of
- * that list puts the hint under the name, left-aligned with it; otherwise every hint is beside its name. Each section's own
- * list must be on screen before anything is measured, so the spec cannot pass on the wrong view.
- * Alignment (owner, 2026-11-02, #306: "Paper (left aligned) ... light (right aligned)... if the width is smaller ... 'light'
- * becomes a subtitle to Paper"): names are left, descriptions right-aligned and ending at one x in every row, selected or
- * not, before the tick's own fixed column; when the list is too narrow every description is a left-aligned subtitle on
- * its name's x and no name is truncated. Rows start on their heading's left edge, and the names of every list in a window
- * share one left edge (the swatch's place is reserved only where the window has a swatch list). All within 0.5 px.
- * Section headings sit one shared gap above their first row (`--ui-heading-gap`, packages/ui), in every heading style
- * the package has.
+ * Settings option rows never collide (TASTE: "Text never collides"; "Row labels stay on one line... Explanations and ranges sit
+ * below the grouped card, never as a second row line", owner, 2026-11-30). In every Settings list that uses the shared choice
+ * row (Appearance: Themes and Layout) an option's name is one line, is never truncated and never reaches the tick, at 375 and
+ * 393 px phones and on desktop, in the ink and paper themes. The choice rows live in one card that starts on its heading's left
+ * edge; the names of a list share one left edge (on the card's inner edge when the list has no swatch), the tick has one fixed
+ * column, and the help of the chosen option is one note below the whole card. Each section's own list must be on screen before
+ * anything is measured, so the spec cannot pass on the wrong view. Section headings sit one shared gap above their first row
+ * (`--ui-heading-gap`, packages/ui), in every heading style the package has. All within 0.5 px.
  * Review screenshots land in the external job evidence directory.
  */
 import { paletteOpen } from "./settings-palette";
@@ -36,28 +32,34 @@ const listOnScreen = (page: Page, list: string) => page.evaluate((name) => {
   return r.left >= 0 && r.right <= innerWidth + 1 && r.top < innerHeight - 40 && r.bottom > 0;
 }, list);
 
-/** Every option row's name and hint geometry, in CSS pixels. */
-const rows = (page: Page) => page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".ui-sp-row .ui-sp-text")].map((t) => {
-  const label = t.querySelector<HTMLElement>(".ui-sp-label")!, hint = t.querySelector<HTMLElement>(".ui-sp-hint")!;
-  const l = label.getBoundingClientRect(), h = hint.getBoundingClientRect(), row = t.closest(".ui-sp-row")!.getBoundingClientRect();
+/**
+ * Every option row's geometry, in CSS pixels. A choice row is a name and a tick inside a card; the help of the chosen option is
+ * a note under the whole card (TASTE: "Explanations and ranges sit below the grouped card, never as a second row line"; owner,
+ * 2026-11-30). The Colour rows keep their own two columns (name and circles, D338), so their name is the label measured here.
+ */
+const rows = (page: Page) => page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".ui-sp-list .ui-sp-row")].map((rowEl) => {
+  const label = rowEl.querySelector<HTMLElement>(".ui-sp-label, .cl-colour-label")!;
+  const list = rowEl.closest<HTMLElement>(".ui-sp-list")!, card = list.getBoundingClientRect(), cs = getComputedStyle(list), rs = getComputedStyle(rowEl);
+  const l = label.getBoundingClientRect(), row = rowEl.getBoundingClientRect();
   const line = parseFloat(getComputedStyle(label).lineHeight) || parseFloat(getComputedStyle(label).fontSize) * 1.3;
-  const hasHint = hint.textContent !== "";
-  const rowEl = t.closest(".ui-sp-row")!, list = t.closest(".ui-sp-list")!;
-  const text = t.getBoundingClientRect(), tickEl = rowEl.querySelector(".ui-sp-tick")!, tickRect = tickEl.getBoundingClientRect();
+  const tickEl = rowEl.querySelector(".ui-sp-tick")!, tickRect = tickEl.getBoundingClientRect();
   // An unselected tick is drawn scaled down (its reveal animation), which shrinks its rect around its centre: measure the
   // column it occupies in the layout, its centre and its used width.
   const tickHalf = (parseFloat(getComputedStyle(tickEl).width) || 0) / 2, tickMid = tickRect.left + tickRect.width / 2;
+  const note = list.nextElementSibling?.classList.contains("ui-row-card-note") ? list.nextElementSibling as HTMLElement : undefined;
   return {
-    window: t.closest(".ui-window")?.getAttribute("data-window-id") ?? "", mode: list.hasAttribute("data-stacked") ? "stacked" : "beside",
-    headingLeft: list.previousElementSibling!.getBoundingClientRect().left, rowLeft: row.left, firstLeft: rowEl.firstElementChild!.getBoundingClientRect().left,
-    tickLeft: tickMid - tickHalf, tickRight: tickMid + tickHalf, textRight: text.right, labelRight: l.right, truncated: label.scrollWidth > label.clientWidth + 0.5 || getComputedStyle(label).textOverflow === "ellipsis",
-    list: t.closest(".ui-sp-list")!.getAttribute("aria-label")!, name: label.textContent!, hint: hint.textContent!, hasHint, labelH: l.height, line, clipped: label.scrollWidth > label.clientWidth + 1,
-    overlap: hasHint && l.left < h.right && h.left < l.right && l.top < h.bottom && h.top < l.bottom,
-    stacked: hasHint && h.top >= l.bottom - 1, hintLeft: h.left, labelLeft: l.left, rowW: row.width, rowRight: row.right, hintRight: h.right, hintH: h.height,
+    window: rowEl.closest(".ui-window")?.getAttribute("data-window-id") ?? "",
+    list: list.getAttribute("aria-label")!, name: label.textContent!, headingLeft: list.previousElementSibling!.getBoundingClientRect().left,
+    cardLeft: card.left, cardRight: card.right, cardBottom: card.bottom, inner: card.left + parseFloat(cs.borderLeftWidth) + parseFloat(rs.paddingLeft),
+    rowLeft: row.left, rowRight: row.right, labelLeft: l.left, labelRight: l.right, labelH: l.height, line,
+    hasSwatch: rowEl.querySelector(".ui-sp-swatch, .ui-sp-slot") !== null,
+    tickLeft: tickMid - tickHalf, tickRight: tickMid + tickHalf,
+    truncated: label.scrollWidth > label.clientWidth + 0.5 || getComputedStyle(label).textOverflow === "ellipsis", clipped: label.scrollWidth > label.clientWidth + 1,
+    noteTop: note?.getBoundingClientRect().top ?? null, noteLeft: note ? note.getBoundingClientRect().left + parseFloat(getComputedStyle(note).paddingLeft) : null, noteRight: note?.getBoundingClientRect().right ?? null,
   };
 }));
 
-for (const theme of ["ink", "paper"]) for (const { w, h, touch, dpr } of SIZES) test(`settings rows ${theme} ${w}x${h}: names are one line and never meet their hints`, async ({ browser }) => {
+for (const theme of ["ink", "paper"]) for (const { w, h, touch, dpr } of SIZES) test(`settings rows ${theme} ${w}x${h}: names are one line and never meet their ticks`, async ({ browser }) => {
   test.setTimeout(120_000);
   await mkdir(captures, { recursive: true });
   const context = await browser.newContext({ viewport: { width: w, height: h }, hasTouch: touch, isMobile: touch, deviceScaleFactor: dpr });
@@ -70,6 +72,7 @@ for (const theme of ["ink", "paper"]) for (const { w, h, touch, dpr } of SIZES) 
     }
     await expect(page.locator("[data-view='console'] .ui-window")).toHaveCount(4, { timeout: 20_000 });
     await page.addStyleTag({ content: ".test-double-badge, .cl-mockup, .perf-hud, .ui-toast { display: none !important; }" });
+    // sleep: the preview's opening animation has no event; the palette keys land after the canvas settles.
     await page.waitForTimeout(1000);
     for (const section of SECTIONS) {
       // The palette can swallow the first keys while the canvas settles; retry until this section's list is on screen.
@@ -83,50 +86,37 @@ for (const theme of ["ink", "paper"]) for (const { w, h, touch, dpr } of SIZES) 
       await expect(page.locator(`.ui-window:has(.ui-sp-list[aria-label="${section.list}"])`).first().getByText(section.name, { exact: true }).first(), `${section.name}: heading shown`).toBeVisible();
       const list = await rows(page);
       expect(list.length, `${section.name} has option rows`).toBeGreaterThan(2);
-      // One decision per list: every row with a hint has it in the same place.
-      for (const name of new Set(list.map((r) => r.list))) {
-        const hinted = list.filter((r) => r.list === name && r.hasHint);
-        expect(new Set(hinted.map((r) => r.stacked)).size, `${section.name}/${name}: hints share one placement`).toBeLessThanOrEqual(1);
-      }
-      for (const r of list) {
-        expect(r.overlap, `${section.name}/${r.name}: name meets hint`).toBe(false);
-        expect(r.clipped, `${section.name}/${r.name}: name is clipped`).toBe(false);
-        expect(r.labelH, `${section.name}/${r.name}: name is one line`).toBeLessThan(r.line * 1.6);
-        if (r.hasHint) expect(r.hintRight, `${section.name}/${r.name}: hint stays inside the row`).toBeLessThanOrEqual(r.rowRight + 0.5);
-        if (r.stacked) expect(Math.abs(r.hintLeft - r.labelLeft), `${section.name}/${r.name}: stacked hint aligns with the name`).toBeLessThanOrEqual(0.5);
-      }
       const spread = (xs: number[]): number => Math.max(...xs) - Math.min(...xs);
       for (const name of new Set(list.map((r) => r.list))) {
         const own = list.filter((r) => r.list === name);
-        // Beside their names the descriptions are right-aligned: one right edge for the list, whatever the length of each
-        // description or name, and clear of the tick's own column (a selected row ends where an unselected one does).
-        const beside = own.filter((r) => r.hasHint && !r.stacked);
-        if (beside.length > 1) expect(spread(beside.map((r) => r.hintRight)), `${section.name}/${name}: descriptions share one right edge`).toBeLessThanOrEqual(0.5);
-        for (const r of beside) expect(r.hintRight, `${section.name}/${r.name}: the description ends before the tick column`).toBeLessThanOrEqual(r.tickLeft + 0.5);
-        expect(spread(own.map((r) => r.tickRight)), `${section.name}/${name}: the tick has one fixed column`).toBeLessThanOrEqual(0.5);
-        for (const r of own) expect(Math.abs(r.tickRight - r.rowRight), `${section.name}/${r.name}: the tick column is the row's far right`).toBeLessThanOrEqual(0.5);
-        // Under their names, subtitles sit on the name's own x (asserted per row above) and nothing is truncated.
         for (const r of own) {
+          expect(r.labelH, `${section.name}/${r.name}: name is one line`).toBeLessThan(r.line * 1.6);
+          expect(r.clipped, `${section.name}/${r.name}: name is clipped`).toBe(false);
           expect(r.truncated, `${section.name}/${r.name}: the name is never truncated`).toBe(false);
-          expect(r.labelRight, `${section.name}/${r.name}: the name fits its column`).toBeLessThanOrEqual(r.textRight + 0.5);
+          // The tick has its own column at the row's far right: the name never reaches it.
+          expect(r.labelRight, `${section.name}/${r.name}: the name ends before the tick column`).toBeLessThanOrEqual(r.tickLeft + 0.5);
+          expect(r.tickRight, `${section.name}/${r.name}: the tick stays inside the card`).toBeLessThanOrEqual(r.cardRight + 0.5);
+          // The card starts on its heading's left edge, and its rows fill it: no extra indent outside the card.
+          expect(Math.abs(r.cardLeft - r.headingLeft), `${section.name}/${r.name}: the card starts on its heading's left edge`).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(r.rowLeft - r.cardLeft - 1), `${section.name}/${r.name}: the row fills the card inside its border`).toBeLessThanOrEqual(0.5);
         }
+        expect(spread(own.map((r) => r.tickRight)), `${section.name}/${name}: the tick has one fixed column`).toBeLessThanOrEqual(0.5);
         expect(spread(own.map((r) => r.labelLeft)), `${section.name}/${name}: names share one left edge`).toBeLessThanOrEqual(0.5);
-        // Rows start on their heading's left edge: no extra indent.
-        for (const r of own) {
-          expect(Math.abs(r.rowLeft - r.headingLeft), `${section.name}/${r.name}: the row starts on its heading's left edge`).toBeLessThanOrEqual(0.5);
-          expect(Math.abs(r.firstLeft - r.headingLeft), `${section.name}/${r.name}: its first mark (swatch, or the name) sits on that edge`).toBeLessThanOrEqual(0.5);
+        // Without a swatch the name is the first mark: it sits on the card's inner edge, so a list without swatches leaves no empty slot.
+        for (const r of own.filter((x) => x.list !== "Colour")) expect(Math.abs(r.labelLeft - r.inner), `${section.name}/${r.name}: the name sits on the card's inner edge`).toBeLessThanOrEqual(0.5);
+        // The help of the chosen option is one note below the whole card, on the same left edge as the names and inside the card's width.
+        for (const r of own.filter((x) => x.noteTop !== null)) {
+          expect(r.noteTop!, `${section.name}/${r.name}: the help sits below the card`).toBeGreaterThanOrEqual(r.cardBottom - 0.5);
+          expect(r.noteRight!, `${section.name}/${r.name}: the help stays inside the card's width`).toBeLessThanOrEqual(r.cardRight + 0.5);
+          // The note is the card's sibling: its text starts where the names do (the card's 1 px border plus its inset; the regression of 49dda85f5).
+          expect(Math.abs(r.noteLeft! - r.labelLeft), `${section.name}/${r.name}: the help starts under the names`).toBeLessThanOrEqual(0.5);
         }
       }
-      // Names share one left edge across every list of one window, and a window without swatches leaves no empty slot.
+      // Names share one left edge across every list of one window that has no swatches.
       for (const win of new Set(list.map((r) => r.window))) {
         const inWindow = list.filter((r) => r.window === win);
         expect(spread(inWindow.map((r) => r.labelLeft)), `${section.name}/${win}: names of every list in the window share one left edge`).toBeLessThanOrEqual(0.5);
-        for (const r of inWindow.filter((x) => x.list === "Phones" || x.list === "Desktop")) expect(Math.abs(r.labelLeft - r.headingLeft), `${section.name}/${r.name}: no empty swatch slot`).toBeLessThanOrEqual(0.5);
       }
-      // The whole list decides together, and by the list's width: phones stack the long Window Sizes descriptions under
-      // their names; Theme's one-word descriptions stay beside at every width we ship.
-      if (section.name === "Layout" && w < 600) for (const r of list.filter((x) => x.list === "Phones")) expect(r.mode, `${r.name}: narrow lists show subtitles`).toBe("stacked");
-      if (section.name === "Themes") for (const r of list.filter((x) => x.list === "Fonts")) expect(r.mode, `${r.name}: short descriptions stay beside`).toBe("beside");
       // The heading sits the shared gap above the first row: the gap is the heading's own bottom padding.
       const gap = await page.evaluate((listName) => {
         const l = document.querySelector(`.ui-sp-list[aria-label="${listName}"]`)!;

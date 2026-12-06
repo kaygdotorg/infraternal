@@ -18,7 +18,7 @@ const USERNAME_RULE = "Use 2–32 lowercase letters, digits, _ or -.";
 
 /** The four setup steps with their title and the sentence under it, in order. */
 const SETUP_STEPS = [
-  { title: "Make this server yours", lede: "Paste the one-time setup token. It is shown only on the server, so only you can claim it." },
+  { title: "Make this server yours", lede: "Claim it with a one-time token. The token is shown only on the server, so only you can claim it." },
   { title: "Who are you?", lede: "Your username labels your passkey and the audit log. Your display name is what the app shows." },
   { title: "Create your passkey", lede: "Face ID, Touch ID or a security key. No password, ever. Your SSH keys are sealed with it, so only your devices can open them." },
   { title: "Save your recovery key", lede: "If you ever lose your passkeys, these 24 words get you back in. Store them somewhere safe and offline." },
@@ -41,7 +41,7 @@ interface SetupState {
 }
 
 /**
- * Draws the first-run setup wizard in `host`: paste the setup token, choose a name, create a passkey, save the recovery key.
+ * Draws the first-run setup wizard in `host`: paste the token, choose a name, create a passkey, save the recovery key.
  * Called through {@link loadSetup}, which fetches this module only when a server needs setup.
  * @param message text for the card's message line
  * @param setupTokenCommand the command that prints the token on the server
@@ -178,21 +178,26 @@ export function mountSetup(
   }
 
   function renderTokenStep(body: HTMLElement): void {
-    body.innerHTML = `<label class="auth-label" for="setup-token">setup token</label>
+    // Command first, then the paste: the person does the steps in the order they read them.
+    body.innerHTML = `<p class="auth-label" id="setup-command-label">1. On the server, run:</p>
+      <div data-setup-command-row></div>
+      <p class="auth-hint" id="setup-replace-hint">Running it again replaces the old token.</p>
+      <label class="auth-label" for="setup-token">2. Paste the token</label>
       <input id="setup-token" class="auth-input auth-mono" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="paste token" />
       <p class="auth-error-line" id="setup-token-error" role="alert" hidden></p>
-      <div data-setup-command-row></div>
-      <p class="auth-hint">Run the command on the server. The token expires after 24 hours.</p>`;
+      <p class="auth-hint" id="setup-expiry-hint">The token expires after 24 hours.</p>`;
     const token = body.querySelector<HTMLInputElement>("#setup-token")!;
     const tokenError = body.querySelector<HTMLElement>("#setup-token-error")!;
     const row = createCopyCommand(setupTokenCommand, {
-      label: "Copy setup token command",
+      label: "Copy token command",
       beforeCopy: () => markMotion(true),
       afterCopy(copied) {
         if (!copied) host.querySelector<HTMLElement>("#auth-error")!.textContent = "Copy is unavailable here.";
         row.button.blur();
       },
     });
+    row.root.setAttribute("role", "group");
+    row.root.setAttribute("aria-labelledby", "setup-command-label");
     row.code.dataset.setupTokenCommand = "";
     row.button.dataset.copyCommand = "";
     body.querySelector("[data-setup-command-row]")!.replaceWith(row.root);

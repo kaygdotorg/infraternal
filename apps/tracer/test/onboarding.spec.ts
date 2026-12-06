@@ -16,7 +16,11 @@ test("invalid setup token stays on step 1 with focused guidance", async ({ page 
   await page.goto("/install?mock=1");
   await expect(page.getByRole("heading", { name: "Make this server yours" })).toBeVisible();
   await expect(page.locator("[data-setup-token-command]")).toHaveText("infraternal server setup-token");
-  await expect(page.locator(".auth-hint")).toContainText("Run the command on the server. The token expires after 24 hours.");
+  await expect(page.locator("#setup-replace-hint")).toHaveText("Running it again replaces the old token.");
+  // Command first, then the paste, with one word for the secret: "token".
+  await expect(page.locator("#setup-command-label")).toHaveText("1. On the server, run:");
+  await expect(page.locator("label[for=setup-token]")).toHaveText("2. Paste the token");
+  expect(await page.locator("#setup-command-label").evaluate((label) => label.compareDocumentPosition(document.getElementById("setup-token")!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBeTruthy();
 
   // Hold the validation response long enough to check the 400 ms count-up threshold.
   await page.route("**/auth/setup-check", async (route) => {
@@ -74,9 +78,49 @@ test("system-service setup shows and copies its sudo command", async ({ page }, 
     path: screenshot,
     contentType: "image/png",
   });
-  await page.getByRole("button", { name: "Copy setup token command" }).click();
+  await page.getByRole("button", { name: "Copy token command" }).click();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
 });
+
+/** A long foreground-server command wraps inside the card: no clipped text, no sideways scroll (#765). */
+for (const width of [320, 393]) {
+  test(`a long setup command is fully visible at ${width} px and copies whole`, async ({ page }, testInfo) => {
+    const context = page.context();
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const command = "cd '/home/kayg/.local/share/infraternal/a-long-server-folder/state' && infraternal server setup-token --data .";
+    await page.route("**/auth/status", (route) => route.fulfill({
+      status: 200,
+      json: { setup_required: true, setup_token_command: command },
+    }));
+    await page.setViewportSize({ width, height: 852 });
+    await page.goto("/install?mock=1");
+    const code = page.locator("[data-setup-token-command]");
+    await expect(code).toHaveText(command);
+    // Wrapped text has no hidden overflow: the scroll box equals the visible box.
+    const fit = await code.evaluate((element) => {
+      const row = element.closest(".auth-command")!.getBoundingClientRect();
+      const box = element.getBoundingClientRect();
+      return {
+        clipped: element.scrollWidth > element.clientWidth + 1,
+        insideRow: box.left >= row.left - 1 && box.right <= row.right + 1,
+        pageOverflow: document.documentElement.scrollWidth > window.innerWidth,
+        lines: Math.round(box.height / parseFloat(getComputedStyle(element).lineHeight)),
+      };
+    });
+    expect(fit).toMatchObject({ clipped: false, insideRow: true, pageOverflow: false });
+    expect(fit.lines).toBeGreaterThan(1);
+    const copy = page.getByRole("button", { name: "Copy token command" });
+    const copyBox = (await copy.boundingBox())!;
+    expect(copyBox.x + copyBox.width).toBeLessThanOrEqual(width);
+    expect(copyBox.width).toBeGreaterThanOrEqual(44);
+    expect(copyBox.height).toBeGreaterThanOrEqual(44);
+    const screenshot = testInfo.outputPath(`long-setup-command-${width}.png`);
+    await page.screenshot({ path: screenshot, fullPage: true, animations: "disabled" });
+    await testInfo.attach(`long-setup-command-${width}`, { path: screenshot, contentType: "image/png" });
+    await copy.click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
+  });
+}
 
 test("setup, recovery acknowledgement, welcome and returning sign-in match the browser contract", async ({ page }, testInfo) => {
   test.setTimeout(90_000);
@@ -316,7 +360,7 @@ test("a setup chunk that fails to load shows a retry card, never a blank screen 
   // Fail only the setup chunk: the one whose text holds the first step's lede.
   const blocked = async (route: Route) => {
     const response = await route.fetch();
-    if ((await response.text()).includes("Paste the one-time setup token")) await route.abort(); else await route.fulfill({ response });
+    if ((await response.text()).includes("Claim it with a one-time token")) await route.abort(); else await route.fulfill({ response });
   };
   await page.route(/\/chunk-[0-9a-z]{8}\.js$/, blocked);
   for (const viewport of viewports) {

@@ -67,14 +67,19 @@ pub(super) fn source(
     link: LinkId,
     payload: &[u8],
 ) -> Option<Arc<ShimSocket>> {
-    let revision = *shared.list_revision.borrow();
+    // Atomic reads only until the full check: this runs for every relayed data packet.
+    let revision = shared.list_revision_now.load(Ordering::Acquire);
     if revision == 0 || !direct_probe::is_traffic(payload) {
         return None;
     }
-    // Lock-free exit for the steady state after a list change (#705 J1825): with no source
-    // for this list, only a carrier missing from the saved list can need one. A saved
-    // carrier counts as an older carrier, so the full check would return `None` anyway.
+    // Lock-free exit for the steady state after a list change (#705 J1825, J1870 F1): with
+    // no source for this list, only a carrier missing from the saved list can need one. A
+    // saved carrier counts as an older carrier, so the full check would return `None` too.
     if peer.ingress_revision.load(Ordering::Acquire) != revision && saved(shared, carrier) {
+        debug_assert!(
+            active_link_fits(peer),
+            "active relay link differs from its slot's link"
+        );
         return None;
     }
     let desired = read(&shared.desired);
@@ -120,6 +125,22 @@ pub(super) fn source(
     Some(socket)
 }
 
+/// The lock-free exit in [`source`] matches the full check while the active link is its
+/// slot's link: the full check then counts the carrier as an older one (J1870 N2). The
+/// slot can also be empty for a moment: an Unlinked notice clears it before `settle` moves
+/// `active`, and a datagram already in flight can arrive in between. There the full check
+/// could start a source on a carrier that just lost its link; `None` is the better answer.
+/// A different link in the slot is never valid. Only debug builds take the lock to check.
+fn active_link_fits(peer: &Peer) -> bool {
+    let state = lock(&peer.state);
+    state.active.is_none_or(|(slot, link)| {
+        state
+            .links
+            .get(slot)
+            .is_some_and(|current| current.is_none_or(|current| current == link))
+    })
+}
+
 /// Whether `carrier` is in the saved list. The answer is cached on the carrier and read
 /// again only after the saved list changes, so the usual packet takes no lock here.
 fn saved(shared: &Shared, carrier: &Live) -> bool {
@@ -146,7 +167,7 @@ impl RelayPaths {
             .proved_generation
             .fetch_add(1, Ordering::Release);
         drop(proved);
-        self.shared.list_revision.send_replace(1);
+        self.shared.set_list_revision(1);
     }
 
     /// Remember the carrier specs that the manager has committed to its durable list.

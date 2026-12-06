@@ -23,7 +23,9 @@
 //! Without a check in flight there is no monitor timer. Relay connections start only when a
 //! pair requests one and use their existing keep-alive (see `tls::KEEP_ALIVE`).
 
+#[cfg(test)]
 use super::Owner;
+use super::SharedOwner;
 /// Event-driven Linux direct-path health checks.
 #[cfg(target_os = "linux")]
 #[path = "direct_monitor.rs"]
@@ -450,7 +452,7 @@ impl Drop for Starting {
 
 /// The node's relay role and relay paths.
 pub(super) struct RelayManager {
-    owner: Arc<Mutex<Owner>>,
+    owner: Arc<SharedOwner>,
     state: Arc<Mutex<State>>,
     /// The relay's own runtime, made on first use: plugin actions run outside any runtime,
     /// and relayed packets should not share the agent's event loop. Its two worker threads
@@ -464,6 +466,15 @@ pub(super) struct RelayManager {
     network_watcher: Mutex<Option<tokio::task::AbortHandle>>,
     #[cfg(target_os = "linux")]
     monitor: Mutex<Option<direct_monitor::Monitor>>,
+    /// Test only: keeps this manager the one writer of the process-wide protected DNS list
+    /// until it drops (#705).
+    #[cfg(all(
+        test,
+        feature = "mesh-dns",
+        feature = "relay",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    _protected_list_test_guard: crate::node_actions::RelayDnsTestGuard,
 }
 
 impl Drop for RelayManager {
@@ -496,17 +507,20 @@ fn direct_move(node: &crate::node::Node, peer: &Peer) -> io::Result<Option<Direc
 
 /// Hands the relay paths the node's engine callbacks, taking the owner lock only for the
 /// moment each callback is built.
-struct OwnerUpdater(Arc<Mutex<Owner>>, Option<SystemTime>);
+struct OwnerUpdater(Arc<SharedOwner>, Option<SystemTime>);
 
 impl OwnerUpdater {
     /// Build callbacks for an ordinary path change.
-    fn new(owner: Arc<Mutex<Owner>>) -> Self {
+    fn new(owner: Arc<SharedOwner>) -> Self {
         Self(owner, None)
     }
 
     /// Run `run` on the restored node under the owner lock, briefly.
     fn with_node<T>(&self, run: impl FnOnce(&crate::node::Node) -> io::Result<T>) -> io::Result<T> {
-        let mut owner = lock(&self.0);
+        let mut owner = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let node = owner
             .node()
             .map_err(|_| io::Error::from(io::ErrorKind::NotConnected))?;
@@ -601,7 +615,7 @@ impl SetListOutcome {
 
 impl RelayManager {
     /// A manager for `owner`'s node that starts from the relay list saved last (D285).
-    pub(super) fn new(owner: Arc<Mutex<Owner>>, saved: &RelayList) -> Arc<Self> {
+    pub(super) fn new(owner: Arc<SharedOwner>, saved: &RelayList) -> Arc<Self> {
         #[cfg(feature = "mesh-dns")]
         crate::dns_integration::set_protected_relay_hosts(
             saved.relays.iter().map(|relay| relay.name.as_str()),
@@ -622,6 +636,13 @@ impl RelayManager {
             network_watcher: Mutex::new(None),
             #[cfg(target_os = "linux")]
             monitor: Mutex::default(),
+            #[cfg(all(
+                test,
+                feature = "mesh-dns",
+                feature = "relay",
+                any(target_os = "linux", target_os = "macos")
+            ))]
+            _protected_list_test_guard: crate::node_actions::relay_dns_test_guard(),
         })
     }
 
@@ -1281,6 +1302,14 @@ impl RelayManager {
         }
     }
 
+    /// Reports relay intent that still waits for host DNS: a named path not yet
+    /// admitted, or a refresh that is running or deferred to a later event.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+    pub(super) fn dns_pending(&self) -> bool {
+        let state = lock(&self.state);
+        state.pending_relays.is_some() || state.dns_status != DnsStatus::Clean
+    }
+
     /// Whether any relay is listed, so a configuration needs relay deadlines at all.
     pub(super) fn has_relays(&self) -> bool {
         !lock(&self.state).relays.is_empty()
@@ -1586,7 +1615,7 @@ fn begin_paths(state: &Arc<Mutex<State>>) -> Option<PathsStart> {
 /// Start the relay paths now if [`begin_paths`] says so, from inside a relay task. A plain
 /// function on purpose: `run_paths` spawns `judge`, and `judge` calling `run_paths` directly
 /// would make the two futures contain each other's types.
-fn start_paths_now(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>) {
+fn start_paths_now(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>) {
     arm_startup_trial(&owner, &state);
     if let Some(start) = begin_paths(&state) {
         spawn(run_paths(owner, state, start));
@@ -1594,7 +1623,7 @@ fn start_paths_now(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>) {
 }
 
 /// Wake once during an active recovery to let a replayed list get a dial.
-fn arm_startup_trial(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>) {
+fn arm_startup_trial(owner: &Arc<SharedOwner>, state: &Arc<Mutex<State>>) {
     let Some(offer_at) = lock(state).arm_startup_replacement() else {
         return;
     };
@@ -1602,11 +1631,7 @@ fn arm_startup_trial(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>) {
 }
 
 /// A new replay, mesh-down or early carrier can supersede this deadline.
-async fn offer_startup_trial(
-    owner: Arc<Mutex<Owner>>,
-    state: Arc<Mutex<State>>,
-    offer_at: Instant,
-) {
+async fn offer_startup_trial(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, offer_at: Instant) {
     // sleep: give the last proved list one short attempt before trying the replay.
     tokio::time::sleep_until(offer_at).await;
     let offered = {
@@ -1645,7 +1670,7 @@ async fn pool_turn(state: &Mutex<State>) -> tokio::sync::OwnedMutexGuard<()> {
 
 /// Give restored or waking pairs one bounded relay attempt during direct recovery.
 /// On expiry, release race shims still waiting for a link and park the pool if no pair needs it.
-async fn race_paths(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, started: SystemTime) {
+async fn race_paths(owner: &Arc<SharedOwner>, state: &Arc<Mutex<State>>, started: SystemTime) {
     let pairs: Vec<_> = {
         let mut state = lock(state);
         if state.relays.is_empty() {
@@ -1743,7 +1768,7 @@ fn numeric_udp_relays(relays: &[RelayEntry]) -> Vec<RelayEntry> {
 
 /// Reconcile a live pool in place. An identity rebuild or withdrawal shuts it down before
 /// another pool can start.
-async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: PathsStart) {
+async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: PathsStart) {
     let PathsStart {
         relays,
         generation,
@@ -1811,7 +1836,9 @@ async fn run_paths(owner: Arc<Mutex<Owner>>, state: Arc<Mutex<State>>, start: Pa
             .and_then(infraternal_plugin_relay::tls::client_config)
     };
     let started = {
-        let mut owner = lock(&owner);
+        let mut owner = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !lock(&state).matches_start(generation, &relays) {
             return;
         }
@@ -1925,7 +1952,7 @@ fn node_pair_secret(node: &crate::node::Node) -> io::Result<relay_path::PairSecr
 /// The deadline of one installed peer: relay it if it has had no handshake since then, or
 /// at once on an explicit failure or when replacing paths for a previously relayed peer.
 async fn judge(
-    owner: &Arc<Mutex<Owner>>,
+    owner: &Arc<SharedOwner>,
     state: &Arc<Mutex<State>>,
     node: NodeId,
     generation: u64,
@@ -1947,7 +1974,9 @@ async fn judge(
         pair.clone()
     };
     let failed = reason.is_some() || {
-        let mut owner = lock(owner);
+        let mut owner = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Ok(node) = owner.node() else {
             return;
         };
@@ -1972,7 +2001,7 @@ async fn judge(
 
 /// Record a failed link check or install deadline, then try setup once.
 async fn request_relay(
-    owner: &Arc<Mutex<Owner>>,
+    owner: &Arc<SharedOwner>,
     state: &Arc<Mutex<State>>,
     node: NodeId,
     generation: u64,
@@ -2015,7 +2044,7 @@ async fn request_relay(
 
 /// Rebuild the notice from the current configuration and relay list on each attempt.
 #[cfg(target_os = "linux")]
-fn notify_peer(owner: &Arc<Mutex<Owner>>, state: &Mutex<State>, node: NodeId, generation: u64) {
+fn notify_peer(owner: &Arc<SharedOwner>, state: &Mutex<State>, node: NodeId, generation: u64) {
     let (sender, relay) = {
         let state = lock(state);
         let (Some(sender), Some(relay)) = (&state.wake_sender, state.relays.first()) else {
@@ -2055,7 +2084,7 @@ fn notify_peer(owner: &Arc<Mutex<Owner>>, state: &Mutex<State>, node: NodeId, ge
 /// Advance pending work on an outbound sample. The backoff sets a time for
 /// the next eligible sample, so an idle pair never wakes to retry.
 #[cfg(target_os = "linux")]
-fn retry_on_traffic(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, node: NodeId) -> bool {
+fn retry_on_traffic(owner: &Arc<SharedOwner>, state: &Arc<Mutex<State>>, node: NodeId) -> bool {
     let attempt = {
         let mut state = lock(state);
         if let Some(generation) = state.paths.as_ref().map(|paths| paths.generation) {
@@ -2082,7 +2111,7 @@ fn retry_on_traffic(owner: &Arc<Mutex<Owner>>, state: &Arc<Mutex<State>>, node: 
 
 /// Start paths if needed, or register the pair with the current instance.
 async fn attach_relay(
-    owner: &Arc<Mutex<Owner>>,
+    owner: &Arc<SharedOwner>,
     state: &Arc<Mutex<State>>,
     node: NodeId,
     generation: u64,
@@ -2438,13 +2467,12 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     #[test]
     fn listed_udp_relay_survives_failed_dns_refresh() {
-        let _guard = crate::node_actions::RELAY_DNS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let owner = Arc::new(Mutex::new(Owner {
+        let _guard = crate::node_actions::relay_dns_test_guard();
+        let owner = Arc::new(SharedOwner::new(Owner {
             node: None,
             path: None,
             restore_failed: false,
+            applying: None,
         }));
         let list = RelayList {
             relays: vec![
@@ -2524,7 +2552,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     #[test]
     fn j1804_withdrawal_precedes_dns_cleanup() {
-        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let _guard = crate::node_actions::relay_dns_test_guard();
         let (manager, list) = dns_review_fixture();
         assert!(manager.set_list(&list, None, || Ok(true)).accepted);
         let _ = manager.set_list(&RelayList::default(), None, || {
@@ -2543,7 +2571,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     #[test]
     fn j1804_mixed_list_admits_udp_before_dns_refresh() {
-        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let _guard = crate::node_actions::relay_dns_test_guard();
         let (manager, list) = dns_review_fixture();
         assert!(
             manager
@@ -2564,13 +2592,16 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     #[test]
     fn j1804_stalled_dns_uses_only_current_intent() {
-        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let _guard = crate::node_actions::relay_dns_test_guard();
         let (manager, list) = dns_review_fixture();
         let (entered, running) = std::sync::mpsc::channel();
         let (release, blocked) = std::sync::mpsc::channel::<()>();
         let (cleaned, done) = std::sync::mpsc::channel();
         {
-            let _owner = lock(&manager.owner);
+            let _owner = manager
+                .owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(
                 manager
                     .set_list(&list, None, || DnsRefresh::Blocking(Box::new(move || {
@@ -2612,7 +2643,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     #[test]
     fn j1816_same_list_activation_retries_after_blocked_refresh() {
-        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let _guard = crate::node_actions::relay_dns_test_guard();
         let (manager, list) = dns_review_fixture();
         let (first_started, first_running) = std::sync::mpsc::channel();
         let (release_first, first_waiting) = std::sync::mpsc::channel::<()>();
@@ -2655,10 +2686,11 @@ mod tests {
     /// A mixed list with one protected name and one authenticated listed UDP address.
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     fn dns_review_fixture() -> (Arc<RelayManager>, RelayList) {
-        let owner = Arc::new(Mutex::new(Owner {
+        let owner = Arc::new(SharedOwner::new(Owner {
             node: None,
             path: None,
             restore_failed: false,
+            applying: None,
         }));
         let list = RelayList {
             relays: vec![
@@ -2686,7 +2718,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     #[test]
     fn stale_dns_failure_after_same_list_retry_keeps_the_list_clean() {
-        let _guard = lock(&crate::node_actions::RELAY_DNS_TEST_LOCK);
+        let _guard = crate::node_actions::relay_dns_test_guard();
         let (manager, list) = dns_review_fixture();
         let (started, running) = std::sync::mpsc::channel();
         let (release, waiting) = std::sync::mpsc::channel::<()>();
@@ -2761,10 +2793,11 @@ mod tests {
         let first_root = first_ca.pem();
         let mut second_ca = Authority::new();
         let second_root = second_ca.pem();
-        let owner = Arc::new(Mutex::new(Owner {
+        let owner = Arc::new(SharedOwner::new(Owner {
             node: None,
             path: None,
             restore_failed: false,
+            applying: None,
         }));
         let manager = RelayManager::new(owner, &RelayList::default());
         let mut list = RelayList {
@@ -2884,10 +2917,11 @@ mod mesh_down_review_tests {
     /// Mesh down invalidates a path start that is still using the previous mesh identity.
     #[test]
     fn mesh_down_invalidates_an_inflight_start() {
-        let owner = Arc::new(Mutex::new(Owner {
+        let owner = Arc::new(SharedOwner::new(Owner {
             node: None,
             path: None,
             restore_failed: false,
+            applying: None,
         }));
         let manager = RelayManager::new(owner, &RelayList::default());
         {
@@ -2908,10 +2942,11 @@ mod mesh_down_review_tests {
     /// A key commit invalidates startup work that captured the predecessor mesh identity.
     #[test]
     fn identity_change_invalidates_an_inflight_start() {
-        let owner = Arc::new(Mutex::new(Owner {
+        let owner = Arc::new(SharedOwner::new(Owner {
             node: None,
             path: None,
             restore_failed: false,
+            applying: None,
         }));
         let manager = RelayManager::new(owner, &RelayList::default());
         {

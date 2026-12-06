@@ -116,6 +116,9 @@ impl std::fmt::Debug for ServeRelay {
 pub struct RelaysReply {
     /// The node took the list.
     pub accepted: bool,
+    /// The node will activate the list after its protected host DNS scope is ready.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dns_pending: bool,
     /// The UDP port its relay role listens on, while it serves one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serving: Option<u16>,

@@ -254,6 +254,7 @@ async fn stale_relay_callback_must_not_overwrite_direct_path_budget() {
         relays: vec![],
         desired: RwLock::default(),
         list_revision: watch::channel(0).0,
+        list_revision_now: AtomicU64::new(0),
         proved_revision: Mutex::new(None),
         proved_relays: RwLock::default(),
         unreachable: std::sync::Mutex::default(),

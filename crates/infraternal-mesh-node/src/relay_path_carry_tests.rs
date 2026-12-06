@@ -632,7 +632,10 @@ async fn many_peers_fixture(
         let total = total.clone();
         let asked = asked.clone();
         let mut state = PeerState::new(1);
-        state.active = Some((0, LinkId(u32::try_from(i + 1).unwrap())));
+        // Production sets `active` only from an existing link (J1870 N2).
+        let link = LinkId(u32::try_from(i + 1).unwrap());
+        state.links[0] = Some(link);
+        state.active = Some((0, link));
         let peer = Arc::new(Peer {
             host,
             probe_registration: NEXT_PROBE_REGISTRATION.fetch_add(1, Ordering::Relaxed),
@@ -683,6 +686,7 @@ async fn many_peers_fixture(
         relays: vec![watch::channel(Some(target)).0],
         desired: RwLock::new(vec![spec]),
         list_revision: watch::channel(0).0,
+        list_revision_now: AtomicU64::new(0),
         proved_revision: Mutex::new(None),
         proved_relays: RwLock::default(),
         unreachable: std::sync::Mutex::default(),
@@ -705,7 +709,7 @@ async fn many_peers_fixture(
 #[tokio::test]
 async fn parked_candidate_drops_with_relay_pool() {
     let (shared, live, relay, endpoint, _, _) = many_peers_fixture(1).await;
-    shared.list_revision.send_replace(1);
+    shared.set_list_revision(1);
     let mut payload = [0; direct_probe::KEEPALIVE_LEN + 1];
     payload[0] = 4;
     let socket = {
@@ -1287,7 +1291,8 @@ async fn measure_idle_relay_wakes() {
 }
 
 /// A newly listed address that failed is skipped only under the list that named it, and
-/// it comes back when the old address fails too (#705 J1825 F2).
+/// it comes back when the old address fails too (#705 J1825 F2). A late failure from an
+/// older list leaves the newer list's entries alone (J1870 N1).
 #[tokio::test]
 async fn failed_replacement_address_is_skipped_until_the_list_changes() {
     let (shared, live, _relay, _endpoint, _, _) = many_peers_fixture(0).await;
@@ -1298,34 +1303,66 @@ async fn failed_replacement_address_is_skipped_until_the_list_changes() {
         address: Some(new),
         ..current.clone()
     }];
-    shared.list_revision.send_replace(1);
+    shared.set_list_revision(1);
     assert_eq!(
-        rotation::newer_address(&shared, &current.name, current.address),
+        rotation::newer_address(&shared, &current, current.address),
         Some(new)
     );
     rotation::mark_unreachable(&shared, 1, &current.name, new);
     assert_eq!(
-        rotation::newer_address(&shared, &current.name, current.address),
+        rotation::newer_address(&shared, &current, current.address),
         None
     );
     rotation::forget_unreachable(&shared, &current.name);
     assert_eq!(
-        rotation::newer_address(&shared, &current.name, current.address),
+        rotation::newer_address(&shared, &current, current.address),
         Some(new)
     );
     rotation::mark_unreachable(&shared, 1, &current.name, new);
-    shared.list_revision.send_replace(2);
+    shared.set_list_revision(2);
     assert_eq!(
-        rotation::newer_address(&shared, &current.name, current.address),
+        rotation::newer_address(&shared, &current, current.address),
         Some(new)
+    );
+    // A dial that started under revision 1 and fails late cannot clear revision 2's entry.
+    rotation::mark_unreachable(&shared, 2, &current.name, new);
+    rotation::mark_unreachable(&shared, 1, &current.name, old);
+    assert_eq!(
+        rotation::newer_address(&shared, &current, current.address),
+        None
     );
     // A named relay redialed at a fresh DNS answer: the list's address is the one the
     // carrier reached, so nothing is newer even though the selection-time spec differs.
+    assert_eq!(rotation::newer_address(&shared, &current, Some(new)), None);
+    assert_eq!(live.dialed, current.address);
+    // A named relay reconnected at a fresh DNS answer that differs from the list's address:
+    // the carrier was selected with that list address, so it is not newer (J1870 N4). A new
+    // revision clears the skip list first, so only the selection rule can answer `None`.
+    shared.set_list_revision(3);
+    let fresh = SocketAddr::from((old.ip(), old.port().wrapping_add(2)));
     assert_eq!(
-        rotation::newer_address(&shared, &current.name, Some(new)),
+        rotation::newer_address(&shared, &current, Some(fresh)),
+        Some(new)
+    );
+    let selected = RelaySpec {
+        address: Some(new),
+        ..current.clone()
+    };
+    assert_eq!(
+        rotation::newer_address(&shared, &selected, Some(fresh)),
         None
     );
-    assert_eq!(live.dialed, current.address);
+    // A later list that names another address still asks for it.
+    let moved = SocketAddr::from((old.ip(), old.port().wrapping_add(3)));
+    *write(&shared.desired) = vec![RelaySpec {
+        address: Some(moved),
+        ..current.clone()
+    }];
+    shared.set_list_revision(4);
+    assert_eq!(
+        rotation::newer_address(&shared, &selected, Some(fresh)),
+        Some(moved)
+    );
 }
 
 /// A carrier in the saved list takes the lock-free exit and gets no receive source. The
@@ -1348,7 +1385,7 @@ async fn saved_carrier_gets_no_receive_source_until_the_saved_list_changes() {
     let mut payload = [0; direct_probe::KEEPALIVE_LEN + 1];
     payload[0] = 4;
     paths.record_saved_list();
-    shared.list_revision.send_replace(1);
+    shared.set_list_revision(1);
     assert!(ingress::source(&shared, &peer, &live, LinkId(1), &payload).is_none());
     assert!(!paths.awaits_replacement_input(host));
     paths.prove_startup_replacement();

@@ -90,7 +90,7 @@ pub(crate) fn start(
         source: administration.memory_source(),
         directory,
         name,
-        relay: Some(relay),
+        kind: server_leaf::Kind::Relay(relay),
     };
     let first = retained.map(|(identity, _)| identity.certificate);
     Some(server_leaf::run(rotation, first, move |identity| {

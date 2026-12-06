@@ -136,6 +136,9 @@ where
     seen
 }
 
+/// An attach to a shell the server recorded as ended, or to an id this account never
+/// had, gets the final stream close at once and the socket stays up; nothing reaches
+/// the infraternal agent.
 #[tokio::test]
 async fn an_ended_or_unknown_session_gets_the_final_close_without_losing_the_socket() {
     let _guard = SERIAL.lock().await;
@@ -163,6 +166,49 @@ async fn an_ended_or_unknown_session_gets_the_final_close_without_losing_the_soc
             "no attach may reach the infraternal agent"
         );
     }
+    server.abort();
+}
+
+/// A live terminal that belongs to another person looks exactly like one that does
+/// not exist: the same final close and reason, and no attach reaches the host.
+/// Nothing tells a person whether an id they guessed is somebody else's.
+#[tokio::test]
+async fn another_persons_live_session_looks_like_a_missing_one() {
+    let _guard = SERIAL.lock().await;
+    let (f, address, server) = socket_fixture().await;
+    let other = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO users(id,name,username,owner,recovery_hash) VALUES (?,'other','other',0,'t')",
+    )
+    .bind(&other)
+    .execute(&f.auth.pool)
+    .await
+    .unwrap();
+    let foreign = [0x61_u8; 16];
+    sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen) VALUES(?,?,1,1)")
+        .bind(foreign.as_slice())
+        .bind(&other)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let mut results = Vec::new();
+    for session in [foreign, [0x62_u8; 16]] {
+        let mut socket = welcomed(address, &f.session).await;
+        let seen = attach_and_fence(
+            &mut socket,
+            &session,
+            CLOSE_SESSION_GONE,
+            SESSION_GONE_REASON,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            vec![(1, "gone".to_owned())],
+            "no attach may reach the infraternal agent"
+        );
+        results.push(seen);
+    }
+    assert_eq!(results[0], results[1], "foreign and missing are the same");
     server.abort();
 }
 
@@ -393,6 +439,9 @@ async fn remote_session_reported_gone_closes_row_once_and_prunes() {
     let (server_identity, host_identity, root, _) = crate::remote_runtime::tests::identities();
     let (store, host) = enroll_remote_host(&pool, &user, &host_identity, &root, now).await;
     let hosts = RemoteHosts::default();
+    // Production binds the engine to the database when the state is built with its
+    // hosts; this fixture swaps its own hosts in afterwards, so bind them here.
+    hosts.grant_keys().ends().bind(pool.clone());
     let listeners = RemoteListeners::start(
         "127.0.0.1:0".parse().unwrap(),
         &server_identity,
@@ -553,6 +602,31 @@ async fn remote_session_reported_gone_closes_row_once_and_prunes() {
         }
     };
     assert_eq!(opened["session_id"], remote_session.to_string());
+
+    // A shell opened through the server records the account it runs as; an attach
+    // is checked against that account, and a shell with none recorded is refused
+    // (4403). The fixture's stand-in host does not record one, so record the
+    // person's own username here, as a real open does.
+    sqlx::query(
+        "INSERT OR IGNORE INTO node_shells (session,host,person,account,created_at) \
+         SELECT ?, ?, id, username, 1 FROM users WHERE id = ?",
+    )
+    .bind(remote_session.as_bytes().as_slice())
+    .bind(host.as_bytes().as_slice())
+    .bind(&user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The person also holds the owner's starter rule (any account on any host), so
+    // the rules allow the recorded account and the attach is not refused for it.
+    sqlx::query(
+        "INSERT OR IGNORE INTO login_rules (subject, account_kind, account, host_id, created_at) \
+         VALUES (?, 'any', NULL, NULL, unixepoch())",
+    )
+    .bind(&user)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let (stored_host, before_close): (Option<Vec<u8>>, Option<i64>) =
         sqlx::query_as("SELECT remote_host_id, closed_at FROM terminal_sessions WHERE id=?")

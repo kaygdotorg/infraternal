@@ -37,7 +37,7 @@ use crate::{
 };
 use infraternal_plugin_api::{
     ActionDef, AgentPlugin, Dependency, DryRun, Effect, Permission, PluginDescriptor, PluginError,
-    SchemaRef, Target,
+    SchemaRef, Target, pending::PendingBound,
 };
 use russh::keys::{Algorithm, Certificate, PrivateKey};
 use serde::Deserialize;
@@ -899,7 +899,7 @@ fn accept(
     let listener = tokio::net::TcpListener::from_std(listener).ok()?;
     let shared = Arc::clone(shared);
     let config = Arc::clone(config);
-    let pending = Pending::default();
+    let pending = PendingBound::new(PENDING_PER_SOURCE, PENDING_TOTAL);
     Some(tokio::spawn(async move {
         let mut backoff = Duration::from_millis(10);
         loop {
@@ -946,49 +946,6 @@ fn accept(
 const PENDING_PER_SOURCE: usize = 8;
 /// Unauthenticated connections across all sources.
 const PENDING_TOTAL: usize = 64;
-
-/// Counts of unauthenticated connections, in total and per source.
-#[derive(Clone, Default)]
-struct Pending(Arc<std::sync::Mutex<(usize, std::collections::HashMap<IpAddr, usize>)>>);
-
-/// One held unauthenticated slot; dropping it gives the slot back.
-struct PendingSlot {
-    pending: Pending,
-    source: IpAddr,
-}
-
-impl Pending {
-    /// Take a slot for a new connection from `source`, or `None` over a bound.
-    fn admit(&self, source: IpAddr) -> Option<PendingSlot> {
-        let mut counts = self.0.lock().ok()?;
-        let (total, by_source) = &mut *counts;
-        let for_source = by_source.entry(source).or_insert(0);
-        if *total >= PENDING_TOTAL || *for_source >= PENDING_PER_SOURCE {
-            return None;
-        }
-        *for_source += 1;
-        *total += 1;
-        Some(PendingSlot {
-            pending: self.clone(),
-            source,
-        })
-    }
-}
-
-impl Drop for PendingSlot {
-    fn drop(&mut self) {
-        if let Ok(mut counts) = self.pending.0.lock() {
-            let (total, by_source) = &mut *counts;
-            *total = total.saturating_sub(1);
-            if let Some(count) = by_source.get_mut(&self.source) {
-                *count -= 1;
-                if *count == 0 {
-                    by_source.remove(&self.source);
-                }
-            }
-        }
-    }
-}
 
 /// Stop the listeners; open connections end only through the brake.
 async fn stop(running: &mut Vec<(MeshPort, JoinHandle<()>)>) {

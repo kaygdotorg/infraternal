@@ -585,6 +585,7 @@ pub async fn run(
     let mut identity_retry: Option<tokio::time::Instant> = None;
     let mut transport_port = None;
     let mut config_retry = None;
+    let mut dns_pending = false;
     let mut peer_route: Option<(
         std::net::SocketAddr,
         Box<dyn infraternal_plugin_api::server_path::ListenerLease>,
@@ -763,7 +764,7 @@ pub async fn run(
                     || old.peers != config.peers
                     || authority_changed
             });
-            if changed {
+            if changed || (dns_pending && config_retry.is_none()) {
                 if !channel.is_server()
                     && let Some(port) = transport_port.filter(|port| *port != 0)
                 {
@@ -785,7 +786,7 @@ pub async fn run(
                 let exposure_changed = old
                     .as_ref()
                     .is_some_and(|old| old.exposure != config.exposure);
-                let delta_base = if authority_changed || exposure_changed {
+                let delta_base = if authority_changed || exposure_changed || !changed {
                     None
                 } else {
                     old.as_ref()
@@ -821,6 +822,7 @@ pub async fn run(
                     }
                 };
                 let mut failed = false;
+                let mut host_dns_pending = false;
                 // The node's IPv6 state as of the snapshot it just applied, from the final reply.
                 let mut reported_ipv4_only = None;
                 for mut chunk in chunks {
@@ -856,13 +858,20 @@ pub async fn run(
                     drop(ack);
                     if !reply.as_ref().is_some_and(|reply| {
                         !chunk.last
-                            || reply["applied"] == true && reply["version"] == config.version
+                            || reply["applied"] == true
+                                && reply["reuse_pending"] != true
+                                && reply["version"] == config.version
                     }) {
                         failed = true;
                         break;
                     }
-                    if chunk.last && ipv6_reporting {
-                        reported_ipv4_only = reply.map(|reply| reply["ipv4_only"] == true);
+                    if chunk.last {
+                        host_dns_pending = reply
+                            .as_ref()
+                            .is_some_and(|reply| reply["dns_pending"] == true);
+                        if ipv6_reporting {
+                            reported_ipv4_only = reply.map(|reply| reply["ipv4_only"] == true);
+                        }
                     }
                 }
                 // Applying a snapshot is when a node reads its link, so this is where IPv6 going away
@@ -883,7 +892,7 @@ pub async fn run(
                         service.invalidate_dataplane().await;
                     }
                 }
-                if !failed && snapshot.acknowledgments_required() {
+                if !failed && !host_dns_pending && snapshot.acknowledgments_required() {
                     match service.finalize_applied(config.node, config.version).await {
                         Ok(()) => ack_retry = None,
                         Err(_) => ack_retry = Some((config.node, config.version)),
@@ -892,11 +901,13 @@ pub async fn run(
                 installed = if failed { None } else { Some(snapshot) };
                 // Retry failed full snapshots on a fixed deadline even without source events.
                 // Delta refusal falls back immediately; success cancels the pending retry.
-                config_retry = failed.then(|| tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY);
+                dns_pending = !failed && host_dns_pending;
+                config_retry = (failed || dns_pending)
+                    .then(|| tokio::time::Instant::now() + UNKNOWN_SUPPORT_RETRY);
                 if failed && was_delta {
                     continue;
                 }
-            } else if snapshot.acknowledgments_required() && installed.is_some() {
+            } else if !dns_pending && snapshot.acknowledgments_required() && installed.is_some() {
                 // A metadata-only revision can acknowledge an identical installed kernel view.
                 match service.finalize_applied(config.node, config.version).await {
                     Ok(()) => ack_retry = None,
@@ -1022,7 +1033,11 @@ pub async fn run(
             },
             result=presence_updates.changed()=>if result.is_err() {return;},
             result=rotation_updates.changed()=>if result.is_err() {return;},
-            result=relay_updates.changed()=>if result.is_err() {return;},
+            result=relay_updates.changed()=> {
+                if result.is_err() {return;}
+                relays.dns_retry = None;
+            },
+            () = sleep_until_optional(relays.dns_retry) => { relays.dns_retry = None; },
             () = watch_optional(serve_updates.as_mut()) => {},
             () = watch_optional(proxy_updates.as_mut()) => {
                 proxy_retry = None;
@@ -1186,6 +1201,8 @@ mod tests {
         listened: tokio::sync::Notify,
         notices: Mutex<Option<tokio::sync::watch::Sender<()>>>,
         enabled: AtomicBool,
+        /// Simulates an applied policy whose host resolver is still busy.
+        dns_pending: AtomicBool,
         refuse_delta: AtomicBool,
         /// Refuse one full snapshot to model a transient control-channel failure.
         refuse_full_once: AtomicBool,
@@ -1249,6 +1266,7 @@ mod tests {
                 listened: tokio::sync::Notify::new(),
                 notices: Mutex::new(Some(notices)),
                 enabled: AtomicBool::new(true),
+                dns_pending: AtomicBool::new(false),
                 refuse_delta: AtomicBool::new(false),
                 refuse_full_once: AtomicBool::new(false),
                 fail_continuity_once: AtomicBool::new(false),
@@ -1566,6 +1584,9 @@ mod tests {
                     self.applied.add_permits(1);
                 }
                 let mut reply = serde_json::json!({"applied":chunk.last,"version":chunk.version});
+                if self.dns_pending.load(Ordering::Acquire) {
+                    reply["dns_pending"] = true.into();
+                }
                 if *self.ipv4_only.lock().unwrap() == Some(true) {
                     reply["ipv4_only"] = true.into();
                 }
@@ -2335,6 +2356,75 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// A pending DNS result keeps the applied delta base and retries the newest policy.
+    #[tokio::test]
+    async fn dns_pending_keeps_revocations_flowing() {
+        let service = service().await;
+        let store = service.dataplane();
+        let channel = Channel::new();
+        channel.dns_pending.store(true, Ordering::Release);
+        let task = tokio::spawn(run(
+            store.clone(),
+            service.clone(),
+            channel.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        channel.wait().await;
+        let node = store.node_for_host(channel.id()).await.unwrap();
+        let before = store.config(node).await.unwrap();
+        let next = if before.default_policy == crate::dataplane::DefaultPolicy::Allow {
+            crate::dataplane::DefaultPolicy::Deny
+        } else {
+            crate::dataplane::DefaultPolicy::Allow
+        };
+        service
+            .execute(
+                "owner",
+                "mesh.default.set",
+                &serde_json::to_vec(&serde_json::json!({
+                    "default_policy": next, "expected_revision": before.version,
+                }))
+                .unwrap(),
+                1_800_000_000,
+            )
+            .await
+            .unwrap();
+        let after = store.config(node).await.unwrap();
+        channel.wait_for_config_version(after.version, false).await;
+        assert!(
+            channel
+                .frames
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(base, version, last)| *last
+                    && *base == Some(before.version)
+                    && *version == after.version)
+        );
+        channel.dns_pending.store(false, Ordering::Release);
+        // The retry owns its own deadline and polls the latest view even without a revision event.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if channel
+                    .frames
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(base, version, last)| {
+                        *last && base.is_none() && *version == after.version
+                    })
+                {
+                    break;
+                }
+                channel.applied.acquire().await.unwrap().forget();
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        let _ = task.await;
     }
 
     /// A refused delta retries as a full snapshot and channel closure retires its worker.
