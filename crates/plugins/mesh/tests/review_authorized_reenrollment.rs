@@ -518,8 +518,7 @@ fn dns_handoff_restart_child() {
     let Ok(state) = std::env::var("J1743_DNS_RESTART_STATE") else {
         return;
     };
-    let mut node =
-        Node::restore_awaiting_dns(std::path::Path::new(&state)).unwrap();
+    let mut node = Node::restore_awaiting_dns(std::path::Path::new(&state)).unwrap();
     let identity = node.up().unwrap();
     assert!(
         node.chunk(restart_snapshot(2, identity.public_key))
