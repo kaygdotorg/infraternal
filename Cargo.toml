@@ -100,7 +100,8 @@ getrandom = "0.4"
 # precomputed base-point table (built once on first use; it needs `std`) brings
 # key generation in WebAssembly from 650 to 175 µs, level with the old backend,
 # for 353 bytes of brotli download (#755 J1861 measurement).
-hmac = "0.13"
+# zeroize wipes the keyed HMAC state of the transfer key when it is dropped.
+hmac = { version = "0.13", features = ["zeroize"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "precomputed-tables", "std"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 hkdf = "0.13"
