@@ -1,8 +1,8 @@
 diff --git a/lib/renderer.ts b/lib/renderer.ts
-index b3be04a..ab118d0 100644
+index b3be04a..bd62465 100644
 --- a/lib/renderer.ts
 +++ b/lib/renderer.ts
-@@ -739,6 +739,47 @@ export class CanvasRenderer {
+@@ -739,6 +739,50 @@ export class CanvasRenderer {
      }
    }
  
@@ -17,10 +17,13 @@ index b3be04a..ab118d0 100644
 +    const ctx = this.ctx;
 +    const dpr = this.devicePixelRatio;
 +    const height = this.metrics.height;
++    /** A CSS-pixel coordinate moved to the nearest device pixel, so two cells that share an edge agree on where it is. */
 +    const snap = (v: number): number => Math.round(v * dpr) / dpr;
-+    // Fraction (0..1) of the cell to a snapped edge.
++    /** The snapped x of a fraction (0 to 1) across this cell. */
 +    const px = (f: number): number => snap(x + width * f);
++    /** The snapped y of a fraction (0 to 1) down this cell. */
 +    const py = (f: number): number => snap(y + height * f);
++    /** Fills the part of the cell between two fractions on each axis, with edges from `px` and `py`. */
 +    const rect = (x0: number, y0: number, x1: number, y1: number): void => {
 +      ctx.fillRect(px(x0), py(y0), px(x1) - px(x0), py(y1) - py(y0));
 +    };
@@ -50,7 +53,7 @@ index b3be04a..ab118d0 100644
    /**
     * Render a cell's text and decorations (Pass 2 of two-pass rendering)
     * Selection foreground color is applied here to match the selection background.
-@@ -801,7 +842,11 @@ export class CanvasRenderer {
+@@ -801,7 +845,11 @@ export class CanvasRenderer {
        // Simple cell - single codepoint
        char = String.fromCodePoint(cell.codepoint || 32); // Default to space if null
      }

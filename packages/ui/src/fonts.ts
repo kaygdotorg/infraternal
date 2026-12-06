@@ -153,7 +153,7 @@ export const FONTS: readonly MonoFont[] = [
   added("0xproto", "0xProto", 400, staticFaces("0xproto", ["roman-400", "roman-700", "italic-400"])),
   added("lilex", "Lilex", 450, variable("lilex")),
   // Paper Mono (#691): one upright variable face, no italic design upstream (the browser slants it). Its ligature set (ss01) is not shipped, so nothing in the UI changes.
-  // Its advance is 0.606 em (8.48 px at 14 px) while Chrome measures a 9 px cell, so one draw call per run drifts off the cell grid (86-cell line spec): each glyph is placed on its own cell (`placeGlyphs`), as for Recursive Mono.
+  // Its advance is 0.606 em (8.48 px at 14 px) while Chrome measures a 9 px cell, so one draw call per run drifts off the cell grid (86-cell line spec): each glyph is therefore placed on its own cell (`placeGlyphs`).
   added("paper-mono", "Paper Mono", 400, uprightOnly("paper-mono"), { placeGlyphs: true }),
   // The other four Monaspace faces share Neon's metrics, so they take its terminal weight and per-glyph placement (see `placeGlyphs`).
   ...["argon", "xenon", "radon", "krypton"].map((name) => added(`monaspace-${name}`, `Monaspace ${name[0]!.toUpperCase()}${name.slice(1)}`, 450, variable(`monaspace-${name}`), { terminal: 500, placeGlyphs: true })),
