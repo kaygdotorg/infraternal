@@ -1,4 +1,4 @@
-//! Connect the shared relay paths to the host network and kernel data plane.
+//! Connect the shared relay paths to the host network and the `GotaTun` data plane.
 
 /// The portable relay path selection and loopback shims.
 pub use infraternal_mesh_node::relay_path::*;
@@ -12,7 +12,6 @@ use std::{io, sync::Arc};
 use crate::{
     candidate_walks::active_peer_key,
     seam::{Received, Seam},
-    wireguard,
 };
 #[cfg(target_os = "linux")]
 use infraternal_plugin_relay::probe::{self, ProbeKey};
@@ -36,15 +35,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(target_os = "linux")]
 impl crate::node::Node {
-    /// Whether this node's selected engine may start relayed sessions from both ends of a pair.
-    ///
-    /// Userspace (`GotaTun`) settles crossing starts without disturbing a live session; the
-    /// kernel engine resets the peer to start, so it keeps the lower-key rule.
-    #[must_use]
-    pub(crate) fn relay_starts_from_both_ends(&self) -> bool {
-        matches!(self.engine_kind, crate::node::EngineKind::GotaTun)
-    }
-
     /// Return a relay callback that starts a handshake through this node's selected engine.
     /// # Errors
     /// Reports a stopped or unavailable data plane.
@@ -52,22 +42,14 @@ impl crate::node::Node {
         &self,
         peer: &dataplane::Peer,
     ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
-        match self.engine_kind {
-            crate::node::EngineKind::Kernel => {
-                let peer = peer.clone();
-                Ok(Arc::new(move || {
-                    let _ = start_kernel_handshake(&peer);
-                }))
-            }
-            crate::node::EngineKind::GotaTun => Ok(self
-                .gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .handshake_starter(
-                    active_peer_key(peer),
-                    peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?,
-                )),
-        }
+        Ok(self
+            .gotatun
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .handshake_starter(
+                active_peer_key(peer),
+                peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?,
+            ))
     }
 
     /// Return a callback that preserves a completed session or clears an incomplete relay
@@ -78,20 +60,14 @@ impl crate::node::Node {
         &self,
         peer: &dataplane::Peer,
     ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
-        match self.engine_kind {
-            crate::node::EngineKind::Kernel => {
-                let peer = peer.clone();
-                Ok(Arc::new(move || prepare_kernel_handshake(&peer)))
-            }
-            crate::node::EngineKind::GotaTun => Ok(self
-                .gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .handshake_preparer(
-                    active_peer_key(peer),
-                    peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?,
-                )),
-        }
+        Ok(self
+            .gotatun
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .handshake_preparer(
+                active_peer_key(peer),
+                peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?,
+            ))
     }
 
     /// Return a relay callback that restores this peer from its accepted Mesh configuration.
@@ -101,17 +77,11 @@ impl crate::node::Node {
         &self,
         peer: &dataplane::Peer,
     ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
-        match self.engine_kind {
-            crate::node::EngineKind::Kernel => {
-                let peer = peer.clone();
-                Ok(Arc::new(move || crate::node::restore_kernel_peer(&peer)))
-            }
-            crate::node::EngineKind::GotaTun => Ok(self
-                .gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .endpoint_restorer(active_peer_key(peer))),
-        }
+        Ok(self
+            .gotatun
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .endpoint_restorer(active_peer_key(peer)))
     }
 
     /// Return a relay callback that sends a fresh handshake to `peer` at the expected shim,
@@ -122,17 +92,14 @@ impl crate::node::Node {
         &self,
         peer: &dataplane::Peer,
     ) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
-        match self.engine_kind {
-            crate::node::EngineKind::Kernel => self.relay_handshake_starter(peer),
-            crate::node::EngineKind::GotaTun => Ok(self
-                .gotatun
-                .as_ref()
-                .ok_or(io::ErrorKind::NotConnected)?
-                .rehandshaker(
-                    active_peer_key(peer),
-                    peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?,
-                )),
-        }
+        Ok(self
+            .gotatun
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .rehandshaker(
+                active_peer_key(peer),
+                peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?,
+            ))
     }
 }
 
@@ -142,8 +109,9 @@ impl EndpointUpdater for crate::node::Node {
         self.relay_direct_move(peer)
     }
 
+    /// Always: `GotaTun` settles crossing starts without disturbing a live session.
     fn starts_from_both_ends(&self) -> bool {
-        self.relay_starts_from_both_ends()
+        true
     }
 
     fn handshake_starter(&self, peer: &dataplane::Peer) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
@@ -171,42 +139,6 @@ impl EndpointUpdater for crate::node::Node {
     ) -> io::Result<Arc<dyn Fn() -> io::Result<()> + Send + Sync>> {
         self.relay_endpoint_restorer(peer)
     }
-}
-
-/// Start a kernel-backed peer's first session through a new link (see `settle`).
-/// A peer with an existing handshake is left alone so endpoint changes keep its session.
-#[cfg(target_os = "linux")]
-pub(crate) fn start_kernel_handshake(peer: &dataplane::Peer) -> io::Result<()> {
-    let counters = wireguard::Device::counters()?;
-    if counters
-        .get(&peer.key)
-        .is_some_and(|counters| counters.handshake_secs != 0)
-    {
-        return Ok(());
-    }
-    let mut client = wireguard::Client::new()?;
-    client.peers(&[], &[peer.key])?;
-    client.peers(std::slice::from_ref(peer), &[])
-}
-
-/// Prepare a kernel peer for the relay after its link is active.
-/// Preserve an established session with an endpoint-only update; reset an incomplete
-/// handshake to an endpoint-less responder so only the selected initiator starts a session.
-#[cfg(target_os = "linux")]
-pub(crate) fn prepare_kernel_handshake(peer: &dataplane::Peer) -> io::Result<()> {
-    let counters = wireguard::Device::counters()?;
-    if counters
-        .get(&peer.key)
-        .is_some_and(|counters| counters.handshake_secs != 0)
-    {
-        return wireguard::Client::new()?
-            .endpoint(peer.key, peer.endpoint.ok_or(io::ErrorKind::InvalidInput)?);
-    }
-    let mut client = wireguard::Client::new()?;
-    client.peers(&[], &[peer.key])?;
-    let mut responder = peer.clone();
-    responder.endpoint = None;
-    client.peers(&[responder], &[])
 }
 
 /// Probe retransmissions after the first send (#220 design §2: 250/750 ms).

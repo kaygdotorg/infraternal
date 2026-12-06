@@ -30,9 +30,11 @@ const limits = {
   // On demand (D188 names the class; the numbers are set here): the limit is per chunk, not for the class. A module named `*.on-demand.ts` costs nothing until the
   // person asks for it (the Mesh view, the session manager, a Settings window, the add-host wizard), so adding another
   // such feature must not take budget from the others; what the gate guards is that no single one grows without
-  // thought. 20 KiB gzip / 18 KiB brotli each (the largest, Mesh, is about 8.5 KB gzip today). The class total is
-  // reported, not limited.
-  onDemand: { gzip: 20 * KIB, brotli: 18 * KIB },
+  // thought. 22 KiB gzip / 19 KiB brotli each. The limit was 20 / 18 KiB until the canvas was removed (#691): the
+  // bundler then merged more shared code into one chunk, 20,820 B gzip / 18,377 B brotli, against 19,356 / 17,077 B
+  // before. That chunk loads only when a person opens its feature, so the first screen is unaffected. The class total
+  // is reported, not limited.
+  onDemand: { gzip: 22 * KIB, brotli: 19 * KIB },
 };
 /**
  * The terminal engine's wasm is a file of its own, outside the JavaScript budget (#573). It is gated here: the file must
@@ -117,7 +119,8 @@ const familyBudgets: Record<string, { critical?: number; total: number }> = {
   "geist-mono": { total: 44 * KB },
   "jetbrains-mono": { total: 74 * KB },
   "commit-mono": { total: 74 * KB },
-  "monaspace-neon": { total: 86 * KB },
+  // Monaspace totals grew 13-14 KB per family when the ss01-ss10 ligature sets were promoted into calt (#691, J1854); a family loads only when chosen.
+  "monaspace-neon": { total: 100 * KB },
   "ibm-plex-mono": { total: 44 * KB },
   "cascadia-code": { total: 86 * KB },
   "fira-code": { total: 40 * KB },
@@ -125,6 +128,10 @@ const familyBudgets: Record<string, { critical?: number; total: number }> = {
   // D329 (#323), measured the same way (identity bytes of every face, rounded up to the next KB plus about 4 KB). None is fetched until chosen.
   "iosevka": { total: 108 * KB },
   "victor-mono": { total: 105 * KB },
+  // One unchanged 22,496-byte face, loaded only with the selected number font.
+  "departure-mono": { total: 24 * KB },
+  // OpenMono has four static faces. The approved subset totals 100,276 bytes.
+  "openmono": { total: 102 * KB },
   "recursive-mono": { total: 76 * KB },
   "martian-mono": { total: 24 * KB },
   "intel-one-mono": { total: 48 * KB },
@@ -133,10 +140,12 @@ const familyBudgets: Record<string, { critical?: number; total: number }> = {
   "inconsolata": { total: 26 * KB },
   "0xproto": { total: 50 * KB },
   "lilex": { total: 70 * KB },
-  "monaspace-argon": { total: 91 * KB },
-  "monaspace-xenon": { total: 94 * KB },
-  "monaspace-radon": { total: 138 * KB },
-  "monaspace-krypton": { total: 74 * KB },
+  // 25 KB: ss01 (the ligature set) moved into calt in the subset, +4.6 KB (#691).
+  "paper-mono": { total: 25 * KB },
+  "monaspace-argon": { total: 104 * KB },
+  "monaspace-xenon": { total: 107 * KB },
+  "monaspace-radon": { total: 152 * KB },
+  "monaspace-krypton": { total: 87 * KB },
 };
 /** The size limit for the Nerd Font symbols file. */
 const symbolsLimit = 230 * KB;

@@ -69,6 +69,9 @@ async function open(page: Page, options: { held?: boolean; theme: string }): Pro
   await page.goto(`/?mock=1&proto=product&fresh=1&bg=none&theme=${options.theme}`);
   await (await metadata).finished();
   await expect.poll(() => Boolean(push)).toBe(true);
+  // The palette's host rows belong to the shell, so it must be up (and the hosts listed in it) before the palette opens.
+  await expect(page.locator(".sh-root")).toBeVisible({ timeout: 20_000 });
+  for (const host of HOSTS) await expect(page.locator(".sh-root").getByText(host.name).first()).toBeAttached();
   return { calls, release };
 }
 

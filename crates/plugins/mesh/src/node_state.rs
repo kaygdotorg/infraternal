@@ -82,6 +82,10 @@ pub struct Store {
 const STORE_WRITE_LOCK: &str = ".mesh-store-write.lock";
 /// Keep the same staging suffix for compatibility with existing private journals.
 const ROTATION_TEMP_SUFFIX: &str = "49.new";
+/// The bytes of the engine record (`mesh-engine.json`): the JSON string `GotaTun`'s serde name
+/// always had, so records written before the kernel engine was removed still read the same.
+#[cfg(target_os = "linux")]
+const ENGINE_RECORD: &[u8] = br#""gotatun""#;
 
 /// Holds a live-store directory lease and one serialized update lock.
 struct MeshStoreWriteGuard {
@@ -113,6 +117,122 @@ fn open_mesh_directory(path: &Path) -> io::Result<fs::File> {
 fn lock_mesh_directory_shared(path: &Path) -> io::Result<nix::fcntl::Flock<fs::File>> {
     nix::fcntl::Flock::lock(open_mesh_directory(path)?, nix::fcntl::FlockArg::LockShared)
         .map_err(|(_, error)| io::Error::from(error))
+}
+
+/// A DNS switch owed by one accepted local binding.
+#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct DnsHandoff {
+    /// Address the host may still use, if still unassigned to another peer.
+    pub(crate) old: Option<crate::policy::model::Addresses>,
+    /// New address in the accepted configuration.
+    next: crate::policy::model::Addresses,
+    /// Identity that accepted the replacement address.
+    node: crate::policy::model::NodeId,
+    /// Accepted peer revision, even when the local binding did not change.
+    version: u64,
+    /// Authority that allocated both addresses.
+    authority_epoch: Option<String>,
+    /// Resolver that owned the suffix route when the address changed.
+    pub(crate) resolver: Option<crate::dns_integration::LinuxMode>,
+    /// The names to withdraw and any full snapshot waiting to reuse their addresses.
+    pub(crate) reuse: crate::node_dns_reuse::Reuse,
+}
+
+#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+impl DnsHandoff {
+    /// Matches the local binding that committed the obligation.
+    fn matches(&self, config: &Config) -> bool {
+        self.node == config.node
+            && self.version == config.version
+            && self.next == config.addresses
+            && self.authority_epoch == config.authority_epoch
+    }
+}
+
+#[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+impl Store {
+    /// Recovers an obligation only if the corresponding local binding actually committed.
+    pub(crate) fn pending_dns_handoff(
+        &self,
+        config: Option<&Config>,
+    ) -> io::Result<Option<DnsHandoff>> {
+        let Some(config) = config else {
+            return Ok(None);
+        };
+        let pending: Option<Vec<DnsHandoff>> = read_public(&self.dns_handoff_path())?;
+        Ok(pending
+            .into_iter()
+            .flatten()
+            .find(|entry| entry.matches(config))
+            .map(|mut entry| {
+                if entry.reuse.deferred.as_deref() == Some(config) {
+                    // Promotion saved the full policy after proof. Restart still has
+                    // to publish its new answers and confirm the host route.
+                    entry.reuse = crate::node_dns_reuse::Reuse::promoted();
+                }
+                entry.old = entry.old.filter(|alias| {
+                    alias.ipv4 != config.addresses.ipv4
+                        && !config
+                            .peers
+                            .values()
+                            .any(|peer| peer.peer.addresses.ipv4 == alias.ipv4)
+                });
+                entry
+            }))
+    }
+
+    /// Writes the obligation before committing the new binding.
+    pub(crate) fn record_dns_handoff(
+        &self,
+        previous: Option<&Config>,
+        config: &Config,
+        old: Option<crate::policy::model::Addresses>,
+        resolver: Option<crate::dns_integration::LinuxMode>,
+        reuse: &crate::node_dns_reuse::Reuse,
+    ) -> io::Result<()> {
+        let path = self.dns_handoff_path();
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let _writer = lock_mesh_store_writer(parent, &self.directory_lease)?;
+        let pending = DnsHandoff {
+            old,
+            next: config.addresses,
+            node: config.node,
+            version: config.version,
+            authority_epoch: config.authority_epoch.clone(),
+            resolver,
+            reuse: reuse.clone(),
+        };
+        // Keep the accepted obligation until the candidate binding commits.
+        let mut entries = vec![pending];
+        if let Some(previous) = previous
+            && !entries[0].matches(previous)
+            && let Some(accepted) = self.pending_dns_handoff(Some(previous))?
+        {
+            entries.push(accepted);
+        }
+        write_public(
+            &path,
+            &serde_json::to_vec(&entries).map_err(io::Error::other)?,
+        )
+    }
+
+    /// Forgets a settled DNS switch and syncs the directory entry.
+    pub(crate) fn clear_dns_handoff(&self) -> io::Result<()> {
+        let path = self.dns_handoff_path();
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let _writer = lock_mesh_store_writer(parent, &self.directory_lease)?;
+        match fs::remove_file(&path) {
+            Ok(()) => fs::File::open(parent)?.sync_all(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Locates the DNS obligation beside this node's public snapshot.
+    fn dns_handoff_path(&self) -> PathBuf {
+        self.path.with_file_name("dns-handoff.json")
+    }
 }
 
 /// Serialize one state update while the caller's Store holds its shared directory lease.
@@ -718,31 +838,38 @@ impl Store {
         state.completed = true;
         self.save_rotation_secret(&state)
     }
-    /// Persist the selected engine separately from the legacy accepted snapshot.
-    ///
-    /// Both supported Linux engines use the same journal, so an engine switch must keep it with
-    /// the key it describes. `switch_engine` carries the live key before changing this record.
+    /// Record that this node's state belongs to the `GotaTun` engine, separately from the legacy
+    /// accepted snapshot. `GotaTun` is the only engine (owner, 2026-12-05, #260): the record is
+    /// part of the ownership proof for the persisted TUN, so a start writes it before it creates
+    /// or adopts a link. Writing it also replaces a record of the removed kernel engine.
     /// # Errors
     /// Refuses unsafe state files and reports durable-write failures.
     #[cfg(target_os = "linux")]
-    pub(crate) fn record_engine(&self, engine: crate::gotatun_node::EngineKind) -> io::Result<()> {
+    pub(crate) fn record_engine(&self) -> io::Result<()> {
         let _writer = lock_mesh_store_writer(
             self.engine_path
                 .parent()
                 .ok_or(io::ErrorKind::InvalidInput)?,
             &self.directory_lease,
         )?;
-        write_public(
-            &self.engine_path,
-            &serde_json::to_vec(&engine).map_err(io::Error::other)?,
-        )
+        write_public(&self.engine_path, ENGINE_RECORD)
     }
-    /// Read the selected engine, if this node has recorded one.
+    /// What the engine record says: `None` when this node never recorded one, `Some(true)` for
+    /// `GotaTun`, and `Some(false)` for the removed kernel engine (owner, 2026-12-05, #260).
+    ///
+    /// A kernel record is not an error: such a node starts on `GotaTun`, and its next start
+    /// rewrites the record (see [`Store::record_engine`]). Until then it proves no TUN, because
+    /// a kernel node never had a `GotaTun` link.
     /// # Errors
-    /// Refuses unsafe metadata and malformed engine values.
+    /// Refuses unsafe metadata and values no engine ever wrote.
     #[cfg(target_os = "linux")]
-    pub(crate) fn recorded_engine(&self) -> io::Result<Option<crate::gotatun_node::EngineKind>> {
-        read_public(&self.engine_path)
+    pub(crate) fn recorded_engine(&self) -> io::Result<Option<bool>> {
+        match read_public::<String>(&self.engine_path)?.as_deref() {
+            None => Ok(None),
+            Some("gotatun") => Ok(Some(true)),
+            Some("kernel") => Ok(Some(false)),
+            Some(_) => Err(io::ErrorKind::InvalidData.into()),
+        }
     }
 
     /// Remember the automatic listener choice outside the public peer snapshot.
@@ -982,7 +1109,7 @@ impl Store {
             return Ok(false);
         }
         #[cfg(target_os = "linux")]
-        if self.recorded_engine()? != Some(crate::gotatun_node::EngineKind::GotaTun) {
+        if self.recorded_engine()? != Some(true) {
             return Ok(false);
         }
         if self.recorded_interface()? != Some(journal_candidate) {
@@ -1000,7 +1127,7 @@ impl Store {
     /// temporary file is overwritten. Identical replay, legacy binding upgrades and journal-proven
     /// `GotaTun` binding advances retain their established semantics.
     pub fn save(&self, state: &State) -> io::Result<()> {
-        self.save_checked(state, None)
+        self.save_checked(state, None, false)
     }
     /// Clear the separate Publish marker from this installation's validated mesh directory.
     /// # Errors
@@ -1020,8 +1147,14 @@ impl Store {
     /// Refuses a stale base, a changed authority, or an equal-revision conflict outside a reset.
     #[cfg(target_os = "linux")]
     pub(crate) fn save_full_snapshot(&self, state: &State, expected: &Config) -> io::Result<()> {
-        self.save_checked(state, Some(expected))
+        self.save_checked(state, Some(expected), false)
     }
+    /// Commits the exact deferred policy after the node verifies live DNS withdrawal.
+    #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+    pub(crate) fn save_dns_reuse(&self, state: &State, expected: &Config) -> io::Result<()> {
+        self.save_checked(state, Some(expected), true)
+    }
+
     /// Commit an ordinary stable revision, writing only changed peer policies and names where a
     /// durable base exists. Whole snapshots still own version rewinds and authority transitions.
     #[cfg(target_os = "linux")]
@@ -1119,7 +1252,12 @@ impl Store {
     /// Validate revision ownership under the directory lock before replacing the public file.
     /// # Errors
     /// Reports a stale revision, a mismatched base, or a durable write failure.
-    fn save_checked(&self, state: &State, full_snapshot_base: Option<&Config>) -> io::Result<()> {
+    fn save_checked(
+        &self,
+        state: &State,
+        full_snapshot_base: Option<&Config>,
+        completing_dns: bool,
+    ) -> io::Result<()> {
         if state.authority_reset_pending
             && state.config.as_ref().is_none_or(|config| {
                 !config.peers.is_empty()
@@ -1147,6 +1285,10 @@ impl Store {
             let previous = read_legacy_state(&self.path, &self.authority_path)?;
             previous
         };
+        #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+        let mut dns_completion = false;
+        #[cfg(not(all(feature = "mesh-dns", target_os = "linux")))]
+        let dns_completion = false;
         if let Some(expected) = full_snapshot_base {
             let previous = previous.as_ref().ok_or(io::ErrorKind::InvalidData)?;
             let old = previous.config.as_ref().ok_or(io::ErrorKind::InvalidData)?;
@@ -1154,9 +1296,20 @@ impl Store {
             let completes_reset = previous.authority_reset_pending
                 && !state.authority_reset_pending
                 && next.authority_epoch == old.authority_epoch;
+            if completing_dns {
+                #[cfg(all(feature = "mesh-dns", target_os = "linux"))]
+                {
+                    dns_completion = self
+                        .pending_dns_handoff(Some(old))?
+                        .is_some_and(|pending| pending.reuse.deferred.as_deref() == Some(next));
+                }
+                if !dns_completion {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
             if old != expected
                 || next.authority_epoch != old.authority_epoch
-                || !(next.version < old.version || completes_reset)
+                || !(next.version < old.version || completes_reset || dns_completion)
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -1196,6 +1349,7 @@ impl Store {
                 && same_authority
                 && !crate::dataplane::same_runtime_content(next, old)
                 && !authorized_reset_completion
+                && !dns_completion
                 && !narrowed
             {
                 // Equal-revision changes only normalize an enrollment binding or a journal-proven
@@ -1717,6 +1871,59 @@ pub(crate) mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    /// Staging a new revision with the same binding preserves the accepted DNS alias.
+    #[cfg(feature = "mesh-dns")]
+    #[test]
+    fn dns_journal_keeps_the_accepted_alias_until_the_same_binding_advances() {
+        let directory = Directory::new();
+        let (store, _) = Store::open(&directory.0).expect("open mesh store");
+        let accepted: Config = serde_json::from_value(serde_json::json!({
+            "node": 1, "version": 2, "name": "node", "dns_suffix": "internal",
+            "addresses": {"ipv4":"10.254.0.3", "ipv6":"fd01::3"}, "default_policy":"Deny",
+            "peers": {}
+        }))
+        .expect("accepted snapshot");
+        let mut candidate = accepted.clone();
+        candidate.version += 1;
+        let alias = crate::policy::model::Addresses {
+            ipv4: "10.254.0.2".parse().expect("IPv4 alias"),
+            ipv6: "fd01::2".parse().expect("IPv6 alias"),
+        };
+        store
+            .record_dns_handoff(
+                None,
+                &accepted,
+                Some(alias),
+                None,
+                &crate::node_dns_reuse::Reuse::default(),
+            )
+            .expect("record accepted");
+        store
+            .record_dns_handoff(
+                Some(&accepted),
+                &candidate,
+                None,
+                None,
+                &crate::node_dns_reuse::Reuse::default(),
+            )
+            .expect("stage candidate");
+        assert_eq!(
+            store
+                .pending_dns_handoff(Some(&accepted))
+                .expect("read accepted")
+                .and_then(|entry| entry.old),
+            Some(alias)
+        );
+        assert_eq!(
+            store
+                .pending_dns_handoff(Some(&candidate))
+                .expect("read candidate")
+                .expect("candidate entry")
+                .old,
+            None
+        );
+    }
+
     /// Keeps migration's exclusive directory lock out while a live store may write state.
     #[test]
     fn live_mesh_store_excludes_exclusive_migration_lock() {
@@ -1971,9 +2178,7 @@ pub(crate) mod tests {
             })
             .expect("durable commit intent");
         #[cfg(target_os = "linux")]
-        store
-            .record_engine(crate::gotatun_node::EngineKind::GotaTun)
-            .expect("record the userspace engine");
+        store.record_engine().expect("record the userspace engine");
         store
             .record_interface(&candidate_public)
             .expect("record the candidate interface identity");
@@ -2021,9 +2226,7 @@ pub(crate) mod tests {
             })
             .expect("durable commit intent");
         #[cfg(target_os = "linux")]
-        store
-            .record_engine(crate::gotatun_node::EngineKind::GotaTun)
-            .expect("record the userspace engine");
+        store.record_engine().expect("record the userspace engine");
         store
             .record_interface(&candidate_public)
             .expect("record the candidate interface identity");
@@ -2068,9 +2271,7 @@ pub(crate) mod tests {
             })
             .expect("durable commit intent");
         #[cfg(target_os = "linux")]
-        store
-            .record_engine(crate::gotatun_node::EngineKind::GotaTun)
-            .expect("record the userspace engine");
+        store.record_engine().expect("record the userspace engine");
         store
             .record_interface(&candidate_public)
             .expect("record the candidate interface identity");
@@ -2121,9 +2322,7 @@ pub(crate) mod tests {
             })
             .expect("durable commit intent");
         #[cfg(target_os = "linux")]
-        store
-            .record_engine(crate::gotatun_node::EngineKind::GotaTun)
-            .expect("record the userspace engine");
+        store.record_engine().expect("record the userspace engine");
         store
             .record_interface(&candidate_public)
             .expect("record the candidate interface identity");
@@ -2260,9 +2459,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// Both supported engines carry the open rotation journal when the node switches its data plane (#367).
+    /// A record of the removed kernel engine reads as such, not as an error, and the next
+    /// `GotaTun` record replaces it with the open rotation journal kept (owner, 2026-12-05, #260).
     #[test]
-    fn switching_engines_keeps_the_rotation_journal() {
+    fn kernel_engine_record_reads_as_removed_and_is_replaced() {
         let directory = Directory::new();
         let (store, _) = Store::open(&directory.0).expect("initial state");
         let operation_id = "00000000-0000-4000-8000-000000000367";
@@ -2276,32 +2476,22 @@ pub(crate) mod tests {
                 completed: false,
             })
             .expect("prepared journal");
-        store
-            .record_engine(crate::gotatun_node::EngineKind::Kernel)
-            .expect("record kernel");
-        assert!(
-            store.rotation_secret().expect("read journal").is_some(),
-            "kernel keeps its own journal"
+        write_public(&store.engine_path, br#""kernel""#).expect("an older kernel record");
+        assert_eq!(
+            store.recorded_engine().expect("read kernel record"),
+            Some(false)
         );
-        store
-            .record_engine(crate::gotatun_node::EngineKind::GotaTun)
-            .expect("record GotaTun");
+        store.record_engine().expect("record GotaTun");
+        assert_eq!(store.recorded_engine().expect("read record"), Some(true));
         let carried = store
             .rotation_secret()
-            .expect("read journal after switching to GotaTun")
+            .expect("read journal after the record changed")
             .expect("GotaTun keeps the pending operation");
         assert_eq!(carried.operation_id, operation_id);
-        assert!(!carried.commit_requested);
-        drop(carried);
-        store
-            .record_engine(crate::gotatun_node::EngineKind::Kernel)
-            .expect("switching back to kernel");
-        assert!(
-            store
-                .rotation_secret()
-                .expect("read carried journal")
-                .is_some(),
-            "the same operation remains recoverable on either engine"
+        write_public(&store.engine_path, br#""other""#).expect("an unknown record");
+        assert_eq!(
+            store.recorded_engine().map_err(|error| error.kind()),
+            Err(io::ErrorKind::InvalidData)
         );
     }
 
@@ -2493,19 +2683,15 @@ pub(crate) mod tests {
         );
     }
 
+    /// The engine record lives in its own file, so it survives a rewrite of the public snapshot.
     #[test]
     fn selected_engine_is_durable_outside_the_legacy_public_snapshot() {
         let directory = Directory::new();
         let (store, state) = Store::open(&directory.0).expect("initial state");
         assert!(store.recorded_engine().expect("no saved engine").is_none());
         store.save(&state).expect("save the legacy snapshot");
-        store
-            .record_engine(crate::gotatun_node::EngineKind::GotaTun)
-            .expect("save engine");
-        assert_eq!(
-            store.recorded_engine().expect("saved engine"),
-            Some(crate::gotatun_node::EngineKind::GotaTun)
-        );
+        store.record_engine().expect("save engine");
+        assert_eq!(store.recorded_engine().expect("saved engine"), Some(true));
         assert_eq!(
             fs::metadata(&store.engine_path)
                 .expect("engine metadata")

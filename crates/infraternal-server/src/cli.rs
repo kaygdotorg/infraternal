@@ -1,5 +1,6 @@
 //! Declares server role commands and their stable CLI contracts.
 
+#[cfg(feature = "cli-plugin")]
 use infraternal_plugin_api::{
     ActionContract, ActionDefinition, ActionEffect, ActionTarget, CliDryRun as DryRun, CliHandler,
     JsonSchema, PluginDefinition, SafetyNotes, placeholders,
@@ -8,7 +9,7 @@ use infraternal_plugin_api::{
 /// Stable plugin owner used to materialize only the requested CLI definitions.
 pub const ID: &str = "server";
 
-#[cfg(feature = "cli-plugin")]
+/// Registered words used by both the private CLI and public setup instructions.
 const SETUP_TOKEN_COMMAND: [&str; 2] = ["server", "setup-token"];
 
 /// Build the server's CLI actions, including the read-only Mesh identity check.
@@ -490,12 +491,13 @@ fn server_install_compat_action() -> ActionDefinition {
     })
 }
 
+/// Describe the private command that issues the first owner's setup code.
 #[cfg(feature = "cli-plugin")]
 fn server_setup_token_action() -> ActionDefinition {
     let token = JsonSchema::object(
         [(
             "token".to_owned(),
-            JsonSchema::string("One-time owner setup capability."),
+            JsonSchema::string("One-time owner setup token."),
         )],
         ["token".to_owned()],
     );
@@ -503,16 +505,17 @@ fn server_setup_token_action() -> ActionDefinition {
     // The additive alias preserves the deployed local reader without changing data.token.
     output.properties.insert(
         "token".to_owned(),
-        JsonSchema::string("Compatibility alias of the one-time capability in data.token."),
+        JsonSchema::string("Compatibility alias of the one-time token in data.token."),
     );
     ActionDefinition::new(
         SETUP_TOKEN_COMMAND,
-        "Print the one-time code for creating the first owner.",
+        "Issue a one-time token for creating the first owner.",
         "Use this only while setting up the first owner, before anyone has signed in.",
         [
             "Start the server and open its address in the app.",
-            "Run this to read the one-time code from the server's private local socket.",
-            "Enter the code only on the setup screen. Treat it as a secret.",
+            "Run this on the server host to issue a token through its private local socket.",
+            "Each run replaces the previous token.",
+            "Enter the token only on the setup screen. Treat it as a secret.",
         ],
         JsonSchema::object(
             [(
@@ -524,7 +527,7 @@ fn server_setup_token_action() -> ActionDefinition {
         output,
         ActionContract::new(
             ActionTarget::Global,
-            ActionEffect::Read,
+            ActionEffect::Write,
             "server.setup-token",
             DryRun::Unsupported,
         ),
@@ -533,20 +536,20 @@ fn server_setup_token_action() -> ActionDefinition {
     .with_safety(SafetyNotes {
         destructive: false,
         dry_run_first: false,
-        notes: vec!["Treat the returned setup capability as a secret.".to_owned()],
+        notes: vec!["Treat the returned token as a secret. Running the command again replaces the old token.".to_owned()],
     })
 }
 
-/// Format the setup-token command using the registered action path.
-#[cfg(feature = "cli-plugin")]
+/// Format a copyable setup command for the service scope and optional data directory.
 #[must_use]
-pub fn setup_token_command(system_service: bool) -> String {
-    let command = format!("infraternal {}", SETUP_TOKEN_COMMAND.join(" "));
-    if system_service {
-        format!("sudo {command}")
-    } else {
-        command
+pub fn setup_token_command(system_service: bool, data_dir: Option<&str>) -> String {
+    let sudo = if system_service { "sudo " } else { "" };
+    let mut command = format!("{sudo}infraternal {}", SETUP_TOKEN_COMMAND.join(" "));
+    if let Some(data_dir) = data_dir {
+        command.push_str(" --data ");
+        command.push_str(&infraternal_plugin_api::present::shell_quote(data_dir));
     }
+    command
 }
 
 #[cfg(feature = "cli-plugin")]

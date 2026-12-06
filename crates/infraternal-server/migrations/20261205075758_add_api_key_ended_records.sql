@@ -64,6 +64,7 @@ FROM api_keys AS k
 CROSS JOIN server_settings AS s
 LEFT JOIN key_revocations AS r ON r.user_id = k.user_id AND r.resource = k.token_hash
 WHERE s.id = 1
+  AND NOT EXISTS (SELECT 1 FROM api_join_policies AS jp WHERE jp.key_id = k.token_hash)
   AND ((k.dead = 1 AND
          CASE WHEN r.occurred_at IS NOT NULL THEN r.occurred_at ELSE k.expires_at END
          >= unixepoch() - 7776000)
@@ -75,16 +76,18 @@ WHERE s.id = 1
                 k.renewed_at + s.api_key_lifetime_days * 86400,
                 COALESCE(k.hard_expires_at, 9223372036854775807)) >= unixepoch() - 7776000));
 
+-- Join keys keep their rows: their signed policy, receipts and hosts reference them.
 -- Old ended rows outside audit retention and all expired verifiers can now be removed.
 DELETE FROM api_keys
-WHERE dead = 1
+WHERE NOT EXISTS (SELECT 1 FROM api_join_policies AS jp WHERE jp.key_id = api_keys.token_hash)
+  AND (dead = 1
    OR EXISTS (
        SELECT 1 FROM server_settings AS s
        WHERE s.id = 1
          AND MIN(api_keys.expires_at,
                  api_keys.renewed_at + s.api_key_lifetime_days * 86400,
                  COALESCE(api_keys.hard_expires_at, 9223372036854775807)) <= unixepoch()
-   );
+   ));
 
 -- Product inserts omit both fields. This serialized trigger assigns a stable ID and cursor.
 CREATE TRIGGER api_keys_assign_inventory

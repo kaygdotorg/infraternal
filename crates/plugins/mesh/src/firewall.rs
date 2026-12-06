@@ -81,8 +81,6 @@ enum FirewallMode {
     FullPolicy,
     /// Keep only kernel-visible protections and let `GotaTun` decide mesh access.
     OptionalKernelGuard,
-    /// Keep full peer policy in nft for the kernel `WireGuard` opt-out.
-    RequiredNft,
 }
 
 /// Select an optional fixed-path frontend only when its complete command set is trusted.
@@ -118,7 +116,7 @@ fn missing_guard_tool_detail(nft: bool, iptables_ipv4: bool, iptables_ipv6: bool
 /// Find nft at its fixed, root-owned path.
 ///
 /// # Errors
-/// The error starts with `nft ` and names every place searched; D346's refusal relies on that.
+/// The error starts with `nft ` and names every place searched.
 pub(crate) fn nft() -> io::Result<PathBuf> {
     Ok(firewall_tools::find(Tool::Nft)?)
 }
@@ -181,24 +179,14 @@ impl Firewall {
             ..Self::default()
         }
     }
-    /// Configure the firewall mode selected by the node's engine.
+    /// The firewall a mesh node runs: `GotaTun` decides peer access in userspace, so the kernel
+    /// table is only the optional guard for what the kernel alone can see (D384). `backend` keeps
+    /// the frontend a previous start chose, so a restart adopts the same table.
     #[must_use]
-    pub(crate) fn for_node(
-        backend: Option<Backend>,
-        engine: crate::gotatun_node::EngineKind,
-    ) -> Self {
-        let mode = match engine {
-            crate::gotatun_node::EngineKind::GotaTun => FirewallMode::OptionalKernelGuard,
-            crate::gotatun_node::EngineKind::Kernel => FirewallMode::RequiredNft,
-        };
-        let backend = if mode == FirewallMode::RequiredNft {
-            Some(Backend::Nft)
-        } else {
-            backend
-        };
+    pub fn for_node(backend: Option<Backend>) -> Self {
         Self {
             backend,
-            mode,
+            mode: FirewallMode::OptionalKernelGuard,
             ..Self::default()
         }
     }
@@ -261,21 +249,6 @@ impl Firewall {
         self.mode == FirewallMode::OptionalKernelGuard
     }
 
-    /// Whether the selected node engine requires the fixed nft frontend.
-    fn nft_required(&self) -> bool {
-        self.mode == FirewallMode::RequiredNft
-    }
-
-    /// Require a fixed, root-owned nft for the kernel-WireGuard opt-out (D346).
-    ///
-    /// # Errors
-    /// Names `nft` and every place searched when none holds a trusted executable.
-    pub(crate) fn require_nft(&mut self) -> io::Result<()> {
-        nft()?;
-        self.backend = Some(Backend::Nft);
-        self.mode = FirewallMode::RequiredNft;
-        Ok(())
-    }
     /// Resolve the fixed root-owned tool paths without consulting `PATH`.
     fn select_optional_backend(&mut self) -> bool {
         let found = |tool| firewall_tools::find(tool).is_ok();
@@ -361,9 +334,7 @@ impl Firewall {
         // What is installed now is only known by name; the next install replaces it whole.
         self.guard_script = None;
         let optional_guard = self.guard_only();
-        if self.nft_required() {
-            self.require_nft()?;
-        } else if optional_guard {
+        if optional_guard {
             if !self.select_optional_backend() {
                 self.installed = false;
                 self.fallback_complete = false;
@@ -433,8 +404,19 @@ impl Firewall {
         proxy_ingress: &infraternal_mesh::proxy_ports::MeshProxyIngress,
         confirmed: bool,
     ) -> io::Result<()> {
+        self.apply_proxy_ingress_with_aliases(config, proxy_ingress, confirmed, &[])
+    }
+
+    /// Refreshes proxy policy without dropping guards for addresses still serving DNS.
+    pub(crate) fn apply_proxy_ingress_with_aliases(
+        &mut self,
+        config: &Config,
+        proxy_ingress: &infraternal_mesh::proxy_ports::MeshProxyIngress,
+        confirmed: bool,
+        aliases: &[crate::policy::model::Addresses],
+    ) -> io::Result<()> {
         if self.guard_only() {
-            self.install(config, &[], false, config, proxy_ingress)?;
+            self.install(config, aliases, false, config, proxy_ingress)?;
             self.proxy_ingress = proxy_ingress.clone();
             self.accepted = Some(config.clone());
             if confirmed {
@@ -443,7 +425,7 @@ impl Firewall {
             return Ok(());
         }
         if self.proxy_ingress != *proxy_ingress || self.accepted.as_ref() != Some(config) {
-            self.install(config, &[], false, config, proxy_ingress)?;
+            self.install(config, aliases, false, config, proxy_ingress)?;
         }
         let previous = std::mem::replace(&mut self.proxy_ingress, proxy_ingress.clone());
         let reference = self.proxy_config.clone().or_else(|| self.accepted.clone());
@@ -459,10 +441,19 @@ impl Firewall {
         }
         Ok(())
     }
-    // The node persists public intent between installation and irreversible retirement.
+    /// Installs new grants before the node persists them and retires revoked connections.
     pub(crate) fn install_pending(&mut self, config: &Config) -> io::Result<()> {
+        self.install_pending_with_aliases(config, &[])
+    }
+
+    /// Installs new grants while the old DNS address still needs the delivery and spoofing guards.
+    pub(crate) fn install_pending_with_aliases(
+        &mut self,
+        config: &Config,
+        aliases: &[crate::policy::model::Addresses],
+    ) -> io::Result<()> {
         let proxy_ingress = self.proxy_ingress.clone();
-        self.install(config, &[], false, config, &proxy_ingress)
+        self.install(config, aliases, false, config, &proxy_ingress)
     }
     /// Retire revoked conntrack entries after the full policy snapshot has committed.
     pub(crate) fn complete(&mut self, config: &Config) -> io::Result<()> {
@@ -508,9 +499,6 @@ impl Firewall {
     ) -> io::Result<()> {
         if self.guard_only() {
             return self.install_guard_only(config, aliases, proxy_ingress);
-        }
-        if self.nft_required() {
-            self.require_nft()?;
         }
         self.select();
         // A table declaration can extend an existing table. First application
@@ -645,20 +633,21 @@ impl Firewall {
         aliases: &[crate::policy::model::Addresses],
         proxy_ingress: &infraternal_mesh::proxy_ports::MeshProxyIngress,
     ) -> io::Result<()> {
-        self.install_kernel_guard(config, aliases, proxy_ingress)?;
+        self.install_kernel_guard(config, aliases, proxy_ingress);
         // `GotaTun` enforces every grant in userspace, so the host input table
         // admits the mesh port and `infraternal0` whether or not the optional
         // kernel guard could be installed. Without this a server-role host
         // with a default-drop host table would drop all mesh traffic (D386, F5).
         self.sync_host_listener()
     }
-    /// Install the kernel-only guard on a best-effort basis; failures stay visible in status.
+    /// Install the kernel-only guard on a best-effort basis. It never fails the caller: a
+    /// failure is reported in status and userspace keeps enforcing every grant.
     fn install_kernel_guard(
         &mut self,
         config: &Config,
         aliases: &[crate::policy::model::Addresses],
         proxy_ingress: &infraternal_mesh::proxy_ports::MeshProxyIngress,
-    ) -> io::Result<()> {
+    ) {
         // When the nft guard is already installed with a known table, try the unchanged and
         // netlink element-batch paths before looking up `nft` on disk; only a full table
         // replacement needs the binary.
@@ -679,11 +668,10 @@ impl Firewall {
                     self.backend = Some(Backend::Nft);
                     Some(path)
                 }
-                Some(Err(error)) if self.nft_required() => return Err(error),
                 _ => None,
             };
             if path.is_none() && !self.select_optional_backend() {
-                return Ok(());
+                return;
             }
             #[cfg(feature = "cutoff-measure")]
             drop(lookup);
@@ -692,11 +680,8 @@ impl Firewall {
         if !self.installed
             && let Err(error) = self.adopt()
         {
-            if self.nft_required() {
-                return Err(error);
-            }
             self.report_guard_failure("inspect the existing guard", &error);
-            return Ok(());
+            return;
         }
         let applied = if self.is_fallback() {
             self.guard_script = None;
@@ -712,12 +697,9 @@ impl Firewall {
                 if self.is_fallback() {
                     self.refresh_guard_status();
                 }
-                Ok(())
             }
-            Err(error) if self.nft_required() => Err(error),
             Err(error) => {
                 self.report_guard_failure("apply the kernel-only guard", &error);
-                Ok(())
             }
         }
     }
@@ -844,9 +826,7 @@ impl Firewall {
         }
         if self.guard_only() {
             if self.installed {
-                if self.nft_required() {
-                    self.require_nft()?;
-                } else if !self.select_optional_backend() {
+                if !self.select_optional_backend() {
                     return Ok(());
                 }
                 if self.is_fallback() {
@@ -873,9 +853,6 @@ impl Firewall {
             return Ok(());
         }
         if self.installed {
-            if self.nft_required() {
-                self.require_nft()?;
-            }
             if self.is_fallback() {
                 crate::iptables::remove()?;
             } else {
@@ -970,7 +947,7 @@ fn publish_host_listener(udp_port: Option<u16>) -> io::Result<()> {
 ///
 /// A refused batch reports the tool, its path and the tool's own stderr, so a
 /// rejected rule names its cause instead of a bare permission error.
-fn run(program: &Path, args: &[&str], script: &str) -> io::Result<()> {
+pub(crate) fn run(program: &Path, args: &[&str], script: &str) -> io::Result<()> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -1048,6 +1025,10 @@ fn render_with_aliases(
         " set proxy_ingress_ports {{ type inet_service;{proxy_ingress_ports} }}"
     );
     for (direction, inbound) in [("incoming", true), ("outgoing", false)] {
+        #[cfg(feature = "relay")]
+        if !fence {
+            render_link_check_peers(&mut script, config, direction, inbound);
+        }
         for (family, ipv6) in [("ipv4_addr", false), ("ipv6_addr", true)] {
             let suffix = if ipv6 { "6" } else { "4" };
             for protocol in [None, Some(Protocol::Tcp), Some(Protocol::Udp)] {
@@ -1117,6 +1098,10 @@ fn render_with_aliases(
             }
         }
         let _ = writeln!(script, " chain {direction} {{");
+        #[cfg(feature = "relay")]
+        if !fence {
+            render_link_check(&mut script, config.addresses.ipv4, direction, inbound);
+        }
         // Exact retirement removes both kernel tuple directions. Loose TCP
         // tracking can nevertheless classify a continuation as a fresh flow.
         // Only an initiating SYN may create replacement TCP state [164,242].
@@ -1157,7 +1142,7 @@ fn render_with_aliases(
                 }
             }
         }
-        // ICMP errors are RELATED; unsolicited ICMP and all other protocols obey All or deny.
+        // Related errors follow their flow. Other ICMP obeys the ordinary application grant.
         let _ = writeln!(script, "  drop\n }}");
     }
     render_connection_checks(&mut script, connections);
@@ -1213,6 +1198,63 @@ fn render_with_aliases(
         " chain ingress {{ type filter hook prerouting priority -310; policy accept; {delivery} }}\n}}"
     );
     script
+}
+
+/// Scope the exception to the authorised peer and echo types ordinary policy would refuse.
+#[cfg(feature = "relay")]
+fn render_link_check_peers(script: &mut String, config: &Config, direction: &str, inbound: bool) {
+    use infraternal_mesh_node::link_check::{Kind, needs_exception};
+
+    let peers = config
+        .peers
+        .values()
+        .filter(|peer| peer.has_network_access())
+        .flat_map(|peer| {
+            [(Kind::Request, "echo-request"), (Kind::Reply, "echo-reply")]
+                .into_iter()
+                .filter(move |(kind, _)| {
+                    needs_exception(inbound, *kind, &peer.inbound, &peer.outbound)
+                })
+                .map(move |(_, name)| format!("{} . {name}", peer.peer.addresses.ipv4))
+        })
+        .collect::<Vec<_>>();
+    let elements = if peers.is_empty() {
+        String::new()
+    } else {
+        format!(" elements = {{ {} }};", peers.join(", "))
+    };
+    let _ = writeln!(
+        script,
+        " set link_check_{direction}_peers {{ type ipv4_addr . icmp_type;{elements} }}"
+    );
+}
+
+/// Permit only the bounded host-to-host D235 echo, ahead of application conntrack checks.
+/// The meter has no expiry timer. Only installed peer addresses and two types can add keys.
+#[cfg(feature = "relay")]
+fn render_link_check(
+    script: &mut String,
+    local: std::net::Ipv4Addr,
+    direction: &str,
+    inbound: bool,
+) {
+    use infraternal_mesh_node::link_check::{IDENTIFIER, MAGIC, PACKET_LEN, RATE};
+
+    let (peer, local_field) = if inbound {
+        ("saddr", "daddr")
+    } else {
+        ("daddr", "saddr")
+    };
+    let shape = format!(
+        "ip {local_field} {local} ip {peer} . icmp type @link_check_{direction}_peers ip hdrlength 5 ip length {PACKET_LEN} \
+         ip frag-off & 0x3fff == 0 icmp type {{ echo-request, echo-reply }} icmp code 0 \
+         icmp id {IDENTIFIER} icmp sequence 0 @th,64,32 {:#010x}",
+        u32::from_be_bytes(MAGIC),
+    );
+    let _ = writeln!(
+        script,
+        "  {shape} meter link_check_{direction} size 8192 {{ ip {peer} . icmp type limit rate {RATE}/second burst 1 packets }} accept\n  {shape} drop"
+    );
 }
 
 /// Rules that drop packets for this node's own mesh addresses unless they came in on the mesh
@@ -1936,7 +1978,7 @@ mod tests {
         assert!(!missing_guard_tool_detail(true, false, true).contains("ip6tables"));
     }
 
-    /// D346's refusal for kernel `WireGuard` keeps the `nft ` prefix the plugin maps to its reason.
+    /// A missing or failing nft keeps the `nft ` prefix the plugin maps to its own reason.
     #[test]
     fn missing_nft_errors_start_with_the_tool_name() {
         let error = io::Error::from(firewall_tools::Missing(Tool::Nft));
@@ -1961,7 +2003,7 @@ mod tests {
     /// A missing optional guard is reported without refusing a userspace mesh node.
     #[test]
     fn gotatun_guard_without_trusted_tools_is_nonfatal_and_lists_missing_protections() {
-        let mut firewall = Firewall::for_node(None, crate::gotatun_node::EngineKind::GotaTun);
+        let mut firewall = Firewall::for_node(None);
 
         assert!(!firewall.select_optional_backend_with_tools(false, false, false));
 
@@ -1983,16 +2025,20 @@ mod tests {
             );
         }
     }
+    /// App grants change set elements and the D235 checks add a fixed rule pair per direction.
     #[test]
     fn rule_count_is_independent_of_membership_and_policy_data_is_in_sets() {
         let mut config = config();
         let rules = render(&config, false);
+        let link_check_directions = if cfg!(feature = "relay") { 2 } else { 0 };
+        let accept_rules = 46 + link_check_directions;
+        let drop_rules = 14 + link_check_directions;
         assert_eq!(
             rules.matches(" accept").count(),
-            46,
-            "the fixed rule set includes proxy listener accepts for IPv4 and IPv6"
+            accept_rules,
+            "the fixed accepts cover both proxy families and both link-check directions"
         );
-        assert_eq!(rules.matches(" drop").count(), 14);
+        assert_eq!(rules.matches(" drop").count(), drop_rules);
         assert_eq!(
             rules
                 .matches("ct state new tcp flags & (fin | syn | rst | ack) != syn drop")
@@ -2007,6 +2053,8 @@ mod tests {
             },
         ]));
         let rules = render(&config, true);
+        assert_eq!(rules.matches(" accept").count(), accept_rules);
+        assert_eq!(rules.matches(" drop").count(), drop_rules);
         assert!(rules.contains("10.254.0.2 . 5432"));
         assert!(rules.starts_with("delete table inet infraternal_mesh\n"));
     }
@@ -2275,13 +2323,10 @@ mod tests {
     fn consecutive_guard_deltas_match_a_full_ruleset_rebuild() {
         let _nft_override = crate::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
         let nft = super::nft().expect("fixed root-owned nft path");
-        let mut firewall =
-            Firewall::for_node(Some(Backend::Nft), crate::gotatun_node::EngineKind::GotaTun);
+        let mut firewall = Firewall::for_node(Some(Backend::Nft));
         let mut config = config();
         let ingress = infraternal_mesh::proxy_ports::MeshProxyIngress::default();
-        firewall
-            .install_kernel_guard(&config, &[], &ingress)
-            .expect("first guard");
+        firewall.install_kernel_guard(&config, &[], &ingress);
         let handle = |objects: &[serde_json::Value]| {
             objects
                 .iter()
@@ -2301,9 +2346,7 @@ mod tests {
             };
             config.peers.insert(NodeId(u64::from(next)), peer);
             config.version += 1;
-            firewall
-                .install_kernel_guard(&config, &[], &ingress)
-                .expect("apply peer address delta");
+            firewall.install_kernel_guard(&config, &[], &ingress);
             assert_eq!(firewall.guard_status.state, "installed");
         }
         let normalize = |mut objects: Vec<serde_json::Value>| {
@@ -2341,13 +2384,10 @@ mod tests {
     fn failed_guard_batch_is_atomic_and_full_replacement_recovers() {
         let _nft_override = crate::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
         let nft = super::nft().expect("fixed root-owned nft path");
-        let mut firewall =
-            Firewall::for_node(Some(Backend::Nft), crate::gotatun_node::EngineKind::GotaTun);
+        let mut firewall = Firewall::for_node(Some(Backend::Nft));
         let mut config = config();
         let ingress = infraternal_mesh::proxy_ports::MeshProxyIngress::default();
-        firewall
-            .install_kernel_guard(&config, &[], &ingress)
-            .expect("first guard");
+        firewall.install_kernel_guard(&config, &[], &ingress);
         let first = *config.peers.keys().next().expect("peer");
         let removed = config.peers.remove(&first).expect("peer").peer.addresses;
         let added4 = "10.254.200.1".parse().expect("IPv4");
@@ -2388,9 +2428,7 @@ mod tests {
             ipv4: added4,
             ipv6: added6,
         };
-        firewall
-            .install_kernel_guard(&config, &[], &ingress)
-            .expect("recover with full guard");
+        firewall.install_kernel_guard(&config, &[], &ingress);
         let recovered = serde_json::to_string(&table_json(&nft, TABLE)).expect("table JSON");
         assert!(recovered.contains(&element(added4.into())));
         assert!(recovered.contains(&element(added6.into())));
@@ -2410,14 +2448,11 @@ mod tests {
     fn deleted_guard_table_is_recreated_with_exact_sets() {
         let _nft_override = crate::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
         let nft = super::nft().expect("fixed root-owned nft path");
-        let mut firewall =
-            Firewall::for_node(Some(Backend::Nft), crate::gotatun_node::EngineKind::GotaTun);
+        let mut firewall = Firewall::for_node(Some(Backend::Nft));
         let ingress = infraternal_mesh::proxy_ports::MeshProxyIngress::default();
         let mut config = config();
         config.peers.retain(|id, _| *id == NodeId(2));
-        firewall
-            .install_kernel_guard(&config, &[], &ingress)
-            .expect("first guard");
+        firewall.install_kernel_guard(&config, &[], &ingress);
 
         let alias = Addresses {
             ipv4: "10.254.200.1".parse().expect("IPv4 alias"),
@@ -2442,9 +2477,7 @@ mod tests {
                 ),
             };
             let peer = peer.peer.addresses;
-            firewall
-                .install_kernel_guard(&config, aliases, &ingress)
-                .expect("recover the complete guard");
+            firewall.install_kernel_guard(&config, aliases, &ingress);
             let status = firewall.kernel_guard_status().expect("guard status");
             assert_eq!(status.state, "installed");
             assert_eq!(status.missing, [] as [&str; 0]);
@@ -2475,9 +2508,7 @@ mod tests {
                 assert_eq!(actual, expected, "{name} after recovery");
             }
 
-            firewall
-                .install_kernel_guard(&config, aliases, &ingress)
-                .expect("steady-state apply");
+            firewall.install_kernel_guard(&config, aliases, &ingress);
             assert_eq!(
                 table_json(&nft, TABLE),
                 objects,
@@ -2492,13 +2523,10 @@ mod tests {
     fn guard_element_updates_succeed_without_nft_binary() {
         let _nft_override = crate::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
         let nft = super::nft().expect("fixed root-owned nft path");
-        let mut firewall =
-            Firewall::for_node(Some(Backend::Nft), crate::gotatun_node::EngineKind::GotaTun);
+        let mut firewall = Firewall::for_node(Some(Backend::Nft));
         let mut config = config();
         let ingress = infraternal_mesh::proxy_ports::MeshProxyIngress::default();
-        firewall
-            .install_kernel_guard(&config, &[], &ingress)
-            .expect("initial guard install");
+        firewall.install_kernel_guard(&config, &[], &ingress);
 
         let added4 = "10.254.201.1".parse().expect("IPv4");
         let added6 = "fd01::c9:1".parse().expect("IPv6");
@@ -2506,9 +2534,7 @@ mod tests {
             let _hidden_tools = crate::firewall_tools::HiddenToolsForTest::install();
             assert!(super::nft().is_err(), "nft lookup must be hidden");
             // Unchanged table: skips both `nft` lookup and netlink batch.
-            firewall
-                .install_kernel_guard(&config, &[], &ingress)
-                .expect("unchanged guard succeeds without nft");
+            firewall.install_kernel_guard(&config, &[], &ingress);
             // Changed peer address: applies over netlink without `nft`.
             config.version += 1;
             config
@@ -2521,9 +2547,7 @@ mod tests {
                 ipv4: added4,
                 ipv6: added6,
             };
-            firewall
-                .install_kernel_guard(&config, &[], &ingress)
-                .expect("element delta succeeds without nft");
+            firewall.install_kernel_guard(&config, &[], &ingress);
             assert_eq!(firewall.guard_status.state, "installed");
         }
         let table = serde_json::to_string(&table_json(&nft, TABLE)).expect("table JSON");
@@ -2538,13 +2562,10 @@ mod tests {
     fn oversized_guard_element_batch_falls_back_to_full_replacement() {
         let _nft_override = crate::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
         let nft = super::nft().expect("fixed root-owned nft path");
-        let mut firewall =
-            Firewall::for_node(Some(Backend::Nft), crate::gotatun_node::EngineKind::GotaTun);
+        let mut firewall = Firewall::for_node(Some(Backend::Nft));
         let mut config = config();
         let ingress = infraternal_mesh::proxy_ports::MeshProxyIngress::default();
-        firewall
-            .install_kernel_guard(&config, &[], &ingress)
-            .expect("initial guard install");
+        firewall.install_kernel_guard(&config, &[], &ingress);
         let handle = |objects: &[serde_json::Value]| {
             objects
                 .iter()
@@ -2568,9 +2589,7 @@ mod tests {
             config.peers.insert(NodeId(u64::from(index) + 100), peer);
         }
         config.version += 1;
-        firewall
-            .install_kernel_guard(&config, &[], &ingress)
-            .expect("oversized batch falls back to full nft replacement");
+        firewall.install_kernel_guard(&config, &[], &ingress);
         let replaced = table_json(&nft, TABLE);
         assert_ne!(
             handle(&replaced),
@@ -2611,8 +2630,7 @@ mod tests {
             (Backend::NfTables, Tool::IptablesNftRestore),
         ] {
             let path = firewall_tools::find(tool).expect("frontend at a fixed path");
-            let mut firewall =
-                Firewall::for_node(Some(backend), crate::gotatun_node::EngineKind::GotaTun);
+            let mut firewall = Firewall::for_node(Some(backend));
             firewall.apply(&config()).expect("guard install");
             assert_eq!(firewall.backend(), Some(backend));
             let status = firewall
@@ -2632,8 +2650,7 @@ mod tests {
                 firewall.kernel_guard_status().expect("status").state,
                 "pending"
             );
-            let mut probe =
-                Firewall::for_node(Some(backend), crate::gotatun_node::EngineKind::GotaTun);
+            let mut probe = Firewall::for_node(Some(backend));
             probe.adopt().expect("inspect after removal");
             let after = probe.kernel_guard_status().expect("status after removal");
             assert_ne!(after.state, "failed", "{}", after.detail);
@@ -2848,8 +2865,7 @@ except OSError:
             check(&format!("{backend:?} full policy (reference)"), 1);
             full.remove().expect("full policy removal");
 
-            let mut guard =
-                Firewall::for_node(Some(backend), crate::gotatun_node::EngineKind::GotaTun);
+            let mut guard = Firewall::for_node(Some(backend));
             guard.apply(&config()).expect("guard install");
             let state = guard.kernel_guard_status().expect("status").state;
             check(&format!("{backend:?} GotaTun guard ({state})"), 2);

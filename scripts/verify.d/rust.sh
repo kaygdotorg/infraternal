@@ -71,6 +71,26 @@ verify_privileged() {
     scripts/verify-privileged
 }
 
+# Run the real carrier fault proof for both engines in every full gate.
+verify_mesh_carriers() (
+    local scratch case
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/m.XXXX")" || return
+    trap 'rm -rf -- "$scratch"' EXIT
+    cargo build --locked -p infraternal --no-default-features --features mesh-transport-proof || return
+    cargo build --locked -p infraternal-plugin-mesh --features relay,test-support \
+        --example coordinator_fixture --example relay_fixture || return
+    # GotaTun is the only mesh engine (#260).
+    for case in restart-linked-handoff restart-dead-saved-relay candidate-idle \
+        successful-handoff unproved-handoff stalled-relay one-way-dead-address; do
+        python3 scripts/mesh_nat_censorship_proof.py \
+            --model relay --scenario full-cone-both --direct-cuts 1 --direct-case "$case" \
+            --skip-direct-idle --scratch "$scratch/gotatun" \
+            --binary "$CARGO_TARGET_DIR/debug/infraternal" \
+            --coordinator "$CARGO_TARGET_DIR/debug/examples/coordinator_fixture" \
+            --relay-fixture "$CARGO_TARGET_DIR/debug/examples/relay_fixture" || return
+    done
+)
+
 rust_print_summary() {
     local row
     local name
@@ -636,6 +656,7 @@ rust_verify_fast() {
     # This probe is opt-in and stays outside the release feature sets.
     rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
     rust_run_gate "tracer unit suite" ts_verify_units
+    rust_run_gate "browser extension tests" extension_verify_units
     rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
     # The shared host (#205) patches the native engine and its allocator;
     # the workspace run builds neither. Its shim lib tests are the gate.
@@ -649,6 +670,7 @@ rust_verify_fast() {
     rust_run_gate "fixed test waits" python3 scripts/verify.d/diff-practices.py sleeps "${VERIFY_QUICK_BASE:-origin/dev}"
     if [[ "$mode" == final ]]; then
         rust_run_gate_skippable "privileged integration" verify_privileged
+        rust_run_gate "mesh carrier recovery" verify_mesh_carriers
         rust_run_gate "probe release exclusion" python3 scripts/test-runtime-probe-gating.py
         rust_run_gate "nightly fuzz reporter" verify_nightly_fuzz
         rust_run_gate "strict umask fixtures" rust_test_strict_umask

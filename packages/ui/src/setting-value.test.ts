@@ -49,8 +49,8 @@ test("a value is written in the setting's unit when it divides evenly, else in t
 });
 
 test("the caption gives the default and the allowed range", () => {
-  expect(captionFor(browser)).toBe("Default 30 d · allowed 1 to 90 days");
-  expect(captionFor(cert)).toBe("Default 24 h · allowed 1 to 24 hours");
+  expect(captionFor(browser)).toBe("Default 30 d, allowed 1 to 90 days");
+  expect(captionFor(cert)).toBe("Default 24 h, allowed 1 to 24 hours");
   expect(defaultValue(browser)).toBe(43200);
 });
 
@@ -72,7 +72,7 @@ test("a count is a whole number within its range, with or without its unit", () 
   expect(parseValue(lines, "100001", 10000).ok).toBe(false);
   expect(parseValue(lines, "5000 days", 10000).ok).toBe(false);
   expect(parseValue(lines, "1.5", 10000)).toEqual({ ok: false, message: "Type a whole number of lines, like 10000. Still using 10000." });
-  expect(captionFor(lines)).toBe("Default 10000 · allowed 1000 to 100000 lines");
+  expect(captionFor(lines)).toBe("Default 10000, allowed 1000 to 100000 lines");
 });
 
 test("a choice and a switch are picked, so they show their default and have nothing to refuse", () => {

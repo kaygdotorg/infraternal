@@ -203,6 +203,8 @@ const FONT_IDS: &[&str] = &[
     "source-code-pro",
     "iosevka",
     "victor-mono",
+    "departure-mono",
+    "openmono",
     "recursive-mono",
     "martian-mono",
     "intel-one-mono",
@@ -211,6 +213,7 @@ const FONT_IDS: &[&str] = &[
     "inconsolata",
     "0xproto",
     "lilex",
+    "paper-mono",
     "monaspace-argon",
     "monaspace-xenon",
     "monaspace-radon",
@@ -229,6 +232,16 @@ const BACKGROUND_IDS: &[&str] = &[
     "solid-cyan",
     "solid-blue",
     "solid-magenta",
+    "mesh",
+    "silk",
+    "marble",
+    "whirl",
+    "dust",
+    "lava",
+    "ribbon",
+    "smoke",
+    "halo",
+    "picture",
     "aurora",
     "dusk",
     "lagoon",
@@ -309,10 +322,12 @@ pub(crate) fn look(value: &Value) -> bool {
             "selected",
             "uiSizeBase",
             "uiFont",
+            "shellAppearance",
             "basics",
             "themes",
             "windowSizes",
             "extendedInfo",
+            "ligatures",
             "themeChosen",
         ],
     ) && value.get("v").and_then(Value::as_u64) == Some(1)
@@ -322,6 +337,15 @@ pub(crate) fn look(value: &Value) -> bool {
         && value
             .get("uiFont")
             .is_none_or(|font| matches!(font.as_str(), Some("mono" | "sans")))
+        && value.get("shellAppearance").is_none_or(|appearance| {
+            shape(appearance, &["interface", "headings", "numbers", "accent"])
+                && ["interface", "headings", "numbers"]
+                    .iter()
+                    .all(|&role| known_id(appearance.get(role), FONT_IDS))
+                && appearance
+                    .get("accent")
+                    .is_some_and(|accent| accent.as_str() == Some("") || hex(accent))
+        })
         && value.get("basics").is_some_and(|basics| {
             shape(basics, &["colors", "font", "uiSize"])
                 && known_id(basics.get("colors"), SCHEME_IDS)
@@ -353,6 +377,8 @@ pub(crate) fn look(value: &Value) -> bool {
                 )
         })
         && value.get("extendedInfo").is_none_or(Value::is_boolean)
+        // J1854 (#691): whether the terminal shows coding ligatures. Absent reads as on, so only an account that turned them off stores it.
+        && value.get("ligatures").is_none_or(Value::is_boolean)
         // D390: whether the person ever picked a theme. Absent reads as "not chosen", so a never-chosen account follows each device's
         // light or dark setting instead of the theme one device happened to show first.
         && value.get("themeChosen").is_none_or(Value::is_boolean)
@@ -553,6 +579,17 @@ mod tests {
         let mut document = Document::default();
         document.0["look"] = valid.clone();
         assert!(document.valid());
+
+        document.0["look"]["shellAppearance"] = json!({
+            "interface": "geist-mono", "headings": "victor-mono", "numbers": "departure-mono", "accent": ""
+        });
+        assert!(document.valid());
+        document.0["look"]["shellAppearance"]["accent"] = json!("red");
+        assert!(!document.valid());
+        document.0["look"]["shellAppearance"]["accent"] = json!("#124abc");
+        assert!(document.valid());
+        document.0["look"]["shellAppearance"]["headings"] = json!("unshipped-font");
+        assert!(!document.valid());
 
         let mut older = valid.clone();
         older.as_object_mut().unwrap().remove("uiFont");

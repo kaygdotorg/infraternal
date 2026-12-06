@@ -4,7 +4,7 @@
 
 use infraternal_plugin_mesh::{
     dataplane::{Chunk, DefaultPolicy, Peer, PeerPolicy},
-    node::{EngineKind, Node},
+    node::Node,
     policy::{
         model::{Addresses, NodeId},
         rules::TrafficPolicy,
@@ -69,18 +69,17 @@ fn another_installation_never_adopts_a_persisted_tun() {
     let ours = private_state("gotatun-persist-ours");
     let other = private_state("gotatun-persist-other");
     let result = (|| {
-        let mut first = Node::restore_with_engine(&ours, EngineKind::GotaTun)?;
+        let mut first = Node::restore(&ours)?;
         first.up()?;
         let link = index();
         drop(first);
 
-        let refused = Node::restore_with_engine(&other, EngineKind::GotaTun)
-            .and_then(|mut node| node.up().map(|_| node));
+        let refused = Node::restore(&other).and_then(|mut node| node.up().map(|_| node));
         let refused_kind = refused.as_ref().err().map(std::io::Error::kind);
         drop(refused);
         let survived = Device::owned_tun()? && index() == link;
 
-        let mut restarted = Node::restore_with_engine(&ours, EngineKind::GotaTun)?;
+        let mut restarted = Node::restore(&ours)?;
         restarted.up()?;
         let reattached = index() == link;
         restarted.down()?;
@@ -127,18 +126,15 @@ fn add_marked_kernel_link() {
     }
 }
 
-/// Restore records an engine only when it moves this node's own link to another engine (D346).
-/// A fresh directory, such as a new or rootless infraternal agent on a host where another node
-/// runs kernel `WireGuard`, and an older kernel-only directory both leave that node's link alone
-/// and write nothing: a durable record there claimed another node's link and put two fsyncs on
-/// every fresh start (#260).
+/// Restore retires a kernel `WireGuard` link and records `GotaTun` only when it proves that link is
+/// this node's own (#260). A fresh directory, such as a new or rootless infraternal agent on a
+/// host where another node still runs an older kernel link, and an older kernel-only directory
+/// both hold no key that proves the unbound marker, so they leave that node's link alone and
+/// write nothing: a durable record there claimed another node's link and put two fsyncs on every
+/// fresh start.
 #[test]
 #[ignore = "Run inside a disposable network namespace with CAP_NET_ADMIN."]
 fn restore_records_no_engine_for_another_nodes_kernel_link() {
-    assert!(
-        std::env::var_os("INFRATERNAL_MESH_ENGINE").is_none(),
-        "this covers a machine with no engine choice"
-    );
     let fresh = private_state("kernel-upgrade-fresh");
     let upgraded = private_state("kernel-upgrade-old");
     // The public snapshot an older kernel-only node left behind.
@@ -157,12 +153,15 @@ fn restore_records_no_engine_for_another_nodes_kernel_link() {
     let link = index();
     drop(Node::restore(&fresh));
     drop(Node::restore(&upgraded));
-    let kept = Device::owned().unwrap_or(false) && index() == link;
+    // The foreign link is no TUN, so ownership cannot be asked: it must still hold the name.
+    let kept = index() == link;
     let fresh_record = fs::read_to_string(fresh.join("mesh-engine.json")).ok();
     let upgraded_record = fs::read_to_string(upgraded.join("mesh-engine.json")).ok();
-    if Device::owned().unwrap_or(false) {
-        Device::delete().unwrap();
-    }
+    let deleted = std::process::Command::new("ip")
+        .args(["link", "del", "infraternal0"])
+        .status()
+        .unwrap();
+    assert!(deleted.success(), "ip link del infraternal0");
     fs::remove_dir_all(&fresh).unwrap();
     fs::remove_dir_all(&upgraded).unwrap();
 
@@ -186,7 +185,7 @@ fn restart_reattaches_the_persisted_tun_and_mesh_identity() {
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
 
     let result = (|| {
-        let mut first = Node::restore_with_engine(&state, EngineKind::GotaTun)?;
+        let mut first = Node::restore(&state)?;
         let identity = first.up()?;
         assert_eq!(
             identity.port, 10_254,
@@ -203,7 +202,7 @@ fn restart_reattaches_the_persisted_tun_and_mesh_identity() {
         assert!(Device::owned_tun()?, "the TUN outlives its process");
         assert_eq!(index(), link);
 
-        let mut restarted = Node::restore_with_engine(&state, EngineKind::GotaTun)?;
+        let mut restarted = Node::restore(&state)?;
         let restored = restarted.up()?;
         assert_eq!(restored.public_key, identity.public_key);
         assert_eq!(
@@ -253,7 +252,7 @@ fn occupied_default_listener_falls_back_and_reuses_its_actual_port() -> std::io:
     let state = private_state("gotatun-port-fallback");
     let occupied = std::net::UdpSocket::bind("0.0.0.0:10254")?;
     let result = (|| {
-        let mut first = Node::restore_with_engine(&state, EngineKind::GotaTun)?;
+        let mut first = Node::restore(&state)?;
         // Root restore starts the enabled node and binds before returning.
         let restored_port = first.listen_port().unwrap();
         assert_ne!(
@@ -286,7 +285,7 @@ fn occupied_default_listener_falls_back_and_reuses_its_actual_port() -> std::io:
         );
         drop(first);
 
-        let mut restarted = Node::restore_with_engine(&state, EngineKind::GotaTun)?;
+        let mut restarted = Node::restore(&state)?;
         let restored = restarted.up()?;
         assert_eq!(
             restarted.listen_port(),
@@ -321,7 +320,7 @@ fn failed_gotatun_replay_keeps_the_accepted_coordinator_config() {
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
 
     let first = (|| {
-        let mut node = Node::restore_with_engine(&state, EngineKind::GotaTun)?;
+        let mut node = Node::restore(&state)?;
         let identity = node.up()?;
         let (_, peer_key) = Key::generate()?;
         let chunk = Chunk {
@@ -403,7 +402,7 @@ fn failed_gotatun_replay_keeps_the_accepted_coordinator_config() {
     drop(public_file);
 
     let replay_failed = matches!(
-        Node::restore_with_engine(&state, EngineKind::GotaTun),
+        Node::restore(&state),
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData
     );
     let after: serde_json::Value =

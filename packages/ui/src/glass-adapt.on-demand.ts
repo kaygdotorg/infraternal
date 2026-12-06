@@ -21,11 +21,10 @@
  * `data-glass-stats` on the root makes this module count its updates in `globalThis.__glassStats`.
  */
 import { activeGlass, glassTint, GLASS_ADAPT_VARS, type Theme } from "./themes";
-import { clearSolution, glassSeen, nominalOpacity } from "./glass-rules.on-demand";
+import { clearSolution, glassSeen, nominalOpacity, hexToRgb, luminanceOf, type BackdropRange, type Rgb } from "./glass-rules.on-demand";
 import { triggeredByKeyboard } from "./input-source";
 // The rules are written by the same chunk: `themes.ts` requests this module at the start of boot and calls `installGlassRules`.
 export { installGlassRules } from "./glass-rules.on-demand";
-import { hexToRgb, luminanceOf, type BackdropRange, type Rgb } from "./glass-contrast";
 import type { GlassGrid, GlassGridRead } from "./glass-under.on-demand";
 
 /** Cells per side of the sample. 8x8 is enough because the card's own blur averages finer detail away anyway. */

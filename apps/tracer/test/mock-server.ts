@@ -13,15 +13,19 @@ import { serveSetup } from "./setup-double";
 import { DOUBLE_HOSTNAME } from "./double-hostname";
 import { addHostFixtures, prototypeHosts } from "./prototype-fixtures";
 import { sessionDevices, sessionHosts } from "./session-fixtures";
-import { renameDataset } from "../docs-dataset";
+import { docsStartupReply, docsTerminalOutput } from "./docs-fixtures";
+import { forDocs, renameDataset } from "../docs-dataset";
 import { createPerfSink } from "./perf-sink";
 import { appwinCall, appwinEnabled, appwinFrame, appwinHosts, appwinHttp, appwinSocketClosed, appwinLayoutFrame, appwinLayoutHold, appwinLayoutRead, appwinLayoutReplace, appwinLayoutReset } from "./appwin-double";
+import { FakeMeshServer, seedMesh, type FakeMeshState } from "../src/canvas/mock/mesh-server";
 
 /**
  * Run for the docs' figures (`TRACER_DATASET=docs`, #302): every JSON answer carries the plain names of docs-dataset.ts, and the
  * hosts and sessions are the docs' own (docs-fixtures.ts). Off everywhere else; the capture's server is the only one that sets it.
  */
 const DOCS_DATASET = process.env.TRACER_DATASET === "docs";
+/** Only the multiplexer figure's clean run offers a startup switch. */
+let docsStartupDemo = false;
 
 // Loopback unless a preview must be reachable on a private address (`TRACER_BIND_HOST`, e.g. a VM's mesh IP).
 const HOST = process.env.TRACER_BIND_HOST ?? "localhost";
@@ -300,6 +304,8 @@ server.listen(PORT, HOST, () => {
 const MOCK_REMOTE_HOSTS: unknown[] | undefined = process.env.MOCK_REMOTE_HOSTS ? JSON.parse(process.env.MOCK_REMOTE_HOSTS) as unknown[] : undefined;
 /** The list `remote.host.list` answers with, as set by `MOCK_REMOTE_HOSTS` or `POST /__mock/remote-hosts`; undefined falls back to the app-window double's hosts. */
 let remoteHosts: unknown[] | undefined = MOCK_REMOTE_HOSTS;
+/** The mesh the double serves, once a spec asks for one (`POST /__mock/mesh {grants, state, rules}`); without it every mesh action is unknown. */
+let meshDouble: FakeMeshServer | undefined;
 /** Whether the host-connections CA reads as locked now (`MOCK_CA_LOCKED=1` at start, `POST /__mock/ca`, `POST /__mock/restart`). */
 let caLocked = process.env.MOCK_CA_LOCKED === "1";
 /** Whether the double answers `/remote/ca/status` at all: only once a spec or knob has said something about the lock (a server without host connections has no such route). */
@@ -340,6 +346,18 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
     publishRemoteHosts();
     return sendJson(response, 200, hostListReply());
   }
+  if (url.pathname === "/__mock/mesh" && request.method === "POST") {
+    const body = (await readJson(request)) ?? {};
+    const grants = Array.isArray(body.grants) ? body.grants as Parameters<typeof seedMesh>[0] : [];
+    meshDouble = new FakeMeshServer(forDocs(seedMesh(grants)), (body.state as FakeMeshState | undefined) ?? "ready");
+    meshDouble.includeRules = body.rules === true;
+    // How the removal review answers: a large policy (pages of pairs), or an open starter that widens a port rule.
+    if (typeof body.removalReviewPairs === "number") meshDouble.removalReviewPairs = body.removalReviewPairs;
+    meshDouble.openDefaultUnderPortRule = body.openDefaultUnderPortRule === true;
+    return sendJson(response, 200, { nodes: meshDouble.hostCount() });
+  }
+  // What the Mesh actions received, in order, so a spec can prove what a page sent.
+  if (url.pathname === "/__mock/mesh/calls" && request.method === "GET") return sendJson(response, 200, { calls: meshDouble?.calls ?? [] });
   if (url.pathname === "/__mock/restart" && request.method === "POST") {
     const options = (await readJson(request)) ?? {};
     // The server's restart: the CA is locked again, every socket drops; a host stays online unless asked otherwise.
@@ -824,6 +842,7 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
   }
   if (request.method === "POST" && url.pathname === "/__mock/reset") {
     resetMockState();
+    docsStartupDemo = DOCS_DATASET && (await readJson(request))?.docsStartupDemo === true;
     return sendJson(response, 200, { setup_token: setupToken });
   }
   if (url.pathname.startsWith("/auth/")) {
@@ -851,6 +870,11 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
   }
   await serveDist(url.pathname, request.method === "HEAD", response);
 }
+
+/** The owner's two security limits at their defaults: how long an API key may sit unused (days) and how long the browser admin window stays open (minutes). */
+const DEFAULT_SECURITY_SETTINGS = { api_key_lifetime_days: 30, admin_window_minutes: 15 };
+/** What the double answers to `security-settings`; `/__mock/reset` puts the defaults back. */
+let securitySettings = { ...DEFAULT_SECURITY_SETTINGS };
 
 /** Answers one `/auth/<action>` request of the double: the passkey ceremonies, the session check, wraps, unlock and logout. */
 async function authAction(
@@ -883,6 +907,23 @@ async function authAction(
     case "unlock-session":
       if (!isAuthenticated(request) || !owner) return sendJson(response, 401, { error: "authorization failed" });
       return sendJson(response, 200, { user_id: owner.userId, username: owner.username, display_name: owner.displayName, device: "test-double", fresh: 1, hostname: DOCS_DATASET ? "home-server" : hostnameOverride ?? DOUBLE_HOSTNAME });
+    case "security-settings":
+      if (!isAuthenticated(request) || !owner) return sendJson(response, 401, { error: "authorization failed" });
+      return sendJson(response, 200, { ...securitySettings });
+    case "security-settings-update": {
+      // The owner's two limits (Settings, You): whole numbers only, as the server holds them. The double keeps what it is given until the next reset.
+      if (!isAuthenticated(request) || !owner) return sendJson(response, 401, { error: "authorization failed" });
+      for (const key of Object.keys(securitySettings) as Array<keyof typeof securitySettings>) {
+        if (body[key] === undefined) continue;
+        if (typeof body[key] !== "number" || !Number.isInteger(body[key])) return sendJson(response, 400, { error: "invalid request" });
+        securitySettings[key] = body[key] as number;
+      }
+      return sendJson(response, 200, {});
+    }
+    case "account-summary":
+      if (!DOCS_DATASET) return sendJson(response, 404, { error: "not found" });
+      if (!isAuthenticated(request) || !owner) return sendJson(response, 401, { error: "authorization failed" });
+      return sendJson(response, 200, { user_id: owner.userId, session_incarnation: "docs", role: "owner", passkeys: 2, recovery_set_up: true });
     case "setup-start": {
       const username = body.username;
       const suppliedDisplayName = body.display_name;
@@ -1070,6 +1111,19 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
         sendFrame(connection.socket, 0, { type: "Result", callId: frame.callId, ok: true, json: new TextEncoder().encode('{"os":"Linux"}') });
         return;
       }
+      if (connection.welcomed && frame.callId > 0 && meshDouble && frame.actionId.startsWith("mesh.")) {
+        const { socket } = connection;
+        const answer = (ok: boolean, value: unknown): void => { sendFrame(socket, 0, { type: "Result", callId: frame.callId, ok, json: new TextEncoder().encode(JSON.stringify(value)) }); };
+        meshDouble.call(frame.actionId, JSON.parse(new TextDecoder().decode(frame.inputJson)) as Record<string, unknown>)
+          .then((value) => answer(true, value), (error: unknown) => answer(false, { error: error instanceof Error ? error.message : "refused" }));
+        return;
+      }
+      if (docsStartupDemo && connection.welcomed && frame.callId > 0 && frame.actionId === "terminal.startup") {
+        const { op } = JSON.parse(new TextDecoder().decode(frame.inputJson)) as { op?: unknown };
+        const result = docsStartupReply(op);
+        sendFrame(connection.socket, 0, { type: "Result", callId: frame.callId, ok: result !== undefined, json: new TextEncoder().encode(JSON.stringify(result ?? { error: "unknown operation" })) });
+        return;
+      }
       // Refuse unsupported actions without retiring unrelated terminal streams.
       // The product canvas also requests host facts during its first attachment.
       if (connection.welcomed && frame.callId >= 1 && frame.actionId !== "ssh.session.open") {
@@ -1090,7 +1144,10 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
         liveSessionIds.delete(unclaimedSessionId);
         unclaimedSessionId = undefined;
       }
-      connection.session = session = createSession(connection.session, selectedFixture);
+      const output = DOCS_DATASET
+        ? docsTerminalOutput((JSON.parse(new TextDecoder().decode(frame.inputJson)) as { host_id?: unknown }).host_id)
+        : selectedFixture;
+      connection.session = session = createSession(connection.session, output);
       connection.inputCursor = 0n;
       publishSessionInventory();
       sendFrame(connection.socket, 0, {
@@ -1101,20 +1158,33 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
       });
       return;
     }
-    case "Subscribe":
-      if (JSON.parse(new TextDecoder().decode(frame.filterJson))?.topic === "remote.hosts") {
+    case "Subscribe": {
+      const filter = JSON.parse(new TextDecoder().decode(frame.filterJson)) as { topic?: string } | null;
+      if (filter?.topic === "remote.hosts") {
         connection.remoteHostSubscriptions.add(frame.subId);
         sendFrame(connection.socket, 0, { type: "Event", subId: frame.subId, eventJson: new TextEncoder().encode('{"type":"changed"}') });
         return;
       }
       if (frame.subId === 45 && new TextDecoder().decode(frame.filterJson) === '{"topic":"auth.recovery"}') return;
-      if (JSON.parse(new TextDecoder().decode(frame.filterJson))?.topic === "terminal.sessions") {
+      // The Inbox hints (#727): the product asks for them on every connection. The real server answers only a person who may see
+      // the lines (the owner for access reports, an approver for waiting devices). This double has no owner inbox, so it takes the
+      // subscription and stays silent, like the server does for anyone who may not see them.
+      if (filter?.topic === "auth.device-waiting" || filter?.topic === "remote.access-reports") return;
+      if (filter?.topic === "terminal.sessions") {
         connection.sessionInventorySubscriptions.add(frame.subId);
         sendSessionInventory(connection, frame.subId);
         return;
       }
+      if (meshDouble && filter?.topic === "mesh") {
+        const { socket } = connection;
+        const { subId } = frame;
+        const stop = meshDouble.subscribe("mesh", (event) => { sendFrame(socket, 0, { type: "Event", subId, eventJson: new TextEncoder().encode(JSON.stringify(event)) }); }, () => undefined);
+        socket.once("close", stop);
+        return;
+      }
       connection.socket.close(1002, "unexpected test-double subscription");
       return;
+    }
     case "Event": {
       if (!connection.viewerVisibility || frame.subId !== 0 || frame.eventJson.byteLength > 128) { connection.socket.close(1002, "invalid visibility notice"); return; }
       const notice = JSON.parse(new TextDecoder().decode(frame.eventJson)) as { topic?: unknown; hidden?: unknown };
@@ -1518,6 +1588,7 @@ function sendShares(stream: ServerResponse, person: string): void {
 let accountToolbar: unknown;
 /** Puts the double back to a fresh state for the next test: no owner, no sessions, no sockets or counters, and the setup token renewed. */
 function resetMockState(): void {
+  securitySettings = { ...DEFAULT_SECURITY_SETTINGS };
   hostnameOverride = undefined;
   mockShares.length = 0;
   for (const [stream, person] of shareStreams) sendShares(stream, person);
@@ -1543,6 +1614,7 @@ function resetMockState(): void {
   liveSessionIds.clear();
   sessionInventoryAvailable = true;
   remoteHosts = MOCK_REMOTE_HOSTS;
+  meshDouble = undefined;
   caLocked = process.env.MOCK_CA_LOCKED === "1";
   caAnswers = caLocked;
   retiredSessions.clear();

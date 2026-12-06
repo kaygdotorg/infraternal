@@ -18,12 +18,6 @@ interface HiddenWork {
   callbacks: Record<"idle" | "observers" | "frameRequests" | "frames" | "posts" | "messages" | "microtasks", number>;
 }
 
-/** The two named Inbox sources pending the commit-driven refresh in J1791 (#765). */
-export interface InboxTimerChunks {
-  devicesWaiting?: readonly string[];
-  accessLeft?: readonly string[];
-}
-
 /** The budget shared by the product gate and its browser canaries. */
 export const QUIET_HIDDEN_WORK = {
   armed: [], fires: 0, idle: 0, observers: 0, frameRequests: 0, frames: 0, posts: 0, messages: 0, microtasks: 0,
@@ -130,38 +124,17 @@ export async function watchHiddenWork(page: Page): Promise<() => Promise<HiddenW
   });
 }
 
-/** Score a settled sample with a narrow exception for the two source-attributed J1791 intervals. */
-export function hiddenActivity(before: HiddenWork, after: HiddenWork, chunks: InboxTimerChunks = {}) {
-  const allowed = new Map<string, number>();
+/** Score every armed timer and callback in a settled hidden sample. */
+export function hiddenActivity(before: HiddenWork, after: HiddenWork) {
   const pending = new Map([...before.timers, ...after.timers].map((timer) => [timer.id, timer]));
   const previousFires = new Map(before.fires.map(({ timer, count }) => [timer.id, count]));
-  const fired = after.fires.flatMap(({ timer, count }) => {
-    const delta = count - (previousFires.get(timer.id) ?? 0);
-    return delta > 0 ? [{ timer, count: delta }] : [];
-  });
-  const expected = new Set<number>();
-  const known = new Map([...pending, ...fired.map(({ timer }) => [timer.id, timer] as const)]);
-  for (const timer of known.values()) {
-    if (timer.kind !== "interval") continue;
-    const name = timer.delay === 15_000 && chunks.devicesWaiting?.includes(timer.chunk) ? "devices-waiting"
-      : timer.delay === 60_000 && chunks.accessLeft?.includes(timer.chunk) ? "access-left" : undefined;
-    if (name && !allowed.has(name)) {
-      allowed.set(name, timer.id);
-      expected.add(timer.id);
-    }
-  }
-  const armed = [...pending.values()].filter(({ id }) => !expected.has(id)).map(({ kind, delay, due, chunk }) =>
+  const armed = [...pending.values()].map(({ kind, delay, due, chunk }) =>
     ({ kind, delay, dueInMs: Math.round(due - after.now), chunk }));
-  const fires = fired.reduce((total, { timer, count }) => total + (expected.has(timer.id) ? 0 : count), 0);
+  const fires = after.fires.reduce((total, { timer, count }) => {
+    const previous = previousFires.get(timer.id) ?? 0;
+    return total + Math.max(0, count - previous);
+  }, 0);
   const callbacks = Object.fromEntries(Object.entries(after.callbacks).map(([key, value]) =>
     [key, value - before.callbacks[key as keyof HiddenWork["callbacks"]]])) as HiddenWork["callbacks"];
-  return {
-    violations: { armed, fires, ...callbacks },
-    expectedInbox: [...allowed].map(([source, id]) => ({
-      source,
-      delay: known.get(id)!.delay,
-      firstDueInMs: Math.round((before.timers.find((timer) => timer.id === id)?.due ?? known.get(id)!.due) - before.now),
-      fires: fired.find(({ timer }) => timer.id === id)?.count ?? 0,
-    })),
-  };
+  return { armed, fires, ...callbacks };
 }

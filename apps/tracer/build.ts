@@ -63,6 +63,10 @@ await Promise.all([
   cp("style.css", `${dist}/style.css`),
   cp("auth.css", `${dist}/auth.css`),
   cp("canvas.css", `${dist}/canvas.css`),
+  cp("shell.css", `${dist}/shell.css`),
+  cp("shell-tokens.css", `${dist}/shell-tokens.css`),
+  cp("shell-workspaces.css", `${dist}/shell-workspaces.css`),
+  cp("../../packages/ui/shell.css", `${dist}/ui-shell.css`),
   cp("clusters.css", `${dist}/clusters.css`),
   cp("mesh.css", `${dist}/mesh.css`),
   cp("sessions.css", `${dist}/sessions.css`),
@@ -73,8 +77,6 @@ await Promise.all([
   cp("docs-reader.css", `${dist}/docs-reader.css`),
   // The person's card (D283) loads its own styles when it is first wanted, so they are not part of the first screen (D188).
   cp("account.css", `${dist}/account.css`),
-  // The mockups' dev-only data toggle: in the preview build only.
-  ...(clustersPreview ? [cp("data-toggle.css", `${dist}/data-toggle.css`)] : []),
   cp("../../packages/ui/styles.css", `${dist}/ui.css`),
   cp("fonts", `${dist}/fonts`, { recursive: true, filter: (source) => !source.endsWith(".sh") && !source.endsWith(".py") }),
   cp("licenses", `${dist}/licenses`, { recursive: true }),
@@ -101,19 +103,16 @@ const entryName = names.get("main.js")!;
 // The bundler's lists name the entry `main.js`; follow the rename so the chunk classes and the preload hints are about real files.
 /** The bundler's outputs with the entry under its hashed name. */
 const outputs = Object.fromEntries(Object.entries((build as unknown as { metafile: { outputs: Record<string, MetaOutput> } }).metafile.outputs).map(([path, out]) => [path.replace(/^\.\/main\.js$/, `./${entryName}`).replace(/^main\.js$/, entryName), out]));
-/** When fast asks, identify only the two Inbox chunks in an external test receipt for J1791 (#765). */
-const hiddenWorkMap = process.env.TRACER_HIDDEN_WORK_MAP;
-if (hiddenWorkMap) {
-  const chunksFor = (source: string): string[] => Object.entries(outputs)
-    .filter(([, output]) => Object.keys(output.inputs ?? {}).some((path) => path.endsWith(source)))
-    .map(([path]) => path.split("/").at(-1)!);
-  await Bun.write(hiddenWorkMap, JSON.stringify({
-    devicesWaiting: chunksFor("/canvas/devices-waiting.on-demand.ts"),
-    accessLeft: chunksFor("/canvas/access-left.on-demand.ts"),
-  }));
-}
 /** The first screen and deferred assets, grouped for the transfer budget (D188). */
 const classes = classifyChunks(outputs);
+// Splitting the Paper texture can leave an empty Bun chunk with no importers.
+// Drop only unreachable empty files. The transfer gate still rejects any unclassified code.
+/** All runtime chunks known to the transfer gate. */
+const classified = new Set([...classes.critical, ...classes.deferred, ...classes.onDemand]);
+for (const output of build.outputs) {
+  const name = output.path.split("/").at(-1)!;
+  if (output.size === 0 && /^chunk-[0-9a-z]{8}\.js$/.test(name) && !classified.has(name)) await rm(output.path);
+}
 // The generated binding is loaded by name from the worker after its first request.
 classes.onDemand.push(SEARCH_LOADER_PATH);
 await Bun.write(`${dist}/chunks.json`, JSON.stringify(classes, null, 1));

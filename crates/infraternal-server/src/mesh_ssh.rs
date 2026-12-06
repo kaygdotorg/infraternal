@@ -140,6 +140,9 @@ pub(crate) struct MeshSshPlugin {
     ca: Option<Arc<dyn CaKeySource>>,
     store: infraternal_plugin_mesh::store::Store,
     changes: watch::Sender<u64>,
+    /// Told that rules or people changed, so sessions admitted on nodes are
+    /// checked against the rules as they are now (#580).
+    ends: Option<Arc<crate::node_sign_in::NodeEnds>>,
 }
 
 /// Server time in Unix seconds.
@@ -182,13 +185,25 @@ impl MeshSshPlugin {
             ca,
             store,
             changes: watch::Sender::new(0),
+            ends: None,
         }
     }
 
+    /// Tell `ends` whenever rules or people change.
+    pub(crate) fn with_ends(mut self, ends: Arc<crate::node_sign_in::NodeEnds>) -> Self {
+        self.ends = Some(ends);
+        self
+    }
+
     /// Every node pushes again: rules, people, certificates or hosts changed.
+    /// The engine that ends direct sessions is woken too: removing access cuts
+    /// open use at once (D242), and it reads the rules itself.
     fn changed(&self) {
         self.changes
             .send_modify(|version| *version = version.wrapping_add(1));
+        if let Some(ends) = &self.ends {
+            ends.rules_changed();
+        }
     }
 
     /// Whether the owner turned mesh SSH on for this node.
@@ -699,6 +714,14 @@ impl MeshSshPlugin {
             .map_err(|_| REFUSED)?
         {
             return Err(CONFIRM_AGAIN);
+        }
+        // The revision rises in the transaction that changes the rules, so a pass
+        // that cuts the sessions they no longer allow is owed even if the process
+        // stops right after the commit.
+        if action != "mesh-ssh.login-rules" {
+            crate::node_sign_in::bump_rules(&mut tx)
+                .await
+                .map_err(|_| REFUSED)?;
         }
         tx.commit().await.map_err(|_| REFUSED)?;
         if action != "mesh-ssh.login-rules" {

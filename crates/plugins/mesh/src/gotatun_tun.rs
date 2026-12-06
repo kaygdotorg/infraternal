@@ -160,7 +160,7 @@ impl LinuxTun {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let link = crate::wireguard::Device::active_link()?.ok_or(io::ErrorKind::NotConnected)?;
-        if link.engine != crate::gotatun_node::EngineKind::GotaTun || link.owner != Some(owner) {
+        if link.owner != Some(owner) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(link.ifindex)
@@ -1913,7 +1913,7 @@ mod tests {
                     plaintext.resize(if full { mtu } else { length + 15 }, 0);
 
                     let Some(WgKind::Data(encrypted)) =
-                        sender.handle_outgoing_packet(segment, Some(&mut watcher))
+                        sender.handle_outgoing_packet(segment, || watcher.get())
                     else {
                         panic!("expected an encrypted data packet");
                     };

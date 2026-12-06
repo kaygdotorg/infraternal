@@ -131,7 +131,7 @@ fn check(backend: Backend) {
     assert_eq!(recovered.config(), Some(&new));
     let live = installed().to_string();
     assert!(!live.contains("10.254.0.1") && !live.contains("fd01::1"));
-    assert!(Device::owned().unwrap());
+    assert!(Device::owned_tun().unwrap());
     recovered.down().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

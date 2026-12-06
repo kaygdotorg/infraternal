@@ -41,7 +41,7 @@ struct Key {
     /// Whether this key is still active or has ended.
     state: String,
     /// Effective expiry, including the account inactivity policy.
-    expires_at: i64,
+    expires_at: Option<i64>,
     /// The fixed expiry approved when the key was created, when one exists.
     hard_expires_at: Option<i64>,
     /// The time the key ended, present only for an ended key.
@@ -53,18 +53,35 @@ struct Key {
     /// Why the key ended, present only for an ended key.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// Join settings and the latest projected keeper receipt, when this key allows joins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    join: Option<JoinSummary>,
+}
+
+/// Public activity derived from ordered roster admissions.
+#[derive(Serialize)]
+struct JoinSummary {
+    /// Immutable choices approved when the key was created.
+    settings: Value,
+    /// Use number from the most recent committed receipt.
+    uses: i64,
+    /// Last admitted machine's inventory label.
+    last_machine: Option<String>,
 }
 
 /// A target lookup distinguishes a live row from a retained ended record.
-struct KeyTarget {
+pub(super) struct KeyTarget {
     /// Public key ID used by the caller.
-    id: String,
+    pub(super) id: String,
     /// User-visible key name.
-    name: String,
+    pub(super) name: String,
     /// True only while the key is usable under the current policy.
     active: bool,
     /// True when the key already ended, including a legacy dead row.
-    dead: bool,
+    pub(super) dead: bool,
+    /// The signed setup policy that requires the join-key revoke path. Join keys
+    /// are never archived: their policy, receipts and hosts reference the row.
+    pub(super) join_policy: Option<Vec<u8>>,
     /// True when the metadata has already moved to the secret-free history table.
     ended: bool,
     /// The recorded end time for retained history rows.
@@ -92,9 +109,10 @@ fn is_review_token(value: &str) -> bool {
 /// Caller-supplied values are bound outside the statement.
 macro_rules! effective_deadline {
     () => {
-        "MIN(k.expires_at,k.renewed_at+s.api_key_lifetime_days*86400,COALESCE(k.hard_expires_at,9223372036854775807))"
+        "MIN(k.expires_at,CASE k.inactivity_seconds WHEN 0 THEN 9223372036854775807 ELSE k.renewed_at+COALESCE(k.inactivity_seconds,s.api_key_lifetime_days*86400) END,COALESCE(k.hard_expires_at,9223372036854775807))"
     };
 }
+pub(super) use effective_deadline;
 
 impl KeyActor {
     /// Verify the exact capability and person in the current SQLite snapshot.
@@ -194,7 +212,7 @@ async fn persist_key_floor(tx: &mut Transaction<'_, Sqlite>, deadline: i64) -> R
 
 /// The key primary index finds at most one row. Resolve ownership before returning metadata
 /// or admitting any value as an audit target.
-async fn lookup_target(
+pub(super) async fn lookup_target(
     tx: &mut Transaction<'_, Sqlite>,
     person: &str,
     id: &str,
@@ -203,7 +221,8 @@ async fn lookup_target(
     let row = sqlx::query(concat!(
         "SELECT k.id,k.device,k.dead,k.expires_at,",
         effective_deadline!(),
-        " AS deadline FROM api_keys k CROSS JOIN server_settings s
+        " AS deadline,p.policy_id FROM api_keys k CROSS JOIN server_settings s
+         LEFT JOIN api_join_policies p ON p.key_id=k.token_hash
          WHERE s.id=1 AND k.id=? AND k.user_id=?",
     ))
     .bind(id)
@@ -219,6 +238,7 @@ async fn lookup_target(
             name: row.get("device"),
             active,
             dead,
+            join_policy: row.get("policy_id"),
             ended: false,
             ended_at: (!active).then_some(if dead {
                 row.get("expires_at")
@@ -248,6 +268,7 @@ async fn lookup_target(
         ended: true,
         ended_at: Some(row.get("ended_at")),
         reason: Some(row.get("reason")),
+        join_policy: None,
     }))
 }
 
@@ -284,6 +305,7 @@ pub(super) async fn archive_terminal_keys(
          FROM api_keys k CROSS JOIN server_settings s
          LEFT JOIN key_revocations r ON r.resource=k.token_hash
          WHERE s.id=1 AND k.user_id=?
+           AND NOT EXISTS(SELECT 1 FROM api_join_policies jp WHERE jp.key_id=k.token_hash)
            AND (k.dead=1 OR ",
         effective_deadline!(),
         "<=?)
@@ -300,7 +322,9 @@ pub(super) async fn archive_terminal_keys(
     .await?;
     sqlx::query(
         "DELETE FROM api_keys
-         WHERE user_id=? AND (dead=1 OR EXISTS(
+         WHERE user_id=?
+           AND NOT EXISTS(SELECT 1 FROM api_join_policies jp WHERE jp.key_id=api_keys.token_hash)
+           AND (dead=1 OR EXISTS(
              SELECT 1 FROM server_settings s WHERE s.id=1 AND
                MIN(api_keys.expires_at,
                    api_keys.renewed_at+s.api_key_lifetime_days*86400,
@@ -321,31 +345,35 @@ async fn inventory_page(
     after: i64,
     now: i64,
 ) -> Result<Value> {
-    let mut rows = sqlx::query(
+    let mut rows = sqlx::query(concat!(
         "SELECT inventory_order AS cursor,id,name,device,scopes,expires_at,
-                hard_expires_at,state,ended_at,ended_by,reason
+                hard_expires_at,state,ended_at,ended_by,reason,settings,uses,last_machine
          FROM (
-             SELECT k.inventory_order,k.id,k.device AS name,k.device,k.scopes,
-                    MIN(k.expires_at,
-                        k.renewed_at+s.api_key_lifetime_days*86400,
-                        COALESCE(k.hard_expires_at,9223372036854775807)) AS expires_at,
+             SELECT k.inventory_order,k.id,k.device AS name,k.device,k.scopes,",
+        effective_deadline!(),
+        " AS expires_at,
                     k.hard_expires_at,'active' AS state,
-                    NULL AS ended_at,NULL AS ended_by,NULL AS reason
+                    NULL AS ended_at,NULL AS ended_by,NULL AS reason,
+                    p.settings,COALESCE(h.use_number,0) AS uses,h.hostname AS last_machine
              FROM api_keys k INDEXED BY api_keys_user_inventory
+             LEFT JOIN api_join_policies p ON p.key_id=k.token_hash
+             LEFT JOIN api_join_hosts h ON h.policy_id=p.policy_id AND h.use_number=(
+                SELECT MAX(used.use_number) FROM api_join_hosts used WHERE used.policy_id=p.policy_id
+             )
              CROSS JOIN server_settings s
-             WHERE s.id=1 AND k.user_id=? AND k.dead=0
-               AND MIN(k.expires_at,
-                       k.renewed_at+s.api_key_lifetime_days*86400,
-                       COALESCE(k.hard_expires_at,9223372036854775807))>?
+             WHERE s.id=1 AND k.user_id=? AND k.dead=0 AND ",
+        effective_deadline!(),
+        ">?
              UNION ALL
              SELECT e.inventory_order,e.id,e.name,e.name,e.scopes,e.expires_at,
-                    e.hard_expires_at,'ended' AS state,e.ended_at,e.ended_by,e.reason
+                    e.hard_expires_at,'ended' AS state,e.ended_at,e.ended_by,e.reason,
+                    NULL AS settings,0 AS uses,NULL AS last_machine
              FROM api_key_ended e WHERE e.user_id=?
          )
          WHERE inventory_order>?
          ORDER BY inventory_order
          LIMIT ?",
-    )
+    ))
     .bind(person)
     .bind(now)
     .bind(person)
@@ -360,17 +388,29 @@ async fn inventory_page(
         .into_iter()
         .map(|row| {
             let name: String = row.get("name");
+            let settings: Option<String> = row.get("settings");
+            let join = settings
+                .map(|settings| -> Result<JoinSummary> {
+                    Ok(JoinSummary {
+                        settings: serde_json::from_str(&settings)?,
+                        uses: row.get("uses"),
+                        last_machine: row.get("last_machine"),
+                    })
+                })
+                .transpose()?;
+            let deadline: i64 = row.get("expires_at");
             Ok(Key {
                 id: row.get("id"),
                 device: row.get("device"),
                 name,
                 scopes: serde_json::from_str(row.get("scopes"))?,
                 state: row.get("state"),
-                expires_at: row.get("expires_at"),
+                expires_at: (deadline != i64::MAX).then_some(deadline),
                 hard_expires_at: row.get("hard_expires_at"),
                 ended_at: row.get("ended_at"),
                 ended_by: row.get("ended_by"),
                 reason: row.get("reason"),
+                join,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -394,6 +434,10 @@ impl Auth {
         now: i64,
     ) -> Result<Value> {
         let session = self.session(token, now).await?;
+        #[cfg(feature = "remote")]
+        if session.owner {
+            self.replay_setup_claims().await?;
+        }
         self.keys_list(
             &KeyActor::Session(hash(token)),
             &session.user_id,
@@ -471,7 +515,9 @@ impl Auth {
         let has_terminal_keys: bool = sqlx::query_scalar(concat!(
             "SELECT EXISTS(
                  SELECT 1 FROM api_keys k CROSS JOIN server_settings s
-                 WHERE s.id=1 AND k.user_id=? AND (k.dead=1 OR ",
+                 WHERE s.id=1 AND k.user_id=?
+                   AND NOT EXISTS(SELECT 1 FROM api_join_policies jp WHERE jp.key_id=k.token_hash)
+                   AND (k.dead=1 OR ",
             effective_deadline!(),
             "<=?))",
         ))
@@ -541,14 +587,22 @@ impl Auth {
         let key = lookup_target(&mut tx, person, id, clock.deadline).await?;
         tx.commit().await?;
         Ok(key.map(|key| {
-            json!({
+            let mut review = json!({
                 "id": key.id, "name": key.name, "device": key.name, "active": key.active,
                 "revocable": key.active,
                 "state": if key.dead || key.ended { "ended" } else if key.active { "active" } else { "expired" },
                 "ended_at": key.ended_at, "reason": key.reason, "dry_run": true,
                 "label": format!("Revoke {}", key.name),
                 "effect": "Apps using this key lose access.",
-            })
+            });
+            if let Some(policy) = key
+                .join_policy
+                .and_then(|id| uuid::Uuid::from_slice(&id).ok())
+            {
+                review["join_policy_id"] = json!(policy);
+                review["tap_required"] = json!(true);
+            }
+            review
         }))
     }
 
@@ -575,6 +629,9 @@ impl Auth {
             let Some(key) = lookup_target(&mut tx, &person, &id, clock.deadline).await? else {
                 return Ok(None);
             };
+            if key.join_policy.is_some() {
+                return Err(Error::FreshRequired);
+            }
             let revoked = key.active;
             let occurred_at = if revoked {
                 let revoked_at: i64 = sqlx::query_scalar("SELECT MAX(?,unixepoch())")
@@ -687,7 +744,11 @@ impl Auth {
     /// transaction commits first and never holds the delete. The first batch runs inline,
     /// which finishes the usual hourly amount; a larger backlog continues in a task that ends
     /// with the backlog.
-    async fn finish_key_audit(&self, tx: Transaction<'_, Sqlite>, now: i64) -> Result<()> {
+    pub(super) async fn finish_key_audit(
+        &self,
+        tx: Transaction<'_, Sqlite>,
+        now: i64,
+    ) -> Result<()> {
         let due = self.key_audit_due(now);
         tx.commit().await?;
         // Retention is best effort: the caller's change is committed, so a prune error must
@@ -788,6 +849,30 @@ impl Auth {
         }
         Ok(true)
     }
+}
+
+/// Mark the owned key dead and add its Activity receipt inside the caller's writer transaction.
+pub(super) async fn tombstone(
+    tx: &mut Transaction<'_, Sqlite>,
+    actor: &KeyActor,
+    person: &str,
+    key: &KeyTarget,
+    now: i64,
+) -> Result<i64> {
+    if key.dead {
+        return Ok(now);
+    }
+    // The dead row keeps the retry receipt for 90 days from the first revoke.
+    let revoked_at: i64 = sqlx::query_scalar(
+        "UPDATE api_keys SET dead=1,expires_at=MAX(?,unixepoch()) WHERE token_hash=? AND user_id=? RETURNING expires_at",
+    )
+    .bind(now)
+    .bind(&key.id)
+    .bind(person)
+    .fetch_one(&mut **tx)
+    .await?;
+    audit_revocation(tx, actor, person, &key.id, revoked_at).await?;
+    Ok(revoked_at)
 }
 
 /// Clears the prune's `running` flag when dropped, so a cancelled request cannot stop pruning.

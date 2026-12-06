@@ -1129,10 +1129,50 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     ] {
         expected.push(("index".into(), index.into()));
     }
+    // The node authorization record of the direct session path (#580).
+    for table in [
+        "node_authorizations",
+        "node_ends",
+        "node_generations",
+        "node_rule_state",
+        "node_shells",
+    ] {
+        expected.push(("table".into(), table.into()));
+    }
+    for index in [
+        "node_authorizations_hash",
+        "node_authorizations_person_host",
+        "node_ends_due",
+    ] {
+        expected.push(("index".into(), index.into()));
+    }
     // The credential proxy adds these objects after the host-mode migration.
     expected.push(("table".into(), "credential_proxy_grants".into()));
     expected.push(("table".into(), "credential_proxy_nodes".into()));
     expected.push(("index".into(), "credential_proxy_grants_program".into()));
+    // The setup-key migration adds the display tables and their retention indexes.
+    for table in [
+        "api_join_claim_replay",
+        "api_join_hosts",
+        "api_join_inbox",
+        "api_join_inbox_networks",
+        "api_join_networks",
+        "api_join_policies",
+        "api_join_policy_tags",
+        "api_join_receipts",
+        "api_join_removals",
+        "mesh_roster_tags",
+    ] {
+        expected.push(("table".into(), table.into()));
+    }
+    for index in [
+        "api_join_inbox_prune",
+        "api_join_networks_prune",
+        "api_join_receipts_prune",
+        "api_join_removals_unread",
+    ] {
+        expected.push(("index".into(), index.into()));
+    }
     // API-key history keeps public IDs and display facts after verifiers are removed (#580).
     expected.push(("table".into(), "api_key_inventory_sequence".into()));
     expected.push(("table".into(), "api_key_ended".into()));

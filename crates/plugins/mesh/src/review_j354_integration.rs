@@ -22,16 +22,14 @@ fn review_j354_networkmanager_dns_reload_is_dns_only() {
 /// Mesh queries use the high-port listener while `NetworkManager` keeps host search and upstreams.
 #[test]
 fn review_j254_dnsmasq_config_contains_only_mesh_suffix_routes() {
-    let config = render_networkmanager_dnsmasq_config(
-        Ipv4Addr::new(10, 254, 0, 2),
-        &["internal".to_owned(), "mesh.kayg.org".to_owned()],
-    )
-    .expect("valid mesh suffixes");
+    let config =
+        render_networkmanager_dnsmasq_config(&["internal".to_owned(), "mesh.kayg.org".to_owned()])
+            .expect("valid mesh suffixes");
 
     assert_eq!(
         config,
         format!(
-            "{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/internal/10.254.0.2#1053\nserver=/mesh.kayg.org/10.254.0.2#1053\n"
+            "{NETWORKMANAGER_MESH_DNS_MARKER}\nserver=/internal/127.0.0.1#1053\nserver=/mesh.kayg.org/127.0.0.1#1053\ntxt-record=infraternal-route.localhost,internal,mesh.kayg.org\n"
         )
     );
     assert!(!config.contains("no-resolv"));

@@ -1,7 +1,8 @@
-//! Node lifecycle, retirement, rotation and kernel snapshot tests.
+//! Node lifecycle, retirement, rotation and chunked snapshot tests.
 
 #![allow(clippy::expect_used)]
 use super::*;
+
 /// The default `GotaTun` node treats its kernel-only guard as optional and reports its state.
 #[test]
 fn default_gotatun_node_treats_kernel_guard_as_optional() {
@@ -9,13 +10,6 @@ fn default_gotatun_node_treats_kernel_guard_as_optional() {
         Node::default().firewall.kernel_guard_status().is_some(),
         "GotaTun must expose the optional kernel guard state"
     );
-}
-
-/// Choosing kernel `WireGuard` keeps D346's required nft frontend selected.
-#[test]
-fn kernel_wireguard_node_selects_required_nft_frontend() {
-    let node = Node::default().with_engine(EngineKind::Kernel);
-    assert_eq!(node.firewall.backend(), Some(crate::firewall::Backend::Nft));
 }
 
 /// Retirement removes the private key and its standalone Publish marker.
@@ -51,7 +45,7 @@ fn j356_retirement_after_rotation_leaves_no_private_key() {
     let (store, _) = crate::node_state::Store::open(&directory.0).expect("store");
     let (candidate_key, candidate_public) = Key::generate().expect("candidate");
     let candidate: [u8; 32] = candidate_key.private_bytes().try_into().expect("32 bytes");
-    store.record_engine(EngineKind::GotaTun).expect("engine");
+    store.record_engine().expect("engine");
     store
         .record_interface(&candidate_public)
         .expect("interface");
@@ -103,11 +97,11 @@ fn j356_retirement_after_rotation_leaves_no_private_key() {
     assert!(resurrected.is_none(), "recovery recreated a retired key");
 }
 
-/// Both Linux engines require a live identity and owned link before rotation can start.
+/// The node requires a live identity and owned link before rotation can start.
 #[test]
-fn inactive_engines_refuse_rotation_without_reading_or_mutating_state() {
+fn inactive_node_refuses_rotation_without_reading_or_mutating_state() {
     let operation = "00000000-0000-4000-8000-000000000005";
-    let mut gotatun = Node::default().with_engine(EngineKind::GotaTun);
+    let mut gotatun = Node::default();
     for result in [
         gotatun.prepare_rotation(operation, 1).map(|_| ()),
         gotatun.commit_rotation(operation, 1).map(|_| ()),
@@ -118,14 +112,6 @@ fn inactive_engines_refuse_rotation_without_reading_or_mutating_state() {
             io::ErrorKind::NotConnected
         );
     }
-    let mut kernel = Node::default().with_engine(EngineKind::Kernel);
-    assert_eq!(
-        kernel
-            .prepare_rotation(operation, 1)
-            .expect_err("inactive kernel refuses")
-            .kind(),
-        io::ErrorKind::NotConnected
-    );
 }
 
 /// A committed D166 key must be accepted as the binding of the next config delta.
@@ -244,12 +230,12 @@ fn server_identity_cannot_change_inside_a_staged_snapshot() {
 fn explicit_up_recovers_disabled_intent_before_reusing_identity() {
     let mut node = Node::default();
     node.up().expect("start");
-    // Down publishes disabled intent before kernel cleanup. Model an
+    // Down publishes disabled intent before link cleanup. Model an
     // interrupted cleanup at that exact boundary with a still-live identity.
     node.enabled = false;
     node.up().expect("explicit restart");
     assert!(node.enabled());
-    assert!(Device::owned().expect("owned interface"));
+    assert!(Device::owned_tun().expect("owned interface"));
     node.down().expect("cleanup");
 }
 /// Down clears the node state when another process already removed the interface.
@@ -263,10 +249,10 @@ fn externally_removed_interface_does_not_block_down() {
     assert!(!node.active());
     assert!(!node.enabled());
 }
-/// A 1000-peer snapshot applied in chunks is accepted all at once, with every peer in the kernel.
+/// A 1000-peer snapshot applied in chunks is accepted all at once, with every peer in the engine.
 #[test]
 #[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN; use release for timing."]
-fn chunked_snapshot_is_atomic_and_applies_1000_kernel_peers() {
+fn chunked_snapshot_is_atomic_and_applies_1000_peers() {
     use crate::{
         dataplane::{DefaultPolicy, Peer, PeerPolicy},
         policy::{
@@ -274,7 +260,7 @@ fn chunked_snapshot_is_atomic_and_applies_1000_kernel_peers() {
             rules::TrafficPolicy,
         },
     };
-    let mut node = Node::default().with_engine(EngineKind::Kernel);
+    let mut node = Node::default();
     node.up().expect("start");
     let addresses = |id: u32| Addresses {
         ipv4: std::net::Ipv4Addr::from(0x0afe_0000 + id),
@@ -328,7 +314,7 @@ fn chunked_snapshot_is_atomic_and_applies_1000_kernel_peers() {
     node.chunk(chunks[0].clone()).expect("first staged");
     assert!(node.chunk(chunks[count - 1].clone()).is_err());
     assert!(node.config().is_none());
-    assert_eq!(Device::counters().expect("empty kernel").len(), 0);
+    assert_eq!(node.counters().expect("empty engine").len(), 0);
     let started = std::time::Instant::now();
     for chunk in chunks {
         let last = chunk.last;
@@ -338,7 +324,7 @@ fn chunked_snapshot_is_atomic_and_applies_1000_kernel_peers() {
         }
     }
     let initial = started.elapsed().as_micros();
-    assert_eq!(Device::counters().expect("kernel peers").len(), 1000);
+    assert_eq!(node.counters().expect("engine peers").len(), 1000);
     let mut next = config.clone();
     next.version += 1;
     next.peers
@@ -360,5 +346,5 @@ fn chunked_snapshot_is_atomic_and_applies_1000_kernel_peers() {
     );
     assert_eq!(node.config().expect("applied").version, 2);
     node.down().expect("off");
-    assert!(!Device::owned().expect("absent owned interface"));
+    assert!(!Device::owned_tun().expect("absent owned interface"));
 }

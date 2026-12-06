@@ -491,3 +491,74 @@ async fn api_key_expiry_is_resampled_after_database_wait() {
     );
     assert_eq!(ended_expiry(&f.auth, &id).await, deadline);
 }
+
+/// D383: a permanent inactivity setting does not extend a hard deadline.
+#[tokio::test]
+async fn a_key_with_inactivity_disabled_obeys_its_hard_end() {
+    let f = fixture().await;
+    let token = key(&f).await;
+    let hard_end = NOW + 60 * 86_400;
+    sqlx::query("UPDATE api_keys SET inactivity_seconds=0,expires_at=?,hard_expires_at=? WHERE token_hash=?")
+        .bind(hard_end)
+        .bind(hard_end)
+        .bind(hash(&token))
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+
+    f.auth.set_test_http_time(hard_end - 1);
+    assert!(f.auth.api_authorize(&token, "hosts:read").await.is_ok());
+    assert_eq!(expiry(&f.auth, &token).await, hard_end);
+
+    f.auth.set_test_http_time(hard_end);
+    assert!(matches!(
+        f.auth.api_authorize(&token, "hosts:read").await,
+        Err(Error::Denied)
+    ));
+}
+
+/// An explicit short idle limit can renew before the device-key write interval.
+#[tokio::test]
+async fn an_explicit_idle_limit_slides_only_on_allowed_use() {
+    let f = fixture().await;
+    let token = key(&f).await;
+    sqlx::query("UPDATE api_keys SET inactivity_seconds=10,expires_at=? WHERE token_hash=?")
+        .bind(NOW + 10)
+        .bind(hash(&token))
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+
+    f.auth.set_test_http_time(NOW + 9);
+    assert!(f.auth.api_authorize(&token, "hosts:read").await.is_ok());
+    assert_eq!(expiry(&f.auth, &token).await, NOW + 19);
+
+    f.auth.set_test_http_time(NOW + 18);
+    assert!(f.auth.api_authorize(&token, "hosts:write").await.is_err());
+    assert_eq!(expiry(&f.auth, &token).await, NOW + 19);
+
+    f.auth.set_test_http_time(NOW + 19);
+    assert!(matches!(
+        f.auth.api_authorize(&token, "hosts:read").await,
+        Err(Error::Denied)
+    ));
+}
+
+/// A key with both dates set to forever remains usable beyond the server's idle setting.
+#[tokio::test]
+async fn both_expiry_clocks_can_be_disabled() {
+    let f = fixture().await;
+    let token = key(&f).await;
+    sqlx::query("UPDATE api_keys SET inactivity_seconds=0,expires_at=? WHERE token_hash=?")
+        .bind(i64::MAX)
+        .bind(hash(&token))
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    f.auth.set_test_http_time(NOW + 400 * 86_400);
+    assert_eq!(
+        f.auth.api_authorize(&token, "hosts:read").await.unwrap(),
+        f.user
+    );
+    assert_eq!(expiry(&f.auth, &token).await, i64::MAX);
+}

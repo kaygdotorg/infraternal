@@ -7,7 +7,7 @@
  * one that is offline because the lock is on needs one passkey tap, so its row and the empty console say exactly that and carry
  * the way to do it. A host must never vanish from a list because it cannot be reached: it stays, with this note.
  */
-import type { Ctx } from "./context";
+import type { Adapters } from "./context";
 import type { HostEntry } from "./sessions/adapter";
 
 /** The words of a locked host's note: what is wrong, then what to do. */
@@ -22,7 +22,7 @@ export type HostNote = "locked" | "offline" | undefined;
  * The note for one admitted host. The embedded host has no `online` flag (it is the server itself) and never has one.
  * A viewer who cannot unlock (not an administrator) sees plain `offline`, because the lock is not theirs to open.
  */
-export function hostNote(cx: Pick<Ctx, "adapters">, host: HostEntry): HostNote {
+export function hostNote(cx: { adapters: Pick<Adapters, "authority"> }, host: HostEntry): HostNote {
   if (host.online !== false) return undefined;
   const authority = cx.adapters.authority;
   return authority?.state() === "locked" && authority.canUnlock() ? "locked" : "offline";

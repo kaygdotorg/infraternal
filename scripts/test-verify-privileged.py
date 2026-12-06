@@ -112,7 +112,7 @@ class PrivilegedAreas(unittest.TestCase):
             ('crates/plugins/ssh/src/install/setup_scripts.rs', {'install'}),
             ('crates/plugins/remote/src/uninstall.rs', {'install'}),
             ('crates/plugins/proxy/src/cgroup.rs', {'proxy'}),
-            ('crates/plugins/mesh/tests/kernel.rs', {'mesh'}),
+            ('crates/plugins/mesh/tests/gotatun_restore.rs', {'mesh'}),
             ('crates/infraternal-mesh/src/lib.rs', {'mesh'}),
             ('crates/infraternal-server/src/mesh_api_tests/identity.rs', {'mesh'}),
             ('crates/infraternal/src/main.rs', {'install'}),
@@ -277,10 +277,10 @@ class IgnoredSelection(unittest.TestCase):
         self.assertIsNone(p.target_of('fuzz/fuzz_targets/x.rs', 'lib'))
 
     def test_real_tree_finds_mesh_namespace_tests(self):
-        """The real mesh package yields its kernel and namespace tests, so the scan is not dead."""
+        """The real mesh package yields its `GotaTun` and namespace tests, so the scan is not dead."""
         root = Path(__file__).resolve().parents[1]
         found = p.privileged_ignored(root, 'infraternal-plugin-mesh', 'crates/plugins/mesh')
-        for target in ('test:kernel', 'test:proxy_ingress_namespace', 'test:review_retire_ownership'):
+        for target in ('test:gotatun_restore', 'test:proxy_ingress_namespace', 'test:review_retire_ownership'):
             self.assertIn(target, found)
 
     def test_review_wrappers_keep_their_required_mounts(self):
@@ -312,7 +312,7 @@ class IgnoredSelection(unittest.TestCase):
         self.assertEqual(p.resolved_guard_failures(before, before), [])
 
     def test_mesh_dns_is_default_and_explicit_in_the_privileged_matrix(self):
-        """Shipping enables mesh DNS; the namespace matrix enables it only for the DNS target."""
+        """Shipping and DNS-specific namespace tests enable DNS explicitly."""
         shared = dict((name, f) for name, _, f in p.PACKAGES['mesh'])['infraternal-plugin-mesh']
         manifest = tomllib.loads(Path(__file__).resolve().parents[1].joinpath(
             'crates/plugins/mesh/Cargo.toml').read_text())
@@ -320,6 +320,8 @@ class IgnoredSelection(unittest.TestCase):
         self.assertNotIn('mesh-dns-spike', manifest['features'])
         self.assertNotIn('mesh-dns', shared)
         self.assertIn('mesh-dns', p.TARGET_FEATURES[('infraternal-plugin-mesh', 'test:dns')])
+        self.assertIn('mesh-dns', p.TARGET_FEATURES[
+            ('infraternal-plugin-mesh', 'test:review_authorized_reenrollment')])
 
     def test_mesh_dns_is_forwarded_to_both_shipping_roles(self):
         """A rootless node and the coordinator both need DNS in their normal mesh build."""
@@ -591,8 +593,11 @@ class Builds(unittest.TestCase):
         provided = [provides for _, provides in result]
         self.assertIn('infraternal-plugin-mesh', provided)
         # Single-target builds come last, in name order.
-        self.assertEqual(provided[-2:], [('infraternal-plugin-mesh', 'test:dns'),
-                                         ('infraternal-plugin-mesh', 'test:ipv6_disabled')])
+        self.assertEqual(provided[-3:], [
+            ('infraternal-plugin-mesh', 'test:dns'),
+            ('infraternal-plugin-mesh', 'test:ipv6_disabled'),
+            ('infraternal-plugin-mesh', 'test:review_authorized_reenrollment'),
+        ])
         self.assertNotIn('infraternal-plugin-remote', provided)
 
     def test_examples_never_replace_the_lib_test(self):
@@ -646,9 +651,11 @@ class Builds(unittest.TestCase):
                        artifact('crates/plugins/mesh', 'example', 'kernel_node', '/w/example', test=False),
                        artifact('/elsewhere', 'lib', 'x', '/w/outside')]),
             '\n'.join([artifact('crates/plugins/mesh', 'test', 'kernel', '/m/kernel'),
+                       artifact('crates/plugins/mesh', 'test', 'review_authorized_reenrollment', '/m/reenroll'),
                        artifact('crates/plugins/proxy', 'lib', 'proxy', '/m/not-mesh')]),
             artifact('crates/plugins/mesh', 'test', 'dns', '/d/dns'),
             artifact('crates/plugins/mesh', 'test', 'ipv6_disabled', '/i/ipv6'),
+            artifact('crates/plugins/mesh', 'test', 'review_authorized_reenrollment', '/r/reenroll'),
         ])
         calls = []
 
@@ -668,6 +675,7 @@ class Builds(unittest.TestCase):
         self.assertEqual(found, {('crates/plugins/mesh', 'test:kernel'): '/m/kernel',
                                  ('crates/plugins/mesh', 'test:dns'): '/d/dns',
                                  ('crates/plugins/mesh', 'test:ipv6_disabled'): '/i/ipv6',
+                                 ('crates/plugins/mesh', 'test:review_authorized_reenrollment'): '/r/reenroll',
                                  ('crates/plugins/proxy', 'lib'): '/w/proxy'})
 
 

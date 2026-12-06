@@ -109,7 +109,7 @@ The base is 4 px. 2 px and 6 px are half steps for the inside of small controls.
 | `--gap-control` between buttons | 8 | 12 | 8 (measured standard spacing) | System | [H-a11y], [UIS-space] |
 | Inside a capsule | 0 to 2, hit areas touch | 0 | System toolbar | System toolbar | [H-point]: keep bar hit areas contiguous |
 | `--gap-heading` heading to its card | 8 | 8 | System form | System grouped list | Proposed |
-| `--gap-group` end of a group to next heading | 16 | 16 | System | System | Proposed, 2 × heading gap |
+| `--gap-group` end of a group to next group | 24 | 24 | System | System | Adopted in 3.4 (J1752): 3 × heading gap |
 | Card to its note | 6 | 6 | System | System | Today |
 | `--inset-window` window edge to content | 16 | 16 | 20 (measured standard edge) | 16 (measured list margin) | Proposed |
 | `--inset-row` card edge to row text | 12 | 16 | System | 16 (measured) | Web desktop is today's value |
@@ -125,6 +125,34 @@ Rules:
 4. The same job has the same gap on every page. A page never writes its own
    number.
 
+### 3.4 The vertical rhythm of a page (J1752, adopted)
+
+The owner saw uneven space on desktop: a page title sat 12 px above a list but 36 px above a heading; the space between
+two groups was 40 px; Themes had 38 px and a 4 px gap under its preview. Cause: three rules each added their own number
+(a group gap of 16, a heading margin of 24, a toolbar margin of 12) and they stacked. Now a page has three gaps, each one
+token in `shell-tokens.css`, and nothing else.
+
+| Token | px | Where | Why |
+| --- | --- | --- | --- |
+| `--sh-gap-lead` | 16 | Page title (or the window header, when the title is hidden) to the first block; a toolbar or filter row to the next block | One step of the 4 px scale for the first level of nesting [UIS-layout]. Before: 12, 24 or 36 |
+| `--sh-gap-heading` | 8 | A group's heading text to its card | Heading and card read as one group [H-layout] |
+| `--sh-gap-group` | 24 | The end of a group to the first pixel of the next (its heading, or its card when it has none) | Three times the heading gap; the rule says at least 2 times [UIS-layout]. Before: 40 |
+
+Rules:
+
+1. A heading owns no space above itself. The gap between groups belongs to the groups, so the first heading of a page needs
+   no rule to cancel a margin. A page-local `margin-top` on a heading is a finding.
+2. The same job has the same gap on every page and on desktop and phone. Row heights stay `--sh-row-one` (32 / 44 on
+   touch) and `--sh-row-two` (44 / 60); a menu row with a second line takes `--sh-row-two`.
+3. `check-spacing.ts` measures all three gaps on Secrets, Publish, Mesh, Containers, Themes, Layout, Access and People (lists
+   and details), desktop and phone, Ink and Paper, and fails on a drift of more than 0.5 px.
+
+Sources. Apple's Layout page asks to group related items and to keep the same space for the same job, but it publishes no
+section spacing numbers [H-layout]; the 8 / 16 / 24 values are ours, on the 4 px scale. UI Skills' better-layout gives
+"group gap at least 2 x inner gap" and 16 px as the default step per level [UIS-layout]. Carbon's 8 / 16 / 24 steps and
+Atlassian's 4 px grid agree on the scale [CAR], [ATL]. WCAG 2.2 sets no vertical gap, but 1.4.12 text spacing and 1.4.10
+reflow need layout that survives wider spacing, so no gap is a fixed-height box [W-1.4.12].
+
 ### 3.3 Map to the J1522 mockup tokens
 
 The mockup file `shell-tokens.css` waits for this page.
@@ -134,7 +162,7 @@ The mockup file `shell-tokens.css` waits for this page.
 | `--sh-mark-gap` | 6 | **8** (`--gap-icon`) |
 | `--sh-inset` | 16 | 16, keep |
 | `--sh-head-top`, `--sh-title-gap`, `--sh-content-gap` | 12 | 12, keep |
-| `--sh-group-gap` | 16 | 16, keep; add heading gap 8 |
+| `--sh-group-gap` | 16 | 24 (alias of `--sh-gap-group`, 3.4); heading gap 8; lead gap 16 |
 | `--sh-sidebar-pad` | 12 | 12, keep; see section 8 |
 | `--sh-window-gap` | 12 | 12, keep |
 | `--sh-control` | control height | keep |

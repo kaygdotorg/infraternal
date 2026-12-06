@@ -644,6 +644,8 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
         "INSERT INTO mesh_tags(name, created_at) VALUES (?, ?)",
         [("servers", T0), ("workstations", T0 + 5)],
     )
+    if "api_join_policies" in table_names(conn):
+        seed_join_key(conn)
     conn.executemany(
         "INSERT INTO mesh_tag_members(tag_name, node_id) VALUES (?, ?)",
         [("servers", 1), ("servers", 3), ("workstations", 2)],
@@ -761,7 +763,82 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
             "INSERT INTO ca_copy_retirements(user_id, generation) VALUES (?, ?)",
             ("u-alice", 1),
         )
+    if "node_authorizations" in table_names(conn):
+        # One terminal of Bob's sign-in on a node, with its ordered generation, an
+        # unacknowledged cut and the account its shell runs as (#580).
+        sign_in, session, host = b"\x01" * 16, b"\x02" * 16, b"\x03" * 16
+        conn.execute(
+            "INSERT INTO node_authorizations(sign_in, session, host, person, session_hash, account, "
+            "grant_json, created_at, generation, rule_rev, stream_until, renew_at, named_account) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (sign_in, session, host, "u-bob", "synthetic-session-digest", "deploy", "{}", T0,
+             1, 1, T0 + 7 * 86_400, T0 + 6 * 86_400, "deploy"),
+        )
+        conn.execute(
+            "INSERT INTO node_generations(session, generation) VALUES (?, ?)", (session, 1)
+        )
+        conn.execute(
+            "INSERT INTO node_shells(session, host, person, account, created_at) VALUES (?, ?, ?, ?, ?)",
+            (session, host, "u-bob", "deploy", T0),
+        )
+        conn.execute(
+            "INSERT INTO node_ends(sign_in, session, host, due_at, attempts, give_up_at, through) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (sign_in, session, host, T0 + 5, 0, T0 + 8 * 86_400, 1),
+        )
     conn.commit()
+
+
+def seed_join_key(conn: sqlite3.Connection) -> None:
+    """Seed one accepted setup use and its Inbox entry in the current schema."""
+    key_id = "apikey-owner-setup-fixture"
+    policy_id = uuid_bytes(400)
+    tag_id = uuid_bytes(401)
+    accepted_at = T0 + 123
+    batch = accepted_at // 600 * 600
+    network = "192.0.2.0/24"
+    settings = {
+        "name": "Fixture Setup Key", "read_scopes": ["hosts:read"], "max_uses": 1,
+        "expires_at": None, "inactivity_seconds": None, "mode": "system",
+        "tags": ["servers"], "owner": "creator", "offline_seconds": 600, "reach_all": False,
+    }
+    conn.execute(
+        "INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,inactivity_seconds) "
+        "VALUES (?,?,?,?,?,?,0)",
+        (key_id, "u-owner", settings["name"], json.dumps(["hosts:join", "hosts:read"]), accepted_at, 2**63 - 1),
+    )
+    conn.execute(
+        "INSERT INTO api_join_policies(key_id,policy_id,settings,created_at) VALUES (?,?,?,?)",
+        (key_id, policy_id, json.dumps(settings), T0),
+    )
+    conn.execute("INSERT INTO mesh_roster_tags(tag_id,name) VALUES (?,'servers')", (tag_id,))
+    conn.execute(
+        "INSERT INTO api_join_policy_tags(key_id,tag_id,approved_name) VALUES (?,?,'servers')",
+        (key_id, tag_id),
+    )
+    conn.execute(
+        "INSERT INTO api_join_hosts(host_id,policy_id,key_id,owner_id,shared,reach_all,offline_seconds,hostname,use_number,accepted_at) "
+        "VALUES (?,?,?,'u-owner',0,0,600,'fixture-setup-host',1,?)",
+        (uuid_bytes(402), policy_id, key_id, accepted_at),
+    )
+    conn.execute(
+        "INSERT INTO api_join_receipts(key_id,request_id,accepted_at) VALUES (?,?,?)",
+        (key_id, uuid_bytes(403), accepted_at),
+    )
+    conn.execute(
+        "INSERT INTO api_join_networks(key_id,network,first_seen,last_seen) VALUES (?,?,?,?)",
+        (key_id, network, accepted_at, accepted_at),
+    )
+    conn.execute("INSERT INTO api_join_inbox(key_id,batch,joins) VALUES (?,?,1)", (key_id, batch))
+    conn.execute(
+        "INSERT INTO api_join_inbox_networks(key_id,batch,network,new_network,joins) VALUES (?,?,?,1,1)",
+        (key_id, batch, network),
+    )
+    conn.execute(
+        "INSERT INTO api_join_removals(generation,host_id,policy_id,owner_id,hostname,offline_since,removed_at) "
+        "VALUES (3,?,?,'u-owner','fixture-setup-host',?,?)",
+        (uuid_bytes(402), policy_id, accepted_at, accepted_at + 600),
+    )
 
 
 def table_names(conn: sqlite3.Connection) -> set[str]:

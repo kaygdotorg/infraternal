@@ -15,6 +15,10 @@ use zeroize::Zeroize as _;
 #[path = "remote_mesh_timing.rs"]
 mod timing;
 
+/// Direct sessions to a node with and without the coordinator (#580).
+#[path = "remote_mesh_direct_tests.rs"]
+mod direct;
+
 const PROOF_SCRATCH: &str = "/home/kayg/.cache/codex-scratch/mesh-autoswitch/evidence";
 // The longer evidence directory would make a session socket 108 bytes. This
 // owned sibling keeps kernel sun_path below 107 bytes without changing sessions.
@@ -29,8 +33,11 @@ fn proof_scratch() -> PathBuf {
         .map_or_else(|| PathBuf::from(PROOF_SCRATCH), PathBuf::from)
 }
 
+/// Everything the node process in the second namespace needs, passed over its private pipe.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ClientBundle {
+    /// The enrolled host id, which the host certificate names.
+    host_id: Uuid,
     certificate: String,
     private_key: String,
     root: String,
@@ -59,6 +66,7 @@ async fn mesh_namespace_client() {
     let key = PKey::private_key_from_pem(bundle.private_key.as_bytes()).unwrap();
     bundle.private_key.zeroize();
     let identity = infraternal_agent::remote_client::RemoteIdentity {
+        host_id: bundle.host_id,
         identity: Identity {
             certificate: X509::from_pem(bundle.certificate.as_bytes()).unwrap(),
             key,
@@ -122,6 +130,20 @@ async fn mesh_namespace_client() {
     }
 }
 
+/// Where the node process's own log goes: the file named by `INFRATERNAL_MESH_NODE_LOG`
+/// (appended to, so a restarted node keeps the first one's lines), or nowhere.
+fn node_log() -> Stdio {
+    std::env::var_os("INFRATERNAL_MESH_NODE_LOG")
+        .and_then(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .ok()
+        })
+        .map_or_else(Stdio::null, Stdio::from)
+}
+
 fn command(program: &str, args: &[&str]) {
     let result = Command::new(program).args(args).output().unwrap();
     assert!(
@@ -168,6 +190,8 @@ impl Drop for Processes {
     }
 }
 
+/// Start the node's infraternal agent inside the namespace `namespace_pid`, hand it its
+/// bundle over a private pipe, and wait for the shell it reports.
 async fn node_process(
     namespace_pid: u32,
     bundle: &ClientBundle,
@@ -194,7 +218,7 @@ async fn node_process(
         .env("INFRATERNAL_MESH_TIMING_FD", "3")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(node_log())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -667,6 +691,43 @@ async fn peer_evidence(actor: &EmbeddedAgent) -> (usize, u64, u64) {
     }
 }
 
+/// Whether the node's `mesh.peers` page lists `key` with bytes sent and received both ways.
+///
+/// `GotaTun` keeps its peer counters inside the node process, so a test reads them through the
+/// node's own listing rather than from the kernel (owner, 2026-12-05, #260).
+async fn peer_carries_traffic(
+    actor: &EmbeddedAgent,
+    key: infraternal_plugin_mesh::policy::model::PublicKey,
+) -> bool {
+    let mut cursor = serde_json::Value::Null;
+    loop {
+        let input = serde_json::to_vec(&serde_json::json!({"cursor":cursor})).unwrap();
+        let Ok(output) = actor.call("mesh.peers".into(), input).await else {
+            return false;
+        };
+        let Ok(page) = serde_json::from_slice::<serde_json::Value>(&output) else {
+            return false;
+        };
+        let wanted = serde_json::json!(key.0);
+        let found = page["peers"].as_array().into_iter().flatten().any(|peer| {
+            peer["peer"]["key"] == wanted
+                && peer["counters"]["sent_bytes"]
+                    .as_u64()
+                    .is_some_and(|bytes| bytes > 0)
+                && peer["counters"]["received_bytes"]
+                    .as_u64()
+                    .is_some_and(|bytes| bytes > 0)
+        });
+        if found {
+            return true;
+        }
+        cursor = page["next_cursor"].clone();
+        if cursor.is_null() {
+            return false;
+        }
+    }
+}
+
 fn firewall(pid: Option<u32>, port: u16, scratch: &Path) {
     let admission = if pid.is_none() {
         format!("udp dport {port} accept; tcp dport {port} accept;")
@@ -741,6 +802,7 @@ fn firewall_listing(pid: Option<u32>, scratch: &Path) {
     .unwrap();
 }
 
+/// Moves a live terminal between mesh paths in real namespaces and checks it survives every move.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "Run as real root inside disposable network AND mount namespaces, in the local CPUWeight scope."]
 // Keep the complete path/PTY lifecycle in one fixture so every assertion observes the same open attachment.
@@ -918,6 +980,7 @@ async fn mesh_transport_real_namespaces_preserve_the_terminal() {
     firewall(Some(namespace_pid), 7443, &scratch);
     let private_pem = zeroize::Zeroizing::new(host.key.private_key_to_pem_pkcs8().unwrap());
     let mut bundle = ClientBundle {
+        host_id,
         certificate: String::from_utf8(host.certificate.to_pem().unwrap()).unwrap(),
         private_key: std::str::from_utf8(&private_pem)
             .map_err(|_| "fixture encoding refused")
@@ -986,18 +1049,16 @@ async fn mesh_transport_real_namespaces_preserve_the_terminal() {
         }
         panic!("stop: move did not finish within bounded input proof");
     });
-    // Separately observe a working bidirectional kernel path. This distinguishes
+    // Separately observe a working bidirectional mesh path. This distinguishes
     // configuration bootstrap from transport replacement; observation is 200 ms.
     let node_key = node_mesh.public_key;
+    let peers_actor = actor.clone();
     let working = tokio::spawn(async move {
         loop {
-            if infraternal_plugin_mesh::wireguard::Device::counters().is_ok_and(|peers| {
-                peers
-                    .get(&node_key)
-                    .is_some_and(|peer| peer.sent_bytes > 0 && peer.received_bytes > 0)
-            }) {
+            if peer_carries_traffic(&peers_actor, node_key).await {
                 return tokio::time::Instant::now();
             }
+            // sleep: the server's peer counters have no change notification; poll at 200 ms.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     });

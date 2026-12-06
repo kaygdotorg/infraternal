@@ -211,7 +211,6 @@ verify_integration() {
     local repo_dir="$(cd -- "${script_dir}/.." && pwd)"
     local target_dir="$VERIFY_TARGET_DIR"
     local -x CARGO_TARGET_DIR="$target_dir"
-    local -x TRACER_HIDDEN_WORK_MAP="$target_dir/hidden-work-inbox.json"
     if [[ -z "${INFRATERNAL_BIN:-}" ]]; then
         scripts/static-cargo build --locked --release --package infraternal --target x86_64-unknown-linux-musl || return 1
         export INFRATERNAL_BIN="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/infraternal"
@@ -241,7 +240,6 @@ verify_hidden_work() (
     evidence="$(mktemp -d)" || return $?
     trap 'rm -rf -- "$evidence"' EXIT
     export INFRATERNAL_EVIDENCE_DIR="$evidence"
-    export TRACER_HIDDEN_WORK_MAP="$VERIFY_TARGET_DIR/hidden-work-inbox.json"
     export TRACER_TEST_BROWSER=chromium TRACER_MEASURE_ONLY=0 TRACER_BACKGROUND_LINK_ONLY=0
     cd -- "$repo_dir/apps/tracer" &&
         bun x playwright install --only-shell chromium &&
@@ -277,12 +275,10 @@ case "$1" in
         (cd -- "$repo_root/apps/tracer" && bun test ./precompress.test.ts)
         python3 "${script_dir}/latency_proxy.py" self-test --samples 3 --forwarding-only
         CARGO_TARGET_DIR="$target_dir" rust_verify_fast "$mode"
+        CARGO_TARGET_DIR="$target_dir" ts_verify_fast
         if [[ "$mode" == final ]]; then
-            TRACER_HIDDEN_WORK_MAP="$target_dir/hidden-work-inbox.json" CARGO_TARGET_DIR="$target_dir" ts_verify_fast
             printf '\n==> Required hidden browser app work\n'
             verify_hidden_work
-        else
-            CARGO_TARGET_DIR="$target_dir" ts_verify_fast
         fi
         if [[ "$mode" == iterate ]]; then
             printf '\nITERATE gate passed. This is not the final gate: run scripts/verify fast before reporting done.\n'
@@ -303,6 +299,14 @@ case "$1" in
                 -- --ignored --nocapture --test-threads=1 2>&1 | tr -c '[:print:]\n' '.'
         }
         CARGO_TARGET_DIR="$target_dir" rust_run_gate "VT nightly corpus" vt_nightly_corpus
+        # The exhaustive node authorization model (#580): millions of states, so it
+        # runs here and not in the workspace row, which runs a bounded search of the
+        # same model. The printed state counts are the receipt.
+        node_model_exhaustive() {
+            cargo test --release --locked -p infraternal-server --features remote --lib node_sign_in::model \
+                -- --ignored --nocapture --test-threads=1 2>&1 | tr -c '[:print:]\n' '.'
+        }
+        CARGO_TARGET_DIR="$target_dir" rust_run_gate "node authorization model (exhaustive)" node_model_exhaustive
         rust_print_summary
         exit "$RUST_GATE_FAILED"
         ;;

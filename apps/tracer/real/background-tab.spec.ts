@@ -20,7 +20,7 @@ import { expect, test, type Browser, type CDPSession, type Page } from "playwrig
 import { readdirSync, readFileSync } from "node:fs";
 import { personName, startRealServer, type RealServer } from "./server";
 import { WebSocketFrameDecoder } from "../../../packages/protocol/src/codec";
-import { hiddenActivity, QUIET_HIDDEN_WORK, watchHiddenWork, type InboxTimerChunks } from "./hidden-work";
+import { hiddenActivity, QUIET_HIDDEN_WORK, watchHiddenWork } from "./hidden-work";
 
 const strict = process.env.TRACER_MEASURE_ONLY !== "1";
 const linkOnly = process.env.TRACER_BACKGROUND_LINK_ONLY === "1";
@@ -28,7 +28,7 @@ const hiddenDurations = (process.env.TRACER_BACKGROUND_HIDDEN_MS ?? "5000,30000"
 const SAMPLE_MS = 10_000;
 /** Let the visibility notice cross the relay before counting idle work. */
 const HIDDEN_SETTLE_MS = 3000;
-/** Cover a full period of the longest known Inbox interval, including scheduling slack. */
+/** Cover a full minute of activity with time for timer scheduling slack. */
 const HIDDEN_SAMPLE_MS = 70_000;
 const TICK_MS = 10; // USER_HZ is 100 on the Linux VMs.
 
@@ -179,9 +179,11 @@ async function exerciseBackgroundTab(browser: Browser, check: "idle" | "resume")
     await page.getByRole("heading", { name: "Save your recovery key" }).waitFor();
     await page.locator(".auth-check").click();
     await page.getByRole("button", { name: "Open infraternal" }).click();
-    await page.locator(".cl-viewport").waitFor();
-    const terminal = page.locator('.cl[data-view="console"] .ui-window').first();
+    await page.locator(".sh-root").waitFor();
+    const terminal = page.locator(".sh-root .ui-window:has(.terminal-host)").first();
     if (!linkOnly) {
+      // The shell opens on the Console list: the first "New terminal" row starts a shell on this server's own host.
+      await page.getByRole("option", { name: "New terminal" }).first().click();
       await expect(terminal).toHaveAttribute("data-status", "live", { timeout: 30_000 });
       await terminal.locator(".terminal-host").click({ position: { x: 40, y: 40 } });
       await terminal.locator(".terminal-host textarea").focus();
@@ -214,7 +216,7 @@ async function exerciseBackgroundTab(browser: Browser, check: "idle" | "resume")
         const shownAt = performance.now();
         document.dispatchEvent(new Event("visibilitychange"));
         const step = (): void => {
-          if (!needLive || document.querySelector('.cl[data-view="console"] .ui-window[data-status="live"]')) done(performance.now() - shownAt);
+          if (!needLive || document.querySelector('.sh-root .ui-window[data-status="live"] .terminal-host')) done(performance.now() - shownAt);
           else requestAnimationFrame(step);
         };
         requestAnimationFrame(step);
@@ -252,22 +254,14 @@ async function exerciseBackgroundTab(browser: Browser, check: "idle" | "resume")
     await page.waitForTimeout(check === "idle" ? HIDDEN_SETTLE_MS : 1000);
     const beforeWork = await hiddenWork?.();
     if (hiddenWork && beforeWork) {
-      const chunks: InboxTimerChunks = process.env.TRACER_HIDDEN_WORK_MAP
-        ? JSON.parse(readFileSync(process.env.TRACER_HIDDEN_WORK_MAP, "utf8"))
-        : {};
       const longestDue = Math.max(0, ...beforeWork.timers.map(({ due }) => due - beforeWork.now));
       if (strict && longestDue > HIDDEN_SAMPLE_MS) {
         // A disallowed timer outside our bounded window still fails by being armed.
-        expect(hiddenActivity(beforeWork, beforeWork, chunks).violations.armed).toEqual([]);
+        expect(hiddenActivity(beforeWork, beforeWork).armed).toEqual([]);
       }
       const hidden = await sample("hidden", Math.max(HIDDEN_SAMPLE_MS, Math.ceil(Math.min(longestDue, HIDDEN_SAMPLE_MS)) + 2000), page);
-      const { violations, expectedInbox } = hiddenActivity(beforeWork, await hiddenWork(), chunks);
-      if (expectedInbox.length) {
-        test.info().annotations.push({ type: "expected failure", description: "J1791 (#765): two source-attributed Inbox intervals" });
-        console.log(`XFAIL J1791 (#765) Inbox timers ${JSON.stringify(expectedInbox)}`);
-      }
       const activity = {
-        ...violations,
+        ...hiddenActivity(beforeWork, await hiddenWork()),
         nativeMicrotaskBursts: hidden.nativeMicrotaskBursts,
         relayFrames: hidden.appIn + hidden.appOut + hidden.nativePingIn + hidden.nativePongOut,
       };
@@ -381,7 +375,7 @@ for (const [variant, counter] of Object.entries(hiddenCanaries)) {
         void Promise.resolve().then(next);
       }
     }, variant);
-    const score = async () => hiddenActivity(before, await read()).violations;
+    const score = async () => hiddenActivity(before, await read());
     await expect.poll(async () => {
       const work = await score();
       if (counter === "armed") return work.armed.some(({ delay }) => delay === (variant === "slow" ? 30_000 : 1000));
@@ -392,6 +386,20 @@ for (const [variant, counter] of Object.entries(hiddenCanaries)) {
     console.log(`METRIC hidden_work_canary variant=${variant} result=rejected counter=${counter}`);
   });
 }
+
+test("hidden work probe rejects the former Inbox intervals", async ({ page }) => {
+  const read = await watchHiddenWork(page);
+  await page.goto("data:text/html,<title>Inbox interval probe</title>");
+  await setVisibility(page, true);
+  const before = await read();
+  await page.evaluate(() => {
+    window.setInterval(() => { void document.hidden; }, 15_000);
+    window.setInterval(() => { void document.hidden; }, 60_000);
+  });
+  const activity = hiddenActivity(before, await read());
+  expect(activity.armed.map(({ delay }) => delay)).toEqual([15_000, 60_000]);
+  expect(activity).not.toEqual(QUIET_HIDDEN_WORK);
+});
 
 test("hidden work probe rejects a native async continuation loop", async ({ page }) => {
   await page.goto("data:text/html,<title>hidden async work probe</title>");

@@ -1,7 +1,11 @@
-//! Drives Linux kernel `WireGuard` through checked generic and route netlink [163,165,169], #129.
+//! Drives the Linux mesh link through checked route netlink [163,165,169], #129: the
+//! `GotaTun` TUN's owner marker, addresses, MTU, peer host routes, subnet routes and the
+//! route and underlay listeners. `GotaTun` is the only mesh engine (owner, 2026-12-05, #260);
+//! kernel `WireGuard` and its generic-netlink driver are gone. [`retire_kernel_link`] keeps the
+//! one-time step that moves a node still on a kernel link to `GotaTun` at update.
 use crate::{
     mesh_mtu,
-    netlink::{self, NESTED, Socket, attribute},
+    netlink::{self, Socket, attribute},
     policy::model::{Addresses, PublicKey},
 };
 use nix::{
@@ -20,6 +24,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+/// The one-time retirement of a kernel `WireGuard` link left by an earlier version (#260).
+#[path = "wireguard_kernel_retire.rs"]
+pub(crate) mod retire_kernel_link;
 /// Kernel-side suppression of route additions sent by this node.
 #[path = "wireguard_route_filter.rs"]
 mod route_filter;
@@ -96,29 +103,21 @@ impl Key {
     }
 }
 pub use crate::dataplane::Peer;
-/// Public counters read from the kernel peer table.
+/// Public peer counters, as the engine reports them.
 pub use infraternal_mesh_node::peer_stats::Counters;
 /// Interface name is fixed: ownership never includes an operator's other interfaces.
 pub const INTERFACE: &str = "infraternal0";
-/// The unbound kernel marker that links created before D340 carry.
-const KERNEL_ALIAS: &[u8] = b"infraternal.mesh.v1\0";
-/// The kernel marker since D340: it names the creating node's public key, so even a link that has
-/// no key yet says whose it is.
-const KERNEL_OWNER_PREFIX: &[u8] = b"infraternal.mesh.v2:";
 const GOTATUN_ALIAS: &[u8] = b"infraternal.mesh.gotatun.v1\0";
 const GOTATUN_OWNER_PREFIX: &[u8] = b"infraternal.mesh.gotatun.v2:";
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// One marked mesh link observed in a single route-netlink reply.
+/// The marked `GotaTun` TUN observed in a single route-netlink reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ActiveLink {
-    pub(crate) engine: crate::gotatun_node::EngineKind,
     pub(crate) ifindex: u32,
-    /// The public key the link's marker names; `None` for the legacy unbound kernel and
-    /// `GotaTun` markers.
+    /// The public key the link's marker names; `None` for the legacy unbound marker.
     pub(crate) owner: Option<PublicKey>,
-    /// The TUN's owner uid, which alone may attach it (#260 J213 P1); `None` when unset, and
-    /// always `None` for kernel links.
+    /// The TUN's owner uid, which alone may attach it (#260 J213 P1); `None` when unset.
     pub(crate) tun_owner: Option<u32>,
     /// The TUN's group, read the same way as [`ActiveLink::tun_owner`].
     pub(crate) tun_group: Option<u32>,
@@ -158,143 +157,26 @@ fn hex_digit(value: u8) -> Option<u8> {
     }
 }
 
-/// The hook type of [`AFTER_LINK_CREATED`]: it receives the new link's temporary name.
-#[cfg(feature = "test-support")]
-pub type LinkCreatedHook = Box<dyn FnOnce(&str) + Send>;
-
-/// Test seam (#260 J213 P2, J220 P2): runs once in [`Device::create`], right after the new link
-/// exists under its temporary name and before anything else addresses it, so a namespace test
-/// can race another creator into every later step.
-#[cfg(feature = "test-support")]
-pub static AFTER_LINK_CREATED: std::sync::Mutex<Option<LinkCreatedHook>> =
-    std::sync::Mutex::new(None);
-
-/// A link name no other caller uses: `infr` and 10 hex digits from the process id, a per-process
-/// counter and the clock, under the 15-byte limit. A collision only fails one creation (`EEXIST`).
-fn temporary_name() -> Vec<u8> {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.subsec_nanos());
-    let mixed = (u64::from(std::process::id()) << 20)
-        ^ (u64::from(NEXT.fetch_add(1, Ordering::Relaxed)) << 8)
-        ^ u64::from(nanos);
-    let mut name = format!("infr{:010x}", mixed & 0xff_ffff_ffff).into_bytes();
-    name.push(0);
-    name
-}
-
-/// An interface index for a new link, chosen by us so that a successful creation proves which
-/// link is ours without a second lookup (#260 J220 P2). It comes from the same mix as
-/// [`temporary_name`], kept within `1 << 20 ..= i32::MAX`, well above the kernel's own counter.
-/// A taken index only fails one attempt (`EEXIST`), and creation retries.
-fn chosen_index() -> u32 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.subsec_nanos());
-    let mixed = std::process::id().rotate_left(13).wrapping_mul(0x9e37_79b9)
-        ^ NEXT.fetch_add(0x6d2b_79f5, Ordering::Relaxed)
-        ^ nanos;
-    (1 << 20) + mixed % (0x7fff_ffff - (1 << 20))
-}
-
 /// Route operations use short-lived sockets; the node's optional route repair worker listens for
 /// deletion notifications while the mesh is up.
 pub struct Device;
 impl Device {
-    /// Create our interface, marked with `owner`, the public key the caller will configure, and
-    /// return its index. An existing interface under the shared name is refused, never taken over.
-    ///
-    /// The link is created under a temporary name with an interface index we chose, so the
-    /// creation itself proves which link is ours. Every later step addresses that index, never a
-    /// name: the claim renames it to the shared name and sets the owner marker in one request,
-    /// and a failed claim deletes only that index. A link another process puts under either name
-    /// in between is never claimed or deleted (#260 J213 P2, J220 P2, D340).
-    /// # Errors
-    /// Returns kernel errors including insufficient privileges and a taken name (`AlreadyExists`).
-    pub fn create(owner: PublicKey) -> io::Result<u32> {
-        let mut socket = Socket::open(SockProtocol::NetlinkRoute)?;
-        let (temporary, ifindex) = Self::create_with_chosen_index(&mut socket)?;
-        #[cfg(feature = "test-support")]
-        if let Some(hook) = AFTER_LINK_CREATED
-            .lock()
-            .ok()
-            .and_then(|mut hook| hook.take())
-        {
-            hook(std::str::from_utf8(&temporary[..temporary.len() - 1]).unwrap_or_default());
-        }
-        #[cfg(not(feature = "test-support"))]
-        let _ = temporary;
-        // Creation does not run the generic alias setter, so the marker is set here, with the
-        // name, before a later process may adopt the link; never leave an unmarked success. The
-        // owner key lets a restart prove the link is ours before its key is set (D340).
-        let mut claim = vec![0; 16];
-        claim[4..8].copy_from_slice(&ifindex.to_ne_bytes());
-        attribute(&mut claim, 3, b"infraternal0\0")?;
-        attribute(&mut claim, 20, &owner_alias(KERNEL_OWNER_PREFIX, owner))?;
-        if let Err(error) = socket.request(16, 4, &claim) {
-            Self::delete_ifindex(ifindex)?;
-            return Err(if error.raw_os_error() == Some(17) {
-                io::ErrorKind::AlreadyExists.into()
-            } else {
-                error
-            });
-        }
-        Ok(ifindex)
-    }
-    /// Move this link's owner marker after either engine accepts a rotation key. The old marker is
+    /// Move this TUN's owner marker after the engine accepts a rotation key. The old marker is
     /// re-verified on the link at `ifindex` first, and the change is addressed by that index alone,
     /// so a link substituted under the shared name is never re-marked. The new marker is verified
     /// before this returns.
     /// # Errors
     /// Refuses a link whose marker does not name `from`, and reports kernel errors.
     pub(crate) fn remark(ifindex: u32, from: PublicKey, to: PublicKey) -> io::Result<()> {
-        let engine = Self::active_link()?
+        Self::active_link()?
             .filter(|link| link.ifindex == ifindex)
-            .map(|link| link.engine)
             .ok_or(io::ErrorKind::InvalidData)?;
-        verify_engine_owner(ifindex, engine, from)?;
-        let prefix = match engine {
-            crate::gotatun_node::EngineKind::Kernel => KERNEL_OWNER_PREFIX,
-            crate::gotatun_node::EngineKind::GotaTun => GOTATUN_OWNER_PREFIX,
-        };
+        verify_owner(ifindex, from)?;
         let mut claim = vec![0; 16];
         claim[4..8].copy_from_slice(&ifindex.to_ne_bytes());
-        attribute(&mut claim, 20, &owner_alias(prefix, to))?;
+        attribute(&mut claim, 20, &owner_alias(GOTATUN_OWNER_PREFIX, to))?;
         Socket::open(SockProtocol::NetlinkRoute)?.request(16, 4, &claim)?;
-        verify_engine_owner(ifindex, engine, to)
-    }
-    /// Create a `WireGuard` link under a fresh temporary name with an index we chose, retrying a
-    /// few times when that name or index is already taken. Returns the name and the index.
-    fn create_with_chosen_index(socket: &mut Socket) -> io::Result<(Vec<u8>, u32)> {
-        let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
-        for _ in 0..8 {
-            let temporary = temporary_name();
-            let ifindex = chosen_index();
-            let mut payload = vec![0; 16];
-            payload[4..8].copy_from_slice(&ifindex.to_ne_bytes());
-            attribute(&mut payload, 3, &temporary)?;
-            let mut linkinfo = Vec::new();
-            attribute(&mut linkinfo, 1, b"wireguard\0")?;
-            attribute(&mut payload, 0x12 | NESTED, &linkinfo)?;
-            match socket.request(16, 4 | 0x200 | 0x400, &payload) {
-                Ok(_) => return Ok((temporary, ifindex)),
-                // EEXIST: the index or the temporary name is taken. EBUSY: a late recheck in
-                // device registration found the index taken.
-                Err(error) if matches!(error.raw_os_error(), Some(16 | 17)) => last = error,
-                Err(error) => return Err(error),
-            }
-        }
-        Err(last)
-    }
-    /// Verify the ownership marker before adopting kernel state after a process restart.
-    /// # Errors
-    /// Reports route-netlink errors or an unrelated interface with the same name.
-    pub fn owned() -> io::Result<bool> {
-        Ok(Self::active_engine()?.is_some())
+        verify_owner(ifindex, to)
     }
     /// Mark a fresh TUN as this component's userspace data plane.
     /// # Errors
@@ -306,20 +188,19 @@ impl Device {
         Socket::open(SockProtocol::NetlinkRoute)?.request(16, 4, &payload)?;
         Ok(())
     }
-    /// Verify the TUN marker and link kind before adopting or retiring the engine.
+    /// Whether a marked `GotaTun` TUN holds the shared mesh interface name. The marker names the
+    /// engine; [`Device::active_link`]'s owner says whose it is.
     /// # Errors
     /// Reports an unrelated interface with the shared name or malformed link metadata.
     pub fn owned_tun() -> io::Result<bool> {
-        Ok(Self::active_link()?
-            .is_some_and(|link| link.engine == crate::gotatun_node::EngineKind::GotaTun))
+        Ok(Self::active_link()?.is_some())
     }
-    /// Read which owned data-plane link currently holds the shared mesh interface name.
-    /// # Errors
-    /// Refuses unmarked or unrelated interfaces rather than treating their name as ownership.
-    pub(crate) fn active_engine() -> io::Result<Option<crate::gotatun_node::EngineKind>> {
-        Ok(Self::active_link()?.map(|link| link.engine))
-    }
-    /// Read the link kind, interface index and `GotaTun` owner from one kernel snapshot.
+    /// Read the interface index, owner marker and TUN owner of the link under the shared mesh
+    /// name from one kernel snapshot.
+    ///
+    /// Only a TUN carrying the `GotaTun` marker counts. Anything else under the name, including a
+    /// kernel `WireGuard` link an earlier version left (see [`retire_kernel_link`]), is another
+    /// program's and reports `AlreadyExists`, so it is never adopted or deleted.
     /// # Errors
     /// Treats a missing name as no link and refuses malformed or unrelated link metadata.
     pub(crate) fn active_link() -> io::Result<Option<ActiveLink>> {
@@ -362,25 +243,11 @@ impl Device {
                 _ => {}
             }
         }
-        // A marker names the engine; only an owner-bound one names the installation.
-        let engine = match kind {
-            Some(b"wireguard\0") => Some((
-                crate::gotatun_node::EngineKind::Kernel,
-                KERNEL_ALIAS,
-                KERNEL_OWNER_PREFIX,
-            )),
-            Some(b"tun\0") => Some((
-                crate::gotatun_node::EngineKind::GotaTun,
-                GOTATUN_ALIAS,
-                GOTATUN_OWNER_PREFIX,
-            )),
-            _ => None,
-        };
-        if let (Some((engine, unbound, prefix)), Some(alias)) = (engine, alias) {
-            let owner = parse_owner(prefix, alias);
-            if alias == unbound || owner.is_some() {
+        // The marker names the engine; only an owner-bound one names the installation.
+        if let (Some(b"tun\0"), Some(alias)) = (kind, alias) {
+            let owner = parse_owner(GOTATUN_OWNER_PREFIX, alias);
+            if alias == GOTATUN_ALIAS || owner.is_some() {
                 return Ok(Some(ActiveLink {
-                    engine,
                     ifindex,
                     owner,
                     tun_owner,
@@ -409,74 +276,6 @@ impl Device {
         let mut payload = vec![0; 16];
         attribute(&mut payload, 3, b"infraternal0\0")?;
         Socket::open(SockProtocol::NetlinkRoute)?.request(17, 4, &payload)?;
-        Ok(())
-    }
-    /// Install the local key and listen port on the link at `ifindex`, which this node created
-    /// for `owner`. The secret lives only in zeroized netlink buffers.
-    ///
-    /// The device is addressed by index, never by the shared name, and the link at that index
-    /// must still carry `owner`'s marker right before the key is sent, so a link put under the
-    /// shared name after our claim never receives the key (#260 J220 P2).
-    /// # Errors
-    /// Returns a kernel configuration error without key material, or `InvalidData` when the
-    /// link at `ifindex` is not this owner's.
-    pub fn configure(ifindex: u32, owner: PublicKey, key: &Key, port: u16) -> io::Result<()> {
-        // Reserve the coexistence port before entering the kernel, including
-        // for explicit callers. Ephemeral allocation is checked after binding.
-        if port == 51820 {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        verify_owner(ifindex, owner)?;
-        let mut payload = Zeroizing::new(header_at(ifindex));
-        attribute(&mut payload, 3, &key.0)?;
-        attribute(&mut payload, 6, &port.to_ne_bytes())?;
-        // A zero listen port is bound only when the kernel device is running.
-        // Preserve the link MTU through key setup: the first IPv6 address must
-        // be installed before the route-derived packet ceiling is applied.
-        send(&payload)?;
-        activate(ifindex, None)?;
-        if identity_at(ifindex)?.1 == 51820 {
-            Self::allocate_port(ifindex)?;
-        }
-        Ok(())
-    }
-    /// Allocate an unreserved kernel socket on the link at `ifindex` without replacing its key.
-    /// # Errors
-    /// Reports kernel errors or bounded allocation exhaustion.
-    pub fn allocate_port(ifindex: u32) -> io::Result<u16> {
-        let mut payload = header_at(ifindex);
-        attribute(&mut payload, 6, &0_u16.to_ne_bytes())?;
-        for _ in 0..16 {
-            // Port zero asks the kernel to allocate again. Never reserve a
-            // userspace socket and release it into a bind race with WireGuard.
-            send(&payload)?;
-            activate(ifindex, None)?;
-            let port = identity_at(ifindex)?.1;
-            if port != 0 && port != 51820 {
-                return Ok(port);
-            }
-        }
-        Err(io::ErrorKind::AddrInUse.into())
-    }
-    /// Move the already-proven running link at `ifindex` to exactly `port`, keeping its key,
-    /// peers and sessions.
-    ///
-    /// The kernel opens the new socket before it closes the old one, so a taken port fails and
-    /// leaves the link on its old port. Used when a restarted node adopts a retained link whose
-    /// port differs from the requested one (D391, J555 F3).
-    /// # Errors
-    /// Refuses port 0 and the reserved 51820; reports `AddrInUse` for a taken port, other
-    /// kernel errors, or `InvalidData` when the link did not end up on `port`.
-    pub fn set_listen_port(ifindex: u32, port: u16) -> io::Result<()> {
-        if port == 0 || port == 51820 {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let mut payload = header_at(ifindex);
-        attribute(&mut payload, 6, &port.to_ne_bytes())?;
-        send(&payload)?;
-        if identity_at(ifindex)?.1 != port {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
         Ok(())
     }
     /// Make the subnet routes on the mesh link exactly the reachable `networks` this machine can take
@@ -626,6 +425,14 @@ impl Device {
     /// # Errors
     /// Returns address, interface lookup or route-netlink errors.
     pub fn addresses(addresses: Addresses) -> io::Result<bool> {
+        Self::addresses_retaining_dns(addresses, None)
+    }
+
+    /// Installs the desired link addresses while keeping one IPv4 DNS address until cutover.
+    pub(crate) fn addresses_retaining_dns(
+        addresses: Addresses,
+        dns_alias: Option<std::net::Ipv4Addr>,
+    ) -> io::Result<bool> {
         let index = index()?;
         // Linux rejects IPv6 address installation below 1280 bytes. A prior
         // route update may already have narrowed this owned link to 1200, so
@@ -635,10 +442,12 @@ impl Device {
         }
         let mut route = Socket::open(SockProtocol::NetlinkRoute)?;
         let mut ipv6 = ipv6_enabled_on(&mut route, index)?;
-        for (family, prefix, address) in [
+        let desired = [
             (2_u8, 32, addresses.ipv4.octets().to_vec()),
             (10, 128, addresses.ipv6.octets().to_vec()),
-        ] {
+        ];
+        let alias = dns_alias.map(|addr| (2, 32, addr.octets().to_vec()));
+        for (family, prefix, address) in desired.into_iter().chain(alias) {
             if family == 10 && !ipv6 {
                 continue;
             }
@@ -661,9 +470,12 @@ impl Device {
         // Kernel-managed link-local prefixes are outside this host-address set.
         for address in Self::host_addresses()? {
             let (family, prefix, bytes, retained) = match address {
-                IpAddr::V4(address) => {
-                    (2, 32, address.octets().to_vec(), address == addresses.ipv4)
-                }
+                IpAddr::V4(address) => (
+                    2,
+                    32,
+                    address.octets().to_vec(),
+                    address == addresses.ipv4 || Some(address) == dns_alias,
+                ),
                 IpAddr::V6(address) => (
                     10,
                     128,
@@ -672,19 +484,18 @@ impl Device {
                 ),
             };
             if !retained {
-                let mut payload = vec![family, prefix, 0, 0];
-                payload.extend(index.to_ne_bytes());
-                attribute(&mut payload, 1, &bytes)?;
-                attribute(&mut payload, 2, &bytes)?;
-                if let Err(error) = route.request(21, 4, &payload)
-                    && error.raw_os_error() != Some(99)
-                {
-                    return Err(error);
-                }
+                remove_host_address(&mut route, index, family, prefix, &bytes)?;
             }
         }
         activate(index, Some(crate::mesh_mtu::IPV6_MINIMUM_MTU))?;
         Ok(ipv6)
+    }
+
+    /// Releases the old DNS address on the link the node has just proved it owns.
+    #[cfg(feature = "mesh-dns")]
+    pub(crate) fn remove_dns_alias(index: u32, address: std::net::Ipv4Addr) -> io::Result<()> {
+        let mut route = Socket::open(SockProtocol::NetlinkRoute)?;
+        remove_host_address(&mut route, index, 2, 32, &address.octets())
     }
     /// Whether the mesh link `infraternal0` currently carries IPv6 (#578). It resolves the shared
     /// name like [`Device::addresses`], for the node's check that IPv6 is back and for the mesh
@@ -775,12 +586,6 @@ impl Device {
             addresses.insert(address);
         }
         Ok(addresses)
-    }
-    /// Apply peers through a temporary client; persistent node owners reuse `Client`.
-    /// # Errors
-    /// Reports encoding and kernel errors without changing unrelated peers.
-    pub fn peers(upserted: &[Peer], removed: &[PublicKey]) -> io::Result<()> {
-        Client::new()?.peers(upserted, removed)
     }
     /// Install/remove only peer host routes with the mesh-owned route protocol; no subnet or default route.
     /// # Errors
@@ -977,16 +782,13 @@ impl Device {
                 ),
             )
         })?;
-        if active.is_none_or(|active| {
-            active.ifindex != link.ifindex
-                || active.engine != link.engine
-                || active.owner != Some(owner)
-        }) {
+        if active.is_none_or(|active| active.ifindex != link.ifindex || active.owner != Some(owner))
+        {
             return Err(io::Error::other(
                 "mesh route repair skipped: interface identity changed",
             ));
         }
-        verify_engine_owner(link.ifindex, link.engine, owner)
+        verify_owner(link.ifindex, owner)
     }
 
     /// Find accepted destinations missing from the actual kernel route table on this proven link.
@@ -1013,72 +815,6 @@ impl Device {
         Ok(missing)
     }
 
-    /// Read the unique public-prefix owner for every retained peer route.
-    /// # Errors
-    /// Refuses malformed or multiply-owned `AllowedIPs`. All dump buffers,
-    /// including unparsed secret fields in later replies, are zeroized together.
-    pub fn peer_route_owners() -> io::Result<BTreeMap<IpAddr, PublicKey>> {
-        let mut socket = Socket::open(SockProtocol::NetlinkGeneric)?;
-        let family = socket.family("wireguard")?;
-        let mut payload = header();
-        payload[0] = 0;
-        let replies = Zeroizing::new(socket.request(family, 0x300, &payload)?);
-        let mut routes = BTreeMap::new();
-        for reply in replies.iter() {
-            for device in netlink::attributes(reply.get(4..).ok_or(io::ErrorKind::InvalidData)?)? {
-                if device.kind != 8 {
-                    continue;
-                }
-                for peer in netlink::attributes(device.payload)? {
-                    let mut key = None;
-                    let mut prefixes = Vec::new();
-                    for field in netlink::attributes(peer.payload)? {
-                        match field.kind {
-                            1 => {
-                                key = Some(PublicKey(
-                                    field
-                                        .payload
-                                        .try_into()
-                                        .map_err(|_| io::ErrorKind::InvalidData)?,
-                                ));
-                            }
-                            9 => {
-                                for prefix in netlink::attributes(field.payload)? {
-                                    if let Some(address) = netlink::host_address(prefix.payload)? {
-                                        prefixes.push(address);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let key = key.ok_or(io::ErrorKind::InvalidData)?;
-                    for address in prefixes {
-                        if routes.insert(address, key).is_some() {
-                            return Err(io::ErrorKind::InvalidData.into());
-                        }
-                    }
-                }
-            }
-        }
-        Ok(routes)
-    }
-    /// Recover public host prefixes from retained peers before removing orphan keys.
-    /// # Errors
-    /// Refuses malformed or multiply-owned `AllowedIPs`.
-    pub fn peer_routes() -> io::Result<BTreeSet<IpAddr>> {
-        Ok(Self::peer_route_owners()?.into_keys().collect())
-    }
-    /// Retire orphan mesh host routes after adopting durable peer state, including legacy routes [206,228].
-    /// # Errors
-    /// Reports malformed route dumps or kernel deletion errors.
-    pub fn retain_routes(addresses: &[Addresses]) -> io::Result<()> {
-        let retained: Vec<IpAddr> = addresses
-            .iter()
-            .flat_map(|address| [IpAddr::V4(address.ipv4), IpAddr::V6(address.ipv6)])
-            .collect();
-        Self::retain_recorded_routes(&Self::peer_routes()?, &retained)
-    }
     /// Retire only journaled peer host routes with the exact shape we install.
     /// # Errors
     /// Reports checked dump or deletion failures, preserving foreign route shapes.
@@ -1158,128 +894,6 @@ impl Device {
             }
         }
         Ok(())
-    }
-    /// Read only the public device key and actual listen port from a zeroized kernel dump.
-    /// # Errors
-    /// Refuses unavailable or malformed device identity; secret fields never leave this method.
-    pub fn identity() -> io::Result<(PublicKey, u16)> {
-        identity_from(header())
-    }
-    /// The public key and listen port of the `WireGuard` device at `ifindex`, for a link whose
-    /// index is already known, so the read is bound to that link rather than to the shared name.
-    /// # Errors
-    /// The same as [`Device::identity`].
-    pub(crate) fn identity_at(ifindex: u32) -> io::Result<(PublicKey, u16)> {
-        identity_at(ifindex)
-    }
-    /// Read the kernel device's private key, only to carry this node's identity to `GotaTun`
-    /// when it leaves kernel `WireGuard` (D346). The caller must have proven the link is ours.
-    /// Every reply buffer is zeroized on drop, and so is the returned key.
-    /// # Errors
-    /// Refuses a device without a key, or a malformed dump.
-    pub(crate) fn private_key_at(ifindex: u32) -> io::Result<Zeroizing<[u8; 32]>> {
-        let mut socket = Socket::open(SockProtocol::NetlinkGeneric)?;
-        let family = socket.family("wireguard")?;
-        let mut payload = header_at(ifindex);
-        payload[0] = 0;
-        let mut key = Zeroizing::new([0; 32]);
-        let mut found = false;
-        for reply in socket.request(family, 0x300, &payload)? {
-            let reply = Zeroizing::new(reply);
-            for field in netlink::attributes(reply.get(4..).ok_or(io::ErrorKind::InvalidData)?)? {
-                if field.kind == 3 && field.payload.len() == 32 {
-                    key.copy_from_slice(field.payload);
-                    found = true;
-                }
-            }
-        }
-        if !found || *key == [0; 32] {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(key)
-    }
-    /// Read public peer counters only. Private fields in the kernel dump are zeroized.
-    /// # Errors
-    /// Reports dump or malformed counter errors.
-    pub fn counters() -> io::Result<BTreeMap<PublicKey, Counters>> {
-        let mut socket = Socket::open(SockProtocol::NetlinkGeneric)?;
-        let family = socket.family("wireguard")?;
-        let mut payload = header();
-        payload[0] = 0;
-        let mut counters: BTreeMap<PublicKey, Counters> = BTreeMap::new();
-        // The kernel includes its key in a device dump; every reply buffer is zeroized on drop.
-        let replies = socket.request(family, 0x300, &payload)?;
-        for reply in replies {
-            let reply = Zeroizing::new(reply);
-            for device in netlink::attributes(reply.get(4..).ok_or(io::ErrorKind::InvalidData)?)? {
-                if device.kind != 8 {
-                    continue;
-                }
-                for peer in netlink::attributes(device.payload)? {
-                    let mut key = None;
-                    let mut keepalive = None;
-                    let mut handshake = None;
-                    #[cfg(feature = "relay")]
-                    let mut nanos = None;
-                    let mut received = None;
-                    let mut sent = None;
-                    let mut endpoint = None;
-                    for field in netlink::attributes(peer.payload)? {
-                        match field.kind {
-                            1 if field.payload.len() == 32 => {
-                                key = Some(PublicKey(
-                                    field.payload.try_into().map_err(io::Error::other)?,
-                                ));
-                            }
-                            #[cfg(feature = "relay")]
-                            6 => {
-                                handshake = Some(scalar64(field.payload)?);
-                                nanos = Some(handshake_nanos(field.payload)?);
-                            }
-                            #[cfg(not(feature = "relay"))]
-                            6 => {
-                                handshake = Some(scalar64(field.payload)?);
-                            }
-                            5 => {
-                                keepalive = Some(u16::from_ne_bytes(
-                                    field.payload.try_into().map_err(io::Error::other)?,
-                                ));
-                            }
-                            4 => endpoint = Some(decode_sockaddr(field.payload)?),
-                            7 => received = Some(scalar64(field.payload)?),
-                            8 => sent = Some(scalar64(field.payload)?),
-                            _ => {}
-                        }
-                    }
-                    if let Some(key) = key {
-                        // Multipart dumps repeat a key with only remaining
-                        // AllowedIPs. Absence must retain the earlier metadata;
-                        // a present zero is still an authoritative value.
-                        let stats = counters.entry(key).or_default();
-                        if let Some(value) = keepalive {
-                            stats.persistent_keepalive_secs = value;
-                        }
-                        if let Some(value) = handshake {
-                            stats.handshake_secs = value;
-                        }
-                        #[cfg(feature = "relay")]
-                        if let Some(value) = nanos {
-                            stats.handshake_nanos = value;
-                        }
-                        if let Some(value) = received {
-                            stats.received_bytes = value;
-                        }
-                        if let Some(value) = sent {
-                            stats.sent_bytes = value;
-                        }
-                        if endpoint.is_some() {
-                            stats.endpoint = endpoint;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(counters)
     }
 }
 
@@ -2554,89 +2168,6 @@ const RTA_METRICS: u16 = 8;
 const RTAX_MTU: u16 = 2;
 /// Marks the route metrics payload as a nested netlink attribute.
 const NLA_F_NESTED: u16 = 1 << 15;
-/// Decode `WGPEER_A_ENDPOINT`: a kernel `sockaddr_in` (16 bytes) or
-/// `sockaddr_in6` (28 bytes). Family and scope are native-endian, port and
-/// flow information network order. Any other size or family is refused.
-fn decode_sockaddr(payload: &[u8]) -> io::Result<SocketAddr> {
-    let family = u16::from_ne_bytes(
-        payload
-            .get(..2)
-            .ok_or(io::ErrorKind::InvalidData)?
-            .try_into()
-            .map_err(io::Error::other)?,
-    );
-    let port = u16::from_be_bytes(
-        payload
-            .get(2..4)
-            .ok_or(io::ErrorKind::InvalidData)?
-            .try_into()
-            .map_err(io::Error::other)?,
-    );
-    match (family, payload.len()) {
-        (2, 16) => {
-            let octets: [u8; 4] = payload[4..8].try_into().map_err(io::Error::other)?;
-            Ok(SocketAddr::new(Ipv4Addr::from(octets).into(), port))
-        }
-        (10, 28) => {
-            let octets: [u8; 16] = payload[8..24].try_into().map_err(io::Error::other)?;
-            let flow = u32::from_be_bytes(payload[4..8].try_into().map_err(io::Error::other)?);
-            let scope = u32::from_ne_bytes(payload[24..28].try_into().map_err(io::Error::other)?);
-            Ok(SocketAddr::V6(std::net::SocketAddrV6::new(
-                Ipv6Addr::from(octets),
-                port,
-                flow,
-                scope,
-            )))
-        }
-        _ => Err(io::ErrorKind::InvalidData.into()),
-    }
-}
-fn scalar64(payload: &[u8]) -> io::Result<u64> {
-    Ok(u64::from_ne_bytes(
-        payload
-            .get(..8)
-            .ok_or(io::ErrorKind::InvalidData)?
-            .try_into()
-            .map_err(io::Error::other)?,
-    ))
-}
-
-/// Kernel timespec64 has two native-endian 64-bit fields.
-#[cfg(feature = "relay")]
-fn handshake_nanos(payload: &[u8]) -> io::Result<u32> {
-    if payload.len() != 16 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let nanos = u32::try_from(scalar64(&payload[8..])?).map_err(|_| io::ErrorKind::InvalidData)?;
-    if nanos >= 1_000_000_000 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(nanos)
-}
-
-#[cfg(all(test, feature = "relay"))]
-mod timestamp_tests {
-    //! Checks kernel handshake precision without accepting truncated or invalid timespecs.
-    use super::*;
-
-    #[test]
-    fn handshake_timestamp_keeps_subsecond_precision() {
-        let mut payload = 1_791_870_000_u64.to_ne_bytes().to_vec();
-        payload.extend_from_slice(&987_654_321_u64.to_ne_bytes());
-        assert_eq!(handshake_nanos(&payload).ok(), Some(987_654_321));
-    }
-
-    #[test]
-    fn handshake_timestamp_refuses_invalid_timespecs() {
-        assert!(handshake_nanos(&[0; 8]).is_err());
-        assert!(handshake_nanos(&[0; 17]).is_err());
-        for nanos in [1_000_000_000_u64, u64::MAX] {
-            let mut payload = 0_u64.to_ne_bytes().to_vec();
-            payload.extend_from_slice(&nanos.to_ne_bytes());
-            assert!(handshake_nanos(&payload).is_err());
-        }
-    }
-}
 /// Bring one link up and optionally set its MTU in the same route-netlink request.
 ///
 /// Passing `None` preserves the current MTU, which is useful while reallocating a listen port.
@@ -2958,75 +2489,28 @@ impl RouteValidation {
 fn index() -> io::Result<u32> {
     Ok(nix::net::if_::if_nametoindex(INTERFACE)?)
 }
-fn header() -> Vec<u8> {
-    let mut payload = vec![1, 1, 0, 0];
-    // This fixed byte string fits the attribute length, so no fallible generic encoder is needed.
-    payload.extend(17_u16.to_ne_bytes());
-    payload.extend(2_u16.to_ne_bytes());
-    payload.extend(b"infraternal0\0");
-    payload.resize(24, 0);
-    payload
-}
-/// A `WireGuard` generic-netlink header that addresses the device by interface index
-/// (`WGDEVICE_A_IFINDEX`), not by name.
-fn header_at(ifindex: u32) -> Vec<u8> {
-    let mut payload = vec![1, 1, 0, 0];
-    payload.extend(8_u16.to_ne_bytes());
-    payload.extend(1_u16.to_ne_bytes());
-    payload.extend(ifindex.to_ne_bytes());
-    payload
-}
 
-/// The public key and listen port of the `WireGuard` device at `ifindex`.
-pub(crate) fn identity_at(ifindex: u32) -> io::Result<(PublicKey, u16)> {
-    identity_from(header_at(ifindex))
-}
-
-/// The public key and listen port from a device dump addressed by `header`. The kernel includes
-/// the private key in the dump, so every reply buffer is zeroized on drop.
-fn identity_from(mut payload: Vec<u8>) -> io::Result<(PublicKey, u16)> {
-    let mut socket = Socket::open(SockProtocol::NetlinkGeneric)?;
-    let family = socket.family("wireguard")?;
-    payload[0] = 0;
-    let mut key = None;
-    let mut port = None;
-    for reply in socket.request(family, 0x300, &payload)? {
-        let reply = Zeroizing::new(reply);
-        for field in netlink::attributes(reply.get(4..).ok_or(io::ErrorKind::InvalidData)?)? {
-            match field.kind {
-                4 if field.payload.len() == 32 => {
-                    key = Some(PublicKey(
-                        field.payload.try_into().map_err(io::Error::other)?,
-                    ));
-                }
-                6 if field.payload.len() == 2 => {
-                    port = Some(u16::from_ne_bytes([field.payload[0], field.payload[1]]));
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok((
-        key.ok_or(io::ErrorKind::InvalidData)?,
-        port.ok_or(io::ErrorKind::InvalidData)?,
-    ))
-}
-
-/// Refuse unless the link at `ifindex` is a `WireGuard` link carrying `owner`'s marker.
-fn verify_owner(ifindex: u32, owner: PublicKey) -> io::Result<()> {
-    verify_engine_owner(ifindex, crate::gotatun_node::EngineKind::Kernel, owner)
-}
-
-/// Refuse unless the link at `ifindex` has the selected engine marker for `owner`.
-fn verify_engine_owner(
-    ifindex: u32,
-    engine: crate::gotatun_node::EngineKind,
-    owner: PublicKey,
+/// Deletes one owned host address. Replaying the delete after it succeeded is harmless.
+fn remove_host_address(
+    route: &mut Socket,
+    index: u32,
+    family: u8,
+    prefix: u8,
+    address: &[u8],
 ) -> io::Result<()> {
-    let (expected_kind, prefix) = match engine {
-        crate::gotatun_node::EngineKind::Kernel => (b"wireguard\0".as_slice(), KERNEL_OWNER_PREFIX),
-        crate::gotatun_node::EngineKind::GotaTun => (b"tun\0".as_slice(), GOTATUN_OWNER_PREFIX),
-    };
+    let mut payload = vec![family, prefix, 0, 0];
+    payload.extend(index.to_ne_bytes());
+    attribute(&mut payload, 1, address)?;
+    attribute(&mut payload, 2, address)?;
+    match route.request(21, 4, &payload) {
+        Err(error) if error.raw_os_error() == Some(99) => Ok(()),
+        result => result.map(|_| ()),
+    }
+}
+
+/// Refuse unless the link at `ifindex` is a TUN carrying `owner`'s `GotaTun` marker.
+fn verify_owner(ifindex: u32, owner: PublicKey) -> io::Result<()> {
+    let (expected_kind, prefix) = (b"tun\0".as_slice(), GOTATUN_OWNER_PREFIX);
     let mut payload = vec![0; 16];
     payload[4..8].copy_from_slice(&ifindex.to_ne_bytes());
     let replies = match Socket::open(SockProtocol::NetlinkRoute)?.request(18, 4, &payload) {
@@ -3062,184 +2546,6 @@ fn verify_engine_owner(
         Ok(())
     } else {
         Err(io::ErrorKind::InvalidData.into())
-    }
-}
-
-fn send(payload: &[u8]) -> io::Result<()> {
-    let mut socket = Socket::open(SockProtocol::NetlinkGeneric)?;
-    let family = socket.family("wireguard")?;
-    socket.request(family, 4, payload)?;
-    Ok(())
-}
-fn flush(socket: &mut Socket, family: u16, peers: &[u8]) -> io::Result<()> {
-    let mut payload = header();
-    attribute(&mut payload, 8 | NESTED, peers)?;
-    socket.request(family, 4, &payload)?;
-    Ok(())
-}
-fn sockaddr(endpoint: SocketAddr) -> Vec<u8> {
-    let mut result = Vec::new();
-    match endpoint {
-        SocketAddr::V4(addr) => {
-            result.extend(2_u16.to_ne_bytes());
-            result.extend(addr.port().to_be_bytes());
-            result.extend(addr.ip().octets());
-            result.resize(16, 0);
-        }
-        SocketAddr::V6(addr) => {
-            result.extend(10_u16.to_ne_bytes());
-            result.extend(addr.port().to_be_bytes());
-            result.extend(addr.flowinfo().to_be_bytes());
-            result.extend(addr.ip().octets());
-            result.extend(addr.scope_id().to_ne_bytes());
-        }
-    }
-    result
-}
-
-/// Reuses the generic family/socket for incremental updates; idle holds no reader or timer.
-pub struct Client {
-    socket: Socket,
-    family: u16,
-}
-impl Client {
-    /// Resolve `WireGuard` once while enabling the node component.
-    /// # Errors
-    /// Reports an unavailable kernel family or socket error.
-    pub fn new() -> io::Result<Self> {
-        let mut socket = Socket::open(SockProtocol::NetlinkGeneric)?;
-        let family = socket.family("wireguard")?;
-        Ok(Self { socket, family })
-    }
-    /// Retire every peer on the owned interface, preserving its identity and routes.
-    /// # Errors
-    /// Reports a failed kernel replacement; callers must retain disabled intent for replay.
-    pub fn clear_peers(&mut self) -> io::Result<()> {
-        let mut payload = header();
-        // WGDEVICE_F_REPLACE_PEERS with no peer list uses the kernel's bulk
-        // retirement under the route lock. Deleting a populated link drops
-        // that lock before retirement and makes quiescence costly at scale.
-        attribute(&mut payload, 5, &1_u32.to_ne_bytes())?;
-        self.socket.request(self.family, 4, &payload)?;
-        Ok(())
-    }
-    /// Update only an authenticated peer's direct endpoint, preserving routes and handshake state.
-    /// # Errors
-    /// Reports a failed kernel update.
-    pub fn endpoint(&mut self, key: PublicKey, endpoint: SocketAddr) -> io::Result<()> {
-        let mut peer = Vec::new();
-        attribute(&mut peer, 1, &key.0)?;
-        attribute(&mut peer, 3, &4_u32.to_ne_bytes())?;
-        attribute(&mut peer, 4, &sockaddr(endpoint))?;
-        let mut peers = Vec::new();
-        attribute(&mut peers, 1 | NESTED, &peer)?;
-        flush(&mut self.socket, self.family, &peers)
-    }
-    /// Apply bounded changed/removed peers without replacing unrelated handshake state.
-    /// # Errors
-    /// Returns kernel or encoding errors; callers fence multi-datagram policy changes.
-    pub fn peers(&mut self, upserted: &[Peer], removed: &[PublicKey]) -> io::Result<()> {
-        let mut peers = Vec::new();
-        for (key, peer) in removed
-            .iter()
-            .map(|k| (k, None))
-            .chain(upserted.iter().flat_map(|peer| {
-                peer.previous_key
-                    .as_ref()
-                    .filter(|previous| **previous != peer.key)
-                    .map(|previous| (previous, Some((peer, false))))
-                    .into_iter()
-                    .chain(std::iter::once((&peer.key, Some((peer, true)))))
-            }))
-        {
-            let mut encoded = Vec::new();
-            attribute(&mut encoded, 1, &key.0)?;
-            attribute(
-                &mut encoded,
-                3,
-                &if peer.is_some() { 2_u32 } else { 1_u32 }.to_ne_bytes(),
-            )?;
-            if let Some((peer, current)) = peer {
-                // Until the local candidate key is active, keep the route on
-                // the old peer identity. The inactive key is still installed
-                // so the key switch never precedes its peer configuration.
-                let active = current != peer.previous_active;
-                // Both ends send, preserving stateful firewall mappings even
-                // when only one side currently has application traffic [228].
-                if active {
-                    attribute(&mut encoded, 5, &25_u16.to_ne_bytes())?;
-                    if let Some(endpoint) = peer.endpoint {
-                        attribute(&mut encoded, 4, &sockaddr(endpoint))?;
-                    }
-                }
-                if active {
-                    let mut allowed = Vec::new();
-                    for (family, prefix, address) in [
-                        (2_u16, 32, peer.addresses.ipv4.octets().to_vec()),
-                        (10, 128, peer.addresses.ipv6.octets().to_vec()),
-                    ] {
-                        // An IPv4-only peer (#578, J1142) owns no IPv6 allowed IP.
-                        if family == 10 && peer.ipv4_only {
-                            continue;
-                        }
-                        let mut ip = Vec::new();
-                        attribute(&mut ip, 1, &family.to_ne_bytes())?;
-                        attribute(&mut ip, 2, &address)?;
-                        attribute(&mut ip, 3, &[prefix])?;
-                        attribute(&mut allowed, 1 | NESTED, &ip)?;
-                    }
-                    attribute(&mut encoded, 9 | NESTED, &allowed)?;
-                }
-            }
-            if peers.len() + encoded.len() + 80 > netlink::DATAGRAM_BYTES {
-                flush(&mut self.socket, self.family, &peers)?;
-                peers.clear();
-            }
-            attribute(&mut peers, 1 | NESTED, &encoded)?;
-        }
-        if !peers.is_empty() {
-            flush(&mut self.socket, self.family, &peers)?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod endpoint_tests {
-    //! The kernel endpoint decoder accepts exactly what `sockaddr` encodes and refuses every other shape.
-    use super::*;
-
-    #[test]
-    fn kernel_endpoints_round_trip_through_the_encoder() {
-        for endpoint in [
-            "198.51.100.7:51000".parse::<SocketAddr>().unwrap(),
-            "127.0.0.1:1".parse().unwrap(),
-            SocketAddr::V6(std::net::SocketAddrV6::new(
-                "2001:db8::7".parse().unwrap(),
-                65_535,
-                0x000a_bcde,
-                3,
-            )),
-        ] {
-            assert_eq!(decode_sockaddr(&sockaddr(endpoint)).unwrap(), endpoint);
-        }
-    }
-
-    /// Endpoint encodings of any other size or family are refused.
-    #[test]
-    fn other_sizes_and_families_are_refused() {
-        let v4 = sockaddr("198.51.100.7:1".parse().unwrap());
-        let v6 = sockaddr("[2001:db8::7]:1".parse().unwrap());
-        for bad in [&v4[..15], &v6[..27], &v6[..16], &[][..], &[2, 0][..]] {
-            assert!(decode_sockaddr(bad).is_err());
-        }
-        let mut wrong = v4.clone();
-        wrong.extend([0; 12]);
-        assert!(decode_sockaddr(&wrong).is_err(), "IPv4 family at IPv6 size");
-        let mut unknown = v4;
-        unknown[..2].copy_from_slice(&1_u16.to_ne_bytes());
-        assert!(decode_sockaddr(&unknown).is_err());
     }
 }
 
@@ -3364,6 +2670,7 @@ mod peer_route_shape_tests {
 mod route_metric_tests {
     //! Route retirement accepts its one valid mesh MTU metric and preserves other metric shapes.
     use super::*;
+    use crate::netlink::NESTED;
 
     /// Encode route metrics in the same nested format used by rtnetlink route dumps.
     fn encoded_metrics(
