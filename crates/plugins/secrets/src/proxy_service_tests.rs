@@ -1433,7 +1433,11 @@ async fn audit_list_shares_the_lock_without_repairing_the_tail() {
 /// Write bytes where the committed rows end, as an interrupted append would leave them.
 fn write_at_audit_end(path: &std::path::Path, bytes: &[u8]) {
     use std::os::unix::fs::FileExt as _;
-    let file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
     let end = Audit::data_end(&file).unwrap();
     file.write_all_at(bytes, end).unwrap();
 }
@@ -1451,14 +1455,16 @@ fn audit_kill_loop_child() {
     let lanes: Vec<_> = (0..4)
         .map(|_| {
             let (audit, next) = (Arc::clone(&audit), Arc::clone(&next));
-            std::thread::spawn(move || loop {
-                let id = next.fetch_add(1, Ordering::SeqCst);
-                let mut row = crash_row(0, UseResult::Started);
-                row.request[..4].copy_from_slice(&id.to_be_bytes());
-                // Long text makes rows cross 4 KiB block edges, where a torn write could show.
-                row.account_name = "x".repeat(usize::try_from(id % 700).unwrap());
-                audit.record(&row).unwrap();
-                println!("ACK {id}");
+            std::thread::spawn(move || {
+                loop {
+                    let id = next.fetch_add(1, Ordering::SeqCst);
+                    let mut row = crash_row(0, UseResult::Started);
+                    row.request[..4].copy_from_slice(&id.to_be_bytes());
+                    // Long text makes rows cross 4 KiB block edges, where a torn write could show.
+                    row.account_name = "x".repeat(usize::try_from(id % 700).unwrap());
+                    audit.record(&row).unwrap();
+                    println!("ACK {id}");
+                }
             })
         })
         .collect();
@@ -1492,7 +1498,11 @@ fn audit_kill9_mid_write_keeps_every_acknowledged_row() {
     let mut kills = 0;
     for round in 0..8 {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "proxy_service::tests::audit_kill_loop_child", "--nocapture"])
+            .args([
+                "--exact",
+                "proxy_service::tests::audit_kill_loop_child",
+                "--nocapture",
+            ])
             .env("INFRATERNAL_AUDIT_KILL_PATH", &path)
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -1521,13 +1531,19 @@ fn audit_kill9_mid_write_keeps_every_acknowledged_row() {
             .map(|row| u32::from_be_bytes(row.request[..4].try_into().unwrap()))
             .collect();
         for id in &acked {
-            assert!(round_rows.contains(id), "acknowledged row {id} lost in round {round}");
+            assert!(
+                round_rows.contains(id),
+                "acknowledged row {id} lost in round {round}"
+            );
         }
         let audit = Audit::open(path.clone()).unwrap();
         let mut marker = crash_row(0, UseResult::Failed);
         marker.account_name = "reopen".into();
         audit.record(&marker).unwrap();
-        assert_eq!(read_all_audit_rows(&path).last().unwrap().account_name, "reopen");
+        assert_eq!(
+            read_all_audit_rows(&path).last().unwrap().account_name,
+            "reopen"
+        );
     }
     assert_eq!(kills, 8);
 }
@@ -1549,7 +1565,9 @@ fn audit_readers_skip_a_torn_row_that_ends_in_zeros() {
     let path = directory.path().join("audit");
     let audit = Audit::open(path.clone()).unwrap();
     audit.record(&crash_row(1, UseResult::Started)).unwrap();
-    audit.record(&crash_row(1, UseResult::Acknowledged)).unwrap();
+    audit
+        .record(&crash_row(1, UseResult::Acknowledged))
+        .unwrap();
     let whole = serde_json::to_vec(&crash_row(2, UseResult::Started)).unwrap();
     write_at_audit_end(&path, &whole[..whole.len() / 2]);
     for rows in [audit.recent().unwrap(), read_audit(&path).unwrap()] {
@@ -1599,7 +1617,7 @@ fn audit_readers_refuse_a_damaged_row_cleanly() {
     audit.record(&crash_row(1, UseResult::Started)).unwrap();
     write_at_audit_end(&path, b"{\"request\":[2,2,\"damaged\n");
     for result in [audit.recent(), read_audit(&path)] {
-        let error = result.unwrap_err();
+        let error = result.err().expect("a damaged row is refused");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

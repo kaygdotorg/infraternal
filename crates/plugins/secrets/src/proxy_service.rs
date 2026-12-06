@@ -157,6 +157,9 @@ struct Audit {
 /// block needs no file-size or block-map change, so ext4 skips the journal commit.
 const AUDIT_CHUNK: u64 = 1024 * 1024;
 
+/// `AUDIT_CHUNK` as a buffer length.
+const AUDIT_CHUNK_LEN: usize = 1024 * 1024;
+
 /// The open audit file and the offset of its first unused byte.
 ///
 /// The file is a run of complete newline-ended rows followed by zero padding.
@@ -383,11 +386,18 @@ impl Audit {
         }
         if let Err(error) = writer.file.write_all_at(&data, writer.tail) {
             // Best effort: zero what may have landed so the tail stays at a row boundary.
-            let _ = writer.file.write_all_at(&vec![0_u8; data.len()], writer.tail);
+            let _ = writer
+                .file
+                .write_all_at(&vec![0_u8; data.len()], writer.tail);
             return Err(error);
         }
         writer.tail = end;
         Ok(())
+    }
+
+    /// Length of the byte range `start..end` as a buffer size.
+    fn span(start: u64, end: u64) -> io::Result<usize> {
+        usize::try_from(end - start).map_err(|_| io::Error::other("proxy audit range too large"))
     }
 
     /// Add zero padding at the end of the file. It does not sync.
@@ -400,7 +410,7 @@ impl Audit {
     fn grow(file: &File) -> io::Result<()> {
         use std::os::unix::fs::FileExt as _;
         let length = file.metadata()?.len();
-        file.write_all_at(&vec![0_u8; AUDIT_CHUNK as usize], length)
+        file.write_all_at(&vec![0_u8; AUDIT_CHUNK_LEN], length)
     }
 
     /// Check that the cached tail still sits right after a committed row.
@@ -451,7 +461,7 @@ impl Audit {
         } else {
             // A row was cut short. Keep the complete prefix.
             let start = end.saturating_sub(4096);
-            let mut tail = zeroize::Zeroizing::new(vec![0_u8; (end - start) as usize]);
+            let mut tail = zeroize::Zeroizing::new(vec![0_u8; Self::span(start, end)?]);
             file.read_exact_at(&mut tail, start)?;
             match tail.iter().rposition(|byte| *byte == b'\n') {
                 Some(index) => start + index as u64 + 1,
@@ -463,7 +473,7 @@ impl Audit {
             // Clear every byte after the cut, also data that sits beyond a zero hole,
             // so later rows never join leftovers of an interrupted write.
             let last = Self::data_end(file)?;
-            file.write_all_at(&vec![0_u8; (last - complete) as usize], complete)?;
+            file.write_all_at(&vec![0_u8; Self::span(complete, last)?], complete)?;
         }
         Ok(complete)
     }
@@ -476,7 +486,7 @@ impl Audit {
         let mut end = length;
         while end > 0 {
             let start = end.saturating_sub(block.len() as u64);
-            let count = (end - start) as usize;
+            let count = Self::span(start, end)?;
             file.read_exact_at(&mut block[..count], start)?;
             if let Some(index) = block[..count].iter().rposition(|byte| *byte != 0) {
                 return Ok(start + index as u64 + 1);
