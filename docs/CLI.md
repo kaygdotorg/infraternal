@@ -107,6 +107,17 @@ existing public HTTPS origin. Use UDP 443 for the public relay port.
 persistent host-firewall rule for that socket. A direct `infraternal server
 run` binds the socket but does not change firewall state.
 
+While first-owner setup is open, run `infraternal server setup-token` on the
+server host. Use `sudo infraternal server setup-token` for a system service.
+Each request replaces the previous token. Restart clears any unspent token.
+Enter the token on the server's setup screen to create the owner's passkey.
+Clients can read the setup state and exact command through `POST /auth/status`
+with the JSON body `{}`. Before setup, a foreground server, a user service or a macOS launchd
+server shows a command that starts with `cd` to its data directory, because
+the CLI cannot find that directory by itself. An installed system service
+shows `sudo infraternal server setup-token`: the CLI reads its directory
+from the unit file, so the public page does not name it.
+
 `--data` always selects the server data directory when supplied. Without it,
 server commands that read or create server data use the `--data` path recorded
 by an installed system service, including its effective drop-ins. If no system

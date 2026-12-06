@@ -1148,7 +1148,9 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
         return;
       }
       if (frame.subId === 45 && new TextDecoder().decode(frame.filterJson) === '{"topic":"auth.recovery"}') return;
-      // The double has no Inbox requests to publish. The shell can still listen for changes.
+      // The Inbox hints (#727): the product asks for them on every connection. The real server answers only a person who may see
+      // the lines (the owner for access reports, an approver for waiting devices). This double has no owner inbox, so it takes the
+      // subscription and stays silent, like the server does for anyone who may not see them.
       if (filter?.topic === "auth.device-waiting" || filter?.topic === "remote.access-reports") return;
       if (filter?.topic === "terminal.sessions") {
         connection.sessionInventorySubscriptions.add(frame.subId);

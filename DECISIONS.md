@@ -155,8 +155,14 @@ access (#341 B19).
     *Pointer (2026-11-08, #341 B3):* D113 settles the delay: recovery is
     immediate from a device that already holds a live session, and waits 24
     hours only from a device without one.
-26. **First run.** The server prints a one-time setup token to its logs. You
-    use it to create the owner.
+26. **First run (amended by the owner, 2026-12-05, #765).** On the
+    server host, run `infraternal server setup-token` to issue a one-time
+    token. Use `sudo` for a system service. The server issues the token
+    through its private local socket and stores only the hash. Each request
+    replaces the previous token. Restart clears any unspent token. The
+    first owner's passkey registration consumes the token in the same
+    transaction that creates the owner. The setup state API returns the
+    command and whether setup is required.
 27. **CLI and MCP.** API keys for each device. A signed-in browser approves the
     device with a QR code or a device code.
 28. **Sessions.** 30 days, sliding, on trusted devices. A destructive UI action
@@ -1825,9 +1831,9 @@ access (#341 B19).
      - **The server is the control plane** (sign-in, database, rules, web
        UI), one per deployment. It is created only by an explicit, confirmed
        `infraternal server init` ("This machine will become an infraternal
-       server"; `--yes` for scripts), which prints the setup token; afterwards
-       `infraternal server` runs it as a service. No other command ever
-       creates a server.
+       server"; `--yes` for scripts). Afterwards `infraternal server` runs it
+       as a service. The operator requests the setup token separately (D26,
+       amended 2026-12-05, #765). No other command ever creates a server.
      - **Server features, not modes:** what the server offers (terminals,
        mesh coordination, backups, add-host, …) is a set of features
        switchable at any time in Settings → Server and with `infraternal

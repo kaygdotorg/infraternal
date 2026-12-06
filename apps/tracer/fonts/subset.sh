@@ -60,6 +60,7 @@ pick lilex https://github.com/mishamyrt/Lilex/releases/download/2.630/Lilex.zip 
 pick openmono https://github.com/anomalyco/openmono/releases/download/v1.001/OpenMono-1.001.zip 9432b508cb1e7a839262616e6967c58cdafcf18d1ef6dba46d11ac3695637477 OpenMono-1.001/OFL.txt OpenMono-1.001/ttf/OpenMono-Regular.ttf OpenMono-1.001/ttf/OpenMono-Bold.ttf OpenMono-1.001/ttf/OpenMono-Italic.ttf OpenMono-1.001/ttf/OpenMono-BoldItalic.ttf
 mkdir -p "$here/openmono"
 cp "$work/src/openmono/OpenMono-1.001/OFL.txt" "$here/openmono/OFL.txt"
+pick papermono https://github.com/paper-design/paper-mono/releases/download/v1.000/paper-mono-v1.000.zip 8642652985dc87bf4cfd07c89942899e611c3c774fc25284c0dd4fe86a993a13 'paper-mono-v1.000/fonts/variable/PaperMono[wght].ttf'
 mkdir -p "$work/src/inconsolata"
 curl -fsSL -o "$work/src/inconsolata/Inconsolata-VF.ttf" https://github.com/googlefonts/Inconsolata/releases/download/v3.000/Inconsolata-VF.ttf
 echo "33dd95333e9e51ed75c18ccd340f4f7166773ff5303ddedb9d084a623f829d08  $work/src/inconsolata/Inconsolata-VF.ttf" | sha256sum --check --quiet

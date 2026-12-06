@@ -96,7 +96,7 @@ cmd_owner_setup() {
   trap 'std "rm -f $SIM/qa/setup-token.txt" >/dev/null 2>&1 || true' EXIT
   new_setup_token
   local f="/Users/kayg/Developer/infraternal-sim/qa" fresh="open~$QA_URL/?r=$(date +%s)|wait~8"
-  runner "./run.sh run owner-1 \"$fresh|field~setup token|typefile~$f/setup-token.txt|$KBD|wait~2|tap~Continue|wait~4|field~username|type~qa-owner|$KBD|wait~1|field~display name|type~QA Owner|$KBD|wait~2|tap~Continue|wait~3|tap~Create passkey|wait~3\""
+  runner "./run.sh run owner-1 \"$fresh|field~Paste the token|typefile~$f/setup-token.txt|$KBD|wait~2|tap~Continue|wait~4|field~username|type~qa-owner|$KBD|wait~1|field~display name|type~QA Owner|$KBD|wait~2|tap~Continue|wait~3|tap~Create passkey|wait~3\""
   # The first sheet may be the 'needs enrolled biometrics' one on a fresh boot; run.sh enrols Face ID every run, so
   # cancel it and try again.
   runner "./run.sh run owner-2 \"tapsbif~Cancel~3|wait~2|tapif~Create passkey~5|wait~3|tapsb~Add Passkey|wait~2|face|wait~6\""

@@ -72,6 +72,9 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/kaygdotorg/gotatun",
     "https://github.com/kaygdotorg/keepass-rs",
+    "https://github.com/kaygdotorg/http",
+    "https://github.com/kaygdotorg/hyper",
+    "https://github.com/kaygdotorg/rustls",
     # Temporary ML-DSA wipe patch and its workspace dependencies (#762).
     "https://github.com/kaygdotorg/libcrux",
 ]
