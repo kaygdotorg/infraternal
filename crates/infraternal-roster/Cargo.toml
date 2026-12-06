@@ -1,0 +1,32 @@
+# The machine roster (D449, #763): the passkey-signed authority for machine identity, its
+# verifier, pin store and gossip logic, and the roster keeper that orders changes.
+[package]
+name = "infraternal-roster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# On by default so the workspace gate (`cargo test --workspace`, no feature flags) builds, lints
+# and tests the keeper. Peers, the browser build and the tunnel FFI depend on this crate with
+# `default-features = false` and use the verifier alone.
+default = ["keeper"]
+# The roster keeper with its own SQLite database, run by the server.
+keeper = ["dep:rusqlite"]
+
+[dependencies]
+# D434 composite ML-DSA-65 + Ed25519 signatures, the one implementation for signers and verifiers.
+infraternal-sig.workspace = true
+getrandom = "0.4"
+rusqlite = { workspace = true, optional = true }
+sha2.workspace = true
+# Constant-time comparison of a join key's secret commitment; already in the tree.
+subtle = "2.6"
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

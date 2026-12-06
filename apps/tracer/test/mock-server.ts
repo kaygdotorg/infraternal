@@ -17,6 +17,9 @@ import { renameDataset } from "../docs-dataset";
 import { createPerfSink } from "./perf-sink";
 import { appwinCall, appwinEnabled, appwinFrame, appwinHosts, appwinHttp, appwinSocketClosed, appwinLayoutFrame, appwinLayoutHold, appwinLayoutRead, appwinLayoutReplace, appwinLayoutReset } from "./appwin-double";
 
+/** The control-stream topics that carry Inbox hints (`inbox.changed`); the double accepts them and sends none. */
+const INBOX_TOPICS = new Set<unknown>(["remote.access-reports", "auth.device-waiting"]);
+
 /**
  * Run for the docs' figures (`TRACER_DATASET=docs`, #302): every JSON answer carries the plain names of docs-dataset.ts, and the
  * hosts and sessions are the docs' own (docs-fixtures.ts). Off everywhere else; the capture's server is the only one that sets it.
@@ -1108,6 +1111,10 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
         return;
       }
       if (frame.subId === 45 && new TextDecoder().decode(frame.filterJson) === '{"topic":"auth.recovery"}') return;
+      // The Inbox hints (#727): the product asks for them on every connection. The real server answers only a person who may see
+      // the lines (the owner for access reports, an approver for waiting devices) with one `inbox.changed` event. This double has
+      // no owner inbox, so it takes the subscription and stays silent, like the server does for anyone who may not see them.
+      if (INBOX_TOPICS.has(JSON.parse(new TextDecoder().decode(frame.filterJson))?.topic)) return;
       if (JSON.parse(new TextDecoder().decode(frame.filterJson))?.topic === "terminal.sessions") {
         connection.sessionInventorySubscriptions.add(frame.subId);
         sendSessionInventory(connection, frame.subId);

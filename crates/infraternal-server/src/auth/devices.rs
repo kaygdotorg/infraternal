@@ -72,6 +72,15 @@ impl Caps {
         v6.chain(v4)
     }
 }
+
+/// Join keys can serve fleets. They use the approval networks with four times
+/// each allowance, on their own clock and bucket map.
+#[cfg(feature = "remote")]
+pub(super) fn join_key_source_caps(source: IpAddr) -> impl Iterator<Item = (Network, u8)> {
+    SOURCE_CAPS
+        .networks(source)
+        .map(|(network, cap)| (network, u8::try_from(cap * 4).unwrap_or(u8::MAX)))
+}
 /// Approval and receipt lifetime in seconds (D311).
 pub(super) const APPROVAL_LIFETIME: i64 = 600;
 /// How often one machine join may be opened for review.
@@ -153,6 +162,7 @@ struct ApprovalGrant<'a> {
     via: &'static str,
 }
 
+/// Inputs to store a pending approval after the service has validated it.
 struct ApprovalDraft<'a> {
     token: &'a str,
     code: &'a str,
@@ -160,6 +170,8 @@ struct ApprovalDraft<'a> {
     scopes: &'a str,
     device: &'a str,
     request: Option<&'a str>,
+    /// Whether starting this request adds a waiting Inbox item.
+    waiting_device: bool,
     /// The key lifetime the approval page shows and the redeemed key keeps (D333).
     lifetime: i64,
     now: i64,
@@ -245,6 +257,14 @@ impl JoinMachineRequest {
     }
 }
 
+/// Whether the inspection spent one attempt and exhausted the budget.
+pub(super) struct Inspection {
+    /// Whether a waiting request spent an inspection.
+    pub(super) spent: bool,
+    /// Whether this spend makes the request disappear from the waiting list.
+    last: bool,
+}
+
 /// Count one look at a waiting join request. `false` means none is left to spend,
 /// or the request no longer waits: the write checks that itself, as the approval
 /// does, instead of trusting an earlier read.
@@ -255,19 +275,21 @@ pub(super) async fn spend_inspection(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     code_hash: &str,
     now: i64,
-) -> Result<bool> {
-    Ok(sqlx::query(
+) -> Result<Inspection> {
+    let attempts: Option<i64> = sqlx::query_scalar(
         "UPDATE approvals SET inspect_attempts=inspect_attempts+1 \
          WHERE code_hash=? AND expires>? AND kind='join_machine' AND user_id IS NULL \
-         AND inspect_attempts<?",
+         AND inspect_attempts<? RETURNING inspect_attempts",
     )
     .bind(code_hash)
     .bind(now)
     .bind(JOIN_INSPECTIONS)
-    .execute(&mut **transaction)
-    .await?
-    .rows_affected()
-        == 1)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    Ok(Inspection {
+        spent: attempts.is_some(),
+        last: attempts == Some(JOIN_INSPECTIONS),
+    })
 }
 
 /// Fuzz hook: a machine-join approval request either fails validation or
@@ -393,6 +415,7 @@ impl Auth {
                 scopes: &scopes,
                 device,
                 request: None,
+                waiting_device: false,
                 lifetime,
                 now,
             },
@@ -415,6 +438,7 @@ impl Auth {
         request.validate()?;
         let token = random();
         let code = B64.encode(rand::random::<[u8; 12]>());
+        let waiting_device = request.mode == "device";
         let request = serde_json::to_string(&request)?;
         self.insert_approval(
             ApprovalDraft {
@@ -424,6 +448,7 @@ impl Auth {
                 scopes: "[]",
                 device,
                 request: Some(&request),
+                waiting_device,
                 // A machine join issues no API key; the column keeps its default.
                 lifetime: DEFAULT_KEY_LIFETIME_SECONDS,
                 now,
@@ -475,10 +500,7 @@ impl Auth {
         .bind(approval.lifetime)
         .execute(&mut *tx)
         .await?;
-        let device_waiting = approval.kind == "join_machine"
-            && join_mode(approval.request).as_deref() == Some("device");
-        self.waiting_devices_events
-            .commit(tx, device_waiting)
+        self.commit_device_inbox(tx, approval.waiting_device, None)
             .await?;
         for (network, _) in SOURCE_CAPS.networks(source) {
             sources.0.entry(network).or_default().push(expires);
@@ -825,15 +847,12 @@ impl Auth {
             now,
         )
         .await?;
-        self.waiting_devices_events
-            .commit(
-                tx,
-                kind == "join_machine" && mode.as_deref() == Some("device"),
-            )
-            .await?;
-        if kind == "join_machine" {
-            self.join_approval_changes.publish(&poll_hash, None);
-        }
+        self.commit_device_inbox(
+            tx,
+            mode.as_deref() == Some("device"),
+            (kind == "join_machine").then_some(poll_hash),
+        )
+        .await?;
         Ok(())
     }
 
@@ -855,7 +874,7 @@ impl Auth {
         let code_hash = target.code_hash();
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT device,scopes,kind,request_json,lifetime,inspect_attempts FROM approvals \
+            "SELECT device,scopes,kind,request_json,lifetime FROM approvals \
              WHERE code_hash=? AND expires>? \
              AND (kind='sign_in' OR (kind='join_machine' AND user_id IS NULL \
              AND inspect_attempts<?))",
@@ -879,8 +898,14 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
-        if kind == "join_machine" && !spend_inspection(&mut tx, &code_hash, now).await? {
-            return Err(Error::Denied);
+        let mut waiting_changed = false;
+        if kind == "join_machine" {
+            let inspection = spend_inspection(&mut tx, &code_hash, now).await?;
+            if !inspection.spent {
+                return Err(Error::Denied);
+            }
+            waiting_changed =
+                inspection.last && join_mode(request_json.as_deref()).as_deref() == Some("device");
         }
         let value = match kind.as_str() {
             // The approval page shows the exact lifetime next to the scopes (D333).
@@ -915,12 +940,7 @@ impl Auth {
             }
             _ => return Err(Error::Invalid),
         };
-        let removed_from_waiting = kind == "join_machine"
-            && join_mode(request_json.as_deref()).as_deref() == Some("device")
-            && row.get::<i64, _>("inspect_attempts") == JOIN_INSPECTIONS - 1;
-        self.waiting_devices_events
-            .commit(tx, removed_from_waiting)
-            .await?;
+        self.commit_device_inbox(tx, waiting_changed, None).await?;
         Ok(value)
     }
 
@@ -1072,8 +1092,17 @@ impl Auth {
     ) -> Result<Option<String>> {
         // Serialize expiry, policy clamping, renewal and revocation. A dead row
         // remains dead even if the owner subsequently lengthens the policy.
-        let row = sqlx::query("SELECT user_id,scopes,renewed_at,expires_at,hard_expires_at,dead,api_key_lifetime_days FROM api_keys CROSS JOIN server_settings WHERE server_settings.id=1 AND token_hash=? AND EXISTS(SELECT 1 FROM users WHERE id=api_keys.user_id AND removed_at IS NULL)")
-            .bind(token_hash).fetch_optional(&mut **tx).await?;
+        let row = sqlx::query(concat!(
+            "SELECT k.user_id,k.scopes,k.renewed_at,k.expires_at,k.hard_expires_at,k.dead,
+                 k.inactivity_seconds,s.api_key_lifetime_days,",
+            super::keys::effective_deadline!(),
+            " AS deadline, EXISTS(SELECT 1 FROM api_join_policies p WHERE p.key_id=k.token_hash) AS join_key
+                 FROM api_keys k CROSS JOIN server_settings s WHERE s.id=1
+                 AND k.token_hash=? AND EXISTS(SELECT 1 FROM users WHERE id=k.user_id AND removed_at IS NULL)",
+        ))
+        .bind(token_hash)
+        .fetch_optional(&mut **tx)
+        .await?;
         // Sample only after the caller acquired the writer and the key was read.
         let wall_time = match wall_time {
             Some(time) => time,
@@ -1085,28 +1114,44 @@ impl Auth {
         };
         let renewed_at: i64 = row.get("renewed_at");
         let stored_expiry: i64 = row.get("expires_at");
-        let lifetime = row.get::<i64, _>("api_key_lifetime_days") * 86400;
+        let inactivity: Option<i64> = row.get("inactivity_seconds");
+        let lifetime =
+            inactivity.unwrap_or_else(|| row.get::<i64, _>("api_key_lifetime_days") * 86400);
         // The approved lifetime (D333) is an absolute end; renewal slides only up to it.
         let hard_end: Option<i64> = row.get("hard_expires_at");
-        let deadline = stored_expiry
-            .min(renewed_at + lifetime)
-            .min(hard_end.unwrap_or(i64::MAX));
+        let deadline: i64 = row.get("deadline");
+        let join_key: bool = row.get("join_key");
         if row.get::<bool, _>("dead") || deadline <= now {
-            sqlx::query("UPDATE api_keys SET dead=1,expires_at=? WHERE token_hash=? AND dead=0")
+            // A lagging join projection cannot permanently close a signed policy.
+            if !join_key {
+                sqlx::query(
+                    "UPDATE api_keys SET dead=1,expires_at=? WHERE token_hash=? AND dead=0",
+                )
                 .bind(deadline)
                 .bind(token_hash)
                 .execute(&mut **tx)
                 .await?;
+            }
             return Ok(None);
         }
         let scopes: Vec<String> = serde_json::from_str(row.get("scopes"))?;
         let allowed = scopes.iter().any(|s| s == scope);
-        if allowed && now.saturating_sub(renewed_at) >= 3600 {
+        if join_key {
+            // The keeper is the only writer of join-key renewals through its claim journal.
+            return Ok(allowed.then(|| row.get("user_id")));
+        }
+        // Keep legacy device renewals batched. An explicit inactivity window may be short
+        // enough that batching would end a key in active use.
+        let renewal_interval = if inactivity.is_some() { 1 } else { 3600 };
+        if allowed && lifetime > 0 && now.saturating_sub(renewed_at) >= renewal_interval {
             sqlx::query(
                 "UPDATE api_keys SET renewed_at=?,expires_at=? WHERE token_hash=? AND dead=0",
             )
             .bind(now)
-            .bind((now + lifetime).min(hard_end.unwrap_or(i64::MAX)))
+            .bind(
+                now.saturating_add(lifetime)
+                    .min(hard_end.unwrap_or(i64::MAX)),
+            )
             .bind(token_hash)
             .execute(&mut **tx)
             .await?;

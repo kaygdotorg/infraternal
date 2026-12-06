@@ -63,8 +63,30 @@ struct Request {
     #[serde(default)]
     count: Option<u64>,
 }
-/// The dataplane host names the fixture attaches, in identity order; the first is the server.
+/// The names the fixture reports for its machines, in identity order; the first is the server.
 const HOSTS: [&str; 4] = ["server", "proof", "peer", "third"];
+/// The authenticated host ids the fixture attaches, in identity order. The server keeps its
+/// reserved `server` id. Every other id is a live `remote_hosts` row owned by the fixture
+/// owner, so all proof machines share one owner. Since #686, reach between machines of
+/// different owners (or of no owner) is always Deny, so without a shared owner the `allow`
+/// starter would never connect the pair and every proof row would fail on its first ping.
+const HOST_IDS: [&str; 4] = [
+    "server",
+    "00000000-0000-4000-8000-0000000000a1",
+    "00000000-0000-4000-8000-0000000000a2",
+    "00000000-0000-4000-8000-0000000000a3",
+];
+/// Register every non-server fixture host as a live machine of the fixture owner. Repeated
+/// calls are harmless, so a reconnect can run it again.
+async fn own_fixture_hosts(pool: &sqlx::SqlitePool) -> Result<(), Box<dyn std::error::Error>> {
+    for host in &HOST_IDS[1..] {
+        sqlx::query("INSERT OR IGNORE INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES(unhex(?,'-'),'owner','rootful',0,1)")
+            .bind(host)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
 /// Adds `count` extra members with valid unique public keys and no private key
 /// or traffic, so tests can measure a larger mesh and trigger real handshakes.
 async fn seed_extra_members(
@@ -103,7 +125,7 @@ async fn attach_all(
     for (index, identity) in identities.iter().enumerate() {
         let (node, _) = store
             .attach_named(
-                HOSTS[index],
+                HOST_IDS[index],
                 identity.public_key,
                 endpoints.get(index).copied(),
                 index == 0,
@@ -236,6 +258,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .run(&pool)
         .await?;
     sqlx::query("INSERT OR IGNORE INTO users(id,name,owner,recovery_hash,username,display_name) VALUES('owner','owner',1,'fixture','owner','Owner')").execute(&pool).await?;
+    own_fixture_hosts(&pool).await?;
     let service = MeshService::new(pool.clone());
     if policy_only {
         return routed_policy(&service, &pool).await;

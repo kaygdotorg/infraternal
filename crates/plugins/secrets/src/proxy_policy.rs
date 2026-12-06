@@ -5,10 +5,11 @@
 //! entry owns the one host policy.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hyper::Method;
 use ring::hmac;
-use std::io;
+use std::{borrow::Cow, io};
 use tokio::sync::watch;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// A account credential is valid for at most five minutes.
 pub const CREDENTIAL_TTL_SECS: i64 = 300;
@@ -277,7 +278,26 @@ pub struct MeshPeer {
 /// The passkey approval covers its verifier. This value can renew a short
 /// credential on that node while the grant is live. It cannot make an HTTP
 /// request by itself and is distinct from the upstream vault key.
-pub struct RenewalKey(Zeroizing<[u8; 32]>);
+pub struct RenewalKey([u8; 32]);
+
+impl Drop for RenewalKey {
+    /// Erase the proof before releasing its storage.
+    fn drop(&mut self) {
+        self.0.zeroize();
+        #[cfg(test)]
+        RENEWAL_ERASED.with(|probe| {
+            if probe.get().is_some() {
+                probe.set(Some(self.0.iter().all(|&byte| byte == 0)));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Observe proof bytes after erasure while the owner is still live.
+    static RENEWAL_ERASED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 impl RenewalKey {
     /// Generate a fresh account enrollment proof.
@@ -285,15 +305,17 @@ impl RenewalKey {
     /// # Errors
     /// Returns an error if the operating system cannot supply random bytes.
     pub fn generate() -> io::Result<Self> {
-        let mut proof = Zeroizing::new([0; 32]);
-        crate::os_random::fill(proof.as_mut()).map_err(|_| io::ErrorKind::Other)?;
-        Ok(Self(proof))
+        let mut proof = Self([0; 32]);
+        crate::os_random::fill(&mut proof.0).map_err(|_| io::ErrorKind::Other)?;
+        Ok(proof)
     }
 
     /// Take the account's proof from private storage or an authenticated request.
     #[must_use]
-    pub fn from_bytes(proof: [u8; 32]) -> Self {
-        Self(Zeroizing::new(proof))
+    pub fn from_bytes(proof: &[u8; 32]) -> Self {
+        let mut key = Self([0; 32]);
+        key.0.copy_from_slice(proof);
+        key
     }
 
     /// Borrow the private proof for owner-only files and the authenticated renewal lane.
@@ -325,38 +347,84 @@ impl RenewalKey {
 /// The renewal verifier cannot be reused as a MAC for a different product purpose.
 const RENEWAL_DOMAIN: &[u8] = b"infraternal/credential-proxy/renewal-verifier/v1";
 
+/// Accept only known methods, so wire extension tokens stay in wiping receive storage.
+pub(crate) const REQUEST_METHODS: &[Method] = &[
+    Method::GET,
+    Method::HEAD,
+    Method::POST,
+    Method::PUT,
+    Method::PATCH,
+    Method::DELETE,
+    Method::OPTIONS,
+];
+
+/// A canonical origin held for vault decisions and private audit records.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
+#[serde(transparent)]
+pub struct PrivateOrigin(String);
+
+impl PrivateOrigin {
+    /// Format directly into an allocation sized for the hostname and any port.
+    pub(crate) fn https(host: &str, port: u16) -> Self {
+        let mut origin = Self(String::with_capacity(host.len() + 14));
+        origin.0.push_str("https://");
+        origin.0.push_str(host);
+        origin.0.push(':');
+        origin.0.push_str(&port.to_string());
+        origin
+    }
+}
+
+impl From<&str> for PrivateOrigin {
+    /// Copy directly from a borrowed host into its wiping owner.
+    fn from(origin: &str) -> Self {
+        Self(origin.to_owned())
+    }
+}
+
+impl std::ops::Deref for PrivateOrigin {
+    type Target = str;
+
+    /// Borrow text for host decisions, TLS, or authorized output.
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for PrivateOrigin {
+    /// Look up a stored origin by its borrowed value.
+    fn borrow(&self) -> &str {
+        self
+    }
+}
+
+impl Drop for PrivateOrigin {
+    /// Clear origin text before releasing any copy.
+    fn drop(&mut self) {
+        self.0.as_mut_str().zeroize();
+        #[cfg(test)]
+        ORIGIN_ERASED.with(|probe| {
+            if probe.get().is_some() {
+                probe.set(Some(self.0.bytes().all(|byte| byte == 0)));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Observe a released origin before its allocation is destroyed.
+    pub(crate) static ORIGIN_ERASED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// One requested method and canonical HTTPS URL.
 #[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Destination {
+pub struct Destination<'a> {
     /// Case-sensitive HTTP method.
-    pub method: String,
-    /// The HTTPS URL whose effective origin the vault must authorize.
-    pub url: String,
-}
-
-impl Destination {
-    /// Parse a canonical HTTPS target and refuse tunnel and header-echo methods.
-    pub(crate) fn https_url(&self) -> Option<url::Url> {
-        if self.url.len() > 2048 {
-            return None;
-        }
-        let url = url::Url::parse(&self.url).ok()?;
-        (url.scheme() == "https"
-            && (url.as_str() == self.url
-                || url.port().is_none()
-                    && self.url == format!("https://{}:443{}", url.host_str()?, url.path()))
-            && https_origin(&url).is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && matches!(
-                self.method.as_str(),
-                "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
-            ))
-        .then_some(url)
-    }
+    pub method: Cow<'a, str>,
+    /// Borrow the received header until the target is checked in wiping storage.
+    pub url: Cow<'a, str>,
 }
 
 /// Represent an HTTPS origin with its effective port, including the default.

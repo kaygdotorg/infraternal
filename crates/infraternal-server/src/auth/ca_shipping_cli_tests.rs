@@ -124,6 +124,7 @@ async fn shipping_start_with_ca(
     .unwrap();
     server
 }
+/// Enroll a test owner and prepare the CA fixture used by the shipping checks.
 async fn shipping_auth_fixture() -> UnlockFixture {
     let mut f = unlock_fixture().await;
     for name in ["db", "runtime", "xdg-data"] {
@@ -143,12 +144,7 @@ async fn shipping_auth_fixture() -> UnlockFixture {
         .await
         .unwrap();
     let auth = Auth::new(pool, "auth.example.test", ORIGIN).await.unwrap();
-    let mut token = String::new();
-    auth.bootstrap(NOW, |banner| {
-        token = banner.lines().nth(1).unwrap().to_owned();
-    })
-    .await
-    .unwrap();
+    let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
     CaCopies::new(&f.root)
         .unwrap()
         .remove(&f.auth.user, 1)
