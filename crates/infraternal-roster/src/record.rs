@@ -367,8 +367,12 @@ pub struct SetupPolicy {
     pub issuer: AdminId,
     /// First second (Unix time, inclusive) a claim is accepted.
     pub not_before: u64,
-    /// End (Unix time, exclusive). Claims at or after it are refused.
+    /// Hard end (Unix time, exclusive). Renewal cannot extend beyond it.
     pub not_after: u64,
+    /// Maximum time between new accepted uses, or no inactivity limit.
+    pub inactivity_seconds: Option<std::num::NonZeroU32>,
+    /// First exclusive deadline, fixed by the reviewed start and inactivity limit.
+    pub initial_deadline: u64,
     /// Maximum claims; `0` means unlimited (D370 "unlimited").
     pub max_uses: u32,
     /// Allowed [`MachineKind`] bits.
@@ -377,21 +381,53 @@ pub struct SetupPolicy {
     pub allowed_modes: u8,
     /// Exact tags every machine admitted by this policy carries.
     pub tags: Vec<TagId>,
+    /// SHA-256 settings digest returned by join-key review, including the public API key ID.
+    pub settings_digest: [u8; 32],
+    /// Signed minimum offline interval for machines admitted by this policy.
+    pub offline_seconds: Option<std::num::NonZeroU32>,
     /// Domain-separated SHA-512 commitment to the bearer secret.
     pub secret_commitment: [u8; 64],
 }
 
 impl SetupPolicy {
+    /// The exclusive deadline after a newly committed claim, capped by the hard end.
+    #[must_use]
+    pub fn deadline_after(&self, accepted_at: u64) -> u64 {
+        Self::deadline_from(self.not_after, self.inactivity_seconds, accepted_at)
+    }
+
+    /// Calculate the first or renewed deadline from the approved policy fields.
+    #[must_use]
+    pub fn deadline_from(
+        hard_end: u64,
+        inactivity: Option<std::num::NonZeroU32>,
+        accepted_at: u64,
+    ) -> u64 {
+        inactivity.map_or(hard_end, |window| {
+            hard_end.min(accepted_at.saturating_add(u64::from(window.get())))
+        })
+    }
+
+    /// The first deadline must grant exactly the signed window from the reviewed start.
+    pub(crate) fn valid_window(&self) -> bool {
+        self.initial_deadline > self.not_before
+            && self.initial_deadline == self.deadline_after(self.not_before)
+    }
+
     /// Append the canonical encoding.
     pub fn write(&self, w: &mut Writer) {
         w.raw(&self.policy_id.0);
         w.raw(&self.issuer.0);
         w.u64(self.not_before);
         w.u64(self.not_after);
+        w.u32(self.inactivity_seconds.map_or(0, std::num::NonZeroU32::get));
+        w.u64(self.initial_deadline);
         w.u32(self.max_uses);
         w.u8(self.allowed_kinds);
         w.u8(self.allowed_modes);
         write_tags(w, &self.tags);
+        w.raw(&self.settings_digest);
+        w.u32(self.offline_seconds.map_or(0, std::num::NonZeroU32::get));
         w.raw(&self.secret_commitment);
     }
 
@@ -406,10 +442,14 @@ impl SetupPolicy {
             issuer: AdminId(r.array()?),
             not_before: r.u64()?,
             not_after: r.u64()?,
+            inactivity_seconds: std::num::NonZeroU32::new(r.u32()?),
+            initial_deadline: r.u64()?,
             max_uses: r.u32()?,
             allowed_kinds: r.u8()?,
             allowed_modes: r.u8()?,
             tags: read_tags(r)?,
+            settings_digest: r.array()?,
+            offline_seconds: std::num::NonZeroU32::new(r.u32()?),
             secret_commitment: r.array()?,
         };
         if policy.allowed_kinds == 0 || policy.allowed_kinds & !0b11 != 0 {
@@ -418,7 +458,7 @@ impl SetupPolicy {
         if policy.allowed_modes == 0 || policy.allowed_modes & !0b11 != 0 {
             return Err(DecodeError::InvalidValue("allowed modes"));
         }
-        if policy.not_after <= policy.not_before {
+        if !policy.valid_window() {
             return Err(DecodeError::InvalidValue("setup policy window"));
         }
         Ok(policy)

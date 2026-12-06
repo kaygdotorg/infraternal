@@ -28,7 +28,7 @@ mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns"]
 proxy = ["infraternal-agent/proxy"]
 # Opt-in namespace proof compiles the existing node engine in this test process.
 mesh-transport-proof = ["mesh", "remote", "infraternal-agent/mesh", "infraternal-plugin-mesh/test-support", "infraternal-plugin-remote/test-support"]
-remote = ["infraternal-shim/ca-handoff", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/server", "infraternal-agent/remote", "dep:quinn", "dep:hyper", "dep:hyper-util", "dep:tokio-tungstenite", "dep:infraternal-link", "infraternal-link/quic"]
+remote = ["infraternal-shim/ca-handoff", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/server", "infraternal-agent/remote", "dep:quinn", "dep:hyper", "dep:hyper-util", "dep:tokio-tungstenite", "dep:infraternal-link", "infraternal-link/quic", "dep:infraternal-roster"]
 
 ssh = ["dep:infraternal-plugin-ssh", "dep:hyper", "dep:hyper-util", "dep:tokio-openssl", "dep:http-body-util"]
 
@@ -68,6 +68,7 @@ qrcodegen = "1.8.0"
 # D379 (#473): the rusqlite pool. Slice 2 runs the session statements on it; the rest still uses sqlx.
 infraternal-db = { path = "../infraternal-db", version = "0.1.0" }
 infraternal-sign-in = { path = "../infraternal-sign-in", version = "0.1.0" }
+infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", features = ["keeper"], optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tower-http.workspace = true
