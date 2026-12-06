@@ -4,6 +4,37 @@
 //! admission before key use and for a durable final row before reply delivery.
 //! The worker starts as soon as there is work. Appends during a sync share the next one.
 //! Shutdown attempts to flush pending writes before the worker exits.
+//!
+//! # Audit file layout and power-loss argument
+//!
+//! The audit file is a run of complete rows, each ending in a newline, followed by
+//! zero padding. A row is JSON text, so it holds no zero byte. The end of data is the
+//! first zero byte. Rows are written by offset over the padding, never appended.
+//!
+//! Why a sync is cheap. The padding is real written zeros, not a hole, and the file
+//! grows by one `AUDIT_CHUNK` at a time. Between growths a row only overwrites blocks
+//! that already exist, so `fdatasync` has no file size or block map to commit and
+//! ext4 skips the journal commit. A growth is written without a sync of its own. The
+//! next sync after it flushes the zeros, the new size and the row together, so no
+//! append waits while the zeros are forced to disk.
+//!
+//! Why an acknowledged row survives a power loss. A request continues only after the
+//! worker's `fdatasync` returned for a ticket taken after the row was written. That
+//! call flushes every dirty page of the file, so it covers this row, every earlier
+//! row and the zeros around them. The argument assumes the disk writes one sector
+//! atomically, as an append-only log does when it rewrites the last partial block.
+//!
+//! What a power loss can leave behind. Rows that were written but not yet
+//! acknowledged may reach the disk in any subset of sectors. Three outcomes exist:
+//! the row is complete (the outcome is unknown, as for an interrupted append); the
+//! row is a prefix followed by zeros, so it has no newline; or a sector inside it is
+//! zero while later sectors are present. Every reader and the writer treat the first
+//! zero byte as the end of data, so the last two outcomes are never parsed: bytes
+//! after the zero are ignored, and a prefix with no newline is dropped. The writer
+//! zeroes both when it reopens the file. A row cut at the first zero cannot be taken
+//! for a valid one, because a whole row needs its closing newline and its JSON to
+//! parse. A zero or damaged byte inside the committed part makes the listing fail
+//! with an error rather than show a changed row.
 
 use crate::{
     proxy_http::{Client, HttpsEndpoint, Outcome, PreparedConnection},
@@ -359,15 +390,17 @@ impl Audit {
         Ok(())
     }
 
-    /// Add zero padding and make the new blocks and the file size durable at once.
+    /// Add zero padding at the end of the file. It does not sync.
     ///
-    /// This is the only append-path step that changes file metadata. It runs once
-    /// per `AUDIT_CHUNK` bytes of rows, so its cost is spread over thousands of rows.
+    /// This is the only append-path step that changes file metadata, and it runs once
+    /// per `AUDIT_CHUNK` bytes of rows. Writing the zeros only fills the page cache
+    /// (about a tenth of a millisecond), so the writer lock is held briefly. The next
+    /// sync of a row flushes the zeros and the new size with it, so no request pays a
+    /// separate disk wait inside the lock.
     fn grow(file: &File) -> io::Result<()> {
         use std::os::unix::fs::FileExt as _;
         let length = file.metadata()?.len();
-        file.write_all_at(&vec![0_u8; AUDIT_CHUNK as usize], length)?;
-        file.sync_data()
+        file.write_all_at(&vec![0_u8; AUDIT_CHUNK as usize], length)
     }
 
     /// Check that the cached tail still sits right after a committed row.
@@ -427,7 +460,10 @@ impl Audit {
             }
         };
         if complete < end {
-            file.write_all_at(&vec![0_u8; (end - complete) as usize], complete)?;
+            // Clear every byte after the cut, also data that sits beyond a zero hole,
+            // so later rows never join leftovers of an interrupted write.
+            let last = Self::data_end(file)?;
+            file.write_all_at(&vec![0_u8; (last - complete) as usize], complete)?;
         }
         Ok(complete)
     }
@@ -467,6 +503,10 @@ impl Audit {
             file.take(length - start).read_to_end(&mut tail)?;
             start
         };
+        // The first zero byte ends the committed rows, also inside this window.
+        if let Some(zero) = tail.iter().position(|byte| *byte == 0) {
+            tail.truncate(zero);
+        }
         let Some(last) = tail.iter().rposition(|byte| *byte == b'\n') else {
             return Ok(Vec::new());
         };

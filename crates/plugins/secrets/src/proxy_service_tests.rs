@@ -1539,3 +1539,88 @@ fn audit_data(path: &std::path::Path) -> Vec<u8> {
     data.truncate(usize::try_from(end).unwrap());
     data
 }
+
+/// A row that was cut short by a power loss, followed by the zero padding, is skipped
+/// by both readers: the app list (`recent`) and the CLI log (`read_audit`).
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_readers_skip_a_torn_row_that_ends_in_zeros() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let audit = Audit::open(path.clone()).unwrap();
+    audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    audit.record(&crash_row(1, UseResult::Acknowledged)).unwrap();
+    let whole = serde_json::to_vec(&crash_row(2, UseResult::Started)).unwrap();
+    write_at_audit_end(&path, &whole[..whole.len() / 2]);
+    for rows in [audit.recent().unwrap(), read_audit(&path).unwrap()] {
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].result, UseResult::Acknowledged);
+    }
+}
+
+/// Sectors of an unacknowledged row can reach the disk out of order. Bytes after the first
+/// zero are never read, even if they hold a newline that makes them look like a row.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_readers_ignore_bytes_after_a_zero_hole() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let audit = Audit::open(path.clone()).unwrap();
+    audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    let mut torn = serde_json::to_vec(&crash_row(2, UseResult::Started)).unwrap();
+    let middle = torn.len() / 2;
+    torn[middle] = 0;
+    torn.push(b'\n');
+    write_at_audit_end(&path, &torn);
+    for rows in [audit.recent().unwrap(), read_audit(&path).unwrap()] {
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].request, [1; 16]);
+    }
+    // Reopening clears the leftovers, so a new row cannot join them.
+    drop(audit);
+    let audit = Audit::open(path.clone()).unwrap();
+    audit.record(&crash_row(3, UseResult::Started)).unwrap();
+    let rows = read_all_audit_rows(&path);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].request, [3; 16]);
+    assert!(
+        audit_data(&path).iter().all(|byte| *byte != 0),
+        "no zero byte inside committed data"
+    );
+}
+
+/// A damaged line before the zero padding is refused with an error and never shown as a row.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_readers_refuse_a_damaged_row_cleanly() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let audit = Audit::open(path.clone()).unwrap();
+    audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    write_at_audit_end(&path, b"{\"request\":[2,2,\"damaged\n");
+    for result in [audit.recent(), read_audit(&path)] {
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+}
+
+/// Rows keep landing correctly across several growths of the zero padding, and the file
+/// always ends with padding that is a whole number of chunks.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_rows_survive_growth_of_the_padding() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let audit = Audit::open(path.clone()).unwrap();
+    for id in 0..9000_u32 {
+        let mut row = crash_row(0, UseResult::Started);
+        row.request[..4].copy_from_slice(&id.to_be_bytes());
+        audit.append(&row, true).unwrap();
+    }
+    let length = std::fs::metadata(&path).unwrap().len();
+    assert!(length >= 2 * AUDIT_CHUNK && length % AUDIT_CHUNK == 0);
+    let rows = read_all_audit_rows(&path);
+    assert_eq!(rows.len(), 9000);
+    assert_eq!(rows[8999].request[..4], 8999_u32.to_be_bytes());
+    assert_eq!(audit.recent().unwrap().len(), 100);
+}
