@@ -38,9 +38,10 @@ FEATURES = ["calt", "liga", "ccmp", "locl", "rlig", "rclt"]
 # ss04 `</>`, ss05 `|>`, ss06 `&&`, ss07 `::`, ss08 `..=`, ss09 `=>`, ss10 `#[`; measured per set in a browser, #691). A canvas cannot name a font
 # feature, so the lookups of these sets are moved into `calt`, which every browser applies by default. The switch for people who do not want
 # ligatures is then the product's own (the Ligatures setting), for every family alike. Add a family here when its ligatures sit in a set
-# (Paper Mono: ss01, J1841).
+# (Paper Mono: ss01 holds its whole ligature set, found by listing its GSUB features, #691).
 MONASPACE_SETS = [f"ss{n:02d}" for n in range(1, 11)]
 PROMOTE_TO_CALT: dict[str, list[str]] = {f"monaspace-{name}": MONASPACE_SETS for name in ("neon", "argon", "xenon", "radon", "krypton")}
+PROMOTE_TO_CALT["paper-mono"] = ["ss01"]
 WEIGHT_RANGE = (400, 700)
 RENAMED_IDS = (1, 3, 4, 6, 16, 17, 21, 22)  # family, unique id, full name, postscript, typographic names
 

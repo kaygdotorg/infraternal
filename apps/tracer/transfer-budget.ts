@@ -134,7 +134,8 @@ const familyBudgets: Record<string, { critical?: number; total: number }> = {
   "inconsolata": { total: 26 * KB },
   "0xproto": { total: 50 * KB },
   "lilex": { total: 70 * KB },
-  "paper-mono": { total: 24 * KB },
+  // 25 KB: ss01 (the ligature set) moved into calt in the subset, +4.6 KB (#691).
+  "paper-mono": { total: 25 * KB },
   "monaspace-argon": { total: 104 * KB },
   "monaspace-xenon": { total: 107 * KB },
   "monaspace-radon": { total: 152 * KB },

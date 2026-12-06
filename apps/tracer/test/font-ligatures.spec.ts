@@ -90,7 +90,7 @@ const changed = (a: number[], b: number[]): number => {
 };
 
 /** Fonts of every kind of fit: natural advance equal to the cell (Maple, Fira), different from it (Cascadia, Lilex, Martian, Iosevka), placed glyph by glyph (Monaspace), and without ligatures. */
-const SAMPLE = ["maple-mono-nf", "fira-code", "monaspace-neon", "jetbrains-mono", "cascadia-code", "lilex", "martian-mono", "iosevka", "geist-mono", "recursive-mono"];
+const SAMPLE = ["maple-mono-nf", "fira-code", "monaspace-neon", "jetbrains-mono", "cascadia-code", "lilex", "martian-mono", "iosevka", "geist-mono", "recursive-mono", "paper-mono"];
 
 for (const font of FONTS.filter((f) => SAMPLE.includes(f.id))) {
   for (const dpr of [1, 2]) {
