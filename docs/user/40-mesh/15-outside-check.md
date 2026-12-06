@@ -4,7 +4,7 @@
 
 One of your other machines checks once that infraternal's own ports can be reached from outside.
 
-infraternal opens its own ports on the machine's firewall. It cannot see a firewall in front of the machine, such as a cloud provider's firewall, a security group or a router's NAT. So after its listeners start, infraternal asks another of your mesh machines, outside this machine's network, to reach them once. If that machine cannot reach a listener, the Inbox says so.
+infraternal opens its own ports on the machine's firewall. It cannot see a firewall in front of the machine, such as a cloud provider's firewall, a security group or a router's NAT. So after its listeners start, infraternal asks another of your mesh machines, outside this machine's network, to reach them once. The server records the result on that node.
 
 ## What is checked
 
@@ -34,7 +34,7 @@ Nothing runs on a schedule. While nothing changes, the check sends nothing and w
 
 ## Reading the result
 
-The result shows on the node in the mesh list. A failure also shows in the Inbox:
+The server records each result on the node in its mesh list. The app does not show these results yet. The results are:
 
 - **Blocked from outside**: "Reachable on this machine, blocked before it (cloud firewall or NAT?)". The outside machine got no answer. Open the port and protocol in the provider's firewall or security group, or forward it in the NAT. Then restart the infraternal agent on that machine to check again.
 - **Refused from outside**: the address answered but refused the connection. Something in front of the machine, or its own firewall, rejects the port.
