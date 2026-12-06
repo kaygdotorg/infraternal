@@ -9,9 +9,11 @@
  */
 import { expect, test, type Page } from "playwright/test";
 
+/** Opens the layout-share dialog from the palette on the clusters mock, so its view chips are on screen. */
 const open = async (page: Page): Promise<void> => {
   await page.goto("/?mock=1&proto=clusters&scene=7&theme=ink&bg=soft&look=solid");
   await expect(page.locator(".cl-mockup")).toBeVisible({ timeout: 20_000 });
+  // sleep: the camera must come to rest before the palette opens; the mock has no ready flag to wait on (same wait as clusters.spec.ts)
   await page.waitForTimeout(500);
   await page.keyboard.press("Control+Shift+K");
   await page.keyboard.type("share layout");
