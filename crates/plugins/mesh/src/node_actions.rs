@@ -439,6 +439,7 @@ struct RelayDnsTestOwner {
     depth: usize,
 }
 
+/// The holder of the protected-list test guard; see [`RelayDnsTestGuard`].
 #[cfg(all(
     test,
     feature = "mesh-dns",
@@ -451,6 +452,7 @@ static RELAY_DNS_TEST_OWNER: std::sync::Mutex<RelayDnsTestOwner> =
         depth: 0,
     });
 
+/// Wakes waiting tests when the last guard drops; see [`RelayDnsTestGuard`].
 #[cfg(all(
     test,
     feature = "mesh-dns",
