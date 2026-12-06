@@ -154,6 +154,14 @@ impl Fixture {
 
     /// The same listener, admitting only sources that `peer` owns.
     async fn with_peer(peer: IpAddr) -> Self {
+        Self::with_handlers(peer, |handlers| handlers).await
+    }
+
+    /// Allow a test to supply a connection adapter around the same service handlers.
+    async fn with_handlers(
+        peer: IpAddr,
+        adapt: impl FnOnce(Vec<Arc<dyn Handler>>) -> Vec<Arc<dyn Handler>>,
+    ) -> Self {
         let session = Uuid::new_v4();
         let directory = crate::socket_test_dir(format!("state/sessions/{}.sock", session.simple()));
         let state = sessions::state(Some(directory.path().join("state"))).unwrap();
@@ -194,11 +202,11 @@ impl Fixture {
                 }),
                 state: state.clone(),
             },
-            vec![
+            adapt(vec![
                 Arc::clone(&terminals) as Arc<dyn Handler>,
                 #[cfg(feature = "logs")]
                 logs.clone(),
-            ],
+            ]),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -268,6 +276,16 @@ impl Fixture {
     /// Admit a logs producer through the same TLS path as terminals.
     #[cfg(feature = "logs")]
     async fn admit_logs(&self, permission: &[u8]) -> io::Result<Client> {
+        self.logs_request(permission, serde_json::json!({})).await
+    }
+
+    /// Present the request verbatim so the collector decides what to accept.
+    #[cfg(feature = "logs")]
+    async fn logs_request(
+        &self,
+        permission: &[u8],
+        request: serde_json::Value,
+    ) -> io::Result<Client> {
         tokio::time::timeout(
             BOUND,
             Client::admit(
@@ -276,7 +294,7 @@ impl Fixture {
                 std::slice::from_ref(&self.ca.certificate),
                 permission,
                 &self.client,
-                serde_json::json!({}),
+                request,
                 None,
             ),
         )
@@ -335,6 +353,11 @@ impl Fixture {
             .expect("the shim ended")
     }
 }
+
+/// Exercise the collector's admission and frame refusals over the node listener.
+#[cfg(feature = "logs")]
+#[path = "node_service_logs_tests.rs"]
+mod logs_refusals;
 
 /// Read until the output holds `marker`.
 async fn output_until(client: &mut Client, marker: &[u8]) {
