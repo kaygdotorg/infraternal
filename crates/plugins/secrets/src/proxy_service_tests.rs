@@ -129,7 +129,7 @@ fn recent_audit_ignores_records_outside_the_recent_page() {
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("audit.jsonl");
     let audit = Audit::open(path.clone()).unwrap();
-    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    let mut file = Vec::new();
     writeln!(file, "obsolete synthetic record").unwrap();
     for time in 0..100 {
         let row = AuditRow {
@@ -146,7 +146,7 @@ fn recent_audit_ignores_records_outside_the_recent_page() {
         serde_json::to_writer(&mut file, &row).unwrap();
         writeln!(file).unwrap();
     }
-    drop(file);
+    write_at_audit_end(&path, &file);
     let rows = audit.recent().unwrap();
     assert_eq!(rows.len(), 100);
     assert_eq!(rows.first().map(|row| row.time), Some(0));
@@ -953,12 +953,7 @@ async fn audit_crash_child() {
             assert_eq!(row.result, UseResult::Started);
             row.result = UseResult::Acknowledged;
             let data = serde_json::to_vec(&row).unwrap();
-            OpenOptions::new()
-                .append(true)
-                .open(&audit.path)
-                .unwrap()
-                .write_all(&data[..data.len() / 2])
-                .unwrap();
+            write_at_audit_end(&audit.path, &data[..data.len() / 2]);
         }
         stop_at_checkpoint(&checkpoint_directory);
     }));
@@ -1418,12 +1413,7 @@ async fn audit_list_shares_the_lock_without_repairing_the_tail() {
     assert!(!path.exists());
     let audit = Audit::open(path.clone()).unwrap();
     audit.record(&crash_row(1, UseResult::Started)).unwrap();
-    OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .unwrap()
-        .write_all(b"partial row")
-        .unwrap();
+    write_at_audit_end(&path, b"partial row");
     let lock = Audit::lock_disk(&File::open(&path).unwrap(), FlockArg::LockShared).unwrap();
     let listed = tokio::time::timeout(
         Duration::from_secs(2),
@@ -1446,4 +1436,12 @@ async fn audit_list_shares_the_lock_without_repairing_the_tail() {
     let alias = directory.path().join("hard-link");
     std::fs::hard_link(&audit.path, alias).unwrap();
     assert!(read_audit(&audit.path).is_err());
+}
+
+/// Write bytes where the committed rows end, as an interrupted append would leave them.
+fn write_at_audit_end(path: &std::path::Path, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt as _;
+    let file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let end = Audit::data_end(&file).unwrap();
+    file.write_all_at(bytes, end).unwrap();
 }
