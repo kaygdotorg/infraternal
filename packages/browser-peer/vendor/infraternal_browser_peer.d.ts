@@ -86,15 +86,19 @@ export class PqHandshake {
      */
     hello(): Uint8Array;
     /**
-     * Start an attempt bound to both `WireGuard` keys, the target host and the pair token,
-     * trusting only `node_identity` (the node's raw composite public key, pinned from the
-     * roster, never taken from the lease response).
+     * Start an attempt bound to both `WireGuard` keys, the lease's target host and the pair
+     * token, trusting only the caller's roster pin: `node_host_id` (the 16-byte host the
+     * caller means to reach) and `node_identity` (that host's raw composite public key).
+     * Neither pin value is ever taken from the lease response.
+     *
+     * The transcript binds `lease_target_host_id`, and the node proof only verifies when it
+     * equals `node_host_id`, so a lease that names another host fails here.
      *
      * # Errors
      * Returns a JavaScript error string if a key or identifier has the wrong length, the
      * identity key does not parse, or the platform has no random source.
      */
-    constructor(node_identity: Uint8Array | number[], browser_wg: Uint8Array | number[], node_wg: Uint8Array | number[], target_host_id: Uint8Array | number[], pair_token: Uint8Array | number[]);
+    constructor(node_host_id: Uint8Array | number[], node_identity: Uint8Array | number[], browser_wg: Uint8Array | number[], node_wg: Uint8Array | number[], lease_target_host_id: Uint8Array | number[], pair_token: Uint8Array | number[]);
     /**
      * Feed one reply fragment; return `true` once the reply verified and the key exists.
      *
@@ -120,7 +124,7 @@ export interface InitOutput {
     readonly localkey_peer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly localkey_public_bytes: (a: number, b: number) => void;
     readonly pqhandshake_hello: (a: number, b: number) => void;
-    readonly pqhandshake_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;
+    readonly pqhandshake_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => void;
     readonly pqhandshake_receive: (a: number, b: number, c: number, d: number) => void;
     readonly ring_core_0_17_14__bn_mul_mont: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly __wbindgen_export: (a: number) => void;

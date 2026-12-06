@@ -255,35 +255,43 @@ export class PqHandshake {
         }
     }
     /**
-     * Start an attempt bound to both `WireGuard` keys, the target host and the pair token,
-     * trusting only `node_identity` (the node's raw composite public key, pinned from the
-     * roster, never taken from the lease response).
+     * Start an attempt bound to both `WireGuard` keys, the lease's target host and the pair
+     * token, trusting only the caller's roster pin: `node_host_id` (the 16-byte host the
+     * caller means to reach) and `node_identity` (that host's raw composite public key).
+     * Neither pin value is ever taken from the lease response.
+     *
+     * The transcript binds `lease_target_host_id`, and the node proof only verifies when it
+     * equals `node_host_id`, so a lease that names another host fails here.
      *
      * # Errors
      * Returns a JavaScript error string if a key or identifier has the wrong length, the
      * identity key does not parse, or the platform has no random source.
+     * @param {Uint8Array | number[]} node_host_id
      * @param {Uint8Array | number[]} node_identity
      * @param {Uint8Array | number[]} browser_wg
      * @param {Uint8Array | number[]} node_wg
-     * @param {Uint8Array | number[]} target_host_id
+     * @param {Uint8Array | number[]} lease_target_host_id
      * @param {Uint8Array | number[]} pair_token
      */
-    constructor(node_identity, browser_wg, node_wg, target_host_id, pair_token) {
+    constructor(node_host_id, node_identity, browser_wg, node_wg, lease_target_host_id, pair_token) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
-            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
+            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5;
             try {
-                ptr0 = passArray8ToWasm0(node_identity, wasm.__wbindgen_export5);
+                ptr0 = passArray8ToWasm0(node_host_id, wasm.__wbindgen_export5);
                 len0 = WASM_VECTOR_LEN;
-                ptr1 = passArray8ToWasm0(browser_wg, wasm.__wbindgen_export5);
+                ptr1 = passArray8ToWasm0(node_identity, wasm.__wbindgen_export5);
                 len1 = WASM_VECTOR_LEN;
-                ptr2 = passArray8ToWasm0(node_wg, wasm.__wbindgen_export5);
+                ptr2 = passArray8ToWasm0(browser_wg, wasm.__wbindgen_export5);
                 len2 = WASM_VECTOR_LEN;
-                ptr3 = passArray8ToWasm0(target_host_id, wasm.__wbindgen_export5);
+                ptr3 = passArray8ToWasm0(node_wg, wasm.__wbindgen_export5);
                 len3 = WASM_VECTOR_LEN;
-                ptr4 = passArray8ToWasm0(pair_token, wasm.__wbindgen_export5);
+                ptr4 = passArray8ToWasm0(lease_target_host_id, wasm.__wbindgen_export5);
                 len4 = WASM_VECTOR_LEN;
+                ptr5 = passArray8ToWasm0(pair_token, wasm.__wbindgen_export5);
+                len5 = WASM_VECTOR_LEN;
             } catch (e) {
+                if (ptr5) { wasm.__wbindgen_export4(ptr5, len5 * 1, 1); }
                 if (ptr4) { wasm.__wbindgen_export4(ptr4, len4 * 1, 1); }
                 if (ptr3) { wasm.__wbindgen_export4(ptr3, len3 * 1, 1); }
                 if (ptr2) { wasm.__wbindgen_export4(ptr2, len2 * 1, 1); }
@@ -291,7 +299,7 @@ export class PqHandshake {
                 if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
                 throw e;
             }
-            wasm.pqhandshake_new(retptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
+            wasm.pqhandshake_new(retptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
