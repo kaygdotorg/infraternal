@@ -1968,6 +1968,18 @@ impl RuntimeState {
             .map(|peer| PublicKey(*peer.public_key.as_bytes()))
             .filter(|key| !kept.contains(key))
             .collect();
+        // End the proofs of re-addressed peers before the write below, and wait until they
+        // have stopped. A proof points its peer at the address it checks before every attempt
+        // (`point_at`); one still pending when the write lands would point the peer back at
+        // the old address, and the initiation sent for the new one would go there too. A
+        // failed write leaves those proofs ended, which is safe: their senders close, and the
+        // caller treats that as "not proven" (#705, J1921).
+        #[cfg(feature = "relay")]
+        for key in &overwritten {
+            if let Some(proof) = self.proofs.remove(key) {
+                proof.stop().await;
+            }
+        }
         if !changed.is_empty() || !retired.is_empty() {
             // One device transaction: packet workers never see a half-applied snapshot.
             //
@@ -4309,15 +4321,18 @@ mod tests {
                 .is_err()
         );
         assert!(state.proofs.is_empty());
+        // The apply starts a new initiation. Read it before the stale reply goes in: the
+        // engine sends the initiation to the address it has when its task runs, and a stale
+        // reply that arrived first could change that address, so the initiation would leave
+        // for the old one and this read would wait for nothing (#705, J1921). The same round
+        // trip confirms the new endpoint carries the handshake.
+        let (current_reply, current_initiator) = held_handshake_response(&newer, &mut peer).await;
         direct
             .send_to(&stale_reply, initiator)
             .await
             .expect("deliver the obsolete proof reply");
-        // The apply starts a new initiation. This round trip lets the receive worker consume
-        // the stale packet and confirms the new endpoint still carries the handshake.
-        let (current_reply, initiator) = held_handshake_response(&newer, &mut peer).await;
         newer
-            .send_to(&current_reply, initiator)
+            .send_to(&current_reply, current_initiator)
             .await
             .expect("reply through the new endpoint");
         assert_eq!(
