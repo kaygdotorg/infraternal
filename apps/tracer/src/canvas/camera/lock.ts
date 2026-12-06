@@ -12,7 +12,7 @@
 import type { Ctx, ViewRec, WinRec } from "../context";
 import type { ViewId } from "../model/types";
 import { COLUMN_GAP, type Rect } from "../layout/geometry";
-import { columnEls, scrollToWindow } from "../layout/columns";
+import { SCROLL_REST, columnEls, scrollToWindow } from "../layout/columns";
 import { drawnWidthOf } from "../layout/column-els";
 import { isFreeView, nearestStop as nearest, stopsFor as stops, type Stops } from "../layout/stops";
 import { onDemand } from "../../on-demand";
@@ -124,6 +124,8 @@ export function createNav(cx: Ctx): Nav {
   let settleTimer = 0;
   const settle = (): void => { window.clearTimeout(settleTimer); settleTimer = window.setTimeout(() => { rows?.follow(); }, 160); };
   viewport.addEventListener("scroll", settle, { capture: true, passive: true, signal: cx.signal });
+  // A column's scroll spring can arrive on a frame that does not move it (no scroll event): its arrival re-arms the timer too.
+  viewport.addEventListener(SCROLL_REST, settle, { capture: true, passive: true, signal: cx.signal });
   return {
     settled: settle,
     stopsFor, nearestStop, goStop, windowInView: (c) => rows?.windowInView(c), applyCanvasLock, overviewCam, flyView,

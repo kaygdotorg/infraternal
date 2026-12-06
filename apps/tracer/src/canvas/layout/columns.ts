@@ -68,18 +68,43 @@ export function stepTargets(colEl: HTMLElement): HTMLElement[] {
   return [...seen.entries()].sort((a, b) => a[0] - b[0]).map(([, w]) => w);
 }
 
-/** Springs a column's scroll to a window's start. A step in flight is retargeted, never dropped. */
+/**
+ * The event a scroller gets when its scroll spring has arrived and its `data-wheel` mark is gone. The last frame of a spring
+ * can leave `scrollTop` where it was (no `scroll` event follows), so anything that waits for a column to come to rest listens
+ * for this as well (camera/lock.ts re-arms the rows view's `follow` with it).
+ */
+export const SCROLL_REST = "cl-scroll-rest";
+
+/** Clears the "scrolling to a window" mark on `box`, if it is there, and says so with {@link SCROLL_REST}. */
+function arrived(box: HTMLElement): void {
+  if (box.dataset.wheel === undefined) return;
+  delete box.dataset.wheel;
+  box.dispatchEvent(new Event(SCROLL_REST));
+}
+
+/**
+ * Springs a column's scroll to a window's start. A step in flight is retargeted, never dropped. While the spring runs the
+ * scroller carries `data-wheel`; the mark always clears when the scroll is where it was sent, including when it is already
+ * there (nothing to animate, so no mark) and when something else moved it there since the last step (#580, J1916).
+ */
 export function scrollColumn(colEl: HTMLElement, top: number, instant = false): void {
   const box = scrollerOf(colEl);
   const target = clamp(top, 0, box.scrollHeight - box.clientHeight);
   let run = scrolls.get(box);
-  if (reduced.matches || instant) { if (run) run.target = target; run?.sp.set(target, true); box.scrollTop = target; delete box.dataset.wheel; return; }
+  // The new target first: the re-sync below writes through the spring, and a write that lands on the target clears the mark.
+  if (run) run.target = target;
+  if (reduced.matches || instant || Math.abs(box.scrollTop - target) < 0.5) {
+    run?.sp.set(target, true);
+    box.scrollTop = target;
+    arrived(box);
+    return;
+  }
   const idle = box.dataset.wheel === undefined;
   box.dataset.wheel = "";
   if (run && idle) run.sp.set(box.scrollTop, true); // the column was moved by something else since: start from where it is
   if (!run) {
     const own = { sp: undefined as unknown as Spring, target };
-    own.sp = restPx(new Spring(box.scrollTop, (v) => { box.scrollTop = v; if (v === own.target) delete box.dataset.wheel; }, { visualDuration: 0.24 }));
+    own.sp = restPx(new Spring(box.scrollTop, (v) => { box.scrollTop = v; if (v === own.target) arrived(box); }, { visualDuration: 0.24 }));
     scrolls.set(box, own);
     run = own;
   }
