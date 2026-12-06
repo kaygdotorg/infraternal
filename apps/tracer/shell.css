@@ -56,7 +56,7 @@
 /* The other way to centre (`items=fixed`): the closed list is centred and stays; an opened section grows downwards. */
 .sh-sidebar[data-items="fixed"] .sh-block-app > .sh-tree { margin-block: max(0px, calc(50cqh - var(--sh-section-count) * var(--row) / 2)) auto; }
 /* A short window or a phone: one scroll for everything, and the Inbox is one row with its count. */
-.sh-scroll { display: contents; }
+.sh-scroll { display: flex; flex: 1 1 auto; flex-direction: column; gap: var(--sh-space-12); min-height: 0; }
 .sh-sidebar[data-one-scroll] .sh-scroll { display: block; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .sh-sidebar[data-one-scroll] .sh-block-workspaces { margin-bottom: var(--sh-space-12); }
 .sh-sidebar[data-one-scroll] .sh-block { flex: none; min-height: auto; max-height: none; overflow: visible; container-type: normal; contain: none; }

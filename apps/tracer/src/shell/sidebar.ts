@@ -204,8 +204,8 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
   }));
   const edges = edgesOf([blocks, own.block, app.block]);
   /**
-   * The shared scroller's edges exist only while it is a box of its own (a phone, a short window): a tall sidebar lays it out as
-   * `display: contents`, which has no box for an edge to follow and would draw one at the wrong size.
+   * The shared scroller's edges exist only while it scrolls (a phone, a short window): a tall sidebar leaves the scrolling to the
+   * two lists, which have their own edges.
    */
   let scrollEdges: Edge[] = [];
   const syncScrollEdges = (): void => {
