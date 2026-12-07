@@ -3,7 +3,7 @@
  * Settings → You → Apps against the real server (J1814, D343, D370): a key made through the real device-approval flow is listed
  * under "Sign-in keys", and Revoke removes it on the server. No test double: the server's own `/auth/api-list` and
  * `/auth/api-revoke` answer, so the page and the server cannot drift apart unnoticed. The page lives in the shell
- * (`#/settings/you/apps`, #691) and is opened by its address, as a link would.
+ * (`#/settings/you/apps`, #691) and is opened by its address once the shell has started.
  */
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
@@ -52,8 +52,11 @@ for (const size of sizes) {
         throw error;
       }
       await expect.poll(async () => (await post("device-redeem", { token: poll })).status, { timeout: 60_000, intervals: [2_000, 4_000, 8_000] }).toBe(200);
-      await page.goto(`${server.origin}/#/settings/you/apps`);
+      // A full load: the approval page has already dropped `device_code` from its address, so a goto that only adds a hash
+      // would stay on the approval page without starting the app. Apps is then opened by its address, as a link would.
+      await page.goto(server.origin);
       await page.locator(".sh-root").waitFor();
+      await page.evaluate(() => { location.hash = "#/settings/you/apps"; });
 
       const live = page.locator(".sh-root .ui-window[aria-current] .cl-keys-live");
       await expect(live.locator("h3.ui-ts-title")).toHaveText(["Sign-in keys"], { timeout: 20_000 });
