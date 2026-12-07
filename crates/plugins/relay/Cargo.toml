@@ -39,6 +39,7 @@ tokio-rustls = { workspace = true, optional = true }
 [dev-dependencies]
 bytes.workspace = true
 quinn.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [target.'cfg(unix)'.dependencies]
