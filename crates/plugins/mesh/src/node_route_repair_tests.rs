@@ -23,7 +23,7 @@ fn fixture(peers: u32) -> (Node, std::path::PathBuf) {
         .mode(0o700)
         .create(&directory)
         .expect("private fixture directory");
-    let mut node = Node::restore_with_engine(&directory, EngineKind::Kernel).expect("node");
+    let mut node = Node::restore(&directory).expect("node");
     node.up().expect("owned link");
     node.route_repair.take();
     let inventory = (2..peers + 2)

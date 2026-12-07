@@ -733,9 +733,15 @@ mod tests {
             ("iptables-999999.0.0", Tool::IptablesNftRestore),
         ] {
             let program = scratch.tool(&format!("{package}/bin/{}", tool.binary()), 0o755);
+            // The store names a path by its content, so identical fixtures made by parallel test
+            // processes would be one path: one process's cleanup would delete it under another.
+            // This process id makes the content, and so the store path, this process's own.
             std::fs::write(
                 &program,
-                "#!/bin/sh\necho j592-not-a-firewall-tool >&2\nexit 1\n",
+                format!(
+                    "#!/bin/sh\necho j592-not-a-firewall-tool-{} >&2\nexit 1\n",
+                    std::process::id()
+                ),
             )
             .expect("test fixture");
             let added = Command::new(&nix_store)

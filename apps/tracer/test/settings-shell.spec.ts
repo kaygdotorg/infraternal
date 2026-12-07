@@ -27,7 +27,7 @@ import { expectInlineSettingCard } from "./settings-card-row-audit";
 import { QUERY_OUTPUT } from "./terminal-query-fixture";
 
 /** Where this spec saves its screenshots. */
-const captures = tracerEvidencePath("shell-settings");
+const captures = tracerEvidencePath("settings-shell");
 mkdirSync(captures, { recursive: true });
 /** Half a pixel: the tolerance for sub-pixel layout differences. */
 const HALF = 0.5;
@@ -466,6 +466,21 @@ test("a choice row is picked and saved at once", async ({ page }) => {
   expect(await checkRows(page)).toBeGreaterThan(0);
   await edges.locator(".ui-tab", { hasText: "Lines" }).click();
   await expect(edges.locator(".ui-tab[aria-selected='true']")).toHaveText("Lines");
+});
+
+// The opt-in browser mesh peer switch (D163, #580) lives on the Developer page: off by default, and stored per browser
+// under the key browser-peer-flag.ts reads when a terminal opens.
+test("Developer offers the browser mesh peer switch, off by default and kept per browser", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openPage(page, "developer");
+  const peer = current(page).getByRole("switch", { name: "Browser mesh peer" });
+  await expect(peer).not.toBeChecked();
+  await peer.click();
+  await expect(peer).toBeChecked();
+  expect(await page.evaluate(() => localStorage.getItem("infraternal.dev.browserMeshPeer"))).toBe("1");
+  await peer.click();
+  await expect(peer).not.toBeChecked();
+  expect(await page.evaluate(() => localStorage.getItem("infraternal.dev.browserMeshPeer"))).toBeNull();
 });
 
 for (const [name, viewport, scale, mobile] of [["desktop", { width: 1440, height: 900 }, 2, false], ["phone", { width: 393, height: 852 }, 3, true]] as const) {

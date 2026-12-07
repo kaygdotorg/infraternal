@@ -20,6 +20,7 @@ import { loadEngine } from "./engine-wasm";
 import { mountTerminalCursorLayer, type TerminalCursorLayer } from "../../../packages/ui/src/terminal-cursor-layer";
 import { replayedSize, StaleScreenWatch, staleWaitMs, type ScreenSize } from "./stale-screen";
 import { DEFAULT_FONT_ID, fontById, fontStack, loadFont, type MonoFont } from "../../../packages/ui/src/fonts";
+import { installLigatureDrawing, ligaturesEnabled, LIGATURES_EVENT, supportsTextRendering } from "./terminal-ligatures";
 import { terminalTouch } from "./terminal-touch";
 import { selectionColors, THEMES } from "../../../packages/ui/src/themes";
 import { installWrapAwareSelection, type SelectableTerminal } from "./terminal-wrap-selection";
@@ -679,7 +680,7 @@ export class TerminalClient {
       // Weights go in before the first measurement so the grid is measured from the face it draws.
       client.installFontWeights();
       client.remeasureFont();
-      client.keepLigaturesOff();
+      client.installLigatures();
       client.installCursorLayerHook();
       client.registerGlass();
       client.loadStyledFaces();
@@ -1155,6 +1156,7 @@ export class TerminalClient {
     this.hiddenOutputChannel?.port2.close();
     this.hiddenOutputChannel = undefined;
     this.cancelHiddenSnapshot();
+    window.removeEventListener(LIGATURES_EVENT, this.onLigatures);
     window.removeEventListener("blur", this.onBlinkEnvironment);
     window.removeEventListener("focus", this.onBlinkEnvironment);
     this.stopCaretRange?.();
@@ -2544,31 +2546,58 @@ export class TerminalClient {
   }
 
   /**
-   * Terminal ligatures stay off, on purpose (D175, measured in test/font-maple.spec.ts).
-   *
-   * The renderer draws a run of plain ASCII cells with one fillText and a canvas
-   * letterSpacing that stretches the font's natural advance onto the device-pixel cell
-   * (cell = round(advance x dpr) / dpr). Chromium turns Maple Mono's contextual
-   * ligatures off whenever letterSpacing is non-zero, and the spacing is zero only when
-   * the natural advance already equals the cell. So with the default `auto` text
-   * rendering the same text would show ligatures on one display and not on another,
-   * and a colour or style change would split them mid-sequence. Rather than ship that,
-   * choose "optimizeSpeed", which disables ligatures and kerning in every case and
-   * leaves every glyph exactly on its cell.
-   *
-   * A canvas resize resets the context's state, so the mode is applied at the start of
-   * every render instead of once.
+   * Whether coding ligatures show now: the account's switch is on and the font has them. This one answer decides the text
+   * rendering mode, the glyph placement and the run drawing below, so they can never disagree.
    */
-  private keepLigaturesOff(): void {
+  private ligaturesActive(): boolean {
+    return ligaturesEnabled() && this.font.ligatures === true;
+  }
+
+  /**
+   * Chooses how the renderer's text meets the font's ligatures (D175 kept them off; the owner turned them on by default, #691).
+   *
+   * The renderer draws a run of plain ASCII cells with one fillText and a canvas letterSpacing that stretches the font's natural
+   * advance onto the device-pixel cell (cell = round(advance x dpr) / dpr). Chromium turns contextual alternates off whenever
+   * letterSpacing is non-zero, and the spacing is zero only when the natural advance already equals the cell. So on its own the
+   * same text would show ligatures on one display and not on another, and a colour change would split them mid-sequence.
+   *
+   * The renderer's text rendering therefore stays "optimizeSpeed" (no ligatures, no kerning, the fast shaping path) for every run, as it
+   * always was, and `installLigatureDrawing` draws only the words that can form a ligature another way: full shaping, no letter spacing, the
+   * context scaled sideways onto their cells. So a screen without such words costs nothing extra, and one with them pays only for those words.
+   * With ligatures inactive (switched off, or a font that has none) every call goes straight to the browser, as before.
+   *
+   * A canvas resize resets the context's state, so the mode is applied at the start of every render instead of once.
+   */
+  private installLigatures(): void {
     const renderer = this.ghostty.renderer;
     const context = renderer?.ctx;
     if (!renderer || !context) return;
     const render = renderer.render.bind(renderer);
+    // Asked of the prototype, once, before anything is assigned: on a browser without the property an assignment makes an own property on the
+    // context, and "in context" would then say yes for ever (seen in Safari).
+    const hasTextRendering = supportsTextRendering();
     renderer.render = (...args) => {
-      context.textRendering = "optimizeSpeed";
+      if (hasTextRendering) context.textRendering = "optimizeSpeed";
       render(...args);
     };
+    installLigatureDrawing(context, {
+      active: () => this.ligaturesActive(),
+      cellWidth: () => renderer.getMetrics().width,
+      naturalWidth: () => renderer.naturalCellWidth ?? renderer.getMetrics().width,
+      perGlyph: () => this.font.placeGlyphs === true,
+      // Safari's canvas has no `textRendering`, so it shapes ligatures whatever the renderer asks; the switch then needs glyph-by-glyph drawing.
+      suppress: () => !ligaturesEnabled() && this.font.ligatures === true && !hasTextRendering,
+    });
+    window.addEventListener(LIGATURES_EVENT, this.onLigatures);
+    this.applyGlyphPlacement();
   }
+
+  /** The account switched ligatures: pick the placement mode again and redraw every row, once. */
+  private readonly onLigatures = (): void => {
+    if (this.closed) return;
+    this.applyGlyphPlacement();
+    this.repaintAll();
+  };
 
   /**
    * The renderer asks the canvas for plain, bold and italic text with the keywords `bold` and
@@ -2640,7 +2669,9 @@ export class TerminalClient {
   private applyGlyphPlacement(): void {
     const context = this.ghostty.renderer?.ctx;
     if (!context) return;
-    if (this.font.placeGlyphs) Object.defineProperty(context, "letterSpacing", { value: undefined, writable: true, configurable: true });
+    // A font with ligatures that is placed glyph by glyph shows the whole run to the ligature drawing, which then places the plain
+    // stretches itself, so the renderer must see letter spacing exactly then.
+    if (this.font.placeGlyphs && !this.ligaturesActive()) Object.defineProperty(context, "letterSpacing", { value: undefined, writable: true, configurable: true });
     else delete (context as { letterSpacing?: string }).letterSpacing;
   }
 

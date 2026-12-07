@@ -118,6 +118,7 @@
 .ui-select-list { z-index: calc(var(--z-overlay) + 6); display: flex; flex-direction: column; padding: 0.25rem; overflow: hidden; }
 .ui-select-options { display: grid; min-block-size: 0; max-block-size: min(19rem, 54vh); gap: 0.125rem; overflow: auto; overscroll-behavior: contain; }
 .ui-select-option { min-block-size: var(--ui-control-h); min-inline-size: 0; padding: 0 0.625rem; border: 0; border-radius: var(--r-xs); background: transparent; color: var(--fg); font: var(--ui-type-body); text-align: start; cursor: pointer; }
+.ui-select-note { margin-inline-start: 0.625rem; color: var(--ui-text-secondary); font: var(--sh-type-detail, var(--ui-type-label)); }
 .ui-select-option[aria-selected="true"] { background: var(--ui-row-selected, var(--accent-soft)); }
 .ui-select-option:focus-visible { background: var(--hover); }
 @media (hover: hover) { .ui-select-option:not([aria-selected="true"]):hover { background: var(--hover); } }

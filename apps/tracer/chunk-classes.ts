@@ -11,8 +11,8 @@
  *
  * A chunk that more than one class reaches belongs to the earliest: critical, then deferred, then on demand.
  *
- * The only hand-kept input is the list of deferred roots (the places the app lazily enters the canvas or
- * warms its offline drawing cache after sign-in);
+ * The only hand-kept input is the list of deferred roots (the places the app lazily enters the canvas, and the
+ * offline shell worker, which the browser fetches after the first screen);
  * on-demand roots are found by their file name, and chunk names are never listed, so a rebuild, a split or a merge
  * of chunks cannot make the gate stale.
  */
@@ -23,7 +23,7 @@ export interface MetaOutput {
   inputs: Record<string, unknown>;
 }
 
-/** The signed-in session host and offline drawing roots load after the first screen; their exclusive imports are deferred. */
+/** The signed-in session host, the offline drawing roots and the offline shell worker load after the first screen; their exclusive imports are deferred. */
 export const DEFERRED_ROOTS = ["src/canvas/product.ts", "src/canvas/sessions/hosts.ts", "src/offline-drawing.ts", "src/offline.worker.ts"];
 /** Modules the person's action loads: named `*.on-demand.ts`. */
 export const ON_DEMAND_PATTERN = /\.on-demand\.ts$/;

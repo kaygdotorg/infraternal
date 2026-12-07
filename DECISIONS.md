@@ -6640,3 +6640,192 @@ access (#341 B19).
      - These surfaces follow D452: grill and mockup first.
      - **Rejected:** fixed templates only; a bigger font in place; a QR code
        always visible on the item page (it shows secrets to any camera).
+
+456. **GotaTun is the only mesh engine; kernel WireGuard is removed (owner,
+     2026-12-05, #260; amends D169, D346 and D384):**
+     - **Owner's words.** "WTF lol that should have been the case when we
+       switched to GotaTun", answering whether to remove the kernel
+       WireGuard fallback.
+     - **One engine.** Every machine runs the GotaTun userspace engine.
+       The per-machine kernel opt-out from D346 and the
+       `INFRATERNAL_MESH_ENGINE` variable are removed. The netlink kernel
+       WireGuard driver from D169 is deleted. Netlink stays for TUN links,
+       addresses and routes.
+     - **Update path.** A stored "kernel" engine record is replaced at the
+       next start. A kernel link left by an earlier version is retired once:
+       its marker and device key must both be keys this installation can
+       prove, its private key becomes the GotaTun key, and the link is
+       deleted, so peers see the same public key. A link marked with our key
+       but holding another key is refused with a notice that names the link
+       and the command to remove it. This one-time code goes once every
+       machine has updated.
+     - **Enforcement.** GotaTun enforces access in userspace (D384). The nft
+       table stays an optional kernel guard only.
+     - **Rejected:** a hidden kernel fallback (two engines double the test
+       matrix for no product gain), and refusing to start a node with a
+       kernel record (an update must not break a working machine).
+
+457. **ring is removed everywhere, the browser included (owner, 2026-12-05,
+     #755; supersedes the browser exception of the 2026-12-04 choice 3a):**
+     "remove ring everywhere" ("deprecated anyways"). Native builds use
+     AWS-LC (D434). The browser channel uses the owner's choice e from the
+     same day, "agreed": libcrux for post-quantum operations plus dalek and
+     RustCrypto, and GotaTun's RustCrypto backend in the browser. cargo-deny
+     bans ring. A browser build has no C compiler, so a C dependency fails
+     the build.
+     - **Rejected:** keeping ring only in the browser WASM build (3a), and a
+       separate crypto stack per browser crate.
+
+458. **Liquid glass is dropped (owner, 2026-12-06, #691; ends D454):**
+     "agreed", to dropping the Liquid glass option after the bend outside
+     Chromium did not hold up under D454's "real or nothing" rule. There is
+     one glass material for every surface. The Liquid glass toggle, its tint
+     slider and the lens and refraction code are removed. The Transparency
+     levels (Solid, Frosted, Tinted, Clear) keep their own blur. The phone's
+     bars use the light Clear blur (about 4 px) that Liquid gave them, and
+     their tint adapts: 44 % at rest, raised or solid only where the page
+     behind needs it for 4.5:1 contrast.
+     - **Rejected:** keeping Liquid in Chromium only (a look that depends on
+       the browser), and one blur strength for every level (it would make
+       the Transparency setting do nothing).
+
+459. **The phone drawer lists every section (owner, 2026-12-06, #691):**
+     "b": the phone drawer lists every section, as the desktop sidebar
+     does. The Inbox sits below the list. Every row is 44 px high and
+     tappable.
+
+460. **Terminal sign-in shows match words and where the request came from
+     (owner, 2026-12-06, #768; extends the terminal sign-in of D311):**
+     "agreed". The terminal and the approval page show the same three words,
+     derived from the user code and the terminal's private poll token. A
+     link from someone else's sign-in shows words your terminal does not
+     show. The page says "Asked N min ago from <address>", and a caution
+     note appears when the request is older than 2 minutes or came from
+     another address. The words protect against a swapped link, not against
+     a person who started no sign-in; for that, the page says to approve only
+     a sign-in you started. The passkey tap stays the real approval.
+
+461. **The push signing key lives in a 0600 file (owner, 2026-12-06, #770):**
+     "agreed", and the owner asked "why not PQC?". The Web Push VAPID key
+     moves out of the database into `<data dir>/push-vapid.key` (mode
+     0600, written atomically, read without following links). The server
+     refuses a key file other accounts can read. Web Push fixes the
+     cryptography (RFC 8292 and 8291: P-256), so this key cannot be
+     post-quantum; under D434's platform limits it stays classical, and a
+     push message carries no content: only a type and a random id, with the
+     content fetched over post-quantum TLS. A server backup or move must
+     include the key file, or every browser has to subscribe again.
+
+462. **The browser extension links through the admin window (owner,
+     2026-12-06, #580; applies D333):** "agreed, most things should be
+     covered by the admin window". Approving a browser extension needs a
+     fresh admin window, like other sensitive changes. A closed window
+     answers that the window must be opened first.
+
+463. **A revoked API key keeps its own rate bucket (owner, 2026-12-06,
+     #580):** "agreed" (choice a). After revocation, requests with that key
+     are limited in a bucket of their own, keyed by a per-window hash held in
+     memory only. Neither the bearer nor its verifier is stored. They do not
+     share the bucket of unknown bearers.
+     - **Rejected:** moving revoked keys into the shared unknown-bearer
+       bucket (one leaked old key could use up everyone's unknown-bearer
+       budget).
+464. **Coding ligatures are on by default in the terminal (owner, 2026-12-05,
+     #691; supersedes the terminal part of D175):** "check which fonts have
+     ligatures, enable by default". The terminal draws coding ligatures on
+     the cell grid. A per-account Ligatures switch (with the per-device
+     override) turns them off. The font list marks which fonts form them.
+     D175's rule that the terminal shows ligatures only where every glyph
+     stays on its cell no longer applies. Where the switch lives is still
+     open (Z35).
+     - **Rejected:** keeping terminal ligatures off by default (against the
+       owner's words).
+465. **"Machines" is the one word for managed machines (owner, 2026-12-07):**
+     "Machines" (choice between the web's "Hosts" and the TUI's
+     "Machines"). Every user-facing text in the web app, CLI, TUI, iOS app
+     and docs says machine/machines. "infraternal agent" stays the name of
+     the host daemon. API field and scope names are a separate question.
+     - **Rejected:** "Hosts" (the TUI and the owner use "Machines");
+       keeping both (one product, one word).
+466. **A node's outside reachability answer is trusted through its mTLS
+     channel, not signed (owner, 2026-12-07, #705):** "if it already is
+     proven which node it's coming from then why ask". The answer arrives
+     on the node's own mutual TLS channel with the hybrid key exchange,
+     which already proves the node. No node signing key is added for it.
+     - **Rejected:** an ML-DSA-65 + Ed25519 signing key per node to sign
+       each answer (a new crypto piece that proves nothing more).
+467. **A damaged secrets audit log is set aside, never erased (owner,
+     2026-12-07, #609):** "agreed". If a zero byte sits inside the
+     committed part of `audit.jsonl` (only disk damage can cause it), the
+     file is renamed `audit.jsonl.damaged-<UTC time>`, a fresh log starts
+     with a row that names it, and the listing says an earlier log was set
+     aside. Acknowledged rows are never overwritten.
+     - **Rejected:** stopping all logging until a manual repair (the proxy
+       would run unlogged); zeroing the rest of the file (erases evidence).
+468. **The offline surfaces are approved; components are collision and
+     space aware (owner, 2026-12-07, #769):** "approve but move phone toasts
+     up such that it does not cover anything, please make sure generally
+     that components are collision and space aware". The four offline
+     surfaces ship as mocked: the offline copy toast, the "changes not sent
+     yet" toast, refusal toasts and Settings > Storage with "Remove offline
+     copy". Every floating component (toasts, sheets, menus, popovers)
+     places itself in free space and never covers another interactive
+     element, the tab bar, the dock strip, an open sheet or the keyboard.
+     - **Rejected:** fixed toast positions (they covered the window strip
+       above the dock on the phone).
+469. **"Hosts" is the one word for managed machines (owner, 2026-12-07;
+     supersedes D465):** "let's use "Hosts" globally rather". Every
+     user-facing text in the web app, CLI, TUI, iOS app and docs says
+     host/hosts. API scopes stay hosts:*. "infraternal agent" stays the name
+     of the host daemon.
+     - **Rejected:** "Machines" (D465, reversed the same day by the owner).
+470. **Feedback voice notes are sent as text only (owner, 2026-12-07,
+     #773):** "ofc, agreed". The recording becomes editable text on the
+     device and the sound is discarded. The review step says "Voice is sent
+     as text only".
+     - **Rejected:** sending the sound as well.
+471. **Secrets field display details (owner, 2026-12-07, #776):** "agreed as
+     long as you mean hidden in view". A concealed field (password, card
+     number, setup key) stays in its row, masked in place, with a Reveal
+     control; "Show large" and "Show as QR" first show a cover with Reveal.
+     The one-time-code ring repaints twice a second only while visible. A QR
+     of a one-time code needs Reveal first. File fields have no "Show large"
+     or QR. Rows reorder only in Edit mode. The QR limit rises from 213
+     bytes to about 1 KB with low error correction.
+     - **Rejected:** hiding concealed fields from the view; smooth per-frame
+       ring repaints; a 213-byte QR limit.
+472. **The Ligatures switch sits under the terminal font (owner,
+     2026-12-07, #691; closes Z35):** "it would be weird if fonts lived in one
+     place and ligatures lived in another". UI text always shows ligatures
+     (D175). The terminal Ligatures switch sits directly under the terminal
+     font picker, per account with the per-device override.
+     - **Rejected:** a separate Terminal > Display location.
+473. **The TUI ships directly (owner, 2026-12-07, #768):** "you can publish
+     it directly ... because the only user is me". After its style pass and
+     gate, `infraternal tui` merges and ships in the host install packages.
+474. **Web Push uses the standard RFC 8291 encryption until a post-quantum
+     successor is standardised (owner, 2026-12-07, #770; exception to D434):**
+     "as long as this is the standard ... fine by me". RFC 8291 is still the
+     published standard; draft-thomson-webpush-hpke-00 (July 2026, HPKE with
+     an optional PQ KEM) is a draft. The payload stays a fixed title and a
+     random id (D461). Revisit when the HPKE draft is published and browsers
+     ship it.
+     - **Rejected:** no Web Push until browsers offer PQ.
+475. **Nothing depends on the app being in the foreground; "Command
+     finished" uses a content-free signal (owner, 2026-12-07, #770):**
+     "agreed" and "nothing should depend on the user having the app
+     foregrounded". When a command ends, the shim tells the infraternal
+     agent, which tells the server that session X ended at time T; the
+     server sends the push (fixed title and random id, D461). The command,
+     its output and its exit status stay end-to-end. The server learns
+     nothing it cannot already infer from the session's traffic. Every
+     feature must keep working while no window is open or foregrounded.
+     - **Rejected:** notifications only while a window is open.
+476. **GotaTun spins briefly before parking when idle, on Linux (owner,
+     2026-12-07, #260, Z33):** "agreed". On by default on Linux with 2+
+     engine workers: up to 250 µs of spin before park, only after an idle
+     period, with the back-off that stops arming after 8 wasted spins. No
+     setting. Off on macOS, iOS and Windows. Measured: idle echo
+     225.7 -> 201.2 µs; idle CPU unchanged; extra CPU only for a steady
+     light trickle, capped by the back-off.
+     - **Rejected:** keeping park-only (slower first packet after a pause).

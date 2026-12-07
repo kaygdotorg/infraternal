@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Exercises the real shell entry points against the signed-in protocol test double. */
-import { expect, test } from "playwright/test";
+import { expect, test, type Page } from "playwright/test";
 
 /** The preview flag selects the existing product transport over the test double. */
 const fixture = "/?mock=1&proto=product&fresh=1&theme=ink";
@@ -71,6 +71,15 @@ test("a changed browser account releases its shell, saved drawing, and route", a
   expect(await page.evaluate(() => localStorage.getItem("tracer.sessions.other-account"))).toBe("[]");
 });
 
+/**
+ * What a signed-out page must show: the sign-in screen, and none of the shell, its windows, its palette or its notices.
+ * The sign-out tests below call it so a logout that leaves signed-in screens behind fails them.
+ */
+async function expectSignedOut(page: Page): Promise<void> {
+  await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator(".sh-root, .ui-window, .sh-sidebar, #palette, .ui-toast, .ui-confirm-tip, .ui-anchored-popover")).toHaveCount(0);
+}
+
 test("sign-out removes the shell route from the current history entry", async ({ page }) => {
   await page.request.post("/__mock/reset");
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
@@ -82,6 +91,7 @@ test("sign-out removes the shell route from the current history entry", async ({
   await page.getByRole("menuitem", { name: "Sign out" }).click();
   await page.locator(".ui-confirm-yes").click();
   await expect(shell).toHaveCount(0);
+  await expectSignedOut(page);
   expect(new URL(page.url()).hash).toBe("");
 });
 
@@ -128,6 +138,7 @@ for (const entry of ["second tab", "reload"] as const) {
       await signingOut.getByRole("menuitem", { name: "Sign out" }).click();
       await signingOut.locator(".ui-confirm-yes").click();
       await expect(shell).toHaveCount(0);
+      await expectSignedOut(signingOut);
       const stored = await signingOut.evaluate(([selected, other]) => ({
         request: localStorage.getItem("test-extension-stop"),
         selected: localStorage.getItem(`test-extension-profile:${selected}`),

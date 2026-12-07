@@ -1,30 +1,28 @@
-//! Reads public kernel handshake timestamps from the fixture's node through an inherited socket, without polling during the measured join [243,263].
-use infraternal_plugin_mesh::{policy::model::PublicKey, wireguard::Device};
+//! Handshake-timestamp query between the mesh namespace proof and its node child, over an inherited socket, without polling during the measured join [243,263]. The kernel read it used is gone with kernel `WireGuard` (#260).
+use infraternal_plugin_mesh::policy::model::PublicKey;
 use std::{
     io,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-/// The child borrows its inherited descriptor through the existing safe channel
-/// adapter. Identity still travels exclusively through the separate private pipe.
+/// Answer the parent's handshake-time query on the inherited descriptor.
+///
+/// The handshake time came from the kernel `WireGuard` device. `GotaTun`, now the only engine
+/// (owner, 2026-12-05, #260), keeps it inside the node process this child runs, with no handle
+/// here, so the first query fails plainly (`Unsupported`) until the proof reads it through the
+/// node (#260 follow-up). A closed socket before any query is still a clean exit.
 pub(super) async fn serve(fd: i32, server_key: PublicKey) -> io::Result<()> {
     let socket = infraternal_agent::transport::Socket::inherited(fd)?;
-    loop {
-        let mut request = [0; 1];
-        if socket.read(&mut request).await? == 0 {
-            return Ok(());
-        }
-        if request != *b"h" {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let counters = Device::counters()?;
-        let server = counters.get(&server_key).ok_or(io::ErrorKind::NotFound)?;
-        let mut reply = [0; 12];
-        reply[..8].copy_from_slice(&server.handshake_secs.to_le_bytes());
-        reply[8..].copy_from_slice(&server.handshake_nanos.to_le_bytes());
-        socket.write(&reply).await?;
+    let _ = server_key;
+    let mut request = [0; 1];
+    if socket.read(&mut request).await? == 0 {
+        return Ok(());
     }
+    if request != *b"h" {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Query after the first mesh byte has already arrived. A kernel timestamp

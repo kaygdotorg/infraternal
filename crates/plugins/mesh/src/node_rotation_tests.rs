@@ -43,7 +43,7 @@ fn gotatun_rotation_crash_child() {
     let state = std::env::var_os("INFRATERNAL_ROTATION_STATE")
         .expect("the parent supplies the isolated state directory");
     let state = std::path::PathBuf::from(state);
-    let mut node = Node::restore_with_engine(&state, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state).unwrap();
     let previous = node.up().unwrap();
     assert!(previous.key_rotation, "GotaTun offers durable rotation");
     std::fs::write(
@@ -157,7 +157,7 @@ fn gotatun_rotation_recovers_after_sigkill_at_every_durable_step() {
         } else {
             previous_public
         };
-        let mut restored = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+        let mut restored = Node::restore(&state.0).unwrap();
         let identity = restored.up().unwrap();
         assert!(identity.key_rotation, "GotaTun retains rotation support");
         assert_eq!(identity.public_key, expected, "recovered key at {stage}");
@@ -224,7 +224,7 @@ fn gotatun_restart_recovers_commit_intent_with_a_predecessor_snapshot_binding() 
     let state = RotationState::new();
     let operation = "00000000-0000-4000-8000-000000000042";
     let node_id = NodeId(1);
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let previous = node.up().unwrap().public_key;
     let snapshot = crate::dataplane::Config {
         authority_epoch: None,
@@ -268,7 +268,7 @@ fn gotatun_restart_recovers_commit_intent_with_a_predecessor_snapshot_binding() 
     drop(store);
     drop(node);
 
-    let mut restored = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut restored = Node::restore(&state.0).unwrap();
     assert_eq!(restored.up().unwrap().public_key, candidate_public);
     restored.commit_rotation(operation, 1).unwrap();
     restored.finish_rotation(operation, 1).unwrap();
@@ -285,7 +285,7 @@ fn gotatun_restart_recovers_commit_intent_with_a_predecessor_snapshot_binding() 
 fn gotatun_rotation_down_retires_identity_and_uses_a_fresh_key() {
     let state = RotationState::new();
     let first = "00000000-0000-4000-8000-000000000047";
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     node.up().unwrap();
     let candidate = node.prepare_rotation(first, 1).unwrap();
     node.commit_rotation(first, 1).unwrap();
@@ -299,7 +299,7 @@ fn gotatun_rotation_down_retires_identity_and_uses_a_fresh_key() {
     assert!(store.read_private_key().unwrap().is_none());
     drop(store);
 
-    let mut restored = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut restored = Node::restore(&state.0).unwrap();
     assert_ne!(restored.up().unwrap().public_key, candidate);
     restored.down().unwrap();
 }
@@ -309,8 +309,7 @@ fn gotatun_rotation_down_retires_identity_and_uses_a_fresh_key() {
 #[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
 fn gotatun_rotation_applies_the_complete_key_binding_delta() {
     let state = RotationState::new();
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun)
-        .expect("restore an isolated GotaTun node");
+    let mut node = Node::restore(&state.0).expect("restore an isolated GotaTun node");
     let result = (|| {
         let identity = node.up().map_err(|error| error.to_string())?;
         let previous = crate::dataplane::Config {
@@ -379,7 +378,7 @@ fn gotatun_owner_proof_rejects_a_candidate_before_commit_intent() {
     let (previous_key, previous) = Key::generate().unwrap();
     let (candidate_key, candidate) = Key::generate().unwrap();
     let (store, _) = crate::node_state::Store::open(&state.0).unwrap();
-    store.record_engine(EngineKind::GotaTun).unwrap();
+    store.record_engine().unwrap();
     store.record_interface(&previous).unwrap();
     store
         .write_private_key(previous_key.private_bytes())
@@ -440,7 +439,7 @@ fn check(backend: Backend) {
         peer_names: std::collections::BTreeMap::new(),
     };
     // Restore invokes this same boundary with no in-memory accepted config.
-    // The kernel can still carry a proposed address from an interrupted apply.
+    // The link can still carry a proposed address from an interrupted apply.
     assert!(node.config.is_none());
     node.apply_fence(&accepted, &accepted).unwrap();
     let mut child = Command::new("unshare")
@@ -554,60 +553,9 @@ impl Drop for RotationState {
     }
 }
 
-/// The live link's index and owner marker, and the public key its private key derives.
-fn kernel_link_identity() -> (
-    u32,
-    Option<crate::policy::model::PublicKey>,
-    crate::policy::model::PublicKey,
-) {
-    let link = Device::active_link().unwrap().unwrap();
-    assert_eq!(link.engine, EngineKind::Kernel);
-    let private = Device::private_key_at(link.ifindex).unwrap();
-    let (_, public) = Key::from_private(&private[..]).unwrap();
-    (link.ifindex, link.owner, public)
-}
-
-/// A kernel rotation sends the candidate to our own link by its index, moves the owner marker
-/// with it and records it; the link keeps its index throughout (#285).
-#[test]
-#[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
-fn kernel_rotation_sends_the_candidate_to_our_index_and_moves_the_marker() {
-    let state = RotationState::new();
-    let operation = "00000000-0000-4000-8000-000000000003";
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
-    let previous = node.up().unwrap();
-    assert!(previous.key_rotation, "kernel WireGuard offers rotation");
-    let (index, owner, key) = kernel_link_identity();
-    assert_eq!(
-        (owner, key),
-        (Some(previous.public_key), previous.public_key)
-    );
-
-    let candidate = node.prepare_rotation(operation, 1).unwrap();
-    assert_ne!(candidate, previous.public_key);
-    assert_eq!(
-        kernel_link_identity(),
-        (index, Some(previous.public_key), previous.public_key),
-        "preparing changes nothing on the link"
-    );
-
-    let committed = node.commit_rotation(operation, 1).unwrap();
-    assert_eq!(committed.public_key, candidate);
-    assert_eq!(
-        kernel_link_identity(),
-        (index, Some(candidate), candidate),
-        "the candidate key and marker are on our link, at the same index"
-    );
-    let (store, _) = crate::node_state::Store::open(&state.0).unwrap();
-    assert_eq!(store.recorded_interface().unwrap(), Some(candidate));
-    assert_eq!(
-        node.commit_rotation(operation, 1).unwrap().public_key,
-        candidate,
-        "a repeated commit changes nothing"
-    );
-    node.finish_rotation(operation, 1).unwrap();
-    assert!(Node::plan_retirement(&state.0).unwrap().interface);
-    node.down().unwrap();
+/// The key the live `GotaTun` TUN's owner marker names.
+fn link_owner() -> Option<crate::policy::model::PublicKey> {
+    Device::active_link().unwrap().unwrap().owner
 }
 
 /// The `GotaTun` node reports rotation support and changes its key, marker and private key file together.
@@ -616,12 +564,10 @@ fn kernel_rotation_sends_the_candidate_to_our_index_and_moves_the_marker() {
 fn gotatun_rotation_changes_the_live_identity_and_marker() {
     let state = RotationState::new();
     let operation = "00000000-0000-4000-8000-000000000041";
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let previous = node.up().unwrap();
     assert!(previous.key_rotation, "GotaTun offers durable rotation");
-    let link = Device::active_link().unwrap().unwrap();
-    assert_eq!(link.engine, EngineKind::GotaTun);
-    assert_eq!(link.owner, Some(previous.public_key));
+    assert_eq!(link_owner(), Some(previous.public_key));
 
     let candidate = node.prepare_rotation(operation, 1).unwrap();
     assert_ne!(candidate, previous.public_key);
@@ -659,7 +605,7 @@ fn gotatun_higher_sequence_settles_abandoned_rotations_on_the_held_key() {
     let first = "00000000-0000-4000-8000-000000000043";
     let second = "00000000-0000-4000-8000-000000000044";
     let third = "00000000-0000-4000-8000-000000000045";
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let original = node.up().unwrap().public_key;
     let abandoned = node.prepare_rotation(first, 1).unwrap();
     assert_eq!(
@@ -674,7 +620,7 @@ fn gotatun_higher_sequence_settles_abandoned_rotations_on_the_held_key() {
     node.commit_rotation(second, 3).unwrap();
     drop(node);
 
-    let mut restored = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut restored = Node::restore(&state.0).unwrap();
     assert_eq!(restored.up().unwrap().public_key, committed);
     let next = restored.prepare_rotation(third, 5).unwrap();
     assert_ne!(next, committed);
@@ -702,63 +648,6 @@ fn gotatun_higher_sequence_settles_abandoned_rotations_on_the_held_key() {
     restored.down().unwrap();
 }
 
-/// After a rotation, a restarted node still adopts its interface as its own.
-#[test]
-#[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
-fn rotated_interface_remains_owned_after_process_restart() {
-    use std::time::Instant;
-
-    let state = RotationState::new();
-    let path = state.0.clone();
-    let operation = "00000000-0000-4000-8000-000000000002";
-    let mut node = Node::restore_with_engine(&path, EngineKind::Kernel).unwrap();
-    let previous = node.up().unwrap();
-    let (index, _, _) = kernel_link_identity();
-    let candidate = node.prepare_rotation(operation, 1).unwrap();
-    assert_ne!(previous.public_key, candidate);
-    assert!(
-        Node::plan_retirement(&path).unwrap().interface,
-        "the previous key remains owned before local activation"
-    );
-
-    // Recreate the crash boundary after the durable commit intent and kernel
-    // key update, but before the ownership marker can be replaced.
-    let (store, _) = crate::node_state::Store::open(&path).unwrap();
-    let mut rotation = store.rotation_secret().unwrap().unwrap();
-    rotation.commit_requested = true;
-    store.save_rotation_secret(&rotation).unwrap();
-    let (candidate_key, candidate_public) = Key::from_private(&rotation.candidate).unwrap();
-    assert_eq!(candidate_public, candidate);
-    Device::configure(index, previous.public_key, &candidate_key, previous.port).unwrap();
-    assert_eq!(
-        kernel_link_identity(),
-        (index, Some(previous.public_key), candidate),
-        "the crash left the candidate key under the predecessor's marker"
-    );
-    assert!(
-        Node::plan_retirement(&path).unwrap().interface,
-        "the candidate key is owned after kernel acceptance even before the marker update"
-    );
-    drop(rotation);
-    drop(store);
-    drop(node);
-
-    let started = Instant::now();
-    let mut restored = Node::restore_with_engine(&path, EngineKind::Kernel).unwrap();
-    let identity = restored.up().unwrap();
-    let recovery_us = started.elapsed().as_micros();
-    assert_eq!(identity.public_key, candidate);
-    assert!(
-        Node::plan_retirement(&path).unwrap().interface,
-        "the rotated kernel interface must remain provably owned after restart"
-    );
-    // The retried commit finishes what the crash interrupted: the marker, then the record.
-    restored.commit_rotation(operation, 1).unwrap();
-    assert_eq!(kernel_link_identity(), (index, Some(candidate), candidate));
-    println!("METRIC mesh_rotation_restart_recovery_us={recovery_us}");
-    restored.down().unwrap();
-}
-
 /// J262: after the coordinator abandons an operation this node only prepared (a probe that could not show
 /// support), a strictly higher sequence settles the open journal on the live key and prepares the new operation,
 /// on the live node and after a restart. A lower or equal sequence is still refused.
@@ -768,10 +657,9 @@ fn a_higher_sequence_settles_a_prepared_journal_the_coordinator_abandoned() {
     let state = RotationState::new();
     let first = "00000000-0000-4000-8000-000000000011";
     let second = "00000000-0000-4000-8000-000000000012";
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let live = node.up().unwrap().public_key;
     let abandoned = node.prepare_rotation(first, 1).unwrap();
-    let (index, _, _) = kernel_link_identity();
     assert_eq!(
         node.prepare_rotation(second, 1)
             .map(|_| ())
@@ -786,8 +674,8 @@ fn a_higher_sequence_settles_a_prepared_journal_the_coordinator_abandoned() {
     assert_ne!(fresh, abandoned);
     assert_ne!(fresh, live);
     assert_eq!(
-        kernel_link_identity(),
-        (index, Some(live), live),
+        (link_owner(), node.interface_key()),
+        (Some(live), Some(live)),
         "settling the abandoned candidate changes nothing on the link"
     );
     let (store, _) = crate::node_state::Store::open(&state.0).unwrap();
@@ -801,7 +689,7 @@ fn a_higher_sequence_settles_a_prepared_journal_the_coordinator_abandoned() {
     drop(store);
     drop(node);
 
-    let mut restored = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
+    let mut restored = Node::restore(&state.0).unwrap();
     assert_eq!(restored.up().unwrap().public_key, live);
     assert_eq!(
         restored.prepare_rotation(second, 3).unwrap(),
@@ -810,7 +698,7 @@ fn a_higher_sequence_settles_a_prepared_journal_the_coordinator_abandoned() {
     );
     let committed = restored.commit_rotation(second, 3).unwrap();
     assert_eq!(committed.public_key, fresh);
-    assert_eq!(kernel_link_identity(), (index, Some(fresh), fresh));
+    assert_eq!(link_owner(), Some(fresh));
     restored.down().unwrap();
 }
 
@@ -823,15 +711,14 @@ fn a_committed_journal_left_open_by_a_downgrade_is_completed_by_a_higher_sequenc
     let state = RotationState::new();
     let first = "00000000-0000-4000-8000-000000000021";
     let second = "00000000-0000-4000-8000-000000000022";
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let original = node.up().unwrap().public_key;
     let committed = node.prepare_rotation(first, 1).unwrap();
     node.commit_rotation(first, 1).unwrap();
-    let (index, _, _) = kernel_link_identity();
     // The older binary never finishes the operation; the upgraded one restarts on the open journal.
     drop(node);
 
-    let mut upgraded = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
+    let mut upgraded = Node::restore(&state.0).unwrap();
     assert_eq!(upgraded.up().unwrap().public_key, committed);
     let next = upgraded.prepare_rotation(second, 3).unwrap();
     assert!(next != committed && next != original);
@@ -846,141 +733,10 @@ fn a_committed_journal_left_open_by_a_downgrade_is_completed_by_a_higher_sequenc
     drop(journal);
     drop(store);
     upgraded.commit_rotation(second, 3).unwrap();
-    assert_eq!(kernel_link_identity(), (index, Some(next), next));
+    assert_eq!(link_owner(), Some(next));
     upgraded.down().unwrap();
 }
 
-/// J262 with a stop inside the abandoned commit: the candidate key reached the link but the marker still names
-/// the predecessor. Settling finishes the marker on our index before the new operation starts.
-#[test]
-#[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
-fn settling_an_abandoned_commit_moves_the_marker_the_stop_left_behind() {
-    let state = RotationState::new();
-    let first = "00000000-0000-4000-8000-000000000031";
-    let second = "00000000-0000-4000-8000-000000000032";
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
-    let previous = node.up().unwrap();
-    let candidate = node.prepare_rotation(first, 1).unwrap();
-    let (index, _, _) = kernel_link_identity();
-    let (store, _) = crate::node_state::Store::open(&state.0).unwrap();
-    let mut rotation = store.rotation_secret().unwrap().unwrap();
-    rotation.commit_requested = true;
-    store.save_rotation_secret(&rotation).unwrap();
-    let (candidate_key, _) = Key::from_private(&rotation.candidate).unwrap();
-    Device::configure(index, previous.public_key, &candidate_key, previous.port).unwrap();
-    drop(rotation);
-    drop(store);
-    drop(node);
-    assert_eq!(
-        kernel_link_identity(),
-        (index, Some(previous.public_key), candidate)
-    );
-
-    let mut restored = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
-    assert_eq!(restored.up().unwrap().public_key, candidate);
-    let next = restored.prepare_rotation(second, 3).unwrap();
-    assert_ne!(next, candidate);
-    assert_eq!(
-        kernel_link_identity(),
-        (index, Some(candidate), candidate),
-        "the marker follows the key the link holds"
-    );
-    restored.commit_rotation(second, 3).unwrap();
-    assert_eq!(kernel_link_identity(), (index, Some(next), next));
-    restored.down().unwrap();
-}
-
-/// J273 P3-3: a settle that moves this node's key to the candidate the link already holds (a commit that stopped
-/// between sending the key and moving the marker, then an abandoned operation) changes the identity the
-/// coordinator knows, so the prepare that settles it raises the change notice.
-#[test]
-#[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
-fn a_settle_that_changes_the_key_raises_the_change_notice() {
-    use infraternal_plugin_api::AgentPlugin;
-    let state = RotationState::new();
-    let first = "00000000-0000-4000-8000-000000000041";
-    let second = "00000000-0000-4000-8000-000000000042";
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
-    let previous = node.up().unwrap();
-    let candidate = node.prepare_rotation(first, 1).unwrap();
-    let (index, _, _) = kernel_link_identity();
-    let (store, _) = crate::node_state::Store::open(&state.0).unwrap();
-    let mut rotation = store.rotation_secret().unwrap().unwrap();
-    rotation.commit_requested = true;
-    store.save_rotation_secret(&rotation).unwrap();
-    let (candidate_key, _) = Key::from_private(&rotation.candidate).unwrap();
-    Device::configure(index, previous.public_key, &candidate_key, previous.port).unwrap();
-    drop(rotation);
-    drop(store);
-
-    let mut plugin = crate::node_actions::MeshNodePlugin::from_node(node);
-    let _ = plugin.take_events();
-    let input = format!(r#"{{"operation_id":"{second}","sequence":3}}"#);
-    plugin
-        .call("mesh.rotation.prepare", input.as_bytes())
-        .unwrap();
-    assert_eq!(kernel_link_identity(), (index, Some(candidate), candidate));
-    assert_eq!(
-        plugin.take_events(),
-        vec![("mesh.changed", b"{}".to_vec())],
-        "the coordinator learns the key moved"
-    );
-    // A prepare that changes no key raises nothing.
-    plugin
-        .call("mesh.rotation.prepare", input.as_bytes())
-        .unwrap();
-    assert_eq!(
-        plugin.take_events(),
-        Vec::<(&str, Vec<u8>)>::new(),
-        "a prepare that changes no key raises nothing"
-    );
-    plugin.call("mesh.down", b"{}").unwrap();
-}
-
-/// J284 P3-b: when the settle's journal save fails after the marker moved, the node keeps presenting the
-/// predecessor (the journal still says the operation is open) while its proof accepts both of its keys, so a
-/// retry proves its own link and completes the settle.
-#[cfg(feature = "test-support")]
-#[test]
-#[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
-fn a_failed_settle_save_leaves_the_presented_key_unchanged_and_is_retryable() {
-    use std::os::unix::fs::PermissionsExt;
-    let state = RotationState::new();
-    let first = "00000000-0000-4000-8000-000000000051";
-    let second = "00000000-0000-4000-8000-000000000052";
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
-    let previous = node.up().unwrap();
-    let candidate = node.prepare_rotation(first, 1).unwrap();
-    let (index, _, _) = kernel_link_identity();
-    let (store, _) = crate::node_state::Store::open(&state.0).unwrap();
-    let mut rotation = store.rotation_secret().unwrap().unwrap();
-    rotation.commit_requested = true;
-    store.save_rotation_secret(&rotation).unwrap();
-    let (candidate_key, _) = Key::from_private(&rotation.candidate).unwrap();
-    Device::configure(index, previous.public_key, &candidate_key, previous.port).unwrap();
-    drop(rotation);
-    drop(store);
-
-    // An unsafe journal mode makes the save refuse, as any durable-write failure would.
-    let journal = state.0.join("mesh-key-rotation.bin");
-    let unsafe_journal = journal.clone();
-    *BEFORE_SETTLE_SAVE.lock().unwrap() = Some(Box::new(move || {
-        std::fs::set_permissions(&unsafe_journal, std::fs::Permissions::from_mode(0o644)).unwrap();
-    }));
-    assert!(node.prepare_rotation(second, 3).is_err(), "the save fails");
-    assert_eq!(
-        node.interface_key(),
-        Some(previous.public_key),
-        "the presented key changes only after the journal records it"
-    );
-    assert_eq!(kernel_link_identity(), (index, Some(candidate), candidate));
-
-    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let next = node.prepare_rotation(second, 3).unwrap();
-    assert_ne!(next, candidate);
-    assert_eq!(node.interface_key(), Some(candidate));
-    node.down().unwrap();
-}
 #[test]
 #[ignore = "Run in a disposable user/network namespace, #173."]
 fn nft_restart_fences_retained_replacement_address() {
@@ -1058,13 +814,13 @@ fn j363_config(key: crate::policy::model::PublicKey) -> Config {
 #[ignore = "child process of the independent retirement crash proof"]
 fn j363_retirement_crash_child() {
     let path = std::path::PathBuf::from(std::env::var_os("J363_STATE").unwrap());
-    let mut node = Node::restore_with_engine(&path, EngineKind::Kernel).unwrap();
+    let mut node = Node::restore(&path).unwrap();
     let identity = node.up().unwrap();
     let old = j363_config(identity.public_key);
     for chunk in crate::configuration::chunks(None, &old).unwrap() {
         node.chunk(chunk).unwrap();
     }
-    assert_eq!(Device::counters().unwrap().len(), 1);
+    assert_eq!(node.counters().unwrap().len(), 1);
     let mut replacement = old.clone();
     replacement.authority_epoch = Some(J363_EPOCH_B.to_owned());
     replacement.peers.clear();
@@ -1102,7 +858,8 @@ fn j363_kill_between_persist_and_fence() {
         // sleep: wait for the child to publish the exact retirement boundary.
         std::thread::sleep(Duration::from_millis(10));
     }
-    let runtime_peers_before_fence = Device::counters().unwrap().len();
+    // The child's peers live in its `GotaTun` engine, so this process cannot count them; the child
+    // proved its one peer was installed before it applied the replacement.
     let durable: serde_json::Value =
         serde_json::from_slice(&std::fs::read(state.0.join("mesh-public.json")).unwrap()).unwrap();
     // The epoch lives in its own record beside the snapshot (D295, #382 P2).
@@ -1111,15 +868,20 @@ fn j363_kill_between_persist_and_fence() {
     )
     .unwrap();
     println!(
-        "J363_RUNTIME_PEERS_BEFORE_FENCE={runtime_peers_before_fence} DURABLE_EPOCH={} DURABLE_RESET={} DURABLE_PEERS={}",
+        "J363_DURABLE_EPOCH={} DURABLE_RESET={} DURABLE_PEERS={}",
         durable_authority["epoch"],
         durable_authority["reset_pending"],
         durable["config"]["peers"].as_object().unwrap().len()
     );
     child.kill().unwrap();
     child.wait().unwrap();
-    let mut restored = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
-    let peers = Device::counters().unwrap().len();
+    let mut restored = Node::restore(&state.0).unwrap();
+    // A restored node whose engine has not started holds no peers at all.
+    let peers = match restored.counters() {
+        Ok(counters) => counters.len(),
+        Err(error) if error.kind() == io::ErrorKind::NotConnected => 0,
+        Err(error) => panic!("read restored peers: {error}"),
+    };
     println!(
         "J363_RESTORED_PEERS={peers} RESTORED_EPOCH={:?}",
         restored
@@ -1127,10 +889,6 @@ fn j363_kill_between_persist_and_fence() {
             .and_then(|config| config.authority_epoch.as_deref())
     );
     restored.down().unwrap();
-    assert_eq!(
-        runtime_peers_before_fence, 1,
-        "the checkpoint precedes the runtime fence"
-    );
     assert_eq!(durable_authority["epoch"], J363_EPOCH_B);
     assert_eq!(durable_authority["reset_pending"], true);
     assert_eq!(durable["config"]["peers"].as_object().unwrap().len(), 0);
@@ -1146,23 +904,22 @@ fn j363_kill_between_persist_and_fence() {
 fn j363_epoch_change_retires_old_rotation_journal() {
     command("ip", &["link", "set", "lo", "up"]);
     let mut failures = Vec::new();
-    for (engine, committed, replacement_operation) in [
-        (EngineKind::Kernel, false, None),
-        (EngineKind::GotaTun, false, None),
-        (EngineKind::GotaTun, true, None),
+    for (case, committed, replacement_operation) in [
+        ("prepared", false, None),
+        ("committed", true, None),
         (
-            EngineKind::GotaTun,
+            "committed-other-operation",
             true,
             Some(("00000000-0000-4000-8000-000000000012", 11)),
         ),
         (
-            EngineKind::GotaTun,
+            "committed-higher-sequence",
             true,
             Some(("00000000-0000-4000-8000-000000000011", 12)),
         ),
     ] {
         let state = RotationState::new();
-        let mut node = Node::restore_with_engine(&state.0, engine).unwrap();
+        let mut node = Node::restore(&state.0).unwrap();
         let identity = node.up().unwrap();
         let old = j363_config(identity.public_key);
         for chunk in crate::configuration::chunks(None, &old).unwrap() {
@@ -1194,7 +951,7 @@ fn j363_epoch_change_retires_old_rotation_journal() {
             });
             node.prepare_authority_replacement(&interrupted).unwrap();
             drop(node);
-            node = Node::restore_with_engine(&state.0, engine).unwrap();
+            node = Node::restore(&state.0).unwrap();
             node.ensure().unwrap();
         }
         for chunk in crate::configuration::chunks(None, &replacement).unwrap() {
@@ -1203,7 +960,7 @@ fn j363_epoch_change_retires_old_rotation_journal() {
 
         let journal = node.store.as_ref().unwrap().rotation_secret().unwrap();
         println!(
-            "J363_ENGINE={engine:?} RETAINED_OLD_JOURNAL={}",
+            "J363_CASE={case} RETAINED_OLD_JOURNAL={}",
             journal.is_some()
         );
         assert!(
@@ -1212,7 +969,7 @@ fn j363_epoch_change_retires_old_rotation_journal() {
         );
         drop(journal);
         let result = node.prepare_rotation("00000000-0000-4000-8000-000000000001", 1);
-        println!("J363_ENGINE={engine:?} NEW_AUTHORITY_PREPARE={result:?}");
+        println!("J363_CASE={case} NEW_AUTHORITY_PREPARE={result:?}");
         match result {
             Ok(candidate) => {
                 assert_ne!(
@@ -1225,7 +982,7 @@ fn j363_epoch_change_retires_old_rotation_journal() {
                     "a new operation reused the active key"
                 );
             }
-            Err(_) => failures.push(engine),
+            Err(_) => failures.push(case),
         }
         node.down().unwrap();
     }
@@ -1242,7 +999,7 @@ fn a_cold_coordinator_restart_can_finish_its_committed_rotation() {
     use std::os::unix::fs::PermissionsExt;
     command("ip", &["link", "set", "lo", "up"]);
     let state = RotationState::new();
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let identity = node.up().unwrap();
     let old = j363_config(identity.public_key);
     for chunk in crate::configuration::chunks(None, &old).unwrap() {
@@ -1253,7 +1010,7 @@ fn a_cold_coordinator_restart_can_finish_its_committed_rotation() {
     node.commit_rotation(operation, 1).unwrap();
     drop(node);
 
-    let mut restored = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut restored = Node::restore(&state.0).unwrap();
     assert_eq!(restored.ensure().unwrap().unwrap().public_key, candidate);
     let mut replacement = restored.config().unwrap().clone();
     replacement.authority_epoch = Some(J363_EPOCH_B.to_owned());
@@ -1284,7 +1041,7 @@ fn a_cold_coordinator_restart_can_finish_its_committed_rotation() {
         .prepare_authority_replacement(&replacement)
         .unwrap();
     drop(restored);
-    let mut restored = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut restored = Node::restore(&state.0).unwrap();
     assert_eq!(restored.ensure().unwrap().unwrap().public_key, candidate);
     for chunk in crate::configuration::chunks(None, &replacement).unwrap() {
         restored.chunk(chunk).unwrap();
@@ -1330,7 +1087,7 @@ fn j863_rejected_new_authority_retains_receipt_and_fences_peers() {
 fn rejected_reset_receipt_case(reject_new_authority: bool) {
     command("ip", &["link", "set", "lo", "up"]);
     let state = RotationState::new();
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let identity = node.up().unwrap();
     for chunk in crate::configuration::chunks(None, &j363_config(identity.public_key)).unwrap() {
         node.chunk(chunk).unwrap();
@@ -1371,7 +1128,7 @@ fn rejected_reset_receipt_case(reject_new_authority: bool) {
                 .is_some()
         );
         drop(node);
-        let restored = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+        let restored = Node::restore(&state.0).unwrap();
         // A rejected authority is explicitly disabled; restore must retain its receipt.
         assert!(!restored.enabled());
         assert!(
@@ -1387,7 +1144,7 @@ fn rejected_reset_receipt_case(reject_new_authority: bool) {
     }
     node.prepare_authority_replacement(&replacement).unwrap();
     drop(node);
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     node.ensure().unwrap();
     let mut incomplete = crate::configuration::chunks(None, &replacement)
         .unwrap()
@@ -1553,7 +1310,7 @@ async fn atomic_journal_recovery_completes_the_pending_cleanup_retry() {
     let service =
         crate::api::MeshService::with_authority_epoch_for_test(pool.clone(), J363_EPOCH_A.into());
     let store = service.dataplane();
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let identity = node.up().unwrap();
     let (id, _) = store
         .attach("server", identity.public_key, None, true)
@@ -1584,7 +1341,7 @@ async fn atomic_journal_recovery_completes_the_pending_cleanup_retry() {
     let restarted =
         crate::api::MeshService::with_authority_epoch_for_test(pool.clone(), J363_EPOCH_B.into());
     let store = restarted.dataplane();
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let identity = node.ensure().unwrap().unwrap();
     assert_eq!(identity.public_key, candidate);
     let replacement = store.config(id).await.unwrap();
@@ -1603,7 +1360,7 @@ async fn atomic_journal_recovery_completes_the_pending_cleanup_retry() {
     drop(node);
     // Deploying the fix cannot reconstruct the receipt lost by an older release.
     // Reattach the committed candidate and replay the exact open operation after restart.
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     assert_eq!(node.ensure().unwrap().unwrap().public_key, candidate);
     let mut deployed = cleanup.clone();
     deployed.authority_epoch = Some("00000000-0000-4000-8000-000000000862".into());
@@ -1705,13 +1462,13 @@ async fn atomic_journal_recovery_completes_the_pending_cleanup_retry() {
     );
 }
 
-/// A new authority must stage the complete replacement before it changes live kernel peers.
+/// A new authority must stage the complete replacement before it changes the engine's live peers.
 #[test]
 #[ignore = "Run as root inside a dedicated network namespace"]
 fn j363b_authority_replacement_keeps_identical_peers_live_until_complete() {
     command("ip", &["link", "set", "lo", "up"]);
     let state = RotationState::new();
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let identity = node.up().unwrap();
     let current = j363_config(identity.public_key);
     for chunk in crate::configuration::chunks(None, &current).unwrap() {
@@ -1739,10 +1496,10 @@ fn j363b_authority_replacement_keeps_identical_peers_live_until_complete() {
 
     let staged = node.chunk(first);
     let config_while_staged = node.config().cloned();
-    let peers_while_staged = Device::counters().unwrap().len();
+    let peers_while_staged = node.counters().unwrap().len();
     let applied = node.chunk(complete);
     let accepted = node.config().cloned();
-    let peers_after_replacement = Device::counters().unwrap().len();
+    let peers_after_replacement = node.counters().unwrap().len();
     node.down().unwrap();
 
     assert!(
@@ -1773,7 +1530,7 @@ fn j363b_authority_replacement_keeps_identical_peers_live_until_complete() {
 fn j418_epochless_rollback_snapshot_is_adopted() {
     command("ip", &["link", "set", "lo", "up"]);
     let state = RotationState::new();
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let identity = node.up().unwrap();
     let current = j363_config(identity.public_key);
     for chunk in crate::configuration::chunks(None, &current).unwrap() {
@@ -1788,7 +1545,7 @@ fn j418_epochless_rollback_snapshot_is_adopted() {
         applied = node.chunk(chunk);
     }
     let accepted = node.config().cloned();
-    let installed = Device::counters().unwrap().len();
+    let installed = node.counters().unwrap().len();
     let (_, restored) = crate::node_state::Store::open(&state.0).unwrap();
     node.down().unwrap();
 
@@ -1838,7 +1595,7 @@ fn j618_syn(source: std::net::Ipv4Addr, destination: std::net::Ipv4Addr) -> Vec<
 fn j618_failed_rollback_keeps_a_reused_address_off_its_old_owners_grants() {
     command("ip", &["link", "set", "lo", "up"]);
     let state = RotationState::new();
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let identity = node.up().unwrap();
     let old = j363_config(identity.public_key);
     node.apply(old.clone()).unwrap();
@@ -1895,7 +1652,7 @@ fn j356_completed_snapshot_binding_rejects_an_unrelated_key() {
     let previous_public = Key::from_private(&previous).expect("previous key").1;
     let candidate_public = Key::from_private(&candidate).expect("candidate key").1;
     let unrelated_public = Key::from_private(&unrelated).expect("unrelated key").1;
-    store.record_engine(EngineKind::GotaTun).expect("engine");
+    store.record_engine().expect("engine");
     store
         .record_interface(&candidate_public)
         .expect("candidate interface record");

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Build crates/infraternal-browser-peer to WebAssembly with the workspace's pinned GotaTun
+# (which reads its clocks through web-time on wasm, so no source patch is needed), then write
+# the web loader and optimized WASM into packages/browser-peer/vendor/.
+set -euo pipefail
+umask 022
+
+repo_root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+out_dir="$repo_root/packages/browser-peer/vendor"
+
+: "${CARGO_TARGET_DIR:?set a private CARGO_TARGET_DIR before building}"
+
+temp_dir=$(mktemp -d "${TMPDIR:-$HOME/.t}/bpw.XXXX")
+trap 'rm -rf -- "$temp_dir"' EXIT
+
+# The browser peer is pure Rust (owner, 2026-12-05: remove ring everywhere). `false` as the wasm32 C
+# compiler and archiver makes any dependency that tries to compile C for the browser fail loudly
+# here, instead of quietly picking up a compiler from the machine.
+export CC_wasm32_unknown_unknown=false
+export AR_wasm32_unknown_unknown=false
+
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='--cfg getrandom_backend="wasm_js"'
+export CARGO_INCREMENTAL=0
+
+cargo build \
+  --manifest-path "$repo_root/Cargo.toml" \
+  --package infraternal-browser-peer \
+  --lib \
+  --release \
+  --target wasm32-unknown-unknown \
+  --locked \
+  -j 3
+
+# Stage all wasm-bindgen and wasm-opt outputs in temp_dir before publishing atomically to out_dir.
+stage_dir="$temp_dir/stage"
+mkdir -p "$stage_dir"
+wasm-bindgen \
+  --target web \
+  --out-dir "$stage_dir" \
+  "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/infraternal_browser_peer.wasm"
+
+mv "$stage_dir/infraternal_browser_peer_bg.wasm" "$temp_dir/unoptimized.wasm"
+wasm-opt -O3 --enable-bulk-memory --enable-nontrapping-float-to-int "$temp_dir/unoptimized.wasm" -o "$stage_dir/infraternal_browser_peer_bg.wasm"
+rm -f "$stage_dir/.gitignore" "$stage_dir/infraternal_browser_peer_bg.wasm.d.ts"
+
+mkdir -p "$out_dir"
+for artifact in infraternal_browser_peer.js infraternal_browser_peer.d.ts infraternal_browser_peer_bg.wasm; do
+  if [ -f "$stage_dir/$artifact" ]; then
+    tmp_dest="$out_dir/.$artifact.tmp.$$"
+    cp "$stage_dir/$artifact" "$tmp_dest"
+    mv -f "$tmp_dest" "$out_dir/$artifact"
+  fi
+done
+
+wc -c "$out_dir/infraternal_browser_peer.js" "$out_dir/infraternal_browser_peer_bg.wasm" "$temp_dir/unoptimized.wasm"

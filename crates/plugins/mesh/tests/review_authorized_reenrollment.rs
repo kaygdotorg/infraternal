@@ -514,12 +514,11 @@ fn fixture_restart_snapshot(id: u8, key: PublicKey) -> infraternal_plugin_mesh::
 #[cfg(all(feature = "mesh-dns", feature = "test-support"))]
 #[test]
 fn dns_handoff_restart_child() {
-    use infraternal_plugin_mesh::node::{BEFORE_HOST_DNS_UPDATE, EngineKind};
+    use infraternal_plugin_mesh::node::BEFORE_HOST_DNS_UPDATE;
     let Ok(state) = std::env::var("J1743_DNS_RESTART_STATE") else {
         return;
     };
-    let mut node =
-        Node::restore_with_engine(std::path::Path::new(&state), EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore_awaiting_dns(std::path::Path::new(&state)).unwrap();
     let identity = node.up().unwrap();
     assert!(
         node.chunk(restart_snapshot(2, identity.public_key))
@@ -557,7 +556,7 @@ fn dns_handoff_restart_child() {
 #[test]
 #[ignore = "Run in a disposable user/network namespace, #761."]
 fn dns_handoff_restart_cannot_ack_a_failed_update() {
-    use infraternal_plugin_mesh::node::{BEFORE_HOST_DNS_UPDATE, EngineKind};
+    use infraternal_plugin_mesh::node::BEFORE_HOST_DNS_UPDATE;
     use std::{io, os::unix::fs::DirBuilderExt, path::Path, process::Command};
     let state = Path::new("/run/j1743-restart");
     std::fs::DirBuilder::new()
@@ -572,7 +571,7 @@ fn dns_handoff_restart_cannot_ack_a_failed_update() {
     assert_eq!(child.code(), Some(53));
     let fail = || Box::new(|| Err(io::Error::other("fixture resolver still unavailable")));
     *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(fail());
-    let mut node = Node::restore_with_engine(state, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore_awaiting_dns(state).unwrap();
     let key = node.config().unwrap().local_key.unwrap();
     let replay = fixture_restart_snapshot(3, key);
     *BEFORE_HOST_DNS_UPDATE.lock().unwrap() = Some(fail());

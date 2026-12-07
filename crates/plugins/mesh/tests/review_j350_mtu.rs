@@ -3,11 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 #[cfg(target_os = "linux")]
-use infraternal_plugin_mesh::{
-    dataplane::Chunk,
-    node::{EngineKind, Node},
-    wireguard::Key,
-};
+use infraternal_plugin_mesh::{dataplane::Chunk, node::Node, wireguard::Key};
 #[cfg(target_os = "linux")]
 use serde_json::{Value, json};
 #[cfg(target_os = "linux")]
@@ -121,7 +117,7 @@ fn endpoint_route_metric_is_bounded_by_egress_link_mtu() {
         "mtu",
         "9000",
     ]);
-    let mut node = Node::default().with_engine(EngineKind::Kernel);
+    let mut node = Node::default();
     node.up().unwrap();
     Device::addresses(Addresses {
         ipv4: "10.254.0.1".parse().unwrap(),
@@ -174,7 +170,7 @@ fn full_peer_update_refreshes_existing_peer_route_mtu() {
     ip(&["link", "add", "underlay0", "type", "dummy"]);
     ip(&["link", "set", "underlay0", "mtu", "1500", "up"]);
     ip(&["addr", "add", "192.0.2.1/24", "dev", "underlay0"]);
-    let mut node = Node::default().with_engine(EngineKind::Kernel);
+    let mut node = Node::default();
     node.up().unwrap();
     let (_, first) = Key::generate().unwrap();
     let (_, second) = Key::generate().unwrap();
@@ -216,7 +212,7 @@ fn access_only_update_refreshes_existing_peer_route_mtu() {
     ip(&["link", "add", "underlay0", "type", "dummy"]);
     ip(&["link", "set", "underlay0", "mtu", "1500", "up"]);
     ip(&["addr", "add", "192.0.2.1/24", "dev", "underlay0"]);
-    let mut node = Node::default().with_engine(EngineKind::Kernel);
+    let mut node = Node::default();
     node.up().unwrap();
     let (_, first) = Key::generate().unwrap();
     let peer = |key, id: u8| {

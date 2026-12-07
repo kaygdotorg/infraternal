@@ -1885,7 +1885,7 @@ mod tests {
     #[path = "../bootstrap_breakit2_tests.rs"]
     mod breakit2_live;
 
-    /// Real add-host mesh lifecycles in owned disposable containers [263], #201.
+    /// Exercises real add-host mesh lifecycles in owned disposable containers [263], #201.
     #[cfg(all(feature = "mesh-transport-proof", target_os = "linux"))]
     #[path = "../bootstrap_mesh_acceptance_tests.rs"]
     mod mesh_acceptance;

@@ -1167,9 +1167,12 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
       }
       if (frame.subId === 45 && new TextDecoder().decode(frame.filterJson) === '{"topic":"auth.recovery"}') return;
       // The Inbox hints (#727): the product asks for them on every connection. The real server answers only a person who may see
-      // the lines (the owner for access reports, an approver for waiting devices). This double has no owner inbox, so it takes the
-      // subscription and stays silent, like the server does for anyone who may not see them.
-      if (filter?.topic === "auth.device-waiting" || filter?.topic === "remote.access-reports") return;
+      // the lines (the owner for access reports, an approver for waiting devices). This double has no owner inbox, but like the
+      // server it acknowledges each subscription with an empty Event, so the page reads its first snapshot the way it does live.
+      if (filter?.topic === "auth.device-waiting" || filter?.topic === "remote.access-reports") {
+        sendFrame(connection.socket, 0, { type: "Event", subId: frame.subId, eventJson: new TextEncoder().encode("{}") });
+        return;
+      }
       if (filter?.topic === "terminal.sessions") {
         connection.sessionInventorySubscriptions.add(frame.subId);
         sendSessionInventory(connection, frame.subId);

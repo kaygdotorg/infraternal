@@ -24,11 +24,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// IPv6 half of the same-port seam used by the direct-path monitor.
-#[path = "seam_ipv6.rs"]
-mod ipv6;
-pub(crate) use ipv6::{DirectPacket, DirectSeam};
-
 /// Probe payloads start with these bytes (`infraternal_plugin_relay::probe::MAGIC`).
 pub const MAGIC: [u8; 4] = [0x2a, b'I', b'F', b'1'];
 /// Bytes of each matching packet copied to userspace; a probe needs 112.
