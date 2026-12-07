@@ -3,8 +3,11 @@ ALTER TABLE api_keys ADD COLUMN id TEXT;
 ALTER TABLE api_keys ADD COLUMN inventory_order INTEGER;
 
 -- Existing rowids give old keys stable pagination positions; public IDs are newly random.
+-- A join key keeps its bearer digest as ID: its signed policy and the join revoke path bind it.
 UPDATE api_keys
-SET id = lower(hex(randomblob(32))), inventory_order = rowid;
+SET id = CASE WHEN EXISTS (SELECT 1 FROM api_join_policies jp WHERE jp.key_id = api_keys.token_hash)
+              THEN token_hash ELSE lower(hex(randomblob(32))) END,
+    inventory_order = rowid;
 
 CREATE UNIQUE INDEX api_keys_public_id ON api_keys(id);
 CREATE UNIQUE INDEX api_keys_inventory_order ON api_keys(inventory_order);

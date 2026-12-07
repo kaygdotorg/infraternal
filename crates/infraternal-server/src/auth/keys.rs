@@ -322,16 +322,16 @@ pub(super) async fn archive_terminal_keys(
     .bind(cutoff)
     .execute(&mut **tx)
     .await?;
-    sqlx::query(
-        "DELETE FROM api_keys
-         WHERE user_id=?
-           AND NOT EXISTS(SELECT 1 FROM api_join_policies jp WHERE jp.key_id=api_keys.token_hash)
-           AND (dead=1 OR EXISTS(
-             SELECT 1 FROM server_settings s WHERE s.id=1 AND
-               MIN(api_keys.expires_at,
-                   api_keys.renewed_at+s.api_key_lifetime_days*86400,
-                   COALESCE(api_keys.hard_expires_at,9223372036854775807))<=?))",
-    )
+    // Select with the shared deadline so this delete cannot disagree with the copy above.
+    sqlx::query(concat!(
+        "DELETE FROM api_keys WHERE rowid IN (
+             SELECT k.rowid FROM api_keys k CROSS JOIN server_settings s
+             WHERE s.id=1 AND k.user_id=?
+               AND NOT EXISTS(SELECT 1 FROM api_join_policies jp WHERE jp.key_id=k.token_hash)
+               AND (k.dead=1 OR ",
+        effective_deadline!(),
+        "<=?))",
+    ))
     .bind(person)
     .bind(terminal_now)
     .execute(&mut **tx)
@@ -640,19 +640,17 @@ impl Auth {
                     .bind(clock.wall)
                     .fetch_one(&mut *tx)
                     .await?;
-                let archived = sqlx::query(
+                let archived = sqlx::query(concat!(
                     "INSERT INTO api_key_ended(
                          inventory_order,id,user_id,name,scopes,expires_at,hard_expires_at,
                          ended_at,ended_by,reason
                      )
-                     SELECT k.inventory_order,k.id,k.user_id,k.device,k.scopes,
-                            MIN(k.expires_at,
-                                k.renewed_at+s.api_key_lifetime_days*86400,
-                                COALESCE(k.hard_expires_at,9223372036854775807)),
-                            k.hard_expires_at,? ,?,'revoked'
+                     SELECT k.inventory_order,k.id,k.user_id,k.device,k.scopes,",
+                    effective_deadline!(),
+                    ",k.hard_expires_at,?,?,'revoked'
                      FROM api_keys k CROSS JOIN server_settings s
                      WHERE s.id=1 AND k.id=? AND k.user_id=? AND k.dead=0",
-                )
+                ))
                 .bind(revoked_at)
                 .bind(&person)
                 .bind(&key.id)
@@ -866,7 +864,7 @@ pub(super) async fn tombstone(
     }
     // The dead row keeps the retry receipt for 90 days from the first revoke.
     let revoked_at: i64 = sqlx::query_scalar(
-        "UPDATE api_keys SET dead=1,expires_at=MAX(?,unixepoch()) WHERE token_hash=? AND user_id=? RETURNING expires_at",
+        "UPDATE api_keys SET dead=1,expires_at=MAX(?,unixepoch()) WHERE id=? AND user_id=? RETURNING expires_at",
     )
     .bind(now)
     .bind(&key.id)

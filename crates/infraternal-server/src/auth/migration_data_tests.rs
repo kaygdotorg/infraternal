@@ -273,6 +273,88 @@ async fn api_key_end_records_drop_verifiers_and_keep_the_audit_window() {
     assert!(inserted.1 > active.1);
 }
 
+/// A join key made before the history migration keeps its digest as ID, so the join revoke
+/// path (lookup by ID, then tombstone) still finds and revokes it; other keys get random IDs.
+#[tokio::test]
+async fn a_join_key_made_before_the_history_migration_is_still_revocable() {
+    let pool = database().await;
+    let end_version = MIGRATIONS
+        .iter()
+        .find(|migration| migration.description == "add api key ended records")
+        .expect("the API key history migration is embedded")
+        .version;
+    let mut before = sqlx::migrate!("./migrations");
+    before
+        .migrations
+        .to_mut()
+        .retain(|migration| migration.version < end_version);
+    before.run(&pool).await.unwrap();
+    let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users(id,name,username,display_name,owner,recovery_hash)
+         VALUES('join-user','owner','owner','Owner',1,'fixture-verifier')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let digest = "J".repeat(43);
+    for hash in [digest.as_str(), "plain-verifier"] {
+        sqlx::query(
+            "INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead)
+             VALUES(?,'join-user','key','[]',?,?,0)",
+        )
+        .bind(hash)
+        .bind(now)
+        .bind(now + 3600)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO api_join_policies(key_id,policy_id,settings,created_at) VALUES(?,?,'{}',?)",
+    )
+    .bind(&digest)
+    .bind(vec![7_u8; 16])
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    MIGRATIONS.run(&pool).await.unwrap();
+
+    let id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE token_hash=?")
+        .bind(&digest)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(id, digest);
+    let plain: String =
+        sqlx::query_scalar("SELECT id FROM api_keys WHERE token_hash='plain-verifier'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(infraternal_plugin_api::is_api_key_id(&plain));
+    let mut tx = pool.begin().await.unwrap();
+    let key = super::keys::lookup_target(&mut tx, "join-user", &digest, now)
+        .await
+        .unwrap()
+        .expect("the join revoke path finds the old join key by its digest");
+    assert!(key.join_policy.is_some() && !key.dead);
+    let actor = super::keys::KeyActor::Session("session".to_owned());
+    super::keys::tombstone(&mut tx, &actor, "join-user", &key, now)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let dead: bool = sqlx::query_scalar("SELECT dead FROM api_keys WHERE token_hash=?")
+        .bind(&digest)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(dead);
+}
+
 #[tokio::test]
 async fn dev_v29_and_production_v30_upgrade_without_retagging_or_losing_ownership() {
     // The histories share immutable 0001–0029; production already has 0030.
