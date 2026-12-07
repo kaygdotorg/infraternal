@@ -50,7 +50,6 @@ async function serveKeys(page: Page): Promise<void> {
 /** Opens You → Apps in the shell's test double and waits for the live list to draw. */
 async function open(page: Page): Promise<void> {
   await page.request.post("/__mock/reset");
-  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
   await serveKeys(page);
   await page.goto("/?mock=1&proto=product&fresh=1&theme=ink&bg=none#/settings/you/apps");
   await expect(page.locator(LIVE)).toBeVisible({ timeout: 20_000 });
