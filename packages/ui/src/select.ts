@@ -1,11 +1,12 @@
 /** A shared single-choice dropdown for options that need styled labels. */
 import { openAnchoredPopover } from "./anchored-popover";
 
-/** One choice of a select; `fontFamily` draws its label in that face. */
+/** One choice of a select; `fontFamily` draws its label in that face, `note` is a short plain word shown after the label in the list (not on the trigger). */
 export interface SelectOption {
   id: string;
   label: string;
   fontFamily?: string;
+  note?: string;
 }
 
 /** Builds a labelled trigger and a keyboard-accessible listbox using the shared overlay. */
@@ -66,7 +67,14 @@ export function createSelect(options: {
       row.setAttribute("role", "option");
       row.setAttribute("aria-selected", String(choice.id === selected));
       row.style.fontFamily = choice.fontFamily ?? "";
-      row.textContent = choice.label;
+      if (choice.note) {
+        const name = document.createElement("span");
+        name.textContent = choice.label;
+        const note = document.createElement("span");
+        note.className = "ui-select-note";
+        note.textContent = choice.note;
+        row.append(name, note);
+      } else row.textContent = choice.label;
       row.tabIndex = -1;
       row.addEventListener("click", () => {
         set(choice.id);

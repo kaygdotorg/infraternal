@@ -166,7 +166,7 @@ with Unlink. Relays keep counters only, never a per-pair log.
 Each QUIC DATAGRAM begins with a four-byte big-endian nonzero link ID. The
 remainder is forwarded unchanged as opaque WireGuard ciphertext. The relay
 does not decrypt, re-encode or copy it. The receiver removes the four-byte
-link ID and sends the ciphertext to its local kernel WireGuard socket. The
+link ID and hands the ciphertext to its local GotaTun engine. The
 frame parser rejects a zero link ID and a header-only DATAGRAM; WireGuard
 validates the non-empty packet.
 QUIC DATAGRAM delivery is unreliable and unordered, matching the inner
@@ -225,8 +225,8 @@ and tied to a network generation (`contracts/mesh-discovery.md`).
 
 ## Seam C socket ownership
 
-The kernel WireGuard device owns the peer-traffic UDP port. Direct peers stay
-on that kernel path. The seam observes the same port without taking over
+The GotaTun engine in the infraternal agent owns the peer-traffic UDP port.
+Direct peers stay on that path. The seam observes the same port without taking over
 ordinary WireGuard traffic:
 
 - One send-only IPv4 `IPPROTO_RAW` socket per seam sends probes with the
@@ -369,7 +369,7 @@ Unit tests cover fixed-size control codecs, link-ID framing, authenticated
 probe parsing and captured-request source binding, forwarding-memory
 reservations including one host across 256 backpressured pairs, the real QUIC
 relay on loopback and relay RSS under a many-pair DATAGRAM flood. The rootless
-namespace proof exercises the kernel WireGuard device, direct and relayed
+namespace proof exercises the GotaTun engine, direct and relayed
 peers, two relays, link failover, recovery after relay restart, NAT rebinding
 and observation-generation retirement. It verifies a numbered TCP stream by
 SHA-256 and checks that host links, namespaces, modules and `net.*` sysctls

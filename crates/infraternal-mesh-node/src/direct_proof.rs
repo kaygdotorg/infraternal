@@ -140,6 +140,21 @@ impl RunningProof {
         self.relay
     }
 
+    /// End the proof and wait until its task has stopped running.
+    ///
+    /// Dropping a proof only asks its task to stop, which it does at its next await point. A
+    /// caller that is about to write the peer's endpoint itself waits here first: until the
+    /// task has stopped, a pending `point_at` of the proof could still land after the caller's
+    /// write and point the peer back at the address the proof was checking (#705, J1921).
+    pub async fn stop(self) {
+        self.task.abort();
+        while !self.task.is_finished() {
+            // The task ends within one scheduler pass of its abort, so this yields only for as
+            // long as another worker thread finishes the poll that was already running.
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Whether the proof has ended, so the worker can forget it.
     #[must_use]
     pub fn ended(&self) -> bool {

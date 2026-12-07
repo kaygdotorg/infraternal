@@ -10,7 +10,7 @@ default = []
 # Node relay clients use the existing rustls, ring, and WebPKI TLS stack on every host.
 client-runtime = ["dep:bytes", "dep:quinn", "dep:ring", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:webpki"]
 # The relay service still reads the server's PEM identity and tracks verified leaf expiry.
-runtime = ["client-runtime", "dep:openssl", "dep:rustix"]
+runtime = ["client-runtime", "dep:getrandom", "dep:infraternal-sig", "dep:openssl", "dep:rustix", "dep:sha2"]
 # Disposable certificates for tests and namespace fixtures; never shipped.
 test-support = ["runtime"]
 
@@ -20,6 +20,12 @@ required-features = ["test-support"]
 
 [dependencies]
 infraternal-plugin-api = { path = "../../infraternal-plugin-api", version = "0.1.0" }
+# Composite ML-DSA-65 + Ed25519 signatures for browser relay leases (D434).
+infraternal-sig = { workspace = true, optional = true }
+# Lease identifiers and proof commitments use the OS random source and SHA-256 from RustCrypto, so
+# the lease code needs no TLS crypto provider (owner, 2026-12-05: remove ring everywhere).
+getrandom = { version = "0.4", optional = true }
+sha2 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 openssl = { workspace = true, optional = true }
 quinn = { workspace = true, optional = true }
@@ -33,6 +39,7 @@ tokio-rustls = { workspace = true, optional = true }
 [dev-dependencies]
 bytes.workspace = true
 quinn.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [target.'cfg(unix)'.dependencies]

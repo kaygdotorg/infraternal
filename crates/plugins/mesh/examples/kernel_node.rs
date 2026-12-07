@@ -1,34 +1,30 @@
-//! Namespace-only Linux mesh fixture for both engines. Private keys stay in each process, and
+//! Namespace-only Linux mesh fixture: one `GotaTun` node, the only engine (#260). The name is
+//! kept for the scripts and tests that build it. Private keys stay in each process, and
 //! stdin/stdout carry public configurations.
 #[cfg(feature = "agent")]
-/// Run one selected mesh engine inside a disposable network namespace.
+/// Run one mesh node inside a disposable network namespace.
 fn main() -> std::io::Result<()> {
     use infraternal_plugin_mesh::{
         dataplane::Chunk,
-        node::{EngineKind, Node},
+        firewall::{Backend, Firewall},
+        node::Node,
         wireguard::Device,
     };
     use std::io::{BufRead, Write};
-    let engine_choice = std::env::var("INFRATERNAL_MESH_ENGINE").ok();
-    let engine = EngineKind::parse(engine_choice.as_deref())?;
-    let node = if std::env::args().any(|arg| arg == "--nf-tables") {
-        Node::with_firewall(infraternal_plugin_mesh::firewall::Firewall::nf_tables())
+    // `--nf-tables` keeps the node's optional kernel guard on the iptables-nft frontend.
+    let mut node = if std::env::args().any(|arg| arg == "--nf-tables") {
+        Node::with_firewall(Firewall::for_node(Some(Backend::NfTables)))
     } else {
         Node::default()
     };
-    let mut node = node.with_engine(engine);
     let identity = node.up()?;
-    if engine == EngineKind::GotaTun && !Device::owned_tun()? {
+    if !Device::owned_tun()? {
         return Err(std::io::Error::other(
             "namespace proof did not start GotaTun",
         ));
     }
     let mut identity = serde_json::to_value(identity)?;
-    identity["engine"] = match engine {
-        EngineKind::GotaTun => "gotatun",
-        EngineKind::Kernel => "kernel",
-    }
-    .into();
+    identity["engine"] = "gotatun".into();
     println!("{identity}");
     std::io::stdout().flush()?;
     for line in std::io::stdin().lock().lines() {

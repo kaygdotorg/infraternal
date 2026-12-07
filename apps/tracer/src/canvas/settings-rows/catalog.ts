@@ -55,6 +55,8 @@ export interface GroupDef {
   updates?: boolean;
   /** The Mesh Networks window (D197 M3, #580): the networks machines advertise and the owner's approvals (`mesh/networks-panel.on-demand.ts`), drawn only when a source is registered (`mesh/networks.ts`). */
   networks?: boolean;
+  /** The Browser Extension window (#580, J1879): link this browser's extension to the account (`browser-extension-row.ts`). */
+  browserExtension?: boolean;
   /** The window for owners and administrators with the live People API. */
   people?: boolean;
   docs?: DocsLink;
@@ -81,6 +83,8 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "terminal", title: "Terminal", icon: "terminal", groups: [
     { id: "typing", title: "Typing", panel: ["shortcuts", "toolbar"] },
     { id: "hosts", title: "Hosts", panel: "hosts" },
+    // Display: how the terminal draws text. Ligatures are the first row (J1854, #691); it is stored in the account's look, so every device follows.
+    { id: "display", title: "Display", settings: ["ligatures"], rowCard: true },
     { id: "scrollback", title: "Scrollback", settings: ["scrollback-lines"], rowCard: true },
     { id: "multiplexer", title: "Multiplexer", docs: { page: "terminal/multiplexer", heading: "offer-to-switch" }, settings: ["multiplexer-offer"], rowCard: true },
   ] },
@@ -90,6 +94,7 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
     { id: "admin-window", title: "Admin Window", admin: true, docs: { page: "reference/keys", heading: "browser-admin-window" }, settings: ["admin-window"], rowCard: true },
     { id: "recovery", title: "Recovery", docs: { page: "reference/keys", heading: "recovery-words" }, panel: "account", only: ["Recovery key"] },
     { id: "apps", title: "Apps", docs: { page: "reference/keys", heading: "keys-last" }, settings: ["app-key"], rowCard: true },
+    { id: "browser-extension", title: "Browser Extension", browserExtension: true },
     { id: "devices", title: "Devices", docs: { page: "reference/keys", heading: "browser-session-length" }, panel: "devices", settings: ["browser-session"], rowCard: true },
   ] },
   { id: "people", title: "People", icon: "people", admin: true, groups: [

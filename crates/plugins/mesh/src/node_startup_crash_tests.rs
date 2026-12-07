@@ -11,7 +11,7 @@
     reason = "fixture setup and restart must succeed at each checkpoint"
 )]
 
-use super::{Device, EngineKind, Node};
+use super::{Device, Node};
 use infraternal_test_support::SocketTempDir;
 use std::{
     io,
@@ -78,8 +78,8 @@ fn startup_child() {
         return;
     }
     let mut node = match std::env::var_os(CRASH_STATE) {
-        Some(path) => Node::restore_with_engine(Path::new(&path), EngineKind::GotaTun).unwrap(),
-        None => Node::default().with_engine(EngineKind::GotaTun),
+        Some(path) => Node::restore(Path::new(&path)).unwrap(),
+        None => Node::default(),
     };
     node.up().unwrap();
     panic!("the start did not reach its checkpoint");
@@ -157,7 +157,7 @@ fn private_directory(path: &Path) {
 
 /// Restore the installation saved in `state` and bring it up, as a restarted agent does.
 fn start(state: &Path) -> io::Result<(Node, super::Identity)> {
-    let mut node = Node::restore_with_engine(state, EngineKind::GotaTun)?;
+    let mut node = Node::restore(state)?;
     let identity = node.up()?;
     Ok((node, identity))
 }
@@ -242,7 +242,7 @@ fn a_failed_start_leaves_no_interface_and_the_retry_works() {
     for step in &STEPS[..BEFORE_COMMIT] {
         let state = fixture.state(step);
         *FAIL_AT.lock().unwrap() = Some(step);
-        let failed_restore = Node::restore_with_engine(&state, EngineKind::GotaTun).map(|_| ());
+        let failed_restore = Node::restore(&state).map(|_| ());
         *FAIL_AT.lock().unwrap() = None;
         assert!(
             failed_restore.is_err(),
@@ -273,7 +273,7 @@ fn a_failed_start_leaves_no_interface_and_the_retry_works() {
     }
 }
 
-/// A reboot drops the kernel link and keeps the saved records. The next start makes a new link
+/// A reboot drops the TUN link and keeps the saved records. The next start makes a new link
 /// with the same identity. A node that saves nothing never keeps a link at all.
 #[test]
 #[ignore = "Run inside a disposable network namespace with CAP_NET_ADMIN."]
@@ -293,7 +293,7 @@ fn a_start_after_a_reboot_or_without_saved_records_makes_a_new_link() {
 
     fixture.kill_at("listening", None);
     assert_eq!(live_link(), None, "a node without a store kept its link");
-    let mut node = Node::default().with_engine(EngineKind::GotaTun);
+    let mut node = Node::default();
     node.up().unwrap();
     node.down().unwrap();
     assert_eq!(live_link(), None);

@@ -1002,7 +1002,11 @@ pub struct PeerAdmissionUdpReceiver {
 
 impl PeerAdmissionUdpReceiver {
     /// Wrap a bound receive socket with the node's shared admission state.
+    ///
+    /// Also tells the outside reachability checker that this process can now see token frames
+    /// on its mesh port (#705, [`crate::ingress_probe::Expectations`]).
     pub fn new(socket: GotaUdpSocket, admission: Arc<RwLock<PeerAdmission>>) -> Self {
+        crate::ingress_probe::expectations().attach_guard();
         Self {
             socket,
             admission,
@@ -1025,6 +1029,14 @@ impl PeerAdmissionUdpReceiver {
     /// confirmed. Refused datagrams are not reported, so a flood of spoofed initiations cannot
     /// make the worker scan.
     async fn admits(&mut self, packet: &Packet, source: SocketAddr) -> bool {
+        // An outside reachability token (#705) is reported to the checker and dropped, never
+        // answered. Its exact 20-byte length is tested before the shared table is touched, so a
+        // data packet pays one compare (J1856 measured 2.3 ns per packet without it).
+        if packet.as_ref().len() == crate::ingress_probe::TOKEN_FRAME_LEN
+            && crate::ingress_probe::expectations().note(packet.as_ref())
+        {
+            return false;
+        }
         // A direct-path probe is the guard's own traffic: answer or match it, never forward it.
         if let Some(probes) = &self.probes
             && direct_probe::is_probe(packet.as_ref())

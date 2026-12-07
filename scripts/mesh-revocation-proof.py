@@ -257,9 +257,8 @@ def main():
     parser.add_argument('--change',choices=('PeerRetirement','RuleRemoval','DefaultTightening'))
     parser.add_argument('--person-removal',action='store_true',help="Remove a person's host (UUID owner) that never confirms, as an offline host (D166, #515)")
     args=parser.parse_args();args.evidence.mkdir(parents=True,exist_ok=True)
-    # This proof measures kernel WireGuard peers and flushes their kernel filters; Linux
-    # nodes default to the userspace engine, which installs no such filter (#260, D163).
-    os.environ.setdefault('INFRATERNAL_MESH_ENGINE','kernel')
+    # This proof was written for kernel WireGuard's nft peer filters. GotaTun, now the only
+    # engine (#260), enforces access in userspace, so its filter rows need a rework (#260 follow-up).
     if args.stateful:
         state_root=args.evidence/'node-state'
         state_root.mkdir(mode=0o700,exist_ok=True)

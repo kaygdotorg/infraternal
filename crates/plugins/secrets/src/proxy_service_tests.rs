@@ -129,7 +129,7 @@ fn recent_audit_ignores_records_outside_the_recent_page() {
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("audit.jsonl");
     let audit = Audit::open(path.clone()).unwrap();
-    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    let mut file = Vec::new();
     writeln!(file, "obsolete synthetic record").unwrap();
     for time in 0..100 {
         let row = AuditRow {
@@ -146,7 +146,7 @@ fn recent_audit_ignores_records_outside_the_recent_page() {
         serde_json::to_writer(&mut file, &row).unwrap();
         writeln!(file).unwrap();
     }
-    drop(file);
+    write_at_audit_end(&path, &file);
     let rows = audit.recent().unwrap();
     assert_eq!(rows.len(), 100);
     assert_eq!(rows.first().map(|row| row.time), Some(0));
@@ -921,11 +921,7 @@ async fn audit_crash_child() {
         phase.is_some(),
     );
     let Some(phase) = phase else {
-        assert!(
-            std::fs::read(directory.join("audit"))
-                .unwrap()
-                .ends_with(b"\n")
-        );
+        assert!(audit_data(&directory.join("audit")).ends_with(b"\n"));
         assert!(!proxy.recent_uses().unwrap().is_empty());
         return;
     };
@@ -953,12 +949,7 @@ async fn audit_crash_child() {
             assert_eq!(row.result, UseResult::Started);
             row.result = UseResult::Acknowledged;
             let data = serde_json::to_vec(&row).unwrap();
-            OpenOptions::new()
-                .append(true)
-                .open(&audit.path)
-                .unwrap()
-                .write_all(&data[..data.len() / 2])
-                .unwrap();
+            write_at_audit_end(&audit.path, &data[..data.len() / 2]);
         }
         stop_at_checkpoint(&checkpoint_directory);
     }));
@@ -1418,12 +1409,7 @@ async fn audit_list_shares_the_lock_without_repairing_the_tail() {
     assert!(!path.exists());
     let audit = Audit::open(path.clone()).unwrap();
     audit.record(&crash_row(1, UseResult::Started)).unwrap();
-    OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .unwrap()
-        .write_all(b"partial row")
-        .unwrap();
+    write_at_audit_end(&path, b"partial row");
     let lock = Audit::lock_disk(&File::open(&path).unwrap(), FlockArg::LockShared).unwrap();
     let listed = tokio::time::timeout(
         Duration::from_secs(2),
@@ -1434,11 +1420,7 @@ async fn audit_list_shares_the_lock_without_repairing_the_tail() {
     let rows = listed.unwrap().unwrap().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].result, UseResult::Started);
-    assert!(
-        std::fs::read(&audit.path)
-            .unwrap()
-            .ends_with(b"partial row")
-    );
+    assert!(audit_data(&audit.path).ends_with(b"partial row"));
 
     let link = directory.path().join("symlink");
     std::os::unix::fs::symlink(&audit.path, &link).unwrap();
@@ -1446,4 +1428,453 @@ async fn audit_list_shares_the_lock_without_repairing_the_tail() {
     let alias = directory.path().join("hard-link");
     std::fs::hard_link(&audit.path, alias).unwrap();
     assert!(read_audit(&audit.path).is_err());
+}
+
+/// Write bytes where the committed rows end, as an interrupted append would leave them.
+fn write_at_audit_end(path: &std::path::Path, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt as _;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let end = Audit::data_end(&file).unwrap();
+    file.write_all_at(bytes, end).unwrap();
+}
+
+/// Child of the SIGKILL loop below: record rows from four lanes and print each acknowledged ID.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_kill_loop_child() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let Some(path) = std::env::var_os("INFRATERNAL_AUDIT_KILL_PATH") else {
+        return;
+    };
+    let audit = Arc::new(Audit::open(path.into()).unwrap());
+    let next = Arc::new(AtomicU32::new(0));
+    let lanes: Vec<_> = (0..4)
+        .map(|_| {
+            let (audit, next) = (Arc::clone(&audit), Arc::clone(&next));
+            std::thread::spawn(move || {
+                loop {
+                    let id = next.fetch_add(1, Ordering::SeqCst);
+                    let mut row = crash_row(0, UseResult::Started);
+                    row.request[..4].copy_from_slice(&id.to_be_bytes());
+                    // Long text makes rows cross 4 KiB block edges, where a torn write could show.
+                    row.account_name = "x".repeat(usize::try_from(id % 700).unwrap());
+                    audit.record(&row).unwrap();
+                    println!("ACK {id}");
+                }
+            })
+        })
+        .collect();
+    // The lanes never finish: the parent ends this process with SIGKILL.
+    drop(lanes);
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Parse every committed row of an audit file: it must hold only whole rows, then zero padding.
+#[cfg(target_os = "linux")]
+fn read_all_audit_rows(path: &std::path::Path) -> Vec<AuditRow> {
+    let file = File::open(path).unwrap();
+    let end = Audit::data_end(&file).unwrap();
+    let mut data = vec![0_u8; usize::try_from(end).unwrap()];
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut data, 0).unwrap();
+    assert!(data.is_empty() || data.ends_with(b"\n"), "torn final row");
+    data.split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).expect("whole row"))
+        .collect()
+}
+
+/// SIGKILL a proxy process while four lanes write. Every row it acknowledged must survive,
+/// no row may be torn, and the reopened log must accept new rows.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_kill9_mid_write_keeps_every_acknowledged_row() {
+    use std::io::{BufRead as _, BufReader};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let mut kills = 0;
+    for round in 0..8 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "proxy_service::tests::audit_kill_loop_child",
+                "--nocapture",
+            ])
+            .env("INFRATERNAL_AUDIT_KILL_PATH", &path)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut acked = std::collections::BTreeSet::new();
+        let lines = BufReader::new(child.stdout.take().unwrap());
+        let wanted = 150 + round * 37;
+        for line in lines.lines() {
+            let line = line.unwrap();
+            if let Some(id) = line.strip_prefix("ACK ") {
+                acked.insert(id.parse::<u32>().unwrap());
+                if acked.len() >= wanted {
+                    break;
+                }
+            }
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        kills += 1;
+        // Child ids restart at zero each round, so check only this round's rows.
+        let rows = read_all_audit_rows(&path);
+        let round_rows: std::collections::BTreeSet<u32> = rows
+            .iter()
+            .rev()
+            .take_while(|row| row.account_name != "reopen")
+            .map(|row| u32::from_be_bytes(row.request[..4].try_into().unwrap()))
+            .collect();
+        for id in &acked {
+            assert!(
+                round_rows.contains(id),
+                "acknowledged row {id} lost in round {round}"
+            );
+        }
+        let audit = Audit::open(path.clone()).unwrap();
+        let mut marker = crash_row(0, UseResult::Failed);
+        marker.account_name = "reopen".into();
+        audit.record(&marker).unwrap();
+        assert_eq!(
+            read_all_audit_rows(&path).last().unwrap().account_name,
+            "reopen"
+        );
+    }
+    assert_eq!(kills, 8);
+}
+
+/// The audit file bytes up to the end of data, without the zero padding.
+fn audit_data(path: &std::path::Path) -> Vec<u8> {
+    let mut data = std::fs::read(path).unwrap();
+    let end = Audit::data_end(&File::open(path).unwrap()).unwrap();
+    data.truncate(usize::try_from(end).unwrap());
+    data
+}
+
+/// A row that was cut short by a power loss, followed by the zero padding, is skipped
+/// by both readers: the app list (`recent`) and the CLI log (`read_audit`).
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_readers_skip_a_torn_row_that_ends_in_zeros() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let audit = Audit::open(path.clone()).unwrap();
+    audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    audit
+        .record(&crash_row(1, UseResult::Acknowledged))
+        .unwrap();
+    let whole = serde_json::to_vec(&crash_row(2, UseResult::Started)).unwrap();
+    write_at_audit_end(&path, &whole[..whole.len() / 2]);
+    for rows in [audit.recent().unwrap(), read_audit(&path).unwrap()] {
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].result, UseResult::Acknowledged);
+    }
+}
+
+/// Sectors of an unacknowledged row can reach the disk out of order. Bytes after the first
+/// zero are never read, even if they hold a newline that makes them look like a row.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_readers_ignore_bytes_after_a_zero_hole() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let audit = Audit::open(path.clone()).unwrap();
+    audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    let mut torn = serde_json::to_vec(&crash_row(2, UseResult::Started)).unwrap();
+    let middle = torn.len() / 2;
+    torn[middle] = 0;
+    torn.push(b'\n');
+    write_at_audit_end(&path, &torn);
+    for rows in [audit.recent().unwrap(), read_audit(&path).unwrap()] {
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].request, [1; 16]);
+    }
+    // Reopening clears the leftovers, so a new row cannot join them.
+    drop(audit);
+    let audit = Audit::open(path.clone()).unwrap();
+    audit.record(&crash_row(3, UseResult::Started)).unwrap();
+    let rows = read_all_audit_rows(&path);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].request, [3; 16]);
+    assert!(
+        audit_data(&path).iter().all(|byte| *byte != 0),
+        "no zero byte inside committed data"
+    );
+}
+
+/// A damaged line before the zero padding is refused with an error and never shown as a row.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_readers_refuse_a_damaged_row_cleanly() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let audit = Audit::open(path.clone()).unwrap();
+    audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    write_at_audit_end(&path, b"{\"request\":[2,2,\"damaged\n");
+    for result in [audit.recent(), read_audit(&path)] {
+        // The JSON parser names the cut or invalid text; the point is an error, not a row.
+        assert!(result.is_err(), "a damaged row is refused");
+    }
+}
+
+/// Rows keep landing correctly across several growths of the zero padding, and the file
+/// always ends with padding that is a whole number of chunks.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_rows_survive_growth_of_the_padding() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let audit = Audit::open(path.clone()).unwrap();
+    for id in 0..9000_u32 {
+        let mut row = crash_row(0, UseResult::Started);
+        row.request[..4].copy_from_slice(&id.to_be_bytes());
+        audit.append(&row, true).unwrap();
+    }
+    let length = std::fs::metadata(&path).unwrap().len();
+    assert!(length >= 2 * AUDIT_CHUNK_LEN as u64 && length.is_multiple_of(AUDIT_CHUNK_LEN as u64));
+    let rows = read_all_audit_rows(&path);
+    assert_eq!(rows.len(), 9000);
+    assert_eq!(rows[8999].request[..4], 8999_u32.to_be_bytes());
+    assert_eq!(audit.recent().unwrap().len(), 100);
+}
+
+/// Write bytes at an exact offset, as a disk that persisted only some sectors would.
+#[cfg(target_os = "linux")]
+fn write_audit_bytes_at(path: &std::path::Path, offset: u64, bytes: &[u8]) {
+    use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+    // The audit file must be private, or `Audit::open` refuses it.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all_at(bytes, offset).unwrap();
+}
+
+/// A row with text of the given length, so a test can make it longer than leftovers.
+#[cfg(target_os = "linux")]
+fn long_row(id: u8, text: usize) -> AuditRow {
+    let mut row = crash_row(id, UseResult::Started);
+    row.account_name = "y".repeat(text);
+    row
+}
+
+/// A hole that starts right after a newline leaves the later sectors of an unacknowledged
+/// row behind. A longer new row must not run into them (J1953 finding 1).
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_reopen_clears_leftovers_after_a_hole_at_a_row_boundary() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    {
+        let audit = Audit::open(path.clone()).unwrap();
+        audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    }
+    let end = Audit::data_end(&File::open(&path).unwrap()).unwrap();
+    // 64 zero bytes, then the tail of a row that never parsed as a whole.
+    let fragment = b"\"account_name\":\"fixture\",\"node\":1}\n";
+    write_audit_bytes_at(&path, end + 64, fragment);
+    let audit = Audit::open(path.clone()).unwrap();
+    let longer = long_row(4, 400);
+    audit.record(&longer).unwrap();
+    let rows = read_all_audit_rows(&path);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].request, [4; 16]);
+    assert!(audit_data(&path).iter().all(|byte| *byte != 0));
+    assert_eq!(audit.recent().unwrap().len(), 2);
+}
+
+/// The same hole at offset 0, with leftovers longer than the new row.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_reopen_clears_leftovers_after_a_hole_at_offset_zero() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let mut leftover = b"\"account_name\":\"".to_vec();
+    leftover.extend(std::iter::repeat_n(b'z', 600));
+    leftover.extend_from_slice(b"\"}\n");
+    write_audit_bytes_at(&path, 48, &leftover);
+    let audit = Audit::open(path.clone()).unwrap();
+    audit.record(&crash_row(5, UseResult::Started)).unwrap();
+    let rows = read_all_audit_rows(&path);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].request, [5; 16]);
+    assert!(audit_data(&path).iter().all(|byte| *byte != 0));
+}
+
+/// A whole row after a hole may be an acknowledged row that damage moved. Reopening keeps
+/// the file under a new name, starts a fresh one, and the listing says so.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit_reopen_sets_a_damaged_log_aside_instead_of_erasing_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit.jsonl");
+    {
+        let audit = Audit::open(path.clone()).unwrap();
+        audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    }
+    let end = Audit::data_end(&File::open(&path).unwrap()).unwrap();
+    let mut whole = serde_json::to_vec(&crash_row(2, UseResult::Acknowledged)).unwrap();
+    whole.push(b'\n');
+    write_audit_bytes_at(&path, end + 32, &whole);
+    let before = std::fs::read(&path).unwrap();
+    let audit = Audit::open(path.clone()).unwrap();
+    let kept: Vec<_> = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("audit.jsonl.damaged-"))
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        std::fs::read(directory.path().join(&kept[0])).unwrap(),
+        before
+    );
+    let rows = audit.recent().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].result, UseResult::LogSetAside);
+    assert_eq!(rows[0].key_name, kept[0]);
+    audit.record(&crash_row(3, UseResult::Started)).unwrap();
+    assert_eq!(read_audit(&path).unwrap().len(), 2);
+}
+
+/// The set-aside file name uses a UTC stamp.
+#[test]
+fn utc_stamp_formats_known_instants() {
+    assert_eq!(utc_stamp(0), "19700101T000000Z");
+    assert_eq!(utc_stamp(1_000_000_000), "20010909T014640Z");
+    assert_eq!(utc_stamp(1_709_164_799), "20240228T235959Z");
+    assert_eq!(utc_stamp(1_709_164_800), "20240229T000000Z");
+}
+
+/// Time `Audit::open` on a 100 MiB log, with the file's pages dropped from the cache first
+/// for the cold figure.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "latency measurement, run explicitly on the performance host"]
+async fn audit_open_time_fixture() {
+    use std::os::fd::AsFd as _;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit");
+    let row = serde_json::to_vec(&long_row(1, 150)).unwrap();
+    let mut data = Vec::new();
+    while data.len() < 100 * 1024 * 1024 {
+        data.extend_from_slice(&row);
+        data.push(b'\n');
+    }
+    data.resize(data.len() + 1024 * 1024, 0);
+    write_audit_bytes_at(&path, 0, &data);
+    for pass in ["cold", "warm"] {
+        let file = File::open(&path).unwrap();
+        file.sync_all().unwrap();
+        if pass == "cold" {
+            nix::fcntl::posix_fadvise(
+                file.as_fd(),
+                0,
+                0,
+                nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+            )
+            .unwrap();
+        }
+        let start = std::time::Instant::now();
+        let audit = Audit::open(path.clone()).unwrap();
+        println!("J1922_OPEN {pass} us={}", start.elapsed().as_micros());
+        drop(audit);
+    }
+}
+
+/// A kept log is never replaced, also when the same name is already taken (J1965 nit 1).
+#[cfg(target_os = "linux")]
+#[test]
+fn set_aside_never_overwrites_an_earlier_kept_log() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit.jsonl");
+    let first = directory.path().join("audit.jsonl.damaged-S");
+    let second = directory.path().join("audit.jsonl.damaged-S-1");
+    std::fs::write(&first, b"first kept").unwrap();
+    std::fs::write(&second, b"second kept").unwrap();
+    std::fs::write(&path, b"damaged now").unwrap();
+    let name = Audit::set_aside_at(&path, "S").unwrap();
+    assert_eq!(name, "audit.jsonl.damaged-S-2");
+    assert_eq!(std::fs::read(&first).unwrap(), b"first kept");
+    assert_eq!(std::fs::read(&second).unwrap(), b"second kept");
+    assert_eq!(
+        std::fs::read(directory.path().join(&name)).unwrap(),
+        b"damaged now"
+    );
+    assert!(!path.exists());
+}
+
+/// A kept log that no row names, for example after a power loss before the first row of the
+/// new log was durable, is named by a new row at open. Empty claimed names are skipped, and
+/// a second open adds nothing (J1965 nit 2).
+#[cfg(target_os = "linux")]
+#[test]
+fn open_reports_a_kept_log_that_no_row_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit.jsonl");
+    {
+        let audit = Audit::open(path.clone()).unwrap();
+        audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    }
+    std::fs::write(
+        directory
+            .path()
+            .join("audit.jsonl.damaged-20260101T000000Z"),
+        b"kept",
+    )
+    .unwrap();
+    std::fs::write(
+        directory
+            .path()
+            .join("audit.jsonl.damaged-20260101T000001Z"),
+        b"",
+    )
+    .unwrap();
+    let audit = Audit::open(path.clone()).unwrap();
+    let rows = audit.recent().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].result, UseResult::LogSetAside);
+    assert_eq!(rows[1].key_name, "audit.jsonl.damaged-20260101T000000Z");
+    drop(audit);
+    assert_eq!(Audit::open(path).unwrap().recent().unwrap().len(), 2);
+}
+
+/// A running proxy stops writing when the CLI sets its log aside, instead of filling the
+/// kept file with rows nobody lists (J1965 nit 4).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_running_proxy_notices_that_its_log_was_set_aside() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit.jsonl");
+    let running = Audit::open(path.clone()).unwrap();
+    running.record(&crash_row(1, UseResult::Started)).unwrap();
+    let kept = Audit::set_aside_at(&path, "T").unwrap();
+    let before = std::fs::read(directory.path().join(&kept)).unwrap();
+    let error = running
+        .record(&crash_row(2, UseResult::Started))
+        .unwrap_err();
+    assert!(error.to_string().contains("replaced"));
+    assert_eq!(std::fs::read(directory.path().join(&kept)).unwrap(), before);
+}
+
+/// A row above the size limit is refused, which keeps the unsynced-bytes bound true.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_oversized_audit_row_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit.jsonl");
+    let audit = Audit::open(path.clone()).unwrap();
+    let error = audit.record(&long_row(1, MAX_AUDIT_ROW_BYTES)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(audit.recent().unwrap().is_empty());
 }

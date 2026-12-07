@@ -2,6 +2,7 @@
 /** Exposes inspection and sample text when a terminal fixture is explicitly requested. */
 import type { ProbeTraceSample } from "./perf-probe.on-demand";
 import type { TerminalClient } from "./terminal";
+import { setLigaturesEnabled } from "./terminal-ligatures";
 
 /** Installs the inspection hooks after the caller verifies the signed-in lifetime. */
 export function exposeTerminalFixture(current: () => TerminalClient | undefined, trace: () => ProbeTraceSample[]): void {
@@ -15,6 +16,7 @@ export function exposeTerminalFixture(current: () => TerminalClient | undefined,
     seedPrompt: () => current()?.seedPromptForTest() ?? Promise.resolve(),
     writeText: (text) => current()?.writeTextForTest(text) ?? Promise.resolve(),
     setPredictiveEcho: (enabled) => current()?.setPredictiveEchoForTest(enabled),
+    setLigatures: (enabled) => { setLigaturesEnabled(enabled); },
     baselineScreenText: (bytes) => current()?.baselineScreenText(Uint8Array.from(bytes)) ?? Promise.resolve(""),
     predictiveEcho: () => current()?.predictiveEchoState,
     themeHistoryColors: () => current()?.readThemeHistoryColors() ?? { rows: 0, indexed: [], truecolor: [] },

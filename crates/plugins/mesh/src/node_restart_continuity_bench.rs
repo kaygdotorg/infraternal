@@ -26,8 +26,8 @@
 //! A receive counter that drops, or a new handshake, means the swap removed
 //! and recreated the peer, so its WireGuard session was cut.
 //!
-//! Run one trial per engine, as root, for example:
-//! `unshare -n env RESTART_BENCH_ENGINE=kernel <test binary> --exact
+//! Both nodes run `GotaTun`, the only mesh engine. Run one trial as root, for example:
+//! `unshare -n <test binary> --exact
 //! node::restart_continuity_bench::restart_continuity_same_content_snapshot
 //! --ignored --nocapture`. Set `RESTART_BENCH_OUT` to also write the result as
 //! one JSON line. The module only reports. It asserts that traffic flowed
@@ -86,15 +86,6 @@ fn run(program: &str, args: &[&str]) {
         .status()
         .unwrap();
     assert!(status.success(), "{program} {args:?} failed: {status}");
-}
-
-/// Choose the engine from `RESTART_BENCH_ENGINE` (`kernel` or `gotatun`).
-fn engine_from_env() -> EngineKind {
-    match std::env::var("RESTART_BENCH_ENGINE").as_deref() {
-        Ok("gotatun") => EngineKind::GotaTun,
-        Ok("kernel") | Err(_) => EngineKind::Kernel,
-        Ok(other) => panic!("unknown RESTART_BENCH_ENGINE {other}"),
-    }
 }
 
 /// A private, mode-0700 directory removed when the trial ends. It holds node
@@ -281,7 +272,7 @@ fn underlay(sibling: u32) {
 /// One arrival of the numbered stream: its sequence number and when it came in.
 type Arrival = (u64, Instant);
 
-/// The live peer: brings up a kernel node, connects it to the measured node and
+/// The live peer: brings up a node, connects it to the measured node and
 /// sends one numbered datagram per millisecond until told to stop.
 ///
 /// The measured node starts this in the sibling namespace and passes, through
@@ -296,7 +287,7 @@ fn restart_continuity_peer() {
     let measured: Identity =
         serde_json::from_str(&std::env::var("RESTART_BENCH_MEASURED").unwrap()).unwrap();
     let state = Scratch::new("peer");
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::Kernel).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let identity = node.up().unwrap();
     let address = Addresses {
         ipv4: PEER_IPV4.parse().unwrap(),
@@ -356,16 +347,14 @@ fn longest_gap_ms(arrivals: &[Arrival]) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// Measure one same-content coordinator restart on the engine from
-/// `RESTART_BENCH_ENGINE`, and print one `RESTART_CONTINUITY` result line.
+/// Measure one same-content coordinator restart and print one `RESTART_CONTINUITY` result line.
 #[test]
 #[ignore = "Run as root inside a dedicated network namespace"]
 fn restart_continuity_same_content_snapshot() {
     run("ip", &["link", "set", "lo", "up"]);
-    let engine = engine_from_env();
     let shared = Scratch::new("shared");
     let state = Scratch::new("measured");
-    let mut node = Node::restore_with_engine(&state.0, engine).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let identity = node.up().unwrap();
 
     let sibling = sibling_namespace();
@@ -513,12 +502,9 @@ fn restart_continuity_same_content_snapshot() {
         .collect();
     let peer_recreated = counters_after.received_bytes < counters_before.received_bytes
         || counters_after.handshake_secs != counters_before.handshake_secs;
-    let engine_name = match engine {
-        EngineKind::Kernel => "kernel",
-        EngineKind::GotaTun => "gotatun",
-    };
     let result = serde_json::json!({
-        "engine": engine_name,
+        // Kept so these lines compare with results recorded when two engines existed.
+        "engine": "gotatun",
         "peers": PEERS,
         "chunks": chunks,
         "swap_us": swap_ended.duration_since(swap_started).as_micros(),

@@ -249,7 +249,7 @@ fn gotatun_without_firewall_tools_opens_the_host_listener_on_up_and_closes_it_on
     let host = ServerHost::new();
     assert_eq!(host.admits_mesh(10_254), (false, false), "closed before up");
     assert!(host.admits_ssh());
-    let mut node = Node::default().with_engine(EngineKind::GotaTun);
+    let mut node = Node::default();
     let port = up_and_apply(&mut node, &host, 1);
     down_and_check_closed(&mut node, &host, port);
 }
@@ -261,7 +261,7 @@ fn gotatun_without_firewall_tools_opens_the_host_listener_on_up_and_closes_it_on
 #[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
 fn gotatun_down_then_up_keeps_the_optional_guard_and_reopens_the_listener() {
     let host = ServerHost::new();
-    let mut node = Node::default().with_engine(EngineKind::GotaTun);
+    let mut node = Node::default();
     let first = up_and_apply(&mut node, &host, 1);
     down_and_check_closed(&mut node, &host, first);
     assert!(
@@ -285,9 +285,7 @@ fn gotatun_down_then_up_keeps_the_optional_guard_and_reopens_the_listener() {
 #[ignore = "Run inside a dedicated network namespace with CAP_NET_ADMIN."]
 fn a_refused_listener_close_reports_stopping_and_keeps_explicit_off() {
     let host = ServerHost::new();
-    let mut plugin = crate::node_actions::MeshNodePlugin::from_node(
-        Node::default().with_engine(EngineKind::GotaTun),
-    );
+    let mut plugin = crate::node_actions::MeshNodePlugin::from_node(Node::default());
     let call = |plugin: &mut crate::node_actions::MeshNodePlugin, action: &str| {
         infraternal_plugin_api::AgentPlugin::call(plugin, action, b"{}")
     };

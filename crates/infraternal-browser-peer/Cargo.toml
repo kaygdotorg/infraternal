@@ -1,0 +1,38 @@
+[package]
+name = "infraternal-browser-peer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "WebAssembly and native WireGuard packet core for browser mesh peers (D163, D434)"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+bytes.workspace = true
+# The workspace's GotaTun revision with only the pure-Rust ChaCha20-Poly1305 backend (owner,
+# 2026-12-05: remove ring everywhere). It must be the same revision as the workspace pin, or the
+# Nix vendor directory sees two copies of gotatun-crypto 0.1.0. Not `workspace = true`, because the
+# workspace entry enables `device` and a C backend.
+gotatun = { version = "0.11.0", git = "https://github.com/kaygdotorg/gotatun", rev = "e9fc584a298fc283f25847f80a38c9122abc9662", default-features = false, features = ["rustcrypto"] }
+# Post-quantum exchange (D434; providers chosen by the owner 2026-12-05, J1843 option e):
+# libcrux ML-KEM-1024, the shared composite signatures, and SHA-256/HKDF for the transcript and
+# preshared key. All pure Rust.
+getrandom = "0.4"
+hkdf.workspace = true
+infraternal-sig.workspace = true
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
+sha2.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+wasm-bindgen = "=0.2.130"
+# Browser entropy (Web Crypto) for both getrandom generations in the graph: 0.3 under GotaTun's
+# rand 0.9, 0.4 under rand 0.10 and this crate. GotaTun reads its clocks through web-time on wasm.
+getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[lints]
+workspace = true

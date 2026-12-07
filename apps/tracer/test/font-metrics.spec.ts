@@ -1,7 +1,7 @@
 /**
  * Proves every curated font keeps the terminal exact (D87, D175, #90): the cursor sits on its cell
  * after an 86-cell line at DPR 1 and 2 (3 for the default), prompt glyphs draw from the shared
- * symbols face, redraw time is measured, and terminal ligatures stay off for every font.
+ * symbols face, redraw time is measured, and the inactive ligature mode (switch off, or a font without them) is deterministic for every font.
  */
 import { cpus, loadavg } from "node:os";
 import { expect, test } from "playwright/test";
@@ -139,7 +139,7 @@ test("powerline and icon glyphs draw as real glyphs, not missing-glyph boxes", a
 });
 
 for (const font of FONTS) {
-  test(`${font.label}: terminal ligatures stay off, optimizeSpeed makes that deterministic`, async ({ page }) => {
+  test(`${font.label}: with ligatures inactive, optimizeSpeed makes the drawing deterministic`, async ({ page }) => {
     const file = font.faces[0]!.file;
     await page.goto(`${baseURL}/health`);
     await page.setContent(`<style>@font-face{font-family:Probe;font-weight:400 700;src:url(${baseURL}/fonts/${file})}</style><canvas id=c></canvas>`);
@@ -164,8 +164,8 @@ for (const font of FONTS) {
       return { autoVsSpaced: differs(natural, spaced), speedVsSpaced: differs(speed, spaced) };
     });
     console.log(`LIGATURE_PROBE ${JSON.stringify({ font: font.id, ...diffs })}`);
-    // optimizeSpeed draws exactly what spaced text draws for every font, so no display can show a
-    // ligature the next one does not. (Fonts without code ligatures show no difference at all.)
+    // With ligatures inactive (the account turned them off, or the font has none) optimizeSpeed draws exactly what spaced text
+    // draws for every font, so no display can show a ligature the next one does not. The active mode is proved in font-ligatures.spec.ts. (Fonts without code ligatures show no difference at all.)
     expect(diffs.speedVsSpaced).toBe(0);
   });
 }

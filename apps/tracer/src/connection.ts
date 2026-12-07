@@ -206,6 +206,8 @@ export interface ConnectionConfig {
    * so a person who turns the feature on needs the next connection for it to take effect; the flag is off by default.
    */
   desktop?: () => boolean;
+  /** Optional custom socket factory (used by the opt-in browser mesh peer transport, D163). */
+  socketFactory?: (url: string) => WebSocket;
 }
 
 /**
@@ -684,7 +686,8 @@ export class MuxConnection {
     this.status(resuming ? "Connection lost. Reconnecting…" : "Connecting…");
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const traceQuery = this.config.traceMockServer ? "?trace=1" : "";
-    const socket = new WebSocket(`${protocol}//${location.host}/v1/ws${traceQuery}`);
+    const url = `${protocol}//${location.host}/v1/ws${traceQuery}`;
+    const socket = this.config.socketFactory ? this.config.socketFactory(url) : new WebSocket(url);
     socket.binaryType = "arraybuffer";
     this.socket = socket;
     this.decoder = new WebSocketFrameDecoder();

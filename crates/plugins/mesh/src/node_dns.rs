@@ -1,7 +1,7 @@
 //! Stages Linux DNS listeners and completes the host route handoff after mesh apply.
 #[cfg(feature = "test-support")]
 use super::BEFORE_HOST_DNS_UPDATE;
-use super::{Device, EngineKind, Node};
+use super::{Device, Node};
 use crate::{
     dataplane::Config,
     dns::Records,
@@ -603,10 +603,7 @@ impl Node {
     /// Retires only our still-free alias and the journal after a successful confirmation.
     fn settle_dns(&mut self) -> io::Result<()> {
         if self.retiring_dns.is_some() {
-            let link = match self.engine_kind {
-                EngineKind::Kernel => self.owned_kernel_link()?,
-                EngineKind::GotaTun => self.owned_gotatun_link()?,
-            };
+            let link = self.owned_gotatun_link()?;
             self.release_reassigned_dns_alias(link.ifindex, None)?;
         }
         if let Some(store) = &self.store {

@@ -8,7 +8,7 @@
 
 use infraternal_plugin_mesh::{
     dataplane::{Chunk, DefaultPolicy, Peer, PeerPolicy},
-    node::{BEFORE_SHARED_FILTER_DECISION, EngineKind, Node},
+    node::{BEFORE_SHARED_FILTER_DECISION, Node},
     policy::{
         model::{Addresses, NodeId, PublicKey},
         rules::TrafficPolicy,
@@ -112,12 +112,12 @@ fn install_deny_policy(node: &mut Node, local_key: PublicKey) {
 }
 
 /// Keep the shared mesh policy table while one node replaces another.
-fn racing_up_keeps_the_live_nodes_table(engine: EngineKind) {
+fn racing_up_keeps_the_live_nodes_table() {
     let _nft_override =
         infraternal_plugin_mesh::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
-    let old_state = fresh_state(&format!("filter-race-old-{engine:?}"));
-    let new_state = fresh_state(&format!("filter-race-new-{engine:?}"));
-    let mut old = Node::restore_with_engine(&old_state, engine).unwrap();
+    let old_state = fresh_state("filter-race-old");
+    let new_state = fresh_state("filter-race-new");
+    let mut old = Node::restore(&old_state).unwrap();
     let identity = old.up().unwrap();
     install_deny_policy(&mut old, identity.public_key);
     assert!(table_present(), "the old node installed the shared table");
@@ -127,7 +127,7 @@ fn racing_up_keeps_the_live_nodes_table(engine: EngineKind) {
     let slot = Arc::clone(&started);
     let state = new_state.clone();
     *BEFORE_SHARED_FILTER_DECISION.lock().unwrap() = Some(Box::new(move || {
-        let node = Node::restore_with_engine(&state, engine).and_then(|mut node| {
+        let node = Node::restore(&state).and_then(|mut node| {
             node.up()?;
             Ok(node)
         });
@@ -140,28 +140,20 @@ fn racing_up_keeps_the_live_nodes_table(engine: EngineKind) {
     cleanup(&old_state);
     cleanup(&new_state);
 
-    assert!(
-        stopped.is_ok(),
-        "{engine:?}: old node down failed: {stopped:?}"
-    );
+    assert!(stopped.is_ok(), "old node down failed: {stopped:?}");
     assert!(
         matches!(new_stopped, Some(Ok(()))),
-        "{engine:?}: the racing installation did not start and stop: {new_stopped:?}"
+        "the racing installation did not start and stop: {new_stopped:?}"
     );
     assert!(
         table_after_down,
-        "{engine:?}: down removed the shared table under a live installation"
+        "down removed the shared table under a live installation"
     );
 }
 
-#[test]
-#[ignore = "Run as root in a disposable network namespace with CAP_NET_ADMIN and nft."]
-fn racing_up_keeps_the_live_kernel_nodes_table() {
-    racing_up_keeps_the_live_nodes_table(EngineKind::Kernel);
-}
-
+/// A second installation that comes up while the first goes down keeps its shared nodes table.
 #[test]
 #[ignore = "Run as root in a disposable network namespace with CAP_NET_ADMIN and nft."]
 fn racing_up_keeps_the_live_gotatun_nodes_table() {
-    racing_up_keeps_the_live_nodes_table(EngineKind::GotaTun);
+    racing_up_keeps_the_live_nodes_table();
 }
