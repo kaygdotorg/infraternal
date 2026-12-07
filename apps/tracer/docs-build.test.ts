@@ -165,7 +165,7 @@ test("the keys and multiplexer pages keep a footer for their decisions", async (
 });
 
 /** The sections of D317 in Settings order, with Get started first and Reference last. */
-const SECTIONS = ["start", "terminal", "machines", "mesh", "access", "you", "sharing", "appearance", "reference"];
+const SECTIONS = ["start", "terminal", "hosts", "mesh", "access", "you", "sharing", "appearance", "reference"];
 
 test("the real tree builds from the real folder, in the sections of D317", async () => {
   const out = await mkdtemp(join(tmpdir(), "docs-real-"));

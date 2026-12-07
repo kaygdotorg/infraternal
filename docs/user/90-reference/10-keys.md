@@ -166,7 +166,7 @@ Adding the same host again replaces the token. If the time runs out, add the hos
 
 ### `up` join code
 
-`infraternal up <server>` shows a link, a short code and a QR code. You approve the host in a signed-in browser with a fresh passkey tap before the code runs out. See [Joining a host](/docs/machines/joining/).
+`infraternal up <server>` shows a link, a short code and a QR code. You approve the host in a signed-in browser with a fresh passkey tap before the code runs out. See [Joining a host](/docs/hosts/joining/).
 
 The code works once, for the time [Join code lasts](#join-code-lasts) sets. If it runs out before you approve it, run `infraternal up` again.
 
