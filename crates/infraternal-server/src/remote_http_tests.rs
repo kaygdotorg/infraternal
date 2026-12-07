@@ -629,7 +629,7 @@ async fn machine_invitation_spends_capability_after_key_mismatch() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(api_keys, 0, "machine approval does not mint an API key");
+    assert_eq!(api_keys, 0, "host approval does not mint an API key");
 }
 
 #[tokio::test]
@@ -673,13 +673,13 @@ async fn machine_invitation_redeems_with_the_approved_public_key() {
         .await
         .status(),
         StatusCode::OK,
-        "the approved machine key can redeem its invitation"
+        "the approved host key can redeem its invitation"
     );
     let api_keys: i64 = sqlx::query_scalar("SELECT count(*) FROM api_keys")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(api_keys, 0, "machine approval does not mint an API key");
+    assert_eq!(api_keys, 0, "host approval does not mint an API key");
 }
 
 /// Keep approval, replay, pending predecessor rejoin and key binding in one real HTTP lifecycle.
@@ -809,7 +809,7 @@ async fn device_code_machine_join_returns_the_same_key_bound_receipt_on_retry() 
     assert_eq!(
         first.endpoint,
         Some("127.0.0.1:4443".parse().unwrap()),
-        "the approved machine learns the direct endpoint"
+        "the approved host learns the direct endpoint"
     );
     let receipt_expiry: i64 =
         sqlx::query_scalar("SELECT expires_at FROM remote_join_tokens WHERE host_id=?")
@@ -849,7 +849,7 @@ async fn device_code_machine_join_returns_the_same_key_bound_receipt_on_retry() 
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(api_keys, 0, "machine approval does not mint an API key");
+    assert_eq!(api_keys, 0, "host approval does not mint an API key");
 
     source.unlock_from(&Administrator(material)).unwrap();
     let capture = JoinLog::default();

@@ -1250,7 +1250,7 @@ mod tests {
         let (winner, loser, receipt) = match (a, b) {
             (Ok(a), Err(ClaimRefusal::Exhausted)) => (&first, &second, a),
             (Err(ClaimRefusal::Exhausted), Ok(b)) => (&second, &first, b),
-            _ => panic!("exactly one machine must be admitted"),
+            _ => panic!("exactly one host must be admitted"),
         };
         let retry = send(winner).await.ok().unwrap();
         assert_eq!(receipt.generation, retry.generation);

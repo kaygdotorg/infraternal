@@ -57,7 +57,7 @@ export function nudgeDue(force = false): boolean {
 const STEPS: readonly { icon: string; title: string; text: string }[] = [
   { icon: '<path d="M12 15V4m0 0L8.5 7.5M12 4l3.5 3.5"/><path d="M7 11H6a1.5 1.5 0 0 0-1.5 1.5v6A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5v-6A1.5 1.5 0 0 0 18 11h-1"/>', title: "Tap Share", text: "The square with an arrow (under ⋯ on a newer iPhone)." },
   { icon: '<rect x="4.5" y="4.5" width="15" height="15" rx="3.5"/><path d="M12 8.5v7M8.5 12h7"/>', title: "Add to Home Screen", text: "Scroll the list if you do not see it." },
-  { icon: '<path d="M5 12.5l4.5 4.5L19 7.5"/>', title: "Tap Add", text: "It opens like an app and keeps your machines offline." },
+  { icon: '<path d="M5 12.5l4.5 4.5L19 7.5"/>', title: "Tap Add", text: "It opens like an app and keeps your hosts offline." },
 ];
 
 /** Options of the guide. */

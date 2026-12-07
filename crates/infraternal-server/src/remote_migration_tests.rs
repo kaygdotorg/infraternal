@@ -293,7 +293,7 @@ async fn machine_join_migration_preserves_nine_hundred_second_invitations_and_al
         .bind([7_u8; 32].as_slice())
         .execute(&pool)
         .await
-        .expect("a machine receipt uses the approved ten-minute expiry");
+        .expect("a host receipt uses the approved ten-minute expiry");
     let machine_expiry: i64 =
         sqlx::query_scalar("SELECT expires_at FROM remote_join_tokens WHERE host_id=?")
             .bind(machine_host.as_bytes().as_slice())
