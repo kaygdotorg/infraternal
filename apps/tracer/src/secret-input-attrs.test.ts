@@ -29,7 +29,6 @@ const FIELDS: ReadonlyArray<[string, string, string]> = [
   ["private key", "./canvas/addhost/wizard.ts", 'data-secret="key"'],
   ["docs search", "../site-search.ts", 'type="search" role="combobox"'],
   ["app palette search", "./core-screen.ts", 'id="palette-input"'],
-  ["add-host prototype secret", "./add-host-prototype.ts", 'aria-label="SSH key or password"'],
 ];
 
 for (const [name, file, marker] of FIELDS) {

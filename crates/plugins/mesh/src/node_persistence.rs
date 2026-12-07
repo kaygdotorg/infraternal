@@ -1,6 +1,6 @@
 //! Persists accepted revisions and their route inventory.
 
-use super::{AuthorityResetState, Config, EngineKind, Node};
+use super::{AuthorityResetState, Config, Node};
 use std::io;
 
 impl Node {
@@ -62,7 +62,6 @@ impl Node {
     ) -> io::Result<()> {
         if snapshot_base.is_none()
             && self.authority_reset == AuthorityResetState::Stable
-            && self.engine_kind == EngineKind::GotaTun
             && let (Some(store), Some(previous)) = (&self.store, &self.config)
         {
             // The access-only path cannot change the route inventory. A topology change

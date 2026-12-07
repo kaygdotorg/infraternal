@@ -5,7 +5,7 @@
 
 use infraternal_plugin_mesh::{
     dataplane::{Chunk, Peer},
-    node::{EngineKind, Node},
+    node::Node,
     policy::model::{Addresses, PublicKey},
     relay_path::EndpointUpdater,
     wireguard::Key,
@@ -65,7 +65,7 @@ fn captured_peer(key: PublicKey, endpoint: &str) -> Peer {
 #[ignore = "Run as root inside a disposable network namespace."]
 fn relay_fallback_after_endpoint_change_uses_current_endpoint_budget() {
     underlays();
-    let mut node = Node::default().with_engine(EngineKind::Kernel);
+    let mut node = Node::default();
     node.up().unwrap();
     let (_, key) = Key::generate().unwrap();
     let mut chunk: Value = json!({"node": 1, "from_version": null, "version": 1, "index": 0, "last": true,
@@ -101,7 +101,7 @@ fn relay_fallback_after_endpoint_change_uses_current_endpoint_budget() {
 #[ignore = "Run as root inside a disposable network namespace."]
 fn relay_callback_after_peer_removal_does_not_reinstall_route() {
     underlays();
-    let mut node = Node::default().with_engine(EngineKind::Kernel);
+    let mut node = Node::default();
     node.up().unwrap();
     let (_, key) = Key::generate().unwrap();
     let mut chunk: Value = json!({"node": 1, "from_version": null, "version": 1, "index": 0, "last": true,

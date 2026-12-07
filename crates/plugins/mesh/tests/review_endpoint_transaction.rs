@@ -1,60 +1,37 @@
-//! Verifies that a refused endpoint-only transaction preserves the installed public kernel view [166], #129.
+//! Verifies that a refused endpoint-only transaction preserves the endpoint the `GotaTun` device has installed [166], #129.
 #![cfg(all(feature = "agent", target_os = "linux"))]
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use infraternal_plugin_mesh::{
     configuration,
     dataplane::{Config, DefaultPolicy, Peer, PeerPolicy},
-    netlink::{Socket, attribute, attributes},
-    node::{EngineKind, Node},
+    node::Node,
     policy::{
         model::{Addresses, NodeId, PublicKey},
         rules::TrafficPolicy,
     },
     wireguard::{Device, Key},
 };
-use nix::sys::socket::SockProtocol;
 use std::{collections::BTreeMap, fs, net::SocketAddr, os::unix::fs::PermissionsExt};
 
-fn endpoint(key: PublicKey) -> SocketAddr {
-    let mut socket = Socket::open(SockProtocol::NetlinkGeneric).unwrap();
-    let family = socket.family("wireguard").unwrap();
-    let mut request = vec![0, 1, 0, 0];
-    attribute(&mut request, 2, b"infraternal0\0").unwrap();
-    for reply in socket.request(family, 0x300, &request).unwrap() {
-        for device in attributes(&reply[4..]).unwrap() {
-            if device.kind != 8 {
-                continue;
-            }
-            for peer in attributes(device.payload).unwrap() {
-                let fields = attributes(peer.payload).unwrap();
-                if fields
-                    .iter()
-                    .any(|field| field.kind == 1 && field.payload == key.0)
-                {
-                    let bytes = fields.iter().find(|field| field.kind == 4).unwrap().payload;
-                    let address = std::net::Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
-                    return SocketAddr::new(
-                        address.into(),
-                        u16::from_be_bytes([bytes[2], bytes[3]]),
-                    );
-                }
-            }
-        }
-    }
-    panic!("public peer endpoint absent");
+/// The endpoint the running `GotaTun` device holds for `key`.
+fn endpoint(node: &Node, key: PublicKey) -> SocketAddr {
+    node.counters()
+        .unwrap()
+        .get(&key)
+        .and_then(|counters| counters.endpoint)
+        .expect("public peer endpoint absent")
 }
 
-/// A refused endpoint save keeps the kernel's endpoint.
+/// Keeps the installed device endpoint when persisting its replacement is refused.
 #[test]
 #[ignore = "Run inside a dedicated user/network namespace with CAP_NET_ADMIN."]
-/// Keeps the installed kernel endpoint when persisting its replacement is refused.
-fn refused_endpoint_persistence_preserves_kernel_endpoint() {
+fn refused_endpoint_persistence_preserves_installed_endpoint() {
     let target = std::path::PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap());
     let directory = target.join(format!("review-endpoint-{}", std::process::id()));
     fs::create_dir(&directory).unwrap();
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut node = Node::restore_with_engine(&directory, EngineKind::Kernel).unwrap();
+    let mut node = Node::restore(&directory).unwrap();
     node.up().unwrap();
     let (_, key) = Key::generate().unwrap();
     let initial: SocketAddr = "192.0.2.1:51820".parse().unwrap();
@@ -91,8 +68,9 @@ fn refused_endpoint_persistence_preserves_kernel_endpoint() {
                     ipv4_only: false,
                     side_port: false,
                 },
-                inbound: TrafficPolicy::None,
-                outbound: TrafficPolicy::None,
+                // `GotaTun` installs only peers with network access.
+                inbound: TrafficPolicy::All,
+                outbound: TrafficPolicy::All,
                 access_ssh: None,
                 networks: infraternal_plugin_mesh::dataplane::PeerNetworks::default(),
             },
@@ -103,7 +81,7 @@ fn refused_endpoint_persistence_preserves_kernel_endpoint() {
     for chunk in configuration::chunks(None, &config).unwrap() {
         node.chunk(chunk).unwrap();
     }
-    assert_eq!(endpoint(key), initial);
+    assert_eq!(endpoint(&node, key), initial);
     let old = config.clone();
     config.version = 2;
     config.peers.get_mut(&NodeId(2)).unwrap().peer.endpoint =
@@ -116,13 +94,13 @@ fn refused_endpoint_persistence_preserves_kernel_endpoint() {
     assert_eq!(chunks.len(), 1);
     assert!(node.chunk(chunks.into_iter().next().unwrap()).is_err());
     assert_eq!(node.config().unwrap().version, 1);
-    let installed = endpoint(key);
+    let installed = endpoint(&node, key);
     fs::remove_file(collision).unwrap();
     node.down().unwrap();
-    assert!(!Device::owned().unwrap());
+    assert!(!Device::owned_tun().unwrap());
     fs::remove_dir_all(directory).unwrap();
     assert_eq!(
         installed, initial,
-        "refused endpoint update changed kernel state"
+        "refused endpoint update changed the installed endpoint"
     );
 }

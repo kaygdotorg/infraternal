@@ -126,60 +126,6 @@ impl EndpointRefreshSignal {
     }
 }
 
-/// Selects the node's data plane. `GotaTun` is the Linux default (D346), so the product runs on
-/// it and its bugs surface; kernel `WireGuard` stays an explicit per-machine opt-out. Reaching
-/// kernel throughput and loss-aware latency is still the goal (D331, D332), not a gate.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EngineKind {
-    #[default]
-    GotaTun,
-    Kernel,
-}
-
-/// Why a node runs its engine, shown by `mesh status` (D346).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EngineReason {
-    /// Nothing was chosen on this machine.
-    #[default]
-    Default,
-    /// The machine's `INFRATERNAL_MESH_ENGINE` names the engine.
-    Chosen,
-}
-
-/// The engine a node runs and why.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EngineSelection {
-    pub engine: EngineKind,
-    pub reason: EngineReason,
-}
-
-impl EngineKind {
-    /// Parse the per-node `INFRATERNAL_MESH_ENGINE` override.
-    /// # Errors
-    /// Refuses unknown values instead of silently selecting a different engine.
-    pub fn parse(value: Option<&str>) -> io::Result<Self> {
-        match value {
-            None => Ok(Self::default()),
-            Some("gotatun") => Ok(Self::GotaTun),
-            Some("kernel") => Ok(Self::Kernel),
-            Some(_) => Err(io::ErrorKind::InvalidInput.into()),
-        }
-    }
-
-    /// Read the optional per-node transition override.
-    /// # Errors
-    /// Refuses non-UTF8 and unknown values rather than silently choosing an engine.
-    pub fn from_environment() -> io::Result<Option<Self>> {
-        let Some(value) = std::env::var_os("INFRATERNAL_MESH_ENGINE") else {
-            return Ok(None);
-        };
-        let value = value.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-        Self::parse(Some(value)).map(Some)
-    }
-}
-
 /// Holds the already-bound UDP sockets and live peer-admission state for `GotaTun`.
 ///
 /// Clones share the listener and admission guard so a device restart keeps its actual port and
@@ -867,9 +813,7 @@ async fn initialize(
     let ours = |link: Option<crate::wireguard::ActiveLink>| {
         adopt.is_some()
             && link.is_some_and(|link| {
-                link.engine == EngineKind::GotaTun
-                    && Some(link.ifindex) == adopt
-                    && link.owner == Some(local_public_key)
+                Some(link.ifindex) == adopt && link.owner == Some(local_public_key)
             })
     };
     let before = crate::wireguard::Device::active_link()?;
@@ -1982,6 +1926,18 @@ impl RuntimeState {
             .map(|peer| PublicKey(*peer.public_key.as_bytes()))
             .filter(|key| !kept.contains(key))
             .collect();
+        // End the proofs of re-addressed peers before the write below, and wait until they
+        // have stopped. A proof points its peer at the address it checks before every attempt
+        // (`point_at`); one still pending when the write lands would point the peer back at
+        // the old address, and the initiation sent for the new one would go there too. A
+        // failed write leaves those proofs ended, which is safe: their senders close, and the
+        // caller treats that as "not proven" (#705, J1921).
+        #[cfg(feature = "relay")]
+        for key in &overwritten {
+            if let Some(proof) = self.proofs.remove(key) {
+                proof.stop().await;
+            }
+        }
         if !changed.is_empty() || !retired.is_empty() {
             // One device transaction: packet workers never see a half-applied snapshot.
             //
@@ -2557,11 +2513,11 @@ mod keep_tests {
     }
 }
 
-/// Checks engine selection, `GotaTun` peer conversion, and mesh-link lifecycle behavior.
+/// Checks `GotaTun` peer conversion and mesh-link lifecycle behavior.
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
-    use super::{EngineKind, admitted_peer_keys, peer_keys_with_network_access, peers_for_config};
+    use super::{admitted_peer_keys, peer_keys_with_network_access, peers_for_config};
     use crate::listen_port::Request;
     use crate::{
         dataplane::{Config, DefaultPolicy, Peer, PeerPolicy},
@@ -2571,20 +2527,6 @@ mod tests {
         },
     };
     use std::{collections::BTreeMap, net::SocketAddr};
-
-    /// D346: `GotaTun` is the Linux default; kernel `WireGuard` stays selectable per machine.
-    #[test]
-    fn linux_defaults_to_gotatun_and_kernel_stays_selectable() {
-        assert_eq!(EngineKind::default(), EngineKind::GotaTun);
-        assert_eq!(
-            EngineKind::parse(None).expect("default"),
-            EngineKind::GotaTun
-        );
-        assert_eq!(
-            EngineKind::parse(Some("kernel")).expect("selectable engine"),
-            EngineKind::Kernel
-        );
-    }
 
     /// `GotaTun`'s packet tasks are joined by channels and need worker threads to run in
     /// parallel; the process keeps transparent huge pages off (#260 R4b).
@@ -2674,14 +2616,6 @@ mod tests {
             panic!("an explicit occupied port unexpectedly succeeded")
         };
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
-    }
-
-    #[test]
-    fn kernel_engine_is_selectable() {
-        assert_eq!(
-            EngineKind::parse(Some("kernel")).expect("known engine"),
-            EngineKind::Kernel
-        );
     }
 
     /// Poll one refresh notification without sleeping or measuring wall-clock time.
@@ -4424,15 +4358,18 @@ mod tests {
                 .is_err()
         );
         assert!(state.proofs.is_empty());
+        // The apply starts a new initiation. Read it before the stale reply goes in: the
+        // engine sends the initiation to the address it has when its task runs, and a stale
+        // reply that arrived first could change that address, so the initiation would leave
+        // for the old one and this read would wait for nothing (#705, J1921). The same round
+        // trip confirms the new endpoint carries the handshake.
+        let (current_reply, current_initiator) = held_handshake_response(&newer, &mut peer).await;
         direct
             .send_to(&stale_reply, initiator)
             .await
             .expect("deliver the obsolete proof reply");
-        // The apply starts a new initiation. This round trip lets the receive worker consume
-        // the stale packet and confirms the new endpoint still carries the handshake.
-        let (current_reply, initiator) = held_handshake_response(&newer, &mut peer).await;
         newer
-            .send_to(&current_reply, initiator)
+            .send_to(&current_reply, current_initiator)
             .await
             .expect("reply through the new endpoint");
         assert_eq!(

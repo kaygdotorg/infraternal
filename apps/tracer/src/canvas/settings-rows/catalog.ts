@@ -84,6 +84,8 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "terminal", title: "Terminal", icon: "terminal", groups: [
     { id: "typing", title: "Typing", panel: ["shortcuts", "toolbar"] },
     { id: "hosts", title: "Hosts", panel: "hosts" },
+    // Display: how the terminal draws text. Ligatures are the first row (J1854, #691); it is stored in the account's look, so every device follows.
+    { id: "display", title: "Display", settings: ["ligatures"], rowCard: true },
     { id: "scrollback", title: "Scrollback", settings: ["scrollback-lines"], rowCard: true },
     { id: "multiplexer", title: "Multiplexer", docs: { page: "terminal/multiplexer", heading: "offer-to-switch" }, settings: ["multiplexer-offer"], rowCard: true },
   ] },
@@ -101,7 +103,7 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "machines", title: "Machines", icon: "machines", admin: true, groups: [
     { id: "new-machines", title: "New Machines", docs: { page: "reference/keys", heading: "add-link-lasts" }, settings: ["add-link", "join-code", "install-mode", "sign-in-account", "join-mesh"], rowCard: true },
     { id: "updates", title: "Updates", updates: true },
-    { id: "app-windows", title: "App Windows", settings: ["app-windows"], rowCard: true },
+    { id: "app-windows", title: "Screen Sharing", settings: ["app-windows"], rowCard: true },
   ] },
   { id: "mesh", title: "Mesh", icon: "mesh", admin: true, groups: [
     { id: "keys", title: "Keys", docs: { page: "reference/keys", heading: "connection-keys" }, settings: ["connection-keys", "machine-identity", "renewal-window"], rowCard: true },

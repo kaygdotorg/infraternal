@@ -60,6 +60,10 @@ test("a look out of the server's bounds makes the document unreadable, field by 
   expect(bad((l) => { l.windowSizes!.phone = "tablet" as NonNullable<DocLook["windowSizes"]>["phone"]; })).toBeUndefined();
   expect(bad((l) => { l.windowSizes!.desktop = "compact" as NonNullable<DocLook["windowSizes"]>["desktop"]; })).toBeUndefined();
   expect(bad((l) => { l.extendedInfo = "yes" as unknown as boolean; })).toBeUndefined();
+  expect(bad((l) => { l.ligatures = "yes" as unknown as boolean; })).toBeUndefined();
+  // J1854: the switch is optional, so an account that never touched it stays valid, and an off switch survives a round trip.
+  expect(parseLook({ ...look(), ligatures: false })).toEqual({ ...look(), ligatures: false });
+  expect(parseLook(look())?.ligatures).toBeUndefined();
   const sansUiFont: DocLook = { ...look(), uiFont: "sans" };
   expect(parseLook(sansUiFont)).toEqual(sansUiFont);
   expect(parseLook({ ...look(), uiFont: "mono" })).toEqual({ ...look(), uiFont: "mono" });
@@ -107,4 +111,15 @@ test("a full look fits in one edit (the server's bound is 8 KiB)", () => {
   store.edit({ font: "fantasque-sans-mono", colors: "kanagawa-wave" });
   while (store.themes().length < MAX_THEMES) { store.add(); store.edit({ name: "A theme with a long name" }); }
   expect(JSON.stringify({ type: "look.set", look: store.snapshot() }).length).toBeLessThan(8 * 1024);
+});
+
+test("shell fonts and accent are validated and travel in one account look edit", () => {
+  const before = { ...empty(), look: look() };
+  const shellAppearance = { interface: "geist-mono", headings: "victor-mono", numbers: "departure-mono", accent: "#123abc" };
+  const after = { ...before, look: { ...before.look, shellAppearance } };
+  expect(parseLook(after.look)).toEqual(after.look);
+  expect(edits(before, after)).toEqual([{ type: "look.set", look: after.look }]);
+  expect(parseLook({ ...after.look, shellAppearance: { ...shellAppearance, accent: "" } })).toBeDefined();
+  expect(parseLook({ ...after.look, shellAppearance: { ...shellAppearance, accent: "red" } })).toBeUndefined();
+  expect(parseLook({ ...after.look, shellAppearance: { ...shellAppearance, numbers: "unshipped-font" } })).toBeUndefined();
 });

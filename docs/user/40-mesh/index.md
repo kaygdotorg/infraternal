@@ -6,9 +6,12 @@ The mesh is a private network that joins your machines.
 
 ## What is here
 
-Every machine joins the mesh, and the traffic between two machines is encrypted with WireGuard. The keys involved renew by themselves while a machine is online. See [Between machines](/docs/reference/keys/#between-machines) for each key and how long it lasts.
+Every machine joins the mesh, and the traffic between two machines is encrypted with WireGuard. The keys involved renew by themselves while a machine is online.
+
+Every machine runs the same mesh engine, GotaTun, inside the infraternal agent. There is no engine to choose. Linux no longer offers kernel WireGuard: a machine that used it moves to GotaTun when it updates, keeps its mesh key, and stays connected to its peers. The `INFRATERNAL_MESH_ENGINE` setting has no effect. See [Between machines](/docs/reference/keys/#between-machines) for each key and how long it lasts.
 
 - [Mesh networking](/docs/mesh/networking/) explains the UDP port, direct connections through firewalls, and host input rules.
+- [Outside reachability check](/docs/mesh/outside-check/) explains how infraternal checks from another machine that its own ports are reachable, and how to read a failure in the Inbox.
 - [Mesh DNS](/docs/mesh/names/) explains machine names, split DNS on Linux and macOS, and how hidden names are answered.
 - [Subnet routes](/docs/mesh/networks/) explains sharing private IPv4 networks behind a Linux machine, approving them in the app, and how clients route them.
 

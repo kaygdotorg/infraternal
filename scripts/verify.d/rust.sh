@@ -73,22 +73,21 @@ verify_privileged() {
 
 # Run the real carrier fault proof for both engines in every full gate.
 verify_mesh_carriers() (
-    local scratch engine case
+    local scratch case
     scratch="$(mktemp -d "${TMPDIR:-/tmp}/m.XXXX")" || return
     trap 'rm -rf -- "$scratch"' EXIT
     cargo build --locked -p infraternal --no-default-features --features mesh-transport-proof || return
     cargo build --locked -p infraternal-plugin-mesh --features relay,test-support \
         --example coordinator_fixture --example relay_fixture || return
-    for engine in kernel gotatun; do
-        for case in restart-linked-handoff restart-dead-saved-relay candidate-idle \
-            successful-handoff unproved-handoff stalled-relay one-way-dead-address; do
-            INFRATERNAL_MESH_ENGINE="$engine" python3 scripts/mesh_nat_censorship_proof.py \
-                --model relay --scenario full-cone-both --direct-cuts 1 --direct-case "$case" \
-                --skip-direct-idle --scratch "$scratch/$engine" \
-                --binary "$CARGO_TARGET_DIR/debug/infraternal" \
-                --coordinator "$CARGO_TARGET_DIR/debug/examples/coordinator_fixture" \
-                --relay-fixture "$CARGO_TARGET_DIR/debug/examples/relay_fixture" || return
-        done
+    # GotaTun is the only mesh engine (#260).
+    for case in restart-linked-handoff restart-dead-saved-relay candidate-idle \
+        successful-handoff unproved-handoff stalled-relay one-way-dead-address; do
+        python3 scripts/mesh_nat_censorship_proof.py \
+            --model relay --scenario full-cone-both --direct-cuts 1 --direct-case "$case" \
+            --skip-direct-idle --scratch "$scratch/gotatun" \
+            --binary "$CARGO_TARGET_DIR/debug/infraternal" \
+            --coordinator "$CARGO_TARGET_DIR/debug/examples/coordinator_fixture" \
+            --relay-fixture "$CARGO_TARGET_DIR/debug/examples/relay_fixture" || return
     done
 )
 

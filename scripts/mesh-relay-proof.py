@@ -59,7 +59,6 @@ CPU_SCOPE_RECEIPTS = []
 # ip, nft, sysctl and rmmod live in the system directories even when a
 # toolchain environment trimmed PATH.
 os.environ["PATH"] = os.environ.get("PATH", "") + ":/usr/sbin:/sbin:/usr/bin:/bin"
-os.environ["INFRATERNAL_MESH_ENGINE"] = "gotatun"
 
 
 def run(*args, check=True, data=None):

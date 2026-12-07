@@ -34,6 +34,14 @@ LATIN = (
 )
 # calt carries the programming ligatures; ccmp and locl are needed for combining marks.
 FEATURES = ["calt", "liga", "ccmp", "locl", "rlig", "rclt"]
+# Some families keep their ligatures in optional stylistic sets that are off until a page names them (Monaspace: ss01 `===`, ss02 `<=`, ss03 `->`,
+# ss04 `</>`, ss05 `|>`, ss06 `&&`, ss07 `::`, ss08 `..=`, ss09 `=>`, ss10 `#[`; measured per set in a browser, #691). A canvas cannot name a font
+# feature, so the lookups of these sets are moved into `calt`, which every browser applies by default. The switch for people who do not want
+# ligatures is then the product's own (the Ligatures setting), for every family alike. Add a family here when its ligatures sit in a set
+# (Paper Mono: ss01 holds its whole ligature set, found by listing its GSUB features, #691).
+MONASPACE_SETS = [f"ss{n:02d}" for n in range(1, 11)]
+PROMOTE_TO_CALT: dict[str, list[str]] = {f"monaspace-{name}": MONASPACE_SETS for name in ("neon", "argon", "xenon", "radon", "krypton")}
+PROMOTE_TO_CALT["paper-mono"] = ["ss01"]
 WEIGHT_RANGE = (400, 700)
 RENAMED_IDS = (1, 3, 4, 6, 16, 17, 21, 22)  # family, unique id, full name, postscript, typographic names
 
@@ -46,7 +54,27 @@ def unicodes() -> list[int]:
     return out
 
 
-def write(font: TTFont, target: Path, rename: str | None) -> None:
+def promote_to_calt(font: TTFont, sets: list[str]) -> None:
+    """Adds the lookups of the stylistic sets `sets` to every `calt` feature of the font, so they apply without being asked for.
+
+    GSUB applies lookups in lookup-list order whichever feature named them, so the merged list is kept sorted: each set's rules still run
+    where the designer placed them relative to the texture-healing rules already in `calt`.
+    """
+    table = font["GSUB"].table
+    wanted: set[int] = set()
+    for record in table.FeatureList.FeatureRecord:
+        if record.FeatureTag in sets:
+            wanted.update(record.Feature.LookupListIndex)
+    for record in table.FeatureList.FeatureRecord:
+        if record.FeatureTag == "calt":
+            merged = sorted(set(record.Feature.LookupListIndex) | wanted)
+            record.Feature.LookupListIndex = merged
+            record.Feature.LookupCount = len(merged)
+
+
+def write(font: TTFont, target: Path, rename: str | None, promote: list[str] | None = None) -> None:
+    if promote:
+        promote_to_calt(font, promote)
     options = subset.Options()
     options.layout_features = FEATURES
     options.hinting = False
@@ -72,7 +100,7 @@ def write(font: TTFont, target: Path, rename: str | None) -> None:
     print(f"{target} {target.stat().st_size}")
 
 
-def variable(source: Path, target: Path, pins: dict[str, float], rename: str | None) -> None:
+def variable(source: Path, target: Path, pins: dict[str, float], rename: str | None, promote: list[str] | None = None) -> None:
     font = TTFont(source)
     limits: dict = dict(pins)
     low, high = WEIGHT_RANGE
@@ -83,7 +111,7 @@ def variable(source: Path, target: Path, pins: dict[str, float], rename: str | N
     # subsetter cannot index by the glyph names it retains.
     buffer = io.BytesIO()
     font.save(buffer)
-    write(TTFont(buffer), target, rename)
+    write(TTFont(buffer), target, rename, promote)
 
 
 def static(source: Path, target: Path, rename: str | None) -> None:
@@ -131,9 +159,10 @@ def main() -> None:
     for family, (roman, italic, roman_pins, italic_pins, rename) in families.items():
         if only is not None and family not in only:
             continue
-        variable(root / roman, out / family / "roman.latin.woff2", roman_pins, rename)
+        promote = PROMOTE_TO_CALT.get(family)
+        variable(root / roman, out / family / "roman.latin.woff2", roman_pins, rename, promote)
         if italic:
-            variable(root / italic, out / family / "italic.latin.woff2", italic_pins, rename)
+            variable(root / italic, out / family / "italic.latin.woff2", italic_pins, rename, promote)
     # Families that ship static weights only (regular and bold, upright and italic): the registry maps 400-600 to the regular face and 700 to
     # the bold one. id: (folder under the extracted archive, file stem, the faces it has, the internal name).
     statics = {
@@ -143,6 +172,8 @@ def main() -> None:
         "fantasque-sans-mono": ("fantasque/TTF", "FantasqueSansMono-{}", "IFR Web 14"),
         "hack": ("hack/ttf", "Hack-{}", "IFR Web 15"),
         "0xproto": ("oxproto/fonts", "0xProto-{}", "IFR Web 17"),
+        # OpenMono's licence declares no Reserved Font Name, so its names stay as upstream made them.
+        "openmono": ("openmono/OpenMono-1.001/ttf", "OpenMono-{}", None),
     }
     # The styles each static family has: 0xProto ships no bold italic, so its bold italic is the browser's slant of the bold.
     faces = {"roman-400": "Regular", "roman-700": "Bold", "italic-400": "Italic", "italic-700": "BoldItalic"}

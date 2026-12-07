@@ -8,11 +8,10 @@ use crate::{
     direct_activity::{self, Activity},
     direct_monitor_echo as echo,
     policy::model::NodeId,
-    seam::DirectSeam,
 };
 use infraternal_mesh_node::{
     candidate_walks::active_peer_key,
-    direct_probe::{PING, PONG, canonical, challenge, frame, parse},
+    direct_probe::{canonical, challenge},
     relay_path::AddressRotation,
     relay_wake::{allowed_peer, pair_selector},
 };
@@ -36,8 +35,6 @@ const RECENT_INPUT: Duration = Duration::from_secs(3);
 const SESSION_WARM_SECS: u64 = 120;
 /// Maximum number of peer checks the monitor keeps in flight.
 const OUTSTANDING: usize = 64;
-/// Maximum number of challenges the monitor answers per second.
-const ANSWERS_PER_SECOND: u8 = 64;
 
 /// A registration the stall check can cut, compared by the relay carrier it rides on.
 trait Registration {
@@ -127,7 +124,7 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
-    /// Subscribe to outbound samples and optionally answer peer latency probes.
+    /// Subscribe to outbound samples. `GotaTun` answers peer latency probes itself (#260).
     pub(super) fn start(
         handle: &tokio::runtime::Handle,
         owner: Arc<SharedOwner>,
@@ -136,7 +133,6 @@ impl Monitor {
         config: &Config,
     ) -> io::Result<Self> {
         let _runtime = handle.enter();
-        let seam = DirectSeam::open(port).ok();
         let echo = echo::Echo::open().ok();
         let mut activity = Activity::open()?;
         activity.replace(config)?;
@@ -145,7 +141,6 @@ impl Monitor {
         let task = handle.spawn(watch(
             owner,
             state,
-            seam,
             echo,
             activity.receiver.clone(),
             refresh_required.clone(),
@@ -228,11 +223,10 @@ struct Seen {
     proved: bool,
 }
 
-/// Wait on traffic, a tunnel echo, or a peer's latency probe. Park the deadline when idle.
+/// Wait on traffic or a tunnel echo. Park the deadline when idle.
 async fn watch(
     owner: Arc<SharedOwner>,
     state: Arc<Mutex<State>>,
-    mut seam: Option<DirectSeam>,
     mut echo: Option<echo::Echo>,
     activity: Arc<direct_activity::Listener>,
     refresh_required: Arc<AtomicBool>,
@@ -244,8 +238,6 @@ async fn watch(
     let mut inbound = BTreeMap::<NodeId, Instant>::new();
     let mut revision = config_revision.load(Ordering::Acquire);
     let mut scratch = [0; 8192];
-    let mut answer_window = Instant::now();
-    let mut answers = 0;
     let mut sampling = true;
     loop {
         let current = config_revision.load(Ordering::Acquire);
@@ -315,30 +307,6 @@ async fn watch(
                         refresh_required.store(true, Ordering::Release);
                         tracing::warn!(kind = ?error.kind(), "relay: tunnel echo socket stopped");
                     }
-                }
-            }
-            packet = receive_probe(seam.as_ref()) => {
-                let packet = match packet {
-                    Ok(packet) => packet,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => {
-                        seam = None;
-                        refresh_required.store(true, Ordering::Release);
-                        tracing::warn!(kind = ?error.kind(), "relay: optional latency listener stopped");
-                        continue;
-                    }
-                };
-                let now = Instant::now();
-                if now.duration_since(answer_window) >= Duration::from_secs(1) {
-                    answer_window = now;
-                    answers = 0;
-                }
-                if answers < ANSWERS_PER_SECOND
-                    && let (Some(seam), Some((PING, challenge))) =
-                        (seam.as_ref(), parse(&packet.payload))
-                {
-                    answers += 1;
-                    respond(&owner, seam, packet.source, challenge);
                 }
             }
             () = async {
@@ -480,14 +448,6 @@ async fn receive_echo(echo: Option<&echo::Echo>) -> io::Result<(Ipv4Addr, u64)> 
     }
 }
 
-/// Park the responder when the host cannot open a packet tap.
-async fn receive_probe(seam: Option<&DirectSeam>) -> io::Result<crate::seam::DirectPacket> {
-    match seam {
-        Some(seam) => seam.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
 /// After the install deadline, check the current endpoint, including endpoints learned by roaming.
 fn sample_path(
     owner: &Arc<SharedOwner>,
@@ -543,31 +503,6 @@ fn sample_path(
             }))
         })
         .ok()?
-}
-
-/// Kernel `WireGuard` cannot answer probes itself. `GotaTun`'s existing response path stays
-/// the sole responder there. Answer only to an endpoint of an installed, accessible peer.
-fn respond(owner: &Arc<SharedOwner>, seam: &DirectSeam, source: SocketAddr, challenge: u64) {
-    let permitted = OwnerUpdater::new(owner.clone()).with_node(|node| {
-        if node.engine_kind != crate::node::EngineKind::Kernel {
-            return Ok(false);
-        }
-        let Some(config) = node.config() else {
-            return Ok(false);
-        };
-        let counters = node.counters()?;
-        Ok(config.peers.values().any(|policy| {
-            policy.has_network_access()
-                && counters
-                    .get(&active_peer_key(&policy.peer))
-                    .and_then(|counter| counter.endpoint)
-                    .map(canonical)
-                    == Some(source)
-        }))
-    });
-    if permitted.unwrap_or(false) {
-        let _ = seam.send(source, &frame(PONG, challenge));
-    }
 }
 
 /// Look for progress at the engine, after host input filtering. The packet tap may

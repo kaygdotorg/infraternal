@@ -140,6 +140,16 @@ impl Snapshot {
         &self.loaded.owners
     }
 
+    /// Everything the coordinator knows about where `node` can be reached (empty when nothing),
+    /// for the outside reachability checks (#705, J1856).
+    pub(crate) fn candidates_of(&self, node: NodeId) -> crate::candidates::NodeCandidates {
+        self.loaded
+            .candidates
+            .get(&node)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Read the operator's Publish assignment from the same coordinated view as this node.
     pub(crate) fn publish_assigned(&self, node: NodeId) -> bool {
         self.loaded.publish_nodes.contains(&node)

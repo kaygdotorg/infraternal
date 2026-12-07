@@ -1,4 +1,4 @@
-//! Break-it review of host-uninstall kernel retirement: `Node::retire` must remove only what this installation made (#235).
+//! Break-it review of host-uninstall retirement: `Node::retire` must remove only what this installation made (#235).
 //!
 //! Run as root inside a disposable network namespace (a container with
 //! `CAP_NET_ADMIN`). Each test builds its own fixture interface and state dir.
@@ -7,7 +7,7 @@
 
 use infraternal_plugin_mesh::{
     dataplane::{Chunk, DefaultPolicy, Peer, PeerPolicy},
-    node::{EngineKind, Node},
+    node::Node,
     policy::{
         model::{Addresses, NodeId, PublicKey},
         rules::TrafficPolicy,
@@ -233,16 +233,13 @@ fn install_deny_policy(node: &mut Node, local_key: PublicKey) -> std::io::Result
 
 /// The interface and filter this installation's node created go with it (#235).
 #[test]
-#[ignore = "Run as root in a disposable network namespace with WireGuard and nft."]
+#[ignore = "Run as root in a disposable network namespace with CAP_NET_ADMIN and nft."]
 fn retire_removes_the_interface_and_filter_this_installation_created() {
     #[cfg(feature = "test-support")]
     let _nft_override =
         infraternal_plugin_mesh::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
     let state = fresh_state("retire-own");
-    Node::restore_with_engine(&state, EngineKind::Kernel)
-        .unwrap()
-        .up()
-        .unwrap();
+    Node::restore(&state).unwrap().up().unwrap();
     owned_table();
     let result = Node::retire(&state);
     let (link, table) = (link_present(), table_present());
@@ -254,7 +251,7 @@ fn retire_removes_the_interface_and_filter_this_installation_created() {
 /// Two installations on one machine: removing one whose node never made the
 /// live interface leaves that interface and its filter to the other (#235).
 #[test]
-#[ignore = "Run as root in a disposable network namespace with WireGuard and nft."]
+#[ignore = "Run as root in a disposable network namespace with CAP_NET_ADMIN and nft."]
 fn retire_leaves_another_installations_interface_and_filter() {
     #[cfg(feature = "test-support")]
     let _nft_override =
@@ -262,15 +259,9 @@ fn retire_leaves_another_installations_interface_and_filter() {
     let other = fresh_state("retire-other-owner");
     let ours = fresh_state("retire-other-ours");
     // Ours once made an interface (its record names that key), since replaced.
-    Node::restore_with_engine(&ours, EngineKind::Kernel)
-        .unwrap()
-        .up()
-        .unwrap();
+    Node::restore(&ours).unwrap().up().unwrap();
     assert!(ip(&["link", "delete", "infraternal0"]));
-    Node::restore_with_engine(&other, EngineKind::Kernel)
-        .unwrap()
-        .up()
-        .unwrap();
+    Node::restore(&other).unwrap().up().unwrap();
     owned_table();
     let result = Node::retire(&ours);
     let (link, table) = (link_present(), table_present());
@@ -294,10 +285,7 @@ fn retire_does_not_remove_another_installations_live_gotatun_tun() {
     let ours = fresh_state("retire-gotatun-old-owner");
     let other = fresh_state("retire-gotatun-live-owner");
     let result = (|| {
-        let mut old = traced(
-            "restore old",
-            Node::restore_with_engine(&ours, EngineKind::GotaTun),
-        )?;
+        let mut old = traced("restore old", Node::restore(&ours))?;
         traced("start old", old.up())?;
         assert!(traced("query old TUN", Device::owned_tun())?);
         drop(old);
@@ -305,10 +293,7 @@ fn retire_does_not_remove_another_installations_live_gotatun_tun() {
         // once that TUN is gone.
         assert!(ip(&["link", "delete", "infraternal0"]));
 
-        let mut current = traced(
-            "restore current",
-            Node::restore_with_engine(&other, EngineKind::GotaTun),
-        )?;
+        let mut current = traced("restore current", Node::restore(&other))?;
         traced("start current", current.up())?;
         let retired = traced("retire old", Node::retire(&ours))?;
         let current_tun_survived = traced("query current TUN", Device::owned_tun())?;
@@ -341,17 +326,11 @@ fn down_does_not_remove_another_installations_replacement_gotatun_tun() {
     let old_state = fresh_state("down-gotatun-old-owner");
     let current_state = fresh_state("down-gotatun-live-owner");
     let result = (|| {
-        let mut old = traced(
-            "restore old",
-            Node::restore_with_engine(&old_state, EngineKind::GotaTun),
-        )?;
+        let mut old = traced("restore old", Node::restore(&old_state))?;
         traced("start old", old.up())?;
         assert!(ip(&["link", "delete", "infraternal0"]));
 
-        let mut current = traced(
-            "restore current",
-            Node::restore_with_engine(&current_state, EngineKind::GotaTun),
-        )?;
+        let mut current = traced("restore current", Node::restore(&current_state))?;
         traced("start current", current.up())?;
         let old_stopped = old.down();
         let current_tun_survived = traced("query current TUN", Device::owned_tun())?;
@@ -386,17 +365,11 @@ fn disabled_restore_leaves_another_gotatun_nodes_installed_policy() {
     let old_state = fresh_state("restore-disabled-gotatun-old-owner");
     let current_state = fresh_state("restore-disabled-gotatun-live-owner");
     let result = (|| {
-        let mut old = traced(
-            "restore old",
-            Node::restore_with_engine(&old_state, EngineKind::GotaTun),
-        )?;
+        let mut old = traced("restore old", Node::restore(&old_state))?;
         traced("start old", old.up())?;
         traced("stop old", old.down())?;
 
-        let mut current = traced(
-            "restore current",
-            Node::restore_with_engine(&current_state, EngineKind::GotaTun),
-        )?;
+        let mut current = traced("restore current", Node::restore(&current_state))?;
         let identity = traced("start current", current.up())?;
         traced(
             "install current policy",
@@ -407,10 +380,7 @@ fn disabled_restore_leaves_another_gotatun_nodes_installed_policy() {
             "the current node must own an installed policy"
         );
 
-        let restored_old = traced(
-            "restore disabled old",
-            Node::restore_with_engine(&old_state, EngineKind::GotaTun),
-        )?;
+        let restored_old = traced("restore disabled old", Node::restore(&old_state))?;
         let table_survived = table_present();
         let current_tun_survived = traced("query current TUN", Device::owned_tun())?;
         drop(restored_old);
@@ -437,16 +407,13 @@ fn disabled_restore_leaves_another_gotatun_nodes_installed_policy() {
 /// With a recorded interface, an unmarked link that replaced it is still not
 /// ours: uninstall leaves it, names it, and does not fail (#235).
 #[test]
-#[ignore = "Run as root in a disposable network namespace with WireGuard and nft."]
+#[ignore = "Run as root in a disposable network namespace with CAP_NET_ADMIN and nft."]
 fn retire_with_a_record_leaves_a_foreign_interface_and_names_it() {
     #[cfg(feature = "test-support")]
     let _nft_override =
         infraternal_plugin_mesh::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
     let state = fresh_state("retire-record-foreign");
-    Node::restore_with_engine(&state, EngineKind::Kernel)
-        .unwrap()
-        .up()
-        .unwrap();
+    Node::restore(&state).unwrap().up().unwrap();
     assert!(ip(&["link", "delete", "infraternal0"]));
     assert!(ip(&["link", "add", "infraternal0", "type", "dummy"]));
     let result = Node::retire(&state);
@@ -458,16 +425,13 @@ fn retire_with_a_record_leaves_a_foreign_interface_and_names_it() {
 
 /// Product retirement removes its exact mesh table and leaves an unrelated table alone, D386.
 #[test]
-#[ignore = "Run as root in a disposable network namespace with WireGuard and nft."]
+#[ignore = "Run as root in a disposable network namespace with CAP_NET_ADMIN and nft."]
 fn retire_removes_its_mesh_table_and_leaves_a_foreign_table() {
     #[cfg(feature = "test-support")]
     let _nft_override =
         infraternal_plugin_mesh::host_firewall::NftTestPathOverride::with_fixed_nft_fixture();
     let state = fresh_state("retire-record-table");
-    Node::restore_with_engine(&state, EngineKind::Kernel)
-        .unwrap()
-        .up()
-        .unwrap();
+    Node::restore(&state).unwrap().up().unwrap();
     assert!(
         Command::new("nft")
             .args(["add", "table", "inet", "operator_control"])
@@ -483,7 +447,10 @@ fn retire_removes_its_mesh_table_and_leaves_a_foreign_table() {
     cleanup(&state);
     let planned = planned.unwrap();
     assert!(!planned.contains(&"operator_control"));
-    assert!(planned_kept, "planning changed the kernel");
+    assert!(
+        planned_kept,
+        "planning changed the live interface or tables"
+    );
     assert_eq!(result.unwrap(), [] as [&str; 0]);
     assert!(
         !link && !table && foreign_table,
