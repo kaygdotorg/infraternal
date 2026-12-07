@@ -6740,3 +6740,36 @@ access (#341 B19).
      open (Z35).
      - **Rejected:** keeping terminal ligatures off by default (against the
        owner's words).
+465. **"Machines" is the one word for managed machines (owner, 2026-12-07):**
+     "Machines" (choice between the web's "Hosts" and the TUI's
+     "Machines"). Every user-facing text in the web app, CLI, TUI, iOS app
+     and docs says machine/machines. "infraternal agent" stays the name of
+     the host daemon. API field and scope names are a separate question.
+     - **Rejected:** "Hosts" (the TUI and the owner use "Machines");
+       keeping both (one product, one word).
+466. **A node's outside reachability answer is trusted through its mTLS
+     channel, not signed (owner, 2026-12-07, #705):** "if it already is
+     proven which node it's coming from then why ask". The answer arrives
+     on the node's own mutual TLS channel with the hybrid key exchange,
+     which already proves the node. No node signing key is added for it.
+     - **Rejected:** an ML-DSA-65 + Ed25519 signing key per node to sign
+       each answer (a new crypto piece that proves nothing more).
+467. **A damaged secrets audit log is set aside, never erased (owner,
+     2026-12-07, #609):** "agreed". If a zero byte sits inside the
+     committed part of `audit.jsonl` (only disk damage can cause it), the
+     file is renamed `audit.jsonl.damaged-<UTC time>`, a fresh log starts
+     with a row that names it, and the listing says an earlier log was set
+     aside. Acknowledged rows are never overwritten.
+     - **Rejected:** stopping all logging until a manual repair (the proxy
+       would run unlogged); zeroing the rest of the file (erases evidence).
+468. **The offline surfaces are approved; components are collision and
+     space aware (owner, 2026-12-07, #769):** "approve but move phone toasts
+     up such that it does not cover anything, please make sure generally
+     that components are collision and space aware". The four offline
+     surfaces ship as mocked: the offline copy toast, the "changes not sent
+     yet" toast, refusal toasts and Settings > Storage with "Remove offline
+     copy". Every floating component (toasts, sheets, menus, popovers)
+     places itself in free space and never covers another interactive
+     element, the tab bar, the dock strip, an open sheet or the keyboard.
+     - **Rejected:** fixed toast positions (they covered the window strip
+       above the dock on the phone).
