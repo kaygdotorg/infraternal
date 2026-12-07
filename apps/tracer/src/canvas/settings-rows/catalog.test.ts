@@ -14,7 +14,7 @@ test("ids are unique: a window, a component and a setting each have one place", 
   const windows = spots(SETTINGS_MAP).map((s) => winId(s.comp.id, s.group.id));
   expect(new Set(windows).size).toBe(windows.length);
   expect(new Set(SETTINGS_MAP.map((c) => c.id)).size).toBe(SETTINGS_MAP.length);
-  const settings = spots(SETTINGS_MAP).flatMap((s) => s.group.settings ?? []);
+  const settings = spots(SETTINGS_MAP).flatMap((s) => [...(s.group.settings ?? []), ...(s.group.embedded ?? [])]);
   expect(new Set(settings).size).toBe(settings.length);
 });
 
@@ -132,7 +132,7 @@ test("⌘K offers a setting only when something stores it", () => {
 });
 
 test("the table and the definitions agree: every id in a window is defined, and every definition is in a window", () => {
-  const placed = spots(SETTINGS_MAP).flatMap((s) => s.group.settings ?? []);
+  const placed = spots(SETTINGS_MAP).flatMap((s) => [...(s.group.settings ?? []), ...(s.group.embedded ?? [])]);
   for (const id of placed) expect(SETTING_DEFS[id], id).toBeDefined();
   expect(Object.keys(SETTING_DEFS).sort()).toEqual([...placed].sort());
 });
