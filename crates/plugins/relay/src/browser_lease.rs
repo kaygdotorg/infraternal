@@ -568,7 +568,7 @@ mod tests {
         .unwrap();
         assert_eq!(doc["domain"].as_str().unwrap().as_bytes(), PROOF_DOMAIN);
         let vectors = doc["vectors"].as_array().unwrap();
-        assert!(!vectors.is_empty());
+        assert!(vectors.len() >= 3, "the file holds at least three vectors");
         for vector in vectors {
             let decode = |key: &str| -> [u8; 32] {
                 let text = vector[key].as_str().unwrap();
