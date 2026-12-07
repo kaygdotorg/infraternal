@@ -1812,10 +1812,7 @@ mod default_build_tests {
         assert!(registry.actions().all(|a| a.action.availability
             != infraternal_plugin_api::ActionAvailability::NotAvailableYet),);
         #[cfg(machine_up)]
-        assert!(
-            registry.find(&["up"]).is_some(),
-            "host enrollment is built"
-        );
+        assert!(registry.find(&["up"]).is_some(), "host enrollment is built");
         #[cfg(not(machine_up))]
         assert!(
             registry.find(&["up"]).is_none(),

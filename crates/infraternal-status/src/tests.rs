@@ -908,9 +908,7 @@ fn configured_role_state_table_controls_headline_and_exit() {
                     'D' => "The server and the infraternal agent are not running on this host.",
                     'Q' => "Part of this host's setup is restarting repeatedly.",
                     'U' => "The status of part of this host's setup is unknown.",
-                    'X' => {
-                        "Part of this host's setup is not running; another status is unknown."
-                    }
+                    'X' => "Part of this host's setup is not running; another status is unknown.",
                     _ => "Part of this host's setup is not running.",
                 }
             };

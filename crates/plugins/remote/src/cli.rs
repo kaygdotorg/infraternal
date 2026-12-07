@@ -9,9 +9,7 @@ use infraternal_plugin_api::{
 fn when_to_use(id: &str) -> &'static str {
     match id {
         "remote.host.remove" => "Use this when a host should no longer belong to your server.",
-        "remote.host.join" => {
-            "Use this on a host that should become part of an existing server."
-        }
+        "remote.host.join" => "Use this on a host that should become part of an existing server.",
         "remote.host.run" => "Use this on an enrolled host to bring its connection back up.",
         _ => "Use this on the host that runs the server, when it should restart.",
     }

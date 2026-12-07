@@ -1216,8 +1216,7 @@ fn outcome(
                 )
             }
             _ if installation.is_none() => (
-                "choose Forget if you've already uninstalled infraternal from the host"
-                    .to_owned(),
+                "choose Forget if you've already uninstalled infraternal from the host".to_owned(),
                 None,
             ),
             _ => {

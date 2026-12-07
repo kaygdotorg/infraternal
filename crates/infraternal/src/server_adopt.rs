@@ -727,9 +727,8 @@ fn daemon_reload() -> bool {
 /// `systemctl show <service>` for `properties`, as a lookup from a property to its value
 /// (empty when systemd did not print it).
 fn show(service: &str, properties: &[&str]) -> Result<impl Fn(&str) -> String, Refusal> {
-    let program = crate::install::systemctl_program().map_err(|_| {
-        Refusal::refused("systemctl was not found.", "Run it on a systemd host.")
-    })?;
+    let program = crate::install::systemctl_program()
+        .map_err(|_| Refusal::refused("systemctl was not found.", "Run it on a systemd host."))?;
     let mut command = crate::install::systemctl_command(&program);
     command.args(["show", service]);
     for property in properties {

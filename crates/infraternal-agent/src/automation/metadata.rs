@@ -91,10 +91,7 @@ fn output_schema(verb: &str) -> JsonSchema {
                     "name".to_owned(),
                     JsonSchema::string("Saved name, or UUID for unnamed sessions."),
                 ),
-                (
-                    "machine".to_owned(),
-                    JsonSchema::string("The local host."),
-                ),
+                ("machine".to_owned(), JsonSchema::string("The local host.")),
             ],
             ["id".to_owned(), "name".to_owned(), "machine".to_owned()],
         )

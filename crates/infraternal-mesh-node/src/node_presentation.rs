@@ -110,10 +110,7 @@ fn routes(value: &Value, width: usize) -> Result<Presented, PluginError> {
                 };
                 vec![
                     network["network"].as_str().unwrap_or("?").to_owned(),
-                    network["via"]
-                        .as_str()
-                        .unwrap_or("Unknown host")
-                        .to_owned(),
+                    network["via"].as_str().unwrap_or("Unknown host").to_owned(),
                     state,
                 ]
             })
