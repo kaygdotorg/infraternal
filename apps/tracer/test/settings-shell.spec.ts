@@ -27,7 +27,7 @@ import { expectInlineSettingCard } from "./settings-card-row-audit";
 import { QUERY_OUTPUT } from "./terminal-query-fixture";
 
 /** Where this spec saves its screenshots. */
-const captures = tracerEvidencePath("shell-settings");
+const captures = tracerEvidencePath("settings-shell");
 mkdirSync(captures, { recursive: true });
 /** Half a pixel: the tolerance for sub-pixel layout differences. */
 const HALF = 0.5;
