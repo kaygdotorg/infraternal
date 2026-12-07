@@ -65,6 +65,19 @@ for (const size of sizes) {
       await expect(row).toContainText("Access: see hosts, see status");
       await page.screenshot({ path: resolve(out, `list-${size.name}.png`) });
 
+      // A cold load straight onto Apps, as a bookmark or a pasted link does: a new tab of the signed-in session starts the app
+      // at `#/settings/you/apps`. The window must draw its list, not stay blank (the J1916 report).
+      const cold = await context.newPage();
+      try {
+        await cold.goto(`${server.origin}/#/settings/you/apps`);
+        const coldLive = cold.locator(".sh-root .ui-window[aria-current] .cl-keys-live");
+        await expect(coldLive.locator("h3.ui-ts-title")).toHaveText(["Sign-in keys"], { timeout: 20_000 });
+        await expect(coldLive.locator(".ui-sp-device", { hasText: "j1814-laptop" })).toBeInViewport();
+        await cold.screenshot({ path: resolve(out, `cold-${size.name}.png`) });
+      } finally {
+        await cold.close();
+      }
+
       await row.getByRole("button", { name: "Revoke j1814-laptop" }).click();
       await page.screenshot({ path: resolve(out, `confirm-${size.name}.png`) });
       await page.locator(".ui-row-ask-yes").click();
