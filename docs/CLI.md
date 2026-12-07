@@ -391,7 +391,7 @@ Every operation accepts `--json` and uses the existing version-1 envelope.
 The CLI combines bounded local pages into one complete list; if a later page
 fails, exit 6 preserves the rows already received. Listings reflect live discovery
 rather than a snapshot across concurrent creation/closure.
-Data fields are `sessions` (rows with `id`, `name`, `machine`), `session` for
+Data fields are `sessions` (rows with `id`, `name`, `host`), `session` for
 creation, `bytes_sent` for send, `text`/`truncated`/`snapshot` for read, and
 `session`/`close_requested` for close. Errors retain D303 exit codes and name
 the next step. A mistyped session name can suggest a nearby available name.

@@ -90,7 +90,7 @@ fn label(session: &Session, names: &Names) -> String {
         .map_or_else(|| id(session), str::to_owned)
 }
 fn row(session: &Session, names: &Names) -> Value {
-    json!({"id": id(session), "name": label(session, names), "machine": "local"})
+    json!({"id": id(session), "name": label(session, names), "host": "local"})
 }
 /// Suggest a visible session name for the caller to check before retrying.
 fn missing(wanted: &str, live: &[Session], names: &Names) -> Reply {

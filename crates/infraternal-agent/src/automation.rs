@@ -95,7 +95,7 @@ pub fn validate(verb: &str, input: &Value) -> Result<(), Reply> {
         Reply::error(
             2,
             "Invalid session arguments.",
-            "Run infraternal sessions --help; targets use <machine>:<session>.",
+            "Run infraternal sessions --help; targets use <host>:<session>.",
         )
     };
     let object = input.as_object().ok_or_else(bad)?;
@@ -122,7 +122,7 @@ pub fn validate(verb: &str, input: &Value) -> Result<(), Reply> {
                 .as_str()
                 .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok()),
             "last" => value.as_u64().is_some_and(|n| (1..=10000).contains(&n)),
-            "name" | "machine" => value.as_str().is_some_and(name),
+            "name" | "host" => value.as_str().is_some_and(name),
             "target" => value
                 .as_str()
                 .and_then(|t| t.split_once(':'))
@@ -262,11 +262,11 @@ pub(crate) async fn execute(state: &Path, uid: u32, pid: u32, verb: &str, bytes:
         if !live.iter().any(|s| belongs(pid, uid, s.pid)) {
             return Ok(Step::Done(Reply::error(3, "Run this command from your saved infraternal session.", "Open a terminal in the app on this host and account, then run the command there.")));
         }
-        let machine = input.get("machine").and_then(Value::as_str)
+        let host = input.get("host").and_then(Value::as_str)
             .or_else(|| input.get("target").and_then(Value::as_str).and_then(|s| s.split_once(':').map(|(m, _)| m)));
         let hostname = nix::unistd::gethostname()?.to_string_lossy().into_owned();
-        if machine.is_some_and(|m| m != "local" && m != hostname) {
-            return Ok(Step::Done(Reply::error(3, "Cross-machine session automation is not allowed yet.", "Run on the target host in your saved session; remote control requires an access rule and approval.")));
+        if host.is_some_and(|m| m != "local" && m != hostname) {
+            return Ok(Step::Done(Reply::error(3, "Cross-host session automation is not allowed yet.", "Run on the target host in your saved session; remote control requires an access rule and approval.")));
         }
         Ok::<_, io::Error>(Step::Ready(live, names))
     }
@@ -386,18 +386,18 @@ mod tests {
             ("attach", json!({})),
             ("list", json!({"uid": 0})),
             ("list", json!({"state": "/other"})),
-            ("new", json!({"machine": "local", "name": "../escape"})),
+            ("new", json!({"host": "local", "name": "../escape"})),
             (
                 "new",
-                json!({"machine": "local", "name": "ok", "command": []}),
+                json!({"host": "local", "name": "ok", "command": []}),
             ),
             (
                 "new",
-                json!({"machine": "local", "name": "ok", "command": [""]}),
+                json!({"host": "local", "name": "ok", "command": [""]}),
             ),
             (
                 "new",
-                json!({"machine": "local", "name": "ok", "command": ["a\0b"]}),
+                json!({"host": "local", "name": "ok", "command": ["a\0b"]}),
             ),
             ("read", json!({"target": "local:ok", "last": -1})),
             ("read", json!({"target": "local:ok", "last": 10001})),
@@ -410,7 +410,7 @@ mod tests {
             assert_eq!(validate(verb, &value).unwrap_err().code, 2, "{verb}");
         }
         assert!(validate("list", &json!({})).is_ok());
-        assert!(validate("new", &json!({"machine":"local", "name":"ok", "command":["/bin/echo", "", "literal; safe"]})).is_ok());
+        assert!(validate("new", &json!({"host":"local", "name":"ok", "command":["/bin/echo", "", "literal; safe"]})).is_ok());
     }
     #[test]
     fn reply_decoder_keeps_additive_fields_and_refuses_malformed_fields() {
