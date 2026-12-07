@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS _sqlx_migrations (
 T0 = 1_760_000_000
 INSTALLED_ON = "2026-11-24 21:44:54"
 WEEK = 604_800
+# Keep one synthetic bearer live when a later migration checks the fixture.
+API_KEY_FIXTURE_NOW = 2_100_000_000
 
 
 def uuid_bytes(n: int) -> bytes:
@@ -216,14 +218,54 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
             ("sess-bob-expired", "u-bob", "Fixture Browser", T0 - 3_600, T0 - 7_200, 0, None, 0, None, 3),
         ],
     )
-    conn.executemany(
-        "INSERT INTO api_keys(token_hash, user_id, device, scopes, renewed_at, expires_at, dead, hard_expires_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [
-            ("apikey-owner-live", "u-owner", "fixture-cli", "sessions:read,hosts:read", T0, T0 + 2_592_000, 0, T0 + 7_776_000),
-            ("apikey-alice-dead", "u-alice", "fixture-ci", "sessions:read", T0 - 86_400, T0 - 3_600, 1, T0 + 86_400),
-        ],
-    )
+    api_key_columns = {row[1] for row in conn.execute("PRAGMA table_info(api_keys)")}
+    if "id" in api_key_columns:
+        # Current-schema fixtures use fixed public IDs so SQLite's random-ID trigger does not
+        # make the checked-in database differ on every deterministic rebuild.
+        conn.execute(
+            "INSERT INTO api_keys(token_hash, user_id, device, scopes, renewed_at, expires_at, "
+            "dead, hard_expires_at, id, inventory_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "apikey-owner-live",
+                "u-owner",
+                "fixture-cli",
+                "sessions:read,hosts:read",
+                API_KEY_FIXTURE_NOW,
+                API_KEY_FIXTURE_NOW + 2_592_000,
+                0,
+                API_KEY_FIXTURE_NOW + 7_776_000,
+                hashlib.sha256(b"fixture-api-key-live-public-id").hexdigest(),
+                1,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO api_key_ended(inventory_order, id, user_id, name, scopes, expires_at, "
+            "hard_expires_at, ended_at, ended_by, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                2,
+                hashlib.sha256(b"fixture-api-key-ended-public-id").hexdigest(),
+                "u-alice",
+                "fixture-ci",
+                '["sessions:read"]',
+                API_KEY_FIXTURE_NOW + 2_592_000,
+                API_KEY_FIXTURE_NOW + 7_776_000,
+                API_KEY_FIXTURE_NOW,
+                "u-owner",
+                "revoked",
+            ),
+        )
+        conn.execute("UPDATE api_key_inventory_sequence SET value = 2 WHERE singleton = 1")
+    else:
+        # The previous-schema fixture carries a stale row so the next migration must remove its
+        # verifier, while the future-dated live row proves a real key survives the upgrade.
+        conn.executemany(
+            "INSERT INTO api_keys(token_hash, user_id, device, scopes, renewed_at, expires_at, dead, hard_expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("apikey-owner-live", "u-owner", "fixture-cli", "sessions:read,hosts:read", API_KEY_FIXTURE_NOW, API_KEY_FIXTURE_NOW + 2_592_000, 0, API_KEY_FIXTURE_NOW + 7_776_000),
+                ("apikey-alice-dead", "u-alice", "fixture-ci", "sessions:read", T0 - 86_400, T0 - 3_600, 1, T0 + 86_400),
+            ],
+        )
     conn.executemany(
         "INSERT INTO approvals(token_hash, code_hash, scopes, device, user_id, expires, kind, "
         "request_json, approved_session_hash, inspect_attempts, lifetime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
