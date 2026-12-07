@@ -89,7 +89,16 @@ Definition of Done (it is in every job prompt):
    failing test at its end, so one flaky test cannot hide the others (#509). Its
    test run, after an untimed build, has its own hang timeout
    (`VERIFY_TEST_TIMEOUT`, 5400 s), and a server auth test that keeps the shared
-   test lock for 900 s stops its binary by name (#596). Set
+   test lock for 900 s stops its binary by name (#596). The test row builds
+   once for the whole workspace, lets Cargo record each test binary's exact
+   command and environment, and then runs the binaries `VERIFY_TEST_JOBS` at a
+   time (default half the cores, 2 to 8; 1 gives the old serial order) (#789,
+   D481). The gate runs its rows in three lanes side by side: host (the
+   workspace debug build and its tests), cross (other targets and the static
+   release builds, in the nested target `$CARGO_TARGET_DIR/lanes/cross`) and
+   scripts (Python, Bun, Nix and the TypeScript gate). Every row still runs in
+   every gate, and `scripts/test-verify-architecture.py` lists them all.
+   `VERIFY_LANES=0` runs the lanes one after another. Set
    `VERIFY_QUICK_BASE` to compare against another ref. Between commits,
    iterate with `scripts/verify iterate` (#204): the
    same fmt, VT fmt, clippy, tests, cargo-deny, plugin compile-out,
