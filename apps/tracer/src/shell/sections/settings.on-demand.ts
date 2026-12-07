@@ -27,6 +27,8 @@ import { isBrowserMeshPeerEnabled, onBrowserMeshPeerFlagChange, setBrowserMeshPe
 /** The existing signed-in Settings services and the shell's opener. */
 export interface SettingsDependencies extends SettingsPanelContext {
   readonly rows: RowsSource;
+  /** Pages that are not in the product catalog (a mockup under review), listed after the catalog pages and in the palette. */
+  readonly extraPages?: readonly { id: string; title: string; icon: string; target: WindowTarget }[];
   /** Supplied by the signed-in shell once the Rust worker is available. */
   createSearchIndex?(): SearchIndex;
   open(target: WindowTarget, where?: WindowPlacement): void;
@@ -209,6 +211,10 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         });
         return items.length ? [{ id: comp.id, heading: comp.title, items }] : [];
       });
+      for (const page of deps.extraPages ?? []) {
+        definitions.set(page.id, page.target);
+        groups.push({ id: page.id, items: [{ id: page.id, title: page.title, icon: page.icon }] });
+      }
       definitions.set("developer", developer);
       groups.push({ id: "developer", items: [{ id: "developer", title: "Developer", icon: ICONS.code }] });
       if (deps.phoneBar) {
@@ -372,6 +378,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         const spot = live.find((item) => item.comp.id === page && item.group.id === group);
         return spot ? [entry(row.label, row.icon, targetFor(spot, id), row.hint)] : [];
       }),
+      ...(deps.extraPages ?? []).map((page) => entry(page.title, page.icon, page.target, "Settings")),
       entry("Developer", ICONS.code, { section: "settings", kind: "developer", ref: "" }, "Frame rate meter"),
       entry("Browser mesh peer", ICONS.code, { section: "settings", kind: "developer", ref: "" }, "Developer"),
       ...(deps.phoneBar ? [entry("Tab bar", ICONS.gear, tabBarTarget, "Phone navigation")] : []),

@@ -28,6 +28,9 @@ import { bindWorkspaceTransport, createWorkspaceCommands, createWorkspaceMenus, 
 import { hostPaletteEntries } from "./host-palette";
 import { newTerminalTarget } from "./sections/console-targets";
 
+/** True only in the preview build; the build replaces it, so a production build drops the mockup branches. */
+declare const __CLUSTERS_PREVIEW__: boolean;
+
 /** Account-owned product dependencies. Both surfaces use one socket and session inventory. */
 export interface ProductShellServices {
   readonly core: CoreScreen;
@@ -47,6 +50,8 @@ export interface ProductShellServices {
   readonly publish?: PublishSource;
   /** The containers on the account's machines. Absent where no source exists, and then the shell has no Containers section. */
   readonly containers?: ContainerSource;
+  /** The mockup of "Move to a new address" (D478). Set by the preview build only; D452 keeps it out of production until approved. */
+  readonly moveAddress?: true;
   refreshInbox(): void;
 }
 
@@ -114,6 +119,9 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   registerMesh(registry, { core, mesh, actions: connection, peopleAdmin: services.peopleAdmin });
   registerAddHosts(registry, services.addHosts);
   registerDocs(registry, core.toast);
+  // Preview only (D452): the build removes this branch and its chunk when `__CLUSTERS_PREVIEW__` is false.
+  const move = __CLUSTERS_PREVIEW__ && services.moveAddress ? await import("./sections/move-address.on-demand") : undefined;
+  move?.registerMoveAddress(registry);
   if (services.secrets) registerSecrets(registry, services.secrets, core.toast);
   const publishNavigation = services.publish ? registerPublish(registry, services.publish, core.toast) : undefined;
   const containersNavigation = services.containers ? registerContainers(registry, services.containers, core.toast) : undefined;
@@ -128,6 +136,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   }));
   const stopSettings = registerSettings(registry, {
     core, toast: core.toast, adapters: services.settings, rows: services.rows, createSearchIndex,
+    ...(move ? { extraPages: [{ id: "move-address", title: "Move to a new address", icon: ICONS.publish, target: move.moveTarget("address") }] } : {}),
     open: (target, where) => shell?.open(target, where),
     refreshNavigation: () => shell?.refreshNavigation(),
     phoneBar: {
