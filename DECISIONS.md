@@ -6863,3 +6863,13 @@ access (#341 B19).
      - **Rejected:** Related Origin Requests only (the old address would serve
        its list forever); a clean break (D113's 24-hour wait for everyone);
        a fixed 30-day window.
+479. **Jumbo tunnel MTU gets a later study (owner, 2026-12-07, #787):**
+     "agreed" to J1970 Q3. A larger tunnel MTU gave +44% (MTU 8920: 9.0
+     against 6.24 Gbit/s on the perf VM), but only where the path carries
+     jumbo frames. A later job studies path detection and fallback before
+     any product change.
+     - **Rejected:** studying it now; never using a larger MTU.
+480. **Multi-buffer AVX-512 ChaCha20-Poly1305 is deferred (owner, 2026-12-07,
+     #787):** "agreed" to J1970 Q4. It would add a second C crypto library
+     for at most 15-20% on AVX-512 CPUs, and nothing on Zen 2 or Apple.
+     - **Rejected:** testing it now.
