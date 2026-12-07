@@ -1528,9 +1528,8 @@ async fn publish_parity(person: &str) {
     }
 }
 
-/// Every remote surface refuses, with a record, a person without the grant, a second person's key
-/// or session, a revoked grant, a key without the scope, an expired key and a revoked key. None of
-/// them changes anything.
+/// Every remote surface refuses an ended key. The first known refusal is recorded; later uses are
+/// unknown because an ended key no longer keeps its verifier.
 #[tokio::test]
 async fn a_missing_or_ended_authority_is_refused_and_recorded_on_every_remote_surface() {
     let server = server().await;
@@ -1585,6 +1584,16 @@ async fn a_missing_or_ended_authority_is_refused_and_recorded_on_every_remote_su
     let read_only = server.key("owner", &["settings:read", "mesh:read"]).await;
     let expired = server.key("owner", &["settings:write", "mesh:write"]).await;
     let revoked = server.key("owner", &["settings:write", "mesh:write"]).await;
+    let expired_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE token_hash=?")
+        .bind(crate::auth::hash(&expired))
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    let revoked_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE token_hash=?")
+        .bind(crate::auth::hash(&revoked))
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE api_keys SET expires_at=? WHERE token_hash=?")
         .bind(now() - 1)
         .bind(crate::auth::hash(&expired))
@@ -1605,7 +1614,18 @@ async fn a_missing_or_ended_authority_is_refused_and_recorded_on_every_remote_su
                     .is_err(),
                 "a revoked grant: {surface} {action}"
             );
-            for key in [&read_only, &expired, &revoked] {
+            for (label, key) in [
+                ("scope-limited", &read_only),
+                ("expired", &expired),
+                ("revoked", &revoked),
+            ] {
+                let verifier = crate::auth::hash(key);
+                let known: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash=?)")
+                        .bind(&verifier)
+                        .fetch_one(&server.pool)
+                        .await
+                        .unwrap();
                 let before = denied().await;
                 let header = (surface != "api").then_some(surface);
                 let (status, body) = server.http(key, header, action, input.clone()).await;
@@ -1615,9 +1635,27 @@ async fn a_missing_or_ended_authority_is_refused_and_recorded_on_every_remote_su
                     json!({"error": "not permitted"}),
                     "{surface} {action}"
                 );
-                assert_eq!(denied().await, before + 1, "{surface} {action}");
+                let after = denied().await;
+                let expected = if known { before + 1 } else { before };
+                assert_eq!(after, expected, "{surface} {action} {label}");
             }
         }
+    }
+    for id in [&expired_id, &revoked_id] {
+        let retained: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_key_ended WHERE id=?)")
+                .bind(id)
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
+        assert!(retained);
+        let verifier_remains: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE id=?)")
+                .bind(id)
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
+        assert!(!verifier_remains);
     }
     assert!(!server.assigned(COVERED).await);
     assert_eq!(server.channel.applied.seen(), Vec::<String>::new());

@@ -1,0 +1,18 @@
+ring-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-2tun-1+1-p8-r1 | engine2 | /home/claude/j1970/bin/gotatun-ring | 1/2 | 3/4 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-1tun-1+1-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring | 1 | 3 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-mtu1420-ul9000-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | BENCH_ULMTU=9000 | -
+ring-mtu4000-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | BENCH_ULMTU=9000 BENCH_MTU=4000 | -
+ring-mtu8920-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | BENCH_ULMTU=9000 BENCH_MTU=8920 | -
+ring-mtu8920-1+1-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring | 1 | 3 | 5 | 0 | 8 | cubic | 20 | BENCH_ULMTU=9000 BENCH_MTU=8920 | -
+ring-pinned-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | GOTATUN_BENCH_CRYPTO_CPUS=1,2 | -
+ring-rxbatch128-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | GOTATUN_BENCH_UDP_RX_BATCH=128 | -
+ring-rxbatch128-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | GOTATUN_BENCH_UDP_RX_BATCH=128 | -
+ring-pinned-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | GOTATUN_BENCH_CRYPTO_CPUS=1,2 | -
+ring-mtu8920-1+1-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring | 1 | 3 | 5 | 0 | 8 | cubic | 20 | BENCH_ULMTU=9000 BENCH_MTU=8920 | -
+ring-mtu8920-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | BENCH_ULMTU=9000 BENCH_MTU=8920 | -
+ring-mtu4000-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | BENCH_ULMTU=9000 BENCH_MTU=4000 | -
+ring-mtu1420-ul9000-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | BENCH_ULMTU=9000 | -
+ring-1tun-1+1-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring | 1 | 3 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-2tun-1+1-p8-r2 | engine2 | /home/claude/j1970/bin/gotatun-ring | 1/2 | 3/4 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | - | -

@@ -56,12 +56,13 @@
 /* The other way to centre (`items=fixed`): the closed list is centred and stays; an opened section grows downwards. */
 .sh-sidebar[data-items="fixed"] .sh-block-app > .sh-tree { margin-block: max(0px, calc(50cqh - var(--sh-section-count) * var(--row) / 2)) auto; }
 /* A short window or a phone: one scroll for everything, and the Inbox is one row with its count. */
-.sh-sidebar[data-one-scroll] .sh-blocks { overflow-y: auto; overscroll-behavior: contain; }
+.sh-scroll { display: flex; flex: 1 1 auto; flex-direction: column; gap: var(--sh-space-12); min-height: 0; }
+.sh-sidebar[data-one-scroll] .sh-scroll { display: block; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.sh-sidebar[data-one-scroll] .sh-block-workspaces { margin-bottom: var(--sh-space-12); }
 .sh-sidebar[data-one-scroll] .sh-block { flex: none; min-height: auto; max-height: none; overflow: visible; container-type: normal; contain: none; }
 .sh-sidebar[data-one-scroll] .sh-block-app > .sh-tree { margin-block: 0; }
-/* In one scroll the Inbox stays above the foot, whatever the scroll. */
-/* Held there as a card of glass over the list, not a solid strip. */
-.sh-sidebar[data-one-scroll] .sh-block-inbox { position: sticky; z-index: calc(var(--z-content) + 1); bottom: 0; margin-top: auto; border-radius: var(--sh-radius); background: color-mix(in oklab, var(--sh-sidebar-bg) 70%, transparent); -webkit-backdrop-filter: blur(var(--sh-bar-blur)); backdrop-filter: blur(var(--sh-bar-blur)); }
+/* In one scroll the Inbox is below the list's scroller, never over it: no row is ever under the card (owner, 2026-12-06: the Inbox covered "notes"). */
+.sh-sidebar[data-one-scroll] .sh-block-inbox { margin-top: 0; border-radius: var(--sh-radius); background: color-mix(in oklab, var(--sh-sidebar-bg) 70%, transparent); } /* nothing scrolls under it, so it needs no blur of its own */
 /* The sidebar's lists scroll under the wordmark and above the Inbox and the foot: the shared edge, in the sidebar's colour. */
 .sh-sidebar .sh-blocks { position: relative; }
 .sh-sidebar .ui-sidebar-name { line-height: 1.3; } /* room for descenders, which the name's overflow would cut */
@@ -206,17 +207,7 @@
 .sh-root .ui-window-pill[data-heading] > :not(.sh-pill-heading) { opacity: 0; }
 /* The heading whose words are in the pill's place is not drawn, but stays for assistive technology (frame.ts). */
 .sh-root [data-handed] { opacity: 0 !important; }
-/* Rows are gone before they touch the header: the page's mask is clear down to the header's end and ramps in over one run. */
-.sh-root [data-edge-head][data-edge-top-on] { -webkit-mask-image: linear-gradient(rgb(0 0 0 / calc(1 - var(--sh-top-k, 1))) calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px)); mask-image: linear-gradient(rgb(0 0 0 / calc(1 - var(--sh-top-k, 1))) calc(var(--ui-edge-top, 0px) - var(--ui-edge-top-run, 0px)), #000 var(--ui-edge-top, 0px)); }
-/* The top fade comes in with the scroll, never at the first pixel (J1751, owner, 2026-12-03: "while the page hasn't scrolled at all, there shouldn't be a blur
-   band under the H1 ... it's putting some fade on items/rows like in secrets"). Rows that start right under the header sit inside the fade's ramp, and an iPhone
-   settles at about 0.5 px after a bounce. The mask's top end is opaque at the top of the page and reaches its full fade over the first 24 px, scroll-linked (no
-   script, no frame loop). Where scroll timelines are missing it stays as before (on or off). */
-@property --sh-top-k { syntax: "<number>"; inherits: false; initial-value: 1; }
-@keyframes sh-top-k { from { --sh-top-k: 0; } to { --sh-top-k: 1; } }
-@supports (animation-timeline: scroll()) {
-  .sh-root[data-phone] [data-edge-top-on] { animation: sh-top-k linear both; animation-timeline: scroll(self block); animation-range: 0px 24px; }
-}
+/* No mask or fade lies over a page's content: the only thing under a header is the light blur of its edge (owner, 2026-12-04: "remove the fade, keep only the progressive blur"; 2026-12-06: "why is there a fade at the top again"). */
 .ui-follow-mark .ui-host-mark { width: 100%; height: 100%; fill: currentColor; stroke: none; overflow: visible; } /* the machine's filled mark */
 .sh-root .sh-body > .sh-content { box-sizing: border-box; flex: 1; min-width: 0; min-height: 0; padding: var(--sh-clear) var(--sh-inset) var(--sh-inset); overflow: hidden auto; overscroll-behavior-y: contain; isolation: isolate; outline: none; }
 /* A documentation page: the reader's text on the shell's inset, title scale and edges. The content box is its container. */
@@ -234,6 +225,8 @@
 .sh-root .ui-edge, .terminal-screen[data-shell] .palette .ui-edge { z-index: calc(var(--z-content) + 1); }
 :is(.sh-root, .palette) .ui-edge::after { content: none; }
 :is(.sh-root, .palette) .ui-edge { --ui-edge-blur: 9px; } /* short and soft (D432) */
+/* A top edge (under a window's heading, under the sidebar's wordmark) is lighter still (owner, 2026-12-06: "you made the progressive blur too strong again and why is there a fade at the top again"): 4 px at the strongest, no wash. */
+:is(.sh-root, .palette) .ui-edge[data-side="top"] { --ui-edge-blur: 4px; --ui-edge-wash: 0%; }
 /* An edge at the top or bottom of a window follows the window's rounded corners: it blurs nothing outside them. */
 .sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="top"] { border-radius: var(--sh-radius-window) var(--sh-radius-window) 0 0; }
 .sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="bottom"] { border-radius: 0 0 var(--sh-radius-window) var(--sh-radius-window); }
@@ -267,9 +260,7 @@
 .sh-root[data-phone-sidebar] .sh-sidebar { visibility: visible; transform: none; transition: transform var(--t-panel) var(--ease-drawer); }
 .sh-root[data-phone]::after { content: ""; position: absolute; z-index: calc(var(--z-sidebar) - 1); inset: 0; background: color-mix(in oklab, #000 38%, transparent); opacity: 0; pointer-events: none; transition: opacity var(--t-panel) var(--ease-out); }
 .sh-root[data-phone-sidebar]::after { opacity: 1; pointer-events: auto; }
-.sh-root[data-phone] .sh-sidebar-title { display: block; padding: var(--sh-title-gap) var(--sh-space-8) 0; }
-/* The title says the section, so its head is only for the tree's own structure. */
-.sh-root[data-phone] .sh-tree .bm-head { position: absolute; visibility: hidden; height: 0; overflow: hidden; }
+/* The drawer is the desktop sidebar's list: every section, in its order, with the desktop's compact text and the phone's 44 px touch row (owner, 2026-12-06: "why did the sidebar layout completely change on mobile? wtf."). */
 .sh-root[data-phone] :is(.sh-sidebar-edge, .sh-sidebar-open, .sh-tree .bm-marker) { display: none; }
 @media (prefers-reduced-motion: reduce) { .sh-root[data-phone] :is(.sh-sidebar, .sh-main, .sh-dock), .sh-root[data-phone]::after { transition: none; } }
 
@@ -602,7 +593,7 @@
    edge, so the row needs only a small gap there. */
 @media (display-mode: standalone) { .sh-root[data-phone] { --sh-row-top: 0.375rem; } }
 .sh-root[data-phone] .sh-compact-title { position: absolute; top: 0; left: 0; z-index: calc(var(--z-content) + 2); display: block; box-sizing: border-box; width: 100%; height: var(--sh-row-h); margin: 0; padding: 0; border: 0; background: none; color: var(--fg); pointer-events: none; }
-.sh-root .sh-compact-title .sh-compact-band { inset: 0; z-index: 0; visibility: visible; --ui-edge-run: calc(var(--sh-row-h) / 1.15); --ui-edge-blur: 4px; --ui-edge-wash: 46%; } /* soft: the title under it reads as plain text */
+.sh-root .sh-compact-title .sh-compact-band { inset: 0; z-index: 0; visibility: visible; --ui-edge-run: calc((var(--sh-row-h) + 1.25rem) / 1.15); --ui-edge-blur: 4px; --ui-edge-wash: 0%; bottom: -1.25rem; } /* 4 px at the strongest and no wash of the page colour: nothing dims the content under the header (owner, 2026-12-06). The band reaches 1.25 rem below the words so the blur starts just under them and fades out. */
 .sh-root .sh-compact-band::after { content: ""; }
 .sh-compact-band > i, .sh-compact-band::after { opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
 .sh-compact-title[data-on] .sh-compact-band > i, .sh-compact-title[data-on] .sh-compact-band::after { opacity: 1; }
@@ -622,14 +613,14 @@
 @keyframes sh-words-in { from { opacity: 0; transform: translateY(0.4rem); } to { opacity: 1; transform: none; } }
 @keyframes sh-band-in { from { opacity: 0; } to { opacity: 1; } }
 @supports (animation-timeline: scroll()) {
-  .sh-root[data-phone] .sh-body { timeline-scope: --sh-scroll; --sh-h1-shift: calc(-1 * var(--sh-travel, 0px)); }
+  .sh-root[data-phone] .sh-body { timeline-scope: --sh-scroll; --sh-h1-shift: calc(-0.45 * var(--sh-travel, 0px)); }
   .sh-root[data-phone] .sh-body > .sh-content { scroll-timeline: --sh-scroll block; }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) > .sh-h1 { animation: sh-h1-out linear both; animation-timeline: --sh-scroll; animation-range: 0px var(--sh-travel, 1px); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) > .sh-h1 { animation: sh-h1-out linear both; animation-timeline: --sh-scroll; animation-range: 0px calc(var(--sh-travel, 1px) * 0.45); }
   .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; animation-timeline: --sh-scroll; animation-fill-mode: both; animation-timing-function: linear; }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) .sh-compact-text { animation-name: sh-words-in; animation-range: calc(var(--sh-travel, 1px) * 0.3) var(--sh-travel, 1px); }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-band > i, .sh-compact-band::after) { animation-name: sh-band-in; animation-range: 0px calc(var(--sh-travel, 1px) * 0.7); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) .sh-compact-text { animation-name: sh-words-in; animation-range: calc(var(--sh-travel, 1px) * 0.05) calc(var(--sh-travel, 1px) * 0.4); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-band > i, .sh-compact-band::after) { animation-name: sh-band-in; animation-range: 0px calc(var(--sh-travel, 1px) * 0.45); }
 }
 @supports not (animation-timeline: scroll()) {
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) > .sh-h1 { opacity: calc(1 - var(--handoff, 0)); }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; opacity: var(--handoff, 0); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) > .sh-h1 { opacity: max(0, calc(1 - var(--handoff, 0) * 2.2)); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; opacity: clamp(0, calc((var(--handoff, 0) - 0.05) * 2.86), 1); }
 }

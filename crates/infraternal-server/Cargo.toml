@@ -24,7 +24,7 @@ secrets = ["dep:infraternal-plugin-secrets", "global-work"]
 canvas = ["dep:infraternal-plugin-canvas"]
 cli-plugin = []
 credential-proxy = ["remote", "mesh", "infraternal-plugin-mesh/credential-proxy", "infraternal-plugin-secrets/credential-proxy"]
-mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns", "dep:infraternal-plugin-relay", "infraternal-plugin-relay/runtime"]
+mesh = ["infraternal-agent/logs", "dep:infraternal-plugin-logs", "dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns", "dep:infraternal-plugin-relay", "infraternal-plugin-relay/runtime"]
 proxy = ["infraternal-agent/proxy"]
 # Opt-in namespace proof compiles the existing node engine in this test process.
 mesh-transport-proof = ["mesh", "remote", "infraternal-agent/mesh", "infraternal-plugin-mesh/test-support", "infraternal-plugin-remote/test-support"]
@@ -66,6 +66,7 @@ zeroize.workspace = true
 sqlx.workspace = true
 qrcodegen = "1.8.0"
 # D379 (#473): the rusqlite pool. Slice 2 runs the session statements on it; the rest still uses sqlx.
+infraternal-plugin-logs = { path = "../plugins/logs", version = "0.1.0", optional = true }
 infraternal-db = { path = "../infraternal-db", version = "0.1.0" }
 infraternal-sign-in = { path = "../infraternal-sign-in", version = "0.1.0" }
 infraternal-roster = { path = "../infraternal-roster", version = "0.1.0", features = ["keeper"], optional = true }

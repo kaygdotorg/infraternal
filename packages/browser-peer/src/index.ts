@@ -52,10 +52,23 @@ const WASM_TAG_NETWORK = 0;
 /** WASM `receive_datagram` output tag: complete decrypted leg-A application message. */
 const WASM_TAG_MESSAGE = 1;
 
-/** Domain prefix hashed with the one-time relay connection secret (matches the relay's `PROOF_DOMAIN`). */
-const PROOF_DOMAIN = new TextEncoder().encode("infraternal.browser.relay.proof.v2");
+/** Domain label hashed before the one-time relay connection secret (matches the relay's `PROOF_DOMAIN`). */
+export const PROOF_DOMAIN_LABEL = "infraternal.browser.relay.proof.v2";
+/** {@link PROOF_DOMAIN_LABEL} as the bytes that go into the hash. */
+const PROOF_DOMAIN = new TextEncoder().encode(PROOF_DOMAIN_LABEL);
 /** Length of the one-time relay connection secret in bytes. */
 const PROOF_SECRET_BYTES = 32;
+
+/**
+ * The lease's proof commitment for a one-time relay connection secret: `SHA-256(PROOF_DOMAIN || secret)`.
+ * The browser sends only this when it asks for a lease, and reveals the secret to the relay later. The relay
+ * computes the same value (`proof_commitment` in crates/plugins/relay/src/browser_lease.rs); both sides test
+ * against contracts/vectors/browser-relay/proof-commitment-v2.json.
+ */
+export async function proofCommitment(secret: Uint8Array): Promise<Uint8Array> {
+  if (secret.length !== PROOF_SECRET_BYTES) throw new Error(`relay connection secret must be ${PROOF_SECRET_BYTES} bytes`);
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", concat(PROOF_DOMAIN, secret)));
+}
 /** First byte of a post-quantum handshake fragment on the link (never a WireGuard message type). */
 const PQ_TAG = 0xf1;
 
@@ -755,9 +768,7 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
 
     // One-time relay connection secret; the lease carries only its SHA-256 commitment (D434).
     connectionSecret = crypto.getRandomValues(new Uint8Array(PROOF_SECRET_BYTES));
-    const commitment = new Uint8Array(
-      await raceWithSignal(crypto.subtle.digest("SHA-256", concat(PROOF_DOMAIN, connectionSecret)), signal),
-    );
+    const commitment = await raceWithSignal(proofCommitment(connectionSecret), signal);
     throwIfAborted(signal);
 
     // Generate the WireGuard X25519 key inside WASM (private key never leaves WASM).

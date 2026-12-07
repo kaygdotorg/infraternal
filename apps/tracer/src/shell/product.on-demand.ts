@@ -9,6 +9,7 @@ import { readLocal, writeLocal } from "../../../../packages/ui/src/local-pref";
 import type { CoreScreen, PaletteEntry } from "../core-screen";
 import type { MuxConnection } from "../connection";
 import { createSearchIndex } from "../search";
+import { onDemand, whenIdle } from "../on-demand";
 import type { SettingsPanelContext } from "../canvas/views/settings-body.on-demand";
 import { ICON } from "../canvas/views/icons";
 import type { RowsSource } from "../canvas/settings-rows/source";
@@ -92,6 +93,8 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   ]);
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const { core, connection, mesh } = services;
+  // The address `#install` is read now: the shell rewrites the address to the page it shows a moment after it starts.
+  const openedAtInstall = location.hash === "#install";
   const registry = createWindowRegistry();
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const layout = createShellLayout();
@@ -278,10 +281,20 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     ] : []),
   ]);
   phone.update();
+  // The Add to Home Screen nudge (an iPhone Safari tab, from the second visit, at a calm moment) and the `#install` link. Loaded when idle: off the first screen.
+  let stopNudge: (() => void) | undefined;
+  let gone = false;
+  whenIdle(() => {
+    void onDemand(() => import("./home-nudge.on-demand")).then(({ startHomeNudge }) => {
+      if (!gone) stopNudge = startHomeNudge(mounted.root, new URLSearchParams(location.search).get("nudge") === "1", openedAtInstall);
+    }, () => undefined);
+  });
 
   return {
     ...mounted,
     dispose() {
+      gone = true;
+      stopNudge?.();
       offPalette();
       offGo();
       offHosts();

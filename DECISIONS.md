@@ -6740,3 +6740,293 @@ access (#341 B19).
      open (Z35).
      - **Rejected:** keeping terminal ligatures off by default (against the
        owner's words).
+465. **"Machines" is the one word for managed machines (owner, 2026-12-07):**
+     "Machines" (choice between the web's "Hosts" and the TUI's
+     "Machines"). Every user-facing text in the web app, CLI, TUI, iOS app
+     and docs says machine/machines. "infraternal agent" stays the name of
+     the host daemon. API field and scope names are a separate question.
+     - **Rejected:** "Hosts" (the TUI and the owner use "Machines");
+       keeping both (one product, one word).
+466. **A node's outside reachability answer is trusted through its mTLS
+     channel, not signed (owner, 2026-12-07, #705):** "if it already is
+     proven which node it's coming from then why ask". The answer arrives
+     on the node's own mutual TLS channel with the hybrid key exchange,
+     which already proves the node. No node signing key is added for it.
+     - **Rejected:** an ML-DSA-65 + Ed25519 signing key per node to sign
+       each answer (a new crypto piece that proves nothing more).
+467. **A damaged secrets audit log is set aside, never erased (owner,
+     2026-12-07, #609):** "agreed". If a zero byte sits inside the
+     committed part of `audit.jsonl` (only disk damage can cause it), the
+     file is renamed `audit.jsonl.damaged-<UTC time>`, a fresh log starts
+     with a row that names it, and the listing says an earlier log was set
+     aside. Acknowledged rows are never overwritten.
+     - **Rejected:** stopping all logging until a manual repair (the proxy
+       would run unlogged); zeroing the rest of the file (erases evidence).
+468. **The offline surfaces are approved; components are collision and
+     space aware (owner, 2026-12-07, #769):** "approve but move phone toasts
+     up such that it does not cover anything, please make sure generally
+     that components are collision and space aware". The four offline
+     surfaces ship as mocked: the offline copy toast, the "changes not sent
+     yet" toast, refusal toasts and Settings > Storage with "Remove offline
+     copy". Every floating component (toasts, sheets, menus, popovers)
+     places itself in free space and never covers another interactive
+     element, the tab bar, the dock strip, an open sheet or the keyboard.
+     - **Rejected:** fixed toast positions (they covered the window strip
+       above the dock on the phone).
+469. **"Hosts" is the one word for managed machines (owner, 2026-12-07;
+     supersedes D465):** "let's use "Hosts" globally rather". Every
+     user-facing text in the web app, CLI, TUI, iOS app and docs says
+     host/hosts. API scopes stay hosts:*. "infraternal agent" stays the name
+     of the host daemon.
+     - **Rejected:** "Machines" (D465, reversed the same day by the owner).
+470. **Feedback voice notes are sent as text only (owner, 2026-12-07,
+     #773):** "ofc, agreed". The recording becomes editable text on the
+     device and the sound is discarded. The review step says "Voice is sent
+     as text only".
+     - **Rejected:** sending the sound as well.
+471. **Secrets field display details (owner, 2026-12-07, #776):** "agreed as
+     long as you mean hidden in view". A concealed field (password, card
+     number, setup key) stays in its row, masked in place, with a Reveal
+     control; "Show large" and "Show as QR" first show a cover with Reveal.
+     The one-time-code ring repaints twice a second only while visible. A QR
+     of a one-time code needs Reveal first. File fields have no "Show large"
+     or QR. Rows reorder only in Edit mode. The QR limit rises from 213
+     bytes to about 1 KB with low error correction.
+     - **Rejected:** hiding concealed fields from the view; smooth per-frame
+       ring repaints; a 213-byte QR limit.
+472. **The Ligatures switch sits under the terminal font (owner,
+     2026-12-07, #691; closes Z35):** "it would be weird if fonts lived in one
+     place and ligatures lived in another". UI text always shows ligatures
+     (D175). The terminal Ligatures switch sits directly under the terminal
+     font picker, per account with the per-device override.
+     - **Rejected:** a separate Terminal > Display location.
+473. **The TUI ships directly (owner, 2026-12-07, #768):** "you can publish
+     it directly ... because the only user is me". After its style pass and
+     gate, `infraternal tui` merges and ships in the host install packages.
+474. **Web Push uses the standard RFC 8291 encryption until a post-quantum
+     successor is standardised (owner, 2026-12-07, #770; exception to D434):**
+     "as long as this is the standard ... fine by me". RFC 8291 is still the
+     published standard; draft-thomson-webpush-hpke-00 (July 2026, HPKE with
+     an optional PQ KEM) is a draft. The payload stays a fixed title and a
+     random id (D461). Revisit when the HPKE draft is published and browsers
+     ship it.
+     - **Rejected:** no Web Push until browsers offer PQ.
+475. **Nothing depends on the app being in the foreground; "Command
+     finished" uses a content-free signal (owner, 2026-12-07, #770):**
+     "agreed" and "nothing should depend on the user having the app
+     foregrounded". When a command ends, the shim tells the infraternal
+     agent, which tells the server that session X ended at time T; the
+     server sends the push (fixed title and random id, D461). The command,
+     its output and its exit status stay end-to-end. The server learns
+     nothing it cannot already infer from the session's traffic. Every
+     feature must keep working while no window is open or foregrounded.
+     - **Rejected:** notifications only while a window is open.
+476. **GotaTun spins briefly before parking when idle, on Linux (owner,
+     2026-12-07, #260, Z33):** "agreed". On by default on Linux with 2+
+     engine workers: up to 250 µs of spin before park, only after an idle
+     period, with the back-off that stops arming after 8 wasted spins. No
+     setting. Off on macOS, iOS and Windows. Measured: idle echo
+     225.7 -> 201.2 µs; idle CPU unchanged; extra CPU only for a steady
+     light trickle, capped by the back-off.
+     - **Rejected:** keeping park-only (slower first packet after a pause).
+477. **Hosted instances on infraternal.cloud, as a capped pilot (owner,
+     2026-12-07, #784; amends D2):** "agreed" to J1961 Q1, Q3, Q5, Q6, Q8 and
+     "yes, after untrusted server" to Q9. Details:
+     - One isolated instance per person or team at
+       `<name>.my.infraternal.cloud` (the owner's proposal), running the same
+       AGPL Community release, with an export path to self-hosting.
+       Sign-up, billing and fleet tools live in `kayg/infraternal-enterprise`
+       (D277).
+     - Isolation does not depend on the Public Suffix List: per-host passkey
+       RP IDs, `__Host-` cookies, same-origin checks, published apps on a
+       separate domain. `my.infraternal.cloud` is submitted to the list once
+       the pilot has users.
+     - One certificate per instance; TLS ends inside the instance; the edge
+       routes by name without decrypting.
+     - Public HTTPS uses classical certificate signatures as a named
+       browser limit under D434, with the hybrid X25519MLKEM768 key exchange
+       always; move to post-quantum certificates when browsers accept them.
+     - Hosted instances start only after the untrusted-server work (D432)
+       removes the path through the server, so the operator sees no
+       terminal or window traffic.
+     - Open: whether the chosen name is the permanent address (Q4).
+     - **Rejected:** keeping D2 as written; waiting for the PSL; one wildcard
+       certificate at a decrypting edge; starting before D432.
+478. **"Move to a new address" (owner, 2026-12-07, #784):** "agreed" to
+     J1961 Q7 and Q8, for self-hosted and hosted servers. Each browser hands
+     its keys and session over through the old address during the move
+     window with no tap; each person creates one new passkey (one tap).
+     Until then old passkeys work at the new address through WebAuthn
+     Related Origin Requests. QR or recovery key is the fallback. The window
+     ends when the owner ends it, at the earliest when everyone has moved or
+     after 30 days; the server lists who and what still uses the old address.
+     - **Rejected:** Related Origin Requests only (the old address would serve
+       its list forever); a clean break (D113's 24-hour wait for everyone);
+       a fixed 30-day window.
+479. **Jumbo tunnel MTU gets a later study (owner, 2026-12-07, #787):**
+     "agreed" to J1970 Q3. A larger tunnel MTU gave +44% (MTU 8920: 9.0
+     against 6.24 Gbit/s on the perf VM), but only where the path carries
+     jumbo frames. A later job studies path detection and fallback before
+     any product change.
+     - **Rejected:** studying it now; never using a larger MTU.
+480. **Multi-buffer AVX-512 ChaCha20-Poly1305 is deferred (owner, 2026-12-07,
+     #787):** "agreed" to J1970 Q4. It would add a second C crypto library
+     for at most 15-20% on AVX-512 CPUs, and nothing on Zen 2 or Apple.
+     - **Rejected:** testing it now.
+481. **Faster development: mockups in the product, a merge train, faster
+     gates (owner, 2026-12-07, #691):** the owner asked why the mockup took
+     so long to reach the product shell (J1951: 14 h from start to merge, of
+     which 5 h re-merging dev after it moved) and agreed to all five
+     recommendations:
+     - Mockups are built inside the product shell from real `packages/ui`
+       components, behind a flag, with mock data. Approval turns the flag on;
+       there is no separate port. Amends D452's order only in where the mockup
+       lives: research, grill, mockup, approval, then the slice.
+     - Branches reach dev through a merge train: a job gates its branch once;
+       the merge queue gates dev plus the waiting branches in order, in
+       batches, and splits a failing batch to find the cause. Jobs stop
+       re-merging dev and re-gating.
+     - A job measures where gate time goes and cuts it, target 30 minutes or
+       less (reuse build output, split rows across hosts, browser rows only
+       when web files change).
+     - The test server is updated to dev after every merge, and the owner
+       journeys run after each deploy.
+     - The iPhone Simulator walk on std becomes a script every UI branch can
+       run.
+     - **Rejected:** separate mockup code; every branch chasing dev with a
+       gate on its exact merged head; manual test deploys and phone walks.
+482. **GotaTun past 10 Gbit/s: the plan (owner, 2026-12-07, #787):** "agreed"
+     to J1970 G1, G2, G5 and G6.
+     - The scaling run at 2 and 4 cores per end borrows build01 for about an
+       hour (10 ARM cores, no SMT), with its gate slots held.
+     - Then a lanes prototype (several pipelines per tunnel, one byte limit
+       across lanes). The TUN adapter is a foundational choice: measured
+       candidates go to the owner first.
+     - io_uring and AF_XDP leave the 10 Gbit/s plan (system calls are under
+       10% of the cost).
+     - Standalone fork fixes are offered upstream one at a time, starting
+       with G02 ("one bad frame does not stop a direction").
+     - The owner asked why two VMs with a virtual NIC would not do: J1140
+       measured the cross-VM virtio link at about 3 Gbit/s, so it would
+       measure the link, not the engine.
+     - **Rejected:** a 25G two-machine rig now; io_uring/AF_XDP spikes;
+       keeping every patch private.
+483. **Local-feel typing (owner, 2026-12-07, #786; amends D130):** "agreed"
+     to J1966 T1-T8.
+     - Letters are predicted on every link where prediction is safe, not
+       only from about 60 ms, and also when a key is still unconfirmed after
+       250 ms.
+     - Prediction grows to zsh redraws first, then arrows and Enter, using the
+       shell's OSC 133 prompt marks so a guess never writes over output.
+     - One Rust prediction engine serves web (WASM), TUI and iOS, only if
+       one call stays under 2 ms in the browser.
+     - Keystrokes are sent twice as QUIC datagrams on the infraternal agent
+       leg and native clients on lossy links; the browser stays on WebSocket
+       (D63).
+     - The SQLite write for each key's acknowledgement is measured before
+       any change. A direct client-to-host path waits for a relay-detour row
+       in the latency report.
+     - A predicted letter looks like a real letter; above 160 ms of wait it
+       gets a faint underline (mockup first).
+     - **Rejected:** keeping the 60 ms threshold; letters only; one engine
+       per client; building the direct path first; always dim letters.
+484. **Background-first details (owner, 2026-12-07, #785; amends D312):**
+     "agreed" to J1968 Q3-Q8.
+     - Background notices: session end now, then each command of 10 s or
+       more, signalled by our own OSC 133 shell integration. Command text,
+       output and exit status stay end-to-end (D475).
+     - Layout edits made offline go into the offline edit queue (#769); no
+       more "keep this tab open".
+     - Chromium Background Sync sends queued changes from a closed tab only
+       if the queue stays sealed; Safari and Firefox send on next open.
+     - Host removal joins "Approval needed"; "Account recovery started" is a
+       security push that cannot be turned off.
+     - The iPhone push relay (D38) waits for the owner's Apple key step.
+     - A browser tab or extension stops being a mesh peer in the background:
+       a named platform limit, said in the UI.
+     - **Rejected:** session end only; D312 as written; keeping Chromium
+       peers alive with an offscreen document.
+485. **Shared Rust client core on the web (owner, 2026-12-07, #781; amends
+     D238):** "agreed" to J1964 C1-C6, with the owner's condition: "for the
+     ts -> rust move for a larger / more reusable client core please heavily
+     measure that it only results in increased perf, never lower".
+     - The web app may run the Rust client core for logic. The D88 wire codec
+       and the terminal frame path stay in TypeScript.
+     - First the words bundle, then the app-shell layout core (D418); the
+       terminal session state machine is measured before it moves.
+     - Binding rule (ENGINEERING.md): state lives in Rust; the web receives
+       row numbers and one string per screen, never a call per row.
+     - One client-core module, loaded after the first paint.
+     - TypeScript types from Rust: three generators are measured, then the
+       owner picks.
+     - Every move ships with a before/after benchmark in Chromium and
+       Mobile Safari (first use, steady calls, memory, bundle size). A move
+       that is slower or larger on any of them does not merge.
+     - **Rejected:** keeping D238's TypeScript-only web logic; per-row calls
+       across the boundary.
+486. **OIDC sign-in (owner, 2026-12-07, #783; amends D150 and D154):**
+     answers to J1962 Q1-Q8:
+     - One generic OIDC path with presets for authentik, Google and Apple,
+       and more presets "where it makes sense".
+     - An OIDC session may open the admin window (owner chose b).
+     - OIDC-only accounts are allowed; a passkey is optional (owner chose b).
+     - OIDC never recovers an account.
+     - A provider account is linked by issuer plus subject only, never by
+       email, through an invite or in Settings behind a tap.
+     - A removed person is cut off by provider push where offered plus a
+       daily recheck, instead of D154's 5-minute recheck with stored refresh
+       tokens.
+     - Community: accounts by invite or link; Enterprise: from provider
+       groups.
+     - Open: how hosted instances use Google and Apple (Q7, "needs to be
+       fleshed out more"); the client library (Q9) is the owner's choice
+       after measurement.
+     - **Rejected:** authentik-only; a passkey tap for the admin window
+       after OIDC sign-in; passkey-required accounts; email linking; the
+       5-minute recheck.
+487. **One tab bar on the phone: the window bar (owner, 2026-12-07, #691):**
+     "agreed" to J1957 option A: a round section button, then the window
+     pill with the keyboard toggle and previous/next, then Search. The round
+     button opens the drawer with every section and the Inbox (D459); Close
+     moves into the pill's menu. Bottom bars go from 132 to about 66 px.
+     The owner asked to see how tapping the left (section) button animates
+     to show the rest before it ships: a mockup of that motion comes first.
+     - **Rejected:** B, tabs that name the window (conflicts with D447,
+       animates the open tab's width); C, the window pill on top (a top bar,
+       against D418); keeping two bars.
+488. **Sidebar and content tone: soft (owner, 2026-12-07, #691):** "soft"
+     (J1960 option A). On the solid background the sidebar takes the soft
+     tone (Ink #121316, Paper #fefefc); gradient and shader looks are
+     unchanged. Today's Paper sidebar (#ededec) fails AA for the quietest
+     text, and the soft tone must pass AA for every text step in all themes.
+     - **Rejected:** clear, raised, keeping today's tone.
+489. **Client core: web words stay in TypeScript, one wording, ts-rs (owner,
+     2026-12-07, #781; follows D485):** "agreed" to J1988 Q1-Q4. The Rust
+     words bundle in WASM gave the same words but was worse on download
+     (11.6x), first use (9 ms Chromium, 48 ms Safari), each call (8-21x) and
+     memory, so under D485 it does not ship on the web.
+     - The web keeps its words in TypeScript. One shared test-vector file
+       (inputs and expected words) is read by both the TypeScript and Rust
+       tests, so the copies cannot drift. TUI, CLI and iOS use the Rust words.
+     - Where copies disagree: compact "5m ago" in rows, long "2 hours ago" in
+       sentences, both rounding down; byte sizes in decimal units (kB).
+     - Next slice: measure the D418 app-shell layout core with the same stop
+       rule.
+     - TypeScript types from Rust are generated with ts-rs.
+     - **Rejected:** WASM words on the web; tsify (56 errors on our types);
+       typeshare (cannot read our externally tagged enums).
+490. **Faster release builds, same binaries (owner, 2026-12-07, #780; adds to
+     D481):** the owner asked to cut the hour a deploy build takes and chose
+     the recommendations. One deploy today runs five static release builds
+     (server, host payload x2 architectures, session x2) one after another,
+     each with fat LTO and `codegen-units = 1`, from an empty target in the
+     Nix sandbox on a loaded host.
+     - Dependencies are built once per Cargo.lock as their own cached step,
+       so a deploy compiles only our crates.
+     - The five pieces build in parallel on the matching hosts (aarch64 on
+       build01, x86_64 on compute01) in a reserved slot.
+     - Automatic test deploys build only the pieces the test server uses.
+     - Fat LTO and `codegen-units = 1` stay for every build, including test
+       deploys, so the test server runs the exact binary that ships.
+     - **Rejected:** thin LTO for test deploys; changing production's
+       optimisation level.

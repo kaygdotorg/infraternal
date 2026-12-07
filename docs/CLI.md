@@ -343,6 +343,11 @@ A kernel crash or power loss can lose writes from a group that has yet to sync.
 If the log has a `started` row without a result for the same request ID, the
 outcome is unknown. Restarting the proxy never repeats that request.
 
+The audit file `audit.jsonl` in the proxy's state folder holds whole rows and then
+zero padding that grows in 1 MiB steps. This keeps each disk sync short. The first zero
+byte is the end of the log. Use `secrets log` to read it. A tool that reads the raw file
+must stop at the first zero byte and skip a last row that has no closing newline.
+
 To renew a proxy's replay history, run `secrets proxy unmark <node>` and
 wait for the proxy to confirm the removal. Then run `secrets proxy mark <node>`.
 Removal revokes the existing grants and rotates the proxy TLS key. The vault

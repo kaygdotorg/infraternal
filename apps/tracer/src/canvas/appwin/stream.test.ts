@@ -28,7 +28,8 @@ afterAll(() => {
 });
 
 /** Makes a reattachable stream and records frames without running the worker. */
-async function fixture(deferControl = false, onControl: (control: ControlState) => void = () => undefined) {
+async function fixture(deferControl = false, onControl: (control: ControlState) => void = () => undefined, recoverMs?: number, hooks: { inventory?: () => Promise<Record<string, unknown>>; diagnoseMs?: number; dropped?: boolean } = {}) {
+  const states: string[] = [];
   const shapes: number[] = [];
   const cursors: Array<string | undefined> = [];
   let controlReply: ((allowed: boolean) => void) | undefined;
@@ -47,7 +48,8 @@ async function fixture(deferControl = false, onControl: (control: ControlState) 
     onmessage: null as ((event: { data: FromWorker }) => void) | null,
   };
   const connection: StreamOptions["connection"] = {
-    isWelcomed: true, onWelcome: () => () => undefined,
+    // `hooks.dropped` turns the page's own link off after the start, the way a phone in the background loses it.
+    get isWelcomed() { return !hooks.dropped; }, onWelcome: () => () => undefined,
     async call(action, input) {
       actions.push(action);
       if (action === "desktop.session.start") return { session_id: "00000000-0000-0000-0000-000000000146" };
@@ -55,6 +57,7 @@ async function fixture(deferControl = false, onControl: (control: ControlState) 
         if (deferControl) await new Promise<void>((resolve, reject) => { controlReply = allowed => allowed ? resolve() : reject(new Error("refused")); });
         controller = Number(input.stream_id); return {};
       }
+      if (action === "desktop.windows" && hooks.inventory) return hooks.inventory();
       if (action === "desktop.session.clock" || action === "desktop.session.status") return new Promise(resolve => { clockReply = resolve; });
       return {};
     },
@@ -63,12 +66,12 @@ async function fixture(deferControl = false, onControl: (control: ControlState) 
     send(id, frame) { frames.push({ id, frame }); return true; },
   };
   const stream = new AppStream({ connection, hostId: "host", target: { type: "screen", displayId: 1 }, coarse: false,
-    events: { state() {}, control: onControl, picture() {}, surface() {}, shape(aspect) { shapes.push(aspect); }, cursor(shape) { cursors.push(shape?.id); } },
-    makeWorker: () => worker as unknown as Worker });
+    events: { state(state) { states.push(state.kind); }, control: onControl, picture() {}, surface() {}, shape(aspect) { shapes.push(aspect); }, cursor(shape) { cursors.push(shape?.id); } },
+    makeWorker: () => worker as unknown as Worker, ...(recoverMs === undefined ? {} : { recoverMs }), ...(hooks.diagnoseMs === undefined ? {} : { diagnoseMs: hooks.diagnoseMs }) });
   await stream.open({ width: 800, height: 600, density: 1 });
   stream.setVisible(true);
   await Promise.resolve();
-  return { stream, shapes, cursors, frames, actions, closed, handlers, worker, chunks, controller: () => controller, answerControl: (allowed: boolean) => controlReply?.(allowed), reply: (value: Record<string, unknown>) => clockReply?.(value) };
+  return { stream, states, shapes, cursors, frames, actions, closed, handlers, worker, chunks, controller: () => controller, answerControl: (allowed: boolean) => controlReply?.(allowed), reply: (value: Record<string, unknown>) => clockReply?.(value) };
 }
 
 interface BindingProbe {
@@ -572,4 +575,171 @@ test("the host's pointer shape reaches the window once per change and is reset w
     f.stream.releaseControl();
     expect(f.cursors).toEqual(["00000000000000a1", undefined]);
   } finally { f.stream.dispose(); }
+});
+
+/** The machine's agent restarted: the server never said so, so the page asks again and gives up after one short wait (J1814). */
+test("a machine that comes back with no picture ends the session and offers Reconnect, with no timer before it", async () => {
+  const f = await fixture(false, () => undefined, 20);
+  try {
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    expect(f.stream.current.kind).toBe("live");
+    // Dropping and healthy presence arm nothing: only the return of a machine that was seen offline does.
+    f.stream.hostChanged({ online: true });
+    expect(f.stream.current.kind).toBe("live");
+    f.stream.hostChanged({ online: false });
+    expect(f.stream.current.kind).toBe("reconnecting");
+    f.stream.hostChanged({ online: true });
+    expect(f.handlers.size).toBe(1);
+    expect(f.closed).toEqual([1]);
+    await new Promise<void>(resolve => setTimeout(resolve, 60));
+    expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
+    expect(describe(f.stream.current, { app: "", machine: "studio-mac", screen: true }).card?.action).toEqual({ label: "Reconnect", id: "retry" });
+    expect(f.handlers.size).toBe(0);
+    f.stream.retry({ width: 800, height: 600, density: 1 });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(f.actions.filter(action => action === "desktop.session.start")).toHaveLength(2);
+  } finally { f.stream.dispose(); }
+});
+
+test("a machine that comes back and still serves the session returns to live without an ended card", async () => {
+  const f = await fixture(false, () => undefined, 40);
+  try {
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    f.stream.hostChanged({ online: false });
+    f.stream.hostChanged({ online: true });
+    await Promise.resolve();
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    await new Promise<void>(resolve => setTimeout(resolve, 80));
+    expect(f.stream.current.kind).toBe("live");
+    expect(f.states).not.toContain("closed");
+  } finally { f.stream.dispose(); }
+});
+
+test("the server's own Close during recovery wins and no later timer overwrites it", async () => {
+  const f = await fixture(false, () => undefined, 20);
+  try {
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    f.stream.hostChanged({ online: false });
+    f.stream.hostChanged({ online: true });
+    await Promise.resolve();
+    const viewer = [...f.handlers.values()][0]!;
+    viewer.onFrame({ type: "Close", code: 4411, reason: "console user changed" }, new Uint8Array(), 0);
+    await new Promise<void>(resolve => setTimeout(resolve, 60));
+    expect(f.stream.current).toEqual({ kind: "closed", why: "console-user-changed" });
+  } finally { f.stream.dispose(); }
+});
+
+/** J1824: hiding and showing the window during recovery must not lose the wait, and a hidden window arms nothing. */
+test("hide and show during recovery still ends the session after the wait that starts at the new attach", async () => {
+  const f = await fixture(false, () => undefined, 40);
+  try {
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    f.stream.hostChanged({ online: false });
+    f.stream.hostChanged({ online: true });
+    await Promise.resolve();
+    f.stream.setVisible(false);
+    await new Promise<void>(resolve => setTimeout(resolve, 80));
+    expect(f.stream.current.kind).not.toBe("closed");
+    f.stream.setVisible(true);
+    await Promise.resolve();
+    await new Promise<void>(resolve => setTimeout(resolve, 80));
+    expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
+  } finally { f.stream.dispose(); }
+});
+
+/** J1824: showing a window while the host is still offline arms no wait: nothing can answer yet. */
+test("showing a window while the machine is still offline waits for the machine, not a timer", async () => {
+  const f = await fixture(false, () => undefined, 20);
+  try {
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    f.stream.setVisible(false);
+    f.stream.hostChanged({ online: false });
+    f.stream.setVisible(true);
+    await Promise.resolve();
+    await new Promise<void>(resolve => setTimeout(resolve, 60));
+    expect(f.stream.current.kind).not.toBe("closed");
+    f.stream.hostChanged({ online: true });
+    await Promise.resolve();
+    await new Promise<void>(resolve => setTimeout(resolve, 60));
+    expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
+  } finally { f.stream.dispose(); }
+});
+
+/** J1824: a machine that goes offline and comes back while the window is hidden still gets its recovery wait, from the attach when it is shown. */
+test("a machine that returns while the window is hidden is waited for from the attach on show", async () => {
+  const f = await fixture(false, () => undefined, 30);
+  try {
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    f.stream.setVisible(false);
+    f.stream.hostChanged({ online: false });
+    f.stream.hostChanged({ online: true });
+    await new Promise<void>(resolve => setTimeout(resolve, 60));
+    expect(f.stream.current.kind).not.toBe("closed"); // hidden: no Attach was sent, so no wait runs
+    f.stream.setVisible(true);
+    await Promise.resolve();
+    expect(f.stream.current.kind).not.toBe("closed"); // the wait has only just started
+    await new Promise<void>(resolve => setTimeout(resolve, 60));
+    expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
+  } finally { f.stream.dispose(); }
+});
+
+/**
+ * A Close with no end reason (the server lost the machine and ended this viewer) must not leave a live window saying "live" while
+ * the machine's inventory is awaited: a restarting machine may never answer it (J1807, Chromium stayed live for 35 s). The window
+ * stops saying "live" at once, and a silent machine ends as unreachable with a Try again card.
+ */
+test("a Close without a reason leaves live at once, and a silent machine ends as unreachable", async () => {
+  const f = await fixture(false, () => undefined, undefined, { inventory: () => new Promise<Record<string, unknown>>(() => undefined), diagnoseMs: 30 });
+  try {
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    expect(f.stream.current.kind).toBe("live");
+    f.handlers.get(1)!.onFrame({ type: "Close", code: 4404, reason: "viewer ended" }, new Uint8Array(), 0);
+    expect(f.stream.current.kind).toBe("reconnecting");
+    await new Promise<void>((resolve) => setTimeout(resolve, 80));
+    expect(f.stream.current).toEqual({ kind: "failed", reason: "unreachable" });
+    expect(describe(f.stream.current, { app: "Figma", machine: "studio-mac", screen: true }).card?.action).toEqual({ label: "Try again", id: "retry" });
+  } finally { f.stream.dispose(); }
+});
+
+test("a Close without a reason from a machine that answers and still lists the screen says the session ended", async () => {
+  const f = await fixture(false, () => undefined, undefined, { inventory: async () => ({ windows: [], displays: [{ display_id: 1, backing_scale: 2, pixel_width: 2880, pixel_height: 1800 }], permission_state: { screen_recording: true } }), diagnoseMs: 30 });
+  try {
+    f.handlers.get(1)!.onFrame({ type: "Close", code: 4404, reason: "viewer ended" }, new Uint8Array(), 0);
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
+    expect(describe(f.stream.current, { app: "Figma", machine: "studio-mac", screen: true }).card?.action).toEqual({ label: "Reconnect", id: "retry" });
+  } finally { f.stream.dispose(); }
+});
+
+test("a Close without a reason from a machine that answers still names the cause", async () => {
+  const f = await fixture(false, () => undefined, undefined, { inventory: async () => ({ windows: [], screens: [], permissions: {} }), diagnoseMs: 30 });
+  try {
+    f.handlers.get(1)!.onFrame({ type: "Close", code: 4404, reason: "viewer ended" }, new Uint8Array(), 0);
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(f.stream.current.kind).toBe("closed");
+  } finally { f.stream.dispose(); }
+});
+
+test("a Close without a reason while this page's own link is down ends as unreachable and leaves no stray rejection", async () => {
+  const hooks = { diagnoseMs: 30, dropped: false, inventory: () => new Promise<Record<string, unknown>>(() => undefined) };
+  const f = await fixture(false, () => undefined, undefined, hooks);
+  const stray: unknown[] = [];
+  const onStray = (reason: unknown): void => { stray.push(reason); };
+  process.on("unhandledRejection", onStray);
+  try {
+    hooks.dropped = true;
+    f.handlers.get(1)!.onFrame({ type: "Close", code: 4404, reason: "viewer ended" }, new Uint8Array(), 0);
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    expect(f.stream.current).toEqual({ kind: "failed", reason: "unreachable" });
+    expect(stray).toEqual([]);
+  } finally { process.off("unhandledRejection", onStray); f.stream.dispose(); }
+});
+
+test("disposing while the inventory is asked ends the question without a state change", async () => {
+  const f = await fixture(false, () => undefined, undefined, { diagnoseMs: 5000, inventory: () => new Promise<Record<string, unknown>>(() => undefined) });
+  f.handlers.get(1)!.onFrame({ type: "Close", code: 4404, reason: "viewer ended" }, new Uint8Array(), 0);
+  const before = f.stream.current;
+  f.stream.dispose();
+  await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  expect(f.stream.current).toEqual(before);
 });

@@ -116,7 +116,6 @@ export function createWindowFrame(
   const under = (): number => { const end = Number.parseFloat(getComputedStyle(body).paddingBottom) || 0; return end > rem("--sh-inset") + 1 ? end : 0; };
   /** Where the header ends, from the page's top: zero on a phone, whose windows have no header. */
   const headEnd = (): number => card.header.getClientRects().length ? Math.max(0, card.header.getBoundingClientRect().bottom - body.getBoundingClientRect().top) : 0;
-  body.toggleAttribute("data-edge-head", !definition.interactive);
   /** On a phone the sticky row is the header: its height, from the page's top edge to its lower edge. Zero where the row is not shown. */
   const rowHeight = (): number => compact.getClientRects().length ? compact.getBoundingClientRect().height : 0;
   const edges = definition.interactive ? [] : [

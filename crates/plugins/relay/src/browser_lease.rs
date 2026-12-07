@@ -557,6 +557,37 @@ mod tests {
             .unwrap()
     }
 
+    /// Check `proof_commitment` against the fixed vectors the browser also tests
+    /// (contracts/vectors/browser-relay/proof-commitment-v2.json), so the relay and the browser
+    /// cannot drift apart on the domain or the hash input order.
+    #[test]
+    fn proof_commitment_matches_the_shared_vectors() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/vectors/browser-relay/proof-commitment-v2.json"
+        ))
+        .unwrap();
+        assert_eq!(doc["domain"].as_str().unwrap().as_bytes(), PROOF_DOMAIN);
+        let vectors = doc["vectors"].as_array().unwrap();
+        assert!(vectors.len() >= 3, "the file holds at least three vectors");
+        for vector in vectors {
+            let decode = |key: &str| -> [u8; 32] {
+                let text = vector[key].as_str().unwrap();
+                let mut out = [0_u8; 32];
+                assert_eq!(text.len(), 64, "{key} is 32 bytes of hex");
+                for (i, byte) in out.iter_mut().enumerate() {
+                    *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap();
+                }
+                out
+            };
+            assert_eq!(
+                proof_commitment(&decode("secret_hex")),
+                decode("commitment_hex"),
+                "{}",
+                vector["name"]
+            );
+        }
+    }
+
     /// Verify a valid signed lease admits once and refuses replay of the same lease and secret.
     #[test]
     fn valid_lease_admits_once_and_refuses_replay() {

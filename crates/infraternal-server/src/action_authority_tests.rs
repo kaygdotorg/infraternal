@@ -367,6 +367,10 @@ async fn a_key_needs_its_scope_a_live_owner_and_never_starts_a_tap_each_time_act
             action.id
         );
     }
+    let public_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE token_hash='write'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE api_keys SET expires_at=unixepoch()-1 WHERE token_hash='write'")
         .execute(&pool)
         .await
@@ -375,11 +379,19 @@ async fn a_key_needs_its_scope_a_live_owner_and_never_starts_a_tap_each_time_act
         admit(&write, CHANGE).await.err(),
         Some(Refusal::NotPermitted)
     );
-    let dead: bool = sqlx::query_scalar("SELECT dead FROM api_keys WHERE token_hash='write'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(dead, "an expired key stays ended");
+    let ended: (String, String) =
+        sqlx::query_as("SELECT reason,ended_by FROM api_key_ended WHERE id=?")
+            .bind(&public_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ended, ("expired".into(), "system".into()));
+    let verifier_remains: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash='write')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!verifier_remains, "an expired key loses its verifier");
 }
 
 /// Authority that ends during slow work refuses at the next check, and the one entry says denied.
