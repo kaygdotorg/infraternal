@@ -1,0 +1,47 @@
+samples 54127
+  43.7%  crypto (AEAD)
+  15.5%  device/packet logic (user)
+   5.9%  page fault / zeroing
+   5.8%  allocator (user)
+   4.4%  TUN write (syscall, incl. inner stack)
+   4.4%  UDP receive (syscall)
+   4.0%  GSO split / GRO coalesce (user)
+   3.5%  scheduler/switch
+   2.4%  async runtime (user)
+   1.7%  crypto dispatch/ordering (user)
+   1.6%  futex (wake/park)
+   1.5%  unattributed
+   1.4%  munmap/madvise (TLB)
+   1.3%  other syscall
+   1.0%  epoll/poll
+   0.9%  UDP send (syscall, incl. veth)
+   0.6%  softirq/irq (other)
+   0.2%  TUN read (syscall)
+   0.1%  checksum (user)
+   0.1%  memcpy/memmove (user)
+-- by thread name --
+  41.4%  gotatun-crypto-  crypto (AEAD)
+  13.2%  tokio-rt-worker  device/packet logic (user)
+   5.9%  tokio-rt-worker  page fault / zeroing
+   5.7%  tokio-rt-worker  allocator (user)
+   4.4%  tokio-rt-worker  TUN write (syscall, incl. inner stack)
+   4.4%  tokio-rt-worker  UDP receive (syscall)
+   4.0%  tokio-rt-worker  GSO split / GRO coalesce (user)
+   2.3%  tokio-rt-worker  async runtime (user)
+   2.3%  tokio-rt-worker  crypto (AEAD)
+   2.2%  gotatun-crypto-  device/packet logic (user)
+   2.0%  gotatun-crypto-  scheduler/switch
+   1.5%  tokio-rt-worker  scheduler/switch
+   1.4%  tokio-rt-worker  munmap/madvise (TLB)
+   1.3%  tokio-rt-worker  unattributed
+   1.0%  tokio-rt-worker  other syscall
+   0.9%  tokio-rt-worker  crypto dispatch/ordering (user)
+   0.9%  tokio-rt-worker  futex (wake/park)
+   0.9%  tokio-rt-worker  UDP send (syscall, incl. veth)
+   0.8%  tokio-rt-worker  epoll/poll
+   0.8%  gotatun-crypto-  futex (wake/park)
+   0.7%  gotatun-crypto-  crypto dispatch/ordering (user)
+   0.6%  tokio-rt-worker  softirq/irq (other)
+   0.2%  tokio-rt-worker  TUN read (syscall)
+   0.2%  gotatun-crypto-  other syscall
+   0.2%  gotatun-crypto-  allocator (user)
