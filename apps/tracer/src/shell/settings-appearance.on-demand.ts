@@ -34,9 +34,11 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
   fonts.root.prepend(heading("Fonts"));
   const def = SETTING_DEFS["ligatures"]!;
   const ligatures = createSettingRow({
-    id: def.id, title: def.title, explain: def.explain, spec: def.spec, value: look.ligatures(),
+    id: def.id, title: def.title, explain: def.explain, spec: def.spec, value: look.ligatures(), layout: "inline",
     onSave: (value) => { look.setLigatures(value === true); },
   });
+  // Inline, like the font rows: the label on the left, the switch on the right. Its help sits in the card's footer, as in the other settings cards.
+  ligatures.root.classList.add("ui-list-tint");
   const catalog = FONT_IDS.map(fontById).filter((font): font is MonoFont => Boolean(font));
   const selects = ROLES.map(({ id, label, standard }) => {
     const current = id === "terminal" ? store.selected().font : look.shellAppearance()[id];
@@ -71,6 +73,7 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
   };
   const offAppearance = look.onShellAppearance(sync);
   const offLigatures = store.onChange(() => ligatures.set(look.ligatures()));
+  if (ligatures.note) { const footer = document.createElement("div"); footer.className = "ui-row-card-note"; footer.append(ligatures.note); fonts.root.append(footer); }
   pane.append(accent.root, fonts.root);
   return () => {
     off();
