@@ -1259,12 +1259,24 @@ async fn bearer_key_review_binds_actor_and_target_and_revocation_closes_authorit
         let (status, _) = call("writer", "keys.revoke", json!({"id":id,"dry_run":true})).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
-    let old_hash_shaped_id = "A".repeat(43);
+    // A digest-shaped ID belongs only to join keys; for any other account it is unknown.
+    let digest_shaped_id = "A".repeat(43);
     assert_eq!(
         call(
             "writer",
             "keys.revoke",
-            json!({"id":old_hash_shaped_id,"dry_run":true}),
+            json!({"id":digest_shaped_id,"dry_run":true}),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let malformed_id = "A".repeat(42);
+    assert_eq!(
+        call(
+            "writer",
+            "keys.revoke",
+            json!({"id":malformed_id,"dry_run":true}),
         )
         .await
         .0,
