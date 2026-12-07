@@ -118,16 +118,17 @@ test("every section of the old Settings still opens somewhere, and a setting is 
 
 test("⌘K has one row per group and one per setting, and a setting is findable by its technical name", () => {
   const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), () => true);
-  const groups = spots(SETTINGS_MAP).length, settings = spots(SETTINGS_MAP).reduce((n, s) => n + (s.group.settings?.length ?? 0), 0);
+  const groups = spots(SETTINGS_MAP).length, settings = spots(SETTINGS_MAP).reduce((n, s) => n + (s.group.settings?.length ?? 0) + (s.group.embedded?.length ?? 0), 0);
   expect(entries.length).toBe(groups + settings + 1);
   expect(entries.find((e) => e.label === "Invite someone")?.action).toBe("canvas:settings:people.everyone.invite");
   expect(entries.find((e) => e.hint.includes("wireguard"))?.label).toBe("Connection keys");
   expect(entries.find((e) => e.action === "canvas:settings:mesh.keys")?.label).toBe("Mesh › Keys");
 });
 
+// An embedded setting (Ligatures, drawn by the Themes editor) is always there, so it is always offered.
 test("⌘K offers a setting only when something stores it", () => {
   const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), (id) => id === "app-key");
-  expect(entries.filter((e) => e.action.split(".").length === 3).map((e) => e.label)).toEqual(["Keys last", "Invite someone"]);
+  expect(entries.filter((e) => e.action.split(".").length === 3).map((e) => e.label)).toEqual(["Ligatures", "Keys last", "Invite someone"]);
   expect(entries.length).toBe(spots(SETTINGS_MAP).length + 2);
 });
 
