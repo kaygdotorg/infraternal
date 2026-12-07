@@ -8,12 +8,12 @@ use infraternal_plugin_api::{
 /// Plain words on when each operator command is the right one.
 fn when_to_use(id: &str) -> &'static str {
     match id {
-        "remote.host.remove" => "Use this when a machine should no longer belong to your server.",
+        "remote.host.remove" => "Use this when a host should no longer belong to your server.",
         "remote.host.join" => {
-            "Use this on a machine that should become part of an existing server."
+            "Use this on a host that should become part of an existing server."
         }
-        "remote.host.run" => "Use this on an enrolled machine to bring its connection back up.",
-        _ => "Use this on the machine that runs the server, when it should restart.",
+        "remote.host.run" => "Use this on an enrolled host to bring its connection back up.",
+        _ => "Use this on the host that runs the server, when it should restart.",
     }
 }
 

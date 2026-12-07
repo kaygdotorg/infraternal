@@ -169,7 +169,7 @@ impl Drop for Monitor {
 pub(super) fn interrupted() -> io::Error {
     io::Error::new(
         io::ErrorKind::Interrupted,
-        "Machine installation interrupted.",
+        "Host installation interrupted.",
     )
 }
 

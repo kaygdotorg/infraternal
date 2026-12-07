@@ -59,7 +59,7 @@ pub(crate) fn route_json(state: Option<&RouteState>) -> serde_json::Value {
         #[cfg(target_os = "linux")]
         Some(RouteState::Overlaps(other)) => serde_json::json!({
             "state": "not installed",
-            "reason": format!("this machine already routes {other}, which overlaps it"),
+            "reason": format!("this host already routes {other}, which overlaps it"),
         }),
         Some(RouteState::Failed(error)) => {
             serde_json::json!({"state": "failed", "reason": error})
@@ -344,7 +344,7 @@ pub(crate) fn split_by_underlay(
             Some(address) => {
                 left_out.insert(
                     *network,
-                    RouteState::Skipped(holds_endpoint_sentence(address, "this machine")),
+                    RouteState::Skipped(holds_endpoint_sentence(address, "this host")),
                 );
             }
             None => routable.push(*network),
@@ -382,7 +382,7 @@ pub(crate) fn keep_advertised_served(
     if !dropped.is_empty() {
         tracing::warn!(
             networks = dropped.len(),
-            "mesh snapshot asks this machine to route networks it does not advertise; ignored"
+            "mesh snapshot asks this host to route networks it does not advertise; ignored"
         );
     }
 }

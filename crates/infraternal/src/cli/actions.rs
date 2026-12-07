@@ -143,7 +143,7 @@ fn release_plugin() -> PluginDefinition {
 fn cli_plugin() -> PluginDefinition {
     let plugin = PluginDefinition::new(
         "cli",
-        "Run and manage infraternal on this machine.",
+        "Run and manage infraternal on this host.",
         [
             status_action(),
             skill_action(),
@@ -270,7 +270,7 @@ fn mcp_action() -> ActionDefinition {
         "Use this as the command an AI tool starts to manage a signed-in server.",
         [
             "Sign in with the scopes your tools need. Server update status needs `settings:read`.",
-            "Set the AI tool to start infraternal mcp as its MCP server over standard input and output. Add --server when this machine is signed in to more than one.",
+            "Set the AI tool to start infraternal mcp as its MCP server over standard input and output. Add --server when this host is signed in to more than one.",
             "Each tool is one action: the server's updates and the publish node assignment. The server checks the key and records every call.",
             r#"For a read-only example, send one JSON object per line to `infraternal mcp`. Discover tools with `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`."#,
             r#"Read update status with `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"release_update_status","arguments":{}}}`."#,
@@ -319,10 +319,10 @@ fn status_action() -> ActionDefinition {
     );
     let mut action = ActionDefinition::new(
         ["status"],
-        "Show what infraternal runs on this machine.",
+        "Show what infraternal runs on this host.",
         "Use this to see which infraternal services run here and whether any is down. It exits 5 when an installed service is not running.",
         [
-            "Read the service files and data folders on this machine.",
+            "Read the service files and data folders on this host.",
             "Read the components table: each line says whether that part is running.",
         ],
         JsonSchema::empty_object(),
@@ -335,7 +335,7 @@ fn status_action() -> ActionDefinition {
         ),
     )
     .with_cli_handler(CliHandler::Status)
-    .with_example("status", "Show what runs on this machine.");
+    .with_example("status", "Show what runs on this host.");
     action.hosted = Some(infraternal_plugin_api::CORE_API_ACTIONS[0]);
     action
 }
@@ -522,7 +522,7 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
             "Run as the account that will make proxy requests.",
             [
                 "Keep the proof file private. Use the public verifier in a grant request.",
-                "Any process on this machine that can read the proof can use the grant.",
+                "Any process on this host that can read the proof can use the grant.",
                 "The grant does not verify which executable is running.",
             ],
             JsonSchema::object(
@@ -587,7 +587,7 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
         ActionDefinition::new(
             ["secrets", "use"],
             "Make one HTTPS request through the credential proxy.",
-            "Run on the enrolled machine and Unix account named by a live grant.",
+            "Run on the enrolled host and Unix account named by a live grant.",
             ["Use the approved receipt’s proxy fingerprint. Pipe a request body on standard input when needed."],
             JsonSchema::object(
                 use_fields.map(|(name, description)| (name.to_owned(), JsonSchema::string(description))),
@@ -847,7 +847,7 @@ fn up_action() -> ActionDefinition {
             ),
             (
                 "hostname".to_owned(),
-                JsonSchema::string("This machine's name."),
+                JsonSchema::string("This host's name."),
             ),
             (
                 "mode".to_owned(),
@@ -855,11 +855,11 @@ fn up_action() -> ActionDefinition {
             ),
             (
                 "key_fingerprint".to_owned(),
-                JsonSchema::string("The approved machine key fingerprint."),
+                JsonSchema::string("The approved host key fingerprint."),
             ),
             (
                 "machine_key".to_owned(),
-                JsonSchema::string("The short form of the approved machine key."),
+                JsonSchema::string("The short form of the approved host key."),
             ),
             (
                 "user_code".to_owned(),
@@ -901,7 +901,7 @@ fn up_action() -> ActionDefinition {
         "host_firewall_allow".to_owned(),
         JsonSchema::array(
             JsonSchema::string("INTERFACE,SOURCE,tcp|udp,PORT; use * for any."),
-            "Administrator input rules saved for a host policy that drops by default. A joined machine only opens mesh input, so these take effect only if a server policy is added; `up` records the current SSH port automatically.",
+            "Administrator input rules saved for a host policy that drops by default. A joined host only opens mesh input, so these take effect only if a server policy is added; `up` records the current SSH port automatically.",
         ),
     ));
     #[cfg(target_os = "macos")]
@@ -913,12 +913,12 @@ fn up_action() -> ActionDefinition {
     ));
     let action = ActionDefinition::new(
         ["up"],
-        "Add this machine to a server.",
-        "Use this command on a Linux machine or a Mac that should join an existing server.",
+        "Add this host to a server.",
+        "Use this command on a Linux host or a Mac that should join an existing server.",
         [
-            "Approve this machine with a fresh passkey in the browser before the request expires.",
+            "Approve this host with a fresh passkey in the browser before the request expires.",
             "This command installs the system service with one sudo prompt.",
-            "After approval, it enrolls this machine over HTTPS and reports service status.",
+            "After approval, it enrolls this host over HTTPS and reports service status.",
             "On Linux, the system service opens mesh input before networking and blocks nothing else.",
         ],
         JsonSchema::object(inputs, ["server".to_owned()]),
@@ -934,7 +934,7 @@ fn up_action() -> ActionDefinition {
     .with_cli_positionals(["server"])
     .with_example(
         "up https://infra.example.org",
-        "Add this machine to the server.",
+        "Add this host to the server.",
     );
     #[cfg(all(
         target_os = "linux",
@@ -1006,8 +1006,8 @@ fn uninstall_action() -> ActionDefinition {
     );
     ActionDefinition::new(
         ["uninstall"],
-        "Remove infraternal from this machine.",
-        "Review and remove this machine's installed infraternal agent.",
+        "Remove infraternal from this host.",
+        "Review and remove this host's installed infraternal agent.",
         [
             "Review which service, files and network resources will be removed.",
             "Confirm interactively, or pass --yes to confirm in a script.",
@@ -1054,7 +1054,7 @@ fn uninstall_action() -> ActionDefinition {
 fn up_system_action() -> ActionDefinition {
     ActionDefinition::new(
         ["__up-system"],
-        "Run the elevated half of a machine join.",
+        "Run the elevated half of a host join.",
         "Use this internal command only when infraternal starts system enrollment through sudo.",
         ["Keep the server origin public and pass enrollment secrets only through memory or private input."],
         JsonSchema::object(
@@ -1812,7 +1812,7 @@ mod default_build_tests {
         #[cfg(machine_up)]
         assert!(
             registry.find(&["up"]).is_some(),
-            "machine enrollment is built"
+            "host enrollment is built"
         );
         #[cfg(not(machine_up))]
         assert!(

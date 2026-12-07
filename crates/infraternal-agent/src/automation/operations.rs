@@ -96,7 +96,7 @@ fn row(session: &Session, names: &Names) -> Value {
 fn missing(wanted: &str, live: &[Session], names: &Names) -> Reply {
     let mut reply = Reply::error(
         4,
-        format!("No session called \"{wanted}\" on this machine."),
+        format!("No session called \"{wanted}\" on this host."),
         "Run infraternal sessions to see available session names.",
     );
     // Adjacent transpositions and a single edit cover the common misspellings,
@@ -171,7 +171,7 @@ pub(super) async fn run(
             None
         };
         return Ok(Reply::ok(
-            "Saved sessions on this machine.",
+            "Saved sessions on this host.",
             json!({"sessions": rows, "next_after": next_after}),
         ));
     }

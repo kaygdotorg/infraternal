@@ -606,7 +606,7 @@ impl Removal {
         let mut tx = self.pool.begin().await?;
         let (name, _) = Self::forget_record(&mut tx, person, host).await?;
         Ok(
-            json!({"dry_run":true,"host_id":host,"host":name,"label":format!("Forget {name}"),"effect":"Forgetting removes this host from the list and stops cleanup retries. Cleanup already sent to the machine may still finish. The audit record stays. If the infraternal agent is still installed, sign in to the machine and uninstall it the way it was installed. For a manual install, stop and remove its service unit, then delete its agent files and identity key."}),
+            json!({"dry_run":true,"host_id":host,"host":name,"label":format!("Forget {name}"),"effect":"Forgetting removes this host from the list and stops cleanup retries. Cleanup already sent to the host may still finish. The audit record stays. If the infraternal agent is still installed, sign in to the host and uninstall it the way it was installed. For a manual install, stop and remove its service unit, then delete its agent files and identity key."}),
         )
     }
 
@@ -1216,7 +1216,7 @@ fn outcome(
                 )
             }
             _ if installation.is_none() => (
-                "choose Forget if you've already uninstalled infraternal from the machine"
+                "choose Forget if you've already uninstalled infraternal from the host"
                     .to_owned(),
                 None,
             ),

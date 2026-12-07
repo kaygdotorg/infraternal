@@ -260,13 +260,13 @@ pub(crate) async fn execute(state: &Path, uid: u32, pid: u32, verb: &str, bytes:
         let mut live = sessions::discover(state).await?;
         live.retain(|session| same_account(session, uid, &names));
         if !live.iter().any(|s| belongs(pid, uid, s.pid)) {
-            return Ok(Step::Done(Reply::error(3, "Run this command from your saved infraternal session.", "Open a terminal in the app on this machine and account, then run the command there.")));
+            return Ok(Step::Done(Reply::error(3, "Run this command from your saved infraternal session.", "Open a terminal in the app on this host and account, then run the command there.")));
         }
         let machine = input.get("machine").and_then(Value::as_str)
             .or_else(|| input.get("target").and_then(Value::as_str).and_then(|s| s.split_once(':').map(|(m, _)| m)));
         let hostname = nix::unistd::gethostname()?.to_string_lossy().into_owned();
         if machine.is_some_and(|m| m != "local" && m != hostname) {
-            return Ok(Step::Done(Reply::error(3, "Cross-machine session automation is not allowed yet.", "Run on the target machine in your saved session; remote control requires an access rule and approval.")));
+            return Ok(Step::Done(Reply::error(3, "Cross-machine session automation is not allowed yet.", "Run on the target host in your saved session; remote control requires an access rule and approval.")));
         }
         Ok::<_, io::Error>(Step::Ready(live, names))
     }

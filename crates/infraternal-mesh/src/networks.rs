@@ -236,7 +236,7 @@ impl fmt::Display for NetworkRefusal {
             ),
             Self::DefaultRoute(network) => write!(
                 f,
-                "{network} is every address: that would make the machine an exit node, which a subnet route is not"
+                "{network} is every address: that would make the host an exit node, which a subnet route is not"
             ),
             Self::Special(network, kind) => {
                 write!(

@@ -26,7 +26,7 @@ pub fn build(registry: &ActionRegistry) -> Command {
                 .unwrap_or("unknown")
         ))
         .bin_name("infraternal")
-        .about("Run and manage infraternal on this machine.")
+        .about("Run and manage infraternal on this host.")
         .disable_help_subcommand(true)
         .arg(
             Arg::new("json")
@@ -72,7 +72,7 @@ pub fn build_for_terminal(registry: &ActionRegistry) -> Command {
         } else {
             clap::ColorChoice::Never
         })
-        .about("Check this machine's status, join a server or set up a server.")
+        .about("Check this host's status, join a server or set up a server.")
         .mut_arg("json", |arg| arg.help("Print JSON for scripts."))
         .mut_arg("server_override", |arg| {
             arg.help("Choose a server you've signed in to.")
@@ -99,7 +99,7 @@ fn up_help(action: &ActionDefinition) -> String {
         ]
     } else {
         [
-            "Open the link or scan the code, then approve this machine with your passkey.",
+            "Open the link or scan the code, then approve this host with your passkey.",
             "Enter your administrator password to install and start the infraternal agent.",
             "Check the connection with infraternal status.",
         ]
@@ -707,7 +707,7 @@ mod tests {
         let registry = registry().expect("action registry");
         let mut help_command = build(&registry);
         let help = help_command.render_long_help().to_string();
-        assert!(help.contains("Show what infraternal runs on this machine."));
+        assert!(help.contains("Show what infraternal runs on this host."));
         assert!(!help.contains("server install"));
         let status_help = build(&registry)
             .try_get_matches_from(["infraternal", "status", "--help"])

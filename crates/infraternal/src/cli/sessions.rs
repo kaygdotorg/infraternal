@@ -62,7 +62,7 @@ pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -
         };
         Reply { code,
             message: if code == 2 { "The session request is too large." } else { "The local infraternal agent could not accept this request." }.into(),
-            next: "Use a saved session on this account and machine; check that the infraternal agent is running, then list sessions before retrying.".into(),
+            next: "Use a saved session on this account and host; check that the infraternal agent is running, then list sessions before retrying.".into(),
             data: json!({}) }
     });
     if let Some(hint) = typo_hint(

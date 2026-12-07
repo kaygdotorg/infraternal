@@ -66,7 +66,7 @@ fn routes(value: &Value, width: usize) -> Result<Presented, PluginError> {
                     network["network"].as_str().unwrap_or("?"),
                     plural(network["peers"].as_u64().unwrap_or(0), "peer", "peers"),
                     if network["masquerade"] == true {
-                        "uses this machine's address"
+                        "uses this host's address"
                     } else {
                         "keeps source addresses"
                     }
@@ -112,7 +112,7 @@ fn routes(value: &Value, width: usize) -> Result<Presented, PluginError> {
                     network["network"].as_str().unwrap_or("?").to_owned(),
                     network["via"]
                         .as_str()
-                        .unwrap_or("Unknown machine")
+                        .unwrap_or("Unknown host")
                         .to_owned(),
                     state,
                 ]
@@ -176,7 +176,7 @@ pub fn status_with(
     let (tone, message, next) = match state {
         "Off" => (
             Tone::Idle,
-            "Mesh is off on this machine.".to_owned(),
+            "Mesh is off on this host.".to_owned(),
             vec!["infraternal mesh up"],
         ),
         "Waiting" => (
@@ -208,7 +208,7 @@ pub fn status_with(
     }
     if value["ipv6"] == false {
         // The mesh link has IPv6 off (#578): no IPv6 address was installed, so do not list one.
-        rows.push(("IPv6", "Off on this machine. Mesh uses IPv4.".to_owned()));
+        rows.push(("IPv6", "Off on this host. Mesh uses IPv4.".to_owned()));
     } else if let Some(address) = value["addresses"]["ipv6"].as_str() {
         let address: std::net::Ipv6Addr = address.parse().map_err(|_| PluginError::Rejected)?;
         rows.push(("Address", address.to_string()));
@@ -250,13 +250,13 @@ pub fn status_with(
             serde_json::from_value(link.clone()).map_err(|_| PluginError::Rejected)?;
         let kind = match link.kind {
             ServerLinkKind::Disconnected => "not connected",
-            ServerLinkKind::Local => "this machine is the server",
+            ServerLinkKind::Local => "this host is the server",
             ServerLinkKind::Fallback => "over the port used to join",
             ServerLinkKind::Mesh => "over the mesh",
         };
         let reason = match link.reason {
-            ServerLinkReason::Connecting => "connecting to the server this machine joined",
-            ServerLinkReason::Local => "the server runs on this machine",
+            ServerLinkReason::Connecting => "connecting to the server this host joined",
+            ServerLinkReason::Local => "the server runs on this host",
             ServerLinkReason::MeshUnavailable => "the mesh path is not available",
             ServerLinkReason::MeshProven => "the mesh connection answered",
             ServerLinkReason::MeshRefused => "the mesh path was refused, retrying",
@@ -314,11 +314,11 @@ fn render_relays(relay: &Value, rows: &mut Vec<(&str, String)>) {
             "Relay",
             format!(
                 "serving as {} on {port}; {}, {}",
-                serving["name"].as_str().unwrap_or("this machine"),
+                serving["name"].as_str().unwrap_or("this host"),
                 plural(
                     serving["hosts"].as_u64().unwrap_or(0),
-                    "machine connected",
-                    "machines connected"
+                    "host connected",
+                    "hosts connected"
                 ),
                 plural(
                     serving["links"].as_u64().unwrap_or(0),
@@ -546,7 +546,7 @@ fn peers_at(value: &Value, width: usize, now: u64) -> Result<Presented, PluginEr
         .count();
     let peers = plural(count, "peer on the mesh", "peers on the mesh");
     let message = if count == 0 {
-        "No other machines are on the mesh.".to_owned()
+        "No other hosts are on the mesh.".to_owned()
     } else if relayed != 0 && !waiting.is_empty() {
         format!(
             "{peers}, {relayed} relayed, {} without a path yet.",
@@ -563,7 +563,7 @@ fn peers_at(value: &Value, width: usize, now: u64) -> Result<Presented, PluginEr
     // went unanswered, say so instead of asking for more.
     let next = match waiting.first() {
         Some(peer) if !more && peer.unanswered => vec![format!(
-            "{} has not answered anything sent to it. A firewall or NAT between the two machines may block direct UDP; the pair moves to a relay when the server lists one.",
+            "{} has not answered anything sent to it. A firewall or NAT between the two hosts may block direct UDP; the pair moves to a relay when the server lists one.",
             peer.label
         )],
         Some(peer) if !more => vec![format!(

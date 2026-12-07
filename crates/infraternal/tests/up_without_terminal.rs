@@ -66,7 +66,7 @@ fn run_redirected(json: bool) {
     );
     assert!(
         !data.exists(),
-        "json={json}: up prepared a machine key without a terminal"
+        "json={json}: up prepared a host key without a terminal"
     );
     if json {
         let value: serde_json::Value =

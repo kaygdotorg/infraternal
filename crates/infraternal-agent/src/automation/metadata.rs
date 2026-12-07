@@ -8,7 +8,7 @@ pub(super) fn actions() -> Vec<ActionDefinition> {
     [
         (
             "",
-            "List saved sessions on this machine.",
+            "List saved sessions on this host.",
             vec!["machine"],
             vec![],
             "sessions local --json",
@@ -16,7 +16,7 @@ pub(super) fn actions() -> Vec<ActionDefinition> {
         ),
         (
             "new",
-            "Create a saved session on this machine.",
+            "Create a saved session on this host.",
             vec!["machine", "command"],
             vec!["machine", "name"],
             "sessions new local --name scratch --json -- cat",
@@ -53,7 +53,7 @@ pub(super) fn actions() -> Vec<ActionDefinition> {
             let schema = match *field {
                 "command" => JsonSchema::array(JsonSchema::string("Literal program argument."), "Program and literal arguments after --."),
                 "last" => JsonSchema::integer("Maximum trailing lines to read, from 1 to 10000."),
-                "machine" => JsonSchema::string("This machine's hostname, or local."),
+                "machine" => JsonSchema::string("This host's hostname, or local."),
                 "name" => JsonSchema::string("Unique session name, up to 64 letters, digits, dots, dashes or underscores."),
                 "target" => JsonSchema::string("Saved session as <machine>:<session>."),
                 _ => JsonSchema::string("Exact text to send, with no added Enter."),
@@ -65,9 +65,9 @@ pub(super) fn actions() -> Vec<ActionDefinition> {
         }
         let path = if verb.is_empty() { vec!["sessions"] } else { vec!["sessions", verb] };
         ActionDefinition::new(path, description,
-            "Automate your own sessions from a saved shell on this machine.",
+            "Automate your own sessions from a saved shell on this host.",
             ["Run from a saved infraternal session on this account.",
-             "Use local for this machine; cross-machine access requires an access rule and approval.",
+             "Use local for this host; cross-machine access requires an access rule and approval.",
              "Use --json for the stable result; use the app for interactive terminal access."],
             JsonSchema::object(fields, required.into_iter().map(str::to_owned)),
             JsonSchema::command_result_with(output_schema(verb)),
@@ -93,7 +93,7 @@ fn output_schema(verb: &str) -> JsonSchema {
                 ),
                 (
                     "machine".to_owned(),
-                    JsonSchema::string("The local machine."),
+                    JsonSchema::string("The local host."),
                 ),
             ],
             ["id".to_owned(), "name".to_owned(), "machine".to_owned()],

@@ -804,7 +804,7 @@ fn with_public_reachability_warning(
     let mut value: serde_json::Value =
         serde_json::from_slice(reply).map_err(|_| infraternal_plugin_api::PluginError::Rejected)?;
     let warning = format!(
-        "Public routes listen on ports {} and {} on every address of this machine. The Mesh firewall does not filter these ports; only this machine's firewall or your router limits who can reach them, and either may still block them.",
+        "Public routes listen on ports {} and {} on every address of this host. The Mesh firewall does not filter these ports; only this host's firewall or your router limits who can reach them, and either may still block them.",
         ports.http, ports.https
     );
     let message = value["message"].as_str().unwrap_or_default().to_owned();
@@ -1546,7 +1546,7 @@ mod tests {
         let warning = value["warning"].as_str().expect("reachability warning");
         let pair = infraternal_mesh::proxy_ports::MIXED_LISTENER_PAIRS[0];
         assert!(warning.contains(&pair.https.to_string()), "{warning}");
-        assert!(warning.contains("only this machine's firewall or your router"));
+        assert!(warning.contains("only this host's firewall or your router"));
         assert!(warning.contains("Mesh firewall does not filter"));
         assert_eq!(
             value["services"][0]["url"],

@@ -146,9 +146,9 @@ pub enum RuleFacts<'a> {
 pub fn explain_rule(rule: RuleFacts<'_>) -> Vec<Point> {
     if let RuleFacts::NetworkStarter { open } = rule {
         let text = if open {
-            "The starter rule lets each person’s machines reach their other machines on every port."
+            "The starter rule lets each person’s hosts reach their other hosts on every port."
         } else {
-            "The starter grants no access between a person’s own machines."
+            "The starter grants no access between a person’s own hosts."
         };
         return vec![
             point(PointKind::Rule, text.to_owned(), []),
@@ -211,13 +211,13 @@ pub fn explain_rule(rule: RuleFacts<'_>) -> Vec<Point> {
             if let Scope::Tag { tag, count: 0 } = to {
                 points.push(point(
                     PointKind::Limit,
-                    format!("No machines currently have the {} tag.", tag.name),
+                    format!("No hosts currently have the {} tag.", tag.name),
                     [to],
                 ));
                 points.push(point(
                     PointKind::Rule,
                     format!(
-                        "Machines added to {} will match this rule on {ports}.",
+                        "Hosts added to {} will match this rule on {ports}.",
                         tag.name
                     ),
                     [from, to],
@@ -226,13 +226,13 @@ pub fn explain_rule(rule: RuleFacts<'_>) -> Vec<Point> {
             } else if let Scope::Tag { tag, count: 0 } = from {
                 points.push(point(
                     PointKind::Limit,
-                    format!("No machines currently have the {} tag.", tag.name),
+                    format!("No hosts currently have the {} tag.", tag.name),
                     [from],
                 ));
                 points.push(point(
                     PointKind::Rule,
                     format!(
-                        "A machine tagged {} will match this rule for {target} on {ports}.",
+                        "A host tagged {} will match this rule for {target} on {ports}.",
                         tag.name
                     ),
                     [from, to],
@@ -259,7 +259,7 @@ pub fn explain_rule(rule: RuleFacts<'_>) -> Vec<Point> {
                 let receiver = if matches!(from, Scope::Entity(_)) {
                     who.as_str()
                 } else {
-                    "the machine that connected"
+                    "the host that connected"
                 };
                 points.push(point(
                     PointKind::Check,
@@ -282,7 +282,7 @@ pub fn explain_rule(rule: RuleFacts<'_>) -> Vec<Point> {
                     format!("{who} can log in to {target} under their own login name.")
                 }
                 Account::Any => {
-                    format!("{who} can log in to {target} as any account the machine offers.")
+                    format!("{who} can log in to {target} as any account the host offers.")
                 }
                 Account::Named(account) => {
                     format!("{who} can open a shell, files and apps on {target} as {account}.")
@@ -290,7 +290,7 @@ pub fn explain_rule(rule: RuleFacts<'_>) -> Vec<Point> {
             };
             points.push(point(PointKind::Rule, sentence, [from, to]));
             if matches!(account, Account::OwnUsername) {
-                points.push(point(PointKind::Limit, "Only regular login accounts match, on machines the person added or machines set to match names.".to_owned(), [to]));
+                points.push(point(PointKind::Limit, "Only regular login accounts match, on hosts the person added or hosts set to match names.".to_owned(), [to]));
             }
             points.push(point(
                 PointKind::Check,
@@ -365,7 +365,7 @@ fn membership(points: &mut Vec<Point>, scope: Scope<'_>) {
     if let Scope::Tag { tag, .. } = scope {
         points.push(point(
             PointKind::Membership,
-            format!("Machines added to {} will match too.", tag.name),
+            format!("Hosts added to {} will match too.", tag.name),
             [scope],
         ));
     }
