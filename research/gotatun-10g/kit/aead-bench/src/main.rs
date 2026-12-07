@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: AGPL-3.0-only
 //! Per-core AEAD cost at WireGuard packet sizes (J1970, #787, #260).
 //!
 //! The question this answers: how many cores does the packet crypto alone need to carry
@@ -40,6 +39,7 @@ fn nonce_bytes(counter: u64) -> [u8; 12] {
     n
 }
 
+/// ring's AEAD (ChaCha20-Poly1305 or AES-256-GCM), the product's backend today.
 struct Ring(ring::aead::LessSafeKey);
 impl Aead for Ring {
     fn seal(&self, c: u64, buf: &mut [u8], len: usize) {
@@ -65,6 +65,7 @@ impl Aead for Ring {
     }
 }
 
+/// AWS-LC's AEAD, the native backend D457 moves the product to.
 struct AwsLc(aws_lc_rs::aead::LessSafeKey);
 impl Aead for AwsLc {
     fn seal(&self, c: u64, buf: &mut [u8], len: usize) {
@@ -90,6 +91,7 @@ impl Aead for AwsLc {
     }
 }
 
+/// The pure-Rust ChaCha20-Poly1305 the browser peer uses, where no C backend builds (D457).
 struct RustCrypto(chacha20poly1305::ChaCha20Poly1305);
 impl Aead for RustCrypto {
     fn seal(&self, c: u64, buf: &mut [u8], len: usize) {
@@ -132,6 +134,8 @@ fn make(backend: &str) -> Box<dyn Aead> {
     }
 }
 
+/// Parses the arguments, runs one sealing or opening loop per thread for the given time, and
+/// prints the summed packet rate and plaintext Gbit/s as one line.
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let [_, backend, op, size, threads, secs] = &a[..] else {
