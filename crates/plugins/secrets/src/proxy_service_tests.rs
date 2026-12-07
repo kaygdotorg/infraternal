@@ -1791,3 +1791,90 @@ async fn audit_open_time_fixture() {
         drop(audit);
     }
 }
+
+/// A kept log is never replaced, also when the same name is already taken (J1965 nit 1).
+#[cfg(target_os = "linux")]
+#[test]
+fn set_aside_never_overwrites_an_earlier_kept_log() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit.jsonl");
+    let first = directory.path().join("audit.jsonl.damaged-S");
+    let second = directory.path().join("audit.jsonl.damaged-S-1");
+    std::fs::write(&first, b"first kept").unwrap();
+    std::fs::write(&second, b"second kept").unwrap();
+    std::fs::write(&path, b"damaged now").unwrap();
+    let name = Audit::set_aside_at(&path, "S").unwrap();
+    assert_eq!(name, "audit.jsonl.damaged-S-2");
+    assert_eq!(std::fs::read(&first).unwrap(), b"first kept");
+    assert_eq!(std::fs::read(&second).unwrap(), b"second kept");
+    assert_eq!(
+        std::fs::read(directory.path().join(&name)).unwrap(),
+        b"damaged now"
+    );
+    assert!(!path.exists());
+}
+
+/// A kept log that no row names, for example after a power loss before the first row of the
+/// new log was durable, is named by a new row at open. Empty claimed names are skipped, and
+/// a second open adds nothing (J1965 nit 2).
+#[cfg(target_os = "linux")]
+#[test]
+fn open_reports_a_kept_log_that_no_row_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit.jsonl");
+    {
+        let audit = Audit::open(path.clone()).unwrap();
+        audit.record(&crash_row(1, UseResult::Started)).unwrap();
+    }
+    std::fs::write(
+        directory
+            .path()
+            .join("audit.jsonl.damaged-20260101T000000Z"),
+        b"kept",
+    )
+    .unwrap();
+    std::fs::write(
+        directory
+            .path()
+            .join("audit.jsonl.damaged-20260101T000001Z"),
+        b"",
+    )
+    .unwrap();
+    let audit = Audit::open(path.clone()).unwrap();
+    let rows = audit.recent().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].result, UseResult::LogSetAside);
+    assert_eq!(rows[1].key_name, "audit.jsonl.damaged-20260101T000000Z");
+    drop(audit);
+    assert_eq!(Audit::open(path).unwrap().recent().unwrap().len(), 2);
+}
+
+/// A running proxy stops writing when the CLI sets its log aside, instead of filling the
+/// kept file with rows nobody lists (J1965 nit 4).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_running_proxy_notices_that_its_log_was_set_aside() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit.jsonl");
+    let running = Audit::open(path.clone()).unwrap();
+    running.record(&crash_row(1, UseResult::Started)).unwrap();
+    let kept = Audit::set_aside_at(&path, "T").unwrap();
+    let before = std::fs::read(directory.path().join(&kept)).unwrap();
+    let error = running
+        .record(&crash_row(2, UseResult::Started))
+        .unwrap_err();
+    assert!(error.to_string().contains("replaced"));
+    assert_eq!(std::fs::read(directory.path().join(&kept)).unwrap(), before);
+}
+
+/// A row above the size limit is refused, which keeps the unsynced-bytes bound true.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_oversized_audit_row_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("audit.jsonl");
+    let audit = Audit::open(path.clone()).unwrap();
+    let error = audit.record(&long_row(1, MAX_AUDIT_ROW_BYTES)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(audit.recent().unwrap().is_empty());
+}

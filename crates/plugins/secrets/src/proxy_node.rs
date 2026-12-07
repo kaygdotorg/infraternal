@@ -54,6 +54,16 @@ use zeroize::Zeroizing;
 pub const PORT: u16 = 7445;
 /// Maximum number of open HTTP connections, including requests still reading.
 const CONNECTION_LIMIT: usize = 32;
+
+// The audit writer's recovery looks back over at most one growth step of unsynced rows.
+// Every open connection can leave `AUDIT_ROWS_PER_USE` rows of at most `MAX_AUDIT_ROW_BYTES`.
+// Raising `CONNECTION_LIMIT` past this bound breaks the build instead of recovery.
+const _: () = assert!(
+    CONNECTION_LIMIT
+        * crate::proxy_service::AUDIT_ROWS_PER_USE
+        * crate::proxy_service::MAX_AUDIT_ROW_BYTES
+        <= crate::proxy_service::AUDIT_UNSYNCED_LIMIT
+);
 /// Total time for one inbound connection, including request and upstream delivery.
 const CONNECTION_TTL: Duration = Duration::from_secs(25);
 /// A account can submit a small request body to an approved HTTPS service.
