@@ -346,7 +346,7 @@ export class Wizard {
   /** Quiet pointer to Way 2 (CLI or app on the machine) and Way 3 (web install wizard), with no copyable command. */
   private otherWaysLine(): string {
     const href = escapeHtml(webInstallWizardUrl(location.origin));
-    return `<p class="ah-other-ways" data-ah-other-ways>Other ways: run the app or CLI on that machine, or use the <a class="ah-link" href="${href}" target="_blank" rel="noopener noreferrer" data-ah-web-wizard>web install wizard</a>.</p>`;
+    return `<p class="ah-other-ways" data-ah-other-ways>Other ways: run the app or CLI on that host, or use the <a class="ah-link" href="${href}" target="_blank" rel="noopener noreferrer" data-ah-web-wizard>web install wizard</a>.</p>`;
   }
 
   /** Offer SSH discovery and a quiet pointer to other ways from the first card. */
@@ -891,7 +891,7 @@ export class Wizard {
   /** Explain the fixed reason the host stopped without repeating the card's summary. */
   private detailsOf(job: Job): string {
     const failure = job.view.failure;
-    if (failure?.join_locally === "macos") return `Step: checking the system. ${job.entry.label} runs macOS; adding over SSH works for Linux machines.`;
+    if (failure?.join_locally === "macos") return `Step: checking the system. ${job.entry.label} runs macOS; adding over SSH works for Linux hosts.`;
     const lines = [...(job.view.leftovers?.findings ?? []), failure?.failed_step ? `Step: ${FAILED_STEP_LABELS[failure.failed_step]}.` : "", ...failureDiagnostics(failure, guideFor(job.entry.label, failure))].filter(Boolean);
     return lines.join("\n");
   }

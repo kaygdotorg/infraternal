@@ -35,7 +35,7 @@ test("an image written as figure:name becomes a lazy picture that picks its size
 });
 
 test("+clip adds the address of the clip for the script, with the poster being the still", () => {
-  const doc = render('![Adding a machine, step by step.](figure:add-machine+clip "Adding a machine takes a minute.")');
+  const doc = render('![Adding a host, step by step.](figure:add-machine+clip "Adding a host takes a minute.")');
   expect(doc.html).toContain('data-clip="/docs/figures/add-machine.{size}.{scheme}.webm"');
   expect(doc.html).not.toContain("<video");
   expect(doc.figureFiles).toContain("add-machine.phone.ink.webm");

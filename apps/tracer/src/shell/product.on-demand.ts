@@ -263,7 +263,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       ...(icon ? { icon } : {}),
       open: (where: import("./registry").WindowPlacement) => mounted.open(target, where),
     })),
-    { group: "Machines", title: "Add hosts", label: "Add hosts", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
+    { group: "Hosts", title: "Add hosts", label: "Add hosts", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
     ...(mounted.phone() ? [] : mounted.commands().map(({ label, icon, run }) => ({ group: "Window", title: label, label, hint: "this window", glyph: "", icon, open: run }))),
     ...(quick?.available() ? [
       { group: "Window", title: "Toggle quick terminal", label: "Toggle quick terminal", hint: bindingLabel("toggle-follow-terminal"), glyph: "", icon: ICON.terminal, before: takeAnchor, open: () => quick?.toggle(picked, giveAnchor()) },

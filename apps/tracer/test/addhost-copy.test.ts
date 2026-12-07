@@ -32,7 +32,7 @@ test("a setup already running says to wait", () => {
   expect(guide).toMatchObject({ title: "Setup is already running on this host", fix: "retry", tone: "info" });
 });
 
-test("a held setup lock identifies its machine, attempt, process and age", () => {
+test("a held setup lock identifies its host, attempt, process and age", () => {
   const failure = {
     kind: "setup_running",
     message: "Setup is already running on this host.",
@@ -74,7 +74,7 @@ test("a stuck-install replacement says its open terminal sessions carry over (#3
   expect(guide(3).next).toBe("3 open terminal sessions will carry over.");
 });
 
-test("a machine enrolled with another server asks to join as a new host (D335)", () => {
+test("a host enrolled with another server asks to join as a new host (D335)", () => {
   const failure = {
     kind: "stale_previous_attempt",
     message: "x",
@@ -83,12 +83,12 @@ test("a machine enrolled with another server asks to join as a new host (D335)",
   } as unknown as FailureDetail;
   expect(guideFor("code", failure)).toMatchObject({
     title: "code is enrolled with another server",
-    happened: "It belongs to monitor01.example. Join it to this server as a new host with a new key. Its old infraternal agent is stopped, and deleted with its key once the machine has joined.",
+    happened: "It belongs to monitor01.example. Join it to this server as a new host with a new key. Its old infraternal agent is stopped, and deleted with its key once the host has joined.",
     next: "2 open terminal sessions will end.",
     fix: "replace-stuck-install",
   });
   const unnamed = { ...failure, setup_lock: { ...failure.setup_lock!, enrolled_with: "" } } as FailureDetail;
-  expect(guideFor("code", unnamed).happened).toBe("Join it to this server as a new host with a new key. Its old infraternal agent is stopped, and deleted with its key once the machine has joined.");
+  expect(guideFor("code", unnamed).happened).toBe("Join it to this server as a new host with a new key. Its old infraternal agent is stopped, and deleted with its key once the host has joined.");
 });
 
 test("another server's install running with open terminals is refused by name, with no action (D337)", () => {
@@ -155,7 +155,7 @@ test("an install this server didn't make is named once, with no chore and no pat
   const failure = {
     kind: "unrecognized_install",
     failed_step: "connect",
-    message: "This machine already has an infraternal agent from an earlier setup, so nothing was changed. If an infraternal server still lists it, remove it there to uninstall it, then add it here again.",
+    message: "This host already has an infraternal agent from an earlier setup, so nothing was changed. If an infraternal server still lists it, remove it there to uninstall it, then add it here again.",
     log_tail: ["Setup location: /var/lib/infraternal"],
   } as const;
   const detail = { ...failure, log_tail: [...failure.log_tail] };
@@ -212,7 +212,7 @@ test("each staging refusal has its own title and no retry", () => {
 // D359: a root-mode add may take a finished install of another server over. The page offers Take over only when
 // the server sent the offer (its old install's id); without it the page stays a plain "try again".
 test("an install of another server offers Take over only with the server's offer", () => {
-  const base = { kind: "unrecognized_install", failed_step: "connect", message: "This machine already has an infraternal agent from an earlier setup that isn't one of this server's hosts. Take it over to set it up here.", log_tail: ["Setup location: /var/lib/infraternal"] } as const;
+  const base = { kind: "unrecognized_install", failed_step: "connect", message: "This host already has an infraternal agent from an earlier setup that isn't one of this server's hosts. Take it over to set it up here.", log_tail: ["Setup location: /var/lib/infraternal"] } as const;
   const offered = guideFor("minipc01", { ...base, log_tail: [...base.log_tail], takeover: { install: "c10909d16e8147a3b0f2e5d4c3b2a190", live: true } });
   expect(offered.fix).toBe("take-over");
   expect(offered.tone).toBe("info");

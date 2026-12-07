@@ -223,7 +223,7 @@ test("viewing never sends controller-only resize before acquisition", async () =
   } finally { f.stream.dispose(); }
 });
 
-test("resizing the card follows on the machine but never shows control (D208 A2, A3)", async () => {
+test("resizing the card follows on the host but never shows control (D208 A2, A3)", async () => {
   const seen: ControlState["kind"][] = [];
   const f = await fixture(false, (control) => seen.push(control.kind));
   try {
@@ -272,7 +272,7 @@ test("a refused size-only lease never delays the person's own control", async ()
   } finally { f.stream.dispose(); }
 });
 
-test("a drag's looking sizes do not hide its final size: the settle is compared with what the machine was told", async () => {
+test("a drag's looking sizes do not hide its final size: the settle is compared with what the host was told", async () => {
   const f = await fixture();
   try {
     // The box passes through sizes while the person drags (the observer only looks) ...
@@ -303,7 +303,7 @@ test("a size-only lease that lands after the window was let go of is withdrawn, 
   } finally { f.stream.dispose(); }
 });
 
-test("a size the box took while the start waited for the connection counts as told to the machine", async () => {
+test("a size the box took while the start waited for the connection counts as told to the host", async () => {
   const frames: string[] = [];
   const connection: StreamOptions["connection"] = {
     isWelcomed: true, onWelcome: () => () => undefined,
@@ -329,7 +329,7 @@ test("a size the box took while the start waited for the connection counts as to
   } finally { stream.dispose(); }
 });
 
-test("following the machine's own shape sends no size at all (looking never moves it)", async () => {
+test("following the host's own shape sends no size at all (looking never moves it)", async () => {
   const f = await fixture();
   try {
     f.stream.resize({ width: 1000, height: 600, density: 1 }, false);
@@ -339,7 +339,7 @@ test("following the machine's own shape sends no size at all (looking never move
   } finally { f.stream.dispose(); }
 });
 
-test("a resize queued during control confirmation reaches the machine before pending input", async () => {
+test("a resize queued during control confirmation reaches the host before pending input", async () => {
   let binding: BindingProbe | undefined;
   let resize: (() => void) | undefined;
   const f = await fixture(true, (control) => {
@@ -533,7 +533,7 @@ test("control given back by the person is not taken again on reconnect", async (
   } finally { f.stream.dispose(); }
 });
 
-test("the machine's window shape is read from its capture rectangle", () => {
+test("the host's window shape is read from its capture rectangle", () => {
   expect(parseStatus({ capture_rect: { x: 41, y: 46, width: 2502, height: 1378 } }).shape).toBeCloseTo(2502 / 1378, 6);
   expect(parseStatus({ capture_rect: { width: 0, height: 10 } }).shape).toBeUndefined();
   expect(parseStatus({ capture_rect: { width: "wide", height: 10 } }).shape).toBeUndefined();
@@ -555,7 +555,7 @@ test("a live picture learns the remote window's shape without control, and again
   } finally { f.stream.dispose(); }
 });
 
-test("the machine's pointer shape reaches the window once per change and is reset when control is given back", async () => {
+test("the host's pointer shape reaches the window once per change and is reset when control is given back", async () => {
   const f = await fixture();
   try {
     await f.stream.takeControl();

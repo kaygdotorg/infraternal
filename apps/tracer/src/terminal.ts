@@ -1611,7 +1611,7 @@ export class TerminalClient {
     // (a terminal whose access cannot be confirmed), shown as it is.
     this.setStatus(
       reason === ACCESS_ENDED_REASON || reason === ""
-        ? "Access ended, sign in again. The session keeps running on its machine."
+        ? "Access ended, sign in again. The session keeps running on its host."
         : reason,
     );
   }

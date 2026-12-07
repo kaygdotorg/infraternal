@@ -99,7 +99,7 @@ test("the owner's map: rows, windows and their order", () => {
     "You: Profile, Passkeys, Admin Window, Recovery, Apps, Devices",
     "People: Everyone",
     // Screen sharing: the server switch for Mac app windows (#146, D349).
-    "Machines: New Machines, Updates, Screen Sharing",
+    "Machines: New Hosts, Updates, Screen Sharing",
     "Mesh: Keys, Names, Access, Networks, Connections",
     "Sharing: Published Services, Certificates",
     "About: Version, Licences",

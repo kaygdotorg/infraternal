@@ -201,7 +201,7 @@ test("a setting has one heading named like its Settings title, and its default a
     try { return await buildDocs(resolve(out, "docs")); } finally { await rm(out, { recursive: true, force: true }); }
   })();
   const headings = index.flatMap((entry) => entry.headings.map((heading) => ({ page: entry.slug, ...heading })));
-  for (const title of ["Offer to switch", "Keys last", "Browser session length", "Add link lasts", "Join code lasts", "Connection keys", "Machine identity", "Renewal grace period"]) {
+  for (const title of ["Offer to switch", "Keys last", "Browser session length", "Add link lasts", "Join code lasts", "Connection keys", "Host identity", "Renewal grace period"]) {
     const found = headings.filter((heading) => heading.text === title);
     expect(found.length, `${title}: exactly one heading`).toBe(1);
     expect(found[0]!.facts, `${title}: quick facts with the default`).toMatch(/\bdefault\b/i);
@@ -211,9 +211,9 @@ test("a setting has one heading named like its Settings title, and its default a
 test("nested folders make section/page addresses; the section lists its pages and the front page lists the sections", async () => {
   const f = await fixture({
     "index.md": page("Welcome", "Start here.", "## Where to go\n\ntext\n"),
-    "10-mesh/index.md": page("Mesh", "How machines reach each other.", "## What it is\n\ntext\n"),
-    "10-mesh/20-names.md": page("Names", "What machines are called.", "## Suffix\n\ntext\n\n## Clashes\n\ntext\n"),
-    "10-mesh/10-keys.md": page("Mesh keys", "Keys between machines.", "## Rotation\n\ntext\n\n## Overlap\n\ntext\n"),
+    "10-mesh/index.md": page("Mesh", "How hosts reach each other.", "## What it is\n\ntext\n"),
+    "10-mesh/20-names.md": page("Names", "What hosts are called.", "## Suffix\n\ntext\n\n## Clashes\n\ntext\n"),
+    "10-mesh/10-keys.md": page("Mesh keys", "Keys between hosts.", "## Rotation\n\ntext\n\n## Overlap\n\ntext\n"),
     "20-solo.md": page("Solo", "A page outside any section.", "## One\n\ntext\n\n## Two\n\ntext\n"),
   });
   try {

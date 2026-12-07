@@ -94,7 +94,7 @@ function mountStarter(context: ViewContext, mesh: MeshSource, actions: AccessAct
       }
       const nodes = new Map([...mesh.data().nodes.values()].map((node) => [node.id, node.name]));
       const networks = new Map((mesh.data().networks ?? []).map((route) => [route.routeId, route.cidr]));
-      const machine = (id: number): string => nodes.get(id) ?? `Machine ${id}`;
+      const machine = (id: number): string => nodes.get(id) ?? `Host ${id}`;
       const points = page.pairs.map((pair) => ({ text: `${machine(pair.from)} ${afterLabel(pair.after)} to ${pair.to.kind === "machine"
         ? machine(pair.to.id) : networks.get(pair.to.id) ?? `network ${pair.to.id}`}.` }));
       points.push(...page.loses_ssh_to_server.map((id) => ({ text: `${machine(id)} loses SSH access to the server.` })));
@@ -113,11 +113,11 @@ function mountStarter(context: ViewContext, mesh: MeshSource, actions: AccessAct
         }
       };
       review = createImpactReview({
-        sections: [{ title: current ? "Who loses access" : "Who gains access", points: points.length ? points : [{ text: "No affected machines on this page." }] },
+        sections: [{ title: current ? "Who loses access" : "Who gains access", points: points.length ? points : [{ text: "No affected hosts on this page." }] },
           { title: "Live connections", points: [{ text: "The server cannot report live connection counts for the starter rule." }] }],
         actions: [
           { label: "Keep starter rule", tone: "secondary", run: () => open() },
-          page.next_cursor ? { label: "Review more machines", tone: "primary", run: () => { void preview(current, version, page.next_cursor!, page.continuation); } }
+          page.next_cursor ? { label: "Review more hosts", tone: "primary", run: () => { void preview(current, version, page.next_cursor!, page.continuation); } }
             : { label: "Replace starter rule", tone: current ? "danger" : "primary", run: () => { void commit(); } },
         ],
       });

@@ -9,7 +9,7 @@ import { setUpdatesSource, type UpdatesSource } from "../updates/source";
 import { spotBySection } from "./model";
 import { createProductRows } from "./product-source";
 
-test("Settings › Machines › Updates appears with the live update source and goes with it", () => {
+test("Settings › Hosts › Updates appears with the live update source and goes with it", () => {
   const owner = createProductRows(() => true);
   const member = createProductRows(() => false);
   const shown = (rows: typeof owner): boolean => spotBySection(rows.map(), "machines-updates") !== undefined;
