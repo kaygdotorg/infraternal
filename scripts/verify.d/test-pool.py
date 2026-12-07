@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Run the workspace test binaries side by side instead of one after another (D481, #789).
+
+Why this exists
+---------------
+`cargo test --workspace` builds every test binary, then runs them strictly one
+at a time. Most of our binaries spend their time waiting (real servers, PTYs,
+timers), so on dev-02 the gate's `test` row spent 19 of its 23 minutes running
+binaries in series while the cores sat idle (#789, j1935e log: 214 binaries,
+the longest 105 s).
+
+How it stays the same test run
+------------------------------
+Cargo, not this script, decides what runs and how. The `test` row asks Cargo
+to run the whole workspace as usual, but points Cargo's test runner setting
+(`CARGO_TARGET_<host>_RUNNER`) at `record`. Cargo then starts `record` once per
+test binary, with exactly the command line, working directory and environment
+it would give the binary itself (its package variables, build-script
+variables, `OUT_DIR`, library path and `[env]` table). `record` writes those
+down and exits 0 without running anything. `run` then starts every recorded
+binary as a separate process group, a few at a time, and fails when any of them
+fails. So the binaries, their features (one unified workspace build), their
+environment and their arguments are Cargo's own; only the order and the
+overlap differ. Only binaries inside the Cargo target directory are recorded.
+Doc tests are compiled by rustdoc into its own temporary folder (and, since Rust
+1.89, also started through the runner); `record` runs those at once, so doc
+tests still run inside the recording pass, as before.
+
+Usage (see `rust_test_workspace` in rust.sh):
+
+    VERIFY_TEST_RECORD_DIR=<private dir> CARGO_TARGET_<HOST>_RUNNER=<this> record \
+        (set by Cargo; never called by hand)
+    test-pool.py run <record dir>       # VERIFY_TEST_JOBS sets the overlap
+
+Invariants:
+- A recorded environment never carries the recording runner or the record
+  directory. A test that starts Cargo itself must get a real run, not a
+  recording, so the caller's own runner (if any) is restored instead.
+- Output of one binary is printed in one piece when it ends, with a header that
+  names it, so logs do not interleave. `test ... FAILED` lines and libtest's
+  "has been running for over 60 seconds" lines pass through unchanged; the
+  row's failure list and hang report read those.
+- On SIGTERM (the row's hang bound) every running binary's process group is
+  stopped and its partial output is printed, so the hang report can still name
+  the tests that never finished.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+# The variables that wire the recording; they never reach a recorded binary.
+RECORD_DIR_VARIABLE = "VERIFY_TEST_RECORD_DIR"
+RUNNER_VARIABLE_VARIABLE = "VERIFY_TEST_RUNNER_VARIABLE"
+PRIOR_RUNNER_VARIABLE = "VERIFY_TEST_PRIOR_RUNNER"
+# Cargo's exit code for failing tests; the row keeps the same meaning.
+TEST_FAILURE_EXIT = 101
+
+
+def record(arguments: list[str]) -> int:
+    """Write down one binary's command, cwd and environment as Cargo gives them; run nothing."""
+    directory = Path(os.environ[RECORD_DIR_VARIABLE])
+    environment = dict(os.environ)
+    runner_variable = environment.pop(RUNNER_VARIABLE_VARIABLE, "")
+    prior_runner = environment.pop(PRIOR_RUNNER_VARIABLE, "")
+    environment.pop(RECORD_DIR_VARIABLE, None)
+    command = list(arguments)
+    if runner_variable:
+        environment.pop(runner_variable, None)
+        if prior_runner:
+            # A caller's own runner still wraps the binary, and nested Cargo calls see it again.
+            environment[runner_variable] = prior_runner
+            command = prior_runner.split() + command
+    target = environment.get("CARGO_TARGET_DIR", "")
+    binary = os.path.realpath(arguments[0])
+    if not target or not binary.startswith(os.path.realpath(target) + os.sep):
+        # Not one of the workspace's test binaries: since Rust 1.89 rustdoc also starts
+        # doc-test programs through Cargo's runner, from its own temporary folder that it
+        # deletes afterwards. Those run here and now, exactly as without the recording.
+        os.execvpe(command[0], command, environment)
+    entry = {"seq": time.monotonic_ns(), "cwd": os.getcwd(), "argv": command, "binary": arguments[0],
+             "env": environment}
+    # A unique name per binary; the sequence number keeps Cargo's order for `run`.
+    descriptor, path = tempfile.mkstemp(prefix=f"{entry['seq']:020d}-", suffix=".json", dir=directory)
+    with os.fdopen(descriptor, "w") as handle:
+        json.dump(entry, handle)
+    return 0
+
+
+def default_jobs() -> int:
+    """Half the cores, at least 2 and at most 8: the binaries mostly wait, but share a busy host."""
+    return max(2, min(8, (os.cpu_count() or 4) // 2))
+
+
+class Pool:
+    """Starts recorded binaries a few at a time and prints each one's output when it ends."""
+
+    def __init__(self, entries: list[dict], jobs: int, scratch: Path) -> None:
+        self.entries = entries
+        self.jobs = jobs
+        self.scratch = scratch
+        self.running: dict[int, tuple[subprocess.Popen, Path, float, dict]] = {}
+        self.durations: list[tuple[float, str, int]] = []
+        self.failed: list[str] = []
+        self.lock = threading.Lock()
+        self.stopping = False
+
+    def start(self, index: int, entry: dict) -> None:
+        """Launch one binary in its own process group with its output going to a private file."""
+        output = self.scratch / f"{index:04d}.out"
+        handle = open(output, "wb")
+        try:
+            process = subprocess.Popen(
+                entry["argv"], cwd=entry["cwd"], env=entry["env"], stdin=subprocess.DEVNULL,
+                stdout=handle, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        except OSError as error:
+            handle.write(f"test pool: could not start {entry['argv'][0]}: {error}\n".encode())
+            handle.close()
+            self.finish(entry, output, 0.0, 127)
+            return
+        handle.close()
+        self.running[process.pid] = (process, output, time.monotonic(), entry)
+
+    def finish(self, entry: dict, output: Path, started: float, code: int, note: str = "") -> None:
+        """Print one binary's whole output under a header and record its result."""
+        binary = entry["binary"]
+        elapsed = time.monotonic() - started if started else 0.0
+        with self.lock:
+            sys.stdout.write(f"     Running {binary} (cwd {entry['cwd']}; {elapsed:.1f}s; exit {code})\n")
+            sys.stdout.flush()
+            with open(output, "rb") as handle:
+                sys.stdout.buffer.write(handle.read())
+            if note:
+                sys.stdout.write(note)
+            sys.stdout.flush()
+            output.unlink(missing_ok=True)
+            self.durations.append((elapsed, binary, code))
+            if code != 0:
+                self.failed.append(binary)
+                print(f"error: test failed: {binary} exited with {code}", flush=True)
+
+    def stop(self, signum, _frame) -> None:
+        """The hang bound fired: stop every running binary and show what each printed so far."""
+        self.stopping = True
+        for pid, (process, output, started, entry) in list(self.running.items()):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            self.finish(entry, output, started, -signum, "(stopped by the test row's hang bound)\n")
+        self.running.clear()
+        sys.exit(124)
+
+    def run(self) -> int:
+        """Run every entry with at most `jobs` at once; return 0, or 101 when any binary failed."""
+        signal.signal(signal.SIGTERM, self.stop)
+        signal.signal(signal.SIGINT, self.stop)
+        began = time.monotonic()
+        pending = list(enumerate(self.entries))
+        while pending or self.running:
+            while pending and len(self.running) < self.jobs and not self.stopping:
+                index, entry = pending.pop(0)
+                self.start(index, entry)
+            if not self.running:
+                continue
+            pid, status = os.wait()
+            if pid not in self.running:
+                continue
+            process, output, started, entry = self.running.pop(pid)
+            process.returncode = os.waitstatus_to_exitcode(status)
+            self.finish(entry, output, started, process.returncode)
+        wall = time.monotonic() - began
+        serial = sum(duration for duration, _, _ in self.durations)
+        print(f"\ntest pool: {len(self.durations)} binaries, {len(self.failed)} failed, "
+              f"{self.jobs} at a time, wall {wall:.0f}s, one-after-another sum {serial:.0f}s")
+        for duration, binary, code in sorted(self.durations, reverse=True)[:10]:
+            print(f"  {duration:7.1f}s exit {code:4d} {binary}")
+        return TEST_FAILURE_EXIT if self.failed else 0
+
+
+def run(directory: str) -> int:
+    """Load the records in Cargo's order and run them in a pool."""
+    paths = sorted(Path(directory).glob("*.json"))
+    entries = [json.loads(path.read_text()) for path in paths]
+    entries.sort(key=lambda entry: entry["seq"])
+    jobs = int(os.environ.get("VERIFY_TEST_JOBS") or default_jobs())
+    if jobs < 1:
+        print("VERIFY_TEST_JOBS must be at least 1", file=sys.stderr)
+        return 2
+    if not entries:
+        # Cargo recorded nothing: the build or the selection is wrong, never a pass.
+        print("test pool: Cargo recorded no test binaries", file=sys.stderr)
+        return 1
+    with tempfile.TemporaryDirectory(prefix="pool.") as scratch:
+        return Pool(entries, jobs, Path(scratch)).run()
+
+
+def main() -> int:
+    """Dispatch: Cargo calls `record <binary> [args]` as the runner; the row calls `run <dir>`."""
+    if len(sys.argv) >= 2 and RECORD_DIR_VARIABLE in os.environ and sys.argv[1] != "run":
+        return record(sys.argv[1:])
+    if len(sys.argv) == 3 and sys.argv[1] == "run":
+        return run(sys.argv[2])
+    print("usage: test-pool.py run <record dir>  (Cargo calls it as the recording runner)", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

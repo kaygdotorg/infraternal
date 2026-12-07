@@ -550,6 +550,18 @@ rust_static_build_check() (
     return "$failed"
 )
 
+# Runs a command with a hang bound of <seconds> when `timeout` exists (it is missing on
+# some Macs). Usage: rust_within <seconds> <command>... The exit is 124 or 137 at the bound.
+rust_within() {
+    local limit="$1"
+    shift
+    if command -v timeout >/dev/null; then
+        timeout --kill-after=30 "$limit" "$@"
+    else
+        "$@"
+    fi
+}
+
 # Runs `cargo test <args>` with a hang bound around the TEST RUN only (#509, #596).
 # Usage: rust_bounded_cargo_test <seconds> <cargo test args>...
 # The build comes first, untimed (`--no-run`): a cold compile on a loaded host can
@@ -568,19 +580,58 @@ rust_bounded_cargo_test() {
     fi
 }
 
-# The `test` row (#509). Runs every workspace test binary even after one
-# fails: plain `cargo test` stops at the first failing binary, so a flake in an
-# early package hid the results of every later package. `--no-fail-fast` keeps
-# the exit code non-zero when anything failed. Because the log is then huge, the
-# failing test names and binaries are repeated at the end. The row's exit code is
-# cargo's own, unchanged, unless the test run reaches its hang bound
-# (VERIFY_TEST_TIMEOUT, 5400 s, three times a measured 30-minute run): then it is
-# 124 or 137 and the tests that never reported a result are listed (#596).
+# The `test` row (#509, #596, #789). Runs every workspace test binary, even after one
+# fails, and lists the failing tests and binaries at the end because the log is huge.
+#
+# Cargo runs test binaries strictly one after another, and ours mostly wait (servers,
+# PTYs, timers): on dev-02 that serial run was 19 of the row's 23 minutes (#789). So
+# the row runs in three steps, all on one unified `--workspace` build:
+#   1. build every test binary (`--no-run`), untimed, so a slow compile on a busy host
+#      is never reported as a hung test;
+#   2. a recording pass: the same `cargo test --workspace --no-fail-fast`, with Cargo's
+#      test runner set to scripts/verify.d/test-pool.py. Cargo starts it once per binary
+#      with that binary's exact command, cwd and environment, and it only writes them
+#      down. Doc tests (built by rustdoc outside the target) run at once, as before;
+#   3. test-pool.py starts the recorded binaries VERIFY_TEST_JOBS at a time (default:
+#      half the cores, 2 to 8; 1 gives the old one-after-another order).
+# Steps 2 and 3 share the hang bound (VERIFY_TEST_TIMEOUT, 5400 s, three times a
+# measured 30-minute serial run). If it is reached the exit is 124 or 137 and the tests
+# that never reported a result are listed (#596). Otherwise the row fails with Cargo's
+# code (101) when the recording pass or any binary failed.
 rust_test_workspace() {
-    local log status
+    local log records status=0 limit="${VERIFY_TEST_TIMEOUT:-5400}" started host runner_variable remaining
     log="$(mktemp)" || return 1
-    local limit="${VERIFY_TEST_TIMEOUT:-5400}"
-    rust_bounded_cargo_test "$limit" --workspace --locked --no-fail-fast 2>&1 | tee "$log"
+    records="$(mktemp -d)" || return 1
+    host="$(cargo -vV | sed -n 's/^host: //p')"
+    runner_variable="CARGO_TARGET_$(tr 'a-z.-' 'A-Z__' <<<"$host")_RUNNER"
+    # The recording runner takes the place of any runner configured for the host, which the
+    # pool would then skip. None is configured today; refuse rather than drop one silently.
+    if grep -sqE '^[[:space:]]*runner[[:space:]]*=' .cargo/config.toml "${CARGO_HOME:-$HOME/.cargo}/config.toml" \
+        "${CARGO_HOME:-$HOME/.cargo}/config"; then
+        printf 'a Cargo runner is configured; the test pool cannot keep it (#789). Set it as %s instead.\n' \
+            "$runner_variable" >&2
+        rm -rf -- "$log" "$records"
+        return 1
+    fi
+    {
+        cargo test --workspace --locked --no-fail-fast --no-run || exit $?
+        started=$SECONDS
+        local record_status=0 pool_status=0
+        (
+            export VERIFY_TEST_RECORD_DIR="$records" VERIFY_TEST_RUNNER_VARIABLE="$runner_variable"
+            export VERIFY_TEST_PRIOR_RUNNER="${!runner_variable:-}"
+            export "$runner_variable=$(pwd -P)/scripts/verify.d/test-pool.py"
+            rust_within "$limit" cargo test --workspace --locked --no-fail-fast
+        ) || record_status=$?
+        if ((record_status == 124 || record_status == 137)); then
+            exit "$record_status"
+        fi
+        remaining=$((limit - (SECONDS - started)))
+        ((remaining > 0)) || remaining=1
+        rust_within "$remaining" python3 scripts/verify.d/test-pool.py run "$records" || pool_status=$?
+        ((pool_status == 0)) || exit "$pool_status"
+        exit "$record_status"
+    } 2>&1 | tee "$log"
     status="${PIPESTATUS[0]}"
     if ((status != 0)); then
         printf '\n--- failing tests (#509) ---\n'
@@ -594,7 +645,7 @@ rust_test_workspace() {
              /^test .* \.\.\. / { delete slow[$2] }
              END { for (name in slow) print "  " name }' "$log"
     fi
-    rm -f "$log"
+    rm -rf -- "$log" "$records"
     return "$status"
 }
 
