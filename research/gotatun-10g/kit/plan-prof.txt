@@ -1,0 +1,4 @@
+prof-ring-fp-p8 | engine | /home/claude/j1970/bin/gotatun-ring-fp | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | - | perf
+prof-ring-fp-p1 | engine | /home/claude/j1970/bin/gotatun-ring-fp | 1,2 | 3,4 | 5 | 0 | 1 | cubic | 20 | - | perf
+prof-awslc-p8 | engine | /home/claude/j1970/bin/gotatun-awslc | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | - | perf
+queues-ring-p8 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | GOTATUN_DIAG_QUEUES=1000 | -
