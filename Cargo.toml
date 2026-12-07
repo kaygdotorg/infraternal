@@ -34,6 +34,7 @@ members = [
     "crates/plugins/backup",
     "crates/plugins/canvas",
     "crates/plugins/host-facts",
+    "crates/plugins/logs",
     "crates/plugins/mesh",
     "crates/plugins/remote",
     "crates/plugins/release",
