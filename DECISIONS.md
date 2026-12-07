@@ -6984,3 +6984,19 @@ access (#341 B19).
      - **Rejected:** authentik-only; a passkey tap for the admin window
        after OIDC sign-in; passkey-required accounts; email linking; the
        5-minute recheck.
+487. **One tab bar on the phone: the window bar (owner, 2026-12-07, #691):**
+     "agreed" to J1957 option A: a round section button, then the window
+     pill with the keyboard toggle and previous/next, then Search. The round
+     button opens the drawer with every section and the Inbox (D459); Close
+     moves into the pill's menu. Bottom bars go from 132 to about 66 px.
+     The owner asked to see how tapping the left (section) button animates
+     to show the rest before it ships: a mockup of that motion comes first.
+     - **Rejected:** B, tabs that name the window (conflicts with D447,
+       animates the open tab's width); C, the window pill on top (a top bar,
+       against D418); keeping two bars.
+488. **Sidebar and content tone: soft (owner, 2026-12-07, #691):** "soft"
+     (J1960 option A). On the solid background the sidebar takes the soft
+     tone (Ink #121316, Paper #fefefc); gradient and shader looks are
+     unchanged. Today's Paper sidebar (#ededec) fails AA for the quietest
+     text, and the soft tone must pass AA for every text step in all themes.
+     - **Rejected:** clear, raised, keeping today's tone.
