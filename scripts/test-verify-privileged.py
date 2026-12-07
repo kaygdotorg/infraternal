@@ -112,7 +112,7 @@ class PrivilegedAreas(unittest.TestCase):
             ('crates/plugins/ssh/src/install/setup_scripts.rs', {'install'}),
             ('crates/plugins/remote/src/uninstall.rs', {'install'}),
             ('crates/plugins/proxy/src/cgroup.rs', {'proxy'}),
-            ('crates/plugins/mesh/tests/kernel.rs', {'mesh'}),
+            ('crates/plugins/mesh/tests/gotatun_restore.rs', {'mesh'}),
             ('crates/infraternal-mesh/src/lib.rs', {'mesh'}),
             ('crates/infraternal-server/src/mesh_api_tests/identity.rs', {'mesh'}),
             ('crates/infraternal/src/main.rs', {'install'}),
@@ -277,10 +277,10 @@ class IgnoredSelection(unittest.TestCase):
         self.assertIsNone(p.target_of('fuzz/fuzz_targets/x.rs', 'lib'))
 
     def test_real_tree_finds_mesh_namespace_tests(self):
-        """The real mesh package yields its kernel and namespace tests, so the scan is not dead."""
+        """The real mesh package yields its `GotaTun` and namespace tests, so the scan is not dead."""
         root = Path(__file__).resolve().parents[1]
         found = p.privileged_ignored(root, 'infraternal-plugin-mesh', 'crates/plugins/mesh')
-        for target in ('test:kernel', 'test:proxy_ingress_namespace', 'test:review_retire_ownership'):
+        for target in ('test:gotatun_restore', 'test:proxy_ingress_namespace', 'test:review_retire_ownership'):
             self.assertIn(target, found)
 
     def test_review_wrappers_keep_their_required_mounts(self):

@@ -1,8 +1,9 @@
 /** Starts auth and the terminal, keeping the terminal bundle off the unauthenticated path. */
-import { AuthError, checkStatus, checkSession, countDownToRetry, recoveryAuth, isApprovalName, type AuthSession, type AuthStatus } from "./auth";
+import { AuthError, serverUnreachable, checkStatus, checkSession, countDownToRetry, recoveryAuth, isApprovalName, type AuthSession, type AuthStatus } from "./auth";
 import { readApprovalLink, type ApprovalKind, type ApprovalLink } from "./approval-link";
 import { registerSignOut } from "./sign-out";
-import { warmOfflineShell } from "./offline-cache";
+import { registerOfflineShell } from "./offline-cache";
+import { offlineReason, offlineSentence } from "../../../packages/ui/src/offline-reason";
 import type { DrawingIdentity } from "./offline-drawing";
 import { forgetAccountWork, sessionNotifications } from "./account-lifetime";
 import { clearAccountStorage } from "./account-storage";
@@ -62,6 +63,8 @@ declare global {
       seedPrompt: () => Promise<void>;
       writeText: (text: string) => Promise<void>;
       setPredictiveEcho: (enabled: boolean) => void;
+      /** Flips the account's Ligatures switch for the page, as the Settings row does (J1854). */
+      setLigatures: (enabled: boolean) => void;
       baselineScreenText: (bytes: number[]) => Promise<string>;
       predictiveEcho: () => import("./predictive-echo").PredictiveEchoState | undefined;
       themeHistoryColors: () => { rows: number; indexed: number[]; truecolor: number[] };
@@ -151,10 +154,24 @@ let backdropLoadGeneration = 0;
 /** True only in builds made with INFRATERNAL_CLUSTERS_PREVIEW=1 (see build.ts); false removes the mockup from the bundle. */
 declare const __CLUSTERS_PREVIEW__: boolean;
 
+// Declared before `start()` runs: the module calls it at load, so anything it reads must already be initialised.
+/** How long start-up waits for the server, in silence, before it shows the "Connecting" card (D102: no flash for short waits). */
+const CONNECTING_AFTER_MS = 400;
+/**
+ * How long start-up waits for any answer before it says the server is not reachable (#769 F1). On a network that
+ * accepts connections and never answers, the browser's own timeout is a minute or more; this says what is happening
+ * long before that. The request keeps waiting behind the card, and the app opens by itself if the answer still comes.
+ */
+const UNREACHABLE_AFTER_MS = 3000;
+/** Stops the start-up wait's two timeouts and its count-up; set while the first answer is outstanding. */
+let startupWait: (() => void) | undefined;
+
 void start();
 
 /** Boots the page: installs the shared input trackers, then runs sign-in and, once authenticated, loads the terminal. */
 async function start(): Promise<void> {
+  // The public shell installs on the first visit, before sign-in, so the next start never waits on the network (#769).
+  registerOfflineShell();
   // First, so its capture listeners run before any shortcut handler registered later (#427).
   installInputSource();
   installFocusRing();
@@ -223,6 +240,7 @@ async function start(): Promise<void> {
   try {
     const statusRequest = checkStatus();
     startSessionProbe();
+    watchStartup(fontsReady);
     const status = await statusRequest;
     installTooltips();
     await showAuthState(status, fontsReady);
@@ -233,8 +251,77 @@ async function start(): Promise<void> {
   }
 }
 
-/** Retry startup with fresh auth requests after a connection failure or cooldown. */
-async function refreshAuth(): Promise<void> {
+/**
+ * Starts the start-up wait (#769 F1): the first screen never waits on the network to say something. With no answer
+ * after {@link CONNECTING_AFTER_MS} it shows "Connecting" with the elapsed time, and after {@link UNREACHABLE_AFTER_MS}
+ * the offline card with the sentence for the case (no network, or the server not reachable). Whatever screen the
+ * answer leads to replaces either card. What wakes up: two one-shot timeouts and, while "Connecting" shows, the shared
+ * count-up's four updates a second; all of them stop at the first answer or once the offline card shows. "Try again"
+ * uses it with `showConnecting` false: only the deadline, since its button already counts.
+ * @param fontsReady resolves when the card may be drawn without a font swap
+ * @param showConnecting false to skip the "Connecting" card and keep only the deadline
+ * @param counting a count-up already shown (the "Try again" button's); it stops with the wait, so no interval or
+ *   animation outlives the screen that showed it (zero idle timers rule, J1885 X1)
+ */
+function watchStartup(fontsReady: Promise<void>, showConnecting = true, counting?: ReturnType<typeof loading>): void {
+  endStartupWait();
+  let busy: ReturnType<typeof loading> | undefined = counting;
+  const connecting = !showConnecting ? 0 : window.setTimeout(() => {
+    void fontsReady.then(() => {
+      if (startupWait !== stop) return;
+      installTooltips();
+      busy = renderConnecting();
+    });
+  }, CONNECTING_AFTER_MS);
+  const unreachable = window.setTimeout(() => {
+    if (startupWait !== stop) return;
+    endStartupWait();
+    installTooltips();
+    renderOffline();
+  }, UNREACHABLE_AFTER_MS);
+  const stop = (): void => { window.clearTimeout(connecting); window.clearTimeout(unreachable); busy?.done(); };
+  startupWait = stop;
+}
+
+/** Ends the start-up wait, if one is running: the first answer arrived, or a screen replaced the card. */
+function endStartupWait(): void {
+  const stop = startupWait;
+  startupWait = undefined;
+  stop?.();
+}
+
+/**
+ * The quiet card shown while start-up waits for the server's first answer: the title and a count-up of the seconds waited.
+ * The live region holds the word "Connecting", announced once; the count-up changes four times a second and is kept
+ * out of it (`aria-live="off"`), as on the setup button.
+ */
+function renderConnecting(): ReturnType<typeof loading> {
+  authLight();
+  document.documentElement.removeAttribute("data-ui-font");
+  app.innerHTML = `<section class="auth-screen" aria-label="Connecting"><section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="connecting-title">
+    <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
+    <div role="status"><h1 id="connecting-title">Connecting</h1>
+    <p class="auth-lede"><span class="busy-count" aria-live="off" hidden></span></p></div></section></section>`;
+  scheduleBackdrop();
+  return loading(mustGet<HTMLElement>(".auth-lede .busy-count"), 0);
+}
+
+/**
+ * The offline card for a start-up that cannot reach the server: the sentence says whether the device has no network
+ * or the server does not answer (`packages/ui/src/offline-reason.ts`). It retries by itself when the device comes back
+ * online; "Try again" retries now.
+ */
+function renderOffline(): void {
+  renderUnavailable(offlineSentence(offlineReason()), undefined, true);
+}
+
+/**
+ * Retry startup with fresh auth requests after a connection failure or cooldown.
+ * @param counting the "Try again" button's count-up, if any; the wait stops it at the answer or the deadline
+ */
+async function refreshAuth(counting?: ReturnType<typeof loading>): Promise<void> {
+  // The same deadline as start-up, without the "Connecting" card: the button already shows the wait (J1875 N2).
+  watchStartup(Promise.resolve(), false, counting);
   try {
     await showAuthState(await checkStatus());
   } catch (error: unknown) {
@@ -264,6 +351,7 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
   const probe = sessionProbe;
   sessionProbe = undefined;
   if (deviceApprovalComplete) {
+    endStartupWait();
     await fontsReady;
     await showDeviceApprovalSuccess();
     return;
@@ -272,11 +360,13 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     const { code, kind } = deviceApprovalLink;
     const { listed } = deviceApprovalLink;
     if (!isApprovalName(code, listed)) {
+      endStartupWait();
       await fontsReady;
       await showDeviceApproval(kind, code, undefined, listed);
       return;
     }
     const session = status.setupRequired ? undefined : await (probe ?? checkSession());
+    endStartupWait();
     await fontsReady;
     if (session) {
       activeUserId = session.user_id;
@@ -287,6 +377,7 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     return;
   }
   const session = status.setupRequired ? undefined : await (probe ?? checkSession());
+  endStartupWait();
   if (session) {
     activeUserId = session.user_id;
     // `showTerminal` awaits `loadFont` in parallel with its own chunks and styles, so it does not wait on `fontsReady` here.
@@ -341,14 +432,17 @@ const authLight = (): boolean => useAuthScheme((light) => backdrop?.setLight(lig
 function renderAuthFailure(error: unknown): void {
   sessionProbe = undefined;
   const retryAt = error instanceof AuthError ? error.retryAt : undefined;
+  if (retryAt === undefined && serverUnreachable(error)) { renderOffline(); return; }
   renderUnavailable(retryAt === undefined ? safeMessage(error) : "Your layout will load when the connection is ready.", retryAt);
 }
 
 /**
  * Reuse the sign-in card for an unavailable layout. During a server cooldown the lede shows
  * when the page will retry. For other connection failures, the usual action lets the person retry.
+ * With `retryWhenOnline` the card also retries by itself on the browser's `online` event, once, while it is still shown.
  */
-function renderUnavailable(message: string, retryAt?: number): void {
+function renderUnavailable(message: string, retryAt?: number, retryWhenOnline = false): void {
+  endStartupWait();
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
   app.innerHTML = `<section class="auth-screen" aria-label="Server unavailable"><section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="unavailable-title">
@@ -368,9 +462,13 @@ function renderUnavailable(message: string, retryAt?: number): void {
     retry.addEventListener("click", () => {
       if (previewProto()) { location.reload(); return; }
       retry.disabled = true;
-      loading(retry.querySelector<HTMLElement>(".busy-count")!, 400);
-      void refreshAuth();
+      void refreshAuth(loading(retry.querySelector<HTMLElement>(".busy-count")!, 400));
     }, { once: true });
+    if (retryWhenOnline) {
+      window.addEventListener("online", () => {
+        if (retry.isConnected && !retry.disabled) retry.click();
+      }, { once: true });
+    }
     healPreview();
   }
   scheduleBackdrop();
@@ -554,7 +652,6 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     renderUnavailable("Could not read this server's name. Try again.");
     return;
   }
-  warmOfflineShell();
   window.clearTimeout(welcomeTimer);
   welcomeEffect?.destroy();
   welcomeEffect = undefined;

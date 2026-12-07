@@ -1,4 +1,7 @@
-//! Real-kernel snapshot identity/version regressions; conflicting replay must not widen policy [166], #173.
+//! Real-namespace snapshot identity/version regressions on `GotaTun`; conflicting replay must not widen policy [166], #173.
+//!
+//! `GotaTun` installs only peers with network access, so a peer's grants decide whether it counts
+//! as installed: a refused widening keeps a no-access peer out of the engine.
 #![cfg(all(feature = "agent", target_os = "linux"))]
 #![allow(clippy::unwrap_used)]
 
@@ -6,12 +9,12 @@ use infraternal_plugin_mesh::{
     configuration,
     dataplane::{Chunk, Config, DefaultPolicy, Peer, PeerPolicy},
     firewall::Firewall,
-    node::{EngineKind, Node},
+    node::Node,
     policy::{
         model::{Addresses, NodeId},
         rules::TrafficPolicy,
     },
-    wireguard::{Device, Key},
+    wireguard::Key,
 };
 use std::{collections::BTreeMap, process::Command};
 
@@ -61,8 +64,7 @@ fn install(fallback: bool) -> (Node, Config) {
         Firewall::nf_tables()
     } else {
         Firewall::default()
-    })
-    .with_engine(EngineKind::Kernel);
+    });
     let identity = node.up().unwrap();
     let config = Config {
         authority_epoch: Some(AUTHORITY_EPOCH_A.to_owned()),
@@ -132,7 +134,7 @@ fn snapshot_change(fallback: bool, identity: bool) {
     proposed.peers.get_mut(&NodeId(2)).unwrap().outbound = TrafficPolicy::All;
     let result = node.chunk(configuration::chunks(None, &proposed).unwrap().remove(0));
     let retained = node.config().unwrap().clone();
-    let peers = Device::counters().unwrap().len();
+    let peers = node.counters().unwrap().len();
     node.down().unwrap();
     assert!(
         result.is_err(),
@@ -142,7 +144,11 @@ fn snapshot_change(fallback: bool, identity: bool) {
         retained, old,
         "refusal must preserve the accepted configuration"
     );
-    assert_eq!(peers, 1);
+    // The accepted peer has no access, so the refused widening must leave the engine empty.
+    assert_eq!(
+        peers, 0,
+        "the refused snapshot's widened peer was installed"
+    );
 }
 
 #[test]
@@ -208,6 +214,9 @@ fn nft_server_revision_rollback_replaces_stale_peers() {
     accepted.server = Some(NodeId(1));
     accepted.authority_epoch = Some(AUTHORITY_EPOCH_A.to_owned());
     accepted.version = 11;
+    // `GotaTun` installs only peers with access; grant it so the peer is really installed.
+    accepted.peers.get_mut(&NodeId(2)).unwrap().inbound = TrafficPolicy::All;
+    accepted.peers.get_mut(&NodeId(2)).unwrap().outbound = TrafficPolicy::All;
     for chunk in chunks_with_epoch(None, &accepted, AUTHORITY_EPOCH_A) {
         node.chunk(chunk).unwrap();
     }
@@ -220,7 +229,7 @@ fn nft_server_revision_rollback_replaces_stale_peers() {
         .into_iter()
         .try_for_each(|chunk| node.chunk(chunk).map(|_| ()));
     let retained = node.config().cloned();
-    let installed_peers = Device::counters().unwrap().len();
+    let installed_peers = node.counters().unwrap().len();
     node.down().unwrap();
 
     assert!(
@@ -241,6 +250,9 @@ fn nft_new_server_rejection_retires_previous_peers() {
     accepted.server = Some(NodeId(1));
     accepted.authority_epoch = Some(AUTHORITY_EPOCH_A.to_owned());
     accepted.version = 11;
+    // `GotaTun` installs only peers with access; grant it so the peer is really installed.
+    accepted.peers.get_mut(&NodeId(2)).unwrap().inbound = TrafficPolicy::All;
+    accepted.peers.get_mut(&NodeId(2)).unwrap().outbound = TrafficPolicy::All;
     for chunk in chunks_with_epoch(None, &accepted, AUTHORITY_EPOCH_A) {
         node.chunk(chunk).unwrap();
     }
@@ -254,10 +266,10 @@ fn nft_new_server_rejection_retires_previous_peers() {
         .into_iter()
         .try_for_each(|chunk| node.chunk(chunk).map(|_| ()));
     let retained = node.config().cloned();
-    // Fail-closed retirement may remove the kernel device; only ENODEV means zero peers.
-    let installed_peers = match Device::counters() {
+    // Fail-closed retirement may stop the engine; only a stopped engine means zero peers.
+    let installed_peers = match node.counters() {
         Ok(peers) => peers.len(),
-        Err(error) if error.raw_os_error() == Some(nix::errno::Errno::ENODEV as i32) => 0,
+        Err(error) if error.kind() == std::io::ErrorKind::NotConnected => 0,
         Err(error) => panic!("could not inspect peers after authority refusal: {error}"),
     };
     node.down().unwrap();
@@ -290,7 +302,7 @@ fn j330_persisted_rollback_accepts_replacement() {
         <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
     )
     .unwrap();
-    let mut node = Node::restore_with_engine(&path, EngineKind::Kernel).unwrap();
+    let mut node = Node::restore(&path).unwrap();
     let identity = node.up().unwrap();
     accepted.local_key = Some(identity.public_key);
     accepted.server = Some(NodeId(1));
@@ -307,7 +319,7 @@ fn j330_persisted_rollback_accepts_replacement() {
     restored.peers.clear();
     let result = node.chunk(chunks_with_epoch(None, &restored, AUTHORITY_EPOCH_A).remove(0));
     let retained = node.config().cloned();
-    let installed_peers = Device::counters().unwrap().len();
+    let installed_peers = node.counters().unwrap().len();
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path.join("mesh-public.json")).unwrap()).unwrap();
     let durable = durable_epoch(&path);
@@ -340,6 +352,9 @@ fn same_epoch_lower_snapshot_without_persisted_base_is_refused() {
     accepted.server = Some(NodeId(1));
     accepted.authority_epoch = Some(AUTHORITY_EPOCH_A.to_owned());
     accepted.version = 11;
+    // `GotaTun` installs only peers with access; grant it so the peer is really installed.
+    accepted.peers.get_mut(&NodeId(2)).unwrap().inbound = TrafficPolicy::All;
+    accepted.peers.get_mut(&NodeId(2)).unwrap().outbound = TrafficPolicy::All;
     for chunk in chunks_with_epoch(None, &accepted, AUTHORITY_EPOCH_A) {
         node.chunk(chunk).unwrap();
     }
@@ -349,7 +364,7 @@ fn same_epoch_lower_snapshot_without_persisted_base_is_refused() {
     stale.peers.clear();
     let result = node.chunk(chunks_with_epoch(None, &stale, AUTHORITY_EPOCH_A).remove(0));
     let retained = node.config().cloned();
-    let installed_peers = Device::counters().unwrap().len();
+    let installed_peers = node.counters().unwrap().len();
     node.down().unwrap();
 
     assert_eq!(
@@ -374,7 +389,7 @@ fn j330_failed_retirement_stops_mesh_even_if_disabled_write_fails() {
         <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
     )
     .unwrap();
-    let mut node = Node::restore_with_engine(&path, EngineKind::Kernel).unwrap();
+    let mut node = Node::restore(&path).unwrap();
     let identity = node.up().unwrap();
     accepted.local_key = Some(identity.public_key);
     accepted.server = Some(NodeId(1));
@@ -401,7 +416,7 @@ fn j330_failed_retirement_stops_mesh_even_if_disabled_write_fails() {
         "J330_RESULT={result:?} RETAINED_VERSION={:?} DURABLE={saved}",
         retained.as_ref().map(|c| c.version)
     );
-    let installed_peers = Device::counters().map(|p| p.len());
+    let installed_peers = node.counters().map(|p| p.len());
     println!("J330_INSTALLED_PEERS={installed_peers:?}");
     std::fs::remove_file(obstruction).unwrap();
     node.down().unwrap();
@@ -444,7 +459,7 @@ fn j330_equal_revision_restore_retires_stale_peers() {
     restored.peers.clear();
     let result = node.chunk(chunks_with_epoch(None, &restored, AUTHORITY_EPOCH_B).remove(0));
     let retained = node.config().cloned();
-    let installed = Device::counters().unwrap().len();
+    let installed = node.counters().unwrap().len();
     println!(
         "J330_EQUAL_RESTORE={result:?} RETAINED_PEERS={:?} INSTALLED_PEERS={installed}",
         retained.as_ref().map(|c| c.peers.len())

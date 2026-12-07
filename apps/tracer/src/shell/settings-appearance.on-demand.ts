@@ -41,7 +41,11 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
     const choices = other ? [other, ...catalog] : catalog;
     const select = createSelect({
       label, stage, value: current ?? standard, inline: true,
-      choices: choices.map((font) => ({ id: font.id, label: font.label, fontFamily: id === "terminal" ? fontStack(font) : uiFontStack(font) })),
+      choices: choices.map((font) => ({
+        id: font.id, label: font.label, fontFamily: id === "terminal" ? fontStack(font) : uiFontStack(font),
+        // Only the terminal's list says which fonts have coding ligatures: they matter there and nowhere else (#691).
+        ...(id === "terminal" && font.ligatures ? { note: "ligatures" } : {}),
+      })),
       onOpen: () => { for (const font of choices) void (id === "terminal" ? loadFont : loadUiFont)(font).catch(() => undefined); },
       onChange: (value) => {
         if (id === "terminal") store.edit({ font: value });

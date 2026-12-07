@@ -137,7 +137,10 @@
           # The research kit builds a Go helper and tmux's yacc parser. Keep
           # those pinned tools out of the default shell to avoid widening it.
           head-to-head-kit = mkDevShell [ pkgs.go pkgs.bison ];
-          # Adds brotli, to size the browser module of the Secrets core (#609).
+          # Adds brotli, to size the browser modules: the Secrets core (#609) and the mesh peer
+          # (#580). The mesh peer is pure Rust (owner, 2026-12-05: remove ring everywhere), so the
+          # shell carries no wasm32 C compiler for it, and scripts/build-browser-peer-wasm sets the
+          # wasm32 C compiler to `false` so a C dependency fails loudly.
           wasm = mkDevShell [ pkgs.brotli ];
         });
     };

@@ -23,6 +23,7 @@ import { quickTerminalEnabled, setQuickTerminalEnabled } from "./quick-terminal.
 import { onPicturesChange, picturesEnabled, setPicturesEnabled } from "../../canvas/themes/pictures";
 import { mountFrameMeter } from "../settings-meter";
 import { isHomeScreenApp } from "../../../../../packages/ui/src/home-screen-nudge";
+import { isBrowserMeshPeerEnabled, onBrowserMeshPeerFlagChange, setBrowserMeshPeerEnabled } from "../../browser-peer-flag";
 
 /** The existing signed-in Settings services and the shell's opener. */
 export interface SettingsDependencies extends SettingsPanelContext {
@@ -296,11 +297,22 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
       group.card.append(row.root);
       pictures.root.classList.add("ui-list-tint");
       shell.card.append(drawer.root, pictures.root);
-      context.body.append(shell.root, group.root);
+      // Opt-in browser mesh peer (D163, #580): the next new terminal on this server tries the WebAssembly WireGuard peer over
+      // the relay and falls back to the server connection on any failure. Stored per browser, off by default.
+      const network = createInsetGroup("Network");
+      const meshPeer = createSettingRow({
+        id: "browser-mesh-peer", title: "Browser mesh peer", explain: "", layout: "inline", value: isBrowserMeshPeerEnabled(),
+        spec: { kind: "switch", default: false },
+        onSave: (on) => setBrowserMeshPeerEnabled(on === true),
+      });
+      meshPeer.root.classList.add("ui-list-tint");
+      network.card.append(meshPeer.root);
+      const offMeshPeer = onBrowserMeshPeerFlagChange((on) => meshPeer.set(on));
+      context.body.append(shell.root, group.root, network.root);
       /** Matches the meter state when another Developer window changes it. */
       const sync = (): void => { row.set(Boolean(stopMeter)); };
       meterListeners.add(sync);
-      return { dispose() { meterListeners.delete(sync); offPictures(); pictures.dispose(); drawer.dispose(); row.dispose(); } };
+      return { dispose() { meterListeners.delete(sync); offPictures(); offMeshPeer(); meshPeer.dispose(); pictures.dispose(); drawer.dispose(); row.dispose(); } };
     },
   });
 
@@ -385,6 +397,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
       }),
       entry("This device", ICONS.terminal, { section: "settings", kind: "device", ref: "" }, "Home Screen"),
       entry("Developer", ICONS.code, { section: "settings", kind: "developer", ref: "" }, "Frame rate meter"),
+      entry("Browser mesh peer", ICONS.code, { section: "settings", kind: "developer", ref: "" }, "Developer"),
       ...(deps.phoneBar ? [entry("Tab bar", ICONS.gear, tabBarTarget, "Phone navigation")] : []),
     ];
   });

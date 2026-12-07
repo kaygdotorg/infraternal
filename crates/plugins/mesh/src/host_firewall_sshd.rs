@@ -963,6 +963,22 @@ fn parse_environment_file(text: &str) -> Result<Vec<(String, String)>, String> {
 /// is skipped.
 #[cfg(target_os = "linux")]
 pub fn sshd_listening_ports(owners: &[u32]) -> Result<Vec<SshdPort>, String> {
+    sshd_listening_ports_of(owners, |_| true)
+}
+
+/// [`sshd_listening_ports`], looking only at the processes whose `/proc/<pid>` name `wanted`
+/// accepts.
+///
+/// Production passes "every process". A test passes its own holder's pid: the scan then
+/// cannot meet a lookalike `sshd` that another test process has just started, whose
+/// descriptors can be unreadable at that moment (EACCES, seen 3-4 times in 20 parallel runs). That
+/// error is real for a scan of the whole host, so the scan keeps reporting it; only the
+/// test narrows what it looks at.
+#[cfg(target_os = "linux")]
+fn sshd_listening_ports_of(
+    owners: &[u32],
+    wanted: impl Fn(&std::ffi::OsStr) -> bool,
+) -> Result<Vec<SshdPort>, String> {
     let mut sockets = HashMap::new();
     proc_net_listeners("/proc/net/tcp", &mut sockets)?;
     proc_net_listeners("/proc/net/tcp6", &mut sockets)?;
@@ -970,7 +986,9 @@ pub fn sshd_listening_ports(owners: &[u32]) -> Result<Vec<SshdPort>, String> {
     let processes = fs::read_dir("/proc").map_err(|error| format!("/proc: {error}"))?;
     for process in processes.filter_map(Result::ok) {
         let path = process.path();
-        if fs::read_to_string(path.join("comm")).map_or(true, |name| name.trim_end() != "sshd") {
+        if !wanted(&process.file_name())
+            || fs::read_to_string(path.join("comm")).map_or(true, |name| name.trim_end() != "sshd")
+        {
             continue;
         }
         let owned = fs::read_to_string(path.join("status")).is_ok_and(|status| {
@@ -1473,10 +1491,14 @@ mod tests {
         }
         let alive = holder.try_wait().expect("holder state").is_none();
         let named = std::fs::read_to_string(&comm).unwrap_or_default();
+        // Look at this test's holder only: the other test processes' holders are real
+        // `sshd`-named processes of the same account, and a descriptor table that cannot be
+        // read at that moment makes the whole scan fail (#705, J1921).
+        let only_holder = |name: &std::ffi::OsStr| name == holder.id().to_string().as_str();
         // Control: counted as its own account, the holder's port is seen.
-        let as_service_account = super::sshd_listening_ports(&[own]);
+        let as_service_account = super::sshd_listening_ports_of(&[own], only_holder);
         // An account no process runs as: the holder must not count.
-        let ports = super::sshd_listening_ports(&[u32::MAX - 7]);
+        let ports = super::sshd_listening_ports_of(&[u32::MAX - 7], only_holder);
         let _ = holder.kill();
         let _ = holder.wait();
         let _ = std::fs::remove_dir_all(&scratch);

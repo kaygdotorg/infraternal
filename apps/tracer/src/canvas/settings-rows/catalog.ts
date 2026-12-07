@@ -84,6 +84,8 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "terminal", title: "Terminal", icon: "terminal", groups: [
     { id: "typing", title: "Typing", panel: ["shortcuts", "toolbar"] },
     { id: "hosts", title: "Hosts", panel: "hosts" },
+    // Display: how the terminal draws text. Ligatures are the first row (J1854, #691); it is stored in the account's look, so every device follows.
+    { id: "display", title: "Display", settings: ["ligatures"], rowCard: true },
     { id: "scrollback", title: "Scrollback", settings: ["scrollback-lines"], rowCard: true },
     { id: "multiplexer", title: "Multiplexer", docs: { page: "terminal/multiplexer", heading: "offer-to-switch" }, settings: ["multiplexer-offer"], rowCard: true },
   ] },

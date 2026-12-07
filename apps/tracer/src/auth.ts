@@ -69,6 +69,24 @@ export class AuthError extends Error {
   }
 }
 
+/**
+ * A request that got no HTTP answer at all: the network is down, the connection was refused, or it broke before a
+ * reply. Start-up tells this apart from a server that answered with an error, so it can say which offline case applies
+ * (#769 F1, `packages/ui/src/offline-reason.ts`). Everything else treats it as the {@link AuthError} it is.
+ */
+export class UnreachableError extends AuthError {
+  /** Uses the one plain sentence every caller already shows for a failed request. */
+  constructor() {
+    super("Couldn't reach the infraternal server. Check your connection and try again.");
+  }
+}
+
+/** True when `error` means the server could not be reached: no answer at all, or a proxy in front of it saying the server behind it is down
+ * (502, 504). 503 is left out: the server sends it itself for its own temporary refusals. */
+export function serverUnreachable(error: unknown): boolean {
+  return error instanceof UnreachableError || (error instanceof AuthError && (error.status === 502 || error.status === 504));
+}
+
 /** Read Retry-After as seconds or a date, with a minute's pause for older or incomplete responses. */
 function authRetryAt(header: string | null): number {
   const now = Date.now();
@@ -805,7 +823,7 @@ export async function post<Result = unknown>(action: string, body: unknown, head
       ...(signal ? { signal } : {}),
     }));
   } catch {
-    throw new AuthError("Couldn't reach the infraternal server. Check your connection and try again.");
+    throw new UnreachableError();
   }
   if (!response.ok) {
     if (action.startsWith("people-") || action === "registration-finish" || action === "login-start") {

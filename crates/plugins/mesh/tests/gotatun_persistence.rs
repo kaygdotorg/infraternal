@@ -10,7 +10,7 @@
 
 use infraternal_plugin_mesh::{
     dataplane::{Chunk, DefaultPolicy, Peer, PeerPolicy},
-    node::{EngineKind, Identity, Node},
+    node::{Identity, Node},
     policy::{
         model::{Addresses, NodeId, PublicKey},
         rules::TrafficPolicy,
@@ -248,7 +248,7 @@ fn manual_route_and_open_tcp_flow_survive_an_agent_restart() {
 
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity: Identity = node.up().unwrap();
             (node, identity)
         })
@@ -356,9 +356,7 @@ fn manual_route_and_open_tcp_flow_survive_an_agent_restart() {
     drop(node_a);
     let route_while_down = manual_route_present();
     thread::sleep(Duration::from_millis(300));
-    let mut node_a = in_ns(NS_A, || {
-        Node::restore_with_engine(&state_a, EngineKind::GotaTun).unwrap()
-    });
+    let mut node_a = in_ns(NS_A, || Node::restore(&state_a).unwrap());
     let restored_in = restart.elapsed();
 
     let sent = client.join().unwrap();
@@ -428,7 +426,7 @@ fn restored_snapshot_makes_a_removed_peer_unreachable() {
 
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity = node.up().unwrap();
             (node, identity)
         })
@@ -561,7 +559,7 @@ fn peers_punch_through_established_only_input_and_tunnel_input_stays_separate() 
 
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity = node.up().unwrap();
             (node, identity)
         })
@@ -730,7 +728,7 @@ fn a_grant_after_a_deny_reaches_the_gotatun_engine() {
     run("ip", &["-n", NS_B, "link", "set", "j564b", "up"]);
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity = node.up().unwrap();
             (node, identity)
         })
@@ -814,7 +812,7 @@ fn a_settled_walk_survives_a_later_snapshot() {
     run("ip", &["-n", NS_B, "link", "set", "j587b", "up"]);
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity = node.up().unwrap();
             (node, identity)
         })
@@ -914,7 +912,7 @@ fn a_changed_tail_does_not_pin_a_found_peer_to_a_dead_first_address() {
     run("ip", &["-n", NS_B, "link", "set", "j602b", "up"]);
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity = node.up().unwrap();
             (node, identity)
         })
@@ -1057,7 +1055,7 @@ fn a_rebound_established_peer_comes_back_within_one_walk_step() {
     run("ip", &["-n", NS_B, "link", "set", "j603b", "up"]);
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity = node.up().unwrap();
             (node, identity)
         })
@@ -1402,7 +1400,7 @@ fn peers_without_network_access_get_no_reply_while_registered_peers_keep_cookie_
     });
 
     let (mut node_a, id_a) = in_ns(NS_A, || {
-        let mut node = Node::restore_with_engine(&state_a, EngineKind::GotaTun).unwrap();
+        let mut node = Node::restore(&state_a).unwrap();
         let identity = node.up().unwrap();
         (node, identity)
     });
@@ -1717,7 +1715,7 @@ fn simultaneous_ipv6_punch_rebinding_and_tunnel_grants() {
     let tcp_health = in_ns(NS_A, || TcpListener::bind("0.0.0.0:10254").unwrap());
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity = node.up().unwrap();
             (node, identity)
         })
@@ -2201,7 +2199,7 @@ fn explicit_override_binds_exact_port_and_fails_when_occupied() {
         Ok("occupied") => {
             let path = state("j534-explicit-child");
             // Root restore starts enabled nodes, so the bind may fail before `up` is called.
-            let error = Node::restore_with_engine(&path, EngineKind::GotaTun)
+            let error = Node::restore(&path)
                 .and_then(|mut node| node.up())
                 .expect_err("an occupied explicit port must fail");
             assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
@@ -2210,7 +2208,7 @@ fn explicit_override_binds_exact_port_and_fails_when_occupied() {
         }
         Ok("available") => {
             let path = state("j534-explicit-child");
-            let mut node = Node::restore_with_engine(&path, EngineKind::GotaTun).unwrap();
+            let mut node = Node::restore(&path).unwrap();
             assert_eq!(
                 node.listen_port(),
                 Some(32_001),

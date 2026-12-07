@@ -12,7 +12,7 @@
 
 use infraternal_plugin_mesh::{
     dataplane::{Chunk, DefaultPolicy, Peer, PeerPolicy},
-    node::{EngineKind, Identity, Node},
+    node::{Identity, Node},
     policy::{
         model::{Addresses, NodeId, PublicKey},
         rules::TrafficPolicy,
@@ -520,7 +520,7 @@ fn nested_underlay_case(case: ReviewCase) {
 
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, EngineKind::GotaTun).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity: Identity = node.up().unwrap();
             (node, identity)
         })

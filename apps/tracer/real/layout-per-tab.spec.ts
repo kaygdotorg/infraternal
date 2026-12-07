@@ -93,10 +93,12 @@ test("unconfirmed tab loss restores only server state and warm offline drawing s
     gate.hold(); await page.keyboard.press("Control+Shift+E"); await expect(windows(page)).toHaveCount(2); await expect(pending(page)).toBeVisible();
     await expect.poll(() => gate.count).toBeGreaterThan(0);
     gate.discard(); await page.reload(); await expect(windows(page)).toHaveCount(1); gate.release(); await settled(page);
-    await expect.poll(() => page.evaluate(async () => Boolean(await (await caches.open("infraternal-drawing-v1")).match("/"))), { timeout: 30_000 }).toBe(true);
+    await expect.poll(() => page.evaluate(async () => { const shell = (await caches.keys()).find((name) => name.startsWith("infraternal-shell-")); return Boolean(shell && await (await caches.open(shell)).match("/")); }), { timeout: 30_000 }).toBe(true);
     await context.setOffline(true); await expect(windows(page)).toHaveCount(1);
     await page.reload(); await expect(page.getByRole("heading", { name: "Connect to load your layout" })).toBeVisible(); await expect(windows(page)).toHaveCount(0);
-    await context.setOffline(false); await page.getByRole("button", { name: "Try again" }).click(); await expect(windows(page)).toHaveCount(1); await noPrivateStorage(page);
+    await expect(page.getByText("Needs a connection.")).toBeVisible();
+    // The offline card retries by itself when the network returns (#769 F1).
+    await context.setOffline(false); await expect(windows(page)).toHaveCount(1); await noPrivateStorage(page);
   } finally { await context.close(); await server.dispose(); }
 });
 

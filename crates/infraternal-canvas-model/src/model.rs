@@ -327,6 +327,7 @@ pub(crate) fn look(value: &Value) -> bool {
             "themes",
             "windowSizes",
             "extendedInfo",
+            "ligatures",
             "themeChosen",
         ],
     ) && value.get("v").and_then(Value::as_u64) == Some(1)
@@ -376,6 +377,8 @@ pub(crate) fn look(value: &Value) -> bool {
                 )
         })
         && value.get("extendedInfo").is_none_or(Value::is_boolean)
+        // J1854 (#691): whether the terminal shows coding ligatures. Absent reads as on, so only an account that turned them off stores it.
+        && value.get("ligatures").is_none_or(Value::is_boolean)
         // D390: whether the person ever picked a theme. Absent reads as "not chosen", so a never-chosen account follows each device's
         // light or dark setting instead of the theme one device happened to show first.
         && value.get("themeChosen").is_none_or(Value::is_boolean)
