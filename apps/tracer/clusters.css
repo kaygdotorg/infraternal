@@ -466,8 +466,6 @@
 .cl-keys .ui-sp-device { align-items: flex-start; }
 .cl-keys .ui-sp-kind { height: 1lh; font: var(--ui-type-label); }
 .cl-keys .ui-sp-actions { align-self: center; }
-/* The scope toggles under the filter field: the shared chip, wrapping in a row, one gap from the field and from the first list. */
-.cl-keys-scopes { display: flex; flex-wrap: wrap; gap: 0.375rem; margin: 0.5rem 0 0.75rem; }
 
 /* ---- Appearance themes (D322, D338, D341, #323; canvas/themes) ----
    One tint and one blur for the page, written on the root by themes/apply.ts as --look-tint (0 to 1) and --look-blur (px).

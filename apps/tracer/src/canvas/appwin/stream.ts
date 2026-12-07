@@ -242,7 +242,7 @@ export class AppStream {
   /** True once the machine has started a session for this stream and it has not been stopped. */
   get hasSession(): boolean { return this.session !== undefined; }
 
-  /** Moves the stream to `next` and tells the window, unless nothing changed. A closed stream drops any pending diagnosis. */
+  /** Publishes a new state (nothing when it is the same). A card that has ended also drops the question about why it did not start. */
   private setState(next: StreamState): void {
     if (this.state.kind === next.kind && JSON.stringify(this.state) === JSON.stringify(next)) return;
     this.state = next;

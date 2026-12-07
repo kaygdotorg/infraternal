@@ -109,6 +109,29 @@ pub enum Grant {
         /// The session to join.
         session: Uuid,
     },
+    /// Replace the recent summary of the authenticated Node subject (D260).
+    LogsDeliver {
+        /// The current assignment of the collecting node.
+        assignment: Uuid,
+        /// The enrolled source's Mesh identity, independent of address reuse.
+        peer: u64,
+    },
+    /// Reserved for direct reads, which the current node service refuses.
+    LogsRead {
+        /// Machine whose summary may be searched.
+        machine: Uuid,
+    },
+}
+
+impl Grant {
+    /// Return the named shell only for terminal grants. Logs have their own lifetime.
+    #[must_use]
+    pub const fn terminal_session(&self) -> Option<Uuid> {
+        match self {
+            Self::TerminalOpen { session, .. } | Self::TerminalAttach { session } => Some(*session),
+            Self::LogsDeliver { .. } | Self::LogsRead { .. } => None,
+        }
+    }
 }
 
 /// The signed statement: who, which node, what, with which key, and until when.

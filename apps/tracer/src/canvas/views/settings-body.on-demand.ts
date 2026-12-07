@@ -34,8 +34,6 @@ export interface SettingsSource {
   backing?(settingId: string): import("./settings-outline").SettingBacking | undefined;
   /** Lists of facts and keys for a group of the table (component id, group id); absent: the group has none. */
   data?(component: string, group: string): import("../settings-rows/catalog").GroupData | undefined;
-  /** The live list of the person's API keys for a group (component id, group id), with Revoke; absent: the group has none (J1814, D343, D370). */
-  keys?(component: string, group: string): import("../settings-rows/keys").KeysSource | undefined;
 }
 
 /** Live services used by a Settings panel on either signed-in surface. */

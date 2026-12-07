@@ -79,7 +79,9 @@ grant kinds.
   "subject": {"person": "<uuid>"} | {"node": "<uuid>"},
   "host": "<uuid of the one node that may accept it>",
   "grant": {"terminal_open":   {"session": "<uuid>", "account": "name or null", "login": {…}}}
-         | {"terminal_attach": {"session": "<uuid>"}},
+         | {"terminal_attach": {"session": "<uuid>"}}
+         | {"logs_deliver": {"assignment": "<uuid>", "peer": 2}}
+         | {"logs_read": {"machine": "<uuid>"}},
   "scopes": ["read", "write"],
   "client_key": "<64 hexadecimal characters, the client's Ed25519 public key>",
   "issued_at": 0,
@@ -213,10 +215,37 @@ output  {"session_id": uuid, "permission": hex, "expires_at": u64,
 - `expires_at` is at most 900 seconds ahead, and never later than the sign-in
   session or the grant key certificate.
 
-## 6. What slice 2 does not do
+## 6. Recent log summaries
 
-- The server's own host has no direct route: its infraternal agent runs inside
-  the server process.
+- `logs_deliver` requires a Node subject and Write. Its admitted request
+  is `{}`. The signed grant object names the collector assignment and the
+  source's enrolled Mesh ID (`{"logs_deliver":{"assignment":"<uuid>","peer":2}}`).
+  The node checks both at admission and during delivery. It sends `logs.summary.replace` Call frames with `captured`
+  (Unix seconds) and `groups` (fixed event codes and positive repeat
+  counts). Only the signed subject identifies the source machine.
+- A dedicated logs node does not serve queries until clients can obtain a
+  direct, per-machine read permission. The coordinator never forwards a
+  dedicated log query or its result.
+- The producer grant names the logs node as `Permission.host`. It uses the
+  shared listener, which stays off until its TLS and permission signatures
+  meet D434. Data frames have a separate limit from the admission frame.
+- Once the shared listener is enabled, open producer connections can still
+  submit a summary until their permission expires. A disconnected producer
+  needs a current grant to reconnect.
+- Set `INFRATERNAL_LOGS=1` on the server to collect recent summaries. With
+  `INFRATERNAL_LOGS_NODE` unset, the server's machine owns the store. To
+  use a separate store, set it to the enrolled ID of a rootful mesh node.
+  A temporary outage of that node leaves its assignment in place.
+- The bearer action API searches the coordinator machine's store when that
+  machine holds the role. `logs.summary.search` requires `logs:read` and
+  the ordinary own-machine rule. It takes `host_id` and `query`. The
+  all-zero UUID names the server machine. A dedicated assignment returns an
+  unavailable message until direct client reads are enabled.
+
+## 7. What slice 2 does not do
+
+- The server's own host does not offer a direct terminal listener. Its
+  infraternal agent runs inside the server process.
 - A mesh in deny-by-default mode needs an access rule that admits TCP 7445
   between the two machines. D163 says our own traffic needs no rule; that mesh
   change is a later slice. Without a rule the client uses the server path.

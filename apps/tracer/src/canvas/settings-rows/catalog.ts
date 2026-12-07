@@ -23,8 +23,11 @@ import type { DocsLink } from "../docs/docs-adapter";
 
 export interface FactGroupDef { title: string; rows: Array<{ key: string; value: string }> }
 
-/** What a source may fill a group with besides its settings: lists of facts. The table holds none (no invented data). The person's keys come live from `SettingsSource.keys`. */
-export interface GroupData { facts?: FactGroupDef[] }
+/** A key a person made (a command-line or AI-tool key): what is shown, and Revoke. */
+export interface KeyDef { id: string; name: string; kind: "cli" | "mcp"; lastUsed: string; expires: string }
+
+/** What a source may fill a group with besides its settings: lists of facts and a list of keys. The table holds none (no invented data). */
+export interface GroupData { facts?: FactGroupDef[]; keys?: KeyDef[] }
 
 /**
  * An existing Settings panel reused unchanged inside a window (its id is the old section id). `only` keeps just the blocks

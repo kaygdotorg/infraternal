@@ -33,6 +33,10 @@ use uuid::Uuid;
 /// The one action catalogue for every adapter: core server actions, server-side socket
 /// plugins (host inventory, canvas, ...) and the infraternal agent's compiled descriptors.
 fn shared_action(state: &WebSocketState, action_id: &str) -> Option<ActionDef> {
+    #[cfg(feature = "mesh")]
+    if action_id == crate::logs_access::SEARCH.id {
+        return Some(crate::logs_access::SEARCH);
+    }
     infraternal_plugin_api::CORE_API_ACTIONS
         .iter()
         .chain(infraternal_plugin_api::KEY_ACTIONS)
@@ -943,6 +947,10 @@ async fn action(
     );
     if action.effect == Effect::Read {
         // Reads are counted per key and minute, not written one row per call (J154 P2-1).
+        #[cfg(feature = "mesh")]
+        let log_machine = (action.id == crate::logs_access::SEARCH.id)
+            .then(|| audit_target(&input).and_then(|machine| machine.parse().ok()))
+            .flatten();
         let result = run_action(
             &api,
             action,
@@ -956,6 +964,30 @@ async fn action(
         let ok = matches!(result, Ok((_, true)));
         if let Err(status) = api.guard.record_read(&identity, action.id, ok, now).await {
             return answer_status(status);
+        }
+        #[cfg(feature = "mesh")]
+        if let Some(machine) = log_machine
+            && !matches!(result, Err(StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN))
+            && let Err(status) =
+                crate::logs_access::authorize_reply(&api.pool, &api.guard.auth, &identity, machine)
+                    .await
+        {
+            return answer_status(status);
+        }
+        #[cfg(feature = "mesh")]
+        if matches!(result, Err(StatusCode::SERVICE_UNAVAILABLE))
+            && action.id == crate::logs_access::SEARCH.id
+            && let Some(message) = api
+                .sessions
+                .logs_role
+                .as_deref()
+                .and_then(crate::logs_role::Role::read_unavailable)
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": message})),
+            )
+                .into_response();
         }
         return match result {
             Ok((value, true)) => value.into_response(),
@@ -1140,6 +1172,16 @@ async fn run_action(
             )
             .await
         }
+        #[cfg(feature = "mesh")]
+        "logs.summary.search" => crate::logs_access::search(
+            api.sessions.logs_role.as_deref(),
+            &api.pool,
+            &identity.person_id,
+            input,
+            now,
+        )
+        .await
+        .map(|(value, ok)| (Json(value), ok)),
         "server.status" if !action.fresh_passkey => {
             server_status(&api.pool).await.map(|value| (value, true))
         }

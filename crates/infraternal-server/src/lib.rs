@@ -168,6 +168,12 @@ pub use infraternal_plugin_remote::inventory::decode_list as decode_host_invento
 /// The grant key that signs node permissions (D416, #580).
 #[cfg(feature = "remote")]
 mod grant_key;
+/// Machine-scoped logs read grants and their action definitions (D260, D410).
+#[cfg(all(feature = "remote", feature = "mesh"))]
+mod logs_access;
+/// Delivery roles for recent log summaries (D260, D416).
+#[cfg(all(feature = "remote", feature = "mesh"))]
+mod logs_role;
 /// Process-bound readiness for the local server relocation transaction.
 #[cfg(target_os = "linux")]
 pub mod move_health;
