@@ -30,7 +30,9 @@
 //!
 //! How the writer recovers when it opens the file. It reads the zero padding from the
 //! end of the file backwards and then at most one `AUDIT_CHUNK_LEN` of data before it
-//! (an unsynced group cannot leave more). The committed rows end at the last newline
+//! (an unsynced group cannot leave more: that holds only while the connection limit
+//! times two rows times `MAX_AUDIT_ROW_BYTES` fits in one chunk, which `proxy_node`
+//! asserts at compile time). The committed rows end at the last newline
 //! before the first zero byte in that window. Every byte after it is leftover and is
 //! zeroed, so a new row never joins it. Zeroing is always safe when the leftover holds
 //! no whole row that parses, because only unacknowledged rows are cut or scattered:
@@ -173,6 +175,21 @@ struct Audit {
 /// Rows are written over zeroed, already allocated blocks. A sync of such a
 /// block needs no file-size or block-map change, so ext4 skips the journal commit.
 const AUDIT_CHUNK_LEN: usize = 1024 * 1024;
+
+/// Rows one admitted use can leave unsynced: its admission row and its final row.
+pub(crate) const AUDIT_ROWS_PER_USE: usize = 2;
+
+/// Largest row `append` accepts. Real rows are far smaller. The limit makes the bound on
+/// unsynced bytes true by construction, so `find_tail` may read one `AUDIT_CHUNK_LEN`.
+pub(crate) const MAX_AUDIT_ROW_BYTES: usize = 8 * 1024;
+
+/// The most unsynced bytes the writer's recovery has to look back over.
+///
+/// A power loss can leave only rows that were written but not yet synced. Every open
+/// connection holds at most `AUDIT_ROWS_PER_USE` of them, so the bound is the connection
+/// limit times rows times row size. `proxy_node` asserts, at compile time, that it fits
+/// in `AUDIT_CHUNK_LEN`, so raising the connection limit cannot silently break recovery.
+pub(crate) const AUDIT_UNSYNCED_LIMIT: usize = AUDIT_CHUNK_LEN;
 
 /// Where recovery found the end of the committed rows.
 enum Tail {
@@ -339,38 +356,121 @@ impl Audit {
         };
         if let Some(name) = set_aside {
             // The first row of the new file names the old one, so the listing shows it.
-            audit.record_admitted(&AuditRow {
-                request: crate::os_random::array()
-                    .map_err(|_| io::Error::other("random source unavailable"))?,
-                uid: 0,
-                account_name: String::new(),
-                node_name: String::new(),
-                node: 0,
-                key_name: name,
-                host: None,
-                time: now().map_err(|_| io::Error::other("clock unavailable"))?,
-                result: UseResult::LogSetAside,
-            })?;
+            audit.record_set_aside(name)?;
         }
+        audit.report_unnamed_kept_logs()?;
         Ok(audit)
     }
 
-    /// Rename a damaged log to `<name>.damaged-<UTC time>` and return the new file name.
+    /// Keep a damaged log as `<name>.damaged-<UTC time>` and return the new file name.
     fn set_aside(path: &std::path::Path) -> io::Result<String> {
+        let stamp = utc_stamp(now().map_err(|_| io::Error::other("clock unavailable"))?);
+        Self::set_aside_at(path, &stamp)
+    }
+
+    /// Give the damaged log a name that is not taken yet.
+    ///
+    /// The name is claimed first by creating an empty file there with `create_new`, which
+    /// fails if anything exists. Then the damaged log is renamed over that empty file.
+    /// The rename can therefore only ever replace the placeholder this call just made,
+    /// never a log kept earlier, whatever the clock says and however many set-asides share
+    /// a second. (`renameat2` with `RENAME_NOREPLACE` would do it in one call, but `nix`
+    /// offers it only for glibc, the node also builds static for musl, and this crate
+    /// forbids `unsafe` for a raw system call. A hard link would leave the file with two
+    /// names after a crash, which `open_file` refuses.) A crash between the two steps
+    /// leaves an empty placeholder, which the report of unnamed kept logs skips.
+    fn set_aside_at(path: &std::path::Path, stamp: &str) -> io::Result<String> {
+        use std::os::unix::fs::OpenOptionsExt as _;
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| io::Error::other("audit file name is not text"))?;
-        let stamp = utc_stamp(now().map_err(|_| io::Error::other("clock unavailable"))?);
-        let mut target = format!("{name}.damaged-{stamp}");
-        for attempt in 1..100 {
-            if !path.with_file_name(&target).exists() {
+        for attempt in 0..1000 {
+            let target = if attempt == 0 {
+                format!("{name}.damaged-{stamp}")
+            } else {
+                format!("{name}.damaged-{stamp}-{attempt}")
+            };
+            let claimed = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path.with_file_name(&target));
+            match claimed {
+                Ok(_placeholder) => {
+                    std::fs::rename(path, path.with_file_name(&target))?;
+                    return Ok(target);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::other("too many kept audit logs with one name"))
+    }
+
+    /// Write a `log_set_aside` row that names a kept log.
+    fn record_set_aside(&self, name: String) -> io::Result<()> {
+        self.record_admitted(&AuditRow {
+            request: crate::os_random::array()
+                .map_err(|_| io::Error::other("random source unavailable"))?,
+            uid: 0,
+            account_name: String::new(),
+            node_name: String::new(),
+            node: 0,
+            key_name: name,
+            host: None,
+            time: now().map_err(|_| io::Error::other("clock unavailable"))?,
+            result: UseResult::LogSetAside,
+        })
+    }
+
+    /// Name every kept log that no row of this log names.
+    ///
+    /// A power loss after a set-aside but before its first row was durable leaves a kept
+    /// file the listing never mentions. The names are normally in the first rows, so the
+    /// first 64 KiB is read first and the whole file only when a name is still missing.
+    fn report_unnamed_kept_logs(&self) -> io::Result<()> {
+        use std::os::unix::fs::FileExt as _;
+        let Some(directory) = self.path.parent() else {
+            return Ok(());
+        };
+        let Some(name) = self.path.file_name().and_then(|name| name.to_str()) else {
+            return Ok(());
+        };
+        let prefix = format!("{name}.damaged-");
+        let mut kept: Vec<String> = std::fs::read_dir(directory)?
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|file| file.starts_with(&prefix))
+            // An empty file is a claimed name whose rename never happened.
+            .filter(|file| std::fs::metadata(directory.join(file)).is_ok_and(|meta| meta.len() > 0))
+            .collect();
+        if kept.is_empty() {
+            return Ok(());
+        }
+        let writer = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("proxy audit unavailable"))?;
+        let length = Self::data_end(&writer.file)?;
+        for limit in [64 * 1024, u64::MAX] {
+            let mut block = vec![0_u8; usize::try_from(length.min(limit)).unwrap_or(usize::MAX)];
+            writer.file.read_exact_at(&mut block, 0)?;
+            for line in block.split(|byte| *byte == b'\n') {
+                if let Ok(row) = serde_json::from_slice::<AuditRow>(line)
+                    && row.result == UseResult::LogSetAside
+                {
+                    kept.retain(|file| *file != row.key_name);
+                }
+            }
+            if kept.is_empty() || length <= limit {
                 break;
             }
-            target = format!("{name}.damaged-{stamp}-{attempt}");
         }
-        std::fs::rename(path, path.with_file_name(&target))?;
-        Ok(target)
+        drop(writer);
+        for file in kept {
+            self.record_set_aside(file)?;
+        }
+        Ok(())
     }
 
     /// Check the opened file before using it. A read never creates or repairs the log.
@@ -432,6 +532,9 @@ impl Audit {
         let mut data = zeroize::Zeroizing::new(Vec::with_capacity(512 + 6 * text_len));
         serde_json::to_writer(&mut *data, row)?;
         data.push(b'\n');
+        if data.len() > MAX_AUDIT_ROW_BYTES {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let mut guard = self
             .file
             .lock()
@@ -440,6 +543,12 @@ impl Audit {
         let _disk_guard = Self::lock_disk(&writer.file, FlockArg::LockExclusive)?;
         if check_admission {
             self.sync.check_admission()?;
+        }
+        // Another process may have set this log aside. Rows written to the kept file would
+        // never be listed, so stop until the next open. Checked on every append: an
+        // intact kept file passes the tail check below, so the slow path alone never sees it.
+        if !Self::is_path_file(&writer.file, &self.path)? {
+            return Err(io::Error::other("proxy audit log was replaced"));
         }
         // Another process may have appended, or a torn row may sit at the end.
         if !Self::tail_is_current(&writer.file, writer.tail)? {
@@ -480,6 +589,17 @@ impl Audit {
         use std::os::unix::fs::FileExt as _;
         let length = file.metadata()?.len();
         file.write_all_at(&vec![0_u8; AUDIT_CHUNK_LEN], length)
+    }
+
+    /// Say whether the open file is still the file at `path` (same device and inode).
+    fn is_path_file(file: &File, path: &std::path::Path) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt as _;
+        let open = file.metadata()?;
+        match std::fs::metadata(path) {
+            Ok(named) => Ok(named.dev() == open.dev() && named.ino() == open.ino()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Check that the cached tail still sits right after a committed row.
