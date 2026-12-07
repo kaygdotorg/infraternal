@@ -46,7 +46,7 @@ export interface Showing {
 
 /** True when the window has a themes editor, a panel the source offers, a backed setting, or data to list. */
 export function hasContent(comp: ComponentDef, group: GroupDef, showing: Showing): boolean {
-  if (group.themes) return true;
+  if (group.themes || group.browserExtension) return true;
   if (group.networks) return showing.networks === true;
   // Without the controls the window can still list facts the source holds, so this only adds a reason to show it.
   if (group.updates && showing.updates === true) return true;

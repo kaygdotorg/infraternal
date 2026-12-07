@@ -21,6 +21,8 @@ import { SETTING_DEFS, type SettingDef } from "./definitions.on-demand";
 import type { Spot } from "./model";
 import { updatesSource } from "../updates/source";
 import { routesSource } from "../mesh/networks";
+import { confirmForExtension } from "../../browser-extension-confirm";
+import { createExtensionList } from "../../browser-extension-row";
 
 /** Live rows by window and setting, so ⌘K can show one. A window registers on render and leaves on cleanup. */
 const live = new Map<string, Map<string, SettingRow>>();
@@ -145,6 +147,19 @@ export function renderGroup(
   if (routes) {
     let gone = false, stop: (() => void) | undefined;
     void onDemand(() => import("../mesh/networks-panel.on-demand")).then((mod) => { if (!gone) stop = mod.renderNetworks(cx, pane, routes); });
+    disposers.push(() => { gone = true; stop?.(); });
+  }
+  // The Browser Extension window (#580, J1879): the extension of this browser and the link to the account. Both chunks load when it draws.
+  if (group.browserExtension) {
+    let gone = false, stop: (() => void) | undefined;
+    void onDemand(() => import("../../browser-extension-connect.on-demand")).then((connect) => {
+      if (gone) return;
+      const controller = connect.createPageExtensionConnect(confirmForExtension);
+      const list = createExtensionList(controller, { heading: false });
+      pane.append(list.root);
+      void controller.refresh();
+      stop = () => { list.dispose(); controller.dispose(); list.root.remove(); };
+    });
     disposers.push(() => { gone = true; stop?.(); });
   }
   const data = updates || routes ? undefined : source.data?.(comp.id, group.id);
