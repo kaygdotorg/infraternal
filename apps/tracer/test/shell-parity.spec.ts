@@ -292,12 +292,15 @@ test("a maximised window covers the app and Escape brings it back", async ({ pag
   await expect(page.locator(".ui-window[data-maximised]")).toHaveCount(0);
 });
 
-test("the phone's sidebar is a panel over the page, leaves a strip of it, and lists the section", async ({ browser }) => {
+test("the phone's sidebar is a panel over the page, leaves a strip of it, and lists every section", async ({ browser }) => {
   const context = await browser.newContext({ hasTouch: true });
   const page = await context.newPage();
   await open(page, 390, "#/mesh");
   await page.getByRole("button", { name: "Show sidebar" }).click();
-  await expect(page.locator(".sh-sidebar-title")).toHaveText("Mesh");
+  // Owner, 2026-12-06: the drawer is the desktop sidebar's list, the section on screen open; the heading above it is not drawn.
+  await expect(page.locator(".sh-sidebar .bm-head:visible").first()).toBeVisible();
+  expect(await page.locator(".sh-sidebar .bm-head:visible").count(), "every section is listed").toBeGreaterThan(1);
+  await expect(page.locator(".sh-sidebar .bm-sec[data-open] > .bm-head")).toContainText("Mesh");
   // Owner, 2026-12-04: a slide-over, not a separate page. The page stays where it is and a 56 px strip of it shows beside the panel.
   await expect.poll(() => page.locator(".sh-sidebar").evaluate((el) => Math.round(el.getBoundingClientRect().right))).toBe(390 - 56);
   expect(await page.locator(".sh-main").evaluate((el) => el.getBoundingClientRect().left), "the page is not pushed aside").toBe(0);
@@ -318,20 +321,20 @@ for (const width of [390, 1440]) {
     await expect(heading).toHaveCSS("opacity", "1");
     // The blur is one short run at the very top: what stands at the header's end is nearly sharp.
     await scrollTo(200);
-    // A phone's page edge is not drawn (shell.css, as in the mockup): the sticky row's own band is the blur, one short run as tall as the row (18 px + 44 px).
+    // A phone's page edge is not drawn (shell.css, as in the mockup): the sticky row's own band is the blur, one short run as tall as the row (18 px + 44 px) plus its 20 px blur run.
     const edge = width < PHONE ? page.locator(".sh-compact-title[data-on] .sh-compact-band").first() : page.locator('.sh-body > .ui-edge[data-side="top"][data-on]').first();
     await expect(edge).toBeVisible();
-    expect((await edge.boundingBox())!.height).toBeLessThanOrEqual(width < PHONE ? 64 : 48); // owner, 2026-12-04: the desktop edge fades over 48 (was 32); the phone band is unchanged
+    expect((await edge.boundingBox())!.height).toBeLessThanOrEqual(width < PHONE ? 88 : 48); // owner, 2026-12-04: the desktop edge fades over 48 (was 32); the phone band is the row (62) and its 20 px run (2026-12-06)
     if (width < PHONE) {
       // A phone has no pill: the dock names the page, and scrolling does not change its words.
-      await expect(page.locator(".sh-dock-name").first()).toContainText("Themes");
+      await expect(page.locator(".sh-dock-name").first()).toContainText("Appearance");
       await context.close();
       return;
     }
     const pill = page.locator(".ui-window-pill:visible").first();
     const label = await pill.getAttribute("aria-label");
     const words = (await topBand(page)).pill;
-    for (const [top, want] of [[120, "Themes"], [400, "Colour"], [99_999, ""]] as const) {
+    for (const [top, want] of [[120, "Appearance"], [400, "Colour"], [99_999, ""]] as const) {
       await scrollTo(top);
       await expect.poll(async () => (await topBand(page)).place, String(top)).toContain(want);
       // The words are on screen once: the heading they came from is not drawn, but stays in the page.
@@ -348,11 +351,12 @@ for (const width of [390, 1440]) {
     await pill.click();
     await expect(page.getByRole("menuitem").first()).toBeVisible();
     await page.keyboard.press("Escape");
-    // Rows are gone before they touch the header, which hands its wheel on to the page.
+    // The header hands its wheel on to the page.
     const gone = await body.evaluate((el) => Number.parseFloat(getComputedStyle(el).getPropertyValue("--ui-edge-top")) - Number.parseFloat(getComputedStyle(el).getPropertyValue("--ui-edge-top-run")));
     const header = (await page.locator(".ui-window-head:visible").first().boundingBox())!;
     expect(Math.abs((await body.boundingBox())!.y + gone - header.y - header.height)).toBeLessThanOrEqual(1);
-    await expect(body).toHaveCSS("mask-image", /linear-gradient/);
+    // Owner, 2026-12-04: no fade over the content, only the blur.
+    await expect(body).toHaveCSS("mask-image", "none");
     await scrollTo(400);
     await page.mouse.move(header.x + header.width / 2, header.y + header.height / 2);
     await page.mouse.wheel(0, -80);

@@ -22,6 +22,7 @@ import { suffixRoute } from "../route";
 import { quickTerminalEnabled, setQuickTerminalEnabled } from "./quick-terminal.on-demand";
 import { onPicturesChange, picturesEnabled, setPicturesEnabled } from "../../canvas/themes/pictures";
 import { mountFrameMeter } from "../settings-meter";
+import { isHomeScreenApp } from "../../../../../packages/ui/src/home-screen-nudge";
 import { isBrowserMeshPeerEnabled, onBrowserMeshPeerFlagChange, setBrowserMeshPeerEnabled } from "../../browser-peer-flag";
 
 /** The existing signed-in Settings services and the shell's opener. */
@@ -178,6 +179,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
   const overview = (context: ViewContext): MountedView => {
     const definitions = new Map<string, WindowTarget>();
     const developer = { section: "settings", kind: "developer", ref: "" };
+    const device = { section: "settings", kind: "device", ref: "" };
     /** Opens the selected item in the shell. */
     const open = (id: string): void => {
       const target = definitions.get(id);
@@ -209,6 +211,8 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         });
         return items.length ? [{ id: comp.id, heading: comp.title, items }] : [];
       });
+      definitions.set("device", device);
+      groups.push({ id: "device", items: [{ id: "device", title: "This device", icon: ICON.device }] });
       definitions.set("developer", developer);
       groups.push({ id: "developer", items: [{ id: "developer", title: "Developer", icon: ICONS.code }] });
       if (deps.phoneBar) {
@@ -244,6 +248,23 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
       },
     });
   }
+  // What belongs to this device alone. The Home Screen guide is here for good: the nudge in an iPhone Safari tab can be dismissed, this cannot go away.
+  registry.register({
+    section: "settings", kind: "device", title: "This device", icon: ICON.device, order: 70,
+    route: suffixRoute(["this-device"]), navigation: () => "",
+    mount(context) {
+      context.setTitle("This device", "Settings");
+      const group = createInsetGroup("Home Screen");
+      const show = document.createElement("button");
+      show.type = "button";
+      show.className = "ui-list-tint ui-a2hs-row";
+      show.textContent = isHomeScreenApp() ? "You are using the Home Screen app. Show the steps anyway" : "Show me how to add it to the Home Screen";
+      show.addEventListener("click", () => { void onDemand(() => import("../home-nudge.on-demand")).then(({ showHomeScreenGuide }) => showHomeScreenGuide(context.stage, false)); });
+      group.card.append(show);
+      context.body.append(group.root);
+      return { dispose() { group.root.remove(); } };
+    },
+  });
   registry.register({
     section: "settings", kind: "developer", title: "Developer", icon: ICONS.code, order: 80,
     route: suffixRoute(["developer"]), navigation: () => "",
@@ -297,7 +318,9 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
 
   for (const spot of spots(SETTINGS_MAP).filter(supported)) {
     const { comp, group } = spot;
-    const title = titleFor(spot);
+    // The Presets page is the Appearance window's first page: the window, its tab and its heading say Appearance, and Presets is the heading of a section
+    // inside it (owner, 2026-12-06: "why did appearance become presets instead of presets becoming a nested section?"). The sidebar leaf still says Presets.
+    const title = group.themes ? comp.title : titleFor(spot);
     const kind = kindFor(spot);
     const route = suffixRoute(pathFor(spot), "optional");
     /** Checks the current capability before allowing a route or its setting row. */
@@ -316,7 +339,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         },
       },
       async mount(context) {
-        context.setTitle(title, comp.title);
+        context.setTitle(title, group.themes ? undefined : comp.title);
         if (!isAvailable()) {
           status(context.body, "This setting is unavailable.");
           return { dispose() {} };
@@ -372,6 +395,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         const spot = live.find((item) => item.comp.id === page && item.group.id === group);
         return spot ? [entry(row.label, row.icon, targetFor(spot, id), row.hint)] : [];
       }),
+      entry("This device", ICONS.terminal, { section: "settings", kind: "device", ref: "" }, "Home Screen"),
       entry("Developer", ICONS.code, { section: "settings", kind: "developer", ref: "" }, "Frame rate meter"),
       entry("Browser mesh peer", ICONS.code, { section: "settings", kind: "developer", ref: "" }, "Developer"),
       ...(deps.phoneBar ? [entry("Tab bar", ICONS.gear, tabBarTarget, "Phone navigation")] : []),

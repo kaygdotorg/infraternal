@@ -80,7 +80,7 @@ export interface ComponentDef {
 export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "appearance", title: "Appearance", icon: "appearance", groups: [
     // A theme holds Colour, backgrounds, tint, blur, grain, font and UI size, so one window edits all of them (D322, D338): the Font and Size windows are part of it.
-    { id: "themes", title: "Themes", themes: true },
+    { id: "themes", title: "Presets", themes: true },
     { id: "layout", title: "Layout", panel: "windows" },
   ] },
   { id: "terminal", title: "Terminal", icon: "terminal", groups: [
