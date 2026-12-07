@@ -340,7 +340,8 @@ impl Audit {
         if let Some(name) = set_aside {
             // The first row of the new file names the old one, so the listing shows it.
             audit.record_admitted(&AuditRow {
-                request: crate::os_random::array().map_err(|_| io::Error::other("random source unavailable"))?,
+                request: crate::os_random::array()
+                    .map_err(|_| io::Error::other("random source unavailable"))?,
                 uid: 0,
                 account_name: String::new(),
                 node_name: String::new(),
