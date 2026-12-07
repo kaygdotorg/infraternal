@@ -129,7 +129,7 @@ test("⌘K has one row per group and one per setting, and a setting is findable 
 test("⌘K offers a setting only when something stores it", () => {
   const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), (id) => id === "app-key");
   expect(entries.filter((e) => e.action.split(".").length === 3).map((e) => e.label)).toEqual(["Ligatures", "Keys last", "Invite someone"]);
-  expect(entries.length).toBe(spots(SETTINGS_MAP).length + 2);
+  expect(entries.length).toBe(spots(SETTINGS_MAP).length + 3);
 });
 
 test("the table and the definitions agree: every id in a window is defined, and every definition is in a window", () => {
