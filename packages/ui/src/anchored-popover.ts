@@ -99,7 +99,10 @@ export interface AnchoredPopover {
 
 /** The window header's padding: the gap kept between the popover and its window's edges. */
 const INSET = 8;
-/** The margin a popover keeps from the bottom edge of the screen: the shell's window inset (16), so a tall menu never touches the edge (J1752). */
+/**
+ * The gutter a popover keeps from the screen's edges: the shell's window inset (16), the same gutter windows and bars keep on a phone. A tall menu
+ * never touches the bottom edge (J1752), and a menu anchored to a screen-level control never touches a side (D468, J1957).
+ */
 const EDGE = 16;
 const reduced = (): boolean => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -152,7 +155,9 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
       const aLeft = (box.left - hr.left) / zoom - bl, aRight = (box.right - hr.left) / zoom - bl, aBottom = (box.bottom - hr.top) / zoom - bt;
       const innerW = inside.clientWidth, innerH = inside.clientHeight;
       const room = Math.min((options.maxWidth ?? 400) * currentUiScale(), innerW - INSET * 2);
-      if (options.hug) { root.style.width = ""; root.style.maxWidth = `${Math.round(room)}px`; }
+      // An absolutely placed box shrinks to the room right of its current `left`, so a hugging popover is measured from the left edge;
+      // measured where it last stood, it reads narrower than it will be and the clamp below lets it run past the edge (J1957).
+      if (options.hug) { root.style.width = ""; root.style.left = "0px"; root.style.maxWidth = `${Math.round(room)}px`; }
       const width = options.hug ? Math.min(room, root.offsetWidth) : room;
       const wanted = options.align === "end" ? aRight - width
         : options.align === "centre" ? (aLeft + aRight - width) / 2 : aLeft;
@@ -173,9 +178,11 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
     const screen = stage.getBoundingClientRect();
     // An anchor outside any window (the sidebar's footer, the "+" beside the top pill) is bounded by the screen it floats over.
     const win = screen;
-    const inset = INSET;
+    // The screen's gutter, not the window header's padding: nothing frames this popover but the screen itself.
+    const inset = EDGE;
     const room = Math.min((options.maxWidth ?? 400) * currentUiScale(), win.width - inset * 2);
-    if (options.hug) { root.style.width = ""; root.style.maxWidth = `${Math.round(room)}px`; }
+    // Measured from the left edge, for the reason given in the window path above.
+    if (options.hug) { root.style.width = ""; root.style.left = "0px"; root.style.maxWidth = `${Math.round(room)}px`; }
     const width = options.hug ? Math.min(room, root.offsetWidth) : room;
     const wanted = options.align === "end" ? box.right - width
       : options.align === "centre" ? box.left + (box.width - width) / 2 : box.left;
