@@ -13,6 +13,27 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# Every row of `scripts/verify iterate` (GATE_ROWS) and the rows only `fast` adds. A row moved,
+# renamed or dropped must change this list in the same commit, so a lost check is visible.
+GATE_ROWS = [
+    "Nix Cargo vendoring", "Nix release inputs", "fmt", "migration names", "migration tooling tests",
+    "migration fixture", "VT native fmt", "CLI plugin compile-out", "clippy", "release feature sets",
+    "macOS compile", "iOS compile", "iOS dependency guard", "Windows compile", "browser core",
+    "SSH runtime test helper", "real-binary fixture paths", "latency report (D375)",
+    "latency fixture (D375)", "nightly latency run", "head-to-head kit tests",
+    "Traefik component manifest", "release component publication", "release signer",
+    "staged Mac signing", "test", "VNC Apple account probe", "tracer unit suite",
+    "browser extension tests", "SSH inode reuse fixture", "shim process-per-user",
+    "shim feature sets", "cargo-deny", "gate architecture", "doc coverage ratchet",
+    "shape lints off (D351)", "doc comments on diff", "fixed test waits", "TypeScript gate",
+]
+FINAL_ONLY_ROWS = [
+    "privileged integration", "mesh carrier recovery", "probe release exclusion",
+    "nightly fuzz reporter", "strict umask fixtures", "nightly browser suite reporter",
+    "nightly up-approval run", "static builds", "hidden browser app work",
+]
+
+
 def verify_resolves_cargo():
     """Reject a failed Cargo command despite a stale adapter override in the parent."""
     with tempfile.TemporaryDirectory() as scratch:
@@ -131,6 +152,12 @@ def main():
                 ],
                 cwd=ROOT, capture_output=True, text=True, check=True,
             )
+            # No row may be lost when rows move between lanes (#789): every row of the serial
+            # gate it replaced runs exactly once, plus the TypeScript gate and the hidden browser
+            # row, which used to run outside the table.
+            ran = sorted(line[4:] for line in result.stdout.splitlines() if line.startswith("RUN "))
+            expected = sorted(GATE_ROWS + (FINAL_ONLY_ROWS if mode == "final" else []))
+            assert ran == expected, (sorted(set(ran) ^ set(expected)), result.stdout)
             runs_static = "RUN static builds\n" in result.stdout
             assert runs_static == (mode == "final"), result.stdout
             assert "RUN test\n" in result.stdout, result.stdout

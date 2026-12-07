@@ -32,6 +32,10 @@ rust_run_gate() {
     fi
     RUST_GATE_ROWS+=("${name}|${result}")
     printf '(%s: %ss)\n' "$name" "$((SECONDS - started))"
+    # A background lane (rust_lane_start) also reports each row on the gate's own output.
+    if [[ -n "${RUST_GATE_LANE:-}" ]]; then
+        { printf '[%s lane] %s: %s (%ss)\n' "$RUST_GATE_LANE" "$name" "$result" "$((SECONDS - started))" >&3; } 2>/dev/null || :
+    fi
 }
 
 # Like rust_run_gate, but exit 77 records SKIP instead of a failure: for rows
@@ -662,16 +666,59 @@ test_nightly_browser_reporter() (
     python3 scripts/test-nightly-browser-suite.py
 )
 
-# Runs the Rust gate. Mode "final" (scripts/verify fast) is the full gate. Mode
-# "iterate" (scripts/verify iterate) runs every check except the static
-# release builds and what only they can check (linkage, D244 key heap, D243
-# size), which dominate the time and are rechecked by the final mode.
-rust_verify_fast() {
-    local mode="${1:-final}"
+# Lane rows: each lane function runs its rows with rust_run_gate, in this order, and
+# rust_verify_fast runs the lanes side by side (D481, #789). The split follows what a
+# row builds, so lanes rarely wait for each other's Cargo lock:
+#   host    the workspace debug build in the gate's target: clippy, the test row and
+#           everything that reuses its artifacts (shim, privileged, mesh, fixtures);
+#   cross   other targets and feature graphs, in a nested target of their own
+#           ($target/lanes/cross, deleted with the gate's target): compile-outs, macOS,
+#           iOS, Windows, WebAssembly and the two static release builds;
+#   scripts Python, Bun and Nix checks, then the TypeScript gate. They build little.
+# Mode "final" (scripts/verify fast) is the full gate. Mode "iterate" (scripts/verify
+# iterate) runs every check except the static release builds and what only they can
+# check (linkage, D244 key heap, D243 size) and the other final-only rows below.
+rust_lane_host() {
+    local mode="$1"
+    rust_run_gate "clippy" cargo clippy --workspace --all-targets --locked -- -D warnings
+    rust_run_gate "SSH runtime test helper" cargo build --locked -p infraternal-plugin-ssh --example recovery-helper
+    rust_run_gate "test" rust_test_workspace
+    # This probe is opt-in and stays outside the release feature sets.
+    rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
+    rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
+    # The shared host (#205) patches the native engine and its allocator;
+    # the workspace run builds neither. Its shim lib tests are the gate.
+    rust_run_gate "shim process-per-user" cargo test --locked --package infraternal-shim --features process-per-user --lib
+    rust_run_gate "shim feature sets" rust_shim_feature_sets
+    if [[ "$mode" == final ]]; then
+        rust_run_gate_skippable "privileged integration" verify_privileged
+        rust_run_gate "mesh carrier recovery" verify_mesh_carriers
+        rust_run_gate "nightly fuzz reporter" verify_nightly_fuzz
+        rust_run_gate "strict umask fixtures" rust_test_strict_umask
+    fi
+}
 
-    RUST_GATE_ROWS=()
-    RUST_GATE_FAILED=0
+# The cross lane; see rust_lane_host. Its caller points CARGO_TARGET_DIR at the nested target.
+rust_lane_cross() {
+    local mode="$1"
+    rust_run_gate "CLI plugin compile-out" rust_check_cli_plugin_compile_out
+    rust_run_gate "release feature sets" rust_check_release_feature_sets
+    # cfg(target_os = "macos") code, type-checked from Linux; SKIP on a Mac (#260).
+    rust_run_gate_skippable "macOS compile" rust_check_macos_compile
+    # iPhone targets, type-checked from Linux (#580).
+    rust_run_gate_skippable "iOS compile" rust_check_ios_compile
+    rust_run_gate_skippable "Windows compile" rust_check_windows_compile
+    # The Secrets core as the web app runs it (#609).
+    rust_run_gate "browser core" rust_check_browser_core
+    if [[ "$mode" == final ]]; then
+        rust_run_gate "probe release exclusion" python3 scripts/test-runtime-probe-gating.py
+        rust_run_gate "static builds" rust_static_build_check
+    fi
+}
 
+# The scripts lane; see rust_lane_host.
+rust_lane_scripts() {
+    local mode="$1"
     rust_run_gate "Nix Cargo vendoring" scripts/check-nix-vendor
     # Pinned inputs of the shipped Nix package; cached unless a pin moved (#476).
     rust_run_gate "Nix release inputs" scripts/check-nix-release-inputs
@@ -680,18 +727,8 @@ rust_verify_fast() {
     rust_run_gate "migration tooling tests" python3 scripts/test-migration-names.py
     rust_run_gate "migration fixture" python3 scripts/build-migration-fixture.py --check
     rust_run_gate "VT native fmt" zig fmt --check crates/infraternal-shim/native/*.zig
-    rust_run_gate "CLI plugin compile-out" rust_check_cli_plugin_compile_out
-    rust_run_gate "clippy" cargo clippy --workspace --all-targets --locked -- -D warnings
-    rust_run_gate "release feature sets" rust_check_release_feature_sets
-    # cfg(target_os = "macos") code, type-checked from Linux; SKIP on a Mac (#260).
-    rust_run_gate_skippable "macOS compile" rust_check_macos_compile
-    # iPhone targets, type-checked from Linux, and what must stay out of their dependency graph (#580).
-    rust_run_gate_skippable "iOS compile" rust_check_ios_compile
+    # What must stay out of the iPhone dependency graph (#580).
     rust_run_gate "iOS dependency guard" rust_check_ios_dependency_guard
-    rust_run_gate_skippable "Windows compile" rust_check_windows_compile
-    # The Secrets core as the web app runs it (#609).
-    rust_run_gate "browser core" rust_check_browser_core
-    rust_run_gate "SSH runtime test helper" cargo build --locked -p infraternal-plugin-ssh --example recovery-helper
     rust_run_gate "real-binary fixture paths" python3 scripts/test-agent-fixture.py
     rust_run_gate "latency report (D375)" python3 scripts/test-latency-report.py
     rust_run_gate "latency fixture (D375)" python3 scripts/test-verify-latency.py
@@ -703,16 +740,8 @@ rust_verify_fast() {
     rust_run_gate "release signer" bun test scripts/release/worker.test.ts
     # The Mac signing script runs here against stand-ins for Apple's tools (D321, #580).
     rust_run_gate "staged Mac signing" python3 scripts/release/sign_staged_test.py
-    rust_run_gate "test" rust_test_workspace
-    # This probe is opt-in and stays outside the release feature sets.
-    rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
     rust_run_gate "tracer unit suite" ts_verify_units
     rust_run_gate "browser extension tests" extension_verify_units
-    rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
-    # The shared host (#205) patches the native engine and its allocator;
-    # the workspace run builds neither. Its shim lib tests are the gate.
-    rust_run_gate "shim process-per-user" cargo test --locked --package infraternal-shim --features process-per-user --lib
-    rust_run_gate "shim feature sets" rust_shim_feature_sets
     rust_run_gate "cargo-deny" cargo deny check
     rust_run_gate "gate architecture" python3 scripts/test-verify-architecture.py
     rust_run_gate "doc coverage ratchet" verify_doc_coverage
@@ -720,17 +749,112 @@ rust_verify_fast() {
     rust_run_gate "doc comments on diff" verify_diff_docs
     rust_run_gate "fixed test waits" python3 scripts/verify.d/diff-practices.py sleeps "${VERIFY_QUICK_BASE:-origin/dev}"
     if [[ "$mode" == final ]]; then
-        rust_run_gate_skippable "privileged integration" verify_privileged
-        rust_run_gate "mesh carrier recovery" verify_mesh_carriers
-        rust_run_gate "probe release exclusion" python3 scripts/test-runtime-probe-gating.py
-        rust_run_gate "nightly fuzz reporter" verify_nightly_fuzz
-        rust_run_gate "strict umask fixtures" rust_test_strict_umask
         rust_run_gate "nightly browser suite reporter" test_nightly_browser_reporter
         # The nightly `up` join proof on compute01 (#580): its decisions and root-script invariants, no host.
         rust_run_gate "nightly up-approval run" python3 scripts/test-nightly-up-approval.py
-        rust_run_gate "static builds" rust_static_build_check
     fi
+    # Shared UI, protocol and tracer checks, the production web build and its Settings specs (ts.sh).
+    rust_run_gate "TypeScript gate" ts_verify_fast
+}
+
+# Runs one lane in the background: its output goes to <dir>/<lane>.log, a one-line
+# result per row goes to the gate's own output as it ends (fd 3), and its rows and
+# wall time to <dir>/<lane>.rows for rust_verify_fast. RUST_GATE_LANE is a plain
+# shell variable, never exported, so row commands never see it.
+rust_lane_start() {
+    local lane="$1" mode="$2" dir="$3" target="$4"
+    {
+        RUST_GATE_LANE="$lane"
+        RUST_GATE_ROWS=()
+        RUST_GATE_FAILED=0
+        local started=$SECONDS
+        CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$target" "rust_lane_$lane" "$mode"
+        rust_lane_save "$lane" "$dir" $((SECONDS - started))
+    } 3>&1 >"$dir/$lane.log" 2>&1 &
+}
+
+# Writes the current lane's rows (name|result per line) and its wall time for the summary.
+rust_lane_save() {
+    local lane="$1" dir="$2" seconds="$3" row
+    {
+        printf 'lane|%s|%s|%s\n' "$lane" "$seconds" "$RUST_GATE_FAILED"
+        for row in "${RUST_GATE_ROWS[@]}"; do printf '%s\n' "$row"; done
+    } >"$dir/$lane.rows"
+}
+
+# Adds one saved lane's rows to this shell's summary; a lane that saved nothing failed.
+rust_lane_collect() {
+    local lane="$1" dir="$2" line kind name seconds failed
+    if [[ ! -s "$dir/$lane.rows" ]]; then
+        RUST_GATE_ROWS+=("${lane} lane|FAIL (no result)")
+        RUST_GATE_FAILED=1
+        return
+    fi
+    while IFS= read -r line; do
+        if [[ "$line" == lane\|* ]]; then
+            IFS='|' read -r kind name seconds failed <<<"$line"
+            RUST_GATE_LANE_TIMES+=("${name} ${seconds}s")
+            ((failed == 0)) || RUST_GATE_FAILED=1
+        else
+            RUST_GATE_ROWS+=("$line")
+        fi
+    done <"$dir/$lane.rows"
+}
+
+# Runs the whole gate: the three lanes side by side, then the rows that need two lanes'
+# output, then one summary of every row. VERIFY_LANES=0 runs the same lanes one after
+# another (same rows, same targets), for a host short of memory or for reading a log.
+# The host lane prints live; the other two lanes' logs follow it in full, and each of
+# their rows prints one "[lane] row: result" line as it ends.
+rust_verify_fast() {
+    local mode="${1:-final}"
+    local target="${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}"
+    local cross_target="$target/lanes/cross"
+    local dir lane
+    dir="$(mktemp -d)" || return 1
+
+    RUST_GATE_ROWS=()
+    RUST_GATE_FAILED=0
+    RUST_GATE_LANE_TIMES=()
+    if [[ "${VERIFY_LANES:-1}" == 0 ]]; then
+        for lane in host cross scripts; do
+            local lane_target="$target"
+            [[ "$lane" != cross ]] || lane_target="$cross_target"
+            rust_lane_start "$lane" "$mode" "$dir" "$lane_target"
+            wait "$!" || :
+            printf '\n==> %s lane log\n' "$lane"
+            cat -- "$dir/$lane.log"
+        done
+    else
+        rust_lane_start cross "$mode" "$dir" "$cross_target"
+        local cross_pid=$!
+        rust_lane_start scripts "$mode" "$dir" "$target"
+        local scripts_pid=$!
+        (
+            RUST_GATE_ROWS=()
+            RUST_GATE_FAILED=0
+            local started=$SECONDS
+            CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$target" rust_lane_host "$mode"
+            rust_lane_save host "$dir" $((SECONDS - started))
+        ) || :
+        wait "$cross_pid" || :
+        wait "$scripts_pid" || :
+        for lane in cross scripts; do
+            printf '\n==> %s lane log\n' "$lane"
+            cat -- "$dir/$lane.log"
+        done
+    fi
+    for lane in host cross scripts; do
+        rust_lane_collect "$lane" "$dir"
+    done
+    # Needs the cross lane's static binary and the scripts lane's production web build.
+    if [[ "$mode" == final ]]; then
+        CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$cross_target" \
+            rust_run_gate "hidden browser app work" verify_hidden_work
+    fi
+    rm -rf -- "$dir"
     rust_print_summary
+    printf 'lane wall times: %s\n' "${RUST_GATE_LANE_TIMES[*]}"
 
     return "$RUST_GATE_FAILED"
 }

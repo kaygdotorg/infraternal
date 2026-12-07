@@ -274,12 +274,8 @@ case "$1" in
         # Check compression of staged release assets before the Rust build.
         (cd -- "$repo_root/apps/tracer" && bun test ./precompress.test.ts)
         python3 "${script_dir}/latency_proxy.py" self-test --samples 3 --forwarding-only
+        # Every Rust, script, TypeScript and browser row, in parallel lanes (rust.sh, #789).
         CARGO_TARGET_DIR="$target_dir" rust_verify_fast "$mode"
-        CARGO_TARGET_DIR="$target_dir" ts_verify_fast
-        if [[ "$mode" == final ]]; then
-            printf '\n==> Required hidden browser app work\n'
-            verify_hidden_work
-        fi
         if [[ "$mode" == iterate ]]; then
             printf '\nITERATE gate passed. This is not the final gate: run scripts/verify fast before reporting done.\n'
         fi
