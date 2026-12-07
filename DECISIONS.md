@@ -6811,3 +6811,21 @@ access (#341 B19).
      random id (D461). Revisit when the HPKE draft is published and browsers
      ship it.
      - **Rejected:** no Web Push until browsers offer PQ.
+475. **Nothing depends on the app being in the foreground; "Command
+     finished" uses a content-free signal (owner, 2026-12-07, #770):**
+     "agreed" and "nothing should depend on the user having the app
+     foregrounded". When a command ends, the shim tells the infraternal
+     agent, which tells the server that session X ended at time T; the
+     server sends the push (fixed title and random id, D461). The command,
+     its output and its exit status stay end-to-end. The server learns
+     nothing it cannot already infer from the session's traffic. Every
+     feature must keep working while no window is open or foregrounded.
+     - **Rejected:** notifications only while a window is open.
+476. **GotaTun spins briefly before parking when idle, on Linux (owner,
+     2026-12-07, #260, Z33):** "agreed". On by default on Linux with 2+
+     engine workers: up to 250 µs of spin before park, only after an idle
+     period, with the back-off that stops arming after 8 wasted spins. No
+     setting. Off on macOS, iOS and Windows. Measured: idle echo
+     225.7 -> 201.2 µs; idle CPU unchanged; extra CPU only for a steady
+     light trickle, capped by the back-off.
+     - **Rejected:** keeping park-only (slower first packet after a pause).
