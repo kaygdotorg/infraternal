@@ -6873,3 +6873,114 @@ access (#341 B19).
      #787):** "agreed" to J1970 Q4. It would add a second C crypto library
      for at most 15-20% on AVX-512 CPUs, and nothing on Zen 2 or Apple.
      - **Rejected:** testing it now.
+481. **Faster development: mockups in the product, a merge train, faster
+     gates (owner, 2026-12-07, #691):** the owner asked why the mockup took
+     so long to reach the product shell (J1951: 14 h from start to merge, of
+     which 5 h re-merging dev after it moved) and agreed to all five
+     recommendations:
+     - Mockups are built inside the product shell from real `packages/ui`
+       components, behind a flag, with mock data. Approval turns the flag on;
+       there is no separate port. Amends D452's order only in where the mockup
+       lives: research, grill, mockup, approval, then the slice.
+     - Branches reach dev through a merge train: a job gates its branch once;
+       the merge queue gates dev plus the waiting branches in order, in
+       batches, and splits a failing batch to find the cause. Jobs stop
+       re-merging dev and re-gating.
+     - A job measures where gate time goes and cuts it, target 30 minutes or
+       less (reuse build output, split rows across hosts, browser rows only
+       when web files change).
+     - The test server is updated to dev after every merge, and the owner
+       journeys run after each deploy.
+     - The iPhone Simulator walk on std becomes a script every UI branch can
+       run.
+     - **Rejected:** separate mockup code; every branch chasing dev with a
+       gate on its exact merged head; manual test deploys and phone walks.
+482. **GotaTun past 10 Gbit/s: the plan (owner, 2026-12-07, #787):** "agreed"
+     to J1970 G1, G2, G5 and G6.
+     - The scaling run at 2 and 4 cores per end borrows build01 for about an
+       hour (10 ARM cores, no SMT), with its gate slots held.
+     - Then a lanes prototype (several pipelines per tunnel, one byte limit
+       across lanes). The TUN adapter is a foundational choice: measured
+       candidates go to the owner first.
+     - io_uring and AF_XDP leave the 10 Gbit/s plan (system calls are under
+       10% of the cost).
+     - Standalone fork fixes are offered upstream one at a time, starting
+       with G02 ("one bad frame does not stop a direction").
+     - The owner asked why two VMs with a virtual NIC would not do: J1140
+       measured the cross-VM virtio link at about 3 Gbit/s, so it would
+       measure the link, not the engine.
+     - **Rejected:** a 25G two-machine rig now; io_uring/AF_XDP spikes;
+       keeping every patch private.
+483. **Local-feel typing (owner, 2026-12-07, #786; amends D130):** "agreed"
+     to J1966 T1-T8.
+     - Letters are predicted on every link where prediction is safe, not
+       only from about 60 ms, and also when a key is still unconfirmed after
+       250 ms.
+     - Prediction grows to zsh redraws first, then arrows and Enter, using the
+       shell's OSC 133 prompt marks so a guess never writes over output.
+     - One Rust prediction engine serves web (WASM), TUI and iOS, only if
+       one call stays under 2 ms in the browser.
+     - Keystrokes are sent twice as QUIC datagrams on the infraternal agent
+       leg and native clients on lossy links; the browser stays on WebSocket
+       (D63).
+     - The SQLite write for each key's acknowledgement is measured before
+       any change. A direct client-to-host path waits for a relay-detour row
+       in the latency report.
+     - A predicted letter looks like a real letter; above 160 ms of wait it
+       gets a faint underline (mockup first).
+     - **Rejected:** keeping the 60 ms threshold; letters only; one engine
+       per client; building the direct path first; always dim letters.
+484. **Background-first details (owner, 2026-12-07, #785; amends D312):**
+     "agreed" to J1968 Q3-Q8.
+     - Background notices: session end now, then each command of 10 s or
+       more, signalled by our own OSC 133 shell integration. Command text,
+       output and exit status stay end-to-end (D475).
+     - Layout edits made offline go into the offline edit queue (#769); no
+       more "keep this tab open".
+     - Chromium Background Sync sends queued changes from a closed tab only
+       if the queue stays sealed; Safari and Firefox send on next open.
+     - Host removal joins "Approval needed"; "Account recovery started" is a
+       security push that cannot be turned off.
+     - The iPhone push relay (D38) waits for the owner's Apple key step.
+     - A browser tab or extension stops being a mesh peer in the background:
+       a named platform limit, said in the UI.
+     - **Rejected:** session end only; D312 as written; keeping Chromium
+       peers alive with an offscreen document.
+485. **Shared Rust client core on the web (owner, 2026-12-07, #781; amends
+     D238):** "agreed" to J1964 C1-C6, with the owner's condition: "for the
+     ts -> rust move for a larger / more reusable client core please heavily
+     measure that it only results in increased perf, never lower".
+     - The web app may run the Rust client core for logic. The D88 wire codec
+       and the terminal frame path stay in TypeScript.
+     - First the words bundle, then the app-shell layout core (D418); the
+       terminal session state machine is measured before it moves.
+     - Binding rule (ENGINEERING.md): state lives in Rust; the web receives
+       row numbers and one string per screen, never a call per row.
+     - One client-core module, loaded after the first paint.
+     - TypeScript types from Rust: three generators are measured, then the
+       owner picks.
+     - Every move ships with a before/after benchmark in Chromium and
+       Mobile Safari (first use, steady calls, memory, bundle size). A move
+       that is slower or larger on any of them does not merge.
+     - **Rejected:** keeping D238's TypeScript-only web logic; per-row calls
+       across the boundary.
+486. **OIDC sign-in (owner, 2026-12-07, #783; amends D150 and D154):**
+     answers to J1962 Q1-Q8:
+     - One generic OIDC path with presets for authentik, Google and Apple,
+       and more presets "where it makes sense".
+     - An OIDC session may open the admin window (owner chose b).
+     - OIDC-only accounts are allowed; a passkey is optional (owner chose b).
+     - OIDC never recovers an account.
+     - A provider account is linked by issuer plus subject only, never by
+       email, through an invite or in Settings behind a tap.
+     - A removed person is cut off by provider push where offered plus a
+       daily recheck, instead of D154's 5-minute recheck with stored refresh
+       tokens.
+     - Community: accounts by invite or link; Enterprise: from provider
+       groups.
+     - Open: how hosted instances use Google and Apple (Q7, "needs to be
+       fleshed out more"); the client library (Q9) is the owner's choice
+       after measurement.
+     - **Rejected:** authentik-only; a passkey tap for the admin window
+       after OIDC sign-in; passkey-required accounts; email linking; the
+       5-minute recheck.
