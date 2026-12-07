@@ -1684,9 +1684,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1745,7 +1747,7 @@ dependencies = [
 [[package]]
 name = "gotatun"
 version = "0.11.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49#7eaa24f385f5f179947262ad839f2df53db85d49"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=e9fc584a298fc283f25847f80a38c9122abc9662#e9fc584a298fc283f25847f80a38c9122abc9662"
 dependencies = [
  "base64 0.22.1",
  "bitfield-struct",
@@ -1782,8 +1784,9 @@ dependencies = [
 [[package]]
 name = "gotatun-crypto"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49#7eaa24f385f5f179947262ad839f2df53db85d49"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=e9fc584a298fc283f25847f80a38c9122abc9662#e9fc584a298fc283f25847f80a38c9122abc9662"
 dependencies = [
+ "chacha20poly1305",
  "ring",
  "x25519-dalek",
 ]
@@ -1791,7 +1794,7 @@ dependencies = [
 [[package]]
 name = "gotatun-noise"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49#7eaa24f385f5f179947262ad839f2df53db85d49"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=e9fc584a298fc283f25847f80a38c9122abc9662#e9fc584a298fc283f25847f80a38c9122abc9662"
 dependencies = [
  "aead",
  "blake2",
@@ -1814,7 +1817,7 @@ dependencies = [
 [[package]]
 name = "gotatun-packet"
 version = "0.1.0"
-source = "git+https://github.com/kaygdotorg/gotatun?rev=7eaa24f385f5f179947262ad839f2df53db85d49#7eaa24f385f5f179947262ad839f2df53db85d49"
+source = "git+https://github.com/kaygdotorg/gotatun?rev=e9fc584a298fc283f25847f80a38c9122abc9662#e9fc584a298fc283f25847f80a38c9122abc9662"
 dependencies = [
  "bitfield-struct",
  "bytes",
@@ -2357,6 +2360,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "infraternal-browser-peer"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "getrandom 0.3.4",
+ "getrandom 0.4.3",
+ "gotatun",
+ "hkdf",
+ "infraternal-sig",
+ "libcrux-ml-kem",
+ "sha2",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+ "zeroize",
+]
+
+[[package]]
 name = "infraternal-canvas-model"
 version = "0.1.0"
 dependencies = [
@@ -2645,13 +2665,16 @@ name = "infraternal-plugin-relay"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "getrandom 0.4.3",
  "infraternal-plugin-api",
+ "infraternal-sig",
  "openssl",
  "quinn",
  "ring",
  "rustix",
  "rustls",
  "rustls-webpki",
+ "sha2",
  "tokio",
  "tokio-rustls",
 ]
@@ -3227,6 +3250,19 @@ dependencies = [
  "libcrux-platform",
  "libcrux-secrets",
  "libcrux-sha3",
+]
+
+[[package]]
+name = "libcrux-ml-kem"
+version = "0.0.12"
+source = "git+https://github.com/kaygdotorg/libcrux?rev=18aae34b52c1b5abe5ce9d9eb216c81c9e9f54bd#18aae34b52c1b5abe5ce9d9eb216c81c9e9f54bd"
+dependencies = [
+ "hax-lib",
+ "libcrux-intrinsics",
+ "libcrux-platform",
+ "libcrux-secrets",
+ "libcrux-sha3",
+ "libcrux-traits",
 ]
 
 [[package]]

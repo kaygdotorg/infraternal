@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * Unit tests for browser mesh peer cancellation, shared deadline, zero idle timers,
+ * safe WebSocket close codes, and strict relay frame parser bounds (D422, #580).
+ */
+import { describe, expect, test } from "bun:test";
+import {
+  MAX_BUFFERED_AMOUNT_BYTES,
+  MAX_MESSAGE_BYTES,
+  MAX_RELAY_CONTROL_BYTES,
+  MAX_RELAY_DATAGRAM_BYTES,
+  MeshPeerSocket,
+  openMeshPeerSocket,
+  parseRelayFrames,
+  safeCloseCode,
+  safeCloseReason,
+  toUint8Array,
+} from "./index";
+
+/** A correctly sized node identity pin; these tests stop before the exchange uses it. */
+const nodeIdentity = new Uint8Array(1984);
+
+/** The host ID that goes with {@link nodeIdentity} in a roster entry. */
+const nodeHostId = new Uint8Array(16);
+
+describe("browser-peer hardening (#580)", () => {
+  test("MAX_MESSAGE_BYTES matches the 4 MiB protocol limit", () => {
+    expect(MAX_MESSAGE_BYTES).toBe(4 * 1024 * 1024);
+  });
+
+  test("safeCloseCode normalizes forbidden browser close codes", () => {
+    expect(safeCloseCode(1000)).toBe(1000);
+    expect(safeCloseCode(4002)).toBe(4002);
+    expect(safeCloseCode(4999)).toBe(4999);
+    expect(safeCloseCode(1006)).toBe(4006);
+    expect(safeCloseCode(1011)).toBe(4011);
+    expect(safeCloseCode(1005)).toBe(4000);
+  });
+
+  test("parseRelayFrames enforces control and datagram bounds and rejects unknown kinds", () => {
+    // Valid 21-byte control frame passes.
+    const validControl = new Uint8Array(3 + MAX_RELAY_CONTROL_BYTES);
+    validControl[0] = 0x00;
+    validControl[1] = 0x00;
+    validControl[2] = MAX_RELAY_CONTROL_BYTES;
+    const parsedControl = parseRelayFrames(validControl);
+    expect(parsedControl.frames.length).toBe(1);
+    expect(parsedControl.frames[0]?.kind).toBe(0x00);
+    expect(parsedControl.remainder.length).toBe(0);
+
+    // Oversized control frame (>21 bytes) throws.
+    const overControl = new Uint8Array(3 + MAX_RELAY_CONTROL_BYTES + 1);
+    overControl[0] = 0x00;
+    overControl[1] = 0x00;
+    overControl[2] = MAX_RELAY_CONTROL_BYTES + 1;
+    expect(() => parseRelayFrames(overControl)).toThrow(/control frame length/i);
+
+    // 4-byte datagram (empty ciphertext) throws to match native stream.rs.
+    const emptyDg = new Uint8Array([0x01, 0x00, 0x04, 0, 0, 0, 1]);
+    expect(() => parseRelayFrames(emptyDg)).toThrow(/datagram frame length/i);
+
+    // Oversized datagram (>1504 bytes) throws.
+    const overLen = MAX_RELAY_DATAGRAM_BYTES + 1;
+    const overDg = new Uint8Array(3 + overLen);
+    overDg[0] = 0x01;
+    overDg[1] = (overLen >> 8) & 0xff;
+    overDg[2] = overLen & 0xff;
+    expect(() => parseRelayFrames(overDg)).toThrow(/datagram frame length/i);
+
+    // Unknown frame kind throws.
+    const unknownKind = new Uint8Array([0x02, 0x00, 0x04, 1, 2, 3, 4]);
+    expect(() => parseRelayFrames(unknownKind)).toThrow(/unknown relay frame kind/i);
+  });
+
+  test("toUint8Array converts ArrayBuffer and ArrayBufferView payloads", () => {
+    const src = new Uint8Array([10, 20, 30, 40]);
+    expect(Array.from(toUint8Array(src.buffer) ?? [])).toEqual([10, 20, 30, 40]);
+    expect(Array.from(toUint8Array(src.subarray(1, 3)) ?? [])).toEqual([20, 30]);
+    expect(toUint8Array("text-not-binary")).toBeUndefined();
+  });
+
+  test("openMeshPeerSocket refuses before any request without the node's roster identity pin", async () => {
+    let fetched = false;
+    const countingFetch: typeof fetch = (() => {
+      fetched = true;
+      return Promise.reject(new Error("must not be called"));
+    }) as typeof fetch;
+    await expect(
+      openMeshPeerSocket({ wasmUrl: "https://test.example/peer.wasm", fetchImpl: countingFetch }),
+    ).rejects.toThrow(/pinned roster identity/i);
+    expect(fetched).toBe(false);
+  });
+
+  test("openMeshPeerSocket refuses before any request without the pinned roster host ID", async () => {
+    let fetched = false;
+    const countingFetch: typeof fetch = (() => {
+      fetched = true;
+      return Promise.reject(new Error("must not be called"));
+    }) as typeof fetch;
+    for (const badHostId of [undefined, new Uint8Array(15)]) {
+      await expect(
+        openMeshPeerSocket({
+          wasmUrl: "https://test.example/peer.wasm",
+          fetchImpl: countingFetch,
+          nodeIdentity,
+          nodeHostId: badHostId,
+        }),
+      ).rejects.toThrow(/pinned roster host ID/i);
+    }
+    expect(fetched).toBe(false);
+  });
+
+  test("openMeshPeerSocket aborts a stalled WASM fetch under the shared timeoutMs deadline", async () => {
+    let observedAbort = false;
+    const stalledFetch: typeof fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          observedAbort = true;
+          reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+        });
+      })) as typeof fetch;
+
+    await expect(
+      openMeshPeerSocket({
+        wasmUrl: "https://test.example/peer.wasm",
+        fetchImpl: stalledFetch,
+        timeoutMs: 25,
+        nodeIdentity,
+        nodeHostId,
+      }),
+    ).rejects.toThrow(/timed out/i);
+    expect(observedAbort).toBe(true);
+  });
+
+  test("openMeshPeerSocket aborts immediately when external AbortSignal fires during WASM fetch", async () => {
+    const controller = new AbortController();
+    let observedAbort = false;
+    const stalledFetch: typeof fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          observedAbort = true;
+          reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+        });
+        queueMicrotask(() => controller.abort(new DOMException("Tab hidden", "AbortError")));
+      })) as typeof fetch;
+
+    await expect(
+      openMeshPeerSocket({
+        wasmUrl: "https://test.example/peer.wasm",
+        fetchImpl: stalledFetch,
+        signal: controller.signal,
+        timeoutMs: 5_000,
+        nodeIdentity,
+        nodeHostId,
+      }),
+    ).rejects.toThrow(/hidden|aborted/i);
+    expect(observedAbort).toBe(true);
+  });
+
+  test("MeshPeerSocket arms zero idle timers and normalizes close(1006)/close(1011) on teardown", () => {
+    const closedCodes: number[] = [];
+    const strictWs = {
+      readyState: 1,
+      bufferedAmount: 0,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      send() {},
+      close(code?: number) {
+        if (code !== undefined && code !== 1000 && (code < 4000 || code > 4999)) {
+          throw new DOMException("Invalid close code", "InvalidAccessError");
+        }
+        closedCodes.push(code ?? 1000);
+      },
+    } as unknown as WebSocket;
+
+    let peerFreed = false;
+    let keyFreed = false;
+    const fakePeer = { free() { peerFreed = true; } } as never;
+    const fakeKey = { free() { keyFreed = true; } } as never;
+    const fakeWasm = { memory: { buffer: new ArrayBuffer(1024) } } as never;
+
+    const sock = new MeshPeerSocket(
+      strictWs,
+      fakePeer,
+      fakeKey,
+      42,
+      fakeWasm,
+      { leaseMs: 1, relayConnectMs: 2, handshakeMs: 3 },
+      new Uint8Array(0),
+    );
+    expect(sock.metrics().timerTicks).toBe(0);
+
+    // Calling close(1006) with a >123-byte reason must normalize code and truncate reason safely.
+    const longReason = "x".repeat(200);
+    expect(new TextEncoder().encode(safeCloseReason(longReason)).length).toBeLessThanOrEqual(123);
+    sock.close(1006, longReason);
+    expect(closedCodes).toEqual([4006]);
+    expect(peerFreed).toBe(true);
+    expect(keyFreed).toBe(true);
+  });
+
+  test("MeshPeerSocket closes cleanly with 4008 when relayWs.bufferedAmount hits backpressure cap", () => {
+    const closedCodes: number[] = [];
+    const strictWs = {
+      readyState: 1,
+      bufferedAmount: MAX_BUFFERED_AMOUNT_BYTES,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      send() {},
+      close(code?: number) {
+        closedCodes.push(code ?? 1000);
+      },
+    } as unknown as WebSocket;
+
+    const fakePeer = { free() {}, send_message() { return new Uint8Array(0); } } as never;
+    const fakeKey = { free() {} } as never;
+    const fakeWasm = { memory: { buffer: new ArrayBuffer(1024) } } as never;
+
+    const sock = new MeshPeerSocket(
+      strictWs,
+      fakePeer,
+      fakeKey,
+      9,
+      fakeWasm,
+      { leaseMs: 1, relayConnectMs: 2, handshakeMs: 3 },
+      new Uint8Array(0),
+    );
+    sock.send(new Uint8Array([1, 2, 3]));
+    expect(closedCodes).toEqual([4008]);
+  });
+});

@@ -990,6 +990,8 @@ async fn build_router_core(
     );
     #[cfg(not(feature = "remote"))]
     let auth_api = auth::router(auth.clone());
+    // Browser mesh routes stay unmounted until J1527 node session authority and the separate
+    // relay role are wired (CE J1689 P1 #1, #580).
     let app = Router::new()
         .route("/healthz", get(health))
         .with_state(pool)

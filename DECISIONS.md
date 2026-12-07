@@ -6740,3 +6740,126 @@ access (#341 B19).
      open (Z35).
      - **Rejected:** keeping terminal ligatures off by default (against the
        owner's words).
+465. **"Machines" is the one word for managed machines (owner, 2026-12-07):**
+     "Machines" (choice between the web's "Hosts" and the TUI's
+     "Machines"). Every user-facing text in the web app, CLI, TUI, iOS app
+     and docs says machine/machines. "infraternal agent" stays the name of
+     the host daemon. API field and scope names are a separate question.
+     - **Rejected:** "Hosts" (the TUI and the owner use "Machines");
+       keeping both (one product, one word).
+466. **A node's outside reachability answer is trusted through its mTLS
+     channel, not signed (owner, 2026-12-07, #705):** "if it already is
+     proven which node it's coming from then why ask". The answer arrives
+     on the node's own mutual TLS channel with the hybrid key exchange,
+     which already proves the node. No node signing key is added for it.
+     - **Rejected:** an ML-DSA-65 + Ed25519 signing key per node to sign
+       each answer (a new crypto piece that proves nothing more).
+467. **A damaged secrets audit log is set aside, never erased (owner,
+     2026-12-07, #609):** "agreed". If a zero byte sits inside the
+     committed part of `audit.jsonl` (only disk damage can cause it), the
+     file is renamed `audit.jsonl.damaged-<UTC time>`, a fresh log starts
+     with a row that names it, and the listing says an earlier log was set
+     aside. Acknowledged rows are never overwritten.
+     - **Rejected:** stopping all logging until a manual repair (the proxy
+       would run unlogged); zeroing the rest of the file (erases evidence).
+468. **The offline surfaces are approved; components are collision and
+     space aware (owner, 2026-12-07, #769):** "approve but move phone toasts
+     up such that it does not cover anything, please make sure generally
+     that components are collision and space aware". The four offline
+     surfaces ship as mocked: the offline copy toast, the "changes not sent
+     yet" toast, refusal toasts and Settings > Storage with "Remove offline
+     copy". Every floating component (toasts, sheets, menus, popovers)
+     places itself in free space and never covers another interactive
+     element, the tab bar, the dock strip, an open sheet or the keyboard.
+     - **Rejected:** fixed toast positions (they covered the window strip
+       above the dock on the phone).
+469. **"Hosts" is the one word for managed machines (owner, 2026-12-07;
+     supersedes D465):** "let's use "Hosts" globally rather". Every
+     user-facing text in the web app, CLI, TUI, iOS app and docs says
+     host/hosts. API scopes stay hosts:*. "infraternal agent" stays the name
+     of the host daemon.
+     - **Rejected:** "Machines" (D465, reversed the same day by the owner).
+470. **Feedback voice notes are sent as text only (owner, 2026-12-07,
+     #773):** "ofc, agreed". The recording becomes editable text on the
+     device and the sound is discarded. The review step says "Voice is sent
+     as text only".
+     - **Rejected:** sending the sound as well.
+471. **Secrets field display details (owner, 2026-12-07, #776):** "agreed as
+     long as you mean hidden in view". A concealed field (password, card
+     number, setup key) stays in its row, masked in place, with a Reveal
+     control; "Show large" and "Show as QR" first show a cover with Reveal.
+     The one-time-code ring repaints twice a second only while visible. A QR
+     of a one-time code needs Reveal first. File fields have no "Show large"
+     or QR. Rows reorder only in Edit mode. The QR limit rises from 213
+     bytes to about 1 KB with low error correction.
+     - **Rejected:** hiding concealed fields from the view; smooth per-frame
+       ring repaints; a 213-byte QR limit.
+472. **The Ligatures switch sits under the terminal font (owner,
+     2026-12-07, #691; closes Z35):** "it would be weird if fonts lived in one
+     place and ligatures lived in another". UI text always shows ligatures
+     (D175). The terminal Ligatures switch sits directly under the terminal
+     font picker, per account with the per-device override.
+     - **Rejected:** a separate Terminal > Display location.
+473. **The TUI ships directly (owner, 2026-12-07, #768):** "you can publish
+     it directly ... because the only user is me". After its style pass and
+     gate, `infraternal tui` merges and ships in the host install packages.
+474. **Web Push uses the standard RFC 8291 encryption until a post-quantum
+     successor is standardised (owner, 2026-12-07, #770; exception to D434):**
+     "as long as this is the standard ... fine by me". RFC 8291 is still the
+     published standard; draft-thomson-webpush-hpke-00 (July 2026, HPKE with
+     an optional PQ KEM) is a draft. The payload stays a fixed title and a
+     random id (D461). Revisit when the HPKE draft is published and browsers
+     ship it.
+     - **Rejected:** no Web Push until browsers offer PQ.
+475. **Nothing depends on the app being in the foreground; "Command
+     finished" uses a content-free signal (owner, 2026-12-07, #770):**
+     "agreed" and "nothing should depend on the user having the app
+     foregrounded". When a command ends, the shim tells the infraternal
+     agent, which tells the server that session X ended at time T; the
+     server sends the push (fixed title and random id, D461). The command,
+     its output and its exit status stay end-to-end. The server learns
+     nothing it cannot already infer from the session's traffic. Every
+     feature must keep working while no window is open or foregrounded.
+     - **Rejected:** notifications only while a window is open.
+476. **GotaTun spins briefly before parking when idle, on Linux (owner,
+     2026-12-07, #260, Z33):** "agreed". On by default on Linux with 2+
+     engine workers: up to 250 µs of spin before park, only after an idle
+     period, with the back-off that stops arming after 8 wasted spins. No
+     setting. Off on macOS, iOS and Windows. Measured: idle echo
+     225.7 -> 201.2 µs; idle CPU unchanged; extra CPU only for a steady
+     light trickle, capped by the back-off.
+     - **Rejected:** keeping park-only (slower first packet after a pause).
+477. **Hosted instances on infraternal.cloud, as a capped pilot (owner,
+     2026-12-07, #784; amends D2):** "agreed" to J1961 Q1, Q3, Q5, Q6, Q8 and
+     "yes, after untrusted server" to Q9. Details:
+     - One isolated instance per person or team at
+       `<name>.my.infraternal.cloud` (the owner's proposal), running the same
+       AGPL Community release, with an export path to self-hosting.
+       Sign-up, billing and fleet tools live in `kayg/infraternal-enterprise`
+       (D277).
+     - Isolation does not depend on the Public Suffix List: per-host passkey
+       RP IDs, `__Host-` cookies, same-origin checks, published apps on a
+       separate domain. `my.infraternal.cloud` is submitted to the list once
+       the pilot has users.
+     - One certificate per instance; TLS ends inside the instance; the edge
+       routes by name without decrypting.
+     - Public HTTPS uses classical certificate signatures as a named
+       browser limit under D434, with the hybrid X25519MLKEM768 key exchange
+       always; move to post-quantum certificates when browsers accept them.
+     - Hosted instances start only after the untrusted-server work (D432)
+       removes the path through the server, so the operator sees no
+       terminal or window traffic.
+     - Open: whether the chosen name is the permanent address (Q4).
+     - **Rejected:** keeping D2 as written; waiting for the PSL; one wildcard
+       certificate at a decrypting edge; starting before D432.
+478. **"Move to a new address" (owner, 2026-12-07, #784):** "agreed" to
+     J1961 Q7 and Q8, for self-hosted and hosted servers. Each browser hands
+     its keys and session over through the old address during the move
+     window with no tap; each person creates one new passkey (one tap).
+     Until then old passkeys work at the new address through WebAuthn
+     Related Origin Requests. QR or recovery key is the fallback. The window
+     ends when the owner ends it, at the earliest when everyone has moved or
+     after 30 days; the server lists who and what still uses the old address.
+     - **Rejected:** Related Origin Requests only (the old address would serve
+       its list forever); a clean break (D113's 24-hour wait for everyone);
+       a fixed 30-day window.

@@ -27,6 +27,7 @@ members = [
     "crates/infraternal-sig/wasm",
     "crates/infraternal-tunnel-ffi",
     "crates/infraternal-client-ffi",
+    "crates/infraternal-browser-peer",
     "crates/plugins/ssh",
     "crates/plugins/relay",
     "crates/plugins/proxy",
@@ -50,6 +51,7 @@ license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 infraternal-canvas-model = { version = "0.1.0", path = "crates/infraternal-canvas-model" }
+infraternal-browser-peer = { version = "0.1.0", path = "crates/infraternal-browser-peer" }
 infraternal-link = { version = "0.1.0", path = "crates/infraternal-link" }
 infraternal-plugin-api = { version = "0.1.0", path = "crates/infraternal-plugin-api" }
 infraternal-sig = { version = "0.1.0", path = "crates/infraternal-sig" }
@@ -80,7 +82,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 futures-util = "0.3"
 # Both mesh crates use the same pinned engine and ring backend (D289, D352).
-gotatun = { version = "0.11.0", git = "https://github.com/kaygdotorg/gotatun", rev = "7eaa24f385f5f179947262ad839f2df53db85d49", default-features = false, features = ["device", "ring"] }
+gotatun = { version = "0.11.0", git = "https://github.com/kaygdotorg/gotatun", rev = "e9fc584a298fc283f25847f80a38c9122abc9662", default-features = false, features = ["device", "ring"] }
 # Secrets plugin KDBX 4.1 engine pinned to our hardened fork (D405, #609).
 keepass = { version = "=0.0.0-placeholder-version", git = "https://github.com/kaygdotorg/keepass-rs", rev = "7f78e90a15651d4a6210b0f10f292557d33c9304", features = ["save_kdbx4"] }
 hickory-proto = { version = "=0.26.4", default-features = false, features = ["std"] }
@@ -251,5 +253,9 @@ hyper = { git = "https://github.com/kaygdotorg/hyper", rev = "b547ede13e761564fd
 rustls = { git = "https://github.com/kaygdotorg/rustls", rev = "9256f01b99213c95f066fc5192955c8130c3f032" }
 # Clear temporary ML-DSA key material until a release includes the fix (#762).
 libcrux-ml-dsa = { git = "https://github.com/kaygdotorg/libcrux", rev = "18aae34b52c1b5abe5ce9d9eb216c81c9e9f54bd" }
+# ML-KEM comes from the same pin, so its shared libcrux crates (sha3, intrinsics, traits, ...)
+# resolve to one source. Mixing registry and git copies of the same versions breaks the Nix
+# vendor directory (J1847).
+libcrux-ml-kem = { git = "https://github.com/kaygdotorg/libcrux", rev = "18aae34b52c1b5abe5ce9d9eb216c81c9e9f54bd" }
 russh = { path = "vendor/russh" }
 russh-sftp = { path = "vendor/russh-sftp" }

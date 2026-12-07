@@ -105,6 +105,9 @@ mod access_report;
 mod access_report_text;
 #[cfg(feature = "remote")]
 mod api_actions;
+/// Browser mesh peer lease issuance, relay admission, and single-terminal bridge (D163, #580).
+#[cfg(feature = "mesh")]
+pub mod browser_mesh;
 #[cfg(feature = "remote")]
 pub mod enrollment;
 /// The host activity log and the root upgrade's wait rule (D376, #399).
