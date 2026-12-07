@@ -702,6 +702,7 @@ mod tests {
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
+    /// Checks that root help uses the registered descriptions and the long action guidance.
     #[test]
     fn root_help_uses_registered_descriptions_and_long_action_guidance() {
         let registry = registry().expect("action registry");

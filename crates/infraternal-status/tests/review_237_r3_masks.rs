@@ -127,6 +127,7 @@ fn a_masked_service_its_manager_reports_running_is_not_stopped() {
     );
 }
 
+/// Checks that a mask alone does not make an infraternal agent count as down.
 #[test]
 fn a_mask_alone_does_not_make_a_down_infraternal_agent() {
     isolated(

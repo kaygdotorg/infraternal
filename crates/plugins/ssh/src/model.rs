@@ -805,6 +805,7 @@ impl Failure {
         self
     }
 
+    /// The failure message shown to a person, without the technical detail.
     fn public_message(&self) -> Cow<'_, str> {
         let Some(lock) = self.ids.as_deref().and_then(|ids| ids.setup_lock.as_ref()) else {
             return Cow::Borrowed(self.message);

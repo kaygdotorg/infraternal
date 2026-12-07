@@ -797,6 +797,7 @@ fn merge_main_ports(state: &mut ControllerState, ports: ListenerPorts) {
 }
 
 // D330: without root nothing on this machine filters the public pair for us.
+/// Adds the public-reachability warning to a rootless publication.
 fn with_public_reachability_warning(
     reply: &[u8],
     ports: ListenerPorts,
@@ -1527,6 +1528,7 @@ mod tests {
         }
     }
 
+    /// Checks that a rootless public publication warns that only the host firewall limits who can reach it.
     #[test]
     fn rootless_public_publication_warns_that_only_the_host_firewall_limits_reach() {
         let fixture = rootless_controller();

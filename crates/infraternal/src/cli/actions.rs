@@ -292,6 +292,7 @@ fn mcp_action() -> ActionDefinition {
     )
 }
 
+/// Describes the `status` action: what runs on this host.
 fn status_action() -> ActionDefinition {
     let component = JsonSchema::object(
         [
@@ -1050,6 +1051,7 @@ fn uninstall_action() -> ActionDefinition {
     })
 }
 
+/// Describes the `up` action for a system install on this host.
 #[cfg(machine_up)]
 fn up_system_action() -> ActionDefinition {
     ActionDefinition::new(

@@ -466,6 +466,7 @@ fn join_csr_der(key: &PKey<openssl::pkey::Private>) -> io::Result<String> {
     Ok(B64.encode(csr.build().to_der().map_err(|_| refused())?))
 }
 
+/// Builds the error for local host state that could not be accessed.
 fn local_state(kind: io::ErrorKind) -> io::Error {
     io::Error::new(kind, "local host state could not be accessed")
 }

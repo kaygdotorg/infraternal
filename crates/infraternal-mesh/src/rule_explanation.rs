@@ -58,7 +58,7 @@ impl Scope<'_> {
         match self {
             Self::Entity(entity) => entity.name.clone(),
             Self::Tag { tag, count } => {
-                let noun = if count == 1 { "machine" } else { "machines" };
+                let noun = if count == 1 { "host" } else { "hosts" };
                 format!("{count} {noun} with tag {}", tag.name)
             }
             Self::All(name) => name.to_owned(),

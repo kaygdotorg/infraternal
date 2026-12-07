@@ -724,7 +724,7 @@ mod tests {
         let state = left_out[&"192.168.1.0/24".parse::<Network>().unwrap()].clone();
         assert_eq!(
             route_json(Some(&state))["reason"],
-            "it holds 192.168.1.9, where this machine reaches a mesh peer; routing it into the \
+            "it holds 192.168.1.9, where this host reaches a mesh peer; routing it into the \
              mesh would send the tunnel's own packets back into it"
         );
         // The Mac says the same thing in its own words.

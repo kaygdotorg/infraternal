@@ -139,6 +139,7 @@ fn machine(root: &Path, server: Option<usize>, agent: Option<usize>, swap: bool)
     }
 }
 
+/// Returns the word that pairs with a state letter in the matrix cells.
 fn paired(label: char) -> &'static str {
     match label {
         'R' => "The server and the infraternal agent are running on this host.",
@@ -152,6 +153,7 @@ fn paired(label: char) -> &'static str {
     }
 }
 
+/// Checks every documented cell of the manager-shaped answer matrix.
 #[test]
 fn manager_shaped_answers_follow_every_documented_cell() {
     isolated(

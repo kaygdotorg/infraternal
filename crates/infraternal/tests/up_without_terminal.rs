@@ -21,6 +21,7 @@ impl Drop for Scratch {
     }
 }
 
+/// Runs `infraternal up` with its output redirected, in plain or JSON form.
 fn run_redirected(json: bool) {
     // A listener that records whether `up` tried to reach the server at all.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind a local listener");

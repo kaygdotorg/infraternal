@@ -536,6 +536,7 @@ fn the_headline_says_how_to_join_when_nothing_is_installed() {
     assert_eq!(next, ["infraternal up <server>"]);
 }
 
+/// Checks that the headline names what is down and how to look at it.
 #[test]
 fn the_headline_names_what_is_down_and_how_to_look() {
     let fixture = Fixture::new();
@@ -706,6 +707,7 @@ fn consecutive_observations_detect_restart_count_and_pid_churn() {
     );
 }
 
+/// Checks that a restarting role is never described as a stopped or failed one.
 #[test]
 fn a_restarting_role_does_not_describe_a_stopped_or_failed_role_as_restarting() {
     let fixture = Fixture::new();
@@ -764,6 +766,7 @@ fn restart_age_uses_only_comparable_monotonic_microseconds() {
     );
 }
 
+/// Checks that retained data gets an honest headline and a repair step.
 #[test]
 fn retained_data_has_an_honest_headline_and_repair_step() {
     for masked in [false, true] {
