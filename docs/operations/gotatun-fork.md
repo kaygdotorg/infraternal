@@ -95,6 +95,14 @@ tree with the commits reordered so upstream candidates come as early as their
 text allows. Each commit there carries a `Series-Group: Gnn` trailer and passed
 `cargo check --workspace --all-targets --all-features` on Linux. Start the
 next sync from that ordered branch.
+
+On 2026-12-05 (J1861, #755) one commit went on top of that pin:
+`j1861-wasm-aead-pin` (`e9fc584a298f`) adds a pure-Rust ChaCha20-Poly1305
+backend behind the `rustcrypto` feature, for browser WebAssembly, where
+neither C backend builds (owner: remove ring everywhere). The product pins
+`e9fc584a298f`. Native builds keep their C backend: a C backend takes
+precedence when both are enabled. Only the browser mesh peer turns on
+`rustcrypto` alone. Rebase this commit onto the next pin when syncing.
 [docs/upstream/gotatun.md](../upstream/gotatun.md) §3.0 lists the groups.
 
 ## Syncing with upstream
