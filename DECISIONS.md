@@ -7015,3 +7015,18 @@ access (#341 B19).
      - TypeScript types from Rust are generated with ts-rs.
      - **Rejected:** WASM words on the web; tsify (56 errors on our types);
        typeshare (cannot read our externally tagged enums).
+490. **Faster release builds, same binaries (owner, 2026-12-07, #780; adds to
+     D481):** the owner asked to cut the hour a deploy build takes and chose
+     the recommendations. One deploy today runs five static release builds
+     (server, host payload x2 architectures, session x2) one after another,
+     each with fat LTO and `codegen-units = 1`, from an empty target in the
+     Nix sandbox on a loaded host.
+     - Dependencies are built once per Cargo.lock as their own cached step,
+       so a deploy compiles only our crates.
+     - The five pieces build in parallel on the matching hosts (aarch64 on
+       build01, x86_64 on compute01) in a reserved slot.
+     - Automatic test deploys build only the pieces the test server uses.
+     - Fat LTO and `codegen-units = 1` stay for every build, including test
+       deploys, so the test server runs the exact binary that ships.
+     - **Rejected:** thin LTO for test deploys; changing production's
+       optimisation level.
