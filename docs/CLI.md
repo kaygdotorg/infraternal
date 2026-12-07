@@ -45,23 +45,23 @@ flags and wording. This is the map:
 
 | Command | For |
 |---------|-----|
-| `status` | what runs on this machine; exits 5 when an installed service is down |
+| `status` | what runs on this host; exits 5 when an installed service is down |
 | `skill` | the generated instructions for AI agents (below) |
 | `sign-in <server>` | authorise this device on a server with a passkey |
 | `hosts list`, `hosts add`, `hosts remove`, `hosts forget` | manage the hosts a server admits |
 | `remove-host <HOST>` | remove a host (needs `--server`) |
-| `sessions` | saved-session automation on this machine (below) |
-| `up <server>` | join this Linux machine or Mac to a server |
+| `sessions` | saved-session automation on this host (below) |
+| `up <server>` | join this Linux host or Mac to a server |
 | `uninstall` | review and remove the local install, with `--system` for system installs in scripts |
-| `agent join`, `agent run` | enrol this machine and keep the infraternal agent connected |
-| `mesh status`, `mesh peers`, `mesh up`, `mesh down` | this machine's Mesh node |
+| `agent join`, `agent run` | enrol this host and keep the infraternal agent connected |
+| `mesh status`, `mesh peers`, `mesh up`, `mesh down` | this host's Mesh node |
 | `publish`, `unpublish` | expose a local service through the node proxy |
 | `server` and `server init`, `setup-token`, `channel`, `release`, `restart`, `mesh` | run and manage the server |
 
 ## Command shape
 
 Bare `infraternal` is the same overview as `infraternal status`, plus one line
-pointing to `--help` (a machine with nothing installed is told how to join or
+pointing to `--help` (a host with nothing installed is told how to join or
 to run a server). A group typed alone, such as `infraternal mesh`, lists its
 commands. `status` exits 5 when an installed service is not running.
 A service in an automatic restart loop reports `restarting`, with
@@ -317,8 +317,8 @@ plugin descriptors and bounded action routing do not need those dependencies.
 
 Run `secrets identity init` as the Unix user who will use the proxy. The
 command creates a private proof file and prints the numeric Unix user ID and
-public verifier for the grant request. The app device signs the key, machine and
-user. The proxy needs a trusted device verifier to activate the grant. The proxy checks the enrolled machine and the private proof. All
+public verifier for the grant request. The app device signs the key, host and
+user. The proxy needs a trusted device verifier to activate the grant. The proxy checks the enrolled host and the private proof. All
 processes with access to that user's proof can share the grant.
 
 Use the grant ID and proxy TLS fingerprint from the approved receipt:
@@ -352,7 +352,7 @@ fingerprint.
 ## Saved-session automation (D314, #251)
 
 On Linux builds with `plugin-agent`, run these commands from a saved shell in
-this machine's app terminal, using the same operating-system account:
+this host's app terminal, using the same operating-system account:
 
 ```sh
 infraternal sessions [local]
@@ -363,7 +363,7 @@ infraternal sessions read local:build --last 20
 infraternal sessions close local:build
 ```
 
-The machine's exact hostname also works. A target accepts its saved name or
+The host's exact hostname also works. A target accepts its saved name or
 stable UUID after the colon. Lists retain stable UUID order across pages.
 Names contain 1–64 ASCII letters, digits, dots,
 dashes or underscores, excluding `.` and `..`. Names survive daemon restarts
@@ -401,7 +401,7 @@ installations using a non-default path.
 
 The daemon checks kernel peer credentials and live saved-shell ancestry before
 running an operation. An environment marker or a matching UID alone grants no
-session automation authority. Requests across machine or account boundaries
+session automation authority. Requests across host or account boundaries
 are refused. Remote device credentials and approvals, wait/watch/rename/MCP,
 the compatible command subset, and canvas commands are later slices. There is
 no CLI attach operation; interactive use belongs in the app.

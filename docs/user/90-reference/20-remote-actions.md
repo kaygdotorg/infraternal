@@ -6,7 +6,7 @@ Manage server updates and Publish nodes from another computer, a script or an AI
 
 Manage server updates from the web app, a command line, a script or an AI tool. Use the command line, HTTP API or MCP to manage Publish nodes.
 
-You can work on the server machine or from another computer. Each way runs the same action, the server checks it the same way, and it is recorded.
+You can work on the server host or from another computer. Each way runs the same action, the server checks it the same way, and it is recorded.
 
 ## Who may do what
 
@@ -27,7 +27,7 @@ A node with no tag needs a role that is not limited to a tag. A list shows only 
 - **With a key:** ordinary changes use the scopes you approved. An action that needs its own tap returns an approval link for that exact action.
 - **On the server machine:** root, or the account the server runs as, needs no passkey.
 
-## From the server machine
+## From the server host
 
 ```
 infraternal server update status
@@ -35,7 +35,7 @@ infraternal server update settings --automatic off
 infraternal publish node mark web01
 ```
 
-## From another machine
+## From another host
 
 Sign in once with the scopes you need, then add `--server` to the same commands.
 
@@ -69,7 +69,7 @@ A refused call says `not permitted`, here and on every other surface. Over HTTP 
 
 ## From an AI tool
 
-`infraternal mcp` is an MCP server: the AI tool starts it and talks to it over standard input and output. Sign in on that machine first, with only the scopes the tool should have.
+`infraternal mcp` is an MCP server: the AI tool starts it and talks to it over standard input and output. Sign in on that host first, with only the scopes the tool should have.
 
 ```
 infraternal mcp --server https://infra.example.org

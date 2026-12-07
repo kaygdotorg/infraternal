@@ -17,7 +17,7 @@ Every terminal you open in Infraternal is a **session**. A session keeps your sh
 - **The same session on every device.** Start a build on the laptop, look at it from the phone.
 - **Windows, not prefix keys.** You open sessions as windows in Console. There is no prefix key to learn, and no status bar drawn inside the terminal.
 
-![Console showing the example machines, with a home-server terminal beside the list on desktop.](figure:sessions-windows "Open a session from Console to give it its own window.")
+![Console showing the example hosts, with a home-server terminal beside the list on desktop.](figure:sessions-windows "Open a session from Console to give it its own window.")
 
 ## Why you may want to switch
 
@@ -125,7 +125,7 @@ AI agents already know tmux commands, so the same sessions answer to a small sub
 ### What works today
 
 > [!WARNING] Under review
-> A command appears in `infraternal --help` only once it works. The startup question and its ✓ ✗ ? buttons are live. The `sessions` and `canvas` commands are being built in the order of the list above, so this page describes where they are going. Run `infraternal --help` on your machine to see what is available today.
+> A command appears in `infraternal --help` only once it works. The startup question and its ✓ ✗ ? buttons are live. The `sessions` and `canvas` commands are being built in the order of the list above, so this page describes where they are going. Run `infraternal --help` on your host to see what is available today.
 
 [^tmux]: [tmux, a terminal multiplexer](https://github.com/tmux/tmux/wiki): the multiplexer many people start from their shell's startup file.
 [^zellij]: [Zellij, a terminal workspace](https://zellij.dev/): the other multiplexer the question looks for.
