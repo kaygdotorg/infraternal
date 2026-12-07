@@ -6773,3 +6773,41 @@ access (#341 B19).
      element, the tab bar, the dock strip, an open sheet or the keyboard.
      - **Rejected:** fixed toast positions (they covered the window strip
        above the dock on the phone).
+469. **"Hosts" is the one word for managed machines (owner, 2026-12-07;
+     supersedes D465):** "let's use "Hosts" globally rather". Every
+     user-facing text in the web app, CLI, TUI, iOS app and docs says
+     host/hosts. API scopes stay hosts:*. "infraternal agent" stays the name
+     of the host daemon.
+     - **Rejected:** "Machines" (D465, reversed the same day by the owner).
+470. **Feedback voice notes are sent as text only (owner, 2026-12-07,
+     #773):** "ofc, agreed". The recording becomes editable text on the
+     device and the sound is discarded. The review step says "Voice is sent
+     as text only".
+     - **Rejected:** sending the sound as well.
+471. **Secrets field display details (owner, 2026-12-07, #776):** "agreed as
+     long as you mean hidden in view". A concealed field (password, card
+     number, setup key) stays in its row, masked in place, with a Reveal
+     control; "Show large" and "Show as QR" first show a cover with Reveal.
+     The one-time-code ring repaints twice a second only while visible. A QR
+     of a one-time code needs Reveal first. File fields have no "Show large"
+     or QR. Rows reorder only in Edit mode. The QR limit rises from 213
+     bytes to about 1 KB with low error correction.
+     - **Rejected:** hiding concealed fields from the view; smooth per-frame
+       ring repaints; a 213-byte QR limit.
+472. **The Ligatures switch sits under the terminal font (owner,
+     2026-12-07, #691; closes Z35):** "it would be weird if fonts lived in one
+     place and ligatures lived in another". UI text always shows ligatures
+     (D175). The terminal Ligatures switch sits directly under the terminal
+     font picker, per account with the per-device override.
+     - **Rejected:** a separate Terminal > Display location.
+473. **The TUI ships directly (owner, 2026-12-07, #768):** "you can publish
+     it directly ... because the only user is me". After its style pass and
+     gate, `infraternal tui` merges and ships in the host install packages.
+474. **Web Push uses the standard RFC 8291 encryption until a post-quantum
+     successor is standardised (owner, 2026-12-07, #770; exception to D434):**
+     "as long as this is the standard ... fine by me". RFC 8291 is still the
+     published standard; draft-thomson-webpush-hpke-00 (July 2026, HPKE with
+     an optional PQ KEM) is a draft. The payload stays a fixed title and a
+     random id (D461). Revisit when the HPKE draft is published and browsers
+     ship it.
+     - **Rejected:** no Web Push until browsers offer PQ.
