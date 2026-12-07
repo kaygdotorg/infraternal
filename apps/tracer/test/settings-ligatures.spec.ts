@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The Ligatures switch and the terminal font list's note on the shell (#691, J1854). Settings > Terminal > Display has one row,
- * "Ligatures", on by default; turning it off is remembered across a reload. The Terminal font choice in Settings > Themes names the
- * fonts that have coding ligatures in its list, and no other. Runs on the production tracer build at a desktop and a phone viewport.
+ * The Ligatures switch and the terminal font list's note on the shell (#691, J1854, D472). The switch sits directly under the Terminal font
+ * picker in Settings > Appearance > Themes, on by default; turning it off is remembered across a reload. It is no longer in Terminal > Display.
+ * The Terminal font choice names the fonts that have coding ligatures in its list, and no other. Runs on the production tracer build at a desktop and a phone viewport.
  */
 import { expect, test, type Page } from "playwright/test";
 import { mkdirSync } from "node:fs";
@@ -30,12 +30,15 @@ for (const viewport of VIEWPORTS) for (const theme of ["ink", "paper"]) {
   test.describe(`${viewport.name} ${theme}`, () => {
     test.use({ viewport: { width: viewport.width, height: viewport.height }, deviceScaleFactor: viewport.dpr, hasTouch: viewport.touch, isMobile: viewport.touch });
 
-    test("Terminal > Display has the Ligatures switch, on by default; off is remembered", async ({ page }) => {
+    test("the Ligatures switch sits under the Terminal font, on by default; off is remembered", async ({ page }) => {
       mkdirSync(OUT, { recursive: true });
-      await open(page, "terminal/display", theme);
+      await open(page, "themes", theme);
       const input = page.getByRole("switch", { name: "Ligatures" });
       await expect(input).toHaveCount(1, { timeout: 15_000 });
       await expect(input).toBeChecked();
+      // It is the row right after the Terminal font picker, in the same Fonts group (D472).
+      const below = await input.evaluate((el) => el.closest(".ui-setting")?.previousElementSibling?.querySelector("button")?.getAttribute("aria-label") ?? el.closest(".ui-setting")?.previousElementSibling?.textContent ?? "");
+      expect(below, "the row above Ligatures is the Terminal font").toMatch(/^Terminal/);
       const win = page.locator(".sh-root .ui-window[aria-current]").first();
       await win.screenshot({ path: `${OUT}/${viewport.name}-${theme}-ligatures-on.png` });
       await input.click();
@@ -44,6 +47,11 @@ for (const viewport of VIEWPORTS) for (const theme of ["ink", "paper"]) {
       await page.reload();
       await expect(page.locator(".sh-root .ui-window:visible").first()).toBeVisible({ timeout: 20_000 });
       await expect(page.getByRole("switch", { name: "Ligatures" })).not.toBeChecked({ timeout: 15_000 });
+    });
+
+    test("Terminal > Display no longer has a Ligatures row", async ({ page }) => {
+      await open(page, "terminal/scrollback", theme);
+      await expect(page.getByRole("switch", { name: "Ligatures" })).toHaveCount(0);
     });
 
     test("the Terminal font list says which fonts have ligatures", async ({ page }) => {

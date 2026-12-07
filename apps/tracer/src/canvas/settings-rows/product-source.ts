@@ -45,18 +45,6 @@ const adminWindow: typeof keyLifetime = {
   },
 };
 
-/**
- * The Ligatures row: the account look's switch (J1854). It is read and saved through the look bridge, so it follows the account to every device
- * and applies at once to every open terminal. Nothing remote is needed, so a write never fails; before the look has started the row has no value.
- */
-export const ligaturesBacking: typeof keyLifetime = {
-  read: async () => lookBridge()?.ligatures(),
-  write: async (value) => {
-    if (typeof value !== "boolean") return "Choose on or off. Still using the old value.";
-    lookBridge()?.setLigatures(value);
-  },
-};
-
 /** The open-source licence applies to the software. */
 const data: NonNullable<SettingsSource["data"]> = (component, group) => component === "about" && group === "licences"
   ? { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }] }] }
@@ -68,7 +56,7 @@ const data: NonNullable<SettingsSource["data"]> = (component, group) => componen
  */
 export const createProductRows = (admin: () => boolean, features?: FeatureLink, people = false) => {
   const appWindows = features ? appWindowsBacking(features) : undefined;
-  const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : id === "app-windows" ? appWindows : id === "ligatures" ? ligaturesBacking : undefined;
+  const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : id === "app-windows" ? appWindows : undefined;
   return createRowsSource({ admin, backing, data, ...(people ? { people: renderPeople } : {}) });
 };
 

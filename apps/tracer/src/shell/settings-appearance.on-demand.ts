@@ -5,6 +5,8 @@ import { fontById, fontStack, loadFont, type MonoFont } from "../../../../packag
 import { loadUiFont, uiFontStack } from "../../../../packages/ui/src/ui-fonts";
 import { createInsetGroup } from "../../../../packages/ui/src/inset-group";
 import { createSelect } from "../../../../packages/ui/src/select";
+import { createSettingRow } from "../../../../packages/ui/src/setting-row";
+import { SETTING_DEFS } from "../canvas/settings-rows/definitions.on-demand";
 import { heading } from "../../../../packages/ui/src/settings-panels";
 import { lookBridge, themeStore } from "../canvas/themes/controller";
 import { renderThemeEditor } from "../canvas/themes/editor.on-demand";
@@ -30,6 +32,11 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
   const fonts = createInsetGroup();
   fonts.root.dataset.settingsAnchor = "fonts";
   fonts.root.prepend(heading("Fonts"));
+  const def = SETTING_DEFS["ligatures"]!;
+  const ligatures = createSettingRow({
+    id: def.id, title: def.title, explain: def.explain, spec: def.spec, value: look.ligatures(),
+    onSave: (value) => { look.setLigatures(value === true); },
+  });
   const catalog = FONT_IDS.map(fontById).filter((font): font is MonoFont => Boolean(font));
   const selects = ROLES.map(({ id, label, standard }) => {
     const current = id === "terminal" ? store.selected().font : look.shellAppearance()[id];
@@ -50,6 +57,9 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
     });
     select.root.classList.add("ui-list-tint");
     fonts.card.append(select.root);
+    // Ligatures belong to the terminal font, so their switch sits directly under that picker (D472, J1959). It is the account's look
+    // setting (J1854); the shared definition supplies its title, help and default.
+    if (id === "terminal") fonts.card.append(ligatures.root);
     return { id, select };
   });
   const off = store.onChange(() => selects.find(({ id }) => id === "terminal")?.select.set(store.selected().font));
@@ -60,10 +70,13 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
     for (const { id, select } of selects) if (id !== "terminal") select.set(saved[id]);
   };
   const offAppearance = look.onShellAppearance(sync);
+  const offLigatures = store.onChange(() => ligatures.set(look.ligatures()));
   pane.append(accent.root, fonts.root);
   return () => {
     off();
     offAppearance();
+    offLigatures();
+    ligatures.dispose();
     for (const { select } of selects) select.dispose();
     accent.root.remove();
     fonts.root.remove();
