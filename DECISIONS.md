@@ -6829,3 +6829,37 @@ access (#341 B19).
      225.7 -> 201.2 µs; idle CPU unchanged; extra CPU only for a steady
      light trickle, capped by the back-off.
      - **Rejected:** keeping park-only (slower first packet after a pause).
+477. **Hosted instances on infraternal.cloud, as a capped pilot (owner,
+     2026-12-07, #784; amends D2):** "agreed" to J1961 Q1, Q3, Q5, Q6, Q8 and
+     "yes, after untrusted server" to Q9. Details:
+     - One isolated instance per person or team at
+       `<name>.my.infraternal.cloud` (the owner's proposal), running the same
+       AGPL Community release, with an export path to self-hosting.
+       Sign-up, billing and fleet tools live in `kayg/infraternal-enterprise`
+       (D277).
+     - Isolation does not depend on the Public Suffix List: per-host passkey
+       RP IDs, `__Host-` cookies, same-origin checks, published apps on a
+       separate domain. `my.infraternal.cloud` is submitted to the list once
+       the pilot has users.
+     - One certificate per instance; TLS ends inside the instance; the edge
+       routes by name without decrypting.
+     - Public HTTPS uses classical certificate signatures as a named
+       browser limit under D434, with the hybrid X25519MLKEM768 key exchange
+       always; move to post-quantum certificates when browsers accept them.
+     - Hosted instances start only after the untrusted-server work (D432)
+       removes the path through the server, so the operator sees no
+       terminal or window traffic.
+     - Open: whether the chosen name is the permanent address (Q4).
+     - **Rejected:** keeping D2 as written; waiting for the PSL; one wildcard
+       certificate at a decrypting edge; starting before D432.
+478. **"Move to a new address" (owner, 2026-12-07, #784):** "agreed" to
+     J1961 Q7 and Q8, for self-hosted and hosted servers. Each browser hands
+     its keys and session over through the old address during the move
+     window with no tap; each person creates one new passkey (one tap).
+     Until then old passkeys work at the new address through WebAuthn
+     Related Origin Requests. QR or recovery key is the fallback. The window
+     ends when the owner ends it, at the earliest when everyone has moved or
+     after 30 days; the server lists who and what still uses the old address.
+     - **Rejected:** Related Origin Requests only (the old address would serve
+       its list forever); a clean break (D113's 24-hour wait for everyone);
+       a fixed 30-day window.
