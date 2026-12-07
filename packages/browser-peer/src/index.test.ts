@@ -12,6 +12,8 @@ import {
   MeshPeerSocket,
   openMeshPeerSocket,
   parseRelayFrames,
+  PROOF_DOMAIN_LABEL,
+  proofCommitment,
   safeCloseCode,
   safeCloseReason,
   toUint8Array,
@@ -229,5 +231,36 @@ describe("browser-peer hardening (#580)", () => {
     );
     sock.send(new Uint8Array([1, 2, 3]));
     expect(closedCodes).toEqual([4008]);
+  });
+});
+
+/** One fixed vector from contracts/vectors/browser-relay/proof-commitment-v2.json. */
+interface ProofVector {
+  name: string;
+  secret_hex: string;
+  commitment_hex: string;
+}
+
+/** Decode lowercase hex into bytes. */
+const fromHex = (hex: string): Uint8Array => Uint8Array.from(hex.match(/../g) ?? [], (pair) => Number.parseInt(pair, 16));
+
+/** Encode bytes as lowercase hex. */
+const toHex = (bytes: Uint8Array): string => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+describe("relay proof commitment (#580, D434)", () => {
+  test("matches the vectors the relay also tests", async () => {
+    const doc = (await Bun.file(new URL("../../../contracts/vectors/browser-relay/proof-commitment-v2.json", import.meta.url)).json()) as {
+      domain: string;
+      vectors: ProofVector[];
+    };
+    expect(doc.domain).toBe(PROOF_DOMAIN_LABEL);
+    expect(doc.vectors.length).toBeGreaterThan(0);
+    for (const vector of doc.vectors) {
+      expect(toHex(await proofCommitment(fromHex(vector.secret_hex))), vector.name).toBe(vector.commitment_hex);
+    }
+  });
+
+  test("refuses a secret that is not 32 bytes", async () => {
+    await expect(proofCommitment(new Uint8Array(31))).rejects.toThrow("32 bytes");
   });
 });

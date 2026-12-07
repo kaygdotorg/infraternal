@@ -1,0 +1,24 @@
+{
+  "about": "Browser relay proof commitment, SHA-256(domain || secret), as the lease carries it (#580, D434). The relay (crates/plugins/relay/src/browser_lease.rs) and the browser (packages/browser-peer/src/index.ts) both test against these values. Expected values were computed with Python hashlib, independent of both.",
+  "domain": "infraternal.browser.relay.proof.v2",
+  "vectors": [
+    {
+      "name": "all zero secret",
+      "secret_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "commitment_hex": "cadccdcad0e1cc1f7ab3a5aab9a9e021933d43529898ee9661bf053d5282efc5",
+      "commitment_base64": "ytzNytDhzB96s6WquangIZM9Q1KYmO6WYb8FPVKC78U="
+    },
+    {
+      "name": "all 0xff secret",
+      "secret_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "commitment_hex": "4644a5ba08a14632f78b0b159a21098bdaf1bb0289efbe3b548bdd2e2a831bcc",
+      "commitment_base64": "RkSlugihRjL3iwsVmiEJi9rxuwKJ7747VIvdLiqDG8w="
+    },
+    {
+      "name": "counting secret 0x00..0x1f",
+      "secret_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "commitment_hex": "eae5ef09bf4043d91ea73497d29ca6f24e100b757567b6674b763055d54930ba",
+      "commitment_base64": "6uXvCb9AQ9kepzSX0pym8k4QC3V1Z7ZnS3YwVdVJMLo="
+    }
+  ]
+}
