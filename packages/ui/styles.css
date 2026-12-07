@@ -562,6 +562,10 @@
    (canvas/memory.ts sets data-onscreen), because many large blurred windows cost frames and memory. */
 /* The fills and the Frosted blur are literal rules written from WINDOW_LEVELS (themes.ts `installLevelRules`). */
 /* Solid cards paint no blur at all. */
+/* A text caret over frosted glass is steady. Each blink redraws the glass that it stands on, twice a second, for as long as a
+   field has the keys: an open Search cost 12 times the GPU time of one without a caret (#727, #691). A caret that is
+   transparent blinks too, so this also covers the terminal's hidden field. The terminal's own cursor keeps D249's budget. */
+:root:not([data-card="solid"]) { caret-animation: manual; }
 :root[data-card="solid"] .ui-overlay-surface, :root[data-card="solid"] .ui-panel, :root[data-card="solid"] .ui-pill { -webkit-backdrop-filter: none; backdrop-filter: none; }
 .ui-window[data-active] { border-color: color-mix(in oklab, var(--accent) 50%, var(--overlay-line)); }
 .ui-window-head { display: flex; flex: none; align-items: center; gap: 0.5rem; padding: 0.5rem 0.5rem 0 0.5rem; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
@@ -632,7 +636,7 @@
 /* In a narrow header the login goes first (it is the quietest part of the name). */
 .ui-window-head { container-type: inline-size; }
 @container (max-width: 35rem) { .ui-window-user { display: none; } }
-.ui-window-session::before { content: "·"; margin-right: 0.5rem; color: var(--fg-3); }
+.ui-window-session::before { content: "→"; margin-right: 0.5rem; color: var(--fg-3); }
 /* The window's connection indicator (window-card.ts, connection-indicator.ts): the pill's status, in the place the dot had.
    It is the same icon as the top pill's, 14 px here so it sits level with the pill's text; a window that is not a link yet
    (a flow in progress) shows none. */
@@ -691,20 +695,23 @@
 }
 /* The anchored popover (anchored-popover.ts) floats inside its stage at the coordinates the placement computes. */
 .ui-anchored-popover { position: absolute; z-index: var(--z-overlay); overflow: hidden; border-radius: var(--r-md); }
-.ui-window-menu { display: flex; flex-direction: column; gap: 2px; min-width: 10.5rem; padding: 0.375rem; }
+.ui-window-menu { display: flex; flex-direction: column; gap: 2px; min-width: 10.5rem; padding: 0.375rem; overflow-y: auto; overscroll-behavior: contain; }
 /* A callout over selected text (terminal-touch-select.on-demand.ts) is one row, as wide as its row: no shared minimum. */
 .ui-window-menu.ui-select-callout { min-width: 0; }
 .ui-window-menu-item {
-  display: flex; align-items: center; gap: 0.625rem; width: 100%; height: 2.125rem; padding: 0 0.625rem; border: 0; border-radius: var(--r-sm);
-  background: none; color: var(--fg-2); font: var(--ui-type-button); letter-spacing: var(--ui-tracking); white-space: nowrap; text-align: left; cursor: pointer;
+  flex: none; display: flex; align-items: center; gap: 0.625rem; width: 100%; min-height: 2.125rem; padding: 0.3125rem 0.625rem; border: 0; border-radius: var(--r-sm);
+  background: none; color: var(--fg-2); font: var(--ui-type-button); letter-spacing: var(--ui-tracking); white-space: normal; overflow-wrap: anywhere; text-align: left; cursor: pointer;
 }
 .ui-window-menu-item svg { width: var(--ui-icon); height: var(--ui-icon); flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.ui-window-menu-item.has-detail { padding-block: 0.375rem; }
+.ui-window-menu-item.has-detail > span { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.ui-window-menu-detail { font-size: 0.75rem; color: var(--fg-3); font: var(--ui-type-caption, inherit); font-weight: 400; }
 .ui-window-menu-rule { height: 1px; margin: 0.25rem 0.375rem; background: var(--line); }
 .ui-window-menu-item.is-danger { color: var(--danger); }
 /* A menu opened from the keyboard lands on its first row without a ring (rings are for Tab, TASTE 1); a quiet fill shows where it is. */
 .ui-window-menu-item:focus-visible { background: var(--hover); color: var(--fg); }
 .ui-window-menu-item.is-danger:focus-visible { color: var(--danger); }
-@media (pointer: coarse) { .ui-window-menu-item { height: 2.75rem; } }
+@media (pointer: coarse) { .ui-window-menu-item { min-height: 2.75rem; } }
 @media (hover: hover) and (pointer: fine) { .ui-window-menu-item:hover { background: var(--hover); color: var(--fg); } .ui-window-menu-item.is-danger:hover { color: var(--danger); } }
 /* Row swipes (row-menu.ts): the row's leaf and the revealed buttons move together with one transform each; the row clips them. */
 .ui-swipe-row { position: relative; overflow: hidden; border-radius: var(--r-sm); touch-action: pan-y; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
@@ -829,6 +836,9 @@
   color: var(--fg); opacity: 0; transition: opacity var(--t-press) var(--ease-out);
 }
 .ui-kv-cell > .ui-copied { inset-inline-start: 0; inline-size: max-content; }
+/* A key's text is a block in its grid cell, so its padding moves its line down (a value's inline run does not): the
+   confirmation takes the same padding, and its words land on the key's own line. */
+.ui-kv-key > .ui-copied { padding-block-start: 0.25rem; }
 .ui-kv-value > .ui-copied[data-inline] { inset-inline: auto 0; }
 /* A stacked value's first letter keeps its left edge as well as its baseline. */
 .ui-kv-value > .ui-copied:not([data-inline]) { flex-direction: row-reverse; }
@@ -1296,6 +1306,11 @@
 /* A chip used as a toggle (a view to share, a filter): pressed is a quiet accent fill, nothing else changes. */
 .ui-chip[aria-pressed] { padding-right: 0.625rem; cursor: pointer; }
 .ui-chip[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+/* On a touch screen the chip is 34 px tall (2.125rem). The press target is 44 px (TASTE, design-foundations): an invisible
+   ::after, centred on the chip and at least 2.75rem tall, is the target, so the look stays and the chip needs no extra height
+   or margin (it is sized from its own centre, not from insets, which follow the chip's padding box and its border). Chips in one row are
+   0.375rem apart, so the slop of two rows meets and the one later in the DOM takes the overlap. */
+@media (pointer: coarse) { .ui-chip[aria-pressed] { position: relative; } .ui-chip[aria-pressed]::after { content: ""; position: absolute; top: 50%; left: 0; right: 0; min-height: 2.75rem; translate: 0 -50%; } }
 
 /* Item states (branched.ts `state` and `mark`, and the session manager): an item is open (filled dot), detached
    (hollow dot) or exited (hollow square). A mark follows: new output is a quiet dot, a finished command a tick
@@ -1451,6 +1466,9 @@
 /* Scroll fade (scroll-fade.ts): a scrolling body fades the edge that has more behind it, so a row is never cut at a hard line. */
 .ui-scroll-fade[data-fade~="bottom"] { -webkit-mask-image: linear-gradient(#000 calc(100% - 1.375rem), transparent); mask-image: linear-gradient(#000 calc(100% - 1.375rem), transparent); }
 .ui-scroll-fade[data-fade~="top"] { -webkit-mask-image: linear-gradient(transparent, #000 1.375rem); mask-image: linear-gradient(transparent, #000 1.375rem); }
+.ui-scroll-fade[data-axis="x"][data-fade~="right"] { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 0.875rem), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 0.875rem), transparent); }
+.ui-scroll-fade[data-axis="x"][data-fade~="left"] { -webkit-mask-image: linear-gradient(90deg, transparent, #000 0.875rem); mask-image: linear-gradient(90deg, transparent, #000 0.875rem); }
+.ui-scroll-fade[data-axis="x"][data-fade="left right"] { -webkit-mask-image: linear-gradient(90deg, transparent, #000 0.875rem, #000 calc(100% - 0.875rem), transparent); mask-image: linear-gradient(90deg, transparent, #000 0.875rem, #000 calc(100% - 0.875rem), transparent); }
 .ui-scroll-fade[data-fade="top bottom"] { -webkit-mask-image: linear-gradient(transparent, #000 1.375rem, #000 calc(100% - 1.375rem), transparent); mask-image: linear-gradient(transparent, #000 1.375rem, #000 calc(100% - 1.375rem), transparent); }
 
 /* A field that takes the place of a name in its parent's flow (`inlineRename`): the width of the name, the text where the name's text was. */
@@ -1502,7 +1520,7 @@
 .ui-setting[data-layout="inline"][data-stacked] .ui-setting-refusal { grid-row: 3; }
 .ui-setting-names { display: contents; }
 .ui-setting-title { grid-row: 1; display: flex; align-items: center; min-width: 0; min-height: var(--ui-control-h, 1.875rem); color: var(--fg); font: var(--ui-type-label); font-weight: var(--fw-label, 500); letter-spacing: var(--ui-tracking); line-height: normal; }
-.ui-setting-explain { grid-row: 2; color: var(--ui-text-secondary); font-size: var(--text-secondary); font-weight: var(--fw-secondary, 400); line-height: 1.4; letter-spacing: var(--ui-tracking); text-wrap: pretty; }
+.ui-setting-explain { grid-row: 2; color: var(--ui-text-secondary); font-size: var(--text-secondary); font-weight: var(--fw-secondary, 400); line-height: 1.4; letter-spacing: var(--ui-tracking); text-wrap: pretty; font-variant-ligatures: none; }
 .ui-setting-control { grid-row: 3; display: flex; align-items: center; gap: 0.25rem; margin: 0.375rem 0 0.25rem; height: var(--ui-control-h, 1.875rem); }
 .ui-setting-caption { grid-row: 4; color: var(--fg-3); font-size: var(--text-caption); font-weight: var(--fw-secondary, 400); line-height: 1.4; letter-spacing: var(--ui-tracking); }
 .ui-setting-input { width: 7rem; min-width: 0; height: calc(var(--ui-control-h, 1.875rem) - 0.25rem); padding: 0 0.625rem; border: 0; border-radius: var(--r-sm); background: var(--hover); color: var(--fg); font: var(--ui-type-label); font-size: var(--text-input, var(--ui-size-label)); line-height: normal; letter-spacing: var(--ui-tracking); text-align: left; transition: background-color var(--t-press) ease, color var(--t-press) ease; }
@@ -1629,3 +1647,37 @@
 .ui-theme-strip[data-fade~="right"] { -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - var(--ui-theme-pad)), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - var(--ui-theme-pad)), transparent); }
 .ui-theme-strip[data-fade="left right"] { -webkit-mask-image: linear-gradient(90deg, transparent, #000 var(--ui-theme-pad), #000 calc(100% - var(--ui-theme-pad)), transparent); mask-image: linear-gradient(90deg, transparent, #000 var(--ui-theme-pad), #000 calc(100% - var(--ui-theme-pad)), transparent); }
 
+
+/* The Add to Home Screen guide (home-screen-nudge.ts): a friendly heading, the reason, three pictured steps, two buttons.
+   The guide is three rows: the words, the steps, the buttons. The sheet caps its height, so on a small phone the steps are the part that scrolls and the
+   buttons stay whole on the sheet below them, in the sheet's own material (owner, 2026-12-06: no band behind them; J1911: they were cut off at 667 pt). */
+.ui-a2hs { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 0; gap: 0.75rem; padding: 0.25rem 1.25rem calc(0.5rem + env(safe-area-inset-bottom)); }
+.ui-a2hs-title { margin: 0; font: var(--ui-type-h2, 600 1.25rem/1.25 var(--font-ui)); color: var(--fg); }
+.ui-a2hs-why { margin: 0.375rem 0 0; color: var(--fg-2); font: var(--ui-type-body, 400 0.9375rem/1.4 var(--font-ui)); }
+.ui-a2hs-steps { display: grid; align-content: start; gap: 0.5rem; min-height: 0; margin: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; list-style: none; }
+.ui-a2hs-step { display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 0.75rem; border-radius: var(--r-lg, 1rem); background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.ui-a2hs-pic { position: relative; flex: none; display: grid; place-items: center; width: 2.75rem; height: 2.75rem; border-radius: 0.75rem; background: var(--accent-soft, color-mix(in oklab, var(--accent) 16%, transparent)); color: var(--accent); }
+.ui-a2hs-pic svg { width: 1.5rem; height: 1.5rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.ui-a2hs-pic b { position: absolute; top: -0.3125rem; left: -0.3125rem; display: grid; place-items: center; width: 1.125rem; height: 1.125rem; border-radius: 50%; background: var(--accent); color: var(--bg); font: 600 0.6875rem/1 var(--font-ui); }
+.ui-a2hs-words { display: grid; gap: 0.125rem; min-width: 0; color: var(--fg-2); font: var(--ui-type-small, 400 0.8125rem/1.35 var(--font-ui)); }
+.ui-a2hs-words strong { color: var(--fg); font-weight: 600; font-size: 0.9375rem; }
+/* The buttons stand in the sheet's own material, with no band behind them (owner, 2026-12-06: a solid black band behind "Don't show again / Later"). */
+.ui-a2hs-buttons { display: flex; gap: 0.5rem; justify-content: flex-end; padding-block: 0.5rem; background: none; }
+.ui-a2hs-press { display: flex; align-items: center; gap: 0.75rem; inline-size: 100%; min-height: 2.75rem; margin: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: start; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.ui-a2hs-press:active { transform: scale(var(--ui-press-scale, 0.97)); }
+.ui-a2hs-buttons button { min-height: 2.75rem; padding: 0 1rem; border: 1px solid var(--overlay-line, transparent); border-radius: var(--r-pill, 999px); background: transparent; color: var(--fg); font: 500 0.9375rem/1 var(--font-ui); cursor: pointer; }
+.ui-a2hs-buttons .ui-a2hs-done { background: var(--accent); border-color: transparent; color: var(--bg); }
+.ui-a2hs-buttons button:active { transform: scale(var(--ui-press-scale, 0.97)); }
+/* A short phone (375 x 667): the three steps fit without a scroll that nothing shows (J1954). The rows give up padding and picture size, not text size or the 44 px buttons. */
+@media (max-height: 700px) {
+  .ui-a2hs { gap: 0.375rem; }
+  .ui-a2hs-why { margin-top: 0.125rem; }
+  .ui-a2hs-steps { gap: 0.125rem; }
+  .ui-a2hs-step { gap: 0.625rem; padding: 0 0.625rem; }
+  .ui-a2hs-pic { width: 2rem; height: 2rem; }
+  .ui-a2hs-pic svg { width: 1.25rem; height: 1.25rem; }
+  .ui-a2hs-buttons { padding-block: 0.125rem; }
+}
+}
+/* The row of Settings → This device that opens the guide: a plain button across the card, as tall as a touch row. */
+.ui-a2hs-row { display: flex; align-items: center; inline-size: 100%; min-height: 2.75rem; margin: 0; padding: 0.5rem 1rem; border: 0; color: var(--fg); font: inherit; text-align: start; cursor: pointer; }

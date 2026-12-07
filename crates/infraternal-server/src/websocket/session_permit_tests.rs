@@ -351,6 +351,32 @@ async fn a_removed_person_gets_no_permission() {
     assert!(fixture.ask(fixture.host, None).await.is_err());
 }
 
+/// The shared terminal ownership gate denies a removed owner even if the host is still live.
+#[tokio::test]
+async fn a_removed_owner_cannot_pass_the_terminal_host_check() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.person.to_string();
+    assert_eq!(
+        owns_remote_host(&fixture.state, &owner, fixture.host).await,
+        Ok(false)
+    );
+    sqlx::query("UPDATE users SET removed_at=unixepoch() WHERE id=?")
+        .bind(&owner)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let live: bool = sqlx::query_scalar("SELECT revoked_at IS NULL FROM remote_hosts WHERE id=?")
+        .bind(fixture.host.as_bytes().as_slice())
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(live, "the test must deny a host that has not been revoked");
+    assert_eq!(
+        owns_remote_host(&fixture.state, &owner, fixture.host).await,
+        Err(())
+    );
+}
+
 /// A permission names the sign-in it was issued under and is on record before
 /// it is signed, so a sign-out can tell the node: the logout only wakes the
 /// engine, and the end is read from the database (provisional, #580).

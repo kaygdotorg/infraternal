@@ -1,0 +1,7 @@
+date: 2026-12-07T03:18:26Z host: infraternal-perf-01-backup01 kernel: 6.12.113+deb13-amd64
+model name	: AMD Ryzen 7 3700X 8-Core Processor
+online cpus: 6  allowed here:  0-5
+loadavg: 1.38 2.13 2.02 1/245 1876157
+rmem_max: 212992 wmem_max: 212992
+veth offloads: tcp-segmentation-offload: on generic-segmentation-offload: on generic-receive-offload: off tx-udp-segmentation: on rx-udp-gro-forwarding: off 
+iperf3: iperf 3.21 (cJSON 1.7.15)

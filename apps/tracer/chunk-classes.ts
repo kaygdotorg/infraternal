@@ -11,8 +11,8 @@
  *
  * A chunk that more than one class reaches belongs to the earliest: critical, then deferred, then on demand.
  *
- * The only hand-kept input is the list of deferred roots (the places the app lazily enters the canvas or
- * warms its offline drawing cache after sign-in);
+ * The only hand-kept input is the list of deferred roots (the places the app lazily enters the canvas, and the
+ * offline shell worker, which the browser fetches after the first screen);
  * on-demand roots are found by their file name, and chunk names are never listed, so a rebuild, a split or a merge
  * of chunks cannot make the gate stale.
  */
@@ -23,8 +23,8 @@ export interface MetaOutput {
   inputs: Record<string, unknown>;
 }
 
-/** Canvas and offline drawing roots load after the first screen; their exclusive imports are deferred. */
-export const DEFERRED_ROOTS = ["src/canvas/product.ts", "src/canvas/mock/index.ts", "src/canvas/sessions/hosts.ts", "src/canvas/model/reconcile.ts", "src/offline-drawing.ts", "src/offline.worker.ts"];
+/** The signed-in session host, the offline drawing roots and the offline shell worker load after the first screen; their exclusive imports are deferred. */
+export const DEFERRED_ROOTS = ["src/canvas/product.ts", "src/canvas/sessions/hosts.ts", "src/offline-drawing.ts", "src/offline.worker.ts"];
 /** Modules the person's action loads: named `*.on-demand.ts`. */
 export const ON_DEMAND_PATTERN = /\.on-demand\.ts$/;
 
@@ -41,7 +41,15 @@ const name = (path: string): string => path.replace(/^\.\//, "");
  */
 export function classifyChunks(outputs: Record<string, MetaOutput>): ChunkClasses {
   const byName = new Map(Object.entries(outputs).map(([path, out]) => [name(path), out]));
-  const hasInput = (chunk: string, test: (input: string) => boolean): boolean => Object.keys(byName.get(chunk)?.inputs ?? {}).some(test);
+  /**
+   * True when the chunk holds a source file that passes `test`, or when it is the entry stub of one. The bundler may hoist an
+   * entry module's code into a chunk it shares with other modules and leave the entry's own chunk empty: such a stub lists no
+   * inputs but still names its entry point, and without that name a lazy root would be taken for a first-screen entry (#691).
+   */
+  const hasInput = (chunk: string, test: (input: string) => boolean): boolean => {
+    const out = byName.get(chunk);
+    return Object.keys(out?.inputs ?? {}).some(test) || (out?.entryPoint !== undefined && test(out.entryPoint));
+  };
   const isDeferredRoot = (chunk: string): boolean => hasInput(chunk, (input) => DEFERRED_ROOTS.some((root) => input.endsWith(root)));
   const isOnDemandRoot = (chunk: string): boolean => hasInput(chunk, (input) => ON_DEMAND_PATTERN.test(input));
   const isRoot = (chunk: string): boolean => isDeferredRoot(chunk) || isOnDemandRoot(chunk);

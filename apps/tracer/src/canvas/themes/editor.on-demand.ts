@@ -14,7 +14,7 @@
  *
  * Loaded on demand, from the Themes window only.
  */
-import { FONTS, fontById } from "../../../../../packages/ui/src/fonts";
+import { FONTS, fontById, fontHint } from "../../../../../packages/ui/src/fonts";
 import { createThemeStrip, type ThemeCard, type ThemeHalf } from "../../../../../packages/ui/src/theme-strip";
 import { createCapsuleTabs } from "../../../../../packages/ui/src/capsule-tabs";
 import { createSlider, type Slider } from "../../../../../packages/ui/src/slider";
@@ -29,6 +29,11 @@ import { MAX_THEMES } from "./model";
 import { gradientGlass } from "./gradient-glass";
 import { grainImage } from "./grain";
 import { FAMILIES, familyOf, versionIn } from "./colors";
+import { isShaderBackground, PICTURE_ID } from "./backgrounds";
+import { createPictureBlock } from "./picture-block";
+import { onPicturesChange, picturesEnabled } from "./pictures";
+import { createSettingRow } from "../../../../../packages/ui/src/setting-row";
+import { acquirePageMotion } from "./backdrop-services";
 import { backgroundCss, CUSTOM_ID, customGradient, DEFAULT_GRADIENT, gradientsFor, isSolid, MAX_STOPS, MIN_STOPS, SOLID_CUSTOM_ID, solidsFor } from "./gradients";
 
 /** Terminal text behind every card's material: dense and plain, so a blur that is too weak shows at once. */
@@ -51,20 +56,20 @@ function halfOf(theme: Theme): ThemeHalf {
 }
 
 /** Fills `pane` with the Themes window and returns the way to take it down again. It edits the page's one store (`themeStore`). */
-export function renderThemeEditor(pane: HTMLElement): () => void {
+export function renderThemeEditor(pane: HTMLElement, showFonts = true, allowPictures = false): () => void {
   // The page follows the selected theme from the moment the screen mounts (`startThemes`), not only while this window exists: a window
   // that is scrolled out of the grid is taken down, and the look must stay.
   const store = themeStore();
-  if (!store) { pane.append(el("p", "cl-settings-later", "Themes are not available on this screen.")); return () => undefined; }
+  if (!store) { pane.append(el("p", "cl-settings-later", "Presets are not available on this screen.")); return () => undefined; }
   const disposers: Array<() => void> = [];
   const look = lookBridge();
 
   // ---- the strip ---------------------------------------------------------------------------------------
   const top = el("div", "cl-theme-top");
   const strip = createThemeStrip({
-    label: "Themes",
+    label: "Presets",
     behind: BEHIND,
-    addTip: (selected) => (store.themes().length >= MAX_THEMES ? `An account keeps at most ${MAX_THEMES} themes` : selected ? `New theme from ${selected.name}` : "New theme"),
+    addTip: (selected) => (store.themes().length >= MAX_THEMES ? `An account keeps at most ${MAX_THEMES} presets` : selected ? `New preset from ${selected.name}` : "New preset"),
     onSelect: (id) => store.select(id),
     onReset: (id) => store.reset(id),
     onAdd: () => {
@@ -83,20 +88,26 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   // ---- the controls under it ---------------------------------------------------------------------------
   const root = el("div", "ui-sp");
   root.dataset.ticks = "";
-  const section = (title: string, ...nodes: Node[]): HTMLElement => { const s = el("section"); s.append(heading(title), ...nodes); return s; };
+  /** Gives each live editor group a stable Settings address. */
+  const section = (key: string, title: string, ...nodes: Node[]): HTMLElement => {
+    const group = el("section");
+    group.dataset.settingsAnchor = key;
+    group.append(heading(title), ...nodes);
+    return group;
+  };
 
   // A theme the person made has a name they can change; a built-in theme's name is fixed, so its row is closed (a height glide).
   const nameInput = el("input", "ui-setting-input cl-theme-name-input");
   nameInput.type = "text";
   nameInput.maxLength = 24;
-  nameInput.setAttribute("aria-label", "Theme name");
+  nameInput.setAttribute("aria-label", "Preset name");
   nameInput.autocomplete = "off";
   nameInput.spellcheck = false;
   nameInput.addEventListener("input", () => { if (nameInput.value.trim()) store.edit({ name: nameInput.value.trim() }); });
   nameInput.addEventListener("blur", () => { nameInput.value = store.selected().name; });
   const nameRow = el("div", "cl-theme-name");
   const nameInner = el("div");
-  nameInner.append(section("Name", nameInput));
+  nameInner.append(section("name", "Name", nameInput));
   nameRow.append(nameInner);
 
   const tint = createSlider({ label: "Tint", min: 0, max: 100, step: 1, value: store.selected().tint, format: (v) => `${v}%`, onInput: (v) => store.edit({ tint: v }) });
@@ -107,19 +118,21 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   disposers.push(() => { for (const s of sliders) s.dispose(); });
 
   // Fonts: the product's option list.
-  const font = choiceBlock("Fonts", FONTS.map((f) => ({ id: f.id, label: f.label, hint: f.hint })), "font", () => store.selected().font, (id) => store.edit({ font: id }));
+  const font = showFonts ? choiceBlock("Fonts", FONTS.map((f) => ({ id: f.id, label: f.label, hint: fontHint(f) })), "font", () => store.selected().font, (id) => store.edit({ font: id })) : undefined;
 
   // Interface font follows the account look through the same bridge as theme edits.
-  const interfaceFont = choiceBlock("Interface font", [
+  const interfaceFont = showFonts ? choiceBlock("Interface font", [
     { id: "mono", label: "Maple Mono NF", hint: "Monospace" },
     { id: "sans", label: "Geist Sans", hint: "Sans serif" },
   ], "ui-font", () => look?.snapshot()?.uiFont ?? "mono", (id) => {
     window.dispatchEvent(new CustomEvent("tracer:ui-font", { detail: { font: id } }));
-    paintChoice(interfaceFont, id);
-  });
+    if (interfaceFont) paintChoice(interfaceFont, id);
+  }) : undefined;
   /** Keeps the tick in step with local and canonical account-font changes. */
-  const paintInterfaceFont = (): void => paintChoice(interfaceFont, look?.snapshot()?.uiFont ?? "mono");
-  const offLook = look?.onChange(paintInterfaceFont);
+  const paintInterfaceFont = (): void => {
+    if (interfaceFont) paintChoice(interfaceFont, look?.snapshot()?.uiFont ?? "mono");
+  };
+  const offLook = interfaceFont ? look?.onChange(paintInterfaceFont) : undefined;
   if (offLook) disposers.push(offLook);
 
   // Colour: a row for each scheme, the name in one column and the circles in another. A circle is a version of the scheme (its background
@@ -130,6 +143,7 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   // tells which is which.
   const colour = el("section");
   colour.dataset.kind = "colour";
+  colour.dataset.settingsAnchor = "colour";
   colour.append(heading("Colour"));
   const colourList = el("div", "ui-sp-list ui-row-card");
   colourList.setAttribute("role", "radiogroup");
@@ -173,12 +187,25 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
 
   // ---- the background: Solid or Gradient, each with the Colour's own choices and the person's own ----------------------------
   // A choice stays chosen when the person flips to the other kind and back: each tab remembers its own.
-  const kindOf = (b: string): "solid" | "gradient" => (isSolid(b) ? "solid" : "gradient");
-  let lastSolid = isSolid(store.selected().background) ? store.selected().background : "solid";
-  let lastGradient = isSolid(store.selected().background) ? DEFAULT_GRADIENT : store.selected().background;
-  const tabs = createCapsuleTabs([{ id: "solid", label: "Solid" }, { id: "gradient", label: "Gradient" }], kindOf(store.selected().background),
-    (id) => store.edit({ background: id === "solid" ? lastSolid : lastGradient }), "Background");
-  tabs.root.classList.add("cl-bg-tabs");
+  type Kind = "solid" | "gradient" | "shader" | "picture";
+  const kindOf = (b: string): Kind => (isSolid(b) ? "solid" : b === PICTURE_ID ? "picture" : isShaderBackground(b) ? "shader" : "gradient");
+  const first = store.selected().background;
+  const last: Record<Kind, string> = {
+    solid: isSolid(first) ? first : "solid",
+    gradient: kindOf(first) === "gradient" ? first : DEFAULT_GRADIENT,
+    shader: isShaderBackground(first) ? first : "mesh",
+    picture: PICTURE_ID,
+  };
+  let pictureTab = allowPictures && picturesEnabled();
+  /** Reuses the capsule control with only the destinations the device offers. */
+  const buildTabs = (kind: Kind) => {
+    const choices = [{ id: "solid", label: "Solid" }, { id: "gradient", label: "Gradient" }, { id: "shader", label: "Shader" }];
+    if (pictureTab) choices.push({ id: "picture", label: "Picture" });
+    const control = createCapsuleTabs(choices, kind, (id) => store.edit({ background: last[id as Kind] }), "Background");
+    control.root.classList.add("cl-bg-tabs");
+    return control;
+  };
+  let tabs = buildTabs(kindOf(first));
   disposers.push(() => tabs.dispose());
   // A swatch is a picture and a name for assistive technology and the shared warm tooltip: no text on it. Custom is marked by a dashed
   // ring and a small pen, so the person can tell which one is theirs.
@@ -203,8 +230,22 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
     return g;
   };
   const glide = (inner: HTMLElement): HTMLElement => { const outer = el("div", "cl-glide"); const box = el("div"); box.append(inner); outer.append(box); return outer; };
-  const solidGallery = gallery("Solid", [...solidsFor(THEMES.mocha!).map((x) => ({ id: x.id, name: x.name })), { id: SOLID_CUSTOM_ID, name: "Custom", custom: true }], (id) => { lastSolid = id; });
-  const gradientGallery = gallery("Gradient", [...gradientsFor(THEMES.mocha!).map((x) => ({ id: x.id, name: x.name })), { id: CUSTOM_ID, name: "Custom", custom: true }], (id) => { lastGradient = id; });
+  const solidGallery = gallery("Solid", [...solidsFor(THEMES.mocha!).map((x) => ({ id: x.id, name: x.name })), { id: SOLID_CUSTOM_ID, name: "Custom", custom: true }], (id) => { last.solid = id; });
+  const gradientGallery = gallery("Gradient", [...gradientsFor(THEMES.mocha!).filter((x) => !isShaderBackground(x.id)).map((x) => ({ id: x.id, name: x.name })), { id: CUSTOM_ID, name: "Custom", custom: true }], (id) => { last.gradient = id; });
+  const shaderGallery = gallery("Shader", gradientsFor(THEMES.mocha!).filter((x) => isShaderBackground(x.id)).map((x) => ({ id: x.id, name: x.name })), (id) => { last.shader = id; });
+  // Shaders move by default. The panel says what that costs and holds the one switch that limits it to a device on power; where the browser
+  // cannot tell (no Battery API), the switch's own line says so and the shader stays still while it is on.
+  const page = acquirePageMotion();
+  const powerRow = createSettingRow({
+    id: "bg-power-only", title: "Animate only on power", explain: "Off: shaders always move. On: they move only while this device is charging.",
+    spec: { kind: "switch", default: false }, value: page.motion.onlyOnPower(), onSave: (v) => { page.motion.setOnlyOnPower(v === true); },
+  });
+  disposers.push(() => powerRow.dispose());
+  const info = el("div", "cl-info");
+  const infoText = el("p", "", "Shaders move all the time, which uses more power. They stay still when the page is hidden or Reduced motion is on.");
+  info.append(infoText, powerRow.root);
+  let pictures: ReturnType<typeof createPictureBlock> | undefined;
+  disposers.push(() => pictures?.dispose());
   // Your own solid: one colour. Your own gradient: up to four colours and an angle. Native colour fields (a real picker on every platform).
   const solidInput = el("input", "cl-bg-stop");
   solidInput.type = "color";
@@ -218,9 +259,14 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   const customBox = el("div", "cl-bg-custom");
   customBox.append(stopsRow, angle.root);
   const solidCustomGlide = glide(solidBox), customGlide = glide(customBox);
-  const solidBlock = el("div", "cl-bg-block"), gradientBlock = el("div", "cl-bg-block");
+  const solidBlock = el("div", "cl-bg-block"), gradientBlock = el("div", "cl-bg-block"), shaderBlock = el("div", "cl-bg-block"), pictureBlock = el("div", "cl-bg-block");
+  // A line under the pictures that says why a pick may not show, or how a shader moves. It glides open only when it has something to say.
+  const noteText = el("p", "cl-bg-note");
+  noteText.setAttribute("role", "note");
+  const noteGlide = glide(noteText);
   solidBlock.append(solidGallery, solidCustomGlide);
   gradientBlock.append(gradientGallery, customGlide);
+  shaderBlock.append(shaderGallery, info);
   let stopsDrawn = -1;
   const drawStops = (list: string[]): void => {
     stopsRow.replaceChildren();
@@ -254,7 +300,8 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   const tripleGrid = el("div", "cl-triple-grid");
   tripleGrid.append(field("Tint", tint), field("Blur", blur), field("Grain", grain));
   triple.append(tripleGrid);
-  root.append(section("UI size", size.root), colour, section("Backgrounds", tabs.root, solidBlock, gradientBlock), section("Windows", triple), font, interfaceFont);
+  root.append(section("ui-size", "UI size", size.root), colour, section("backgrounds", "Backgrounds", tabs.root, solidBlock, gradientBlock, shaderBlock, pictureBlock, noteGlide), section("windows", "Windows", triple));
+  if (font && interfaceFont) root.append(font, interfaceFont);
   // The name row sits between the strip and the controls and is outside the controls' grid, so closed it leaves no gap behind.
   pane.append(nameRow, root);
 
@@ -265,10 +312,59 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
     const glass = gradientGlass(theme, p.background, p.tint);
     return {
       id: p.id, name: p.name, tint: p.tint, effectiveTint: glass ? Math.round(glass.window.alpha * 100) : p.tint, blur: p.blur, grainImage: grainImage(p.grain), fontFamily: face.family, fontWeight: face.bodyWeight, uiSize: p.uiSize,
-      description: `${face.label}, ${theme.name}, ${p.background === "solid" ? "solid background" : p.background === SOLID_CUSTOM_ID ? "your own solid colour" : isSolid(p.background) ? `${p.background.slice(6)} solid` : p.background === CUSTOM_ID ? "your own gradient" : `${p.background} gradient`}, UI size ${p.uiSize}%`,
+      description: `${face.label}, ${theme.name}, ${p.background === PICTURE_ID ? "your picture" : p.background === "solid" ? "solid background" : p.background === SOLID_CUSTOM_ID ? "your own solid colour" : isSolid(p.background) ? `${p.background.slice(6)} solid` : p.background === CUSTOM_ID ? "your own gradient" : `${p.background} gradient`}, UI size ${p.uiSize}%`,
       colors: halfOf(glass?.palette ?? theme), background: backgroundCss(p.background, p.custom, theme, p.customSolid), resettable: store.changed(p.id),
     };
   });
+  // True thumbnails: a shader tile is the shader itself drawn small at the page's layout, never a CSS stand-in. They are drawn one after the other (one WebGL
+  // context at a time, freed at once) and again only when the colour scheme changes.
+  const tileKey = new Map<string, string>();
+  disposers.push(() => { tileKey.clear(); page.release(); });
+  let tileQueue: Promise<void> = Promise.resolve();
+  let galleryVisible = false;
+  const drawTiles = (theme: Theme): void => {
+    const palette = `${theme.name}|${theme.bg}|${theme.accent}|${theme.ansi[4]}|${theme.ansi[5]}|${theme.ansi[6]}`;
+    for (const g of gradientsFor(theme)) {
+      if (!isShaderBackground(g.id) || tileKey.get(g.id) === palette) continue;
+      tileKey.set(g.id, palette);
+      const preview = swatches.get(g.id)!.querySelector<HTMLElement>(".cl-bg-preview")!;
+      let canvas = preview.querySelector<HTMLCanvasElement>("canvas");
+      if (!canvas) { canvas = document.createElement("canvas"); canvas.className = "cl-bg-tile"; canvas.hidden = true; preview.prepend(canvas); }
+      const target = canvas;
+      tileQueue = tileQueue.then(async () => {
+        if (tileKey.get(g.id) !== palette) return;
+        if (!galleryVisible) { tileKey.delete(g.id); return; }
+        const shown = await import("./backdrop-tile.on-demand")
+          .then(({ drawBackdropTile }) => galleryVisible && tileKey.get(g.id) === palette && drawBackdropTile(theme, g.id, target))
+          .catch(() => false);
+        if (tileKey.get(g.id) !== palette) { target.width = 0; target.height = 0; return; }
+        target.hidden = !shown;
+        if (!shown) tileKey.delete(g.id);
+      });
+    }
+  };
+  // A restored or covered editor can exist before its gradient picker is on screen.
+  const visible = new IntersectionObserver(([entry]) => {
+    galleryVisible = entry?.isIntersecting === true;
+    if (galleryVisible) drawTiles(THEMES[store.selected().colors] ?? THEMES.mocha!);
+  });
+  visible.observe(shaderGallery);
+  disposers.push(() => visible.disconnect());
+
+  /** What the line under the pictures says for the selected background; empty closes it. */
+  const noteFor = (background: string, tintNow: number): string => {
+    if (isSolid(background) && background !== "solid" && tintNow >= 100) return "Windows are solid at 100% Tint, so this colour shows only in the gaps. Lower Tint to see it behind them.";
+    if (!isSolid(background) && tintNow >= 100) return "Windows are solid at 100% Tint, so the background shows only in the gaps. Lower Tint to see it behind them.";
+    // The reasons a moving background is still. Movement itself is the default and needs no line.
+    if (isShaderBackground(background)) {
+      switch (page.motion.reason()) {
+        case "no-battery-api": return "This browser cannot tell whether the device is charging, so with Animate only on power on, this background stays still.";
+        case "on-battery": return "On battery, and Animate only on power is on, so this background stays still.";
+        case "reduced-motion": return "Reduced motion is on, so this background stays still.";
+      }
+    }
+    return "";
+  };
   let shown = "";
   const paint = (): void => {
     const now = store.selected();
@@ -277,18 +373,37 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
     blur.set(now.blur);
     grain.set(now.grain);
     size.set(now.uiSize);
-    paintChoice(font, now.font);
+    if (font) paintChoice(font, now.font);
     paintInterfaceFont();
     const here = familyOf(now.colors).id;
     for (const [id, row] of rowOf) { row.toggleAttribute("data-current", id === here); }
     for (const [id, dot] of dots) dot.setAttribute("aria-checked", String(id === now.colors));
     // Background: the tabs, the Colour's own solids and gradients drawn in the selected Colour, the custom ones, and the person's colours.
     const theme = THEMES[now.colors] ?? THEMES.mocha!;
-    const kind = kindOf(now.background);
-    if (kind === "solid") lastSolid = now.background; else lastGradient = now.background;
+    const enabled = allowPictures && picturesEnabled();
+    const kind = !enabled && now.background === PICTURE_ID ? "solid" : kindOf(now.background);
+    if (enabled !== pictureTab) {
+      pictureTab = enabled;
+      const next = buildTabs(kind);
+      tabs.root.replaceWith(next.root);
+      tabs.dispose();
+      tabs = next;
+    }
+    if (kind === "picture" && !pictures) {
+      pictures = createPictureBlock(() => { if (store.selected().background !== PICTURE_ID) store.edit({ background: PICTURE_ID }); else paint(); });
+      pictureBlock.append(pictures.root);
+    } else if (!enabled && pictures) {
+      pictures.dispose();
+      pictures = undefined;
+      pictureBlock.replaceChildren();
+    }
+    if (now.background !== PICTURE_ID || enabled) last[kind] = now.background;
     tabs.select(kind, true);
     solidBlock.hidden = kind !== "solid";
     gradientBlock.hidden = kind !== "gradient";
+    shaderBlock.hidden = kind !== "shader";
+    pictureBlock.hidden = kind !== "picture";
+    powerRow.set(page.motion.onlyOnPower());
     solidCustomGlide.toggleAttribute("data-open", now.background === SOLID_CUSTOM_ID);
     solidCustomGlide.firstElementChild!.toggleAttribute("inert", now.background !== SOLID_CUSTOM_ID);
     customGlide.toggleAttribute("data-open", now.background === CUSTOM_ID);
@@ -297,6 +412,11 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
     for (const x of solidsFor(theme)) paintSwatch(x.id, x.colour || theme.bg);
     paintSwatch(SOLID_CUSTOM_ID, now.customSolid);
     for (const g of gradientsFor(theme)) paintSwatch(g.id, g.css);
+    if (kind === "shader" && galleryVisible) drawTiles(theme);
+    const note = noteFor(now.background, now.tint);
+    if (note) noteText.textContent = note;
+    noteGlide.toggleAttribute("data-open", note !== "");
+    noteGlide.firstElementChild!.toggleAttribute("inert", note === "");
     paintSwatch(CUSTOM_ID, customGradient(now.custom));
     for (const [id, b] of swatches) b.setAttribute("aria-checked", String(id === now.background));
     if (document.activeElement !== solidInput) solidInput.value = now.customSolid;
@@ -313,6 +433,9 @@ export function renderThemeEditor(pane: HTMLElement): () => void {
   };
   paint();
   disposers.push(store.onChange(paint));
+  if (allowPictures) disposers.push(onPicturesChange(paint));
+  // The note names the reason a background is still; it follows the battery and the reduced-motion setting while the page is open.
+  disposers.push(page.motion.onChange(paint));
   // The first paint happens before the strip has a width; reveal the selected card once it has one.
   requestAnimationFrame(() => strip.reveal(store.selectedId()));
 

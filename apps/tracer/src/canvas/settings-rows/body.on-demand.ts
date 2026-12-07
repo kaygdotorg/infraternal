@@ -14,13 +14,15 @@ import { createSettingRow, type SettingRow } from "../../../../../packages/ui/sr
 import { renderFacts } from "../../../../../packages/ui/src/settings-panels";
 import { mountConfirmTip } from "../../../../../packages/ui/src/tooltip";
 import { onDemand } from "../../on-demand";
-import type { Ctx } from "../context";
 import { el } from "../dom";
+import type { SettingsPanelContext } from "../views/settings-body.on-demand";
 import type { GroupDef, KeyDef, PanelId } from "./catalog";
 import { SETTING_DEFS, type SettingDef } from "./definitions.on-demand";
 import type { Spot } from "./model";
 import { updatesSource } from "../updates/source";
 import { routesSource } from "../mesh/networks";
+import { confirmForExtension } from "../../browser-extension-confirm";
+import { createExtensionList } from "../../browser-extension-row";
 
 /** Live rows by window and setting, so ⌘K can show one. A window registers on render and leaves on cleanup. */
 const live = new Map<string, Map<string, SettingRow>>();
@@ -74,7 +76,11 @@ function renderKeys(pane: HTMLElement, keys: readonly KeyDef[]): () => void {
 const panelsOf = (group: GroupDef): readonly PanelId[] => group.panel === undefined ? [] : typeof group.panel === "string" ? [group.panel] : group.panel;
 
 /** Mounts one settings group and returns cleanup for its rows and subscriptions. */
-export function renderGroup(cx: Ctx, pane: HTMLElement, windowId: string, { comp, group }: Spot): () => void {
+export function renderGroup(
+  cx: SettingsPanelContext, pane: HTMLElement, windowId: string, { comp, group }: Spot,
+  visible: () => boolean, renderThemes?: (pane: HTMLElement) => () => void,
+  onNavigation?: (listener: () => void) => () => void,
+): () => void {
   const disposers: Array<() => void> = [];
   const mine = new Map<string, SettingRow>();
   live.set(windowId, mine);
@@ -133,7 +139,7 @@ export function renderGroup(cx: Ctx, pane: HTMLElement, windowId: string, { comp
   const updates = group.updates ? updatesSource() : undefined;
   if (updates) {
     let gone = false, stop: (() => void) | undefined;
-    void onDemand(() => import("../updates/panel.on-demand")).then((mod) => { if (!gone) stop = mod.renderUpdates(cx, pane, updates); });
+    void onDemand(() => import("../updates/panel.on-demand")).then((mod) => { if (!gone) stop = mod.renderUpdates(pane, updates); });
     disposers.push(() => { gone = true; stop?.(); });
   }
   // The Mesh Networks window: advertised, approved and declined networks, when the server lists them to this person (its owner).
@@ -143,6 +149,19 @@ export function renderGroup(cx: Ctx, pane: HTMLElement, windowId: string, { comp
     void onDemand(() => import("../mesh/networks-panel.on-demand")).then((mod) => { if (!gone) stop = mod.renderNetworks(cx, pane, routes); });
     disposers.push(() => { gone = true; stop?.(); });
   }
+  // The Browser Extension window (#580, J1879): the extension of this browser and the link to the account. Both chunks load when it draws.
+  if (group.browserExtension) {
+    let gone = false, stop: (() => void) | undefined;
+    void onDemand(() => import("../../browser-extension-connect.on-demand")).then((connect) => {
+      if (gone) return;
+      const controller = connect.createPageExtensionConnect(confirmForExtension);
+      const list = createExtensionList(controller, { heading: false });
+      pane.append(list.root);
+      void controller.refresh();
+      stop = () => { list.dispose(); controller.dispose(); list.root.remove(); };
+    });
+    disposers.push(() => { gone = true; stop?.(); });
+  }
   const data = updates || routes ? undefined : source.data?.(comp.id, group.id);
   if (data?.facts?.length) { disposers.push(renderFacts(pane, group.title, data.facts.map((g) => ({ title: g.title, rows: g.rows })))); }
   if (data?.keys) { disposers.push(renderKeys(pane, data.keys)); }
@@ -150,7 +169,25 @@ export function renderGroup(cx: Ctx, pane: HTMLElement, windowId: string, { comp
   // The Appearance Themes window: the strip of theme cards, then the controls that edit the selected one. Loaded when the window draws (D188).
   if (group.themes) {
     let gone = false, stop: (() => void) | undefined;
-    void onDemand(() => import("../themes/editor.on-demand")).then((mod) => { if (!gone) stop = mod.renderThemeEditor(pane); });
+    if (renderThemes) stop = renderThemes(pane);
+    else {
+      let loading = false;
+      let inView = false;
+      /** Both entering Settings and crossing the viewport can make the restored card visible. */
+      const show = (): void => {
+        if (gone || loading || !inView || !visible()) return;
+        loading = true;
+        shown.disconnect();
+        void onDemand(() => import("../themes/editor.on-demand")).then((mod) => { if (!gone) stop = mod.renderThemeEditor(pane); });
+      };
+      const shown = new IntersectionObserver(([entry]) => {
+        inView = entry?.isIntersecting === true;
+        show();
+      });
+      shown.observe(pane.closest(".ui-window") ?? pane);
+      disposers.push(() => shown.disconnect());
+      if (onNavigation) disposers.push(onNavigation(show));
+    }
     disposers.push(() => { gone = true; stop?.(); });
   }
 
@@ -162,7 +199,7 @@ export function renderGroup(cx: Ctx, pane: HTMLElement, windowId: string, { comp
     let gone = false, stop: (() => void) | undefined;
     void onDemand(() => import("../views/settings-body.on-demand")).then((mod) => {
       if (gone) return;
-      stop = mod.renderSettingsBody(cx, id, holder);
+      stop = mod.renderCatalogPanel(cx, id, holder, visible);
       // One panel fills several windows (Appearance is Theme, Font and Size): the blocks that belong to another window go.
       if (group.only) for (const block of holder.querySelectorAll<HTMLElement>(".ui-sp > section")) {
         if (!group.only.includes(block.querySelector(".ui-ts-title")?.textContent ?? "")) block.remove();

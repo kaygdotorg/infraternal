@@ -365,9 +365,8 @@ class NamespacePair:
                     self.runtime_root / "server-data",
                     stderr_path=scratch / "server.stderr.log",
                 )
-            # Name the engine explicitly so the matrix keeps testing GotaTun even if the Linux
-            # default ever changes (D346).
-            environment = {"INFRATERNAL_MESH_ENGINE": "gotatun"}
+            # GotaTun is the only mesh engine (#260), so no engine variable is set.
+            environment: dict[str, str] = {}
             log_root = scratch / "agent-state"
             self.left = MeshNode(
                 binary,

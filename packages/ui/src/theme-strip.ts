@@ -8,7 +8,7 @@
  * - the **font**: "Aa" set in the theme's font;
  * - the **Colors**: the palette's dots, and the card itself;
  * - the **UI size**: the sample grows and shrinks with it;
- * - the name and "N% tint · N% blur" under the picture.
+ * - the name and "N% tint, N% blur" under the picture.
  *
  * The card shows the theme as it is (owner, D322 round 2: "if dark show dark cards, if light then show light cards in that theme"):
  * in the theme's own Colors, over the background it chose (a gradient, or the scheme's plain colour), with its tint and blur applied.
@@ -124,11 +124,13 @@ function drawCard(behind: readonly string[], handlers: { select(id: string): voi
       id = card.id;
       root.dataset.id = card.id;
       root.toggleAttribute("data-selected", selected);
-      const meta = `${card.tint}% tint · ${card.blur}% blur`;
+      const meta = `${card.tint}% tint, ${card.blur}% blur`;
       pick.setAttribute("aria-checked", String(selected));
       pick.setAttribute("aria-label", `${card.name}, ${meta}, ${card.effectiveTint !== undefined && card.effectiveTint > card.tint ? `uses ${card.effectiveTint}% tint for contrast, ` : ""}${card.description}`);
       pick.tabIndex = selected ? 0 : -1;
-      root.style.setProperty("--p-tint", String(card.effectiveTint ?? card.tint));
+      // The picture shows the theme's own tint, not the contrast-lifted one: Tinted (75%) and Frosted (50%) must look different
+      // (the caption and the label still say when the page lifts a tint for contrast).
+      root.style.setProperty("--p-tint", String(card.tint));
       root.style.setProperty("--p-blur", String(card.blur));
       root.style.setProperty("--p-grain-img", card.grainImage);
       root.style.setProperty("--p-size", String(card.uiSize / 100));
@@ -159,7 +161,7 @@ export function createThemeStrip(options: ThemeStripOptions): ThemeStrip {
   const add = document.createElement("button");
   add.type = "button";
   add.className = "ui-theme-add";
-  add.setAttribute("aria-label", "Add a theme");
+  add.setAttribute("aria-label", "Add a preset");
   add.innerHTML = SVG(ICONS.plus);
   root.append(add);
 

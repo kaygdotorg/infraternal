@@ -34,6 +34,8 @@ use zeroize::Zeroizing;
 /// The three words a waiting device and its approval page both show.
 mod match_words;
 pub use match_words::{MATCH_WORD_COUNT, device_match_words, match_words, stored_match_words};
+/// Private-input setup keys and the unattended join request (D370, D449).
+pub mod setup_key;
 
 /// The scopes every sign-in asks for.
 pub const SCOPES: [&str; 3] = ["hosts:read", "sessions:read", "status:read"];
@@ -46,7 +48,7 @@ pub const ADMIN_WINDOW_SCOPE: &str = "security:admin-window";
 /// #686); `people:*` covers the People commands (#643); `keys:*` lists and revokes the caller's own
 /// API keys (#741). A passkey tap approves the exact list, and a key's person still needs the
 /// grant: a scope never gives anyone more than they hold.
-pub const ADDITIONAL_SCOPES: [&str; 14] = [
+pub const ADDITIONAL_SCOPES: [&str; 15] = [
     "hosts:write",
     "access:read",
     "terminal:connect",
@@ -61,6 +63,7 @@ pub const ADDITIONAL_SCOPES: [&str; 14] = [
     "mesh:write",
     CREDENTIAL_PROXY_SCOPE,
     ADMIN_WINDOW_SCOPE,
+    "logs:read",
 ];
 /// Scope for requesting proxy management changes through a signed-in CLI.
 pub const CREDENTIAL_PROXY_SCOPE: &str = "secrets:proxy";

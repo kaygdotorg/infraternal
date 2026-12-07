@@ -69,6 +69,24 @@ export class AuthError extends Error {
   }
 }
 
+/**
+ * A request that got no HTTP answer at all: the network is down, the connection was refused, or it broke before a
+ * reply. Start-up tells this apart from a server that answered with an error, so it can say which offline case applies
+ * (#769 F1, `packages/ui/src/offline-reason.ts`). Everything else treats it as the {@link AuthError} it is.
+ */
+export class UnreachableError extends AuthError {
+  /** Uses the one plain sentence every caller already shows for a failed request. */
+  constructor() {
+    super("Couldn't reach the infraternal server. Check your connection and try again.");
+  }
+}
+
+/** True when `error` means the server could not be reached: no answer at all, or a proxy in front of it saying the server behind it is down
+ * (502, 504). 503 is left out: the server sends it itself for its own temporary refusals. */
+export function serverUnreachable(error: unknown): boolean {
+  return error instanceof UnreachableError || (error instanceof AuthError && (error.status === 502 || error.status === 504));
+}
+
 /** Read Retry-After as seconds or a date, with a minute's pause for older or incomplete responses. */
 function authRetryAt(header: string | null): number {
   const now = Date.now();
@@ -153,6 +171,7 @@ export const DEVICE_APPROVAL_SCOPES = new Set([
   "mesh:write",
   "secrets:proxy",
   "security:admin-window",
+  "logs:read",
 ]);
 
 /**
@@ -793,7 +812,7 @@ function takeEarlyAuth(action: string, body: unknown, headers: Readonly<Record<s
 }
 
 /** Sends a same-origin JSON POST to `/auth/<action>`, reusing an early startup fetch when available. */
-async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}): Promise<Result> {
+export async function post<Result = unknown>(action: string, body: unknown, headers: Readonly<Record<string, string>> = {}, signal?: AbortSignal): Promise<Result> {
   let response: Response;
   try {
     response = await (takeEarlyAuth(action, body, headers) ?? fetch(`/auth/${action}`, {
@@ -802,9 +821,10 @@ async function post<Result = unknown>(action: string, body: unknown, headers: Re
       cache: "no-store",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     }));
   } catch {
-    throw new AuthError("Couldn't reach the infraternal server. Check your connection and try again.");
+    throw new UnreachableError();
   }
   if (!response.ok) {
     if (action.startsWith("people-") || action === "registration-finish" || action === "login-start") {
@@ -840,7 +860,8 @@ function creationOptions(value: Record<string, unknown>): PublicKeyCredentialCre
   return options as unknown as PublicKeyCredentialCreationOptions;
 }
 
-function requestOptions(value: Record<string, unknown>): PublicKeyCredentialRequestOptions {
+/** Decodes server-issued options for a browser passkey assertion. */
+export function requestOptions(value: Record<string, unknown>): PublicKeyCredentialRequestOptions {
   return normalizePublicKey(value, false) as unknown as PublicKeyCredentialRequestOptions;
 }
 
@@ -933,7 +954,8 @@ function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
   }
 }
 
-function credentialProof(credential: PublicKeyCredential): Record<string, unknown> {
+/** Serializes a browser credential for the auth endpoint that issued its challenge. */
+export function credentialProof(credential: PublicKeyCredential): Record<string, unknown> {
   const response = credential.response;
   const fields: Record<string, string | string[] | null> = {
     clientDataJSON: base64url(copyBytes(response.clientDataJSON, "clientDataJSON")),

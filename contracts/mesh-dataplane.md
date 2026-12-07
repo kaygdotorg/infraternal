@@ -79,8 +79,9 @@ coordinator workers and withdraws that member from every peer snapshot. Retired
 WireGuard keys cannot authenticate even an established flow. Removing a network access rule or tightening the default also retires precisely
 the connection state no longer permitted [242]; permitted flows stay untouched.
 
-The Linux component uses typed route/generic netlink for kernel WireGuard.
-Peer updates are chunked to the netlink datagram bound. It owns only its
+The Linux component runs the userspace GotaTun engine on a TUN link and drives
+that link's addresses, MTU and routes through typed route netlink. GotaTun is
+the only engine; kernel WireGuard was removed (owner, 2026-12-05, #260). It owns only its
 interface and firewall table; disabling removes them and leaves no poller,
 socket or timer running. Last installed configuration survives server loss.
 A peer's `endpoint` is the first underlay address to try. Its optional
@@ -91,8 +92,7 @@ device last saw its packets come from), and the server-observed control IP
 combined with the node's advertised UDP port. The coordinator sends
 `candidates` only to a node whose identity reply to `{"candidates":true}` said
 it accepts them, because `Peer` refuses unknown fields. GotaTun on Linux and
-macOS walks the list. Kernel WireGuard installs only the first address and
-reports no LAN addresses. The coordinator gives a peer a list only if the
+macOS walks the list. The coordinator gives a peer a list only if the
 Access policy grants network access in at least one direction. A node without
 candidate support gets the
 reflexive address, or the control-IP guess before one is observed, as its one

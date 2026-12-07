@@ -184,9 +184,7 @@ pub(super) async fn permit(
             login: login.clone(),
         }
     };
-    let session = match &grant {
-        Grant::TerminalOpen { session, .. } | Grant::TerminalAttach { session } => *session,
-    };
+    let session = grant.terminal_session().ok_or_else(unavailable)?;
     let now = unix_seconds().map_err(|()| unavailable())?;
     // A permission never outlives the sign-in session that asked for it.
     // A removed person's sign-in is gone already; the join makes that explicit.

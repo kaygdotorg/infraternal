@@ -252,25 +252,39 @@ export function overlayMaterial(active: Theme, level = DEFAULT_CARD): OverlayMat
  * an instance that sets its own blur (the sign-in card) or the reduced-transparency rule still wins.
  */
 let levelRules = false;
-/** Every element that reads the card tint (see styles.css, tooltip.ts and the key tray's lock mark). */
-/** The elements the glass rules style, and the ones `glass-under.on-demand.ts` watches. */
+/** Every element that reads the card tint (see styles.css, tooltip.ts and the key tray's lock mark).
+ *  The elements the glass rules style, and the ones `glass-under.on-demand.ts` watches. */
 export const TINT_USERS = ".ui-overlay-surface, .ui-panel, .ui-pill, .ui-window-actions, .tip, .tip-arrow, .keybar button";
-/** Writes the glass level rules (tint and blur per theme and level) once, as one adopted sheet; later calls do nothing. */
+/**
+ * The selector of a zero-specificity glass rule: one selector per entry of `users`, under a root that matches `root`. A list inside
+ * one `:where()` has no class the browser can file the rule under, so each such rule is tested on every element of the page: with
+ * a rule per theme and level that was 140 tests an element and two thirds of the time of any restyle (#691, D427).
+ */
+export const glassSelector = (root: string, users: string = TINT_USERS): string => users.split(", ").map((user) => `:where(${root}) :where(${user})`).join(", ");
+/** The card tint of the theme on the page, for every level; written by {@link writeTintRules}. */
+let tintSheet: CSSStyleSheet | undefined;
+/** The theme `tintSheet` was written for. */
+let tinted: Theme | undefined;
+/**
+ * Writes the card tint (`--overlay`) of `active`, which depends on theme and level. It is set on the elements that read it, not on
+ * the root, so a level change restyles those few elements and not every element of the page. Only the theme on the page has rules:
+ * a theme switch restyles everything anyway, and the rules of 30 themes were tested on every key, pill and card at each restyle.
+ */
+function writeTintRules(active: Theme): void {
+  if (!tintSheet || tinted === active) return;
+  tinted = active;
+  tintSheet.replaceSync(Object.keys(CARD_LEVELS).map((level) => {
+    const root = `:root[data-card="${levelName(Number(level)).toLowerCase()}"]`, { overlay } = overlayMaterial(active, Number(level));
+    return `${glassSelector(root)} { --overlay: ${overlay}; } ${root} .keybar button::after { --overlay: ${overlay}; }`;
+  }).join("\n"));
+}
+/** Writes the glass level rules (blur per level) once, as one adopted sheet; later calls do nothing. */
 function installLevelRules(): void {
   if (levelRules || typeof CSSStyleSheet === "undefined") return;
   levelRules = true;
   const css: string[] = [];
-  // The card tint (`--overlay`) depends on theme and level. It is set on the elements that read it,
-  // not on the root, so a theme or level change restyles those few elements and not every element of the page.
-  for (const [id, active] of Object.entries(THEMES)) {
-    for (const level of Object.keys(CARD_LEVELS)) {
-      const m = overlayMaterial(active, Number(level));
-      css.push(`:where(:root[data-theme="${id}"][data-card="${levelName(Number(level)).toLowerCase()}"]) :where(${TINT_USERS}) { --overlay: ${m.overlay}; }`);
-      css.push(`:root[data-theme="${id}"][data-card="${levelName(Number(level)).toLowerCase()}"] .keybar button::after { --overlay: ${m.overlay}; }`);
-    }
-  }
   for (const [level, glass] of Object.entries(CARD_LEVELS)) {
-    css.push(`:where(:root[data-card="${levelName(Number(level)).toLowerCase()}"]) :where(.ui-overlay-surface, .ui-panel, .ui-pill) { --ui-overlay-blur: ${glass.blur}px; }`);
+    css.push(`${glassSelector(`:root[data-card="${levelName(Number(level)).toLowerCase()}"]`, ".ui-overlay-surface, .ui-panel, .ui-pill")} { --ui-overlay-blur: ${glass.blur}px; }`);
   }
   for (const [level, glass] of Object.entries(WINDOW_LEVELS)) {
     const name = levelName(Number(level)).toLowerCase();
@@ -283,7 +297,8 @@ function installLevelRules(): void {
   css.push(...entityPaletteCss());
   const sheet = new CSSStyleSheet();
   sheet.replaceSync(css.join("\n"));
-  document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  tintSheet = new CSSStyleSheet();
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet, tintSheet];
 }
 
 /** Names of the glass variables a backdrop sampler may write on a `data-glass-under` element (see `glass-adapt.on-demand.ts`): the fill and each text role (the blur follows the surface's `data-glass-answer`). */
@@ -345,6 +360,7 @@ export function applyTheme(active: Theme, root: HTMLElement, cardLevel = DEFAULT
   // Windows: a translucent fill (no blur except at Frosted). The data attributes let CSS skip the filter and the
   // alpha entirely at Solid, so the default paints exactly what an opaque card paints.
   installLevelRules();
+  writeTintRules(active);
   applied = { theme: active, level: cardLevel };
   glassRules();
   glassWatcher();

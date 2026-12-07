@@ -82,7 +82,7 @@ const GLYPHS = `
 /** The sentence for a state: plain, warm, and honest about what was kept. */
 export function connectionSentence(state: ConnectionIndicatorState, rtt?: number, detail?: string, queued = 0): string {
   const keys = queued === 1 ? "1 key you typed is kept" : `${queued} keys you typed are kept`;
-  const ms = rtt === undefined ? "" : ` · ${Math.round(rtt)} ms`;
+  const ms = rtt === undefined ? "" : `, ${Math.round(rtt)} ms`;
   switch (state) {
     case "connecting": return "Connecting to this machine…";
     case "connected": return `Connected${ms}`;

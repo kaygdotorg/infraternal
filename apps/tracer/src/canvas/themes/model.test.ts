@@ -46,7 +46,7 @@ test("Add copies the selected theme, selects the copy and gives it a name that c
   expect(store.themes()).toHaveLength(4);
   expect(store.selectedId()).toBe(made.id);
   expect(made).toMatchObject({ tint: 75, blur: 30, font: "maple-mono-nf", colors: "mocha", uiSize: 100 });
-  expect(made.name).toBe("Theme 4");
+  expect(made.name).toBe("Preset 4");
   expect(store.changed(made.id)).toBe(false); // a theme the person made has nothing to go back to
   expect(store.isBuiltIn(made.id)).toBe(false);
   store.edit({ name: "Night" });
@@ -58,7 +58,7 @@ test("Add copies the selected theme, selects the copy and gives it a name that c
   store.select(made.id);
   store.edit({ tint: 10 });
   expect(store.themes().find((p) => p.id === "tinted")!.tint).toBe(75);
-  expect(store.add().name).toBe("Theme 5");
+  expect(store.add().name).toBe("Preset 5");
 });
 
 test("every change is announced once, and a no-op select is not a change", () => {
@@ -95,7 +95,7 @@ test("a theme holds its background: Solid starts solid, the others a gradient; i
   expect(store.changed("tinted")).toBe(true);
 });
 
-test("every scheme gets the same nine gradients, recoloured from its own palette", () => {
+test("every scheme gets the same gradients, recoloured from its own palette", () => {
   for (const [id, theme] of Object.entries(THEMES)) {
     const list = gradientsFor(theme);
     expect(list.map((g) => g.id), id).toEqual([...GRADIENT_IDS]);
@@ -224,7 +224,7 @@ test("a damaged saved list is mended, never trusted: numbers are clamped, unknow
   const tinted = r.themes.find((t) => t.id === "tinted")!;
   expect(tinted).toMatchObject({ name: "Tinted", tint: 100, blur: 0, grain: 0, font: "maple-mono-nf", colors: "mocha", uiSize: 50, background: "aurora", customSolid: "#3b4252" });
   expect(tinted.custom).toEqual({ stops: ["#7a9cff", "#cba6f7"], angle: 360 }); // one bad stop leaves one: the default pair is used
-  expect(r.themes.find((t) => t.id === "custom-7")).toMatchObject({ name: "Theme", tint: 20 });
+  expect(r.themes.find((t) => t.id === "custom-7")).toMatchObject({ name: "Preset", tint: 20 });
 });
 
 test("prototype-named Colours are treated as unknown saved ids", () => {

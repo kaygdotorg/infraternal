@@ -1,0 +1,61 @@
+/** The offline shell list (precache.ts, #769 F1): what it lists, what it leaves out, its budget, and its version. */
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PRECACHE_GLOBAL, precacheFor, writePrecache } from "./precache";
+
+/** Temporary bundles made by a test, removed after it. */
+const made: string[] = [];
+afterEach(async () => { for (const dir of made.splice(0)) await rm(dir, { recursive: true, force: true }); });
+
+/** Writes a small fake bundle: the page, a chunk, a font, a docs page, compressed copies, bookkeeping and the worker. */
+async function bundle(): Promise<string> {
+  const dist = await mkdtemp(join(tmpdir(), "precache-"));
+  made.push(dist);
+  await mkdir(join(dist, "fonts"), { recursive: true });
+  await mkdir(join(dist, "docs", "start"), { recursive: true });
+  await writeFile(join(dist, "index.html"), "<!doctype html>");
+  await writeFile(join(dist, "main.0123456789.js"), "console.log(1)");
+  await writeFile(join(dist, "main.0123456789.js.br"), "x");
+  await writeFile(join(dist, "main.0123456789.js.gz"), "x");
+  await writeFile(join(dist, "fonts", "a.woff2"), "font");
+  await writeFile(join(dist, "docs", "start", "index.html"), "<p>docs</p>");
+  await writeFile(join(dist, "chunks.json"), "{}");
+  await writeFile(join(dist, "offline.worker.js"), "/* worker */");
+  return dist;
+}
+
+test("lists every shell file, keeps the page under /, and leaves out copies, bookkeeping and the worker", async () => {
+  const report = await precacheFor(await bundle());
+  expect(report.paths).toEqual(["/", "/docs/start/index.html", "/fonts/a.woff2", "/main.0123456789.js"]);
+  expect(report.totalBytes).toBe("<!doctype html>".length + "<p>docs</p>".length + "font".length + "console.log(1)".length);
+  expect(report.version).toMatch(/^[0-9a-f]{16}$/);
+});
+
+test("the version changes when any listed file's bytes change, and only then", async () => {
+  const dist = await bundle();
+  const first = (await precacheFor(dist)).version;
+  await writeFile(join(dist, "main.0123456789.js.br"), "other copy");
+  expect((await precacheFor(dist)).version).toBe(first);
+  await writeFile(join(dist, "fonts", "a.woff2"), "font2");
+  expect((await precacheFor(dist)).version).not.toBe(first);
+});
+
+test("a shell over its budget fails the build and names the largest file", async () => {
+  const dist = await bundle();
+  await writeFile(join(dist, "big.wasm"), new Uint8Array(2048));
+  await expect(precacheFor(dist, 1024)).rejects.toThrow(/over its 1024 B budget \(largest: \/big\.wasm 2048 B/);
+});
+
+test("writing the list puts it first in the worker and in precache.json", async () => {
+  const dist = await bundle();
+  const report = await writePrecache(dist);
+  const worker = await readFile(join(dist, "offline.worker.js"), "utf8");
+  expect(worker).toBe(`self.${PRECACHE_GLOBAL}=${JSON.stringify({ version: report.version, paths: report.paths })};\n/* worker */`);
+  const json = JSON.parse(await readFile(join(dist, "precache.json"), "utf8")) as { paths: string[]; totalBytes: number };
+  expect(json.paths).toEqual(report.paths);
+  expect(json.totalBytes).toBe(report.totalBytes);
+  // A second build step that lists again must not list its own output.
+  expect((await precacheFor(dist)).paths).toEqual(report.paths);
+});

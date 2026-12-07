@@ -14,11 +14,13 @@ parser-checks = []
 native-streams = ["infraternal-plugin-api/native-streams", "infraternal-link/native-streams", "remote", "infraternal-plugin-remote/native-streams"]
 # The root agent starts its helper through the shim's console-user entry (D203 C2).
 desktop = ["native-streams", "dep:infraternal-plugin-desktop", "infraternal-shim/desktop-user"]
+# Linux log sources and the SQLite logs role are part of the mesh-enabled build.
+logs = ["dep:infraternal-plugin-logs"]
 remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-roots", "infraternal-plugin-api/name-lookup", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/agent", "infraternal-link/quic", "infraternal-link/public-https-tls12", "dep:openssl", "dep:tokio-openssl", "dep:quinn", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:url", "dep:zeroize"]
 default = ["plugin-host-facts"]
 plugin-host-facts = ["dep:infraternal-plugin-host-facts"]
 
-mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns", "infraternal-plugin-api/native-wire"]
+mesh = ["dep:infraternal-plugin-mesh", "infraternal-plugin-mesh/mesh-dns", "infraternal-plugin-api/native-wire", "logs"]
 proxy = ["dep:infraternal-plugin-proxy", "dep:tracing"]
 credential-proxy = ["infraternal-plugin-mesh?/credential-proxy"]
 
@@ -54,6 +56,7 @@ url = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+infraternal-plugin-logs = { path = "../plugins/logs", version = "0.1.0", optional = true }
 # Host-login workers are systemd/PAM units (D247). On macOS the shim's D335
 # login-session placement replaces them, so the feature stays Linux-only.
 infraternal-shim = { workspace = true, features = ["async-fd", "host-login"] }

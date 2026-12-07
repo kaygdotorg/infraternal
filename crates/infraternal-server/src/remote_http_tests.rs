@@ -1152,7 +1152,7 @@ mod revocation;
 
 /// J137 P3-3: a key's expiry is judged by the clock read inside the writer transaction. The
 /// test clock stands in for the time after a wait on the writer: the key expired meanwhile,
-/// so the call tombstones it and is refused instead of renewing it from a stale timestamp.
+/// so the call archives it and drops its verifier instead of renewing it from a stale timestamp.
 #[tokio::test]
 async fn a_key_that_expires_while_waiting_for_the_writer_is_not_renewed() {
     let (store, pool, _) = crate::enrollment::authority::tests::enrolled().await;
@@ -1170,6 +1170,11 @@ async fn a_key_that_expires_while_waiting_for_the_writer_is_not_renewed() {
         .bind(wall - 7200)
         .bind(wall + 30)
         .execute(&pool)
+        .await
+        .unwrap();
+    let public_id: String = sqlx::query_scalar("SELECT id FROM api_keys WHERE token_hash=?")
+        .bind(&key_hash)
+        .fetch_one(&pool)
         .await
         .unwrap();
     auth.set_test_http_time(wall + 60);
@@ -1198,14 +1203,20 @@ async fn a_key_that_expires_while_waiting_for_the_writer_is_not_renewed() {
         )
         .await;
     assert_eq!(refused.err(), Some(StatusCode::FORBIDDEN));
-    let (dead, expires_at): (bool, i64) =
-        sqlx::query_as("SELECT dead,expires_at FROM api_keys WHERE token_hash=?")
+    let ended: (String, String, i64) =
+        sqlx::query_as("SELECT reason,ended_by,expires_at FROM api_key_ended WHERE id=?")
+            .bind(&public_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ended, ("expired".into(), "system".into(), wall + 30));
+    let verifier_remains: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash=?)")
             .bind(&key_hash)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(dead, "the expired key was renewed instead of tombstoned");
-    assert_eq!(expires_at, wall + 30);
+    assert!(!verifier_remains);
 }
 
 /// #559 F1: a device-code machine join may only publish a receipt for the host row its own

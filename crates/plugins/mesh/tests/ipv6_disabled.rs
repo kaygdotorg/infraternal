@@ -2,8 +2,8 @@
 //!
 //! Many hosts set `net.ipv6.conf.all.disable_ipv6=1`, and every link they create inherits it.
 //! The kernel then refuses the mesh link's IPv6 address and IPv6 routes with `EACCES`, which used
-//! to refuse the whole `mesh.configure` with only "plugin action rejected". Here each engine
-//! (`GotaTun` and kernel `WireGuard`) joins two such nodes and checks the result: the IPv4
+//! to refuse the whole `mesh.configure` with only "plugin action rejected". Here two such
+//! `GotaTun` nodes join and the result is checked: the IPv4
 //! address, the IPv4 peer routes and an IPv4 TCP flow work; nothing IPv6 is installed. When IPv6
 //! is turned back on for the mesh link, the next snapshot installs the IPv6 address and routes.
 //!
@@ -21,7 +21,7 @@
 
 use infraternal_plugin_mesh::{
     dataplane::{Chunk, DefaultPolicy, Peer, PeerPolicy},
-    node::{EngineKind, Identity, Node},
+    node::{Identity, Node},
     policy::{
         model::{Addresses, NodeId, PublicKey},
         rules::TrafficPolicy,
@@ -268,15 +268,15 @@ fn tcp_echo_to(address: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
     echoed
 }
 
-/// Join two IPv6-off nodes on `engine`, prove IPv4 works and nothing IPv6 was installed, then
+/// Join two IPv6-off nodes, prove IPv4 works and nothing IPv6 was installed, then
 /// turn IPv6 back on for node A's mesh link and prove the next snapshot installs it.
-fn ipv4_only_pair(engine: EngineKind) {
+fn ipv4_only_pair() {
     cleanup();
     topology();
     let (state_a, state_b) = (state("j1138-node-a"), state("j1138-node-b"));
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, engine).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity: Identity = node.up().unwrap();
             (node, identity)
         })
@@ -291,30 +291,30 @@ fn ipv4_only_pair(engine: EngineKind) {
     let applied_b = in_ns(NS_B, || node_b.chunk(snapshot(b, a, endpoint_a, 1)));
     assert!(
         applied_a.as_ref().is_ok_and(|applied| *applied),
-        "{engine:?}: node A refused its first snapshot with IPv6 off: {applied_a:?}"
+        "node A refused its first snapshot with IPv6 off: {applied_a:?}"
     );
     assert!(
         applied_b.as_ref().is_ok_and(|applied| *applied),
-        "{engine:?}: node B refused its first snapshot with IPv6 off: {applied_b:?}"
+        "node B refused its first snapshot with IPv6 off: {applied_b:?}"
     );
 
     let before = mesh_addresses(NS_A);
     assert!(
         before.contains("inet 10.254.0.1/32"),
-        "{engine:?}: no IPv4 mesh address: {before}"
+        "no IPv4 mesh address: {before}"
     );
     assert!(
         !before.contains("inet6"),
-        "{engine:?}: an IPv6 address on an IPv6-off link: {before}"
+        "an IPv6 address on an IPv6-off link: {before}"
     );
     let (routes4, routes6) = mesh_routes(NS_A);
     assert!(
         routes4.contains("10.254.0.2"),
-        "{engine:?}: no IPv4 peer route: {routes4}"
+        "no IPv4 peer route: {routes4}"
     );
     assert!(
         routes6.trim().is_empty(),
-        "{engine:?}: IPv6 routes on an IPv6-off link: {routes6}"
+        "IPv6 routes on an IPv6-off link: {routes6}"
     );
     let payload: Vec<u8> = (0..64 * 1024_u32)
         .map(|i| u8::try_from(i % 251).unwrap())
@@ -322,7 +322,7 @@ fn ipv4_only_pair(engine: EngineKind) {
     assert_eq!(
         tcp_echo(&payload),
         payload,
-        "{engine:?}: the IPv4 flow over the mesh broke"
+        "the IPv4 flow over the mesh broke"
     );
 
     // IPv6 comes back on node A's mesh link: the next full snapshot installs its IPv6 parts.
@@ -332,17 +332,17 @@ fn ipv4_only_pair(engine: EngineKind) {
     let reapplied = in_ns(NS_A, || node_a.chunk(snapshot(a, b, endpoint_b, 2)));
     assert!(
         reapplied.as_ref().is_ok_and(|applied| *applied),
-        "{engine:?}: the snapshot after IPv6 came back was refused: {reapplied:?}"
+        "the snapshot after IPv6 came back was refused: {reapplied:?}"
     );
     let after = mesh_addresses(NS_A);
     assert!(
         after.contains("inet6 fd01::1/128"),
-        "{engine:?}: IPv6 is back but the IPv6 mesh address is not: {after}"
+        "IPv6 is back but the IPv6 mesh address is not: {after}"
     );
     let (_, routes6) = mesh_routes(NS_A);
     assert!(
         routes6.contains("fd01::2"),
-        "{engine:?}: IPv6 is back but the IPv6 peer route is not: {routes6}"
+        "IPv6 is back but the IPv6 peer route is not: {routes6}"
     );
 
     in_ns(NS_A, || node_a.down().unwrap());
@@ -352,18 +352,11 @@ fn ipv4_only_pair(engine: EngineKind) {
     cleanup();
 }
 
-/// The default engine, `GotaTun`, joins IPv4-only and takes IPv6 back.
+/// `GotaTun` nodes join IPv4-only and take IPv6 back.
 #[test]
 #[ignore = "Run as root, alone, inside unshare -m -n with ip and nft, issue #578."]
 fn gotatun_nodes_join_ipv4_only_when_ipv6_is_disabled() {
-    ipv4_only_pair(EngineKind::GotaTun);
-}
-
-/// Kernel `WireGuard`, the opt-out engine, joins IPv4-only and takes IPv6 back.
-#[test]
-#[ignore = "Run as root, alone, inside unshare -m -n with ip and nft, issue #578."]
-fn kernel_nodes_join_ipv4_only_when_ipv6_is_disabled() {
-    ipv4_only_pair(EngineKind::Kernel);
+    ipv4_only_pair();
 }
 
 /// The wire form of one DNS question for `name` of `record_type` (1 = `A`, 28 = `AAAA`).
@@ -399,13 +392,12 @@ fn dns_answers(reply: &[u8]) -> (hickory_proto::op::ResponseCode, Vec<std::net::
 
 /// One question asked of node A's mesh DNS, answered as `A`'s resolver answers it.
 ///
-/// Both engines are asked over a real UDP socket, from A's own mesh address as a local client
+/// The node is asked over a real UDP socket, from A's own mesh address as a local client
 /// (the system resolver) would. `GotaTun` used to drop such a query in its `prerouting` anti-spoofing
 /// rule, so the node could not resolve through its own mesh resolver (#578, J1154); the live query
 /// is the regression check, and the dedicated rows below keep the spoofing protection honest.
 #[cfg(feature = "mesh-dns")]
 fn ask_dns(
-    _engine: EngineKind,
     _node: &Node,
     name: &str,
     record_type: u16,
@@ -435,14 +427,14 @@ fn ask_dns(
 /// DNS gives B's name only an `A` record, and a client that connects to what DNS returned connects at
 /// once. Then B reports IPv6 and the next snapshot brings the IPv6 route and the `AAAA` back.
 #[cfg(feature = "mesh-dns")]
-fn ipv4_only_peer_gets_no_aaaa_and_no_route(engine: EngineKind) {
+fn ipv4_only_peer_gets_no_aaaa_and_no_route() {
     cleanup();
     // Only B has IPv6 off: A is an ordinary dual-stack node.
     topology_with(&[NS_B]);
     let (state_a, state_b) = (state("j1142-node-a"), state("j1142-node-b"));
     let up = |ns: &str, path: &PathBuf| {
         in_ns(ns, || {
-            let mut node = Node::restore_with_engine(path, engine).unwrap();
+            let mut node = Node::restore(path).unwrap();
             let identity: Identity = node.up().unwrap();
             (node, identity)
         })
@@ -466,46 +458,46 @@ fn ipv4_only_peer_gets_no_aaaa_and_no_route(engine: EngineKind) {
     let applied_b = in_ns(NS_B, || node_b.chunk(snapshot(b, a, endpoint_a, 1)));
     assert!(
         applied_a.as_ref().is_ok_and(|applied| *applied),
-        "{engine:?}: dual-stack node A refused the snapshot: {applied_a:?}"
+        "dual-stack node A refused the snapshot: {applied_a:?}"
     );
     assert!(
         applied_b.as_ref().is_ok_and(|applied| *applied),
-        "{engine:?}: IPv4-only node B refused its snapshot: {applied_b:?}"
+        "IPv4-only node B refused its snapshot: {applied_b:?}"
     );
     assert!(
         !in_ns(NS_A, || node_a.ipv4_only()) && in_ns(NS_B, || node_b.ipv4_only()),
-        "{engine:?}: each node must report its own IPv6 state: A dual-stack, B IPv4-only"
+        "each node must report its own IPv6 state: A dual-stack, B IPv4-only"
     );
 
     // A kept its own IPv6 address, and has the IPv4 route to B but not the IPv6 one.
     let own = mesh_addresses(NS_A);
-    assert!(own.contains("inet6 fd01::1/128"), "{engine:?}: {own}");
+    assert!(own.contains("inet6 fd01::1/128"), "{own}");
     let (routes4, routes6) = mesh_routes(NS_A);
-    assert!(routes4.contains("10.254.0.2"), "{engine:?}: {routes4}");
+    assert!(routes4.contains("10.254.0.2"), "{routes4}");
     assert!(
         !routes6.contains("fd01::2"),
-        "{engine:?}: an IPv6 route to an IPv4-only peer: {routes6}"
+        "an IPv6 route to an IPv4-only peer: {routes6}"
     );
 
     // The peer's name resolves to its IPv4 address only: `AAAA` is "no data", not an error and not an address.
-    let (code, a_records) = ask_dns(engine, &node_a, "b.internal", 1);
+    let (code, a_records) = ask_dns(&node_a, "b.internal", 1);
     assert_eq!(code, hickory_proto::op::ResponseCode::NoError);
     assert_eq!(
         a_records,
         [std::net::IpAddr::V4(Ipv4Addr::new(10, 254, 0, 2))]
     );
-    let (code, aaaa_records) = ask_dns(engine, &node_a, "b.internal", 28);
+    let (code, aaaa_records) = ask_dns(&node_a, "b.internal", 28);
     assert_eq!(
         code,
         hickory_proto::op::ResponseCode::NoError,
-        "{engine:?}: the name exists"
+        "the name exists"
     );
     assert!(
         aaaa_records.is_empty(),
-        "{engine:?}: AAAA for an IPv4-only peer: {aaaa_records:?}"
+        "AAAA for an IPv4-only peer: {aaaa_records:?}"
     );
     // A dual-stack name is unchanged: A's own name still has its AAAA.
-    assert_eq!(ask_dns(engine, &node_a, "a.internal", 28).1.len(), 1);
+    assert_eq!(ask_dns(&node_a, "a.internal", 28).1.len(), 1);
 
     // A client that tries what DNS gave it connects at once: no IPv6 attempt, no timeout to wait out.
     let std::net::IpAddr::V4(resolved) = a_records[0] else {
@@ -516,7 +508,7 @@ fn ipv4_only_peer_gets_no_aaaa_and_no_route(engine: EngineKind) {
     assert_eq!(tcp_echo_to(resolved, &payload), payload);
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "{engine:?}: connecting to the resolved address took {:?}",
+        "connecting to the resolved address took {:?}",
         started.elapsed()
     );
     // And a client that goes for B's IPv6 address anyway fails at once (no route), not after a timeout.
@@ -527,10 +519,10 @@ fn ipv4_only_peer_gets_no_aaaa_and_no_route(engine: EngineKind) {
             Duration::from_secs(10),
         )
     });
-    assert!(refused.is_err(), "{engine:?}: connected to a dead end");
+    assert!(refused.is_err(), "connected to a dead end");
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "{engine:?}: the IPv6 attempt waited {:?} instead of failing at once",
+        "the IPv6 attempt waited {:?} instead of failing at once",
         started.elapsed()
     );
 
@@ -541,27 +533,24 @@ fn ipv4_only_peer_gets_no_aaaa_and_no_route(engine: EngineKind) {
     let reapplied_b = in_ns(NS_B, || node_b.chunk(snapshot(b, a, endpoint_a, 2)));
     assert!(
         reapplied_b.as_ref().is_ok_and(|applied| *applied),
-        "{engine:?}: {reapplied_b:?}"
+        "{reapplied_b:?}"
     );
-    assert!(
-        !in_ns(NS_B, || node_b.ipv4_only()),
-        "{engine:?}: B must report IPv6 on"
-    );
+    assert!(!in_ns(NS_B, || node_b.ipv4_only()), "B must report IPv6 on");
     let reapplied_a = in_ns(NS_A, || node_a.chunk(for_a(2, false)));
     assert!(
         reapplied_a.as_ref().is_ok_and(|applied| *applied),
-        "{engine:?}: {reapplied_a:?}"
+        "{reapplied_a:?}"
     );
     let (_, routes6) = mesh_routes(NS_A);
     assert!(
         routes6.contains("fd01::2"),
-        "{engine:?}: the IPv6 route did not return: {routes6}"
+        "the IPv6 route did not return: {routes6}"
     );
-    let (_, aaaa_records) = ask_dns(engine, &node_a, "b.internal", 28);
+    let (_, aaaa_records) = ask_dns(&node_a, "b.internal", 28);
     assert_eq!(
         aaaa_records,
         [std::net::IpAddr::V6("fd01::2".parse().unwrap())],
-        "{engine:?}: the AAAA did not return"
+        "the AAAA did not return"
     );
 
     in_ns(NS_A, || node_a.down().unwrap());
@@ -576,13 +565,5 @@ fn ipv4_only_peer_gets_no_aaaa_and_no_route(engine: EngineKind) {
 #[test]
 #[ignore = "Run as root, alone, inside unshare -m -n with ip and nft, issue #578."]
 fn gotatun_peer_resolving_an_ipv4_only_node_gets_only_a() {
-    ipv4_only_peer_gets_no_aaaa_and_no_route(EngineKind::GotaTun);
-}
-
-/// Kernel `WireGuard`: a peer resolving an IPv4-only node gets only `A` and connects at once.
-#[cfg(feature = "mesh-dns")]
-#[test]
-#[ignore = "Run as root, alone, inside unshare -m -n with ip and nft, issue #578."]
-fn kernel_peer_resolving_an_ipv4_only_node_gets_only_a() {
-    ipv4_only_peer_gets_no_aaaa_and_no_route(EngineKind::Kernel);
+    ipv4_only_peer_gets_no_aaaa_and_no_route();
 }

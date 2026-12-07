@@ -1,0 +1,21 @@
+# AEAD per-core cost at WireGuard packet sizes, for the J1970 10 Gbit/s study (#787, #260).
+# A measurement tool only; it is not part of the product build.
+[package]
+name = "aead-bench"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+# The exact versions the GotaTun fork pin e9fc584a298f locks.
+ring = "=0.17.14"
+aws-lc-rs = "=1.16.2"
+chacha20poly1305 = "=0.11.0"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+debug = "line-tables-only"
+
+[workspace]

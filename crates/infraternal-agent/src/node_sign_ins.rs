@@ -694,26 +694,21 @@ pub fn renew_signed_with(
     let Ok(certificate_end) = node_permission::grant_key_end(bytes) else {
         return false;
     };
+    let Some(session) = permission.grant.terminal_session() else {
+        return false;
+    };
     let account = match &permission.grant {
         Grant::TerminalOpen { account, .. } => account.clone(),
-        Grant::TerminalAttach { .. } => None,
+        _ => None,
     };
     renew(
         sign_in,
-        session_of(&permission.grant),
+        session,
         permission.generation,
         person,
         account.as_deref(),
         permission.stream_until.min(certificate_end),
     )
-}
-
-/// The terminal a grant names.
-#[must_use]
-pub fn session_of(grant: &Grant) -> Uuid {
-    match grant {
-        Grant::TerminalOpen { session, .. } | Grant::TerminalAttach { session } => *session,
-    }
 }
 
 /// What a node remembers about one permission it admitted.
@@ -735,6 +730,10 @@ pub struct Resumable {
 impl Resumable {
     /// Remember that `permission` was admitted.
     pub fn admitted(&self, permission: &Permission) {
+        // A logs producer must reconnect with a current permission.
+        if permission.grant.terminal_session().is_none() {
+            return;
+        }
         let mut admitted = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         admitted.retain(|_, entry| now.duration_since(entry.at) < RESUME_FOR);
@@ -759,13 +758,13 @@ impl Resumable {
     /// less than [`RESUME_FOR`] ago, and its sign-in has not ended.
     #[must_use]
     pub fn may_resume(&self, permission: &Permission) -> bool {
-        if permission.sign_in.is_some_and(|sign_in| {
-            ended(
-                sign_in,
-                Some(session_of(&permission.grant)),
-                permission.generation,
-            )
-        }) {
+        let Some(session) = permission.grant.terminal_session() else {
+            return false;
+        };
+        if permission
+            .sign_in
+            .is_some_and(|sign_in| ended(sign_in, Some(session), permission.generation))
+        {
             return false;
         }
         self.admitted

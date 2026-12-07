@@ -274,25 +274,11 @@ pub fn status_with(
     if let Some(version) = value["version"].as_u64() {
         rows.push(("Rules", format!("version {version}")));
     }
-    if let Some(selection) = value.get("engine_selection").filter(|v| !v.is_null()) {
-        let engine = match selection["engine"].as_str() {
-            Some("gotatun") => "GotaTun (userspace)",
-            Some("kernel") => "kernel WireGuard",
-            _ => return Err(PluginError::Rejected),
-        };
-        let reason = match selection["reason"].as_str() {
-            Some("default") => "the default",
-            Some("chosen") => "chosen for this machine",
-            _ => return Err(PluginError::Rejected),
-        };
-        rows.push(("Mesh engine", format!("{engine} ({reason})")));
-    }
     if let Some(enforcement) = value.get("enforcement").and_then(Value::as_str) {
         rows.push((
             "Enforcement",
             match enforcement {
                 "userspace" => "Mesh checks access rules on incoming and outgoing traffic",
-                "kernel" => "The kernel checks mesh access rules",
                 _ => return Err(PluginError::Rejected),
             }
             .to_owned(),
@@ -697,25 +683,6 @@ mod tests {
             assert!(text.contains("Link    10.254.0.1:7443"), "{text}");
         }
     }
-    /// Show the selected engine and how the host chose it.
-    #[test]
-    fn status_names_the_running_engine_and_why() {
-        let default = serde_json::json!({"state":"On","peer_count":1,
-            "engine_selection":{"engine":"gotatun","reason":"default"}});
-        let shown = status(default, 100).expect("default engine").body;
-        assert!(
-            shown.contains("Mesh engine  GotaTun (userspace) (the default)"),
-            "{shown}"
-        );
-        let chosen = serde_json::json!({"state":"On","peer_count":1,
-            "engine_selection":{"engine":"kernel","reason":"chosen"}});
-        let shown = status(chosen, 100).expect("chosen engine").body;
-        assert!(
-            shown.contains("Mesh engine  kernel WireGuard (chosen for this machine)"),
-            "{shown}"
-        );
-    }
-
     /// An IPv6-off node says so instead of listing an IPv6 address it never installed (#578, J1142).
     #[test]
     fn status_says_when_the_mesh_runs_ipv4_only() {

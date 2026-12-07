@@ -1,10 +1,12 @@
 /** Starts auth and the terminal, keeping the terminal bundle off the unauthenticated path. */
-import { AuthError, checkStatus, checkSession, countDownToRetry, recoveryAuth, isApprovalName, type AuthSession, type AuthStatus } from "./auth";
+import { AuthError, serverUnreachable, checkStatus, checkSession, countDownToRetry, recoveryAuth, isApprovalName, type AuthSession, type AuthStatus } from "./auth";
 import { readApprovalLink, type ApprovalKind, type ApprovalLink } from "./approval-link";
 import { registerSignOut } from "./sign-out";
-import { warmOfflineShell } from "./offline-cache";
+import { registerOfflineShell } from "./offline-cache";
+import { offlineReason, offlineSentence } from "../../../packages/ui/src/offline-reason";
 import type { DrawingIdentity } from "./offline-drawing";
 import { forgetAccountWork, sessionNotifications } from "./account-lifetime";
+import { clearAccountStorage } from "./account-storage";
 import { recordSignIn } from "./hints";
 import type { FaultyTerminal } from "../../../packages/ui/src/faulty-terminal";
 import { glitchText } from "../../../packages/ui/src/glitch";
@@ -23,7 +25,7 @@ import { recoveryUiEnabled } from "./recovery-ui";
 import type { HumanTrace, PerformanceProbe, ProbeTraceSample } from "./perf-probe.on-demand";
 import { onDemand } from "./on-demand";
 import { deferredStylesReady } from "./deferred-styles";
-import { loadPhoneContext } from "./canvas/toolbar/phone-context-loader";
+import type { ProductShell } from "./canvas/product";
 // Ghostty and its WASM are fetched only once an authenticated user reaches the terminal.
 import type { TerminalClient } from "./terminal";
 import { predictiveEchoEnabled } from "./host-echo-signal";
@@ -61,6 +63,8 @@ declare global {
       seedPrompt: () => Promise<void>;
       writeText: (text: string) => Promise<void>;
       setPredictiveEcho: (enabled: boolean) => void;
+      /** Flips the account's Ligatures switch for the page, as the Settings row does (J1854). */
+      setLigatures: (enabled: boolean) => void;
       baselineScreenText: (bytes: number[]) => Promise<string>;
       predictiveEcho: () => import("./predictive-echo").PredictiveEchoState | undefined;
       themeHistoryColors: () => { rows: number; indexed: number[]; truecolor: number[] };
@@ -105,14 +109,13 @@ declare global {
       }> | undefined;
       trace: () => ProbeTraceSample[];
     };
-    /** The product-canvas mock exposes the first PTY for replay regression assertions. */
+    /** The product-shell mock exposes the first PTY for replay regression assertions. */
     __tracerProductTestDouble?: {
       isConnected: () => boolean;
       dropConnection: () => void;
       screenText: () => string;
       terminalLinks: () => readonly { target: string; openable: boolean }[];
       rendererMetrics: () => TerminalClient["rendererMetrics"] | undefined;
-      currentView: () => string;
     };
     /** Controlled shared-layout hooks for mock-browser break-it specs. */
     __tracerLayoutReviewDouble?: {
@@ -141,8 +144,6 @@ let currentTerminal: TerminalClient | undefined;
 let coreScreen: import("./core-screen").CoreScreen | undefined;
 let performanceProbe: PerformanceProbe | undefined;
 let backdrop: FaultyTerminal | undefined;
-let perfHud: { dispose(): void } | undefined;
-let perfHudGeneration = 0;
 let welcomeEffect: ReturnType<typeof glitchText> | undefined;
 let welcomeTimer = 0;
 let foregroundListenerInstalled = false;
@@ -153,29 +154,24 @@ let backdropLoadGeneration = 0;
 /** True only in builds made with INFRATERNAL_CLUSTERS_PREVIEW=1 (see build.ts); false removes the mockup from the bundle. */
 declare const __CLUSTERS_PREVIEW__: boolean;
 
+// Declared before `start()` runs: the module calls it at load, so anything it reads must already be initialised.
+/** How long start-up waits for the server, in silence, before it shows the "Connecting" card (D102: no flash for short waits). */
+const CONNECTING_AFTER_MS = 400;
 /**
- * Preview builds only: the frame meter and frame-drop recorder (issue #116) load after the first idle, so they add
- * nothing to the first screen's work or to the critical and deferred transfer budgets. `requestIdleCallback` has a
- * timeout, and Safari, which has none, falls back to a timer.
+ * How long start-up waits for any answer before it says the server is not reachable (#769 F1). On a network that
+ * accepts connections and never answers, the browser's own timeout is a minute or more; this says what is happening
+ * long before that. The request keeps waiting behind the card, and the app opens by itself if the answer still comes.
  */
-function startPerfHud(bench: boolean): void {
-  if (!__CLUSTERS_PREVIEW__) return;
-  const generation = ++perfHudGeneration;
-  const load = (): void => {
-    if (generation !== perfHudGeneration) return;
-    void onDemand(() => import("./perf-hud.on-demand")).then((mod) => {
-      if (generation !== perfHudGeneration) return;
-      perfHud = mod.mountPerfHud({ bench });
-    }).catch((error: unknown) => { console.warn("frame meter failed to load", error); });
-  };
-  if (typeof requestIdleCallback === "function") requestIdleCallback(load, { timeout: 2000 });
-  else window.setTimeout(load, 1200);
-}
+const UNREACHABLE_AFTER_MS = 3000;
+/** Stops the start-up wait's two timeouts and its count-up; set while the first answer is outstanding. */
+let startupWait: (() => void) | undefined;
 
 void start();
 
 /** Boots the page: installs the shared input trackers, then runs sign-in and, once authenticated, loads the terminal. */
 async function start(): Promise<void> {
+  // The public shell installs on the first visit, before sign-in, so the next start never waits on the network (#769).
+  registerOfflineShell();
   // First, so its capture listeners run before any shortcut handler registered later (#427).
   installInputSource();
   installFocusRing();
@@ -244,6 +240,7 @@ async function start(): Promise<void> {
   try {
     const statusRequest = checkStatus();
     startSessionProbe();
+    watchStartup(fontsReady);
     const status = await statusRequest;
     installTooltips();
     await showAuthState(status, fontsReady);
@@ -254,8 +251,77 @@ async function start(): Promise<void> {
   }
 }
 
-/** Retry startup with fresh auth requests after a connection failure or cooldown. */
-async function refreshAuth(): Promise<void> {
+/**
+ * Starts the start-up wait (#769 F1): the first screen never waits on the network to say something. With no answer
+ * after {@link CONNECTING_AFTER_MS} it shows "Connecting" with the elapsed time, and after {@link UNREACHABLE_AFTER_MS}
+ * the offline card with the sentence for the case (no network, or the server not reachable). Whatever screen the
+ * answer leads to replaces either card. What wakes up: two one-shot timeouts and, while "Connecting" shows, the shared
+ * count-up's four updates a second; all of them stop at the first answer or once the offline card shows. "Try again"
+ * uses it with `showConnecting` false: only the deadline, since its button already counts.
+ * @param fontsReady resolves when the card may be drawn without a font swap
+ * @param showConnecting false to skip the "Connecting" card and keep only the deadline
+ * @param counting a count-up already shown (the "Try again" button's); it stops with the wait, so no interval or
+ *   animation outlives the screen that showed it (zero idle timers rule, J1885 X1)
+ */
+function watchStartup(fontsReady: Promise<void>, showConnecting = true, counting?: ReturnType<typeof loading>): void {
+  endStartupWait();
+  let busy: ReturnType<typeof loading> | undefined = counting;
+  const connecting = !showConnecting ? 0 : window.setTimeout(() => {
+    void fontsReady.then(() => {
+      if (startupWait !== stop) return;
+      installTooltips();
+      busy = renderConnecting();
+    });
+  }, CONNECTING_AFTER_MS);
+  const unreachable = window.setTimeout(() => {
+    if (startupWait !== stop) return;
+    endStartupWait();
+    installTooltips();
+    renderOffline();
+  }, UNREACHABLE_AFTER_MS);
+  const stop = (): void => { window.clearTimeout(connecting); window.clearTimeout(unreachable); busy?.done(); };
+  startupWait = stop;
+}
+
+/** Ends the start-up wait, if one is running: the first answer arrived, or a screen replaced the card. */
+function endStartupWait(): void {
+  const stop = startupWait;
+  startupWait = undefined;
+  stop?.();
+}
+
+/**
+ * The quiet card shown while start-up waits for the server's first answer: the title and a count-up of the seconds waited.
+ * The live region holds the word "Connecting", announced once; the count-up changes four times a second and is kept
+ * out of it (`aria-live="off"`), as on the setup button.
+ */
+function renderConnecting(): ReturnType<typeof loading> {
+  authLight();
+  document.documentElement.removeAttribute("data-ui-font");
+  app.innerHTML = `<section class="auth-screen" aria-label="Connecting"><section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="connecting-title">
+    <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
+    <div role="status"><h1 id="connecting-title">Connecting</h1>
+    <p class="auth-lede"><span class="busy-count" aria-live="off" hidden></span></p></div></section></section>`;
+  scheduleBackdrop();
+  return loading(mustGet<HTMLElement>(".auth-lede .busy-count"), 0);
+}
+
+/**
+ * The offline card for a start-up that cannot reach the server: the sentence says whether the device has no network
+ * or the server does not answer (`packages/ui/src/offline-reason.ts`). It retries by itself when the device comes back
+ * online; "Try again" retries now.
+ */
+function renderOffline(): void {
+  renderUnavailable(offlineSentence(offlineReason()), undefined, true);
+}
+
+/**
+ * Retry startup with fresh auth requests after a connection failure or cooldown.
+ * @param counting the "Try again" button's count-up, if any; the wait stops it at the answer or the deadline
+ */
+async function refreshAuth(counting?: ReturnType<typeof loading>): Promise<void> {
+  // The same deadline as start-up, without the "Connecting" card: the button already shows the wait (J1875 N2).
+  watchStartup(Promise.resolve(), false, counting);
   try {
     await showAuthState(await checkStatus());
   } catch (error: unknown) {
@@ -285,6 +351,7 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
   const probe = sessionProbe;
   sessionProbe = undefined;
   if (deviceApprovalComplete) {
+    endStartupWait();
     await fontsReady;
     await showDeviceApprovalSuccess();
     return;
@@ -293,11 +360,13 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     const { code, kind } = deviceApprovalLink;
     const { listed } = deviceApprovalLink;
     if (!isApprovalName(code, listed)) {
+      endStartupWait();
       await fontsReady;
       await showDeviceApproval(kind, code, undefined, listed);
       return;
     }
     const session = status.setupRequired ? undefined : await (probe ?? checkSession());
+    endStartupWait();
     await fontsReady;
     if (session) {
       activeUserId = session.user_id;
@@ -308,6 +377,7 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     return;
   }
   const session = status.setupRequired ? undefined : await (probe ?? checkSession());
+  endStartupWait();
   if (session) {
     activeUserId = session.user_id;
     // `showTerminal` awaits `loadFont` in parallel with its own chunks and styles, so it does not wait on `fontsReady` here.
@@ -324,6 +394,7 @@ function sessionHostname(session: DrawingIdentity | undefined): string | undefin
   return typeof hostname === "string" && hostname.trim() ? hostname.trim() : undefined;
 }
 
+/** Rechecks visible sessions when the page comes back to the foreground. */
 function installForegroundListener(): void {
   if (foregroundListenerInstalled) return;
   foregroundListenerInstalled = true;
@@ -361,14 +432,17 @@ const authLight = (): boolean => useAuthScheme((light) => backdrop?.setLight(lig
 function renderAuthFailure(error: unknown): void {
   sessionProbe = undefined;
   const retryAt = error instanceof AuthError ? error.retryAt : undefined;
+  if (retryAt === undefined && serverUnreachable(error)) { renderOffline(); return; }
   renderUnavailable(retryAt === undefined ? safeMessage(error) : "Your layout will load when the connection is ready.", retryAt);
 }
 
 /**
  * Reuse the sign-in card for an unavailable layout. During a server cooldown the lede shows
  * when the page will retry. For other connection failures, the usual action lets the person retry.
+ * With `retryWhenOnline` the card also retries by itself on the browser's `online` event, once, while it is still shown.
  */
-function renderUnavailable(message: string, retryAt?: number): void {
+function renderUnavailable(message: string, retryAt?: number, retryWhenOnline = false): void {
+  endStartupWait();
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
   app.innerHTML = `<section class="auth-screen" aria-label="Server unavailable"><section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="unavailable-title">
@@ -388,9 +462,13 @@ function renderUnavailable(message: string, retryAt?: number): void {
     retry.addEventListener("click", () => {
       if (previewProto()) { location.reload(); return; }
       retry.disabled = true;
-      loading(retry.querySelector<HTMLElement>(".busy-count")!, 400);
-      void refreshAuth();
+      void refreshAuth(loading(retry.querySelector<HTMLElement>(".busy-count")!, 400));
     }, { once: true });
+    if (retryWhenOnline) {
+      window.addEventListener("online", () => {
+        if (retry.isConnected && !retry.disabled) retry.click();
+      }, { once: true });
+    }
     healPreview();
   }
   scheduleBackdrop();
@@ -574,7 +652,6 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     renderUnavailable("Could not read this server's name. Try again.");
     return;
   }
-  warmOfflineShell();
   window.clearTimeout(welcomeTimer);
   welcomeEffect?.destroy();
   welcomeEffect = undefined;
@@ -584,39 +661,31 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   currentTerminal?.dispose();
   canvasPrototype?.dispose();
   canvasPrototype = undefined;
-  productCanvas?.dispose();
-  productCanvas = undefined;
+  productShell?.dispose();
+  productShell = undefined;
   coreScreen?.dispose();
   performanceProbe?.dispose();
-  perfHudGeneration++;
-  perfHud?.dispose();
-  perfHud = undefined;
   currentTerminal = undefined;
   coreScreen = undefined;
   performanceProbe = undefined;
   const query = new URLSearchParams(location.search);
   const uiFont = uiFontPreference(activeUserId);
   const mockMode = query.get("mock") === "1";
-  // One combined preview (D160): `?proto=windows` is the canvas, and the add-host flow opens
-  // on it. `?proto=addhost` is an alias that opens the same preview with the wizard open.
+  // Browser regressions can exercise the real product screen over the test-double PTY.
   const proto = query.get("proto");
-  // Browser regressions can exercise the real product canvas over the test-double PTY.
   const productTestMode = __CLUSTERS_PREVIEW__ && mockMode && proto === "product";
-  const canvasMode = __CLUSTERS_PREVIEW__ && mockMode && (proto === "windows" || proto === "addhost");
-  // Concept mockup for views on one canvas (#89): it brings its own windows and no live terminal.
-  const clustersMode = __CLUSTERS_PREVIEW__ && mockMode && proto === "clusters";
   const probeMode = query.get("probe") === "1";
   const predictiveEcho = predictiveEchoEnabled(query.get("predict"));
-  const reviewLayout = productTestMode && query.get("reviewLayout") === "1";
-  // The canvas is the product screen. The test double's plain page and the latency probe keep the single
+  // The app shell is the product screen. The test double's plain page and the latency probe keep the single
   // terminal screen: the terminal specs and the probe drive that one terminal.
-  const useCanvas = (!mockMode || productTestMode) && !probeMode;
+  const useShell = (!mockMode || productTestMode) && !probeMode;
+  if (shellAccount && shellAccount !== identity.user_id) clearShellRoute();
+  shellAccount = useShell ? identity.user_id : undefined;
   const scrollbackLimit = mockMode ? testScrollbackLimit(query.get("scrollback")) : undefined;
   let screen: import("./core-screen").CoreScreen | undefined;
   // Start every signed-in module, the terminal engine and the deferred canvas styles in parallel instead of chaining them (#573).
   const coreScreenPromise = import("./core-screen");
-  const productCanvasPromise = useCanvas ? import("./canvas/product") : undefined;
-  const phoneContextPromise = useCanvas || (clustersMode && query.get("contextbar") === "1") ? loadPhoneContext() : undefined;
+  const productShellPromise = useShell ? import("./canvas/product") : undefined;
   const terminalPromise = import("./terminal");
   void terminalPromise.then(({ TerminalClient }) => TerminalClient.warmEngine()).catch(() => undefined);
   const font = initialFont(activeUserId);
@@ -633,11 +702,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     document.documentElement.dataset.uiFont = uiFont;
     screen = mountCoreScreen(app, { hostName, mockMode, probeMode,
       ...(activeUserId ? { accountId: activeUserId } : {}),
-      ...(clustersMode || useCanvas ? { canvas: "clusters" as const } : canvasMode ? { canvas: "strip" as const } : {}),
-      ...(phoneContextPromise ? { phoneContext: true } : {}),
-      // The clusters canvas and the product canvas register their own "Add hosts" row with the wizard (canvas/addhost).
-      addHostEntry: canvasMode,
-      ...(clustersMode || useCanvas ? { settingsView: true } : {}),
+      ...(useShell ? { canvas: "clusters" as const, settingsView: true } : {}),
       ...(identity?.display_name ? { displayName: identity.display_name } : {}),
       ...(identity?.username ? { username: identity.username } : {}),
       ...(query.get("footer") === "b" ? { footerVariant: "b" as const } : {}),
@@ -654,54 +719,12 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     return;
   }
   coreScreen = screen;
-  if ((clustersMode || canvasMode) && query.get("fps") !== "0") startPerfHud(query.get("fps") === "bench");
-  if (clustersMode) {
-    const { mountMockup } = await import("./canvas/mock");
-    if (generation !== sessionGeneration) return;
-    const scene = Number(query.get("scene"));
-    const roleParam = query.get("role");
-    let clusters: Awaited<ReturnType<typeof mountMockup>>;
-    try {
-      clusters = await mountMockup(screen, {
-      ...(phoneContextPromise ? { phoneContext: phoneContextPromise } : {}),
-      ...(scene ? { scene } : {}),
-      ...(roleParam === "viewer" || roleParam === "operator" || roleParam === "new" || roleParam === "asha" ? { role: roleParam } : {}),
-    });
-    } catch (error: unknown) {
-      if (generation !== sessionGeneration) return;
-      console.error("clusters mockup failed", error); screen.dispose(); renderUnavailable(safeMessage(error)); return;
-    }
-    // The session ended while the mockup was mounting: endSession() had no handle to it yet, so close it here.
-    if (generation !== sessionGeneration) { clusters.dispose(); return; }
-    canvasPrototype = clusters;
-    // The flow carries on: the live terminal opens into the build-01 window the mockup hosts it in.
-  }
-  if (canvasMode) {
-    // Gated mockup (D162): the window canvas and the add-host flow on it, built against the
-    // test double only. The canvas mounts first; the flow hangs its windows on the canvas.
-    const { mountCanvas } = await import("./canvas/mock/windows-proto/canvas");
-    const { mountAddHostPrototype } = await import("./add-host-prototype");
-    if (generation !== sessionGeneration) return;
-    const canvas = mountCanvas(screen, hostName);
-    let addHost: { dispose(): void } | undefined;
-    try { addHost = await mountAddHostPrototype(screen, canvas, query.get("empty") === "1", proto === "addhost" || query.get("wizard") === "1"); }
-    catch (error: unknown) { canvas.dispose(); if (generation !== sessionGeneration) return; screen.dispose(); renderUnavailable(safeMessage(error)); return; }
-    canvasPrototype = { dispose() { addHost?.dispose(); canvas.dispose(); } };
-    // As above: a session that ended while the flow was mounting leaves nothing of it behind.
-    if (generation !== sessionGeneration) { canvasPrototype.dispose(); canvasPrototype = undefined; return; }
-  }
-  if (useCanvas) {
+  if (useShell) {
     screen.setRecoveryPending(identity?.recovery_pending?.ready_at);
     try {
-      const [{ mountProductCanvas }, phoneContext] = await Promise.all([productCanvasPromise!, phoneContextPromise]);
-      const layoutReview = reviewLayout
-        ? await import("./canvas/model/layout-review-double").then(({ createLayoutReviewDouble }) => createLayoutReviewDouble(
-          activeUserId ?? "account", hostName, query.get("reviewSession") ?? "review-session", query.get("reviewWide") === "1",
-        ))
-        : undefined;
+      const { mountProductShell, exposeProductTerminal } = await productShellPromise!;
       if (generation !== sessionGeneration) return;
-      const mounted = await mountProductCanvas(screen, {
-        ...(phoneContext ? { phoneContext } : {}),
+      const mounted = await mountProductShell(screen, {
         host: { name: hostName },
         accountId: activeUserId ?? "account",
         ...(identity.people_admin !== undefined ? { peopleAdmin: identity.people_admin } : {}),
@@ -720,33 +743,23 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         },
         ...(identity?.username ? { person: { name: identity.display_name ?? "", username: identity.username } } : {}),
         // Reload/reconnect regressions can select the real server store while retaining preview-only probes.
-        ...(__CLUSTERS_PREVIEW__ && productTestMode && query.get("layout") !== "server" ? { previewStore: layoutReview?.store ?? new (await import("./canvas/model/store")).LocalCanvasStore(activeUserId ?? "account") } : {}),
+        // The preview build has invented vaults to try the Secrets section with; a production build has no source, so no section.
+        ...(__CLUSTERS_PREVIEW__ && productTestMode ? await (async () => {
+          const [vaults, records] = await Promise.all([import("./shell/sections/secrets-preview"), import("./shell/sections/records-preview")]);
+          return { secrets: vaults.createPreviewVaultSource(), publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource() };
+        })() : {}),
+        ...(__CLUSTERS_PREVIEW__ && productTestMode && query.get("layout") !== "server" ? { previewStore: new (await import("./canvas/model/store")).LocalCanvasStore(activeUserId ?? "account") } : {}),
         ...(productTestMode ? { onFirstClient: (client: TerminalClient) => {
-          window.__tracerProductTestDouble = {
-            isConnected: () => client.isConnected,
-            dropConnection: () => client.forceDrop(),
-            screenText: () => client.readScreenText(),
-            terminalLinks: () => client.linksOnScreen(),
-            rendererMetrics: () => client.rendererMetrics,
-            currentView: () => (productCanvas as unknown as { canvas?: { cx?: { state?: { currentView?: string } } } } | undefined)
-              ?.canvas?.cx?.state?.currentView ?? "",
-          };
+          if (generation === sessionGeneration) exposeProductTerminal(client);
         } } : {}),
         onRecoveryPending: (readyAt) => { recoveryNoticeGeneration++; screen.setRecoveryPending(readyAt); },
         onRecoveryCompleted: (message) => { if (generation === sessionGeneration) endSession(message); },
       });
       if (generation !== sessionGeneration) { mounted.dispose(); return; }
-      productCanvas = mounted;
-      if (layoutReview) window.__tracerLayoutReviewDouble = {
-        revisions: layoutReview.revision,
-        currentView: () => (productCanvas as unknown as { canvas?: { cx?: { state?: { currentView?: string }; views?: Map<string, unknown> } } } | undefined)?.canvas?.cx?.state?.currentView ?? "",
-        viewIds: () => [...((productCanvas as unknown as { canvas?: { cx?: { views?: Map<string, unknown> } } } | undefined)?.canvas?.cx?.views?.keys() ?? [])],
-        removeConsole: layoutReview.removeConsole,
-        skipRevision: layoutReview.skipRevision,
-      };
+      productShell = mounted;
     } catch (error: unknown) {
       if (generation !== sessionGeneration) return;
-      console.error("canvas failed to start", error);
+      console.error("the app shell failed to start", error);
       screen.dispose();
       renderUnavailable(safeMessage(error));
     }
@@ -754,20 +767,9 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   }
   if (probeMode) {
     // The latency probe is a measuring tool for `?probe=1` pages, so its code loads only for them and stays off the first-screen budget.
-    const { PerformanceProbe } = await onDemand(() => import("./perf-probe.on-demand"));
+    const { mountPerformanceProbe } = await onDemand(() => import("./perf-probe.on-demand"));
     if (generation !== sessionGeneration) return;
-    performanceProbe = new PerformanceProbe(screen.probePanel, probeCount(query.get("n")));
-    window.__tracerPerformanceProbe = {
-      trace: () => performanceProbe?.traceSamples() ?? [],
-      scrollbackSummary: (prefix) => currentTerminal?.scrollbackSummary(prefix),
-      human: {
-        start: () => performanceProbe?.startHumanRecording(),
-        stop: () => performanceProbe?.stopHumanRecording(),
-        trace: () => performanceProbe?.humanTrace() ?? { keys: [], outputs: [], overlay: [], startColumn: 0, lastPaintedAt: 0, predictor: undefined },
-        cursorColumn: () => performanceProbe?.cursorColumn() ?? 0,
-        lastPaintedAt: () => performanceProbe?.lastPaintedAt() ?? 0,
-      },
-    };
+    performanceProbe = mountPerformanceProbe(screen.probePanel, query.get("n"), () => currentTerminal);
   }
   const probeHooks = performanceProbe?.hooks();
   // Session continuity across reloads (integration, #34): the tab remembers its
@@ -811,10 +813,6 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
       onRecoveryCompleted: (message) => { if (generation === sessionGeneration) endSession(message); },
       // Nothing is constructed, and so no connection opened, for a session that has already ended (sign-out while loading).
       isCurrent: () => generation === sessionGeneration,
-      // The window canvas preview hosts this terminal in one of its windows. It takes the caret on open only while that window is
-      // still the active one: a flow already open on another window (Add hosts) keeps its autofocused field, however fast the
-      // terminal engine arrives (#651).
-      ...(canvasMode ? { shouldFocusOnOpen: () => screen?.terminalHost.closest(".ui-window")?.hasAttribute("data-active") === true } : {}),
       traceMockServer: probeMode && mockMode,
       ...(scrollbackLimit === undefined ? {} : { scrollbackLimit }),
       ...(initialSessionId ? { initialSessionId } : {}),
@@ -825,44 +823,11 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
     if (generation !== sessionGeneration) { client.dispose(); markLateTerminal(mockMode, "disposed"); return; }
     currentTerminal = client;
     screen.bindTerminal(client);
-    if (canvasMode && mockMode && query.get("fixture") !== "none") void seedItalicFixture(client);
     performanceProbe?.bind(client);
     if (mockMode) {
-      window.__tracerTestDouble = {
-        isConnected: () => currentTerminal?.isConnected === true,
-        dropConnection: () => currentTerminal?.forceDrop(),
-        screenText: () => currentTerminal?.readScreenText() ?? "",
-        graphemeText: () => currentTerminal?.readGraphemeText() ?? "",
-        selectionText: () => currentTerminal?.readSelectionText() ?? "",
-        injectInput: (data) => currentTerminal?.injectInput(data),
-        seedPrompt: () => currentTerminal?.seedPromptForTest() ?? Promise.resolve(),
-        writeText: (text) => currentTerminal?.writeTextForTest(text) ?? Promise.resolve(),
-        setPredictiveEcho: (enabled) => currentTerminal?.setPredictiveEchoForTest(enabled),
-        baselineScreenText: (bytes) => currentTerminal?.baselineScreenText(Uint8Array.from(bytes)) ?? Promise.resolve(""),
-        predictiveEcho: () => currentTerminal?.predictiveEchoState,
-        themeHistoryColors: () => currentTerminal?.readThemeHistoryColors() ?? { rows: 0, indexed: [], truecolor: [] },
-        rendererMetrics: () => currentTerminal?.rendererMetrics,
-        benchmarkFullRedraw: (iterations) => {
-          if (!currentTerminal) return undefined;
-          return (currentTerminal as unknown as { benchmarkFullRedraw: (count: number) => number[] }).benchmarkFullRedraw(iterations);
-        },
-        freezeCursorForTest: () => currentTerminal?.freezeCursorForTest(),
-        cursorLayerState: () => currentTerminal?.cursorLayerState,
-        benchmarkOutputAt10MBps: () => {
-          if (!currentTerminal) return undefined;
-          return (currentTerminal as unknown as {
-            benchmarkOutputAt10MBps: () => Promise<{
-              bytes: number;
-              elapsedMs: number;
-              writeCpuMs: number;
-              p95FrameMs: number;
-              maxFrameMs: number;
-              wasmMemoryBytes: number;
-            }>;
-          }).benchmarkOutputAt10MBps();
-        },
-        trace: () => performanceProbe?.traceSamples() ?? [],
-      };
+      const { exposeTerminalFixture } = await onDemand(() => import("./terminal-fixture.on-demand"));
+      if (generation !== sessionGeneration) return;
+      exposeTerminalFixture(() => currentTerminal, () => performanceProbe?.traceSamples() ?? []);
     }
   } catch (error: unknown) {
     // A terminal that was cancelled, or that failed after the session ended, has nothing to tell the person on the sign-in screen.
@@ -877,7 +842,8 @@ async function showRecovery(): Promise<void> {
   if (!recoveryUiEnabled()) return;
   const { mountRecovery } = await import("./recovery");
   currentTerminal?.dispose(); currentTerminal = undefined;
-  productCanvas?.dispose(); productCanvas = undefined;
+  productShell?.dispose(); productShell = undefined;
+  clearShellRoute();
   coreScreen?.dispose(); coreScreen = undefined;
   performanceProbe?.dispose(); performanceProbe = undefined;
   delete window.__tracerPerformanceProbe;
@@ -894,9 +860,6 @@ async function showRecovery(): Promise<void> {
 
 /** Reads the page-only preview first, then the existing account cache so the signed-in canvas can paint immediately. */
 function uiFontPreference(accountId?: string): UiFont {
-  // The canvas mockup is monospace throughout (owner rule, docs/design/TASTE.md §2).
-  const proto = new URLSearchParams(location.search).get("proto");
-  if (proto === "windows" || proto === "addhost" || proto === "clusters") return "mono";
   const requested = new URLSearchParams(location.search).get("ui");
   if (requested === "sans" || requested === "mono") return requested;
   if (accountId) {
@@ -917,16 +880,19 @@ function testScrollbackLimit(value: string | null): number | undefined {
   return Number.isInteger(limit) && limit >= 0 && limit <= 64_000_000 ? limit : undefined;
 }
 
-function probeCount(value: string | null): number {
-  if (!value) return 500;
-  const count = Number(value);
-  return Number.isInteger(count) && count >= 1 && count <= 5_000 ? count : 500;
-}
-
 let recoveryNoticeGeneration = 0;
 let canvasPrototype: { dispose(): void } | undefined;
 /** The product canvas: Console on real sessions (a lazy chunk, loaded after sign-in). */
-let productCanvas: { dispose(): void } | undefined;
+let productShell: ProductShell | undefined;
+/** The account owns the route from the start of shell loading, even before the mount is available. */
+let shellAccount: string | undefined;
+
+/** Releases the outgoing shell's current address and history cursor without adding a history entry. */
+function clearShellRoute(): void {
+  if (!shellAccount) return;
+  shellAccount = undefined;
+  if (location.hash.startsWith("#/")) history.replaceState(null, "", location.pathname + location.search);
+}
 
 /**
  * Lets go of the signed-in app and shows the sign-in screen: the terminals' connections, the canvas (with its inbox
@@ -952,22 +918,23 @@ function endSession(message = ""): void {
   currentTerminal = undefined;
   canvasPrototype?.dispose();
   canvasPrototype = undefined;
-  productCanvas?.dispose();
-  productCanvas = undefined;
+  productShell?.dispose();
+  productShell = undefined;
+  clearShellRoute();
   performanceProbe?.dispose();
   performanceProbe = undefined;
   delete window.__tracerPerformanceProbe;
-  perfHudGeneration++;
-  perfHud?.dispose();
-  perfHud = undefined;
   coreScreen?.dispose();
   coreScreen = undefined;
   delete window.__tracerTestDouble;
+  delete window.__tracerProductTestDouble;
+  delete window.__tracerLayoutReviewDouble;
   activeUserId = undefined;
   renderAuth(false, message);
 }
 registerSignOut(() => endSession(), () => activeUserId, (value) => { if (coreScreen) coreScreen.stage.inert = value; }, (account) => peerSessions.forget(account), () => sessionGeneration);
 
+/** Revalidates the visible account before retaining any signed-in surface. */
 async function checkForegroundSession(): Promise<void> {
   if (checkingResume || !activeUserId) return;
   checkingResume = true;
@@ -975,9 +942,14 @@ async function checkForegroundSession(): Promise<void> {
   try {
     const session = await checkSession();
     if (generation !== sessionGeneration || account !== activeUserId) return;
+    if (session && session.user_id !== account) {
+      endSession("Your sign-in changed. Sign in again to continue.");
+      clearAccountStorage(account);
+      return;
+    }
     // A delayed HTTP snapshot must not overwrite a newer WebSocket state event.
     if (session && noticeGeneration === recoveryNoticeGeneration) coreScreen?.setRecoveryPending(session.recovery_pending?.ready_at);
-    if (!session && previewProto()) { location.reload(); return; }
+    if (!session && !shellAccount && previewProto()) { location.reload(); return; }
     if (!session) endSession("Your session ended. Sign in again to reconnect.");
   } catch {
     // The session check is background housekeeping, not something the person asked for. When it
@@ -1006,23 +978,4 @@ function mustGet<ElementType extends HTMLElement = HTMLElement>(selector: string
 
 function missingMount(): never {
   throw new Error("tracer mount point is missing");
-}
-
-/**
- * Preview only: writes a prompt line and italic, bold and bold-italic output into the fresh mock
- * terminal, so every font in the picker can be judged on slanted text (a font without a real italic
- * is slanted by the browser, which is part of what the owner compares). `?fixture=none` skips it.
- */
-async function seedItalicFixture(client: import("./terminal").TerminalClient): Promise<void> {
-  for (let attempt = 0; attempt < 40 && !client.isConnected; attempt++) await new Promise((resolve) => setTimeout(resolve, 100));
-  const text = [
-    "infraternal-dev:~$ printf '\\e[3mitalic\\e[0m'",
-    "\u001b[3mitalic: the quick brown fox jumps over the lazy dog\u001b[0m",
-    "\u001b[1mbold\u001b[0m regular \u001b[1;3mbold italic\u001b[0m \u001b[3m0123456789 -> => != ===\u001b[0m",
-    "",
-    "infraternal-dev:~$ ",
-  ].join("\r\n");
-  try {
-    await fetch("/__mock/text-output", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
-  } catch { /* a resumed session or a closed socket: the fixture is a convenience, never an error */ }
 }

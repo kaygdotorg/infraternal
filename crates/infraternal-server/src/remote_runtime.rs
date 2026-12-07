@@ -708,6 +708,19 @@ impl RemoteHosts {
         &self.7
     }
 
+    /// Snapshot active, installed host actors. The generation prevents
+    /// retaining logs producer configuration across admission replacement.
+    #[cfg(feature = "mesh")]
+    pub(crate) async fn logs_sources(&self) -> Vec<(Uuid, Uuid, EmbeddedAgent)> {
+        self.0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, host)| host.authority.permits() && host.authority.installed())
+            .map(|(&id, host)| (id, host.generation, host.actor.clone()))
+            .collect()
+    }
+
     pub(crate) async fn actor(&self, id: Uuid) -> Option<EmbeddedAgent> {
         self.0
             .lock()

@@ -28,6 +28,18 @@ pub(crate) use devices::check_join_machine_sample;
 /// Browser extension enrollment and session-scoped profile revocation.
 mod extension_profiles;
 mod http;
+/// Roster-admitted joins and the owner-visible activity they leave.
+#[cfg(feature = "remote")]
+mod join_key_inbox;
+/// Source and key admission budgets for unattended joins.
+#[cfg(feature = "remote")]
+mod join_key_rate;
+/// Immutable, settings-bound join key choices.
+#[cfg(feature = "remote")]
+mod join_key_settings;
+/// The D449 keeper adapter for the join API.
+#[cfg(feature = "remote")]
+mod join_keys;
 /// Same-account API key inventory and revocation.
 pub(crate) mod keys;
 /// Passkey handoff from the system web sheet to a native person session.
@@ -327,6 +339,12 @@ pub struct Auth {
     inbox_role_changes: Arc<account_events::AccountEvents>,
     /// Cap long requests even when clients reuse a valid capability.
     join_approval_waiters: Arc<tokio::sync::Semaphore>,
+    /// Budget for unattended joins, independent of sign-in and approvals.
+    #[cfg(feature = "remote")]
+    join_key_rate: Arc<Mutex<join_key_rate::JoinKeyRate>>,
+    /// The configured roster keeper, if this deployment has one.
+    #[cfg(feature = "remote")]
+    join_keeper: Option<join_keys::JoinKeys>,
     recovery_changes: Arc<account_events::AccountEvents>,
     recovery_clock: Arc<recovery::Clock>,
     revocations: Arc<account_events::AccountEvents>,
@@ -507,6 +525,10 @@ impl Auth {
             inbox_changes: Arc::default(),
             inbox_role_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
+            #[cfg(feature = "remote")]
+            join_key_rate: Arc::default(),
+            #[cfg(feature = "remote")]
+            join_keeper: None,
             recovery_changes: Arc::default(),
             recovery_clock,
             revocations: Arc::default(),

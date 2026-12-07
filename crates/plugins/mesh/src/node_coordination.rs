@@ -549,6 +549,9 @@ pub async fn run(
     let mut proxy_retry: Option<tokio::time::Instant> = None;
     let mut revisions = service.subscribe();
     let mut notices = channel.changes();
+    // Registers this node with the outside reachability checker while the worker runs, and
+    // removes it as a probe source when the worker ends (#705, J1856).
+    let ingress_worker = service.ingress().worker(channel.clone());
     let mut binding = None;
     let mut installed: Option<Snapshot> = None;
     let mut refresh_identity = true;
@@ -734,6 +737,19 @@ pub async fn run(
         let mut assignment = publish_removed.then_some((None, false));
         if let Some((config, snapshot)) = config {
             let assigned = snapshot.publish_assigned(config.node);
+            // The node's listeners are ready once it reported its bound port; an unchanged report
+            // costs the checker one comparison, so this runs on every wake (#705, J1856).
+            if let Some(identity) = current_identity.as_ref() {
+                let candidates = snapshot.candidates_of(config.node);
+                ingress_worker.observe(crate::ingress_check::Facts {
+                    node: config.node,
+                    server: channel.is_server(),
+                    publish: assigned,
+                    mesh_port: identity.port,
+                    public_ip: candidates.primary().map(|address| address.ip()),
+                    candidates,
+                });
+            }
             let old = installed
                 .as_ref()
                 .and_then(|snapshot| snapshot.config(config.node).ok());
