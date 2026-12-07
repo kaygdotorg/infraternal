@@ -665,6 +665,24 @@ test("showing a window while the machine is still offline waits for the machine,
   } finally { f.stream.dispose(); }
 });
 
+/** J1824: a machine that goes offline and comes back while the window is hidden still gets its recovery wait, from the attach when it is shown. */
+test("a machine that returns while the window is hidden is waited for from the attach on show", async () => {
+  const f = await fixture(false, () => undefined, 30);
+  try {
+    f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
+    f.stream.setVisible(false);
+    f.stream.hostChanged({ online: false });
+    f.stream.hostChanged({ online: true });
+    await new Promise<void>(resolve => setTimeout(resolve, 60));
+    expect(f.stream.current.kind).not.toBe("closed"); // hidden: no Attach was sent, so no wait runs
+    f.stream.setVisible(true);
+    await Promise.resolve();
+    expect(f.stream.current.kind).not.toBe("closed"); // the wait has only just started
+    await new Promise<void>(resolve => setTimeout(resolve, 60));
+    expect(f.stream.current).toEqual({ kind: "closed", why: "session-lost" });
+  } finally { f.stream.dispose(); }
+});
+
 /**
  * A Close with no end reason (the server lost the machine and ended this viewer) must not leave a live window saying "live" while
  * the machine's inventory is awaited: a restarting machine may never answer it (J1807, Chromium stayed live for 35 s). The window
