@@ -40,6 +40,8 @@ for (const viewport of VIEWPORTS) for (const theme of ["ink", "paper"]) {
       const below = await input.evaluate((el) => el.closest(".ui-setting")?.previousElementSibling?.querySelector("button")?.getAttribute("aria-label") ?? el.closest(".ui-setting")?.previousElementSibling?.textContent ?? "");
       expect(below, "the row above Ligatures is the Terminal font").toMatch(/^Terminal/);
       const win = page.locator(".sh-root .ui-window[aria-current]").first();
+      // The Fonts group is below the fold: bring the Terminal font and its Ligatures row into view for the screenshot.
+      await input.evaluate((el) => el.closest(".ui-setting")?.scrollIntoView({ block: "center" }));
       await win.screenshot({ path: `${OUT}/${viewport.name}-${theme}-ligatures-on.png` });
       await input.click();
       await expect(input).not.toBeChecked();
