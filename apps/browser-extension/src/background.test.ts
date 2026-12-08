@@ -23,9 +23,13 @@ let fetchStarted: ReturnType<typeof Promise.withResolvers<AbortSignal | null | u
 /** Separate the storage commit from its acknowledgment to the caller. */
 let finalWrite: { committed: ReturnType<typeof Promise.withResolvers<void>>; acknowledge: ReturnType<typeof Promise.withResolvers<void>> } | undefined;
 
+/** How often the worker asked for the page bridge. */
+let bridgeRuns = 0;
+/** The browser's "access granted" listener the worker registered. */
+let accessGranted: ((details: { origins?: string[] }) => void) | undefined;
 mock.module("./deployment", () => ({
   readDeployment: async () => ({ origin, grant: { origins: [origin + "/*"] } }),
-  ensureBridge: async () => undefined,
+  ensureBridge: async () => { bridgeRuns++; return undefined; },
 }));
 mock.module("./browser", () => ({
   exactPortGrants: false,
@@ -37,7 +41,11 @@ mock.module("./browser", () => ({
     },
     action: { onClicked: { addListener() {} } },
     commands: { onCommand: { addListener() {} } },
-    permissions: { contains: async () => true, onAdded: { addListener() {} }, onRemoved: { addListener() {} } },
+    permissions: {
+      contains: async () => true,
+      onAdded: { addListener(fn: typeof accessGranted) { accessGranted = fn; } },
+      onRemoved: { addListener() {} },
+    },
     storage: { onChanged: { addListener() {} } },
   },
 }));
@@ -290,4 +298,13 @@ test("a large approval reply cannot become a profile", async () => {
   fetchReply.resolve(new Response(JSON.stringify({ id: profileId, padding: "x".repeat(1024) })));
   await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
   expect(stored).toEqual(key);
+});
+
+test("access granted from anywhere (the browser's own prompt or site menu) makes the worker install the bridge (review #7)", async () => {
+  // The E2E grants host access up front, so the real "access granted" event never fires there; this covers the wiring.
+  expect(accessGranted).toBeDefined();
+  const before = bridgeRuns;
+  accessGranted!({ origins: [origin + "/*"] });
+  await Promise.resolve();
+  expect(bridgeRuns).toBe(before + 1);
 });

@@ -16,6 +16,7 @@
  */
 import { extension, exactPortGrants } from "./browser";
 import { EXTENSION_CHANNEL, deploymentOrigin, hostPattern } from "./channel";
+import { serialized, syncBridgeScript } from "./registration";
 export { parseServerAddress } from "./channel";
 
 /** The storage key of the chosen origin. */
@@ -69,35 +70,12 @@ export async function forgetDeployment(deployment: Deployment): Promise<void> {
   cached = Promise.resolve(undefined);
 }
 
-/** Whether the page script is registered now. */
-const registered = async (): Promise<boolean> =>
-  (await extension.scripting.getRegisteredContentScripts({ ids: [EXTENSION_CHANNEL] })).length > 0;
-
-/**
- * Registers the page script once. The setup page and the worker (on the browser's "access granted" event) can both
- * get here at the same moment; the browser then refuses the second registration of the same id while the first is
- * still being written. So a refusal is only an error if, after a short wait, no registration exists at all.
- */
-async function registerBridge(deployment: Deployment): Promise<void> {
-  if (await registered()) return;
-  try {
-    await extension.scripting.registerContentScripts([{
-      id: EXTENSION_CHANNEL, matches: deployment.grant.origins, js: ["content.js"], runAt: "document_start",
-    }]);
-  } catch (error) {
-    for (let attempt = 0; attempt < 10; attempt++) {
-      if (await registered()) return;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    throw error;
-  }
-}
-
 /**
  * Make the page bridge present on the chosen server once the person has granted access, however they granted it.
  *
  * Two things are needed, and both are idempotent, so the worker and the setup page may both call it:
- * 1. The registered content script, so every later load of the server's pages gets the bridge.
+ * 1. The registered content script, with exactly this server's patterns, so every later load of its pages gets the
+ *    bridge. A registration left for an earlier server is replaced (`syncBridgeScript`).
  * 2. The same script run once in tabs that are already open: a registered script only reaches documents that load
  *    after it is registered, so without this an open infraternal tab kept saying "Not found" until it was reloaded.
  *    The content script itself refuses to install twice in one document.
@@ -105,10 +83,16 @@ async function registerBridge(deployment: Deployment): Promise<void> {
  * Access can arrive from the setup page, from the browser's own site-access menu, or be left over from an earlier
  * session, so this runs on each of those paths. Returns the deployment when access is granted.
  */
-export async function ensureBridge(): Promise<Deployment | undefined> {
+export const ensureBridge: () => Promise<Deployment | undefined> = serialized(ensureBridgeNow);
+
+/**
+ * One `ensureBridge` run. Runs are serialized per context: switching servers wakes several handlers (access granted,
+ * choice changed) and each run reads the choice when it starts, so the last run, started after the change, decides.
+ */
+async function ensureBridgeNow(): Promise<Deployment | undefined> {
   const deployment = await readDeployment();
   if (!deployment || !(await extension.permissions.contains(deployment.grant))) return undefined;
-  await registerBridge(deployment);
+  await syncBridgeScript(extension.scripting, EXTENSION_CHANNEL, deployment.grant.origins);
   // The host grant alone lets the extension see and script these tabs; no "tabs" permission is needed.
   const open = await extension.tabs.query({ url: deployment.grant.origins });
   await Promise.all(open.map(async (tab) => {
