@@ -361,6 +361,8 @@ export async function startRealServer(options: {
   address?: string;
   port?: number;
   hostname?: string;
+  /** More names on the fixture certificate, served by the same TLS front (a server's second address, D478). */
+  altHostnames?: readonly string[];
   stateRoot?: string;
   remoteListen?: string;
   /** Uses a private transient service with production's server-only stop behavior. */
@@ -412,7 +414,7 @@ export async function startRealServer(options: {
   // The certificate is generated into memory and handed straight to the TLS server.
   const hostname = options.hostname ?? "localhost";
   const address = options.address ?? "127.0.0.1";
-  const ssl = spawn("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", `/CN=${hostname}`, "-addext", `subjectAltName=DNS:${hostname},IP:${address}`, "-keyout", "-", "-out", "-"], { stdio: ["ignore", "pipe", "ignore"] });
+  const ssl = spawn("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", `/CN=${hostname}`, "-addext", `subjectAltName=${[hostname, ...(options.altHostnames ?? [])].map((name) => `DNS:${name}`).join(",")},IP:${address}`, "-keyout", "-", "-out", "-"], { stdio: ["ignore", "pipe", "ignore"] });
   let pem = "";
   ssl.stdout.on("data", (b) => { pem += b; });
   const [code] = await once(ssl, "exit");
@@ -562,7 +564,9 @@ export async function startRealServer(options: {
     }
     front.handleUpgrade(request, socket, head, (browser) => {
       activeBrowsers.add(browser);
-      const upstream = new WebSocket(backend.replace("http:", "ws:") + (request.url ?? "/v1/ws"), { headers: { Origin: origin, Cookie: request.headers.cookie ?? "" } });
+      // The browser's own Origin goes through, so a page on an `altHostnames` name is judged as that name (a server
+      // that moved accepts only its new address). Without one, the fixture's own origin, as before.
+      const upstream = new WebSocket(backend.replace("http:", "ws:") + (request.url ?? "/v1/ws"), { headers: { Origin: request.headers.origin ?? origin, Cookie: request.headers.cookie ?? "" } });
       const bridge: Bridge = { id: bridges.length, closed: false, attached: new Map(), output: new Map(), acked: new Map(), lastResize: new Map(), replays: 0, replyAttempts: 0, detached: [], control: [], cookie: request.headers.cookie ?? "" };
       // Harness stage markers contain only fixed labels and timestamps, never terminal text.
       bridge.markers = [];
