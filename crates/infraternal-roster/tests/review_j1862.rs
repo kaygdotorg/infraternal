@@ -85,7 +85,7 @@ fn issue(fx: &Fixture, keeper: &mut Keeper, max_uses: u32) -> (PolicyId, SetupSe
         None,
     )
     .unwrap();
-    keeper.order(&p.to_bytes()).unwrap();
+    keeper.order(&p.to_bytes(), &common::SystemClock).unwrap();
     (policy_id, secret)
 }
 
@@ -213,7 +213,7 @@ fn retry_after_spent_returns_receipt_until_revoked() {
         None,
     )
     .unwrap();
-    k.order(&p.to_bytes()).unwrap();
+    k.order(&p.to_bytes(), &common::SystemClock).unwrap();
     let head = k.head().generation;
     assert!(matches!(
         k.claim_setup_use(&c, &secret, &clock),
@@ -234,26 +234,33 @@ fn replaced_keeper_refuses_and_database_stays_usable() {
     let op = Operation::SetDelegation(next.delegation(Role::Keeper, 2));
     let proof = prove_possession(&fx.deployment, &op, &next.secret).unwrap();
     let rotation = propose(&keeper.view(), op, &fx.admin, Some(proof)).unwrap();
-    let receipt = keeper.order(&rotation.to_bytes()).unwrap();
+    let receipt = keeper
+        .order(&rotation.to_bytes(), &common::SystemClock)
+        .unwrap();
 
     let (record, secret) = machine(vec![]);
     let op = Operation::AddMachine(record);
     let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
     let p = propose(&keeper.view(), op, &fx.admin, Some(proof)).unwrap();
     assert!(matches!(
-        keeper.order(&p.to_bytes()),
+        keeper.order(&p.to_bytes(), &common::SystemClock),
         Err(KeeperError::Replaced)
     ));
     let head = keeper.head();
     // A retry of the committed rotation still returns its receipt.
-    assert_eq!(keeper.order(&rotation.to_bytes()).unwrap(), receipt);
+    assert_eq!(
+        keeper
+            .order(&rotation.to_bytes(), &common::SystemClock)
+            .unwrap(),
+        receipt
+    );
     drop(keeper);
 
     let mut reopened = Keeper::open(&path).unwrap();
     assert_eq!(reopened.continuity(), &Continuity::Proven);
     assert_eq!(reopened.head(), head);
     assert!(matches!(
-        reopened.order(&p.to_bytes()),
+        reopened.order(&p.to_bytes(), &common::SystemClock),
         Err(KeeperError::Replaced)
     ));
     let mut peer = fx.verifier();
@@ -525,7 +532,7 @@ fn order_machine(fx: &Fixture, keeper: &mut Keeper) -> infraternal_roster::keepe
     let op = Operation::AddMachine(record);
     let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
     let p = propose(&keeper.view(), op, &fx.admin, Some(proof)).unwrap();
-    keeper.order(&p.to_bytes()).unwrap()
+    keeper.order(&p.to_bytes(), &common::SystemClock).unwrap()
 }
 
 /// F11: a keeper whose database was restored behind its continuity record

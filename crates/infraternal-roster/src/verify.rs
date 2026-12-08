@@ -262,16 +262,28 @@ impl Verifier {
         )
     }
 
-    /// The changes to send a peer whose head is at `after`: the suffix when
-    /// the retained history reaches back that far, otherwise every retained
+    /// The changes to send a peer whose head is `peer`: the suffix when the
+    /// retained history reaches back that far, otherwise every retained
     /// change, newest last (#763 J1828f).
     ///
     /// A peer far behind cannot apply the retained changes, but a keeper
     /// restored from an old snapshot can still recognize changes it signed
     /// and halt (the keeper's `observe`), however deep the
     /// rollback.
+    ///
+    /// A peer at this generation with another digest (a suspected fork,
+    /// [`crate::Next::Conflict`]) gets the change at that generation too, so
+    /// it sees the sibling of its own head. Answering from the generation
+    /// alone would send nothing and a same-generation fork would never
+    /// reach the keeper's `observe` (#763 REVIEW-K).
     #[must_use]
-    pub fn changes_for_peer(&self, after: u64) -> Vec<Arc<[u8]>> {
+    pub fn changes_for_peer(&self, peer: &HeadTuple) -> Vec<Arc<[u8]>> {
+        let forked = peer.generation == self.state.generation && peer.digest != self.state.head;
+        let after = if forked {
+            peer.generation.saturating_sub(1)
+        } else {
+            peer.generation
+        };
         self.suffix_after(after)
             .unwrap_or_else(|| self.history.iter().map(|r| Arc::clone(&r.bytes)).collect())
     }

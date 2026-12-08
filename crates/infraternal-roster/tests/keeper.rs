@@ -49,8 +49,15 @@ fn revoked_setup_policy_refuses_keeper_and_peer_claims() {
         None,
     )
     .unwrap();
-    let revoked = keeper.order(&proposal.to_bytes()).unwrap();
-    assert_eq!(keeper.order(&proposal.to_bytes()).unwrap(), revoked);
+    let revoked = keeper
+        .order(&proposal.to_bytes(), &common::SystemClock)
+        .unwrap();
+    assert_eq!(
+        keeper
+            .order(&proposal.to_bytes(), &common::SystemClock)
+            .unwrap(),
+        revoked
+    );
     let next = claim(&fx, policy, vec![]);
     assert!(matches!(
         keeper.claim_setup_use(&next, &secret, &clock),
@@ -179,7 +186,9 @@ fn issue_configured_policy(
         None,
     )
     .unwrap();
-    keeper.order(&proposal.to_bytes()).unwrap();
+    keeper
+        .order(&proposal.to_bytes(), &common::SystemClock)
+        .unwrap();
     (policy_id, secret)
 }
 
@@ -418,15 +427,15 @@ fn orders_one_child_per_parent() {
     let (first, record) = add_proposal(&fx, &keeper);
     let (sibling, _) = add_proposal(&fx, &keeper);
 
-    let receipt = keeper.order(&first).unwrap();
+    let receipt = keeper.order(&first, &common::SystemClock).unwrap();
     assert_eq!(receipt.generation, 1);
     assert_eq!(
-        keeper.order(&first).unwrap(),
+        keeper.order(&first, &common::SystemClock).unwrap(),
         receipt,
         "retry returns the receipt"
     );
     assert!(matches!(
-        keeper.order(&sibling),
+        keeper.order(&sibling, &common::SystemClock),
         Err(KeeperError::Conflict { head }) if head.generation == 1
     ));
 
@@ -445,7 +454,7 @@ fn orders_one_child_per_parent() {
     let mut forged = infraternal_roster::Delta::from_bytes(&again).unwrap();
     forged.subject_sig = Some(common::junk_signature());
     assert!(matches!(
-        keeper.order(&forged.to_bytes()),
+        keeper.order(&forged.to_bytes(), &common::SystemClock),
         Err(KeeperError::Refused(RosterError::Signature(_)))
     ));
 }
@@ -572,7 +581,7 @@ fn reopen_and_continuity() {
     let (fx, mut keeper, dir) = keeper();
     let path = dir.path().join("k");
     let (proposal, _) = add_proposal(&fx, &keeper);
-    keeper.order(&proposal).unwrap();
+    keeper.order(&proposal, &common::SystemClock).unwrap();
     let head = keeper.head();
     drop(keeper);
 
@@ -589,7 +598,7 @@ fn reopen_and_continuity() {
     let mut reopened = Keeper::open(&path).unwrap();
     common::confirm_restart(&mut reopened);
     let (proposal, _) = add_proposal(&fx, &reopened);
-    reopened.order(&proposal).unwrap();
+    reopened.order(&proposal, &common::SystemClock).unwrap();
     drop(reopened);
 
     // Restore the old database: it is behind its continuity record.
@@ -601,7 +610,7 @@ fn reopen_and_continuity() {
     assert!(matches!(restored.continuity(), Continuity::Unproven(_)));
     let (proposal, _) = add_proposal(&fx, &restored);
     assert!(matches!(
-        restored.order(&proposal),
+        restored.order(&proposal, &common::SystemClock),
         Err(KeeperError::Unproven(_))
     ));
 
@@ -645,7 +654,10 @@ fn observing_a_foreign_commit_halts_for_good() {
     assert!(keeper.observe(&rogue).unwrap());
     assert!(matches!(keeper.continuity(), Continuity::Halted(_)));
     let (next, _) = add_proposal(&fx, &keeper);
-    assert!(matches!(keeper.order(&next), Err(KeeperError::Halted(_))));
+    assert!(matches!(
+        keeper.order(&next, &common::SystemClock),
+        Err(KeeperError::Halted(_))
+    ));
     drop(keeper);
     let reopened = Keeper::open(dir.path().join("k")).unwrap();
     assert!(matches!(reopened.continuity(), Continuity::Halted(_)));

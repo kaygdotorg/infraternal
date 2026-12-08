@@ -102,6 +102,18 @@ pub fn junk_signature() -> RawSignature {
     RawSignature::from_sig(&secret.sign("infraternal/test/v1", b"junk").unwrap())
 }
 
+/// A clock with real monotonic time and no trusted wall time, for keeper
+/// calls such as `order` that only check the settle window.
+#[cfg(feature = "keeper")]
+pub struct SystemClock;
+
+#[cfg(feature = "keeper")]
+impl infraternal_roster::keeper::TrustedClock for SystemClock {
+    fn now(&self) -> Option<u64> {
+        None
+    }
+}
+
 /// Confirm a reopened keeper's head the way live peers do after a normal
 /// restart: every member reports the head and the settle window passes.
 #[cfg(feature = "keeper")]

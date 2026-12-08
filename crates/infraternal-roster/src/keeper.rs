@@ -111,6 +111,13 @@ use crate::setup::SetupSecret;
 use crate::state::RosterState;
 use crate::verify::{Offer, Verifier};
 
+/// True when a peer's reported head is not the keeper's `head` and is not
+/// behind it: a higher generation or a same-generation fork. Such a report
+/// blocks confirmation after a restart.
+fn blocks(reported: &HeadTuple, head: &HeadTuple) -> bool {
+    reported != head && reported.generation >= head.generation
+}
+
 /// Halt reason for an admin-signed change built on a head the keeper lacks.
 const ADMIN_SAW_OTHER_HEAD: &str =
     "an admin signed a change on a roster head this keeper does not hold";
@@ -497,8 +504,9 @@ impl Keeper {
     /// (on connect and after a commit). While the keeper waits after a
     /// restart, a member's report counts towards confirmation, and a higher
     /// or conflicting one blocks it. For [`crate::Next::RequestSuffix`] and
-    /// [`crate::Next::Conflict`], fetch the peer's changes
-    /// ([`crate::Verifier::changes_for_peer`]) and pass each to
+    /// [`crate::Next::Conflict`], fetch the peer's changes for the keeper's
+    /// head ([`crate::Verifier::changes_for_peer`] with [`Keeper::head`]),
+    /// which include the sibling on a fork, and pass each to
     /// [`Keeper::observe`]. A bare head claim never halts the keeper, and a
     /// head from a machine outside its roster never confirms it.
     pub fn peer_head(
@@ -519,10 +527,46 @@ impl Keeper {
     }
 
     /// Forget a peer's report when its last verified link closes.
+    ///
+    /// A report of a higher or conflicting head stays: that peer showed the
+    /// keeper may be behind, and leaving before the caller fetched its
+    /// changes must not let stale peers confirm a rolled-back head. Only
+    /// [`Keeper::recover`] or a newer report from the same peer clears it
+    /// (and [`Keeper::observe`] halts on the fetched proof). The settle
+    /// window restarts only when the remaining reports no longer make a
+    /// quorum, so ordinary churn among extra confirmers does not delay the
+    /// keeper (#763 REVIEW-K).
     pub fn peer_gone(&mut self, peer: InstallationId) {
-        if self.peers.remove(&peer).is_some() {
+        let head = self.head();
+        if self
+            .peers
+            .get(&peer)
+            .is_some_and(|reported| !blocks(reported, &head))
+        {
+            self.peers.remove(&peer);
+        }
+        if !self.quorum_holds() {
             self.confirmed_since = None;
         }
+    }
+
+    /// True when enough member reports confirm the head and none is ahead or
+    /// forked: the condition the settle window measures.
+    fn quorum_holds(&self) -> bool {
+        let view = self.view();
+        let head = view.head_tuple();
+        let mut confirmed = 0;
+        for (id, reported) in &self.peers {
+            if view.machine(id).is_none() {
+                continue;
+            }
+            if *reported == head {
+                confirmed += 1;
+            } else if blocks(reported, &head) {
+                return false;
+            }
+        }
+        confirmed >= PEER_QUORUM.min(view.machine_count())
     }
 
     /// Move from [`Continuity::AwaitingPeers`] to Proven once enough members
@@ -532,22 +576,7 @@ impl Keeper {
         if self.continuity != Continuity::AwaitingPeers {
             return;
         }
-        let view = self.view();
-        let head = view.head_tuple();
-        let mut confirmed = 0;
-        let mut blocked = false;
-        for (id, reported) in &self.peers {
-            if view.machine(id).is_none() {
-                continue;
-            }
-            if *reported == head {
-                confirmed += 1;
-            } else if reported.generation >= head.generation {
-                blocked = true;
-            }
-        }
-        let needed = PEER_QUORUM.min(view.machine_count());
-        if blocked || confirmed < needed {
+        if !self.quorum_holds() {
             self.confirmed_since = None;
             return;
         }
@@ -568,12 +597,19 @@ impl Keeper {
     /// Order an admin-signed proposal (a [`Delta`] without the keeper
     /// signature) and commit it.
     ///
+    /// `clock` supplies the monotonic time that ends the settle window
+    /// after a restart ([`PEER_SETTLE`]); its wall time is not used.
+    ///
     /// # Errors
     ///
     /// [`KeeperError::Conflict`] when the head moved,
     /// [`KeeperError::Refused`] for a rule violation, or a continuity,
     /// database or file error.
-    pub fn order(&mut self, proposal: &[u8]) -> Result<Receipt, KeeperError> {
+    pub fn order(
+        &mut self,
+        proposal: &[u8],
+        clock: &dyn TrustedClock,
+    ) -> Result<Receipt, KeeperError> {
         let mut delta = Delta::from_bytes(proposal).map_err(RosterError::from)?;
         if !delta.op.needs_admin() {
             return Err(
@@ -588,12 +624,18 @@ impl Keeper {
             return Ok(receipt);
         }
         // An admin proposal built on a head this keeper lacks proves it is
-        // behind: halt rather than answer a plain conflict.
+        // behind: halt rather than answer a plain conflict. The proposal is
+        // unordered, so it proves only its parent (generation - 1) exists;
+        // its own generation was never committed anywhere, and a floor there
+        // would refuse recovery to the real head for good (#763 REVIEW-K).
         if self.admin_saw_other_head(&delta, &digest) {
-            self.halt_at(delta.header.generation, ADMIN_SAW_OTHER_HEAD)?;
+            self.halt_at(
+                delta.header.generation.saturating_sub(1),
+                ADMIN_SAW_OTHER_HEAD,
+            )?;
             return Err(KeeperError::Halted(ADMIN_SAW_OTHER_HEAD));
         }
-        self.check_writable(Instant::now())?;
+        self.check_writable(clock.monotonic_now())?;
         if delta.header.parent != self.verifier.view().head() {
             return Err(KeeperError::Conflict { head: self.head() });
         }
@@ -1056,7 +1098,10 @@ impl Keeper {
         }
         let digest = delta.digest();
         if self.admin_saw_other_head(&delta, &digest) {
-            self.halt_at(delta.header.generation, ADMIN_SAW_OTHER_HEAD)?;
+            self.halt_at(
+                self.proven_generation(&delta, &digest),
+                ADMIN_SAW_OTHER_HEAD,
+            )?;
             return Ok(true);
         }
         if delta.keeper_id != self.key.delegation_id {
@@ -1096,8 +1141,35 @@ impl Keeper {
         })
     }
 
-    /// Store the generation of the change that proved a rollback (the
-    /// recovery floor) and halt for good.
+    /// The highest generation an admin-signed change built on another head
+    /// proves was committed somewhere.
+    ///
+    /// An ordered change (keeper signature present) proves its own
+    /// generation. An unordered proposal proves only its parent, one lower:
+    /// no keeper committed it, and a recovery floor at its generation would
+    /// refuse the real head forever (#763 REVIEW-K). A keeper signature that
+    /// names this keeper must verify under its key to count. A signature by
+    /// another (replacement) keeper cannot be checked here, because its key
+    /// is not in this keeper's roster; it is trusted to name an ordered
+    /// change, since the admin signature already shows the admin saw that
+    /// branch.
+    fn proven_generation(&self, delta: &Delta, digest: &Digest) -> u64 {
+        let ordered = delta.keeper_sig.as_ref().is_some_and(|sig| {
+            delta.keeper_id != self.key.delegation_id
+                || verify_with(&self.public, contexts::ORDER, &digest.0, sig, "keeper").is_ok()
+        });
+        if ordered {
+            delta.header.generation
+        } else {
+            delta.header.generation.saturating_sub(1)
+        }
+    }
+
+    /// Store the highest generation the halting evidence proves was
+    /// committed (the recovery floor) and halt for good.
+    ///
+    /// The floor must never exceed a generation that exists: [`Keeper::recover`]
+    /// refuses any head below it, so a floor one too high bricks the keeper.
     fn halt_at(&mut self, generation: u64, why: &'static str) -> Result<(), KeeperError> {
         self.db.execute(
             "INSERT INTO meta (name, value) VALUES ('halt_generation', ?1)

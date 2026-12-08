@@ -138,7 +138,12 @@ fn add_member(fx: &Fixture, keeper: &mut Keeper) -> (InstallationId, Receipt) {
     let op = Operation::AddMachine(record);
     let proof = prove_possession(&fx.deployment, &op, &secret).unwrap();
     let proposal = propose(&keeper.view(), op, &fx.admin, Some(proof)).unwrap();
-    (id, keeper.order(&proposal.to_bytes()).unwrap())
+    (
+        id,
+        keeper
+            .order(&proposal.to_bytes(), &common::SystemClock)
+            .unwrap(),
+    )
 }
 
 /// A join-key policy valid from 500 to 5 000 and its secret.
@@ -174,7 +179,9 @@ fn issue_policy(fx: &Fixture, keeper: &mut Keeper, max_uses: u32) -> (PolicyId, 
         None,
     )
     .unwrap();
-    keeper.order(&proposal.to_bytes()).unwrap();
+    keeper
+        .order(&proposal.to_bytes(), &common::SystemClock)
+        .unwrap();
     (policy_id, secret)
 }
 
@@ -259,11 +266,11 @@ fn snapshot_rollback_waits_for_peers_and_halts_on_newer_head() {
     ));
 
     // The up-to-date peer is ahead; its changes prove the rollback.
-    let after = match keeper.peer_head(up_to_date, up_to_date_peer.head(), &clock) {
-        Next::RequestSuffix { after } => after,
+    match keeper.peer_head(up_to_date, up_to_date_peer.head(), &clock) {
+        Next::RequestSuffix { .. } => {}
         other => panic!("expected a suffix request, got {other:?}"),
-    };
-    for change in up_to_date_peer.changes_for_peer(after) {
+    }
+    for change in up_to_date_peer.changes_for_peer(&keeper.head()) {
         keeper.observe(&change).unwrap();
     }
     assert!(matches!(keeper.continuity(), Continuity::Halted(_)));
@@ -286,7 +293,8 @@ fn snapshot_rollback_waits_for_peers_and_halts_on_newer_head() {
 }
 
 /// A higher head from a member blocks confirmation even when enough
-/// other members agree, until that peer reports again or goes away.
+/// other members agree, until that peer reports again; leaving does not
+/// clear it.
 #[test]
 fn a_higher_member_head_blocks_confirmation() {
     let clock = Clock::new();
@@ -415,7 +423,7 @@ fn deep_rollback_past_compacted_history_halts() {
         other => panic!("expected a suffix request, got {other:?}"),
     };
     assert!(peer.suffix_after(after).is_none(), "the suffix is gone");
-    let newest = peer.changes_for_peer(after);
+    let newest = peer.changes_for_peer(&keeper.head());
     assert_eq!(
         newest.len(),
         64,
@@ -450,7 +458,7 @@ fn admin_signed_change_after_replacement_halts_the_old_keeper() {
     let op = Operation::SetDelegation(next.delegation(Role::Keeper, 2));
     let proof = prove_possession(&s.fx.deployment, &op, &next.secret).unwrap();
     let rotation = propose(&keeper.view(), op, &s.fx.admin, Some(proof)).unwrap();
-    keeper.order(&rotation.to_bytes()).unwrap();
+    keeper.order(&rotation.to_bytes(), &clock).unwrap();
     let mut peer = peer_of(&s.fx, &keeper);
     drop(keeper);
     for _ in 0..70 {
@@ -479,12 +487,12 @@ fn admin_signed_change_after_replacement_halts_the_old_keeper() {
     // A proposal on this keeper's own head is ordinary, not evidence.
     let own = plain_proposal(&s.fx, &keeper);
     assert!(!keeper.observe(&own).unwrap());
-    let after = match keeper.peer_head(a, peer.head(), &clock) {
-        Next::RequestSuffix { after } => after,
+    match keeper.peer_head(a, peer.head(), &clock) {
+        Next::RequestSuffix { .. } => {}
         other => panic!("expected a suffix request, got {other:?}"),
-    };
+    }
     let mut halted = false;
-    for change in peer.changes_for_peer(after) {
+    for change in peer.changes_for_peer(&keeper.head()) {
         halted |= keeper.observe(&change).unwrap();
     }
     assert!(halted);
@@ -508,7 +516,10 @@ fn admin_proposal_on_a_head_the_keeper_lacks_halts_it() {
 
     s.restore_snapshot();
     let mut keeper = s.open();
-    assert!(matches!(keeper.order(&newer), Err(KeeperError::Halted(_))));
+    assert!(matches!(
+        keeper.order(&newer, &clock),
+        Err(KeeperError::Halted(_))
+    ));
     assert!(matches!(keeper.continuity(), Continuity::Halted(_)));
 }
 
@@ -562,7 +573,7 @@ fn recover_keeps_offline_setup_removals() {
         None,
     )
     .unwrap();
-    keeper.order(&proposal.to_bytes()).unwrap();
+    keeper.order(&proposal.to_bytes(), &clock).unwrap();
     let ephemeral = claim(&s.fx, policy_id);
     let id = ephemeral.record.installation_id;
     keeper.claim_setup_use(&ephemeral, &secret, &clock).unwrap();
@@ -607,4 +618,206 @@ fn recover_keeps_offline_setup_removals() {
         keeper.claim_setup_use(&claim(&s.fx, policy_id), &secret, &clock),
         Err(KeeperError::ClockWentBack)
     ));
+}
+
+/// The changes a peer holds after `generation`, as `recover` takes them.
+fn missing_after(peer: &Verifier, generation: u64) -> Vec<Vec<u8>> {
+    peer.suffix_after(generation)
+        .unwrap()
+        .iter()
+        .map(|change| change.to_vec())
+        .collect()
+}
+
+/// REVIEW-K HIGH: an unordered admin proposal on a head the keeper lacks
+/// proves only that its parent exists. Halting on it must keep recovery to
+/// that parent (the real head) possible; before the fix the halt floor was
+/// the proposal's own generation, which no keeper ever committed, so every
+/// recovery was refused for good. An ordered change still proves its own
+/// generation and keeps the floor there.
+#[test]
+fn halt_on_an_admin_proposal_still_recovers_to_the_real_head() {
+    let clock = Clock::new();
+    let (s, mut keeper) = Setup::new();
+    let (a, _) = add_member(&s.fx, &mut keeper);
+    drop(keeper);
+    s.take_snapshot();
+
+    // The real history: one more member (the real head, gen + 1), then an
+    // admin proposal on it (gen + 2) that the keeper orders.
+    let mut keeper = s.open();
+    confirm(&mut keeper, &[a], &clock);
+    let restored_generation = keeper.head().generation;
+    add_member(&s.fx, &mut keeper);
+    let real_head = peer_of(&s.fx, &keeper);
+    let proposal = plain_proposal(&s.fx, &keeper);
+    let ordered = keeper.order(&proposal, &clock).unwrap();
+    let newest = peer_of(&s.fx, &keeper);
+    drop(keeper);
+    let recover_to = |keeper: &mut Keeper, peer: &Verifier| {
+        let recovery =
+            KeeperRecovery::sign(&s.fx.admin, keeper.delegation_id(), peer.head()).unwrap();
+        keeper.recover(&recovery, &missing_after(peer, restored_generation))
+    };
+
+    // Halt through `order`, then recover to gen + 1.
+    s.restore_snapshot();
+    let mut keeper = s.open();
+    assert!(matches!(
+        keeper.order(&proposal, &clock),
+        Err(KeeperError::Halted(_))
+    ));
+    assert_eq!(
+        recover_to(&mut keeper, &real_head).unwrap(),
+        real_head.head()
+    );
+    drop(keeper);
+
+    // Halt through `observe` of the same unordered proposal.
+    s.restore_snapshot();
+    let mut keeper = s.open();
+    assert!(keeper.observe(&proposal).unwrap());
+    assert_eq!(
+        recover_to(&mut keeper, &real_head).unwrap(),
+        real_head.head()
+    );
+    drop(keeper);
+
+    // The ordered change proves gen + 2 was signed: gen + 1 is refused.
+    s.restore_snapshot();
+    let mut keeper = s.open();
+    assert!(keeper.observe(&ordered.change).unwrap());
+    assert!(matches!(
+        recover_to(&mut keeper, &real_head),
+        Err(KeeperError::Refused(_))
+    ));
+    assert_eq!(recover_to(&mut keeper, &newest).unwrap(), newest.head());
+}
+
+/// REVIEW-K MEDIUM: an extra confirmer or a stale peer leaving does not
+/// restart the settle window while the quorum still holds. Before the fix
+/// any departure reset it, so ordinary churn could keep the keeper waiting.
+#[test]
+fn churn_among_extra_confirmers_keeps_the_settle_window() {
+    let clock = Clock::new();
+    let (s, mut keeper) = Setup::new();
+    let members: Vec<_> = (0..4).map(|_| add_member(&s.fx, &mut keeper).0).collect();
+    let behind = keeper.head();
+    let (stale, _) = add_member(&s.fx, &mut keeper);
+    drop(keeper);
+    let mut keeper = s.open();
+    let head = keeper.head();
+    for id in &members {
+        keeper.peer_head(*id, head, &clock);
+    }
+    keeper.peer_head(stale, behind, &clock);
+    clock.advance(PEER_SETTLE / 2);
+    keeper.peer_gone(members[3]);
+    keeper.peer_gone(members[2]);
+    keeper.peer_gone(stale);
+    clock.advance(PEER_SETTLE / 2);
+    keeper
+        .order(&plain_proposal(&s.fx, &keeper), &clock)
+        .unwrap();
+    assert_eq!(keeper.continuity(), &Continuity::Proven);
+}
+
+/// REVIEW-K MEDIUM: an up-to-date peer that reported a higher head and left
+/// before its changes were fetched still blocks confirmation. Before the
+/// fix its departure dropped the block, and two stale peers confirmed the
+/// rolled-back head after the settle window.
+#[test]
+fn a_departed_higher_peer_still_blocks_stale_confirmation() {
+    let clock = Clock::new();
+    let (s, mut keeper) = Setup::new();
+    let (stale_a, _) = add_member(&s.fx, &mut keeper);
+    let (stale_b, _) = add_member(&s.fx, &mut keeper);
+    let (up_to_date, _) = add_member(&s.fx, &mut keeper);
+    drop(keeper);
+    s.take_snapshot();
+    let mut keeper = s.open();
+    confirm(&mut keeper, &[stale_a, stale_b], &clock);
+    issue_policy(&s.fx, &mut keeper, 1);
+    let ahead = peer_of(&s.fx, &keeper);
+    drop(keeper);
+
+    s.restore_snapshot();
+    let mut keeper = s.open();
+    let rolled_back = keeper.head();
+    let write = plain_proposal(&s.fx, &keeper);
+    keeper.peer_head(stale_a, rolled_back, &clock);
+    keeper.peer_head(stale_b, rolled_back, &clock);
+    assert!(matches!(
+        keeper.peer_head(up_to_date, ahead.head(), &clock),
+        Next::RequestSuffix { .. }
+    ));
+    keeper.peer_gone(up_to_date);
+    keeper.peer_head(stale_a, rolled_back, &clock);
+    clock.advance(PEER_SETTLE * 2);
+    keeper.peer_head(stale_b, rolled_back, &clock);
+    assert_eq!(keeper.continuity(), &Continuity::AwaitingPeers);
+    assert!(matches!(
+        keeper.order(&write, &clock),
+        Err(KeeperError::AwaitingPeers)
+    ));
+    // Its own newer report clears the block once it reconnects in sync.
+    keeper.peer_head(up_to_date, rolled_back, &clock);
+    clock.advance(PEER_SETTLE);
+    keeper.peer_head(stale_a, rolled_back, &clock);
+    assert_eq!(keeper.continuity(), &Continuity::Proven);
+}
+
+/// REVIEW-K MEDIUM: a clone and the original each ordered a child of the
+/// same parent. The peer reports a head at the keeper's generation with
+/// another digest (`Conflict`); the changes it sends for the keeper's head
+/// must include its sibling so `observe` halts. Before the fix it sent
+/// nothing and the fork went unnoticed.
+#[test]
+fn same_generation_fork_reaches_observe_and_halts() {
+    let clock = Clock::new();
+    let (s, mut keeper) = Setup::new();
+    let (a, _) = add_member(&s.fx, &mut keeper);
+    drop(keeper);
+    s.take_snapshot();
+
+    let mut keeper = s.open();
+    confirm(&mut keeper, &[a], &clock);
+    add_member(&s.fx, &mut keeper);
+    let original = peer_of(&s.fx, &keeper);
+    drop(keeper);
+
+    // The clone resumes from the snapshot and orders its own child.
+    s.restore_snapshot();
+    let mut clone = s.open();
+    confirm(&mut clone, &[a], &clock);
+    add_member(&s.fx, &mut clone);
+    assert_eq!(clone.head().generation, original.head().generation);
+    assert_eq!(clone.peer_head(a, original.head(), &clock), Next::Conflict);
+    let mut halted = false;
+    for change in original.changes_for_peer(&clone.head()) {
+        halted |= clone.observe(&change).unwrap();
+    }
+    assert!(halted);
+    assert!(matches!(clone.continuity(), Continuity::Halted(_)));
+}
+
+/// REVIEW-K LOW: `order` checks the settle window against the injected
+/// clock, so a caller's monotonic time ends the wait like it does for
+/// setup claims. Before the fix it read the system clock, so the injected
+/// time had no effect.
+#[test]
+fn order_settles_on_the_injected_clock() {
+    let clock = Clock::new();
+    let (s, mut keeper) = Setup::new();
+    let (a, _) = add_member(&s.fx, &mut keeper);
+    drop(keeper);
+    let mut keeper = s.open();
+    keeper.peer_head(a, keeper.head(), &clock);
+    let proposal = plain_proposal(&s.fx, &keeper);
+    assert!(matches!(
+        keeper.order(&proposal, &clock),
+        Err(KeeperError::AwaitingPeers)
+    ));
+    clock.advance(PEER_SETTLE);
+    keeper.order(&proposal, &clock).unwrap();
 }
