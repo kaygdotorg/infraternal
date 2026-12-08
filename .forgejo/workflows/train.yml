@@ -15,7 +15,7 @@
 # by itself; dispatch it on `dev` then.
 #
 # One at a time: the concurrency group queues a second train behind the first
-# instead of running both. The pushes are compare-and-swap anyway (the `dev`
+# instead of running both (dry runs queue in a group of their own). The pushes are compare-and-swap anyway (the `dev`
 # lease and the new `green/<n>` tag), so two trains could never both win.
 #
 # Secrets: none. The train pushes `dev`, the green tag and the ready-tag
@@ -36,8 +36,12 @@ on:
         type: boolean
         default: false
 
+# Dry runs get their own group: they move nothing shared (only a private ref in
+# their own workspace), and a dispatched measurement must never sit in the live
+# train's queue or push a queued live train out of it. A dispatch input may
+# arrive as a boolean or as the string 'true', so both are checked.
 concurrency:
-  group: merge-train
+  group: ${{ (inputs.dry_run == true || inputs.dry_run == 'true') && 'merge-train-dry' || 'merge-train' }}
   cancel-in-progress: false
 
 jobs:
