@@ -1792,6 +1792,8 @@ async fn managed_host_removal_routes_cannot_start_a_writer_without_approval() {
             &f.auth,
             &people,
             Some(&service),
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            None,
             &f.session,
             request,
             str_field(&start, "ceremony"),
@@ -1893,6 +1895,8 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
                 &f.auth,
                 &people,
                 Some(&service),
+                #[cfg(all(feature = "ssh", feature = "remote"))]
+                None,
                 &f.session,
                 request,
                 str_field(&start, "ceremony"),
@@ -2706,6 +2710,8 @@ async fn approved_host_removal_ends_native_console_session_and_socket() {
             &f.auth,
             &people,
             Some(&service),
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            None,
             &f.session,
             request,
             str_field(&start, "ceremony"),

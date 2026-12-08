@@ -446,6 +446,8 @@ async fn cli_change_issues_a_bound_link_without_changing_the_window() {
             &f.auth,
             &removal,
             None,
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            None,
             &f.session,
             request,
             str_field(&start, "ceremony"),

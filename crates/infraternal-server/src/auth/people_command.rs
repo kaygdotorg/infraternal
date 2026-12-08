@@ -15,6 +15,11 @@ use zeroize::Zeroizing;
 mod managed_host;
 pub(crate) use managed_host::{ApprovedHostRemoval, HostRemoveActor, HostRemoveIntent};
 
+/// Moving a host to the system service from its terminal uses the same request store (#795).
+#[cfg(all(feature = "ssh", feature = "remote"))]
+#[path = "host_promote_approval.rs"]
+mod host_promote;
+
 /// Mesh membership removal uses the same one-time passkey and audit.
 #[cfg(feature = "mesh")]
 #[path = "mesh_member_approval.rs"]
@@ -52,6 +57,8 @@ impl ReceiptScope {
     fn for_action(action: &str) -> Option<Self> {
         match action {
             managed_host::HOST_REMOVE_ACTION => Some(Self::Hosts),
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            host_promote::HOST_PROMOTE_ACTION => Some(Self::Hosts),
             action if action == infraternal_plugin_api::ADMIN_WINDOW_UPDATE.id => {
                 Some(Self::AdminWindow)
             }
@@ -172,6 +179,11 @@ enum Command {
         #[serde(skip)]
         mesh: Arc<crate::plugins::MeshApprovalRuntime>,
     },
+    /// Move one host's infraternal agent to the system service, asked from its terminal (#795).
+    #[cfg(all(feature = "ssh", feature = "remote"))]
+    HostPromote {
+        intent: host_promote::HostPromoteIntent,
+    },
     /// Exact duration for the approved server-wide policy change.
     AdminWindow {
         minutes: i64,
@@ -188,6 +200,8 @@ impl Command {
             Self::Cancel { .. } => infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS[2].1.id,
             Self::Remove { .. } => infraternal_plugin_api::PEOPLE_APPROVAL_ACTIONS[3].1.id,
             Self::HostRemove { .. } => managed_host::HOST_REMOVE_ACTION,
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            Self::HostPromote { .. } => host_promote::HOST_PROMOTE_ACTION,
             #[cfg(feature = "mesh")]
             Self::MeshMemberRemove { .. } => infraternal_plugin_mesh::descriptor::DELETE_NODE.id,
         }
@@ -200,6 +214,8 @@ impl Command {
             Self::Invite { username, .. } => username.clone(),
             Self::Role { id, .. } | Self::Cancel { id, .. } | Self::Remove { id, .. } => id.clone(),
             Self::HostRemove { intent } => intent.host.to_string(),
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            Self::HostPromote { intent } => intent.host.to_string(),
             #[cfg(feature = "mesh")]
             Self::MeshMemberRemove { intent, .. } => intent.node.to_string(),
         }
@@ -227,6 +243,8 @@ impl Command {
                 "effect":"The person loses access. Their sessions close and their personal machines are removed."})
             }
             Self::HostRemove { intent } => intent.review(),
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            Self::HostPromote { intent } => intent.review(),
             #[cfg(feature = "mesh")]
             Self::MeshMemberRemove { intent, .. } => json!({
                 "kind": infraternal_plugin_mesh::descriptor::DELETE_NODE.id,
@@ -241,6 +259,8 @@ impl Command {
     fn requires_people_role(&self) -> bool {
         match self {
             Self::HostRemove { .. } => false,
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            Self::HostPromote { .. } => false,
             #[cfg(feature = "mesh")]
             Self::MeshMemberRemove { .. } => false,
             _ => true,
@@ -281,6 +301,8 @@ impl Command {
                     .await
             }
             Self::HostRemove { .. } => Err(Error::Denied),
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            Self::HostPromote { .. } => Err(Error::Denied),
             #[cfg(feature = "mesh")]
             Self::MeshMemberRemove { .. } => Err(Error::Denied),
         }
@@ -750,6 +772,9 @@ impl PeopleCommands {
         auth: &Auth,
         removal: &PeopleRemoval,
         host_removal: Option<&crate::remote_removal::Removal>,
+        #[cfg(all(feature = "ssh", feature = "remote"))] host_promotion: Option<
+            &crate::host_promotion_cli::CliPromotions,
+        >,
         token: &str,
         request: &str,
         ceremony: &str,
@@ -766,6 +791,19 @@ impl PeopleCommands {
                 .approve_host_remove(
                     auth,
                     host_removal.ok_or(Error::RemoteUnavailable)?,
+                    token,
+                    request,
+                    verified,
+                    now,
+                )
+                .await;
+        }
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        if review["action"]["kind"] == host_promote::HOST_PROMOTE_ACTION {
+            return self
+                .approve_host_promote(
+                    auth,
+                    host_promotion.ok_or(Error::RemoteUnavailable)?,
                     token,
                     request,
                     verified,

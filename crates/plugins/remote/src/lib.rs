@@ -92,6 +92,34 @@ pub const REMOVE: ActionDef = ActionDef {
     api_scope: Some("hosts:write"),
     fresh_passkey: true,
 };
+/// Move a host's infraternal agent from a user service to the system service, keeping the host
+/// (D274, D376, #795).
+///
+/// `infraternal agent move-to-system` asks for it with a scoped `hosts:write` key. Every request
+/// needs the owner's exact passkey approval through a link. The approval begins the existing root
+/// promotion; the terminal then seals the password to the attempt's one-use key. It is not a
+/// generic HTTP action: only the CLI route that hands over the seal key uses it.
+pub const PROMOTE: ActionDef = ActionDef {
+    id: "remote.host.promote",
+    summary: "Move a host's infraternal agent from a user service to the system service.",
+    instructions: &[
+        "Run infraternal agent move-to-system on the host, as the account whose user service should move.",
+        "Approve the exact move with your passkey through the link it shows.",
+        "Type the password for sudo, doas or su in the terminal; it is sealed to the host.",
+        "The host keeps its identity; the user service is retired once the system service runs.",
+    ],
+    input: SchemaRef(
+        r#"{"type":"object","properties":{"host_id":{"type":"string","format":"uuid"}},"required":["host_id"],"additionalProperties":false}"#,
+    ),
+    output: SchemaRef("remote.host.promoted"),
+    target: Target::Node,
+    effect: Effect::Write,
+    permission: Permission::One("remote.manage"),
+    dry_run: DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("hosts:write"),
+    fresh_passkey: true,
+};
 /// Forget an owner's revoked host with pending cleanup, keeping its audit record (D369, #591).
 /// A scoped `hosts:write` key needs a dry run. Forgetting does not need an exact tap.
 pub const FORGET: ActionDef = ActionDef {

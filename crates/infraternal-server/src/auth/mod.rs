@@ -138,6 +138,20 @@ impl PromotionApproval {
     pub(crate) const fn passkey(&self) -> &VerifiedPasskey {
         &self.passkey
     }
+
+    /// A test approval for `attempt` by `user`, for tests of what holds and spends one.
+    #[cfg(test)]
+    pub(crate) fn fixture(attempt: Uuid, user: &str) -> Self {
+        Self {
+            attempt,
+            passkey: VerifiedPasskey {
+                user: user.to_owned(),
+                credential: "fixture".to_owned(),
+                verified_at: 0,
+                expires: i64::MAX,
+            },
+        }
+    }
 }
 
 /// Fresh real passkey verification without a browser session or implied role.
