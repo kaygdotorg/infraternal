@@ -28,6 +28,9 @@ struct Plan {
     notes: Vec<String>,
     /// A macOS rename proves the service, enrollment and shared paths are already settled.
     retired: bool,
+    /// The server this installation joined, read from its own enrollment, so the review
+    /// names the right one even when user and system installs joined different servers.
+    server: Option<String>,
     /// The Linux join journal authorizes different files from SSH bootstrap.
     #[cfg(target_os = "linux")]
     linux_up: bool,
@@ -152,7 +155,14 @@ impl Plan {
             .map(|target| format!("  {target}"))
             .collect::<Vec<_>>();
         if !self.retired {
-            body.push("Ask the server to retire this host and end its remote sessions.".into());
+            // Name the server when the enrollment says which one (#794).
+            let server = self
+                .server
+                .as_deref()
+                .map_or_else(|| "the server".to_owned(), safe_text);
+            body.push(format!(
+                "Ask {server} to retire this host and end its remote sessions."
+            ));
         }
         body.extend(notes.iter().cloned());
         if sudo {
@@ -174,6 +184,17 @@ impl Plan {
         }
         Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
     }
+}
+
+/// The headline of a review that removed nothing: a review asks no question, so it says
+/// that nothing was removed and what uninstalling would remove (#794).
+fn review_message(system: bool) -> String {
+    let what = if system {
+        "the system installation"
+    } else {
+        "your installation"
+    };
+    format!("Nothing was removed. Uninstalling would remove {what}:")
 }
 
 /// Run a read-only review, or collect consent and remove the reviewed installation.
@@ -214,8 +235,11 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
     if matches.get_flag("dry_run") || (!yes && (json || !io::stdin().is_terminal())) {
         let system_flag = if plan.system { " --system" } else { "" };
         let keep_flag = if keep { " --keep-state" } else { "" };
+        let mut preview = preview;
+        preview.message = review_message(plan.system);
         return emit(
-            preview.with_next_step(format!("Run infraternal uninstall{system_flag}{keep_flag} --yes to remove this installation.")),
+            preview
+                .with_next_step(format!("Run infraternal uninstall{system_flag}{keep_flag} --yes to remove this installation.")),
             json,
             Exit::Ok,
         );
@@ -615,7 +639,17 @@ fn safe_text(text: &str) -> String {
 /// Discover the caller's native service first, or the system service when selected or alone.
 fn discover(system: bool, scripted: bool) -> io::Result<Plan> {
     let uid = nix::unistd::Uid::effective().as_raw();
-    choose_plan(uid, system, scripted, user_plan, system_plan)
+    let mut plan = choose_plan(uid, system, scripted, user_plan, system_plan)?;
+    // Read the server from this plan's own enrollment and scope, not from whichever
+    // install status finds first: on a machine with both, `--system` must name the
+    // system install's server (#794).
+    let scope = if plan.system {
+        infraternal_status::Scope::System
+    } else {
+        infraternal_status::Scope::User
+    };
+    plan.server = infraternal_status::enrolled_server(&plan.data, scope);
+    Ok(plan)
 }
 
 /// Keep a scripted retry on the same scope even when the user's install is gone.
@@ -679,6 +713,7 @@ fn system_plan(caller: u32) -> io::Result<Plan> {
         targets,
         notes,
         retired: false,
+        server: None,
         linux_up: true,
     })
 }
@@ -710,6 +745,7 @@ fn linux_plan(uid: u32, caller: u32) -> io::Result<Plan> {
         targets,
         notes,
         retired: false,
+        server: None,
         linux_up: false,
     })
 }
@@ -802,6 +838,7 @@ fn user_plan(uid: u32) -> io::Result<Plan> {
         targets,
         notes,
         retired,
+        server: None,
     })
 }
 
@@ -837,6 +874,7 @@ fn system_plan(_caller: u32) -> io::Result<Plan> {
             .chain(std::iter::once(retained_approvals()))
             .collect(),
         retired: review.retired,
+        server: None,
     })
 }
 
@@ -1068,6 +1106,7 @@ mod tests {
             targets: vec!["Service".into(), "Mesh interface".into()],
             notes: Vec::new(),
             retired: false,
+            server: None,
             #[cfg(target_os = "linux")]
             linux_up: false,
         };
@@ -1081,6 +1120,45 @@ mod tests {
         assert_eq!(
             plan.preview(false, false).data["remove"][2],
             "Delete enrollment and keys in /install/enroll\\u{1b}ment"
+        );
+    }
+
+    /// A review says nothing was removed and names the server this plan's own enrollment
+    /// joined; without one it says "the server" (#794).
+    #[test]
+    fn a_review_says_nothing_was_removed_and_names_its_server() {
+        assert_eq!(
+            review_message(false),
+            "Nothing was removed. Uninstalling would remove your installation:"
+        );
+        assert_eq!(
+            review_message(true),
+            "Nothing was removed. Uninstalling would remove the system installation:"
+        );
+        let mut plan = Plan {
+            sign_ins: SignIns::None,
+            system: false,
+            host: None,
+            base: "/install".into(),
+            anchor: None,
+            data: "/install/state".into(),
+            targets: vec!["Service".into()],
+            notes: Vec::new(),
+            retired: false,
+            server: Some("https://infra.example.org".into()),
+            #[cfg(target_os = "linux")]
+            linux_up: false,
+        };
+        let body = plan.preview(false, false).body.unwrap_or_default();
+        assert!(
+            body.contains("Ask https://infra.example.org to retire this host"),
+            "{body}"
+        );
+        plan.server = None;
+        let body = plan.preview(false, false).body.unwrap_or_default();
+        assert!(
+            body.contains("Ask the server to retire this host"),
+            "{body}"
         );
     }
 

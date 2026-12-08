@@ -1104,9 +1104,20 @@ fn status_result(
     let mut components: Vec<_> = node
         .components
         .iter()
-        .filter(|c| c.state != "Not available yet")
+        .filter(|c| status_row_shown(c))
         .map(|c| {
-            let mut component = json!({"name": c.name, "state": c.state, "state_detail": c.detail});
+            // JSON keeps the stable state word; only the people's table puts the version there.
+            let detail = match status_row_text(c) {
+                (version, channel) if c.name == "release" && c.state == "Ready" => {
+                    if channel.is_empty() {
+                        format!("version {version}")
+                    } else {
+                        format!("version {version}, {channel}")
+                    }
+                }
+                (_, detail) => detail,
+            };
+            let mut component = json!({"name": c.name, "state": c.state, "state_detail": detail});
             if c.publish_assigned {
                 component["publish_assigned"] = json!(true);
             }
@@ -1122,8 +1133,11 @@ fn status_result(
     let mut rows: Vec<Vec<String>> = node
         .components
         .iter()
-        .filter(|c| c.state != "Not available yet")
-        .map(|c| vec![c.name.clone(), c.state.clone(), c.detail.clone()])
+        .filter(|c| status_row_shown(c))
+        .map(|c| {
+            let (state, detail) = status_row_text(c);
+            vec![c.name.clone(), state, detail]
+        })
         .collect();
     #[cfg(all(feature = "remote", feature = "plugin-server"))]
     if let Some(status) = ca_status {
@@ -1177,6 +1191,30 @@ fn status_result(
     }
     let down = node.confirmed_down_count();
     (result, down)
+}
+
+/// Whether `status` lists this component row (#794).
+///
+/// Left out: components with no runtime yet; `host`, the machine facts the infraternal agent
+/// serves, whose row only repeated the `agent` row word for word; and `ssh` on a machine
+/// without a server, where "Server only" told a host nothing it could act on.
+fn status_row_shown(component: &infraternal_status::Component) -> bool {
+    !matches!(
+        (component.name.as_str(), component.state.as_str()),
+        (_, "Not available yet") | ("host", _) | ("ssh", "Server only")
+    )
+}
+
+/// The state and detail `status` shows for a row. The release row answers with the version
+/// and its channel instead of a bare "Ready" (#794).
+fn status_row_text(component: &infraternal_status::Component) -> (String, String) {
+    if component.name == "release" && component.state == "Ready" {
+        let version = infraternal_plugin_api::VERSION;
+        let channel = infraternal_plugin_api::release_version::channel(version)
+            .map_or_else(String::new, |channel| format!("{channel} channel"));
+        return (version.to_owned(), channel);
+    }
+    (component.state.clone(), component.detail.clone())
 }
 
 /// The CA line `infraternal status` prints: lock state, root generation and expiry warning, or why it is unknown.
@@ -1256,6 +1294,73 @@ fn ca_status_display(status: &infraternal_server::ca_status::CaStatus) -> (Strin
             root.generation
         ),
     )
+}
+
+/// Pins which component rows `infraternal status` shows and how (#794).
+#[cfg(test)]
+mod status_row_tests {
+    use super::{status_row_shown, status_row_text};
+    use infraternal_status::Component;
+
+    /// One component row for the fixtures below.
+    fn row(name: &str, state: &str, detail: &str) -> Component {
+        Component {
+            name: name.to_owned(),
+            state: state.to_owned(),
+            detail: detail.to_owned(),
+            publish_assigned: false,
+        }
+    }
+
+    /// The host facts row repeated the agent row, and "Server only" told a host nothing.
+    #[test]
+    fn duplicate_and_empty_rows_are_left_out() {
+        let detail = "user service, joined to https://infra.example.org";
+        assert!(status_row_shown(&row("agent", "Running", detail)));
+        assert!(!status_row_shown(&row("host", "Running", detail)));
+        assert!(!status_row_shown(&row("ssh", "Server only", "")));
+        assert!(status_row_shown(&row(
+            "ssh",
+            "Ready",
+            "adds hosts over SSH"
+        )));
+        assert!(!status_row_shown(&row("relay", "Not available yet", "")));
+    }
+
+    /// The release row shows the version where the state word was.
+    #[test]
+    fn the_release_row_shows_the_version() {
+        let (state, _) = status_row_text(&row("release", "Ready", "version x"));
+        assert_eq!(state, infraternal_plugin_api::VERSION);
+        let (state, detail) = status_row_text(&row("mesh", "Stopped", "interface is down"));
+        assert_eq!(
+            (state.as_str(), detail.as_str()),
+            ("Stopped", "interface is down")
+        );
+    }
+}
+
+/// Pins what `infraternal skill` says for a command that does not exist (#794).
+#[cfg(test)]
+mod skill_message_tests {
+    use super::skill_not_found_message;
+
+    /// Command words are named so a typo is easy to spot; a pasted token, a mixed-case
+    /// secret or a long path is never repeated.
+    #[test]
+    fn unknown_commands_are_named_only_when_they_look_like_commands() {
+        assert_eq!(
+            skill_not_found_message(&["hosts", "lsit"]),
+            "There is no command `infraternal hosts lsit`."
+        );
+        for pasted in [
+            &["q3Vt7x_9ZkLm2Pn8Rs4Tw6Yb1Cd5Ef0GhJiKlMnOpQr"][..],
+            &["hosts", "Hunter2"],
+            &["a", "b", "c", "d"],
+        ] {
+            assert_eq!(skill_not_found_message(pasted), "There is no such command.");
+        }
+    }
 }
 
 /// How `infraternal status` renders CA lock and expiry.
@@ -1402,6 +1507,7 @@ fn run_group(registry: &ActionRegistry, path: &[&str], json_output: bool) -> Opt
     ))
 }
 
+/// List the commands, print one command's skill, or write every skill to a folder.
 fn run_skill(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool) -> ExitCode {
     // Preserve hosted dotted action IDs alongside generated command paths.
     let command = matches
@@ -1464,10 +1570,15 @@ fn run_skill(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool)
     }
     let path = command.join(" ");
     let Some(registered) = registry.find(&command).filter(|r| r.action.is_public()) else {
-        return report_failure_as(
-            "skill",
-            "The requested command has no generated skill in this build.",
-            "The command path supplied to skill is not a public action.".to_owned(),
+        let message = skill_not_found_message(&command);
+        return emit(
+            CommandResult::new(
+                "skill",
+                CommandState::Failed,
+                message,
+                json!({"commands": [], "skill": "", "files": []}),
+            )
+            .with_next_step("infraternal skill"),
             json_output,
             Exit::NotFound,
         );
@@ -1500,6 +1611,16 @@ fn run_skill(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool)
         );
     }
     ExitCode::SUCCESS
+}
+
+/// What `skill` says for a command that does not exist. It names the command when every
+/// word looks like a command word, so a typo is easy to spot; anything else could be a
+/// pasted key or token and is not repeated (#794, D299).
+fn skill_not_found_message(command: &[&str]) -> String {
+    match cli::usage::command_words(command) {
+        Some(path) => format!("There is no command `infraternal {path}`."),
+        None => "There is no such command.".to_owned(),
+    }
 }
 
 // Component groups list enabled actions from the same registry as help.

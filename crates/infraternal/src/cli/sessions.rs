@@ -33,10 +33,15 @@ pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -
     if let Err(reply) = validate(verb, &input) {
         return output(&command, reply, json_output);
     }
-    let result = (|| {
-        let state = infraternal_agent::sessions::state_path(
-            matches.get_one::<String>("state").map(PathBuf::from),
-        )?;
+    // Find the infraternal agent the way every other local command does: through the
+    // installed unit, so a user install with its own state folder is found (#794).
+    let state = match crate::component_cli::agent_state(
+        matches.get_one::<String>("state").map(PathBuf::from),
+    ) {
+        Ok(state) => state,
+        Err(error) => return crate::component_cli::refuse(json_output, &command, true, &error),
+    };
+    let result: io::Result<Reply> = (|| {
         let bytes = serde_json::to_vec(&input)?;
         if bytes.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -54,17 +59,17 @@ pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -
         )?;
         reply.ok_or_else(|| io::ErrorKind::InvalidData.into())
     })();
-    let mut reply = result.unwrap_or_else(|error: io::Error| {
-        let code = match error.kind() {
-            io::ErrorKind::InvalidInput => 2,
-            io::ErrorKind::PermissionDenied => 3,
-            _ => 5,
-        };
-        Reply { code,
-            message: if code == 2 { "The session request is too large." } else { "The local infraternal agent could not accept this request." }.into(),
-            next: "Use a saved session on this account and machine; check that the infraternal agent is running, then list sessions before retrying.".into(),
-            data: json!({}) }
-    });
+    let mut reply = match result {
+        Ok(reply) => reply,
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Reply {
+            code: 2,
+            message: "The session request is too large.".into(),
+            next: "Send less text at a time.".into(),
+            data: json!({}),
+        },
+        // Not running, no socket, wrong account, no answer: the shared refusal names which.
+        Err(error) => return crate::component_cli::refuse(json_output, &command, true, &error),
+    };
     if let Some(hint) = typo_hint(
         verb,
         input["target"].as_str(),

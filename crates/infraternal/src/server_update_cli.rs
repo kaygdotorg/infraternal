@@ -212,8 +212,8 @@ impl Failure {
     fn from_call(error: &CallError) -> Self {
         match error {
             CallError::NotRunning => Self {
-                message: "No running server answered in that data directory.".into(),
-                next: "Start the server, pass --data with its data directory, or add --server to use your signed-in key.",
+                message: "No infraternal server is running here: this machine runs none, or its data is in another folder.".into(),
+                next: "Run this on the server machine, pass --data with the server's data folder, or add --server to use your signed-in key from here.",
                 exit: Exit::Unreachable,
             },
             CallError::NotAllowed => Self {

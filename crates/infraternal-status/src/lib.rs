@@ -543,15 +543,7 @@ fn assemble(roots: &Roots, ids: &[String], mut units: Vec<(Unit, Activity)>) -> 
 /// stays Unknown with a reason; neither spawn nor join is a panic path.
 #[must_use]
 pub fn probe_local(roots: &Roots, ids: &[String]) -> NodeStatus {
-    let local_units = discover(roots);
-    #[cfg(target_os = "macos")]
-    let local_units = {
-        let mut local_units = local_units;
-        local_units.extend(macos::local_units(roots));
-        local_units.sort_by_key(|unit| unit.scope == Scope::User);
-        local_units
-    };
-    let mut units: Vec<_> = local_units
+    let mut units: Vec<_> = installed_units(roots)
         .into_iter()
         .map(|mut unit| {
             unit.query_error = Some("service query worker unavailable");
@@ -600,6 +592,22 @@ pub fn probe_local(roots: &Roots, ids: &[String]) -> NodeStatus {
     assemble(roots, ids, units)
 }
 
+/// Every installed unit, systemd and (on macOS) launchd, system scope first.
+///
+/// `status` and [`joined_server`] both read this one list, so a launchd install is found
+/// by every caller, not only by `status` (#794).
+fn installed_units(roots: &Roots) -> Vec<Unit> {
+    let units = discover(roots);
+    #[cfg(target_os = "macos")]
+    let units = {
+        let mut units = units;
+        units.extend(macos::local_units(roots));
+        units.sort_by_key(|unit| unit.scope == Scope::User);
+        units
+    };
+    units
+}
+
 /// Query the manager that owns this service, without consulting the CLI binary's location.
 fn local_activity(unit: &Unit) -> Result<Activity, &'static str> {
     #[cfg(target_os = "macos")]
@@ -637,6 +645,31 @@ fn discover(roots: &Roots) -> Vec<Unit> {
         }
     }
     found
+}
+
+/// The HTTPS origin this machine's installed infraternal agent joined, if one can be read.
+///
+/// Commands use it to name the server in a message ("not signed in to https://…") instead
+/// of a placeholder. It reads the same private identity as `status`, so an account that
+/// cannot read the enrollment gets `None` rather than an error.
+#[must_use]
+pub fn joined_server(roots: &Roots) -> Option<String> {
+    installed_units(roots)
+        .into_iter()
+        .filter(|unit| unit.kind == Kind::Agent)
+        .find_map(|unit| enrolled_server(unit.data.as_deref()?, unit.scope))
+}
+
+/// The HTTPS origin recorded in the enrollment under `data`, an infraternal agent's data
+/// folder owned by `scope` (root for system, this account for user).
+///
+/// Use it when the caller already knows which install it means, as `uninstall --system`
+/// does; [`joined_server`] picks the first installed infraternal agent instead. Returns
+/// `None` when the enrollment is missing, unreadable by this account, or not owned by
+/// `scope`.
+#[must_use]
+pub fn enrolled_server(data: &Path, scope: Scope) -> Option<String> {
+    enrollment::server(data, scope).ok().flatten()
 }
 
 /// Return the data directory configured by an installed system server unit.
