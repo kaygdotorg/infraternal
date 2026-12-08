@@ -1677,7 +1677,6 @@ impl StreamAcceptor {
         if remaining_secs <= 0 {
             return Err(LeaseError::Expired);
         }
-        let lease_deadline = Duration::from_secs(u64::try_from(remaining_secs).unwrap_or(1));
         let bound_token = Token(payload.pair_token);
         let expected_target = payload.target_host_id;
 
@@ -1748,7 +1747,9 @@ impl StreamAcceptor {
         tokio::select! {
             _ = io => {}
             _ = closing.changed() => {}
-            () = tokio::time::sleep(lease_deadline) => {}
+            // The lease bounds admission only: an admitted stream lives until the browser closes
+            // it, its session is revoked, or the relay closes it. D416: a working connection does
+            // not stop because its grant aged; sign-out and revocation still end it here.
             _ = revoked.wait_for(|is_revoked| *is_revoked) => {}
         }
         Ok(())
