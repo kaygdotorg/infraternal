@@ -1,4 +1,5 @@
 /** Draws desktop window columns and compact pages using the same stable frame elements. */
+import { EASE_OUT } from "../../../../packages/ui/src/motion";
 import { createSplitHandle, type SplitHandle } from "../../../../packages/ui/src/split-handle";
 import { createFlip } from "../canvas/layout/flip";
 import { samePlace, type LayoutOperation, type ShellDestination, type ShellArrangement, type ShellDivider, type ShellLayout, type ShellPlace, type ShellTarget, type ShellWindow } from "./layout";
@@ -193,8 +194,13 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     drawn.handle.sync();
   }
 
+  /** Ends the flight of a window going back to its place, if one runs (see `glide`). */
+  let flight: (() => void) | undefined;
+
   /** Place frames without rebuilding their bodies when they become hidden or move to another stack. */
   function update(): void {
+    // A window still flying back is screen-fixed with a box of its own; it takes its place in the column again before anything is placed.
+    flight?.();
     const layout = host.layout.active();
     const place = host.layout.current().current;
     const placeChanged = !lastPlace || !samePlace(place, lastPlace);
@@ -292,6 +298,8 @@ export function mountShellStrip(host: StripHost): ShellStrip {
 
   /** Fades the content of the columns that the row's edges cut. The positions come from the layout, so nothing is measured. */
   function fadeSides(): void {
+    // A maximised window covers the app and is cut by nothing: a mask written while it stood at the row's edge must not stay on it (#691).
+    if (frame.covering) paintSideFade(covering, 0, 0);
     const scrolls = frame.overflow >= 1 && !frame.covering && !host.compact();
     const at = scrolls ? root.scrollLeft : 0;
     for (const box of frame.columns) {
@@ -478,11 +486,49 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     },
     dragTarget(event, target, label) { drag(event, undefined, target, label); },
     dragCard(event, drop) { drag(event, undefined, undefined, undefined, drop); },
+    /**
+     * Moves every window from its old place to its new one: one FLIP for every change a pointer makes, Maximise and Restore included
+     * (ease-out, 280 ms, interruptible: a new glide measures each window where it is now). Two things make Maximise and Restore read as one
+     * motion of one window (owner, 2026-12-06, #691; ported from j1752 151f223a5):
+     * - the corners move with it: a maximised window is square, so the radius is animated and no corner pops at either end;
+     * - a window going back keeps a screen-fixed box above the sidebar until it lands, because a window in its column is clipped by the
+     *   column, which chopped everything outside it on the first frames.
+     * Only `transform` and the radius move. Keys do not animate (the caller skips the glide) and reduced motion is instant.
+     */
     glide(change) {
       if (reduced.matches || host.compact()) { change(); return; }
-      const rects = flip.measure(track.querySelectorAll<HTMLElement>(".sh-column > .ui-window"));
+      const nodes = [...track.querySelectorAll<HTMLElement>(".sh-column > .ui-window")];
+      const rects = flip.measure(nodes);
+      // A flight still running ends here, where the window is: it is back in its column before the layout changes.
+      flight?.();
+      const radius = new Map(nodes.map((node) => [node, getComputedStyle(node).borderTopLeftRadius] as const));
+      const was = nodes.find((node) => node.hasAttribute("data-maximised"));
       change();
+      const back = was && !was.hasAttribute("data-maximised") && was.isConnected && !was.hidden ? was : undefined;
+      if (back) {
+        const box = back.getBoundingClientRect();
+        const rest = { left: back.style.left, top: back.style.top, width: back.style.width, height: back.style.height };
+        back.dataset.flying = "";
+        position(back, { x: box.left, y: box.top, width: box.width, height: box.height });
+        const end = (): void => {
+          if (flight !== end) return;
+          flight = undefined;
+          delete back.dataset.flying;
+          Object.assign(back.style, rest);
+        };
+        flight = end;
+      }
       flip.play(rects, true);
+      for (const node of nodes) {
+        const from = radius.get(node)!, to = node.isConnected ? getComputedStyle(node).borderTopLeftRadius : from;
+        if (from !== to) node.animate([{ borderRadius: from }, { borderRadius: to }], { duration: 280, easing: EASE_OUT });
+      }
+      if (back) {
+        const end = flight;
+        const moving = back.getAnimations();
+        if (moving.length) void Promise.allSettled(moving.map((animation) => animation.finished)).then(() => { if (flight === end) end?.(); });
+        else end?.();
+      }
     },
     dispose() {
       events.abort();
