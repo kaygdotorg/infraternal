@@ -744,31 +744,42 @@ rust_lane_cross() {
 # The scripts lane; see rust_lane_host.
 rust_lane_scripts() {
     local mode="$1"
+    # Nothing here is cached by a warm target: the time is serial Python and Bun work
+    # (release publication ~3 min, Mac signing ~2 min, extension ~2 min). So the lane
+    # runs three groups side by side, balanced by measured time (#798).
+    rust_run_groups "$mode" scripts_release scripts_checks scripts_web
+}
+
+# Scripts lane, group 1: Nix inputs, migrations, release and latency tooling.
+rust_lane_scripts_release() {
     rust_run_gate "artifact size gate" python3 scripts/verify.d/evidence-size.py
     rust_run_gate "release deployment checks" verify_release_deployment
     rust_run_gate "Nix Cargo vendoring" scripts/check-nix-vendor
     # Pinned inputs of the shipped Nix package; cached unless a pin moved (#476).
     rust_run_gate "Nix release inputs" scripts/check-nix-release-inputs
-    rust_run_gate "fmt" cargo fmt --all --check
     rust_run_gate "migration names" python3 scripts/verify.d/migration-names.py
     rust_run_gate "migration tooling tests" python3 scripts/test-migration-names.py
     rust_run_gate "migration fixture" python3 scripts/build-migration-fixture.py --check
-    rust_run_gate "VT native fmt" zig fmt --check crates/infraternal-shim/native/*.zig
-    # What must stay out of the iPhone dependency graph (#580).
-    rust_run_gate "iOS dependency guard" rust_check_ios_dependency_guard
     rust_run_gate "real-binary fixture paths" python3 scripts/test-agent-fixture.py
     rust_run_gate "latency report (D375)" python3 scripts/test-latency-report.py
     rust_run_gate "latency fixture (D375)" python3 scripts/test-verify-latency.py
     rust_run_gate "nightly latency run" python3 scripts/test-nightly-latency.py
-    # The head-to-head kit is versioned here, so its own tests gate every change (#260); ~5 s.
-    rust_run_gate "head-to-head kit tests" python3 -m unittest discover -s research/head-to-head/kit -p "test_*.py"
     rust_run_gate "Traefik component manifest" python3 -m unittest discover -s scripts/release -p traefik_component_test.py
     rust_run_gate "release component publication" python3 scripts/release/test.py
     rust_run_gate "release signer" bun test scripts/release/worker.test.ts
+}
+
+# Scripts lane, group 2: formatting, lints, policy ratchets and the kits' own tests.
+rust_lane_scripts_checks() {
+    local mode="$1"
+    rust_run_gate "fmt" cargo fmt --all --check
+    rust_run_gate "VT native fmt" zig fmt --check crates/infraternal-shim/native/*.zig
+    # What must stay out of the iPhone dependency graph (#580).
+    rust_run_gate "iOS dependency guard" rust_check_ios_dependency_guard
+    # The head-to-head kit is versioned here, so its own tests gate every change (#260).
+    rust_run_gate "head-to-head kit tests" python3 -m unittest discover -s research/head-to-head/kit -p "test_*.py"
     # The Mac signing script runs here against stand-ins for Apple's tools (D321, #580).
     rust_run_gate "staged Mac signing" python3 scripts/release/sign_staged_test.py
-    rust_run_gate "tracer unit suite" ts_verify_units
-    rust_run_gate "browser extension tests" extension_verify_units
     rust_run_gate "cargo-deny" cargo deny check
     rust_run_gate "gate architecture" python3 scripts/test-verify-architecture.py
     rust_run_gate "doc coverage ratchet" verify_doc_coverage
@@ -780,8 +791,35 @@ rust_lane_scripts() {
         # The nightly `up` join proof on compute01 (#580): its decisions and root-script invariants, no host.
         rust_run_gate "nightly up-approval run" python3 scripts/test-nightly-up-approval.py
     fi
+}
+
+# Scripts lane, group 3: the web rows. They stay in one group, in order, because the tracer
+# unit suite and the TypeScript gate both run `bun install` in apps/tracer.
+rust_lane_scripts_web() {
+    rust_run_gate "tracer unit suite" ts_verify_units
+    rust_run_gate "browser extension tests" extension_verify_units
     # Shared UI, protocol and tracer checks, the production web build and its Settings specs (ts.sh).
     rust_run_gate "TypeScript gate" ts_verify_fast
+}
+
+# Runs lane functions ("groups") side by side in the current target and adds their rows
+# to this shell's summary; each group's log follows once all have ended. For lanes whose
+# rows build little and wait on single-threaded tools. Usage: rust_run_groups <mode> <group>...
+rust_run_groups() {
+    local mode="$1" dir group pids=() pid
+    shift
+    dir="$(mktemp -d)" || return 1
+    for group in "$@"; do
+        rust_lane_start "$group" "$mode" "$dir" "${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}" "$group"
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do wait "$pid" || :; done
+    for group in "$@"; do
+        printf '\n==> %s group log\n' "$group"
+        cat -- "$dir/$group.log"
+        rust_lane_collect "$group" "$dir"
+    done
+    rm -rf -- "$dir"
 }
 
 # Runs one lane function, or several in order, in the background: output goes to
