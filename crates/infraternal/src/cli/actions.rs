@@ -2129,6 +2129,13 @@ mod default_build_tests {
         let registry = registry().expect("registry");
         assert!(registry.actions().all(|a| a.action.availability
             != infraternal_plugin_api::ActionAvailability::NotAvailableYet),);
+        // `secrets status` has no handler yet, so a default build neither lists nor
+        // accepts it (#794, D299 C5).
+        #[cfg(feature = "plugin-secrets")]
+        assert!(
+            registry.find(&["secrets", "status"]).is_none(),
+            "secrets status is a placeholder"
+        );
         #[cfg(machine_up)]
         assert!(
             registry.find(&["up"]).is_some(),
