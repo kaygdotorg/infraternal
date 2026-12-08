@@ -393,6 +393,7 @@ async fn queued_viewer_video_is_withdrawn_when_its_host_access_ends() {
                     canvas_height: 300.0,
                     backing_scale: 2.0,
                 },
+                passive_geometry: false,
             },
             Delivery::Reliable,
         )
@@ -516,6 +517,7 @@ async fn duplicate_native_opening_retires_only_that_viewer_and_keeps_its_sibling
                     canvas_height: 300.0,
                     backing_scale: 2.0,
                 },
+                passive_geometry: false,
             },
             Delivery::Reliable,
         )
