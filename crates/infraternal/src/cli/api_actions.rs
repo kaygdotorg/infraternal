@@ -206,6 +206,12 @@ pub fn run(
             } else {
                 None
             };
+            // The admin-window headline already states the window; printing `data` under it
+            // would only repeat `admin_window_minutes` as a raw row (#794).
+            let headline_only = matches!(
+                definition.id,
+                "security.admin-window.read" | "security.admin-window.update"
+            );
             let message = match definition.id {
                 "remote.host.list" => host_list_message(&data),
                 "people.list" => people_message(&data),
@@ -240,6 +246,8 @@ pub fn run(
             };
             let result = if let Some(body) = body {
                 result.with_body(body)
+            } else if headline_only {
+                result.with_exact_panel(String::new())
             } else {
                 result
             };
@@ -1057,17 +1065,9 @@ fn people_body(data: &Value, now: u64, options: RenderOptions) -> String {
                 } else {
                     "Member"
                 };
-                let left = invite["expires"].as_u64().unwrap_or(0).saturating_sub(now);
-                let expires = if left >= 86_400 {
-                    format!("{} d", left / 86_400)
-                } else if left >= 3_600 {
-                    format!("{} h", left / 3_600)
-                } else {
-                    format!("{} min", left / 60)
-                };
                 vec![
                     text(&invite["username"]),
-                    format!("invited, expires in {expires}"),
+                    invite_state(invite["expires"].as_u64().unwrap_or(0), now),
                     role.to_owned(),
                 ]
             }),
@@ -1083,6 +1083,23 @@ fn people_body(data: &Value, now: u64, options: RenderOptions) -> String {
         options.terminal,
         options.color,
     )
+}
+
+/// An open invite's state in words: when it expires, or that it already has. An invite
+/// whose time is up says "expired", never "expires in 0 min" (#794).
+fn invite_state(expires: u64, now: u64) -> String {
+    let left = expires.saturating_sub(now);
+    if left < 60 {
+        return "invite expired".to_owned();
+    }
+    let expires = if left >= 86_400 {
+        format!("{} d", left / 86_400)
+    } else if left >= 3_600 {
+        format!("{} h", left / 3_600)
+    } else {
+        format!("{} min", left / 60)
+    };
+    format!("invited, expires in {expires}")
 }
 
 /// The admin window as an answer: how long a browser keeps admin rights after a passkey.
@@ -1876,6 +1893,21 @@ mod tests {
         for hidden in ["acct-1", "acct-2", "inv-1"] {
             assert!(!text.contains(hidden), "{hidden}: {text}");
         }
+    }
+
+    /// An invite whose time is up reads "invite expired", never "expires in 0 min" (#794).
+    #[test]
+    fn an_expired_invite_says_so() {
+        assert_eq!(super::invite_state(10_000, 10_000), "invite expired");
+        assert_eq!(super::invite_state(9_000, 10_000), "invite expired");
+        assert_eq!(
+            super::invite_state(10_000 + 600, 10_000),
+            "invited, expires in 10 min"
+        );
+        assert_eq!(
+            super::invite_state(10_000 + 2 * 3_600, 10_000),
+            "invited, expires in 2 h"
+        );
     }
 
     /// The admin window answers in a sentence with its length.
