@@ -20,13 +20,14 @@ use std::time::{Duration, Instant};
 
 use common::{Fixture, machine, order};
 use infraternal_roster::keeper::{
-    Continuity, Keeper, KeeperError, KeeperRecovery, PEER_SETTLE, Receipt, SetupClaim, TrustedClock,
+    Continuity, Keeper, KeeperError, KeeperRecovery, PEER_BLOCK_GRACE, PEER_SETTLE, Receipt,
+    SetupClaim, TrustedClock,
 };
 use infraternal_roster::object::{RawSignature, claim_statement, contexts};
 use infraternal_roster::setup::{SetupSecret, commit};
 use infraternal_roster::{
-    InstallationId, Next, Operation, PinStore, PolicyId, RequestId, Role, RoleKey, SetupPolicy,
-    Verifier, propose, prove_possession,
+    Delta, InstallationId, Next, Operation, PinStore, PolicyId, RequestId, Role, RoleKey,
+    RosterError, SetupPolicy, Verifier, propose, prove_possession,
 };
 
 /// Wall and monotonic time the test sets by hand.
@@ -319,8 +320,8 @@ fn a_higher_member_head_blocks_confirmation() {
 
     // A non-member's report never counts as a confirmation.
     let stranger = InstallationId::random().unwrap();
-    keeper.peer_gone(c);
-    keeper.peer_gone(b);
+    keeper.peer_gone(c, &clock);
+    keeper.peer_gone(b, &clock);
     keeper.peer_head(stranger, head, &clock);
     clock.advance(PEER_SETTLE);
     keeper.peer_head(a, head, &clock);
@@ -712,9 +713,9 @@ fn churn_among_extra_confirmers_keeps_the_settle_window() {
     }
     keeper.peer_head(stale, behind, &clock);
     clock.advance(PEER_SETTLE / 2);
-    keeper.peer_gone(members[3]);
-    keeper.peer_gone(members[2]);
-    keeper.peer_gone(stale);
+    keeper.peer_gone(members[3], &clock);
+    keeper.peer_gone(members[2], &clock);
+    keeper.peer_gone(stale, &clock);
     clock.advance(PEER_SETTLE / 2);
     keeper
         .order(&plain_proposal(&s.fx, &keeper), &clock)
@@ -751,7 +752,7 @@ fn a_departed_higher_peer_still_blocks_stale_confirmation() {
         keeper.peer_head(up_to_date, ahead.head(), &clock),
         Next::RequestSuffix { .. }
     ));
-    keeper.peer_gone(up_to_date);
+    keeper.peer_gone(up_to_date, &clock);
     keeper.peer_head(stale_a, rolled_back, &clock);
     clock.advance(PEER_SETTLE * 2);
     keeper.peer_head(stale_b, rolled_back, &clock);
@@ -820,4 +821,153 @@ fn order_settles_on_the_injected_clock() {
     ));
     clock.advance(PEER_SETTLE);
     keeper.order(&proposal, &clock).unwrap();
+}
+
+/// `bytes` with a keeper signature that is junk. The change digest does not
+/// cover the keeper signature, so anyone relaying an admin proposal can do
+/// this without breaking the admin signature.
+fn with_forged_keeper_sig(bytes: &[u8]) -> Vec<u8> {
+    let mut delta = Delta::from_bytes(bytes).unwrap();
+    delta.keeper_sig = Some(common::junk_signature());
+    delta.to_bytes()
+}
+
+/// REVIEW-K re-review M1: a junk keeper signature on an unordered admin
+/// proposal does not raise the halt floor, whether the change names this
+/// keeper or a replacement keeper. Before the fix the replacement case was
+/// trusted unchecked (floor at the proposal's own generation, recovery to
+/// the real head refused for good), and no test caught a check that only
+/// asked whether a signature was present.
+#[test]
+fn forged_keeper_signature_does_not_raise_the_halt_floor() {
+    let clock = Clock::new();
+    let (s, mut keeper) = Setup::new();
+    let (a, _) = add_member(&s.fx, &mut keeper);
+    drop(keeper);
+    s.take_snapshot();
+
+    // Real history A: one more member (gen + 1); a proposal for this keeper
+    // on top of it (gen + 2) that nobody ordered.
+    let mut keeper = s.open();
+    confirm(&mut keeper, &[a], &clock);
+    let restored_generation = keeper.head().generation;
+    add_member(&s.fx, &mut keeper);
+    let own_head = peer_of(&s.fx, &keeper);
+    let own = with_forged_keeper_sig(&plain_proposal(&s.fx, &keeper));
+    drop(keeper);
+
+    // Real history B: this keeper is replaced (gen + 1); a proposal for the
+    // replacement keeper (gen + 2) that nobody ordered.
+    s.restore_snapshot();
+    let mut keeper = s.open();
+    confirm(&mut keeper, &[a], &clock);
+    let next = RoleKey::generate().unwrap();
+    let op = Operation::SetDelegation(next.delegation(Role::Keeper, 2));
+    let proof = prove_possession(&s.fx.deployment, &op, &next.secret).unwrap();
+    let rotation = propose(&keeper.view(), op, &s.fx.admin, Some(proof)).unwrap();
+    keeper.order(&rotation.to_bytes(), &clock).unwrap();
+    let replaced_head = peer_of(&s.fx, &keeper);
+    let other = with_forged_keeper_sig(&plain_proposal(&s.fx, &keeper));
+    assert_ne!(
+        Delta::from_bytes(&other).unwrap().keeper_id,
+        keeper.delegation_id()
+    );
+    drop(keeper);
+
+    for (forged, real_head) in [(&own, &own_head), (&other, &replaced_head)] {
+        s.restore_snapshot();
+        let mut keeper = s.open();
+        assert!(keeper.observe(forged).unwrap());
+        let recovery =
+            KeeperRecovery::sign(&s.fx.admin, keeper.delegation_id(), real_head.head()).unwrap();
+        let recovered = keeper
+            .recover(&recovery, &missing_after(real_head, restored_generation))
+            .unwrap();
+        assert_eq!(recovered, real_head.head());
+    }
+}
+
+/// REVIEW-K re-review: a member that reports a higher head and leaves
+/// without sending changes blocks confirmation only for
+/// [`PEER_BLOCK_GRACE`]. Before the fix its report stayed for good and the
+/// keeper waited until an admin recovered it or the process restarted.
+#[test]
+fn a_hit_and_run_blocker_expires_after_the_grace() {
+    let clock = Clock::new();
+    let (s, mut keeper) = Setup::new();
+    let (a, _) = add_member(&s.fx, &mut keeper);
+    let (b, _) = add_member(&s.fx, &mut keeper);
+    let (liar, _) = add_member(&s.fx, &mut keeper);
+    drop(keeper);
+    let mut keeper = s.open();
+    let head = keeper.head();
+    let mut fake = head;
+    fake.generation += 1;
+    keeper.peer_head(a, head, &clock);
+    keeper.peer_head(b, head, &clock);
+    keeper.peer_head(liar, fake, &clock);
+    keeper.peer_gone(liar, &clock);
+
+    // Inside the grace it still blocks, so a dropped fetch is not a pass.
+    clock.advance(PEER_SETTLE);
+    keeper.peer_head(a, head, &clock);
+    let write = plain_proposal(&s.fx, &keeper);
+    assert!(matches!(
+        keeper.order(&write, &clock),
+        Err(KeeperError::AwaitingPeers)
+    ));
+
+    // After it, the honest members confirm and writes resume.
+    clock.advance(PEER_BLOCK_GRACE);
+    keeper.peer_head(a, head, &clock);
+    clock.advance(PEER_SETTLE);
+    keeper.order(&write, &clock).unwrap();
+    assert_eq!(keeper.continuity(), &Continuity::Proven);
+}
+
+/// REVIEW-K re-review LOW and M3: two branches that split two generations
+/// back reach the same generation. A peer answering a `Conflict` sends its
+/// whole retained history, so the change right after the fork point
+/// reaches the other side and proves the fork. Before the fix only the tip
+/// was sent and the other side saw a wrong-parent refusal, not a fork. A
+/// peer in sync gets nothing.
+#[test]
+fn multi_step_fork_is_proven_from_the_conflict_answer() {
+    let clock = Clock::new();
+    let (s, mut keeper) = Setup::new();
+    let (a, _) = add_member(&s.fx, &mut keeper);
+    drop(keeper);
+    s.take_snapshot();
+
+    let mut keeper = s.open();
+    confirm(&mut keeper, &[a], &clock);
+    add_member(&s.fx, &mut keeper);
+    add_member(&s.fx, &mut keeper);
+    let original = peer_of(&s.fx, &keeper);
+    drop(keeper);
+
+    s.restore_snapshot();
+    let mut clone = s.open();
+    confirm(&mut clone, &[a], &clock);
+    add_member(&s.fx, &mut clone);
+    add_member(&s.fx, &mut clone);
+    let mut forked = peer_of(&s.fx, &clone);
+    assert_eq!(
+        infraternal_roster::compare(&forked.head(), &original.head()),
+        Next::Conflict
+    );
+    assert_eq!(original.changes_for_peer(&original.head()).len(), 0);
+
+    let mut halted = false;
+    for change in original.changes_for_peer(&forked.head()) {
+        match forked.offer(&change) {
+            Ok(_) => {}
+            Err(RosterError::Halted) => {
+                halted = true;
+                break;
+            }
+            Err(other) => panic!("expected fork evidence, got {other:?}"),
+        }
+    }
+    assert!(halted, "the change after the fork point proves the fork");
 }

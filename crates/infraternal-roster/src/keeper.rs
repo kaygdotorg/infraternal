@@ -53,7 +53,9 @@
 //!   the retryable [`KeeperError::AwaitingPeers`] until [`PEER_QUORUM`]
 //!   members (or every member, when there are fewer) report exactly its head
 //!   through [`Keeper::peer_head`], no member reports a higher or conflicting
-//!   head, and both have held for [`PEER_SETTLE`]. A higher head makes the
+//!   head, and both have held for [`PEER_SETTLE`]. A blocking report outlives
+//!   its peer's link by [`PEER_BLOCK_GRACE`] only, so a member that claims a
+//!   higher head and leaves delays the keeper but cannot stop it. A higher head makes the
 //!   caller fetch that peer's changes and pass them to [`Keeper::observe`],
 //!   which halts on proof. With no peer reachable, an admin's
 //!   [`Keeper::recover`] for the keeper's own head ends the wait.
@@ -326,6 +328,16 @@ pub const PEER_QUORUM: usize = 2;
 /// conflicting head, before the keeper writes again after a restart.
 pub const PEER_SETTLE: Duration = Duration::from_secs(5);
 
+/// How long a member that reported a higher or conflicting head keeps
+/// blocking confirmation after its last link closed.
+///
+/// Long enough for an up-to-date peer that dropped mid-fetch to reconnect
+/// (every reconnect reports its head again) or for other up-to-date peers to
+/// report; short enough that one member that claims a higher head and
+/// leaves cannot keep the keeper waiting for good (#763 REVIEW-K re-review).
+/// A bare head claim is unsigned, so it buys a delay, never a halt.
+pub const PEER_BLOCK_GRACE: Duration = Duration::from_secs(30);
+
 /// The roster keeper for one deployment.
 pub struct Keeper {
     /// The keeper directory (database, key, continuity record).
@@ -355,6 +367,9 @@ pub struct Keeper {
     /// The last head each live peer reported while the keeper waits after a
     /// restart. Only members of the keeper's roster count.
     peers: HashMap<InstallationId, HeadTuple>,
+    /// When each blocking member in `peers` closed its last link. Its report
+    /// expires [`PEER_BLOCK_GRACE`] later.
+    departed: HashMap<InstallationId, Instant>,
     /// When the current unbroken quorum of confirmations began.
     confirmed_since: Option<Instant>,
 }
@@ -410,6 +425,7 @@ impl Keeper {
             _lock: lock,
             offline: HashMap::new(),
             peers: HashMap::new(),
+            departed: HashMap::new(),
             confirmed_since: None,
         };
         keeper.write_continuity()?;
@@ -467,6 +483,7 @@ impl Keeper {
             _lock: lock,
             offline: HashMap::new(),
             peers: HashMap::new(),
+            departed: HashMap::new(),
             confirmed_since: None,
         };
         keeper.continuity = keeper.check_continuity()?;
@@ -521,6 +538,7 @@ impl Keeper {
             && self.view().machine(&peer).is_some()
         {
             self.peers.insert(peer, head);
+            self.departed.remove(&peer);
             self.settle(clock.monotonic_now());
         }
         next
@@ -528,26 +546,46 @@ impl Keeper {
 
     /// Forget a peer's report when its last verified link closes.
     ///
-    /// A report of a higher or conflicting head stays: that peer showed the
-    /// keeper may be behind, and leaving before the caller fetched its
-    /// changes must not let stale peers confirm a rolled-back head. Only
-    /// [`Keeper::recover`] or a newer report from the same peer clears it
-    /// (and [`Keeper::observe`] halts on the fetched proof). The settle
-    /// window restarts only when the remaining reports no longer make a
-    /// quorum, so ordinary churn among extra confirmers does not delay the
-    /// keeper (#763 REVIEW-K).
-    pub fn peer_gone(&mut self, peer: InstallationId) {
+    /// A report of a higher or conflicting head stays for
+    /// [`PEER_BLOCK_GRACE`]: that peer showed the keeper may be behind, and
+    /// leaving before the caller fetched its changes must not let stale
+    /// peers confirm a rolled-back head at once. A newer report from the
+    /// same peer or [`Keeper::recover`] clears it sooner, and
+    /// [`Keeper::observe`] halts on fetched proof. After the grace the
+    /// unproven claim expires, so a member that claims a higher head and
+    /// leaves cannot keep the keeper waiting for good. The settle window
+    /// restarts only when the remaining reports no longer make a quorum, so
+    /// ordinary churn among extra confirmers does not delay the keeper
+    /// (#763 REVIEW-K).
+    pub fn peer_gone(&mut self, peer: InstallationId, clock: &dyn TrustedClock) {
+        let now = clock.monotonic_now();
         let head = self.head();
-        if self
-            .peers
-            .get(&peer)
-            .is_some_and(|reported| !blocks(reported, &head))
-        {
-            self.peers.remove(&peer);
+        match self.peers.get(&peer) {
+            Some(reported) if blocks(reported, &head) => {
+                self.departed.entry(peer).or_insert(now);
+            }
+            Some(_) => {
+                self.peers.remove(&peer);
+            }
+            None => {}
         }
+        self.expire_departed(now);
         if !self.quorum_holds() {
             self.confirmed_since = None;
         }
+    }
+
+    /// Drop the reports of blocking members that left more than
+    /// [`PEER_BLOCK_GRACE`] before `now`.
+    fn expire_departed(&mut self, now: Instant) {
+        let peers = &mut self.peers;
+        self.departed.retain(|id, gone| {
+            let keep = now.saturating_duration_since(*gone) < PEER_BLOCK_GRACE;
+            if !keep {
+                peers.remove(id);
+            }
+            keep
+        });
     }
 
     /// True when enough member reports confirm the head and none is ahead or
@@ -576,6 +614,7 @@ impl Keeper {
         if self.continuity != Continuity::AwaitingPeers {
             return;
         }
+        self.expire_departed(now);
         if !self.quorum_holds() {
             self.confirmed_since = None;
             return;
@@ -584,6 +623,7 @@ impl Keeper {
         if now.saturating_duration_since(since) >= PEER_SETTLE {
             self.continuity = Continuity::Proven;
             self.peers.clear();
+            self.departed.clear();
             self.confirmed_since = None;
         }
     }
@@ -1144,21 +1184,21 @@ impl Keeper {
     /// The highest generation an admin-signed change built on another head
     /// proves was committed somewhere.
     ///
-    /// An ordered change (keeper signature present) proves its own
-    /// generation. An unordered proposal proves only its parent, one lower:
-    /// no keeper committed it, and a recovery floor at its generation would
-    /// refuse the real head forever (#763 REVIEW-K). A keeper signature that
-    /// names this keeper must verify under its key to count. A signature by
-    /// another (replacement) keeper cannot be checked here, because its key
-    /// is not in this keeper's roster; it is trusted to name an ordered
-    /// change, since the admin signature already shows the admin saw that
-    /// branch.
+    /// The admin signature proves only that the admin saw the change's
+    /// parent, one generation lower. The keeper signature is not covered by
+    /// the change digest, so anyone can attach one: it counts only when it
+    /// names this keeper and verifies under this keeper's key. A change
+    /// ordered by another (replacement) keeper cannot be checked here,
+    /// because that key is not in this keeper's roster, so it floors at its
+    /// parent too. That still halts this keeper, and at that parent it is
+    /// already replaced. A floor above any committed generation would refuse
+    /// recovery to the real head for good (#763 REVIEW-K, re-review).
     fn proven_generation(&self, delta: &Delta, digest: &Digest) -> u64 {
-        let ordered = delta.keeper_sig.as_ref().is_some_and(|sig| {
-            delta.keeper_id != self.key.delegation_id
-                || verify_with(&self.public, contexts::ORDER, &digest.0, sig, "keeper").is_ok()
-        });
-        if ordered {
+        let ordered_here = delta.keeper_id == self.key.delegation_id
+            && delta.keeper_sig.as_ref().is_some_and(|sig| {
+                verify_with(&self.public, contexts::ORDER, &digest.0, sig, "keeper").is_ok()
+            });
+        if ordered_here {
             delta.header.generation
         } else {
             delta.header.generation.saturating_sub(1)
@@ -1300,6 +1340,7 @@ impl Keeper {
         self.write_continuity()?;
         self.continuity = Continuity::Proven;
         self.peers.clear();
+        self.departed.clear();
         self.confirmed_since = None;
         Ok(head)
     }

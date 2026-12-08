@@ -272,20 +272,21 @@ impl Verifier {
     /// rollback.
     ///
     /// A peer at this generation with another digest (a suspected fork,
-    /// [`crate::Next::Conflict`]) gets the change at that generation too, so
-    /// it sees the sibling of its own head. Answering from the generation
-    /// alone would send nothing and a same-generation fork would never
-    /// reach the keeper's `observe` (#763 REVIEW-K).
+    /// [`crate::Next::Conflict`]) gets every retained change, oldest first.
+    /// The branches may have split several generations back; only the
+    /// change right after the fork point shares a parent with the peer's own
+    /// history and proves the fork, so sending just the tip would answer
+    /// with a wrong-parent refusal instead (#763 REVIEW-K re-review). The
+    /// history is bounded ([`limits::RETAINED_DELTAS`]), like the deep
+    /// rollback answer. A peer in sync gets nothing.
     #[must_use]
     pub fn changes_for_peer(&self, peer: &HeadTuple) -> Vec<Arc<[u8]>> {
         let forked = peer.generation == self.state.generation && peer.digest != self.state.head;
-        let after = if forked {
-            peer.generation.saturating_sub(1)
-        } else {
-            peer.generation
-        };
-        self.suffix_after(after)
-            .unwrap_or_else(|| self.history.iter().map(|r| Arc::clone(&r.bytes)).collect())
+        let all = || self.history.iter().map(|r| Arc::clone(&r.bytes)).collect();
+        if forked {
+            return all();
+        }
+        self.suffix_after(peer.generation).unwrap_or_else(all)
     }
 
     /// Restore retained changes saved with a checkpoint by
