@@ -557,3 +557,63 @@ fn relay_wake_has_a_fixed_body() {
         })
     ));
 }
+
+/// A browser peer datagram carries a little-endian link and 1 to 1,500 opaque bytes, and
+/// nothing outside that range decodes or encodes (#580).
+#[test]
+fn browser_peer_datagram_is_bounded_and_round_trips() {
+    let payload = [0xab_u8; crate::MAX_BROWSER_PEER_DATAGRAM];
+    let frame = Frame::BrowserPeer {
+        link: 0x0102_0304,
+        bytes: &payload,
+    };
+    let mut encoded = Vec::new();
+    encode_muxed_frame_into(0, &frame, &mut encoded).unwrap();
+    let decoded = decode_muxed_frame(&encoded).unwrap();
+    assert_eq!(decoded.frame, frame);
+    // stream 0, varint length 1505 (2 bytes), type, then the little-endian link.
+    assert_eq!(&encoded[3..8], &[0x35, 4, 3, 2, 1]);
+
+    let too_big = [0_u8; crate::MAX_BROWSER_PEER_DATAGRAM + 1];
+    assert!(
+        encode_muxed_frame_into(
+            0,
+            &Frame::BrowserPeer {
+                link: 1,
+                bytes: &too_big,
+            },
+            &mut Vec::new()
+        )
+        .is_err()
+    );
+    assert!(
+        encode_muxed_frame_into(0, &Frame::BrowserPeer { link: 1, bytes: &[] }, &mut Vec::new())
+            .is_err()
+    );
+    // A body with only the link, or a hand-built oversize body, is refused on decode.
+    for body_len in [4_usize, 4 + crate::MAX_BROWSER_PEER_DATAGRAM + 1] {
+        let mut raw = vec![0_u8];
+        let len = u32::try_from(body_len + 1).unwrap();
+        let mut varint = Vec::new();
+        let mut value = len;
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                varint.push(byte);
+                break;
+            }
+            varint.push(byte | 0x80);
+        }
+        raw.extend_from_slice(&varint);
+        raw.push(0x35);
+        raw.extend(std::iter::repeat_n(7_u8, body_len));
+        assert!(matches!(
+            decode_muxed_frame(&raw),
+            Err(DecodeError::InvalidBody {
+                frame_type: 0x35,
+                ..
+            })
+        ));
+    }
+}

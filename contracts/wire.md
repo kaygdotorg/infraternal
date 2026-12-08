@@ -138,6 +138,7 @@ leg B only, contracts/bootstrap.md §4).
 | 0x32 | `Subscribe` | u32 sub_id, JSON filter | events (contracts/plugin.md §5) |
 | 0x33 | `Event` | u32 sub_id, JSON event | |
 | 0x34 | `MeshRelayWake` | 16-byte opaque pair selector, 16-byte relay session token | authenticated leg B, stream 0, both directions (#705, D313) |
+| 0x35 | `BrowserPeer` | u32 link, 1–1,500 opaque bytes | authenticated leg B, stream 0, both directions (#580) |
 
 The browser terminal server accepts `Resize` with 1–500 columns, 1–300 rows,
 and 0–16,384 pixels per axis. The viewer fits its grid within these bounds
@@ -169,6 +170,15 @@ no addresses or mesh traffic and produces no protocol reply.
 
 Update the coordinator and all mesh nodes in the same rollout. Older versions
 cannot read this control frame.
+
+`BrowserPeer` carries one browser mesh peer datagram between the coordinator
+and the node the browser asked for. `link` is the number the node returned from
+the `browser_peer.open` call that accepted the peer. The bytes are a
+post-quantum handshake fragment or WireGuard ciphertext; the coordinator copies
+them between the browser relay link and the node and can read neither. A node
+drops datagrams for a link it does not hold, and the coordinator drops
+datagrams for a link that no browser holds. Leg B is ordered and reliable, so
+this route loses nothing between the browser's WebSocket and the node.
 
 `Close` on stream 0 closes the connection. On a nonzero mux stream it retires
 only that logical stream; code 1000 is a normal detach. This lets a socketpair
