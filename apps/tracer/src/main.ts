@@ -240,6 +240,8 @@ async function start(): Promise<void> {
   // A handoff from the server's old address (D478): the code leaves the address bar before any request, then is spent
   // once. Whatever happens, the normal start-up follows: a moved sign-in opens the app, anything else signs in.
   if (location.hash.startsWith("#move-handoff=")) {
+    // index.html skips its early reads on a handoff link; drop any anyway, since they predate the handoff's cookie.
+    delete window.__earlyAuth;
     const { takeHandoffCode, receiveHandoff } = await onDemand(() => import("./move-flow.on-demand"));
     const code = takeHandoffCode();
     if (code) await receiveHandoff(code);
