@@ -66,6 +66,9 @@ fn cpu_us() -> u64 {
 }
 
 /// Resident set size of this process in KiB.
+///
+/// `/proc/self/statm` counts pages, so the page size comes from the kernel: hosts with 16 KiB or
+/// 64 KiB pages would be under-reported with a fixed 4 KiB.
 fn rss_kb() -> u64 {
     let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
     let pages: u64 = statm
@@ -73,7 +76,9 @@ fn rss_kb() -> u64 {
         .nth(1)
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    pages * 4
+    // SAFETY: sysconf only reads a system constant.
+    let page_bytes = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+    pages * page_bytes / 1024
 }
 
 /// Counters the node keeps between a `Z` and an `R` message.

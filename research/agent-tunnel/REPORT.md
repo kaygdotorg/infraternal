@@ -94,23 +94,36 @@ below).
 The in-process endpoint applies the same rules as the TUN node. They are listed here because a
 rootless host has no other guard (no kernel filter):
 
-1. **Peer keys only from the roster.** A peer is installed only when its WireGuard key equals the
-   `wireguard_key` of a machine record in the latest verified roster
-   (`crates/infraternal-roster/src/record.rs:169`). A coordinator snapshot that names another key
-   is refused. The roster is persisted with `PinStore` before use, in the agent's 0700 folder.
-2. **Post-quantum preshared key bound to identities.** The ML-KEM-1024 exchange (`pq.rs`) runs
+Items 1–3 below are reconciled after review (REVIEW-U on #801). The admission rules for
+browser-tab keys are a **proposal for the U5/U12 slices, not a decision**.
+
+1. **Enrolled peers only from the roster.** An enrolled machine or device is installed as a peer
+   only when its WireGuard key equals the `wireguard_key` of its record in the latest verified
+   D449 roster (`crates/infraternal-roster/src/record.rs:169`). A coordinator snapshot that names
+   another key is refused. The roster is persisted with `PinStore` before use, in the agent's
+   0700 folder.
+2. **Browser-tab keys only from a device-signed statement.** A browser tab's per-tab WireGuard key
+   is ephemeral and is never in the roster, so rule 1 cannot admit it. It is admitted **only**
+   when the person's enrolled device key (D437), verified against the roster, signs a statement
+   that binds `(browser_wg_pubkey, target_host_id, session or scope, expiry)`. The coordinator's
+   lease carries that statement but never authorises a key by itself: a lease whose `browser_wg`
+   differs from the signed one is refused. Today `crates/infraternal-browser-peer/src/pq.rs`
+   proves only the node to the browser, not the browser to the node, so without this binding a
+   hostile server could put its own key in the lease, forward the person's signature, end the
+   tunnel itself and read the terminal.
+3. **Post-quantum preshared key bound to identities.** The ML-KEM-1024 exchange (`pq.rs`) runs
    before the first handshake. The agent proves its roster `identity_key` (`NodeProver`). The
-   client side is either a browser with a per-tab key, admitted by its lease and the person's open
-   signature below, or a device or host with its own roster identity, which the agent verifies the
-   same way. No PSK means no tunnel, as on the browser today.
-3. **Every open is signed by the person's device** (Q3, D437, U12). The agent checks the
-   signature against the device key in the roster and the admin-signed rule set (Q4, U13). The
-   permit publisher alone cannot admit anyone.
-4. **The record's install mode.** A rootless record is `InstallMode::User` with `execution_uid`.
+   client side is checked by rule 1 (device or host with its own roster identity) or rule 2
+   (browser tab). No PSK means no tunnel, as on the browser today.
+4. **Every open is signed by the person's device** (Q3, D437, U12). The agent checks the
+   signature against the device key in the roster and the admin-signed rule set (Q4, U13). For a
+   browser tab, this is the same signature as rule 2, so the open and the tab key cannot be
+   separated. The permit publisher alone cannot admit anyone.
+5. **The record's install mode.** A rootless record is `InstallMode::User` with `execution_uid`.
    The agent opens shells only as that account. It already refuses other logins
    (`crates/infraternal-agent/src/daemon.rs:515-640`). Clients read the mode to show which services
    exist on that host.
-5. **Revocation.** A roster generation that removes the device, the person or the machine drops
+6. **Revocation.** A roster generation that removes the device, the person or the machine drops
    the peer, its PSK and its live attachments at once (`BrowserSessionAuthority` `revoked` watch).
    Queued revocations apply before any input after a reconnect (as `browser_session.rs` already
    requires).
@@ -206,8 +219,8 @@ attached to #801 (`perf02-run1.txt`, `perf02-run2.txt`).
 | T1 | **Packet endpoint in the mesh node.** One seam between the GotaTun device and its packet I/O: TUN, in-process, or both. A root host delivers the agent's own service port in-process; everything else goes to the TUN as today. | none | mesh tests green; this bench's tun vs device rows rerun on the product code (perf VM) |
 | T2 ⚑ | **Reliable stream inside the tunnel** (question A), shared by the browser peer, extension, native clients and every host. Also closes U6's loss gap. | question A | loss and reorder injection (netem) on a relay and a direct path: no frame lost; keystroke p99 under 1 % loss |
 | T3 | **Mesh node with no TUN.** Linux rootless and macOS without the helper start the device with only the in-process endpoint. Key and identity in the user's 0700 folder at 0600. No routes, subnets, exit or DNS. Relay plus unprivileged direct UDP. | T1 | real rootless install on a build host joins the test server's mesh; restart keeps the key; a file-mode test |
-| T4 | **Terminal service on the endpoint.** Join `BrowserSessionAuthority` (J1527) and the person-signed open (U12); `writer_id` / `acked_cursor` resume. | T2, T3, U12 | real CLI and browser against a rootless host: open, type, resize, reattach, revoke |
-| T5 | **Roster gate in the endpoint** (U5 applied to it): peers and PSK only from the roster, revocation drops at once. | T3, U5 | break-it: a coordinator snapshot with a foreign key is refused on a rootless host |
+| T4 | **Terminal service on the endpoint.** Join `BrowserSessionAuthority` (J1527) and the person-signed open (U12); `writer_id` / `acked_cursor` resume. | T2, T3, U12 | real CLI and browser against a rootless host: open, type, resize, reattach, revoke; break-it: a hostile coordinator swaps `browser_wg` in the lease and replays a valid open signature, and the infraternal agent refuses the tunnel |
+| T5 | **Roster gate in the endpoint** (U5 applied to it): peers and PSK only from the roster, revocation drops at once. | T3, U5 | break-it: a coordinator snapshot with a foreign key is refused on a rootless host; a lease whose `browser_wg` is not the one the device signed is refused |
 | T6 | **The server's own host** (D436): a separate infraternal agent service for the server's machine; the embedded node never ends terminal traffic. | T3 | the U2 canary: no plaintext in the server process for a terminal on its own host |
 | T7 | **macOS without helper** on mac01/02-std: LaunchAgent, Local Network prompt, connected sockets. | T3, T4 | real Mac VM account with no helper: open, type, sleep and wake |
 | T8 | **Canary and counter**: U2 green for each kind of host; U1 shows zero server-path opens. | T4–T7 | U2 harness |

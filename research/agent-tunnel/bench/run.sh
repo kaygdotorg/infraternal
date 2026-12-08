@@ -2,7 +2,7 @@
 # Run every node mode against the same client inside a private network namespace (unshare -Urn),
 # so the TUN mode gets CAP_NET_ADMIN without root and all modes share an idle loopback.
 # Usage: run.sh <bench command> [echo count] [node cpus] [client cpu]
-# <bench command> may be a wrapper (the kit runs the binary through its own loader).
+# <bench command> may be a wrapper, for example a loader for a binary built on another host.
 set -eu
 BIN=$1; N=${2:-20000}; NODE_CPU=${3:-}; CLIENT_CPU=${4:-}
 for mode in ${MODES:-tun device tunn}; do

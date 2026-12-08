@@ -2,6 +2,8 @@
 # tunnel itself, with no TUN device). It is NOT a member of the infraternal workspace (the empty
 # [workspace] table keeps cargo from looking for the parent one) and nothing in the product
 # depends on it. Throwaway prototype: it measures, it does not ship.
+# TEMPORARY: delete this crate (and its Cargo.lock) once T1 reruns these numbers on product code.
+# Its GotaTun pin below still uses the `ring` backend and will not follow D457.
 [package]
 name = "agent-tunnel-bench"
 version = "0.0.0"
