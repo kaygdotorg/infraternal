@@ -1173,6 +1173,9 @@ function handleControlFrame(connection: Connection, frame: WireFrame): void {
         sendFrame(connection.socket, 0, { type: "Event", subId: frame.subId, eventJson: new TextEncoder().encode("{}") });
         return;
       }
+      // `infraternal windows` requests (D491): every connection listens for them. The real server sends one only when a host
+      // asks for a window, so the double holds the subscription and never sends anything.
+      if (filter?.topic === "windows.requests") return;
       if (filter?.topic === "terminal.sessions") {
         connection.sessionInventorySubscriptions.add(frame.subId);
         sendSessionInventory(connection, frame.subId);
