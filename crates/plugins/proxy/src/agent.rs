@@ -173,7 +173,15 @@ fn present_publications(value: Value) -> Result<Presented, PluginError> {
         } else {
             Vec::new()
         },
-        data: value,
+        // An empty body makes the CLI print `data` field by field, so with nothing
+        // published the reply's own message and containment would come back as rows
+        // (#794). The empty list alone says everything; JSON readers get the headline
+        // from the envelope's `message`.
+        data: if services.is_empty() {
+            json!({"services": []})
+        } else {
+            value
+        },
     })
 }
 
@@ -214,6 +222,7 @@ mod tests {
         assert_eq!(shown.message, "No services are published.");
         assert!(shown.body.is_empty(), "{}", shown.body);
         assert_eq!(shown.next, ["infraternal publish <port>"]);
+        assert_eq!(shown.data, json!({"services": []}));
     }
 
     /// A published service is listed with its access, and the containment line follows it.
