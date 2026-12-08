@@ -113,6 +113,46 @@ test("a maximised window covers the app opaquely from its own left edge, and Max
   await page.screenshot({ path: shot("2-restored") });
 });
 
+test("a dragged window's snapshot copies no SVG ids and counts every SVG element against its budget", async ({ page }) => {
+  await open(page, "#/secrets");
+  await page.locator(".sh-root .ui-window:visible").getByText("Personal", { exact: true }).first().click();
+  await expect(page.locator(".sh-window-track .ui-window:visible")).toHaveCount(2);
+  await still(page);
+  // A small drawing with a gradient by id, and a large diagram of 600 elements, put at the top of the first window's header.
+  await page.evaluate(() => {
+    const ns = "http://www.w3.org/2000/svg";
+    const header = document.querySelector<HTMLElement>(".sh-window-track .ui-window .ui-window-pill")!;
+    const icon = document.createElementNS(ns, "svg");
+    icon.innerHTML = '<defs><linearGradient id="p1-grad"><stop offset="0"/></linearGradient></defs><rect id="p1-rect" width="4" height="4" fill="url(#p1-grad)"/>';
+    const big = document.createElementNS(ns, "svg");
+    big.setAttribute("class", "p1-big");
+    // Tiny, so the pill keeps its size and the press below still lands on it.
+    for (const drawing of [icon, big]) { drawing.setAttribute("width", "1"); drawing.setAttribute("height", "1"); }
+    for (let i = 0; i < 600; i++) big.append(document.createElementNS(ns, "circle"));
+    header.prepend(icon, big);
+  });
+  const pill = page.locator(".sh-window-track .ui-window:visible .ui-window-pill").first();
+  const b = (await pill.boundingBox())!;
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(b.x + b.width / 2 + 20, b.y + 40, { steps: 2 });
+  const seen = await page.evaluate(() => {
+    const ghost = document.querySelector<HTMLElement>(".sh-ghost-window")!;
+    return {
+      nodes: ghost.querySelectorAll("*").length, ids: ghost.querySelectorAll("[id]").length,
+      icon: ghost.querySelectorAll("linearGradient").length, big: ghost.querySelectorAll(".p1-big").length,
+      liveGradients: document.querySelectorAll("#p1-grad").length,
+    };
+  });
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  expect(seen.ids, "no id from the drawings reaches the page twice").toBe(0);
+  expect(seen.liveGradients, "the live window's gradient id stays unique").toBe(1);
+  expect(seen.icon, "the small drawing is still copied").toBe(1);
+  expect(seen.big, "a drawing larger than the budget is left out").toBe(0);
+  expect(seen.nodes, "the snapshot is bounded").toBeLessThanOrEqual(420);
+});
+
 test("a dragged window is one light snapshot that docks in an opaque drop box with its header", async ({ page }) => {
   await open(page, "#/secrets");
   await page.locator(".sh-root .ui-window:visible").getByText("Personal", { exact: true }).first().click();

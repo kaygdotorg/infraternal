@@ -34,10 +34,21 @@ function shows(area: HTMLElement, child: HTMLElement): boolean {
 
 /** Copies one node and what is under it, within the budget. */
 function copyNode(node: Node, budget: Budget): Node | null {
-  // An icon is a small drawing: copied whole, one node of the budget. Without this every icon of the header was left out of the copy.
-  if (node instanceof SVGElement) { budget.left--; return node.cloneNode(true); }
+  if (budget.left <= 0) return null;
+  // An icon is a small drawing: copied whole. Without this every icon of the header was left out of the copy. Every element of the
+  // drawing counts against the budget, so a large diagram is left out instead of blowing it, and its ids go like everyone else's
+  // (a second `<linearGradient id>` in the page would take over the live window's `url(#…)` references).
+  if (node instanceof SVGElement) {
+    const size = 1 + node.getElementsByTagName("*").length;
+    if (size > budget.left) return null;
+    budget.left -= size;
+    const copy = node.cloneNode(true) as SVGElement;
+    copy.removeAttribute("id");
+    for (const marked of copy.querySelectorAll("[id]")) marked.removeAttribute("id");
+    return copy;
+  }
   if (!(node instanceof HTMLElement)) return node.nodeType === Node.TEXT_NODE ? node.cloneNode() : null;
-  if (node.matches(SKIP) || budget.left <= 0) return null;
+  if (node.matches(SKIP)) return null;
   budget.left--;
   if (node instanceof HTMLCanvasElement) {
     const copy = document.createElement("canvas");
