@@ -31,14 +31,19 @@ describe("extensionRows", () => {
   });
 });
 
-/** A page double: records the calls and answers from a script. */
-function page(script: { local?: { id?: string; paused?: boolean } | "unavailable"; status?: number; approve?: number[]; revoke?: number; redeem?: unknown; confirmFails?: boolean }) {
+/**
+ * A page double: records the calls and answers from a script. `held` holds back status answers: each status request
+ * takes the next entry and answers only when the test settles it, the way a slow or waking extension does.
+ */
+function page(script: { local?: { id?: string; paused?: boolean } | "unavailable"; status?: number; approve?: number[]; revoke?: number; redeem?: unknown; confirmFails?: boolean; held?: Promise<unknown>[] }) {
   const calls: string[] = [];
   const store = new Map<string, string>();
   const approve = [...(script.approve ?? [200])];
   const deps: ConnectDeps = {
     async bridge(request) {
       calls.push(`bridge:${request.type}`);
+      const hold = request.type === "status" ? script.held?.shift() : undefined;
+      if (hold) return hold;
       if (script.local === "unavailable") throw new Error("unavailable");
       if (request.type === "status") return script.local ?? {};
       if (request.type === "identity") return { publicKey: PUBLIC_KEY };
@@ -135,6 +140,43 @@ describe("the controller", () => {
     p.calls.length = 0;
     for (const shown of p.visible) shown();
     expect(p.calls).toEqual([]);
+  });
+  test("the extension arriving while the first check still waits replaces that check (review #1)", async () => {
+    // The first status request hangs, then fails the way a bridge deadline does; access arrives meanwhile.
+    let fail!: (error: Error) => void;
+    const script: Parameters<typeof page>[0] = { local: {}, held: [new Promise((_, reject) => { fail = reject; })] };
+    const p = page(script);
+    const first = p.controller.refresh();
+    expect(p.controller.state().kind).toBe("checking");
+    for (const heard of p.present) heard();
+    await settle(p.controller);
+    expect(p.controller.state().kind).toBe("ready");
+    fail(new Error("bridge deadline"));
+    await first;
+    // The late "missing" of the superseded check never shows.
+    expect(p.controller.state().kind).toBe("ready");
+  });
+  test("a slow check never overwrites what a later press showed (review #2)", async () => {
+    let answer!: (value: unknown) => void;
+    const p = page({ local: {}, held: [new Promise((resolve) => { answer = resolve; })] });
+    const slow = p.controller.refresh();
+    p.controller.actions.connect();
+    await new Promise((r) => setTimeout(r, 0)); await settle(p.controller);
+    expect(p.controller.state().kind).toBe("connected");
+    answer({});
+    await slow;
+    expect(p.controller.state().kind).toBe("connected");
+  });
+  test("Check again does nothing while a press is running (review #2)", async () => {
+    let answer!: (value: unknown) => void;
+    const p = page({ local: {}, held: [new Promise((resolve) => { answer = resolve; })] });
+    p.controller.actions.connect();
+    expect(p.controller.state().kind).toBe("connecting");
+    p.controller.actions.recheck();
+    expect(p.controller.state().kind).toBe("connecting");
+    answer({});
+    await new Promise((r) => setTimeout(r, 0)); await settle(p.controller);
+    expect(p.controller.state().kind).toBe("connected");
   });
   test("a connected browser shows today's name of this browser, not an older record's", async () => {
     const id = "p".repeat(43);

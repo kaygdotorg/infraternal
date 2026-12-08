@@ -18,6 +18,11 @@
  *
  * Battery: nothing here runs on a timer or listens while idle. A check happens when the page is drawn and after a press;
  * the bridge itself holds a one-shot deadline per request (`tab.ts`).
+ *
+ * Ordering invariant: only the newest thing shown wins. Every check and every press takes the next number from `seq`;
+ * a check's answer is shown only if no later check or press started meanwhile and no press is running. A check can wait
+ * up to the bridge deadline, so without this its late answer ("Not found") could overwrite what a press, or the check
+ * the extension's arrival started, already showed.
  */
 import { onExtensionPresent, requestBrowserProfile, type ProfileRequest } from "../../browser-extension/src/tab";
 import type { ExtensionActions, ExtensionController, ExtensionProblem, ExtensionState } from "./browser-extension-row";
@@ -94,6 +99,8 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
   let state: ExtensionState = { kind: "checking" };
   let busy = false;
   let gone = false;
+  /** The number of the newest check or press; see the ordering invariant above. */
+  let seq = 0;
   const listeners = new Set<() => void>();
   const set = (next: ExtensionState): void => { if (gone) return; state = next; for (const l of [...listeners]) l(); };
 
@@ -126,8 +133,19 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
     // The name is always this browser's own, read now: an older record may hold the less precise name of an earlier build.
     return { kind: "connected", browser: deps.browser(), since: day(at.at), paused: local?.paused === true };
   };
-  /** Shows what `probe` found. */
-  const check = async (): Promise<void> => { set(await probe()); };
+  /** Shows what `probe` found, unless a later check or a press has started since (the ordering invariant). */
+  const check = async (): Promise<void> => {
+    const mine = ++seq;
+    const found = await probe();
+    if (mine === seq && !busy) set(found);
+  };
+  /** Starts a press: claims `busy` and makes every check still in flight stale. False when a press is already running. */
+  const begin = (): boolean => {
+    if (busy) return false;
+    busy = true;
+    seq++;
+    return true;
+  };
 
   /** The approval ticket. A closed admin window (428) asks for the tap once and repeats the request. */
   const approve = async (publicKey: string): Promise<string> => {
@@ -148,8 +166,7 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
   };
 
   const connect = async (): Promise<void> => {
-    if (busy) return;
-    busy = true;
+    if (!begin()) return;
     try {
       set({ kind: "connecting" });
       // A profile may already exist (an earlier try got as far as the extension): show what is true instead of enrolling twice.
@@ -172,8 +189,7 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
   };
 
   const disconnect = async (): Promise<void> => {
-    if (busy) return;
-    busy = true;
+    if (!begin()) return;
     try {
       const id = objectOf(await deps.bridge({ type: "status" }))?.id;
       if (typeof id === "string") {
@@ -190,10 +206,11 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
     } finally { busy = false; }
   };
 
-  // The extension arrived while the page was open (the person just allowed it): look again, unless a press is running
-  // or the rows already show a linked or linkable browser.
+  // The extension arrived while the page was open (the person just allowed it), or the page became visible again: look
+  // again, unless a press is running or the rows already show a linked or linkable browser. A check still in flight is
+  // replaced, not waited for: it may have asked before the bridge existed and would only time out to "Not found".
   const lookAgain = (): void => {
-    if (busy || gone || state.kind === "connected" || state.kind === "ready" || state.kind === "checking") return;
+    if (busy || gone || state.kind === "connected" || state.kind === "ready") return;
     if (state.kind === "error" && state.problem !== "unreachable") return;
     set({ kind: "checking" });
     void check();
@@ -203,8 +220,7 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
 
   /** Lift a pause. The pause lives in the extension only, so the server is not asked; the rows then show what is true. */
   const resume = async (): Promise<void> => {
-    if (busy) return;
-    busy = true;
+    if (!begin()) return;
     try {
       const id = objectOf(await deps.bridge({ type: "status" }))?.id;
       if (typeof id !== "string") throw new Stop("refused");
@@ -220,7 +236,7 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
     resume: () => { void resume(); },
     connect: () => { void connect(); },
     disconnect: () => { void disconnect(); },
-    recheck: () => { set({ kind: "checking" }); void check(); },
+    recheck: () => { if (busy) return; set({ kind: "checking" }); void check(); },
   };
   return {
     state: () => state,
