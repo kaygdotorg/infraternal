@@ -147,12 +147,22 @@ impl Transcript {
     }
 
     /// Read more terminal output and decide what to do.
+    ///
+    /// The phrases are looked for before the tail is cut back to [`TAIL`]
+    /// bytes, so one read longer than that (sudo quoting the whole snippet in
+    /// "is not allowed to execute '...'") still shows its phrase (#795).
     pub fn feed(&mut self, bytes: &[u8]) -> Step {
         self.tail.extend_from_slice(bytes);
+        let step = self.decide();
         if self.tail.len() > TAIL {
             let excess = self.tail.len() - TAIL;
             self.tail.drain(..excess);
         }
+        step
+    }
+
+    /// Decide the next step from everything read so far.
+    fn decide(&mut self) -> Step {
         if contains(&self.tail, STARTED_LINE.as_bytes()) {
             return Step::Done(Outcome::Started);
         }
@@ -977,6 +987,13 @@ mod tests {
         for line in [ROOT_LINE, STARTED_LINE, MISMATCH_LINE] {
             assert!(!script.contains(line), "{line}");
         }
+        // A refusal quoting the whole command is a denial, not a start.
+        let mut refusal = Transcript::new(Way::Sudo, MARK);
+        refusal.typed();
+        let quoted = format!(
+            "\r\nSorry, user kayg is not allowed to execute '/bin/sh -c {script}' as root on host.\r\n"
+        );
+        assert_eq!(refusal.feed(quoted.as_bytes()), Step::Done(Outcome::Denied));
     }
 
     /// The sudo command checks the password every time and runs the snippet
