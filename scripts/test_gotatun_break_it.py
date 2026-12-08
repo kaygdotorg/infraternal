@@ -244,7 +244,8 @@ class QueueDiagnosticModeTests(unittest.TestCase):
         self.assertNotIn("GOTATUN_DIAG_PIPELINE", environment)
         self.assertNotIn("GOTATUN_DIAG_SEND_QUEUE", environment)
         self.assertNotIn("GOTATUN_DIAG_REKEY_AFTER_MS", environment)
-        self.assertEqual(environment["INFRATERNAL_MESH_ENGINE"], "gotatun")
+        # GotaTun is the only engine (#260); the removed engine variable is never set.
+        self.assertNotIn("INFRATERNAL_MESH_ENGINE", environment)
 
     def test_queue_depth_and_full_pipeline_diagnostics_are_mutually_exclusive(self):
         """Reject the per-packet switch when it would defeat bounded queue sampling."""

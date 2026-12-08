@@ -32,11 +32,7 @@ fn main() -> std::io::Result<()> {
         if line == "stats" {
             println!(
                 "{}",
-                serde_json::to_string(
-                    &infraternal_plugin_mesh::wireguard::Device::counters()?
-                        .values()
-                        .collect::<Vec<_>>()
-                )?
+                serde_json::to_string(&node.counters()?.values().collect::<Vec<_>>())?
             );
         } else if line == "obstruct" {
             std::fs::write(&obstruction, b"public fixture obstruction")?;

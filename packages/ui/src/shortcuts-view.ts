@@ -64,6 +64,8 @@ export function mountShortcutsView(options: ShortcutsViewOptions): ShortcutsView
   let from = { top: 0, right: 0, bottom: 0, left: 0, radius: 19 };
   let to = { radius: 18 };
   let openState = false;
+  /** True when a key opened the panel: then it has no motion on the way out either (D432), whatever closes it. */
+  let openedByKey = false;
   let restore: HTMLElement | null = null;
   let controller: AbortController | undefined;
 
@@ -156,7 +158,7 @@ export function mountShortcutsView(options: ShortcutsViewOptions): ShortcutsView
     controller = undefined;
     // The pill's own opacity fade follows the same answer as the panel: a key brings the pill back at once.
     const byKey = markMotion(pill);
-    if (instant || !panel || byKey) { spring.set(0, true); finishClose(); return; }
+    if (instant || !panel || byKey || openedByKey) { spring.set(0, true); finishClose(); return; }
     if (reduced.matches) {
       const node = panel;
       pill.style.opacity = "";
@@ -199,6 +201,7 @@ export function mountShortcutsView(options: ShortcutsViewOptions): ShortcutsView
     if (openState) return;
     openState = true;
     const byKey = markMotion(pill);
+    openedByKey = byKey;
     listen();
     if (panel) {
       // The close is still playing: reverse it, on the panel that is there. A second panel would leave the first one

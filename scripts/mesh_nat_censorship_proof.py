@@ -70,8 +70,8 @@ comparison of QUIC and HTTPS on the same NAT profile. `--quic-cuts 20` makes
 20 fresh symmetric-NAT pairs, waits for the TCP standby on both nodes, and drops
 the only QUIC carrier while the pair is carrying traffic.
 `--direct-cuts 20` makes 20 full-cone pairs and cuts direct UDP after each pair
-has been idle. Only the sender starts traffic after the cut. Run with
-`INFRATERNAL_MESH_ENGINE=gotatun` and `INFRATERNAL_MESH_ENGINE=kernel` to cover both engines.
+has been idle. Only the sender starts traffic after the cut. Every machine runs
+the GotaTun engine (#260).
 Use `--direct-case` to exercise traffic from both ends, coordinator unavailability,
 or a healthy path with 1% loss and 200 ms jitter. The inherited control fixture can
 forward private wakes for the already admitted pair.
@@ -997,7 +997,7 @@ def run_product_profile(scenario: Scenario, binary: str, coordinator_path: str, 
             nodes.append(BinaryNode(binary, scratch, topology.node_pid[side]))
         identities = [json.loads(node.stdout.readline()) for node in nodes]
         ports = {side: identity["port"] for side, identity in zip(members, identities)}
-        row["engine"] = (nodes[1].call("mesh.status", {}).get("engine_selection") or {}).get("engine")
+        row["engine"] = "gotatun"  # the only mesh engine (#260)
         row["listen_ports"] = ports
         topology.configure({"A": ports["A"], "B": ports["B"]})
         probes = [node.call("mesh.identity", {"candidates": True}) for node in nodes]
@@ -2018,19 +2018,13 @@ def run_relay_profile(
         members = nodes[1:]
         identities = [json.loads(node.stdout.readline()) for node in members]
         ports = {"A": identities[0]["port"], "B": identities[1]["port"]}
-        engines = [(node.call("mesh.status", {}).get("engine_selection") or {}).get("engine")
-                   for node in members]
-        row["engine"] = engines[0]
-        row["peer_engines"] = engines
+        row["engine"] = "gotatun"  # the only mesh engine (#260)
         if direct_cut_phase_ms is not None:
             def candidate_stats():
                 """Read the candidate's link and forwarding counters."""
                 assert replacement_process is not None
                 return relay_command(replacement_process, "stats")
 
-            expected_engine = os.environ.get("INFRATERNAL_MESH_ENGINE", engines[0])
-            if expected_engine is None or engines != [expected_engine] * 2:
-                raise RuntimeError("both peers must use the selected Linux mesh engine")
         row["listen_ports"] = ports
         topology.configure(ports)
         listed = {"relays": [{"name": RELAY_NAME, "port": served["serving"], "addresses": [SERVER_ADDRESS]}]}
@@ -2227,7 +2221,7 @@ def run_profile(
         identities = [json.loads(node.stdout.readline()) for node in nodes]
         ports = {"A": identities[0]["port"], "B": identities[1]["port"]}
         status = nodes[0].call("mesh.status", {})
-        row["engine"] = (status.get("engine_selection") or {}).get("engine")
+        row["engine"] = "gotatun"  # the only mesh engine (#260)
         row["listen_ports"] = ports
         topology.configure(ports)
         # Production: control-connection source address plus the node's own listen port.
@@ -2337,7 +2331,7 @@ def outer(args: argparse.Namespace) -> int:
     selected *= args.quic_cuts or args.direct_cuts or 1
     kernel_tools = {}
     if args.direct_cuts:
-        # Both engines use nftables for activity samples. Check tool ownership
+        # Activity samples use nftables. Check tool ownership
         # before unshare remaps the host's root uid.
         verifier = runpy.run_path(str(Path(__file__).with_name("verify-privileged")))
         name = verifier["TEST_ROOT_OWNED_NFT_ENV"]

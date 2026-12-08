@@ -1,7 +1,12 @@
 # Run the pinned Rust gates for every branch update and pull request.
 name: Rust CI
 
-on: [push, pull_request]
+# Manual only for now (#793). This workflow needs a runner labelled `docker`,
+# and the only runner (build-compute01) has the host label `x86_64`, so a push
+# or pull_request trigger would leave a run waiting forever on every update.
+# The `Gate` workflow (gate.yml) is the push gate. Restore the triggers when a
+# container-capable runner exists.
+on: workflow_dispatch
 
 jobs:
   fast:

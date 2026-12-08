@@ -27,12 +27,14 @@ members = [
     "crates/infraternal-sig/wasm",
     "crates/infraternal-tunnel-ffi",
     "crates/infraternal-client-ffi",
+    "crates/infraternal-browser-peer",
     "crates/plugins/ssh",
     "crates/plugins/relay",
     "crates/plugins/proxy",
     "crates/plugins/backup",
     "crates/plugins/canvas",
     "crates/plugins/host-facts",
+    "crates/plugins/logs",
     "crates/plugins/mesh",
     "crates/plugins/remote",
     "crates/plugins/release",
@@ -49,6 +51,7 @@ license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 infraternal-canvas-model = { version = "0.1.0", path = "crates/infraternal-canvas-model" }
+infraternal-browser-peer = { version = "0.1.0", path = "crates/infraternal-browser-peer" }
 infraternal-link = { version = "0.1.0", path = "crates/infraternal-link" }
 infraternal-plugin-api = { version = "0.1.0", path = "crates/infraternal-plugin-api" }
 infraternal-sig = { version = "0.1.0", path = "crates/infraternal-sig" }
@@ -179,6 +182,127 @@ opt-level = 3
 [profile.test.package.blake2]
 opt-level = 3
 
+# The secrets plugin's vault file (KDBX) path: key derivation (rust-argon2, blake2b_simd),
+# compression (flate2 and its backends), XML (quick-xml), the vault ciphers and keepass itself.
+# The vault-history tests save MiB-scale vaults through all of them, and unoptimised they took
+# 15.7–18.3 s (item_history_kdbx) and 14.9 s (history_limits) on one thread; with these crates
+# at opt-level 3, 2.9 s and 3.6 s (build-std, #798). No subset gets there: key derivation alone
+# gave 10.6 / 13.2 s, key derivation plus compression 8.7 / 9.0 s, XML plus ciphers 9.6 s. The cost
+# is about 25 s more on a cold build of these tests (94–96 s to 121 s), paid once per warm target.
+# Only the build changes: the vault parameters are the production ones.
+[profile.dev.package.rust-argon2]
+opt-level = 3
+
+[profile.test.package.rust-argon2]
+opt-level = 3
+
+[profile.dev.package.blake2b_simd]
+opt-level = 3
+
+[profile.test.package.blake2b_simd]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.test.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.test.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+[profile.test.package.zlib-rs]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.test.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.adler2]
+opt-level = 3
+
+[profile.test.package.adler2]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
+[profile.test.package.simd-adler32]
+opt-level = 3
+
+[profile.dev.package.quick-xml]
+opt-level = 3
+
+[profile.test.package.quick-xml]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.test.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
+[profile.test.package.salsa20]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.test.package.aes]
+opt-level = 3
+
+[profile.dev.package.cbc]
+opt-level = 3
+
+[profile.test.package.cbc]
+opt-level = 3
+
+[profile.dev.package.twofish]
+opt-level = 3
+
+[profile.test.package.twofish]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.test.package.hmac]
+opt-level = 3
+
+[profile.dev.package.keepass]
+opt-level = 3
+
+[profile.test.package.keepass]
+opt-level = 3
+
+# AWS-LC, the native TLS, QUIC, SSH and mesh crypto provider (D434), builds its C core with the
+# profile's opt-level, so debug and test builds ran every hybrid X25519MLKEM768 handshake at -O0.
+# In the mesh carrier recovery fixture that moved post-cut relay replies from a 1,647 ms to a
+# 1,840 ms median against its 2,000 ms window (#755, J1934). Optimizing only the provider keeps
+# test timings close to production without slowing the rest of the debug build.
+[profile.dev.package.aws-lc-sys]
+opt-level = 3
+
+[profile.test.package.aws-lc-sys]
+opt-level = 3
+
+[profile.dev.package.aws-lc-rs]
+opt-level = 3
+
+[profile.test.package.aws-lc-rs]
+opt-level = 3
+
 # Debug and test builds keep only line tables for GotaTun, the mesh engine (#260). Its full
 # debug info pushed the debug `infraternal` test binary past the 512 MiB bound the restart
 # admission code allows for a running development image. Release builds carry no debug info.
@@ -260,5 +384,9 @@ hyper = { git = "https://github.com/kaygdotorg/hyper", rev = "b547ede13e761564fd
 rustls = { git = "https://github.com/kaygdotorg/rustls", rev = "9256f01b99213c95f066fc5192955c8130c3f032" }
 # Clear temporary ML-DSA key material until a release includes the fix (#762).
 libcrux-ml-dsa = { git = "https://github.com/kaygdotorg/libcrux", rev = "18aae34b52c1b5abe5ce9d9eb216c81c9e9f54bd" }
+# ML-KEM comes from the same pin, so its shared libcrux crates (sha3, intrinsics, traits, ...)
+# resolve to one source. Mixing registry and git copies of the same versions breaks the Nix
+# vendor directory (J1847).
+libcrux-ml-kem = { git = "https://github.com/kaygdotorg/libcrux", rev = "18aae34b52c1b5abe5ce9d9eb216c81c9e9f54bd" }
 russh = { path = "vendor/russh" }
 russh-sftp = { path = "vendor/russh-sftp" }

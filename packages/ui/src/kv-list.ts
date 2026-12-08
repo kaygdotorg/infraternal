@@ -63,9 +63,14 @@ export interface KeyValueRow {
   panel?: HTMLElement;
 }
 
+/** A built key/value list. */
 export interface KeyValueList {
   readonly root: HTMLElement;
-  set(rows: KeyValueRow[]): void;
+  /**
+   * Draws the rows. `instant` writes changed values at once, with no fade: for a list that now shows another thing
+   * because a selection moved (a held arrow key must never wait on a transition).
+   */
+  set(rows: KeyValueRow[], instant?: boolean): void;
   dispose(): void;
 }
 
@@ -271,7 +276,7 @@ export function createKeyValueList(label: string): KeyValueList {
   let shape: string | undefined;
   const sameFace = (a: KeyValueRow, b: KeyValueRow): boolean => a.value === b.value && a.middleEllipsis === b.middleEllipsis && a.mark === b.mark && a.press?.tip === b.press?.tip && Boolean(a.press) === Boolean(b.press);
 
-  const patch = (rows: KeyValueRow[]): void => {
+  const patch = (rows: KeyValueRow[], instant: boolean): void => {
     rows.forEach((row, i) => {
       const entry = entries[i]!;
       const was = entry.row;
@@ -280,7 +285,7 @@ export function createKeyValueList(label: string): KeyValueList {
       if (row.press) presses.set(entry.value, row.press.run);
       if (entry.meter && row.meter !== undefined) paintMeter(entry.meter, row.meter);
       if (sameFace(was, row)) { entry.value.dataset.copy = row.copy ?? row.value; return; }
-      if (!root.isConnected || entry.value.offsetParent === null) { window.clearTimeout(entry.swap); delete entry.value.dataset.swapping; paint(entry); return; }
+      if (instant || !root.isConnected || entry.value.offsetParent === null) { window.clearTimeout(entry.swap); delete entry.value.dataset.swapping; paint(entry); return; }
       // The value fades out, says its new thing while it is gone, and fades back in. A change that arrives while it is
       // fading out is written with the first one's fade: only the latest row is ever painted.
       if (entry.swap === undefined) {
@@ -297,9 +302,9 @@ export function createKeyValueList(label: string): KeyValueList {
   let titleSeq = 0;
   return {
     root,
-    set(rows) {
+    set(rows, instant = false) {
       const next = shapeOf(rows);
-      if (next === shape && entries.length === rows.length && rows.every((r, i) => r.panel === entries[i]!.row.panel)) { patch(rows); return; }
+      if (next === shape && entries.length === rows.length && rows.every((r, i) => r.panel === entries[i]!.row.panel)) { patch(rows, instant); return; }
       for (const entry of entries) window.clearTimeout(entry.swap);
       shape = next;
       entries = [];

@@ -1,19 +1,20 @@
 //! Abrupt-stop proofs for disabled intent, bulk teardown and durable route retirement at 1,000 peers [166,170,198], #129.
 #![cfg(all(feature = "agent", target_os = "linux"))]
 #![allow(clippy::unwrap_used)]
-// These proofs read kernel WireGuard state directly, so every node here selects the kernel engine
-// explicitly; GotaTun is the default (D346).
+// Every node here runs `GotaTun`, the only mesh engine. Its peers live in the infraternal agent
+// process, so a SIGKILL drops them; the persisted TUN (D332), the filter and the route journal
+// are what an interrupted down leaves behind.
 
 use infraternal_plugin_mesh::{
     dataplane::{Chunk, DefaultPolicy, Peer, PeerPolicy},
     firewall::{Backend, Firewall},
-    node::{EngineKind, Node},
+    node::Node,
     node_state::{State, Store},
     policy::{
         model::{Addresses, NodeId},
         rules::TrafficPolicy,
     },
-    wireguard::{Client, Device, Key},
+    wireguard::{Device, Key},
 };
 use std::{
     collections::BTreeMap,
@@ -105,7 +106,7 @@ fn configure(node: &mut Node) {
         assert!(serde_json::to_vec(&chunk).unwrap().len() <= 8192);
         node.chunk(chunk).unwrap();
     }
-    assert_eq!(Device::counters().unwrap().len(), 1000);
+    assert_eq!(node.counters().unwrap().len(), 1000);
 }
 
 /// Create a mesh state at the requested boundary and hold it for the parent restart proof.
@@ -133,10 +134,10 @@ fn crash_child() {
             backend: Some(backend),
         })
         .unwrap();
-    let mut node = Node::restore_with_engine(&directory, EngineKind::Kernel).unwrap();
+    let mut node = Node::restore(&directory).unwrap();
     node.up().unwrap();
     configure(&mut node);
-    // Use the real persistence and kernel operations at the production down
+    // Use the real persistence and link operations at the production down
     // boundaries. No test hook, Drop cleanup or private material is persisted.
     let (store, _) = Store::open(&directory).unwrap();
     store
@@ -147,9 +148,6 @@ fn crash_child() {
             backend: Some(backend),
         })
         .unwrap();
-    if boundary != "intent" {
-        Client::new().unwrap().clear_peers().unwrap();
-    }
     if matches!(boundary.as_str(), "link" | "policy") {
         Device::delete().unwrap();
     }
@@ -203,6 +201,9 @@ fn assert_foreign_routes() {
     }
 }
 
+/// Kill a child node with SIGKILL at `boundary` of its down, then check that restore finishes the
+/// down: the node stays off, the policy and link are gone, foreign routes stay, and the route
+/// journal is retired once.
 fn restart_at(directory: &Path, boundary: &str, backend: &str) {
     let mut child = Process(
         Command::new(std::env::current_exe().unwrap())
@@ -225,11 +226,11 @@ fn restart_at(directory: &Path, boundary: &str, backend: &str) {
     assert!(!intent.enabled);
     assert!(intent.config.is_none());
     assert_eq!(store.route_inventory().unwrap().len(), 2000);
-    let node = Node::restore_with_engine(directory, EngineKind::Kernel).unwrap();
+    let node = Node::restore(directory).unwrap();
     assert!(!node.enabled());
     assert!(!node.active());
     assert!(!node.stopping());
-    assert!(!Device::owned().unwrap());
+    assert!(!Device::owned_tun().unwrap());
     assert_clean_policy(backend);
     assert_foreign_routes();
     let (store, _) = Store::open(directory).unwrap();
@@ -240,7 +241,7 @@ fn restart_at(directory: &Path, boundary: &str, backend: &str) {
     let journal = directory.join("mesh-routes.json");
     let metadata = fs::metadata(&journal).unwrap();
     drop(node);
-    let node = Node::restore_with_engine(directory, EngineKind::Kernel).unwrap();
+    let node = Node::restore(directory).unwrap();
     assert!(!node.enabled());
     assert!(!node.active());
     // An already completed replay does not rewrite the empty inventory.
@@ -250,6 +251,7 @@ fn restart_at(directory: &Path, boundary: &str, backend: &str) {
     );
 }
 
+/// A down interrupted at each boundary, with 1000 peers and 2000 routes, is finished at restart.
 #[test]
 #[ignore = "Run inside a dedicated user/network namespace under CPUWeight=10000."]
 fn restart_finishes_interrupted_down_at_1000_peers() {
@@ -262,7 +264,7 @@ fn restart_finishes_interrupted_down_at_1000_peers() {
     }
     let target = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap());
     for backend in ["nft", "nf_tables"] {
-        for boundary in ["intent", "peers", "link", "policy"] {
+        for boundary in ["intent", "link", "policy"] {
             let directory = Directory(target.join(format!(
                 "shutdown-restart-{}-{backend}-{boundary}",
                 std::process::id()
@@ -274,6 +276,7 @@ fn restart_finishes_interrupted_down_at_1000_peers() {
     }
 }
 
+/// When the route journal cannot be retired, the node reports stopping (not off) until a retry.
 #[test]
 #[ignore = "Run inside a dedicated user/network namespace under CPUWeight=10000."]
 fn refused_journal_retirement_keeps_stopping_until_explicit_retry() {
@@ -281,7 +284,7 @@ fn refused_journal_retirement_keeps_stopping_until_explicit_retry() {
     let directory = Directory(target.join(format!("shutdown-retry-{}", std::process::id())));
     fs::create_dir(&directory.0).unwrap();
     fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut node = Node::restore_with_engine(&directory.0, EngineKind::Kernel).unwrap();
+    let mut node = Node::restore(&directory.0).unwrap();
     node.up().unwrap();
     configure(&mut node);
     let journal = directory.0.join("mesh-routes.json");
@@ -289,11 +292,11 @@ fn refused_journal_retirement_keeps_stopping_until_explicit_retry() {
     fs::rename(&journal, &saved).unwrap();
     fs::create_dir(&journal).unwrap();
     // Disable intent can be published, but the final inventory rename cannot
-    // replace this directory. Kernel cleanup must not falsely report Off.
+    // replace this directory. Link cleanup must not falsely report Off.
     assert!(node.down().is_err());
     assert!(!node.enabled());
     assert!(node.stopping());
-    assert!(!Device::owned().unwrap());
+    assert!(!Device::owned_tun().unwrap());
     assert_clean_policy("nft");
     fs::remove_dir(&journal).unwrap();
     fs::rename(saved, journal).unwrap();

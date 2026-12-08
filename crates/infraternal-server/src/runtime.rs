@@ -731,6 +731,10 @@ async fn build_router_core(
         .await
         .map_err(ServerError::Auth)?
         .with_setup_location(system_service, setup_data_dir.to_str());
+    #[cfg(feature = "remote")]
+    let auth = auth
+        .with_join_keeper(config.data_dir.join("roster-keeper"))
+        .await;
     #[cfg(not(feature = "remote"))]
     let ca_api = Router::new();
     let now = unix_seconds()?;
@@ -914,6 +918,28 @@ async fn build_router_core(
         .with_plugin_descriptors(catalog.unwrap_or_else(infraternal_agent::plugins::descriptors));
     #[cfg(feature = "remote")]
     let ws_state = ws_state.with_remote_hosts(hosts.clone());
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    let ws_state = {
+        let role = if owns_node_workers {
+            crate::logs_role::Role::start(
+                &config.data_dir,
+                pool.clone(),
+                hosts.clone(),
+                local_node.clone(),
+            )
+            .await
+            .map_or_else(
+                |_| {
+                    tracing::warn!("recent log summary role could not start");
+                    None
+                },
+                Some,
+            )
+        } else {
+            None
+        };
+        ws_state.with_logs_role(role)
+    };
     #[cfg(feature = "remote")]
     enrollment_store.bind_plugins(&ws_state.plugins);
     #[cfg(feature = "remote")]
@@ -964,6 +990,8 @@ async fn build_router_core(
     );
     #[cfg(not(feature = "remote"))]
     let auth_api = auth::router(auth.clone());
+    // Browser mesh routes stay unmounted until J1527 node session authority and the separate
+    // relay role are wired (CE J1689 P1 #1, #580).
     let app = Router::new()
         .route("/healthz", get(health))
         .with_state(pool)
@@ -1491,6 +1519,13 @@ async fn source_admission(
     let Ok(now) = admission_time(&policy.auth) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    #[cfg(feature = "remote")]
+    if request.uri().path() == "/auth/machine-join" {
+        return match policy.auth.admit_join_source(source, now).await {
+            Ok(()) => next.run(request).await,
+            Err(refusal) => refusal.into_response(),
+        };
+    }
     let mut unverified_profile = false;
     if let Some((token, lane)) = browser_admission_token(&policy.auth, &request) {
         // Cookie syntax grants no capacity. Bound concurrent indexed reads
@@ -1616,6 +1651,12 @@ fn browser_admission_token<'a>(
         | "/auth/security-settings-update"
         | "/auth/api-list"
         | "/auth/api-revoke"
+        | "/auth/api-join-review"
+        | "/auth/api-join-create"
+        | "/auth/api-join-revoke"
+        | "/auth/api-join-inbox"
+        | "/auth/api-join-dismiss"
+        | "/auth/api-join-removal-dismiss"
         // The signed-in page polls this while it is visible (#580).
         | "/auth/device-waiting" => BrowserSessionLane::Browser,
         path if auth::extension_profile_route(path) == Some(auth::ExtensionProfileRoute::Browser) => {
@@ -2656,6 +2697,204 @@ mod tests {
             status,
             serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    /// A key scope is not a machine grant. A failing logs read does not take
+    /// the rest of the server's API down. A key withdrawn mid-read stays ended
+    /// (#580), so the role checks run with a freshly issued key.
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    #[tokio::test]
+    async fn logs_ownership_fences_reads_and_role_failure_leaves_server_ready() {
+        use axum::http::StatusCode;
+        let data = temp_dir();
+        let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (app, _) = router_with_agent(
+            config(data.clone()),
+            EmbeddedAgent::from_test_socket(socket),
+        )
+        .await
+        .unwrap();
+        let pool = super::open_database(&data).await.unwrap();
+        let person = uuid::Uuid::new_v4();
+        let key = "fixture-logs-reader";
+        let now = super::unix_seconds().unwrap();
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES(?,'owner',1,'x')")
+            .bind(person.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead)
+             VALUES(?,?,'fixture','[\"logs:read\",\"status:read\"]',?,?,0)",
+        )
+        .bind(crate::auth::hash(key))
+        .bind(person.to_string())
+        .bind(now)
+        .bind(now + 3600)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let search = serde_json::json!({ "host_id": uuid::Uuid::nil(), "query": "failed" });
+        assert_eq!(
+            post_key_action(&app, key, "logs.summary.search", search.clone())
+                .await
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // The audit write runs after the first ownership checks. Withdraw the
+        // bearer at exactly that boundary, including when storage is unavailable.
+        sqlx::query(
+            "CREATE TRIGGER withdraw_logs_key BEFORE INSERT ON api_read_audit
+             WHEN NEW.action_id='logs.summary.search'
+             BEGIN UPDATE api_keys SET dead=1 WHERE token_hash=NEW.key_id; END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            post_key_action(&app, key, "logs.summary.search", search.clone())
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query("DROP TRIGGER withdraw_logs_key")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The refusal ended the withdrawn key for good: its verifier row moved
+        // to the metadata-only history (#580), so no later write can revive it.
+        let withdrawn_verifiers: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM api_keys WHERE token_hash=?")
+                .bind(crate::auth::hash(key))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(withdrawn_verifiers, 0);
+        // The role half of the test needs a live bearer, so issue a fresh one
+        // with the same scopes instead of reviving the ended key.
+        let key = "fixture-logs-reader-after-withdrawal";
+        sqlx::query(
+            "INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead)
+             VALUES(?,?,'fixture','[\"logs:read\",\"status:read\"]',?,?,0)",
+        )
+        .bind(crate::auth::hash(key))
+        .bind(person.to_string())
+        .bind(now)
+        .bind(now + 3600)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE users SET owner=0 WHERE id=?")
+            .bind(person.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            post_key_action(&app, key, "logs.summary.search", search)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_key_action(&app, key, "server.status", serde_json::json!({}))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        pool.close().await;
+        drop(app);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// A successful read must withhold its groups when audit withdraws the machine.
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    #[tokio::test]
+    async fn machine_withdrawn_during_successful_logs_audit_withholds_groups() {
+        use axum::http::StatusCode;
+        let data = temp_dir();
+        let pool = super::open_database(&data).await.unwrap();
+        let auth = crate::auth::Auth::new(
+            pool.clone(),
+            "auth.example.test",
+            "https://auth.example.test",
+        )
+        .await
+        .unwrap();
+        let key = "fixture-successful-logs-reader";
+        let host = removal_fixture(&pool, &[key]).await;
+        sqlx::query(r#"UPDATE api_keys SET scopes='["logs:read"]'"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let now = super::unix_seconds().unwrap();
+        let path = data.join("logs-summary.sqlite");
+        let store = infraternal_plugin_logs::Store::open(&path).await.unwrap();
+        let group = infraternal_plugin_logs::Group {
+            event: infraternal_plugin_logs::Event::ServiceFailed,
+            repeat: 7,
+        };
+        store.replace(host, now, vec![group]).await.unwrap();
+        drop(store);
+
+        let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let state = crate::websocket::WebSocketState::new(
+            auth.clone(),
+            pool.clone(),
+            EmbeddedAgent::from_test_socket(socket),
+        )
+        .await
+        .unwrap()
+        .with_logs_role(Some(crate::logs_role::Role::local_fixture(path)));
+        let removal = crate::remote_removal::Removal::new(
+            auth.clone(),
+            pool.clone(),
+            crate::enrollment::EnrollmentStore::new(pool.clone()),
+            crate::remote_runtime::RemoteHosts::default(),
+            data.join("trust"),
+        );
+        let app = crate::api_actions::router(
+            pool.clone(),
+            removal,
+            state,
+            crate::api_actions::ActionGuard::new(auth, pool.clone()),
+        );
+        let too_many_words = serde_json::json!({
+            "host_id": host,
+            "query": "one.two.three.four.five.six.seven.eight.nine.ten.eleven.twelve.thirteen.fourteen.fifteen.sixteen.seventeen",
+        });
+        let (status, error) =
+            post_key_action(&app, key, "logs.summary.search", too_many_words).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("16 words"))
+        );
+
+        let search = serde_json::json!({ "host_id": host, "query": "failed" });
+        assert_eq!(
+            post_key_action(&app, key, "logs.summary.search", search.clone()).await,
+            (StatusCode::OK, serde_json::json!({ "groups": [group] })),
+        );
+        sqlx::query(
+            "CREATE TRIGGER withdraw_logs_machine BEFORE INSERT ON api_read_audit
+             WHEN NEW.action_id='logs.summary.search' AND NEW.failed=0
+             BEGIN UPDATE remote_hosts SET revoked_at=1 WHERE owner_id=NEW.person_id; END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (status, reply) = post_key_action(&app, key, "logs.summary.search", search).await;
+        assert!(
+            !host_is_live(&pool, host).await,
+            "audit did not see a successful read"
+        );
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(reply.get("groups").is_none());
+        drop(app);
+        pool.close().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     /// An owner, `hosts:write` keys with the given names and one live host, in the real database.
@@ -4170,6 +4409,15 @@ mod temporal_admission_tests {
     }
 }
 
+/// How long a test waits to open a SQLite pool on disk before calling it stuck.
+///
+/// A hang guard, not a speed check. Opening a pool creates the database and switches it to WAL,
+/// which waits on fsync. On a CI host busy linking release builds, that wait passed 30 s and 60 s
+/// and failed two tests with `PoolTimedOut` (#798). Only a disk that is really stuck runs out
+/// this bound. Product pools keep their own acquire timeouts.
+#[cfg(test)]
+pub(crate) const TEST_POOL_OPEN_HANG: Duration = Duration::from_secs(300);
+
 /// Share the live runtime pool with verification so connection replacement keeps authority.
 #[cfg(all(test, feature = "remote", feature = "ssh"))]
 pub(crate) async fn test_open_database(
@@ -4191,7 +4439,7 @@ pub(crate) async fn test_open_database(
         .busy_timeout(Duration::from_secs(5));
     let pool = SqlitePoolOptions::new()
         .max_connections(8)
-        .acquire_timeout(Duration::from_secs(60))
+        .acquire_timeout(TEST_POOL_OPEN_HANG)
         .idle_timeout(None)
         .max_lifetime(None)
         .connect_with(options)

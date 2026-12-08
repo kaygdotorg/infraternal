@@ -11,6 +11,9 @@
  * (a per-name hue offset, so two people differ without leaving the palette). Every control
  * answers a press with the shared 0.97 scale; nothing here is inert.
  *
+ * The trailing button is Settings unless the caller passes `action` (the new app shell puts search there, because
+ * Settings is a section of its sidebar).
+ *
  * Variants for the owner to compare (`?footer=a|b`, chosen by the caller):
  *   a (default): two lines (name, then a quiet secondary line), a 40 px pill.
  *   b: one line, a 32 px pill, a thin gradient ring around the avatar.
@@ -27,6 +30,7 @@ import type { AnchoredPopover } from "./anchored-popover";
 
 export interface SidebarFootMenuItem { id: string; label: string; icon: string; run(source: "pointer" | "keyboard"): void }
 
+/** Who the foot names and what its controls do. */
 export interface SidebarFootOptions {
   displayName: string;
   /** A quiet second line under the name (the username or role); omitted in variant b. */
@@ -37,6 +41,8 @@ export interface SidebarFootOptions {
   /** The rows of the pill's menu; it opens above the pill, inside `stage`. */
   menu?: SidebarFootMenuItem[];
   stage?: HTMLElement;
+  /** Replaces the gear with another button: its accessible name, its icon (inner SVG, 24 px grid) and what it does. */
+  action?: { label: string; icon: string; run(source: "pointer" | "keyboard"): void };
 }
 
 export interface SidebarFoot {
@@ -51,6 +57,7 @@ export const initial = (name: string): string => [...name.trim()][0]?.toUpperCas
 /** A stable 0..60 degree hue offset per name: neighbours in the palette, never off it. */
 export const hueOffset = (name: string): number => { let sum = 0; for (const char of name) sum = (sum * 31 + char.codePointAt(0)!) % 997; return sum % 61; };
 
+/** Builds the sidebar's foot: the person's pill and the trailing button. */
 export function createSidebarFoot(options: SidebarFootOptions): SidebarFoot {
   const variant = options.variant ?? "a";
   const root = document.createElement("div");
@@ -85,9 +92,9 @@ export function createSidebarFoot(options: SidebarFootOptions): SidebarFoot {
   const settings = document.createElement("button");
   settings.type = "button";
   settings.className = "ui-pill ui-pill-icon ui-sidebar-settings";
-  settings.setAttribute("aria-label", "Settings");
-  settings.dataset.tip = "Settings";
-  settings.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">${ICONS.gear}</svg>`;
+  settings.setAttribute("aria-label", options.action?.label ?? "Settings");
+  settings.dataset.tip = options.action?.label ?? "Settings";
+  settings.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">${options.action?.icon ?? ICONS.gear}</svg>`;
 
   root.append(user, settings);
   const open = (event: MouseEvent): void => options.onOpen(event.detail === 0 ? "keyboard" : "pointer");
@@ -106,7 +113,8 @@ export function createSidebarFoot(options: SidebarFootOptions): SidebarFoot {
     }, () => { opening = false; });
   };
   user.addEventListener("click", hasMenu ? toggleMenu : open);
-  settings.addEventListener("click", open);
+  const press = options.action ? (event: MouseEvent): void => options.action!.run(event.detail === 0 ? "keyboard" : "pointer") : open;
+  settings.addEventListener("click", press);
   return {
     root,
     user,
@@ -114,7 +122,7 @@ export function createSidebarFoot(options: SidebarFootOptions): SidebarFoot {
     dispose() {
       menu?.close("keyboard");
       user.removeEventListener("click", hasMenu ? toggleMenu : open);
-      settings.removeEventListener("click", open);
+      settings.removeEventListener("click", press);
       root.remove();
     },
   };

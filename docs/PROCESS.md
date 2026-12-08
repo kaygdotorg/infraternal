@@ -89,7 +89,21 @@ Definition of Done (it is in every job prompt):
    failing test at its end, so one flaky test cannot hide the others (#509). Its
    test run, after an untimed build, has its own hang timeout
    (`VERIFY_TEST_TIMEOUT`, 5400 s), and a server auth test that keeps the shared
-   test lock for 900 s stops its binary by name (#596). Set
+   test lock for 900 s stops its binary by name (#596). The test row builds
+   once for the whole workspace, lets Cargo record each test binary's exact
+   command and environment, and then runs the binaries `VERIFY_TEST_JOBS` at a
+   time (default half the cores, 2 to 8; 1 gives the old serial order) (#789,
+   D481). The gate's rows sit in four lanes: tests (clippy and the `test`
+   row), host (the other host-target rows), cross (other targets and the
+   static release builds) and scripts (Python, Bun, Nix, release checks and
+   the TypeScript gate). On one machine `fast` runs tests then host, cross
+   (in the nested target `$CARGO_TARGET_DIR/lanes/cross`) and scripts side
+   by side; `VERIFY_LANES=0` runs them one after another. CI runs each lane
+   as its own job on its own runner slot, in a warm checkout and target kept
+   per lane and slot (`scripts/verify lane <name>`,
+   `.forgejo/workflows/gate.yml`, #798). Every row still runs in every gate,
+   and `scripts/test-verify-architecture.py` lists them all and checks that
+   the CI matrix covers every lane. Set
    `VERIFY_QUICK_BASE` to compare against another ref. Between commits,
    iterate with `scripts/verify iterate` (#204): the
    same fmt, VT fmt, clippy, tests, cargo-deny, plugin compile-out,
@@ -1009,7 +1023,7 @@ prefixes and a final `shard` line with their exit status. A shard that crashes d
 the night is still reported, each spec issue says which shard ran it, and the roll-up gets one note, for
 example "shard 1 of 2: 700 of 700 tests ran, finished (exit 1); shard 2 of 2: crashed (exit 2): none
 of its 90 assigned spec files ran". Tests tagged
-`@perf` (frame budgets and benchmarks, for example `clusters-bench`) are left out with
+`@perf` (frame budgets and benchmarks, for example `motion-audit`) are left out with
 `--grep-invert=@perf` and run on the performance VM.
 
 The system service bounds the queue, checkout, build and tests at 07:45 IST.

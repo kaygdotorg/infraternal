@@ -17,7 +17,7 @@
  * argument are how a list leaves and comes back (`persist.ts` writes it to the device and to the account); anything read back is
  * checked by {@link restore}, so a damaged or hand-edited copy can never put a theme out of range.
  */
-import { CUSTOM_ID, DEFAULT_CUSTOM, DEFAULT_CUSTOM_SOLID, DEFAULT_GRADIENT, GRADIENT_IDS, MAX_STOPS, MIN_STOPS, SOLID_CUSTOM_ID, SOLID_IDS, type CustomGradient } from "./backgrounds";
+import { CUSTOM_ID, DEFAULT_CUSTOM, DEFAULT_CUSTOM_SOLID, DEFAULT_GRADIENT, GRADIENT_IDS, MAX_STOPS, MIN_STOPS, PICTURE_ID, SOLID_CUSTOM_ID, SOLID_IDS, type CustomGradient } from "./backgrounds";
 import { fontById } from "../../../../../packages/ui/src/fonts";
 import { THEMES } from "../../../../../packages/ui/src/themes";
 import { migratePreviousUiBase, UI_BASE } from "../../../../../packages/ui/src/ui-scale";
@@ -129,7 +129,7 @@ const clamp = (v: unknown, lo: number, hi: number, fallback: number): number => 
 /** Accepts one six-digit CSS hex colour. */
 const isHex = (v: unknown): v is string => typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v);
 /** Checks whether a saved background id belongs to a built-in option. */
-const isBackground = (v: unknown): v is string => typeof v === "string" && (v === CUSTOM_ID || v === SOLID_CUSTOM_ID || SOLID_IDS.includes(v) || GRADIENT_IDS.includes(v));
+const isBackground = (v: unknown): v is string => typeof v === "string" && (v === CUSTOM_ID || v === SOLID_CUSTOM_ID || v === PICTURE_ID || SOLID_IDS.includes(v) || GRADIENT_IDS.includes(v));
 
 /**
  * Reads a saved list back, field by field, so a damaged or edited copy can never put a theme out of range: a number outside its range is
@@ -156,7 +156,7 @@ export function restore(saved: unknown): SavedThemes | undefined {
   for (const item of raw.themes.slice(0, MAX_THEMES) as Array<Partial<Record<keyof AppearanceTheme, unknown>>>) {
     if (typeof item !== "object" || item === null || typeof item.id !== "string" || !item.id || themes.some((t) => t.id === item.id)) continue;
     const builtId = (BUILT_IN_IDS as readonly string[]).includes(item.id) ? (item.id as (typeof BUILT_IN_IDS)[number]) : undefined;
-    const base = builtId ? builtIn(builtId, basics) : { ...builtIn("tinted", basics), id: item.id, name: "Theme" };
+    const base = builtId ? builtIn(builtId, basics) : { ...builtIn("tinted", basics), id: item.id, name: "Preset" };
     const custom = item.custom as Partial<CustomGradient> | undefined;
     const stops = Array.isArray(custom?.stops) ? custom.stops.filter(isHex).slice(0, MAX_STOPS) : [];
     themes.push({
@@ -231,7 +231,7 @@ export function createThemeStore(basics: Basics, saved?: unknown, start: string 
       if (list.length >= MAX_THEMES) return find(current)!;
       const serial = nextSerial(list);
       const source = find(current)!;
-      const made: AppearanceTheme = { ...copyTheme(source), id: `custom-${serial}`, name: `Theme ${list.length + 1}` };
+      const made: AppearanceTheme = { ...copyTheme(source), id: `custom-${serial}`, name: `Preset ${list.length + 1}` };
       list = [...list, made];
       current = made.id;
       emit();

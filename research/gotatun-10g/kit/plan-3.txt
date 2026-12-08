@@ -1,0 +1,12 @@
+ring-2+2-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-mimalloc-2+2-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring-mimalloc | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-jemalloc-2+2-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring-jemalloc | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-1+1-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring | 1 | 3 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-mimalloc-1+1-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring-mimalloc | 1 | 3 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-jemalloc-1+1-p8-r1 | engine | /home/claude/j1970/bin/gotatun-ring-jemalloc | 1 | 3 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-jemalloc-1+1-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring-jemalloc | 1 | 3 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-mimalloc-1+1-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring-mimalloc | 1 | 3 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-1+1-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring | 1 | 3 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-jemalloc-2+2-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring-jemalloc | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-mimalloc-2+2-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring-mimalloc | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | - | -
+ring-2+2-p8-r2 | engine | /home/claude/j1970/bin/gotatun-ring | 1,2 | 3,4 | 5 | 0 | 8 | cubic | 20 | - | -

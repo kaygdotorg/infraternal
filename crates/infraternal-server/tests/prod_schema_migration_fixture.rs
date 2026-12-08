@@ -44,7 +44,7 @@ const DEVICE_HOST_MODE_VERSION: i64 = 20_261_125_055_624;
 /// When a branch adds a migration that intentionally prunes or rewrites rows in
 /// an existing table before the next release refreshes the fixture, list that
 /// table name here and add a targeted assertion for its new state.
-const TRANSFORMED_TABLES: &[&str] = &[];
+const TRANSFORMED_TABLES: &[&str] = &["api_keys"];
 
 /// A private temporary directory holding one copied fixture database, removed on drop.
 struct FixtureCopy {
@@ -306,6 +306,52 @@ fn assert_rows_preserved(before: &DatabaseSnapshot, after: &DatabaseSnapshot, st
     }
 }
 
+/// Check the API-key migration keeps its live fixture key and removes the stale verifier.
+async fn assert_api_key_upgrade_state(pool: &SqlitePool) {
+    let active: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT id,user_id,device,inventory_order FROM api_keys ORDER BY inventory_order",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("query active API keys after migrations");
+    assert_eq!(
+        active.len(),
+        1,
+        "only the future-dated fixture key stays active"
+    );
+    assert_eq!(active[0].1, "u-owner");
+    assert_eq!(active[0].2, "fixture-cli");
+    assert_eq!(active[0].3, 1);
+    assert_eq!(active[0].0.len(), 64, "the active key has a public ID");
+    assert!(
+        active[0]
+            .0
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    );
+
+    let stale_verifier_remains: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash='apikey-alice-dead')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("check whether the stale API-key verifier remains");
+    assert!(
+        !stale_verifier_remains,
+        "the stale ended key loses its verifier"
+    );
+    let ended_has_verifier: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('api_key_ended') WHERE name='token_hash')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("check whether ended-key history has a verifier column");
+    assert!(
+        !ended_has_verifier,
+        "ended-key history has no verifier column"
+    );
+}
+
 /// Assert the checked-in fixture exercises every required domain shape so the
 /// migration suite never silently degrades to an empty or trivial database.
 fn assert_fixture_coverage(path: &Path, snapshot: &DatabaseSnapshot) {
@@ -398,6 +444,7 @@ async fn prod_schema_fixture_applies_pending_migrations_and_preserves_rows() {
         .run(&pool)
         .await
         .expect("re-running migrations on fixture must be idempotent");
+    assert_api_key_upgrade_state(&pool).await;
 
     let recorded: Vec<(i64, Vec<u8>, bool)> =
         sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
@@ -553,6 +600,7 @@ async fn prod_schema_fixture_exercises_synthetic_pending_migration_and_byte_pres
         .run(&pool)
         .await
         .expect("re-running synthetic pending migration must be idempotent");
+    assert_api_key_upgrade_state(&pool).await;
     pool.close().await;
 
     assert_sqlite_healthy(copy.path(), "after synthetic pending migration");

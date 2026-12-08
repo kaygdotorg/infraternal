@@ -33,6 +33,10 @@ use uuid::Uuid;
 /// The one action catalogue for every adapter: core server actions, server-side socket
 /// plugins (host inventory, canvas, ...) and the infraternal agent's compiled descriptors.
 fn shared_action(state: &WebSocketState, action_id: &str) -> Option<ActionDef> {
+    #[cfg(feature = "mesh")]
+    if action_id == crate::logs_access::SEARCH.id {
+        return Some(crate::logs_access::SEARCH);
+    }
     infraternal_plugin_api::CORE_API_ACTIONS
         .iter()
         .chain(infraternal_plugin_api::KEY_ACTIONS)
@@ -93,7 +97,7 @@ const PENDING_AUDIT_SECONDS: i64 = 3600;
 /// Retention runs at most this often, piggybacked on an audit write; there is no idle task.
 const PRUNE_INTERVAL_SECONDS: i64 = 3600;
 
-/// Apply the audit retention bound, expire never-finished rows, and drop long-dead keys.
+/// Apply the audit retention bound, expire never-finished rows, and drop old key records.
 pub(crate) async fn prune_audit(pool: &SqlitePool, now: i64) -> Result<(), sqlx::Error> {
     let cutoff = now.saturating_sub(AUDIT_RETENTION_SECONDS);
     let mut tx = infraternal_plugin_api::storage::begin_immediate(pool).await?;
@@ -115,8 +119,7 @@ pub(crate) async fn prune_audit(pool: &SqlitePool, now: i64) -> Result<(), sqlx:
         .bind(READ_AUDIT_MAX_ROWS)
         .execute(&mut *tx)
         .await?;
-    // A dead key's `expires_at` is its expiry or revocation time. Past the audit bound no
-    // row names it any more, and a later call with it is simply an unknown bearer.
+    // Legacy dead rows hold their revocation time in `expires_at`; old hashes can now go.
     sqlx::query("DELETE FROM api_keys WHERE dead=1 AND expires_at<?")
         .bind(cutoff)
         .execute(&mut *tx)
@@ -129,6 +132,8 @@ const KEY_CALLS_PER_WINDOW: u16 = 30;
 /// Calls per minute shared by every bearer that names no stored key. These are refused from
 /// a read, never take the writer and write no audit row; the bucket only bounds that read load.
 const UNKNOWN_CALLS_PER_WINDOW: u16 = 60;
+/// How long a key hash may identify a private action bucket after its database row is gone.
+const RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
 
 /// Fixed one-minute window. A backward clock jump cannot give a key extra attempts.
 #[derive(Debug, Default)]
@@ -140,11 +145,11 @@ struct RateLimit {
 }
 
 impl RateLimit {
+    /// Allow a call while this fixed window has capacity.
     fn admit(&mut self, now: i64, max_calls: u16) -> bool {
-        const WINDOW_SECONDS: i64 = 60;
         if self.used == 0 {
             self.start = now;
-        } else if now >= self.start.saturating_add(WINDOW_SECONDS) {
+        } else if now >= self.start.saturating_add(RATE_LIMIT_WINDOW_SECONDS) {
             self.start = now;
             self.used = 0;
             self.denial_audited = false;
@@ -162,8 +167,9 @@ impl RateLimit {
         !std::mem::replace(&mut self.denial_audited, true)
     }
 
+    /// Return whether this bucket has passed its one-minute window.
     fn stale(&self, now: i64) -> bool {
-        self.used == 0 || now >= self.start.saturating_add(60)
+        self.used == 0 || now >= self.start.saturating_add(RATE_LIMIT_WINDOW_SECONDS)
     }
 }
 
@@ -220,11 +226,42 @@ fn review_fields(input: &mut Value) -> Result<(bool, Option<String>, String), St
     Ok((dry_run, token, binding))
 }
 
+/// Per-process action limits. Key buckets use only bearer hashes, never bearer text.
 #[derive(Default)]
 struct Limits {
-    /// Only stored keys get an entry, so random bearers cannot fill or evict this map.
+    /// Stored keys and recently ended keys keep their own bucket for the current window.
     keys: HashMap<String, RateLimit>,
     unknown: RateLimit,
+}
+
+impl Limits {
+    /// Drop stale hashes when another request arrives, without an idle timer or wakeup.
+    fn prune_stale_keys(&mut self, now: i64) {
+        self.keys.retain(|_, limit| !limit.stale(now));
+    }
+
+    /// Charge a key found in storage, keeping the map bounded to 4096 active windows.
+    fn admit_stored_key(&mut self, key_hash: &str, now: i64) -> bool {
+        self.prune_stale_keys(now);
+        if self.keys.len() >= 4096 && !self.keys.contains_key(key_hash) {
+            return false;
+        }
+        self.keys
+            .entry(key_hash.to_owned())
+            .or_default()
+            .admit(now, KEY_CALLS_PER_WINDOW)
+    }
+
+    /// Charge a missing key to its recent private bucket, or to the shared unknown bucket.
+    /// The private hash expires with its one-minute window after the database row is removed.
+    fn admit_missing_key(&mut self, key_hash: &str, now: i64) -> bool {
+        self.prune_stale_keys(now);
+        if let Some(limit) = self.keys.get_mut(key_hash) {
+            limit.admit(now, KEY_CALLS_PER_WINDOW)
+        } else {
+            self.unknown.admit(now, UNKNOWN_CALLS_PER_WINDOW)
+        }
+    }
 }
 
 /// Safe identity for audit rows. The bearer value is never retained in the request state.
@@ -325,13 +362,11 @@ impl ActionGuard {
         action_id: &'static str,
     ) -> Result<AdmittedKey, StatusCode> {
         let ChargedKey { key, ended } = self.charge_token(token, action_id).await?;
-        if let Some(dead) = ended {
+        if ended.is_some() {
             let now =
                 crate::runtime::unix_seconds().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if !dead {
-                // J90 tombstones a key whose stored expiry passed; the refusal is the point.
-                let _ = self.auth.api_authorize_key_hash(&key.key_id, "").await;
-            }
+            // Expired keys and legacy revoked rows both move to secret-free history on refusal.
+            let _ = self.auth.api_authorize_key_hash(&key.key_id, "").await;
             self.audit_denied(&key.key_id, &key.person_id, action_id, now)
                 .await;
             return Err(StatusCode::FORBIDDEN);
@@ -356,12 +391,7 @@ impl ActionGuard {
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let Some((person_id, dead, expires_at)) = row else {
-            let admitted = self
-                .limits
-                .lock()
-                .await
-                .unknown
-                .admit(now, UNKNOWN_CALLS_PER_WINDOW);
+            let admitted = self.limits.lock().await.admit_missing_key(&key_id, now);
             return Err(if admitted {
                 StatusCode::FORBIDDEN
             } else {
@@ -509,25 +539,14 @@ impl ActionGuard {
         Ok(())
     }
 
+    /// Charge a stored key hash against its private action window.
     async fn admit(&self, key_id: &str, now: i64) -> bool {
-        let mut limits = self.limits.lock().await;
-        // Entries exist only for stored keys; the cap is a backstop, not a working limit.
-        if limits.keys.len() >= 4096 {
-            limits.keys.retain(|_, limit| !limit.stale(now));
-        }
-        if limits.keys.len() >= 4096 && !limits.keys.contains_key(key_id) {
-            return false;
-        }
-        limits
-            .keys
-            .entry(key_id.to_owned())
-            .or_default()
-            .admit(now, KEY_CALLS_PER_WINDOW)
+        self.limits.lock().await.admit_stored_key(key_id, now)
     }
 
-    /// Write this key's one `denied` row for the current window; later refusals in the same
-    /// window are counted by the limiter only. Scope denials and revoked or expired keys keep
-    /// their owner attribution.
+    /// Write one `denied` row for a stored key in the current window. The first expiry or
+    /// revocation refusal keeps owner attribution; later bearer uses are unknown after its verifier
+    /// has moved out of the key table.
     async fn audit_denied(&self, key_id: &str, person_id: &str, action_id: &str, now: i64) {
         let first = self
             .limits
@@ -943,6 +962,10 @@ async fn action(
     );
     if action.effect == Effect::Read {
         // Reads are counted per key and minute, not written one row per call (J154 P2-1).
+        #[cfg(feature = "mesh")]
+        let log_machine = (action.id == crate::logs_access::SEARCH.id)
+            .then(|| audit_target(&input).and_then(|machine| machine.parse().ok()))
+            .flatten();
         let result = run_action(
             &api,
             action,
@@ -956,6 +979,30 @@ async fn action(
         let ok = matches!(result, Ok((_, true)));
         if let Err(status) = api.guard.record_read(&identity, action.id, ok, now).await {
             return answer_status(status);
+        }
+        #[cfg(feature = "mesh")]
+        if let Some(machine) = log_machine
+            && !matches!(result, Err(StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN))
+            && let Err(status) =
+                crate::logs_access::authorize_reply(&api.pool, &api.guard.auth, &identity, machine)
+                    .await
+        {
+            return answer_status(status);
+        }
+        #[cfg(feature = "mesh")]
+        if matches!(result, Err(StatusCode::SERVICE_UNAVAILABLE))
+            && action.id == crate::logs_access::SEARCH.id
+            && let Some(message) = api
+                .sessions
+                .logs_role
+                .as_deref()
+                .and_then(crate::logs_role::Role::read_unavailable)
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": message})),
+            )
+                .into_response();
         }
         return match result {
             Ok((value, true)) => value.into_response(),
@@ -1140,6 +1187,16 @@ async fn run_action(
             )
             .await
         }
+        #[cfg(feature = "mesh")]
+        "logs.summary.search" => crate::logs_access::search(
+            api.sessions.logs_role.as_deref(),
+            &api.pool,
+            &identity.person_id,
+            input,
+            now,
+        )
+        .await
+        .map(|(value, ok)| (Json(value), ok)),
         "server.status" if !action.fresh_passkey => {
             server_status(&api.pool).await.map(|value| (value, true))
         }
@@ -1342,6 +1399,7 @@ async fn forget_host(
 #[cfg(test)]
 mod tests {
     use super::{KEY_CALLS_PER_WINDOW, RateLimit, bearer_only, bearer_token};
+    use super::{Limits, UNKNOWN_CALLS_PER_WINDOW};
     use axum::http::{HeaderMap, HeaderValue, header};
 
     /// The shared catalogue exposes Forget only with hosts:write and a required review.
@@ -1655,5 +1713,27 @@ mod tests {
             limit.first_denial(),
             "a new window may audit one denial again"
         );
+    }
+
+    /// An ended key keeps its hash-only bucket for the current window, then joins the unknown pool.
+    #[test]
+    fn ended_key_bucket_expires_and_unknown_bearers_still_share_a_limit() {
+        let mut limits = Limits::default();
+        let ended_hash = "hash-of-ended-key";
+
+        assert!(limits.admit_stored_key(ended_hash, 100));
+        for _ in 1..KEY_CALLS_PER_WINDOW {
+            assert!(limits.admit_missing_key(ended_hash, 100));
+        }
+        assert!(!limits.admit_missing_key(ended_hash, 100));
+
+        assert!(limits.admit_missing_key("unknown-one", 100));
+        assert!(limits.admit_missing_key("unknown-two", 100));
+        assert!(limits.admit_missing_key(ended_hash, 160));
+        assert!(!limits.keys.contains_key(ended_hash));
+        for _ in 1..UNKNOWN_CALLS_PER_WINDOW {
+            assert!(limits.admit_missing_key("another-unknown", 160));
+        }
+        assert!(!limits.admit_missing_key("last-unknown", 160));
     }
 }

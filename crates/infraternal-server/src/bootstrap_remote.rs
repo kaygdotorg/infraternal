@@ -1885,7 +1885,7 @@ mod tests {
     #[path = "../bootstrap_breakit2_tests.rs"]
     mod breakit2_live;
 
-    /// Real add-host mesh lifecycles in owned disposable containers [263], #201.
+    /// Exercises real add-host mesh lifecycles in owned disposable containers [263], #201.
     #[cfg(all(feature = "mesh-transport-proof", target_os = "linux"))]
     #[path = "../bootstrap_mesh_acceptance_tests.rs"]
     mod mesh_acceptance;
@@ -1920,13 +1920,9 @@ mod tests {
     #[path = "../bootstrap_takeover_tests.rs"]
     mod takeover;
 
-    mod retirement_contention {
-        //! A separate SQLite writer can outlive the connection's busy timeout.
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/bootstrap_retirement_contention_tests.rs"
-        ));
-    }
+    /// A separate SQLite writer can outlive the connection's busy timeout.
+    #[path = "../bootstrap_retirement_contention_tests.rs"]
+    mod retirement_contention;
 
     struct Signer(Option<CaMaterial>);
     impl CaKeySource for Signer {

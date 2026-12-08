@@ -113,7 +113,18 @@ struct Fixture {
     asked: mpsc::UnboundedReceiver<Asked>,
     service: Arc<NodeService>,
     terminals: Arc<Terminals>,
-    _mesh: watch::Sender<Option<MeshView>>,
+    /// Keeps the view live and lets tests apply a peer change.
+    #[cfg_attr(
+        not(feature = "logs"),
+        expect(dead_code, reason = "keeps the fixture view live")
+    )]
+    mesh: watch::Sender<Option<MeshView>>,
+    /// The test collector reached over the shared listener.
+    #[cfg(feature = "logs")]
+    logs: Arc<crate::node_logs::Logs>,
+    /// The collector's assigned generation in a fresh fixture.
+    #[cfg(feature = "logs")]
+    assignment: Uuid,
     _tasks: Vec<Owned>,
     _directory: infraternal_test_support::SocketTempDir,
 }
@@ -143,6 +154,14 @@ impl Fixture {
 
     /// The same listener, admitting only sources that `peer` owns.
     async fn with_peer(peer: IpAddr) -> Self {
+        Self::with_handlers(peer, |handlers| handlers).await
+    }
+
+    /// Allow a test to supply a connection adapter around the same service handlers.
+    async fn with_handlers(
+        peer: IpAddr,
+        adapt: impl FnOnce(Vec<Arc<dyn Handler>>) -> Vec<Arc<dyn Handler>>,
+    ) -> Self {
         let session = Uuid::new_v4();
         let directory = crate::socket_test_dir(format!("state/sessions/{}.sock", session.simple()));
         let state = sessions::state(Some(directory.path().join("state"))).unwrap();
@@ -165,6 +184,12 @@ impl Fixture {
         let host = Uuid::new_v4();
         let leaf = node_fixtures::host(&ca, host);
         let terminals = Arc::new(Terminals::new(state.clone(), PathBuf::from("/nonexistent")));
+        #[cfg(feature = "logs")]
+        let logs = crate::node_logs::Logs::shared(state.join("logs-summary.sqlite"));
+        #[cfg(feature = "logs")]
+        let assignment = Uuid::new_v4();
+        #[cfg(feature = "logs")]
+        logs.set_collector(Some(assignment));
         let service = NodeService::new(
             Node {
                 host,
@@ -177,7 +202,11 @@ impl Fixture {
                 }),
                 state: state.clone(),
             },
-            vec![Arc::clone(&terminals) as Arc<dyn Handler>],
+            adapt(vec![
+                Arc::clone(&terminals) as Arc<dyn Handler>,
+                #[cfg(feature = "logs")]
+                logs.clone(),
+            ]),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -197,7 +226,11 @@ impl Fixture {
             asked,
             service,
             terminals,
-            _mesh: mesh,
+            mesh,
+            #[cfg(feature = "logs")]
+            logs,
+            #[cfg(feature = "logs")]
+            assignment,
             _tasks: vec![shim, accept],
             _directory: directory,
         }
@@ -210,8 +243,13 @@ impl Fixture {
 
     /// A signed permission for `grant` with `scopes`.
     fn permit(&self, grant: Grant, scopes: &[Scope]) -> Vec<u8> {
+        self.permit_as(Subject::Person(self.person), grant, scopes)
+    }
+
+    /// Sign one permission for a chosen caller kind using the common test CA.
+    fn permit_as(&self, subject: Subject, grant: Grant, scopes: &[Scope]) -> Vec<u8> {
         let permission = Permission::new(
-            Subject::Person(self.person),
+            subject,
             self.host,
             grant,
             scopes.to_vec(),
@@ -220,6 +258,49 @@ impl Fixture {
             now() + 60,
         );
         node_permission::sign(&permission, &self.grant.certificate, &self.grant.key).unwrap()
+    }
+
+    /// Sign one producer for the current assignment and fixture Mesh peer.
+    #[cfg(feature = "logs")]
+    fn logs_permit(&self, source: Uuid) -> Vec<u8> {
+        self.permit_as(
+            Subject::Node(source),
+            Grant::LogsDeliver {
+                assignment: self.assignment,
+                peer: 2,
+            },
+            &[Scope::Write],
+        )
+    }
+
+    /// Admit a logs producer through the same TLS path as terminals.
+    #[cfg(feature = "logs")]
+    async fn admit_logs(&self, permission: &[u8]) -> io::Result<Client> {
+        self.logs_request(permission, serde_json::json!({})).await
+    }
+
+    /// Present the request verbatim so the collector decides what to accept.
+    #[cfg(feature = "logs")]
+    async fn logs_request(
+        &self,
+        permission: &[u8],
+        request: serde_json::Value,
+    ) -> io::Result<Client> {
+        tokio::time::timeout(
+            BOUND,
+            Client::admit(
+                self.address,
+                self.host,
+                std::slice::from_ref(&self.ca.certificate),
+                permission,
+                &self.client,
+                request,
+                None,
+            ),
+        )
+        .await
+        .expect("logs admission must finish")
+        .map(|(client, _)| client)
     }
 
     /// A signed permission to read and type in the fixture's session.
@@ -272,6 +353,11 @@ impl Fixture {
             .expect("the shim ended")
     }
 }
+
+/// Exercise the collector's admission and frame refusals over the node listener.
+#[cfg(feature = "logs")]
+#[path = "node_service_logs_tests.rs"]
+mod logs_refusals;
 
 /// Read until the output holds `marker`.
 async fn output_until(client: &mut Client, marker: &[u8]) {
@@ -1078,5 +1164,160 @@ async fn only_a_signed_renewal_for_the_same_stream_moves_its_end() {
             .await
             .is_err(),
         "the signed renewal moved the end later"
+    );
+}
+
+/// The collector stores the producer snapshot and ends its stream when the
+/// producer loses its Mesh membership. Dedicated reads remain off.
+#[cfg(feature = "logs")]
+#[tokio::test]
+async fn a_logs_writer_loses_its_stream_when_the_machine_is_removed() {
+    let fixture = Fixture::new().await;
+    let machine = Uuid::new_v4();
+    let write = fixture.logs_permit(machine);
+    let (mut producer, _) = Client::admit(
+        fixture.address,
+        fixture.host,
+        std::slice::from_ref(&fixture.ca.certificate),
+        &write,
+        &fixture.client,
+        serde_json::json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    let snapshot = serde_json::to_vec(&serde_json::json!({
+        "captured": now() + 30,
+        "groups": [{ "event": "service_failed", "repeat": 7 }]
+    }))
+    .unwrap();
+    producer
+        .send(&Frame::Call {
+            call_id: 2,
+            action_id: "logs.summary.replace",
+            input_json: &snapshot,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        producer.receive().await.unwrap(),
+        Frame::Result {
+            call_id: 2,
+            ok: true,
+            ..
+        }
+    ));
+
+    let read = fixture.permit(Grant::LogsRead { machine }, &[Scope::Read]);
+    assert!(
+        Client::admit(
+            fixture.address,
+            fixture.host,
+            std::slice::from_ref(&fixture.ca.certificate),
+            &read,
+            &fixture.client,
+            serde_json::json!({ "query": "failed" }),
+            None,
+        )
+        .await
+        .is_err()
+    );
+    assert!(fixture.state.join("logs-summary.sqlite").is_file());
+
+    fixture.mesh.send_replace(None);
+    closed(&mut producer).await;
+}
+
+/// An old permit must stay refused after the same collector is reassigned.
+#[cfg(feature = "logs")]
+#[tokio::test]
+async fn an_old_logs_permit_cannot_reenter_after_reassignment() {
+    let fixture = Fixture::new().await;
+    let write = fixture.logs_permit(Uuid::new_v4());
+    let mut producer = fixture.admit_logs(&write).await.unwrap();
+    fixture.logs.set_collector(None);
+    fixture.logs.set_collector(Some(Uuid::new_v4()));
+    closed(&mut producer).await;
+    assert!(fixture.admit_logs(&write).await.is_err());
+}
+
+/// Mesh address reuse must close the old producer and refuse its permit.
+#[cfg(feature = "logs")]
+#[tokio::test]
+async fn a_new_peer_at_the_same_address_cannot_keep_a_logs_stream() {
+    let fixture = Fixture::new().await;
+    let write = fixture.logs_permit(Uuid::new_v4());
+    let mut producer = fixture.admit_logs(&write).await.unwrap();
+    let mut replacement = view(fixture.address.ip());
+    let old = replacement.peers.remove(&2).unwrap();
+    replacement.peers.insert(3, old);
+    fixture.mesh.send_replace(Some(replacement));
+    closed(&mut producer).await;
+    assert!(fixture.admit_logs(&write).await.is_err());
+}
+
+/// The last free collector slot returns when a live producer loses its grant.
+#[cfg(feature = "logs")]
+#[tokio::test]
+async fn withdrawal_returns_a_collector_slot_at_capacity() {
+    let fixture = Fixture::new().await;
+    let _occupied = fixture.logs.reserve_all_but_one().unwrap();
+    let first = fixture.logs_permit(Uuid::new_v4());
+    let next = fixture.logs_permit(Uuid::new_v4());
+    let mut producer = fixture.admit_logs(&first).await.unwrap();
+    assert!(fixture.admit_logs(&next).await.is_err());
+    fixture.mesh.send_replace(None);
+    closed(&mut producer).await;
+    fixture.mesh.send_replace(Some(view(fixture.address.ip())));
+    fixture.admit_logs(&next).await.unwrap();
+}
+
+/// The real connection expires before dispatch when its held frame becomes ready.
+#[cfg(feature = "logs")]
+#[tokio::test]
+async fn logs_expiry_wins_against_a_ready_frame_on_an_admitted_connection() {
+    let fixture = Fixture::new().await;
+    let machine = Uuid::new_v4();
+    let permit = fixture.logs_permit(machine);
+    let mut producer = fixture.admit_logs(&permit).await.unwrap();
+    let (received, release, dispatched) = fixture.logs.probe_next_frame();
+    let snapshot = serde_json::to_vec(&serde_json::json!({
+        "captured": now(),
+        "groups": [{"event": "service_failed", "repeat": 7}]
+    }))
+    .unwrap();
+    producer
+        .send(&Frame::Call {
+            call_id: 2,
+            action_id: crate::node_logs::DELIVER_ACTION,
+            input_json: &snapshot,
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::timeout(BOUND, received)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::pause();
+    let remaining = deadline.duration_since(tokio::time::Instant::now());
+    assert!(
+        !remaining.is_zero(),
+        "producer expired before becoming ready"
+    );
+    release.send(()).unwrap();
+    tokio::time::advance(remaining + Duration::from_millis(1)).await;
+    closed(&mut producer).await;
+    tokio::time::resume();
+    assert!(dispatched.await.is_err(), "the ready frame won over expiry");
+    assert_eq!(
+        fixture
+            .logs
+            .store()
+            .await
+            .unwrap()
+            .search(machine, "failed", i64::try_from(now()).unwrap(),)
+            .await
+            .unwrap(),
+        [] as [infraternal_plugin_logs::Group; 0],
     );
 }

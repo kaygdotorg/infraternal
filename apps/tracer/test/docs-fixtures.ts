@@ -11,6 +11,7 @@ import type { PrototypeHostFixture } from "./prototype-fixtures";
 /** A session as the docs show it, found by the id the fixtures already use. */
 interface DocsSession { name: string; lastOutput: string; busyProgram?: string; screen: string[] }
 
+/** Makes a prompt for the clean example terminals. */
 const prompt = (user: string, host: string, path = "~"): string => `${user}@${host}:${path}$`;
 
 /** By session id (they stay as the fixtures have them; only what a reader sees changes). */
@@ -64,4 +65,29 @@ export function docsSessionHosts<T extends { id: string; sessions: InventorySess
     const docs = SESSIONS[session.id];
     return docs ? { ...session, name: docs.name, lastOutput: docs.lastOutput, ...(docs.busyProgram ? { running: docs.busyProgram } : {}), screen: docs.screen } : session;
   }) }));
+}
+
+
+/** Remote machines exposed to the docs shell by the live host-list fixture. */
+export const docsShellHosts = [
+  { id: "00000000-0000-4000-8000-000000000081", name: "media-server", online: true, os: "Linux", user: "maya" },
+  { id: "00000000-0000-4000-8000-000000000082", name: "raspberry-pi", online: true, os: "Linux", user: "pi" },
+] as const;
+
+/** Gives a new terminal its example screen, using the local host when no remote ID was requested. */
+export function docsTerminalOutput(hostId: unknown): Uint8Array {
+  const host = docsShellHosts.find((entry) => entry.id === hostId);
+  const session = host?.name === "media-server" ? SESSIONS["flake-dev"] : host?.name === "raspberry-pi" ? SESSIONS["apt-watch"] : SESSIONS.deploy;
+  return new TextEncoder().encode(session!.screen.join("\r\n"));
+}
+
+/** Answers the startup inspection and the confirmed switch and restore in the docs clip. */
+export function docsStartupReply(op: unknown): Record<string, unknown> | undefined {
+  switch (op) {
+    case "get": return { global_enabled: true };
+    case "inspect": return { multiplexer: "tmux", proposal: { file: ".zshrc", guard: '[ -n "$INFRATERNAL_SESSION" ] || tmux' } };
+    case "apply":
+    case "undo": return {};
+    default: return undefined;
+  }
 }

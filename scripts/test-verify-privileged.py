@@ -112,7 +112,7 @@ class PrivilegedAreas(unittest.TestCase):
             ('crates/plugins/ssh/src/install/setup_scripts.rs', {'install'}),
             ('crates/plugins/remote/src/uninstall.rs', {'install'}),
             ('crates/plugins/proxy/src/cgroup.rs', {'proxy'}),
-            ('crates/plugins/mesh/tests/kernel.rs', {'mesh'}),
+            ('crates/plugins/mesh/tests/gotatun_restore.rs', {'mesh'}),
             ('crates/infraternal-mesh/src/lib.rs', {'mesh'}),
             ('crates/infraternal-server/src/mesh_api_tests/identity.rs', {'mesh'}),
             ('crates/infraternal/src/main.rs', {'install'}),
@@ -215,10 +215,11 @@ class PrivilegedAreas(unittest.TestCase):
         """Allow skips for the privileged row and for cross-checks that run on Linux."""
         rust = (Path(__file__).resolve().parent / 'verify.d/rust.sh').read_text()
         calls = [line.strip() for line in rust.splitlines() if line.strip().startswith('rust_run_gate_skippable ')]
-        self.assertEqual(calls, ['rust_run_gate_skippable "macOS compile" rust_check_macos_compile',
-                                 'rust_run_gate_skippable "iOS compile" rust_check_ios_compile',
-                                 'rust_run_gate_skippable "Windows compile" rust_check_windows_compile',
-                                 'rust_run_gate_skippable "privileged integration" verify_privileged'])
+        # Which rows may skip is the rule; where a lane lists them is not (#789 moved them).
+        self.assertEqual(sorted(calls), sorted(['rust_run_gate_skippable "macOS compile" rust_check_macos_compile',
+                                                'rust_run_gate_skippable "iOS compile" rust_check_ios_compile',
+                                                'rust_run_gate_skippable "Windows compile" rust_check_windows_compile',
+                                                'rust_run_gate_skippable "privileged integration" verify_privileged']))
 
     def test_gaps_are_named(self):
         """Real-root behaviour the row cannot reach is stated, not silently skipped."""
@@ -277,10 +278,10 @@ class IgnoredSelection(unittest.TestCase):
         self.assertIsNone(p.target_of('fuzz/fuzz_targets/x.rs', 'lib'))
 
     def test_real_tree_finds_mesh_namespace_tests(self):
-        """The real mesh package yields its kernel and namespace tests, so the scan is not dead."""
+        """The real mesh package yields its `GotaTun` and namespace tests, so the scan is not dead."""
         root = Path(__file__).resolve().parents[1]
         found = p.privileged_ignored(root, 'infraternal-plugin-mesh', 'crates/plugins/mesh')
-        for target in ('test:kernel', 'test:proxy_ingress_namespace', 'test:review_retire_ownership'):
+        for target in ('test:gotatun_restore', 'test:proxy_ingress_namespace', 'test:review_retire_ownership'):
             self.assertIn(target, found)
 
     def test_review_wrappers_keep_their_required_mounts(self):

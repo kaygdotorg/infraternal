@@ -135,8 +135,15 @@ pub(super) fn router(auth: Auth) -> Router {
         .with_state(auth)
 }
 
-/// A web page needs the normal unlocked session and the deployment's exact Origin.
-async fn web_session(auth: &Auth, headers: &HeaderMap, now: i64) -> HttpResult<WebSession> {
+/// A web page needs the normal unlocked session and the deployment's exact Origin. With `fresh`, the session must also
+/// be inside the browser admin window (D333, D423): linking a browser is an ordinary admin change. A closed window is
+/// 428 through the one shared check (`Auth::fresh_session`), so the page can ask for the passkey in place and repeat.
+async fn web_session(
+    auth: &Auth,
+    headers: &HeaderMap,
+    now: i64,
+    fresh: bool,
+) -> HttpResult<WebSession> {
     if headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
@@ -145,10 +152,12 @@ async fn web_session(auth: &Auth, headers: &HeaderMap, now: i64) -> HttpResult<W
         return Err(StatusCode::FORBIDDEN);
     }
     let cookie = http::cookie(headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let session = auth
-        .session(cookie, now)
-        .await
-        .map_err(|error| authority_error(&error))?;
+    let session = if fresh {
+        auth.fresh_session(cookie, now).await
+    } else {
+        auth.session(cookie, now).await
+    }
+    .map_err(|error| authority_error(&error))?;
     Ok(WebSession {
         user: session.user_id,
         hash: crypto::hash(cookie),
@@ -159,6 +168,7 @@ async fn web_session(auth: &Auth, headers: &HeaderMap, now: i64) -> HttpResult<W
 fn authority_error(error: &super::Error) -> StatusCode {
     match error {
         super::Error::Denied => StatusCode::UNAUTHORIZED,
+        super::Error::FreshRequired => StatusCode::PRECONDITION_REQUIRED,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
@@ -188,14 +198,14 @@ async fn session_expiry(auth: &Auth, session: &WebSession, time: i64) -> HttpRes
         .map_err(|error| authority_error(&error))
 }
 
-/// Issue a short-lived ticket for a key named by a live product session.
+/// Issue a short-lived ticket for a key named by a live product session. Needs the admin window (see above).
 async fn approve(
     State(auth): State<Auth>,
     headers: HeaderMap,
     Json(body): Json<Key>,
 ) -> HttpResult<Json<Value>> {
     let time = now(&auth)?;
-    let session = web_session(&auth, &headers, time).await?;
+    let session = web_session(&auth, &headers, time, true).await?;
     let key = public_key(&body)?;
     PublicKey::from_bytes(&key).map_err(|_| StatusCode::BAD_REQUEST)?;
     let ticket = crypto::random();
@@ -341,7 +351,7 @@ async fn status(
     Json(body): Json<Id>,
 ) -> HttpResult<Json<Value>> {
     let time = now(&auth)?;
-    let caller = web_session(&auth, &headers, time).await?;
+    let caller = web_session(&auth, &headers, time, false).await?;
     let owner = auth
         .extension_profiles
         .grants()
@@ -369,7 +379,7 @@ async fn revoke(
     headers: HeaderMap,
     Json(body): Json<Id>,
 ) -> HttpResult<StatusCode> {
-    let caller = web_session(&auth, &headers, now(&auth)?).await?;
+    let caller = web_session(&auth, &headers, now(&auth)?, false).await?;
     let mut grants = auth.extension_profiles.grants();
     let key = grants
         .profiles
@@ -569,6 +579,35 @@ mod tests {
             .unwrap(),
         );
         headers
+    }
+
+    /// Approving needs the admin window: a closed window answers 428 and a new tap lets the same request through.
+    #[tokio::test]
+    async fn approve_needs_the_admin_window_and_a_new_tap_reopens_it() {
+        let (auth, token, web, _) = fixture().await;
+        let app = crate::runtime::test_auth_admission_router(auth.clone());
+        let body = enrollment_body(&SecretKey::generate().unwrap());
+        let window = auth.admin_window.seconds();
+        sqlx::query("UPDATE sessions SET fresh=? WHERE token_hash=?")
+            .bind(NOW - window - 1)
+            .bind(crypto::hash(&token))
+            .execute(&auth.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            post(&app, "approve", &web, &body).await.status(),
+            StatusCode::PRECONDITION_REQUIRED
+        );
+        sqlx::query("UPDATE sessions SET fresh=? WHERE token_hash=?")
+            .bind(NOW)
+            .bind(crypto::hash(&token))
+            .execute(&auth.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            post(&app, "approve", &web, &body).await.status(),
+            StatusCode::OK
+        );
     }
 
     /// Prove that a valid ticket redeems once and session changes remove its authority.

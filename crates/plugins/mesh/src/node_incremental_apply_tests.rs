@@ -417,7 +417,7 @@ fn random_snapshot_sequences_converge_to_a_full_apply() {
     let (keys, overlap_keys) = keys.split_at(24);
     for seed in seeds {
         let state = StateDir::new();
-        let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+        let mut node = Node::restore(&state.0).unwrap();
         let identity = node.up().unwrap();
         let mut random = Sequence(seed | 1);
         let mut peers = BTreeMap::new();
@@ -475,7 +475,7 @@ fn incremental_validation_refuses_new_and_unchanged_address_conflicts() {
     require_isolated_namespace();
     underlay_up();
     let state = StateDir::new();
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let identity = node.up().unwrap();
     let keys: Vec<_> = (0..2)
         .map(|_| crate::wireguard::Key::generate().unwrap().1)
@@ -567,7 +567,7 @@ fn incremental_apply_crash_child() {
     );
     let ready = std::env::var_os("INFRATERNAL_J1240_READY").expect("the parent supplies a path");
     let keys = crash_keys();
-    let mut node = Node::restore_with_engine(&state, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state).unwrap();
     let identity = node.up().unwrap();
     deliver(
         &mut node,
@@ -677,7 +677,7 @@ fn a_restart_after_a_kill_mid_apply_converges() {
     );
 
     let keys = crash_keys();
-    let mut node = Node::restore_with_engine(&state.0, EngineKind::GotaTun).unwrap();
+    let mut node = Node::restore(&state.0).unwrap();
     let identity = node.up().unwrap();
     deliver(
         &mut node,

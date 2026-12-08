@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS _sqlx_migrations (
 T0 = 1_760_000_000
 INSTALLED_ON = "2026-11-24 21:44:54"
 WEEK = 604_800
+# Keep one synthetic bearer live when a later migration checks the fixture.
+API_KEY_FIXTURE_NOW = 2_100_000_000
 
 
 def uuid_bytes(n: int) -> bytes:
@@ -216,14 +218,54 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
             ("sess-bob-expired", "u-bob", "Fixture Browser", T0 - 3_600, T0 - 7_200, 0, None, 0, None, 3),
         ],
     )
-    conn.executemany(
-        "INSERT INTO api_keys(token_hash, user_id, device, scopes, renewed_at, expires_at, dead, hard_expires_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [
-            ("apikey-owner-live", "u-owner", "fixture-cli", "sessions:read,hosts:read", T0, T0 + 2_592_000, 0, T0 + 7_776_000),
-            ("apikey-alice-dead", "u-alice", "fixture-ci", "sessions:read", T0 - 86_400, T0 - 3_600, 1, T0 + 86_400),
-        ],
-    )
+    api_key_columns = {row[1] for row in conn.execute("PRAGMA table_info(api_keys)")}
+    if "id" in api_key_columns:
+        # Current-schema fixtures use fixed public IDs so SQLite's random-ID trigger does not
+        # make the checked-in database differ on every deterministic rebuild.
+        conn.execute(
+            "INSERT INTO api_keys(token_hash, user_id, device, scopes, renewed_at, expires_at, "
+            "dead, hard_expires_at, id, inventory_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "apikey-owner-live",
+                "u-owner",
+                "fixture-cli",
+                "sessions:read,hosts:read",
+                API_KEY_FIXTURE_NOW,
+                API_KEY_FIXTURE_NOW + 2_592_000,
+                0,
+                API_KEY_FIXTURE_NOW + 7_776_000,
+                hashlib.sha256(b"fixture-api-key-live-public-id").hexdigest(),
+                1,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO api_key_ended(inventory_order, id, user_id, name, scopes, expires_at, "
+            "hard_expires_at, ended_at, ended_by, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                2,
+                hashlib.sha256(b"fixture-api-key-ended-public-id").hexdigest(),
+                "u-alice",
+                "fixture-ci",
+                '["sessions:read"]',
+                API_KEY_FIXTURE_NOW + 2_592_000,
+                API_KEY_FIXTURE_NOW + 7_776_000,
+                API_KEY_FIXTURE_NOW,
+                "u-owner",
+                "revoked",
+            ),
+        )
+        conn.execute("UPDATE api_key_inventory_sequence SET value = 2 WHERE singleton = 1")
+    else:
+        # The previous-schema fixture carries a stale row so the next migration must remove its
+        # verifier, while the future-dated live row proves a real key survives the upgrade.
+        conn.executemany(
+            "INSERT INTO api_keys(token_hash, user_id, device, scopes, renewed_at, expires_at, dead, hard_expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("apikey-owner-live", "u-owner", "fixture-cli", "sessions:read,hosts:read", API_KEY_FIXTURE_NOW, API_KEY_FIXTURE_NOW + 2_592_000, 0, API_KEY_FIXTURE_NOW + 7_776_000),
+                ("apikey-alice-dead", "u-alice", "fixture-ci", "sessions:read", T0 - 86_400, T0 - 3_600, 1, T0 + 86_400),
+            ],
+        )
     conn.executemany(
         "INSERT INTO approvals(token_hash, code_hash, scopes, device, user_id, expires, kind, "
         "request_json, approved_session_hash, inspect_attempts, lifetime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -602,6 +644,8 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
         "INSERT INTO mesh_tags(name, created_at) VALUES (?, ?)",
         [("servers", T0), ("workstations", T0 + 5)],
     )
+    if "api_join_policies" in table_names(conn):
+        seed_join_key(conn)
     conn.executemany(
         "INSERT INTO mesh_tag_members(tag_name, node_id) VALUES (?, ?)",
         [("servers", 1), ("servers", 3), ("workstations", 2)],
@@ -743,6 +787,58 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
             (sign_in, session, host, T0 + 5, 0, T0 + 8 * 86_400, 1),
         )
     conn.commit()
+
+
+def seed_join_key(conn: sqlite3.Connection) -> None:
+    """Seed one accepted setup use and its Inbox entry in the current schema."""
+    key_id = "apikey-owner-setup-fixture"
+    policy_id = uuid_bytes(400)
+    tag_id = uuid_bytes(401)
+    accepted_at = T0 + 123
+    batch = accepted_at // 600 * 600
+    network = "192.0.2.0/24"
+    settings = {
+        "name": "Fixture Setup Key", "read_scopes": ["hosts:read"], "max_uses": 1,
+        "expires_at": None, "inactivity_seconds": None, "mode": "system",
+        "tags": ["servers"], "owner": "creator", "offline_seconds": 600, "reach_all": False,
+    }
+    conn.execute(
+        "INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,inactivity_seconds) "
+        "VALUES (?,?,?,?,?,?,0)",
+        (key_id, "u-owner", settings["name"], json.dumps(["hosts:join", "hosts:read"]), accepted_at, 2**63 - 1),
+    )
+    conn.execute(
+        "INSERT INTO api_join_policies(key_id,policy_id,settings,created_at) VALUES (?,?,?,?)",
+        (key_id, policy_id, json.dumps(settings), T0),
+    )
+    conn.execute("INSERT INTO mesh_roster_tags(tag_id,name) VALUES (?,'servers')", (tag_id,))
+    conn.execute(
+        "INSERT INTO api_join_policy_tags(key_id,tag_id,approved_name) VALUES (?,?,'servers')",
+        (key_id, tag_id),
+    )
+    conn.execute(
+        "INSERT INTO api_join_hosts(host_id,policy_id,key_id,owner_id,shared,reach_all,offline_seconds,hostname,use_number,accepted_at) "
+        "VALUES (?,?,?,'u-owner',0,0,600,'fixture-setup-host',1,?)",
+        (uuid_bytes(402), policy_id, key_id, accepted_at),
+    )
+    conn.execute(
+        "INSERT INTO api_join_receipts(key_id,request_id,accepted_at) VALUES (?,?,?)",
+        (key_id, uuid_bytes(403), accepted_at),
+    )
+    conn.execute(
+        "INSERT INTO api_join_networks(key_id,network,first_seen,last_seen) VALUES (?,?,?,?)",
+        (key_id, network, accepted_at, accepted_at),
+    )
+    conn.execute("INSERT INTO api_join_inbox(key_id,batch,joins) VALUES (?,?,1)", (key_id, batch))
+    conn.execute(
+        "INSERT INTO api_join_inbox_networks(key_id,batch,network,new_network,joins) VALUES (?,?,?,1,1)",
+        (key_id, batch, network),
+    )
+    conn.execute(
+        "INSERT INTO api_join_removals(generation,host_id,policy_id,owner_id,hostname,offline_since,removed_at) "
+        "VALUES (3,?,?,'u-owner','fixture-setup-host',?,?)",
+        (uuid_bytes(402), policy_id, accepted_at, accepted_at + 600),
+    )
 
 
 def table_names(conn: sqlite3.Connection) -> set[str]:

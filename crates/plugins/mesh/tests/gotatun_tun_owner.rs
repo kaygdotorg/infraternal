@@ -4,10 +4,7 @@
 #![cfg(all(feature = "agent", target_os = "linux"))]
 #![allow(clippy::unwrap_used)]
 
-use infraternal_plugin_mesh::{
-    node::{EngineKind, Node},
-    wireguard::INTERFACE,
-};
+use infraternal_plugin_mesh::{node::Node, wireguard::INTERFACE};
 use std::{
     fmt::Write as _,
     fs,
@@ -58,7 +55,7 @@ fn attach_child() {
 fn an_unprivileged_user_cannot_attach_the_persisted_tun() {
     let state = private_state("gotatun-tun-owner");
     let result = (|| {
-        let mut node = Node::restore_with_engine(&state, EngineKind::GotaTun)?;
+        let mut node = Node::restore(&state)?;
         node.up()?;
         // Stopping the agent closes its queue; the TUN stays (D332).
         drop(node);
@@ -68,7 +65,7 @@ fn an_unprivileged_user_cannot_attach_the_persisted_tun() {
             .gid(NOBODY)
             .uid(NOBODY)
             .status()?;
-        let mut restarted = Node::restore_with_engine(&state, EngineKind::GotaTun)?;
+        let mut restarted = Node::restore(&state)?;
         let reattached = restarted.up().map(|_| ());
         let _ = restarted.down();
         Ok::<_, std::io::Error>((child.code(), reattached))
@@ -148,12 +145,12 @@ fn group_name(gid: u32) -> Option<String> {
 fn a_fresh_persisted_tun_is_restricted_to_the_agent() {
     let state = private_state("gotatun-fresh-tun");
     let result = (|| {
-        let mut node = Node::restore_with_engine(&state, EngineKind::GotaTun)?;
+        let mut node = Node::restore(&state)?;
         node.up()?;
         // Stopping the agent closes its queue; the TUN stays (D332).
         drop(node);
         let persisted = tun_link();
-        let mut restarted = Node::restore_with_engine(&state, EngineKind::GotaTun)?;
+        let mut restarted = Node::restore(&state)?;
         restarted.up()?;
         let reattached = tun_link();
         restarted.down()?;
@@ -187,7 +184,7 @@ fn a_fresh_persisted_tun_is_restricted_to_the_agent() {
 fn an_old_unrestricted_tun_of_ours_is_replaced_by_a_restricted_one() {
     let state = private_state("gotatun-old-tun");
     let result = (|| {
-        let mut node = Node::restore_with_engine(&state, EngineKind::GotaTun)?;
+        let mut node = Node::restore(&state)?;
         let key = node.up()?.public_key;
         drop(node);
         // What an earlier build left: a persistent TUN with our marker and no owner or group.
@@ -205,7 +202,7 @@ fn an_old_unrestricted_tun_of_ours_is_replaced_by_a_restricted_one() {
             &format!("infraternal.mesh.gotatun.v2:{marker}"),
         ]);
         let old = tun_link();
-        let mut restarted = Node::restore_with_engine(&state, EngineKind::GotaTun)?;
+        let mut restarted = Node::restore(&state)?;
         restarted.up()?;
         let new = tun_link();
         restarted.down()?;

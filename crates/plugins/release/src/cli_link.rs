@@ -19,7 +19,8 @@
 //! **Safety invariants (P7, P8):**
 //! - Before touching any file, [`check_link`] verifies that `/usr/local/bin/infraternal` is either
 //!   missing or a symlink pointing to an infraternal release (the active CLI path, or a file named
-//!   `infraternal`, `live`, or `current` under a folder named `infraternal`). A regular file,
+//!   `infraternal`, `live`, or `current` inside the CLI image folder or a system install folder such
+//!   as `/opt/infraternal`, judged by full path, never by folder name; #805). A regular file,
 //!   directory, or symlink to a foreign target is refused loudly and left untouched.
 //! - New copies are streamed into a `create_new` (`O_NOFOLLOW`) temporary file in the target
 //!   directory, explicitly `fchmod`ed to `0755` (independent of process umask), passed to the
@@ -161,9 +162,9 @@ impl std::error::Error for CliLinkError {}
 /// Inspect [`CliPaths::path_link`] without changing anything and refuse foreign entries loudly.
 ///
 /// Only a missing entry, a symlink to [`CliPaths::active`], or a symlink to an infraternal
-/// release (`infraternal`, `live`, or `current` under a directory component named `infraternal`)
-/// is accepted. Regular files, directories, and symlinks to other programs return
-/// [`CliLinkError::Foreign`].
+/// release (`infraternal`, `live`, or `current` inside the CLI image folder or a system install
+/// folder such as `/opt/infraternal`, judged by full path) is accepted. Regular files, directories,
+/// and symlinks to other programs return [`CliLinkError::Foreign`].
 /// # Errors
 /// Returns [`CliLinkError::Foreign`] when `path_link` is not ours, or [`CliLinkError::Io`] when
 /// its metadata cannot be read.
@@ -180,7 +181,7 @@ pub fn check_link(paths: &CliPaths) -> Result<LinkStatus, CliLinkError> {
             if target == active {
                 return Ok(LinkStatus::Current);
             }
-            if points_at_ours(&target, &active) {
+            if points_at_ours(&target, paths) {
                 return Ok(LinkStatus::Ours(target));
             }
             Err(CliLinkError::Foreign {
@@ -332,9 +333,29 @@ fn resolve_link_target(link: &Path) -> Option<PathBuf> {
     Some(normal)
 }
 
+/// The machine-wide folders a release of ours can be installed in.
+///
+/// `/opt/infraternal` holds unpacked releases, `/var/lib/infraternal` the
+/// system data folder with `bin/` and `updates/` (D17, D395), and
+/// `/Library/Application Support/infraternal` its macOS counterpart. Each is
+/// a full path: a folder that merely happens to be called `infraternal`
+/// elsewhere, such as a user's home, is never one of them (#805).
+const SYSTEM_RELEASE_ROOTS: [&str; 3] = [
+    "/opt/infraternal",
+    "/var/lib/infraternal",
+    "/Library/Application Support/infraternal",
+];
+
 /// Whether `target` points at an infraternal release binary (ours to re-point).
-fn points_at_ours(target: &Path, active: &Path) -> bool {
-    if target == active {
+///
+/// Ours means: exactly `paths.active()`, or a file named `infraternal`, `live`
+/// or `current` inside `paths.lib_dir` or one of [`SYSTEM_RELEASE_ROOTS`]. The
+/// target is judged by where it really is, never by the names of the folders
+/// above it: an earlier rule accepted any target with a folder called
+/// `infraternal` anywhere in its path, so root would have replaced a link
+/// into, for example, `/home/infraternal/` (#805).
+fn points_at_ours(target: &Path, paths: &CliPaths) -> bool {
+    if target == paths.active() {
         return true;
     }
     let named = target.file_name().is_some_and(|name| {
@@ -344,8 +365,10 @@ fn points_at_ours(target: &Path, active: &Path) -> bool {
     });
     named
         && target.parent().is_some_and(|dir| {
-            dir.components()
-                .any(|part| part.as_os_str() == "infraternal")
+            dir.starts_with(&paths.lib_dir)
+                || SYSTEM_RELEASE_ROOTS
+                    .iter()
+                    .any(|root| dir.starts_with(root))
         })
 }
 

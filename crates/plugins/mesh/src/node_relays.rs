@@ -551,8 +551,8 @@ impl EndpointUpdater for OwnerUpdater {
     }
 
     fn starts_from_both_ends(&self) -> bool {
-        self.with_node(|node| Ok(node.relay_starts_from_both_ends()))
-            .unwrap_or(false)
+        // A restored node always may (`GotaTun` settles crossing starts); no node may not.
+        self.with_node(|_| Ok(())).is_ok()
     }
 
     fn handshake_preparer(

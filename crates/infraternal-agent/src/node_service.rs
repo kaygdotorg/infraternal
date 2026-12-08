@@ -116,6 +116,12 @@ pub struct Admitted {
     /// Closes the connection when a cut covers its generation; registered in the
     /// same step as the denial check, and taken by the dispatcher.
     pub(crate) signed_out: Option<crate::node_sign_ins::Watch>,
+    /// Mesh source of this admitted connection.
+    #[cfg(feature = "logs")]
+    pub(crate) peer: (u64, IpAddr),
+    /// Applied Mesh ownership updates for the logs service.
+    #[cfg(feature = "logs")]
+    pub(crate) mesh: watch::Receiver<Option<MeshView>>,
 }
 
 impl Admitted {
@@ -158,6 +164,13 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Cap new reads for a service request before allocating its full payload.
+    /// The service also checks the length of any frame already in Receive.
+    #[cfg(feature = "logs")]
+    pub(crate) fn limit_next_read(&self, bytes: usize) {
+        self.budget.store(bytes, Ordering::Relaxed);
+    }
+
     /// Report `writer` as this channel's native stream id (a terminal's shim
     /// writer identity).
     pub fn bind(&mut self, writer: u32) {
@@ -260,7 +273,12 @@ pub(crate) fn start(
     }
     let terminals = crate::node_terminals::Terminals::new(node.state.clone(), executable)
         .with_plugins(plugins.clone());
-    let service = NodeService::new(node, vec![Arc::new(terminals)]);
+    let handlers: Vec<Arc<dyn Handler>> = vec![
+        Arc::new(terminals),
+        #[cfg(feature = "logs")]
+        crate::node_logs::Logs::shared(node.state.join("logs-summary.sqlite")),
+    ];
+    let service = NodeService::new(node, handlers);
     Running {
         plugins,
         _task: Owned(tokio::spawn(service.serve(mesh_views()))),
@@ -443,19 +461,33 @@ impl NodeService {
             };
             backoff = Duration::from_millis(10);
             let source = peer.ip().to_canonical();
-            let known = mesh.borrow().as_ref().is_some_and(|view| {
+            let peer_id = mesh.borrow().as_ref().and_then(|view| {
                 view.peers
-                    .values()
-                    .any(|peer| peer.addresses.contains(&source))
+                    .iter()
+                    .find_map(|(&id, peer)| peer.addresses.contains(&source).then_some(id))
             });
             // Over a bound or from no peer: close before any protocol work.
-            let Some(slot) = known.then(|| self.pending.admit(source)).flatten() else {
+            let Some(peer_id) = peer_id else { continue };
+            let Some(slot) = self.pending.admit(source) else {
                 continue;
             };
+            #[cfg(not(feature = "logs"))]
+            let _ = peer_id;
             let service = Arc::clone(&self);
+            #[cfg(feature = "logs")]
+            let applied_mesh = mesh.clone();
             tokio::spawn(async move {
-                let admitted =
-                    tokio::time::timeout(ADMISSION_TIME, service.admission(stream)).await;
+                let admitted = tokio::time::timeout(
+                    ADMISSION_TIME,
+                    service.admission(
+                        stream,
+                        #[cfg(feature = "logs")]
+                        (peer_id, source),
+                        #[cfg(feature = "logs")]
+                        applied_mesh,
+                    ),
+                )
+                .await;
                 drop(slot);
                 let result = match admitted {
                     Ok(Ok(admitted)) => service.dispatch(admitted).await,
@@ -502,7 +534,12 @@ impl NodeService {
     }
 
     /// Run the handshake and every check of contracts/node-service.md §2.
-    async fn admission(&self, stream: tokio::net::TcpStream) -> Result<Admitted, &'static str> {
+    async fn admission(
+        &self,
+        stream: tokio::net::TcpStream,
+        #[cfg(feature = "logs")] peer: (u64, IpAddr),
+        #[cfg(feature = "logs")] mesh: watch::Receiver<Option<MeshView>>,
+    ) -> Result<Admitted, &'static str> {
         let acceptor = self.acceptor()?;
         let (tls, exporter) = node_transport::accept(stream, &acceptor)
             .await
@@ -575,7 +612,12 @@ impl NodeService {
             Some(sign_in) => Some(
                 crate::node_sign_ins::admit(
                     sign_in,
-                    Some(crate::node_sign_ins::session_of(&permission.grant)),
+                    Some(
+                        permission
+                            .grant
+                            .terminal_session()
+                            .ok_or("this grant has no terminal sign-in")?,
+                    ),
                     permission.generation,
                     crate::node_sign_ins::Stream {
                         person: match permission.subject {
@@ -584,7 +626,7 @@ impl NodeService {
                         },
                         account: match &permission.grant {
                             Grant::TerminalOpen { account, .. } => account.clone(),
-                            Grant::TerminalAttach { .. } => None,
+                            _ => None,
                         },
                         ends_at,
                     },
@@ -602,6 +644,10 @@ impl NodeService {
             resumed,
             resumable: Arc::clone(&self.resumable),
             signed_out,
+            #[cfg(feature = "logs")]
+            peer,
+            #[cfg(feature = "logs")]
+            mesh,
         })
     }
 

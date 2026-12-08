@@ -2,6 +2,7 @@
 import { isCanonicalUuid } from "../../identifiers";
 import { MAX_THEMES } from "../themes/limits";
 import { migratePreviousUiBase, UI_BASE } from "../../../../../packages/ui/src/ui-scale";
+import { fontById } from "../../../../../packages/ui/src/fonts";
 export const FORMAT = "infraternal.canvas";
 export const VERSION = 1;
 /** Smallest canonical column share accepted by the server. */
@@ -41,6 +42,8 @@ export interface DocTheme {
 }
 /** The product font families and per-device-size defaults that belong to one account's appearance. */
 export interface DocWindowSizes { phone: "full" | "edge" | "comfortable"; desktop: "comfortable" | "wide" | "full" }
+/** Shell font families and the accent override. An empty accent follows the theme. */
+export interface ShellAppearance { interface: string; headings: string; numbers: string; accent: string }
 /**
  * The account's look (D322): its themes, selected theme, starting Colour/font/size, and other appearance defaults. It is part of the canvas document
  * so every device of the account shows the same look; only the camera stays per device (D178). New optional fields keep older v1 documents readable.
@@ -52,12 +55,16 @@ export interface DocLook {
   uiSizeBase: 1;
   /** The page font family; absent in older v1 looks and defaults to mono during migration. */
   uiFont?: "mono" | "sans";
+  /** The shell's account-wide appearance overrides. */
+  shellAppearance?: ShellAppearance;
   basics: { colors: string; font: string; uiSize: number };
   themes: DocTheme[];
   /** Defaults for windows that still follow their device-size setting; absent in older documents. */
   windowSizes?: DocWindowSizes;
   /** Whether machine details include extended technical facts; absent in older documents. */
   extendedInfo?: boolean;
+  /** Whether the terminal shows coding ligatures (J1854, #691). Absent means on; a saved `false` turns them off for every device of the account. */
+  ligatures?: boolean;
   /**
    * Whether the person ever picked a theme (D390). Absent or false means the account follows each device's light or dark setting, and the
    * theme colours stored in this look are only the device that saved it; true means the look's theme wins on every device (D352).
@@ -104,12 +111,24 @@ const whole = (v: unknown, lo: number, hi: number): v is number => finite(v, lo,
 /** Accepts one six-digit CSS hex colour. */
 const hex = (v: unknown): v is string => typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v);
 
+/** Validates the same shipped fonts and accent form accepted by the account store. */
+export function parseShellAppearance(value: unknown): ShellAppearance | undefined {
+  if (!isObject(value) || !shape(value, ["interface", "headings", "numbers", "accent"])) return undefined;
+  const { interface: face, headings, numbers, accent } = value;
+  const knownFont = (id: unknown): id is string => typeof id === "string" && fontById(id) !== undefined;
+  if (!knownFont(face) || !knownFont(headings) || !knownFont(numbers) || (accent !== "" && !hex(accent))) return undefined;
+  return { interface: face, headings, numbers, accent };
+}
+
 /** Checks an untrusted look with the server's bounds (text up to 200 characters, percentages 0 to 100, size 50 to 150, hex colours, at most 16 distinct themes). */
 export function parseLook(input: unknown): DocLook | undefined {
-  if (!isObject(input) || !shape(input, ["v", "selected", "uiSizeBase", "uiFont", "basics", "themes", "windowSizes", "extendedInfo", "themeChosen"]) || input.v !== 1 || !text(input.selected) || (input.uiSizeBase !== undefined && input.uiSizeBase !== UI_BASE) || !isObject(input.basics) || !shape(input.basics, ["colors", "font", "uiSize"]) || !Array.isArray(input.themes) || input.themes.length > MAX_THEMES) return undefined;
+  if (!isObject(input) || !shape(input, ["v", "selected", "uiSizeBase", "uiFont", "shellAppearance", "basics", "themes", "windowSizes", "extendedInfo", "ligatures", "themeChosen"]) || input.v !== 1 || !text(input.selected) || (input.uiSizeBase !== undefined && input.uiSizeBase !== UI_BASE) || !isObject(input.basics) || !shape(input.basics, ["colors", "font", "uiSize"]) || !Array.isArray(input.themes) || input.themes.length > MAX_THEMES) return undefined;
   const needsUiSizeMigration = input.uiSizeBase === undefined;
+  const shellAppearance = parseShellAppearance(input.shellAppearance);
+  if (input.shellAppearance !== undefined && !shellAppearance) return undefined;
   if (input.uiFont !== undefined && input.uiFont !== "mono" && input.uiFont !== "sans") return undefined;
   if (input.extendedInfo !== undefined && typeof input.extendedInfo !== "boolean") return undefined;
+  if (input.ligatures !== undefined && typeof input.ligatures !== "boolean") return undefined;
   if (input.themeChosen !== undefined && typeof input.themeChosen !== "boolean") return undefined;
   let windowSizes: DocWindowSizes | undefined;
   if (input.windowSizes !== undefined) {
@@ -128,7 +147,9 @@ export function parseLook(input: unknown): DocLook | undefined {
   return {
     v: 1, selected: input.selected, uiSizeBase: UI_BASE, ...(input.uiFont === undefined ? {} : { uiFont: input.uiFont }), basics: { colors: b.colors, font: b.font, uiSize: needsUiSizeMigration ? migratePreviousUiBase(b.uiSize) : b.uiSize }, themes,
     ...(windowSizes ? { windowSizes } : {}),
+    ...(shellAppearance ? { shellAppearance } : {}),
     ...(input.extendedInfo === undefined ? {} : { extendedInfo: input.extendedInfo }),
+    ...(input.ligatures === undefined ? {} : { ligatures: input.ligatures }),
     ...(input.themeChosen === undefined ? {} : { themeChosen: input.themeChosen }),
   };
 }

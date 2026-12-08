@@ -308,11 +308,13 @@ pub const HOST_APPROVAL_RESULT: ActionDef = ActionDef {
     ..PEOPLE_APPROVAL_RESULT
 };
 
-/// List your own active API keys without exposing bearer secrets (#741).
+/// List your own API keys without exposing bearer secrets (#741).
 pub const KEYS_LIST: ActionDef = ActionDef {
     id: "keys.list",
-    summary: "List your active API keys.",
-    instructions: &["Read key IDs, names, scopes and effective expiry for your account."],
+    summary: "List your API keys, including recently ended keys.",
+    instructions: &[
+        "Read key IDs, names, scopes, effective expiry and recent end state for your account.",
+    ],
     input: SchemaRef(
         r#"{"type":"object","additionalProperties":false,"properties":{"after":{"type":"integer","minimum":0}}}"#,
     ),
@@ -336,7 +338,7 @@ pub const KEYS_REVOKE: ActionDef = ActionDef {
     ],
     input: SchemaRef(concat!(
         r#"{"type":"object","required":["id","dry_run"],"additionalProperties":false,"properties":{"#,
-        r#""id":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"dry_run":{"type":"boolean"},"review_token":{"type":"string"}}}"#,
+        r#""id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"dry_run":{"type":"boolean"},"review_token":{"type":"string"}}}"#,
     )),
     output: SchemaRef("keys.revoke"),
     permission: Permission::One("authenticated"),
@@ -351,9 +353,20 @@ pub const KEYS_REVOKE: ActionDef = ActionDef {
 /// Shared API key actions for the CLI, API and MCP catalogues (#741).
 pub const KEY_ACTIONS: &[ActionDef] = &[KEYS_LIST, KEYS_REVOKE];
 
-/// A key ID is a 32-byte digest encoded as unpadded base64url.
+/// A key ID is 32 random bytes encoded as lowercase hexadecimal, separate from its bearer hash.
 #[must_use]
 pub fn is_api_key_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A join key keeps its row for its signed policy, so its ID stays the 32-byte bearer digest
+/// as unpadded base64url. The signed policy and its review receipts bind this exact value.
+/// Every other key uses the random ID that [`is_api_key_id`] accepts.
+#[must_use]
+pub fn is_join_key_id(id: &str) -> bool {
     id.len() == 43
         && id
             .bytes()

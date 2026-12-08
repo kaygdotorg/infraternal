@@ -262,7 +262,10 @@ fn immutable_name(path: &str) -> bool {
                 hash.len() == 8 && hash.bytes().all(|byte| byte.is_ascii_alphanumeric())
             })
     };
-    bundled("/chunk-", ".js") || bundled("/ghostty-vt-", ".wasm") || fingerprinted(path)
+    bundled("/chunk-", ".js")
+        || bundled("/ghostty-vt-", ".wasm")
+        || bundled("/infraternal_browser_peer_bg-", ".wasm")
+        || fingerprinted(path)
 }
 
 /// True for a file name ending `.<10 lowercase hex digits>.<js|css|woff2>` with a non-empty stem before the hash.

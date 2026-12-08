@@ -233,6 +233,9 @@ impl Terminals {
                     self.require_live(*session)?;
                     *session
                 }
+                Grant::LogsDeliver { .. } | Grant::LogsRead { .. } => {
+                    return Err(refused("this permission does not open a terminal"));
+                }
                 Grant::TerminalOpen { session, .. } if admitted.resumed => {
                     // A permission that expired may only reconnect to the shell it
                     // opened. It never creates one, so an expired open cannot start a

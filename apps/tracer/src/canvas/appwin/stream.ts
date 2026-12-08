@@ -61,6 +61,15 @@ const SHAPE_EVERY_MS = 1000;
 const POINTER_EVERY_MS = 120;
 /** How long after the last pointer event the faster poll (`POINTER_EVERY_MS`) continues. */
 const POINTER_WHILE_MS = 600;
+/**
+ * After the machine comes back online with a session held, the viewer attaches again. A session that survived answers with a
+ * keyframe at once; one that did not answers with a Close, or (when the server still holds a session whose source is gone) with
+ * nothing. This is how long the page waits for the first picture before it says the session ended. One timer, armed only while
+ * recovering, so an idle or healthy stream runs none.
+ */
+const RECOVER_MS = 6000;
+/** How long the machine's inventory may take when a Close gave no reason (`diagnose`) before the window says the machine can't be reached. */
+const DIAGNOSE_MS = 8000;
 /** A shape change smaller than this (relative) is rounding, not a new shape. */
 const SHAPE_EPSILON = 0.005;
 
@@ -91,6 +100,10 @@ export interface StreamOptions {
   events: StreamEvents;
   /** Test seam: makes the decode worker. */
   makeWorker?: () => Worker;
+  /** Test seam: how long to wait for a first picture after the machine came back (default `RECOVER_MS`). */
+  recoverMs?: number;
+  /** Test seam: how long a diagnosis may wait for the machine's inventory (default `DIAGNOSE_MS`). */
+  diagnoseMs?: number;
 }
 
 /** What `desktop.session.clock` says, reduced. All fields are optional; absent means "nothing to report". */
@@ -168,6 +181,14 @@ export class AppStream {
   private hadPicture = false;
   private generation = 0;
   private releaseTimer = 0;
+  /** The one-shot wait for a first picture after the machine came back (`RECOVER_MS`); 0 when not recovering. */
+  private recoverTimer = 0;
+  /** Ends the inventory question in flight (and its `DIAGNOSE_MS` timer) at once; undefined when none is being asked. */
+  private cancelDiagnose: (() => void) | undefined;
+  /** The machine's agent went offline while this stream held a session: no picture has arrived since it came back. */
+  private recovering = false;
+  /** What the host list last said about the machine: is its agent connected. */
+  private hostOnline = true;
   private statusTimer = 0;
   private statusBusy = false;
   private controlRefusedAt = -Infinity;
@@ -221,9 +242,12 @@ export class AppStream {
   /** True once the machine has started a session for this stream and it has not been stopped. */
   get hasSession(): boolean { return this.session !== undefined; }
 
+  /** Publishes a new state (nothing when it is the same). A card that has ended also drops the question about why it did not start. */
   private setState(next: StreamState): void {
     if (this.state.kind === next.kind && JSON.stringify(this.state) === JSON.stringify(next)) return;
     this.state = next;
+    // A card that has ended needs no answer to a question about why it did not start.
+    if (next.kind === "closed") this.cancelDiagnose?.();
     this.o.events.state(next);
   }
   private setControl(next: ControlState): void {
@@ -311,14 +335,30 @@ export class AppStream {
   private async diagnose(generation: number, error: unknown): Promise<void> {
     if (error instanceof Error && error.message === "connection lost") { this.setState({ kind: "failed", reason: "unreachable" }); return; }
     try {
-      await this.welcomed();
-      const inventory = parseInventory(await this.o.connection.call("desktop.windows", { host_id: this.o.hostId }));
+      // The inventory goes through the machine itself. One that is restarting may never answer, and the window would keep saying
+      // "live" for as long as it is asked, so the wait is bounded and a silent machine counts as unreachable.
+      // The wait for the connection to be welcomed is inside the bound too: a page whose own link dropped (a phone in the
+      // background) is just as silent, and the rejection is handled from the moment the timer starts.
+      let timer = 0;
+      let reply: unknown;
+      try {
+        const silent = new Promise<never>((_, reject) => {
+          timer = window.setTimeout(() => reject(new Error("silent")), this.o.diagnoseMs ?? DIAGNOSE_MS);
+          this.cancelDiagnose = () => reject(new Error("cancelled"));
+        });
+        reply = await Promise.race([this.welcomed().then(() => this.o.connection.call("desktop.windows", { host_id: this.o.hostId })), silent]);
+      } finally { window.clearTimeout(timer); this.cancelDiagnose = undefined; }
+      const inventory = parseInventory(reply);
       if (generation !== this.generation || this.disposed) return;
       const t = this.o.target;
       if (inventory.permissions.screenRecording === false) { this.setState({ kind: "permission", what: "Screen Recording" }); return; }
       const listed = t.type === "screen" ? inventory.screens.some((s) => s.target.displayId === t.displayId) : inventory.windows.some((w) => w.target.windowId === t.windowId && w.target.ownerPid === t.ownerPid);
-      this.setState(listed ? { kind: "failed", reason: "refused" } : { kind: "closed" });
-    } catch {
+      // Still listed after the server ended a viewer that was running: the machine came back and this session is the one it
+      // lost (a quick restart), so the way on is Reconnect, not a start that "did not work".
+      const ended = error instanceof Error && error.message === "closed";
+      this.setState(listed ? (ended ? { kind: "closed", why: "session-lost" } : { kind: "failed", reason: "refused" }) : { kind: "closed" });
+    } catch (cause) {
+      if (cause instanceof Error && cause.message === "cancelled") return;
       if (generation === this.generation && !this.disposed) this.setState({ kind: "failed", reason: "unreachable" });
     }
   }
@@ -340,6 +380,7 @@ export class AppStream {
         // until then; a window that never had a picture is still connecting.
         if (this.state.kind === "live" && this.hadPicture) this.setState({ kind: "reconnecting" });
         if (this.keepControl) void this.takeControl(false);
+        if (this.recovering && this.hostOnline) this.armRecover();
       },
       onFrame: (frame) => this.frame(frame),
       onDisconnected: () => {
@@ -375,6 +416,9 @@ export class AppStream {
       // Close retires this viewer; the server may still retain native capture.
       // Keep its identity for Retry/disposal without stopping sibling viewers
       // merely because this attachment ended. The local handler retires now.
+      window.clearTimeout(this.recoverTimer);
+      this.recoverTimer = 0;
+      this.recovering = false;
       const retired = this.session?.id;
       this.detach();
       if (retired) (this.pendingStops ??= new Set()).add(retired);
@@ -386,6 +430,9 @@ export class AppStream {
         this.releaseSurface();
         this.setState(ended === "window-closed" ? { kind: "closed" } : { kind: "closed", why: ended });
       } else {
+        // The server ended this viewer without saying why (most often it lost the machine). The picture is stale from now on, so
+        // a live window stops saying "live" at once; the diagnosis only chooses the words that replace it.
+        if (this.state.kind === "live") this.setState({ kind: "reconnecting" });
         void this.diagnose(this.generation, new Error("closed"));
       }
       return;
@@ -465,6 +512,9 @@ export class AppStream {
         }
         return;
       case "first":
+        window.clearTimeout(this.recoverTimer);
+        this.recoverTimer = 0;
+        this.recovering = false;
         this.hadPicture = true;
         this.o.events.picture({ width: m.width, height: m.height });
         if (this.visible) this.setState({ kind: "live" });
@@ -489,6 +539,59 @@ export class AppStream {
     return new Promise((resolve) => { this.statsWaiters.push(resolve); this.worker?.postMessage({ t: "stats" } satisfies ToWorker); });
   }
 
+  // ---- the machine coming and going -------------------------------------------------------------------------------
+
+  /**
+   * Tells the stream whether the machine's infraternal agent is connected, as the server's host list says (pushed to the page,
+   * never polled).
+   *
+   * A restarted agent loses every capture session, but the server keeps retrying the old one and may send this viewer no Close.
+   * When the host list shows the agent go offline the stream is `recovering` until its first new picture or a Close: the viewer
+   * attaches again once the agent is back (a surviving session answers with a keyframe at once) and `RECOVER_MS` after that
+   * attach with no picture the session is declared lost and the window offers Reconnect. `recovering` outlives hiding: a hidden
+   * window asks for nothing, and the wait starts when it attaches. Known gap: a restart faster than the host list's offline
+   * snapshot never shows offline, and the list carries no connection stamp to tell it apart (needs the server).
+   */
+  hostChanged(host: { online: boolean }): void {
+    if (this.disposed || !this.started || !this.session) return;
+    this.hostOnline = host.online;
+    if (!host.online) {
+      this.recovering = true;
+      window.clearTimeout(this.recoverTimer);
+      this.recoverTimer = 0;
+      if (this.state.kind === "live" && this.hadPicture) this.setState({ kind: "reconnecting" });
+      return;
+    }
+    if (!this.recovering) return;
+    // A hidden window attaches when it is shown again (`setVisible`), and `attach` starts the wait.
+    if (!this.visible) return;
+    this.detach();
+    this.attach();
+  }
+
+  /** Starts the single wait for a first picture; a picture, a Close, hiding or disposal cancels it. */
+  private armRecover(): void {
+    window.clearTimeout(this.recoverTimer);
+    this.recoverTimer = window.setTimeout(() => {
+      this.recoverTimer = 0;
+      if (this.disposed || !this.session || !this.recovering || !this.hostOnline) return;
+      this.endSession("session-lost");
+    }, this.o.recoverMs ?? RECOVER_MS);
+  }
+
+  /** Drops the session the machine can no longer serve and says so; the session id is stopped on Retry or disposal, like any retired viewer. */
+  private endSession(why: "session-lost"): void {
+    const retired = this.session?.id;
+    this.detach();
+    if (retired) (this.pendingStops ??= new Set()).add(retired);
+    this.session = undefined;
+    this.recovering = false;
+    this.keepControl = false;
+    this.setControl({ kind: "none" });
+    this.releaseSurface();
+    this.setState({ kind: "closed", why });
+  }
+
   // ---- visibility, size, input --------------------------------------------------------------------------------------
 
   /** The window is on screen and live (true), or off screen, in another view or the page is hidden (false). */
@@ -503,13 +606,17 @@ export class AppStream {
       this.keepControl = false;
       this.setControl({ kind: "none" });
       this.detach();
+      window.clearTimeout(this.recoverTimer);
+      this.recoverTimer = 0;
       window.clearTimeout(this.releaseTimer);
       if (this.o.coarse) this.releaseSurface();
       else this.releaseTimer = window.setTimeout(() => this.releaseSurface(), RELEASE_AFTER_MS);
       return;
     }
     window.clearTimeout(this.releaseTimer);
-    if (this.session && this.streamId === undefined && (this.state.kind === "paused" || this.state.kind === "connecting" || this.state.kind === "reconnecting")) this.attach();
+    if (this.session && this.streamId === undefined && (this.state.kind === "paused" || this.state.kind === "connecting" || this.state.kind === "reconnecting")) {
+      this.attach();
+    }
   }
 
   /**
@@ -722,6 +829,7 @@ export class AppStream {
   /** Try again after a failure or a missing permission. */
   retry(css: { width: number; height: number; density: number }): void {
     const previousSession = this.session?.id;
+    this.cancelDiagnose?.();
     // Invalidate an in-flight Start before it can publish a session over this retry. Viewer Close only detaches;
     // the server retains its capture, so request Stop while the old session identity is still available.
     this.generation++;
@@ -786,7 +894,9 @@ export class AppStream {
     if (this.disposed) return;
     this.disposed = true;
     this.generation++;
+    this.cancelDiagnose?.();
     window.clearTimeout(this.releaseTimer);
+    window.clearTimeout(this.recoverTimer);
     window.clearTimeout(this.statusTimer);
     window.clearTimeout(this.pausedTimer);
     this.detach();

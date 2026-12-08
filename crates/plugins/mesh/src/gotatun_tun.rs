@@ -160,7 +160,7 @@ impl LinuxTun {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let link = crate::wireguard::Device::active_link()?.ok_or(io::ErrorKind::NotConnected)?;
-        if link.engine != crate::gotatun_node::EngineKind::GotaTun || link.owner != Some(owner) {
+        if link.owner != Some(owner) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(link.ifindex)
