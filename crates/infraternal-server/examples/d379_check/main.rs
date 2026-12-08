@@ -491,6 +491,49 @@ mod tests {
         compare(folder.path()).await
     }
 
+    /// Existing API keys get equal public IDs from both runners, so a real snapshot with keys
+    /// compares clean. Without the random-source pin in `clock` each key differs (#580, #798).
+    #[tokio::test]
+    async fn compares_api_keys_backfilled_by_the_ended_keys_migration() -> Check<()> {
+        let folder = infraternal_test_support::SocketTempDir::new("snapshot.sqlite")
+            .map_err(|_| "fixture")?;
+        let path = folder.join("snapshot.sqlite");
+        std::fs::File::create_new(&path).map_err(|_| "fixture")?;
+        let pool = sqlx_pool(&path).await?;
+        sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(
+                migrations::MIGRATIONS
+                    .migrations
+                    .iter()
+                    .filter(|migration| migration.version < 20_261_205_075_758)
+                    .cloned()
+                    .collect(),
+            ),
+            ..sqlx::migrate::Migrator::DEFAULT
+        }
+        .run(&pool)
+        .await
+        .map_err(|_| "fixture_migration")?;
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| "fixture")?
+                .as_secs(),
+        )
+        .map_err(|_| "fixture")?;
+        sqlx::query("INSERT INTO users(id,name,username,display_name,owner,recovery_hash) VALUES('key-user','keys','keys','Keys',1,'synthetic-hash')")
+            .execute(&pool).await.map_err(|_| "fixture_seed")?;
+        // One live key stays in api_keys; one recently revoked key moves to the ended table.
+        for (hash, expires_at, dead) in [("live-key", now + 86_400, 0), ("ended-key", now - 60, 1)]
+        {
+            sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,'key-user','fixture','[]',?,?,?)")
+                .bind(hash).bind(now).bind(expires_at).bind(dead)
+                .execute(&pool).await.map_err(|_| "fixture_seed")?;
+        }
+        pool.close().await;
+        compare(folder.path()).await
+    }
+
     /// A NUL-bearing text mismatch and a storage-class mismatch are both visible.
     #[test]
     fn compares_raw_values_and_counts_unpaired_rows() -> infraternal_db::rusqlite::Result<()> {
