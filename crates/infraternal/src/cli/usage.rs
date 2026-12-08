@@ -40,18 +40,40 @@ fn argument_name(raw: &str) -> Option<String> {
     (is_option || is_placeholder).then(|| first.to_owned())
 }
 
-/// A typed word that is safe to repeat back: a short plain word such as `stauts` or `extra`.
+/// Longest single word [`plain_word`] repeats back. The longest real command word is
+/// about a dozen letters; a pasted token is far longer.
+const MAX_ECHOED_WORD: usize = 20;
+/// Most words [`command_words`] repeats back; no command path is deeper.
+const MAX_ECHOED_WORDS: usize = 3;
+
+/// A typed word that is safe to repeat back: one that looks like a command word, such as
+/// `stauts` or `extra`.
 ///
-/// Repeating it tells the person what was not understood. Anything else (a URL, a path,
-/// something with `@`, `:` or `=`, or a long string that could be a token) stays unnamed.
-fn plain_word(raw: &str) -> Option<String> {
+/// Repeating it tells the person what was not understood. Only lowercase letters and `-`
+/// qualify, up to [`MAX_ECHOED_WORD`] bytes: API keys and poll tokens are long base64url
+/// strings with capitals, digits or `_`, so a pasted secret is never echoed to the terminal
+/// or into `--json`, and neither is a URL, a path or anything with `@`, `:` or `=` (#794).
+pub(crate) fn plain_word(raw: &str) -> Option<String> {
     let plain = !raw.is_empty()
-        && raw.len() <= 32
+        && raw.len() <= MAX_ECHOED_WORD
         && !raw.starts_with('-')
         && raw
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-');
     plain.then(|| raw.to_owned())
+}
+
+/// The typed command path joined by spaces, when every word is a [`plain_word`] and there
+/// are at most [`MAX_ECHOED_WORDS`]; `None` means it must not be repeated.
+pub(crate) fn command_words(words: &[&str]) -> Option<String> {
+    if words.is_empty() || words.len() > MAX_ECHOED_WORDS {
+        return None;
+    }
+    words
+        .iter()
+        .map(|word| plain_word(word))
+        .collect::<Option<Vec<_>>>()
+        .map(|words| words.join(" "))
 }
 
 /// Collects the strings clap attached to a parse error under `kind`, whatever shape it used
@@ -240,6 +262,33 @@ mod tests {
             result.message,
             "infraternal remove-host does not take the argument extra."
         );
+    }
+
+    /// Pasted secrets are never repeated: a 43-character base64url token, a mixed-case
+    /// secret, or a long path of words is left unnamed (#794).
+    #[test]
+    fn tokens_and_mixed_case_words_are_never_echoed() {
+        let token = "q3Vt7x_9ZkLm2Pn8Rs4Tw6Yb1Cd5Ef0GhJiKlMnOpQr";
+        assert_eq!(token.len(), 43);
+        for secret in [
+            token,
+            "Hunter2",
+            "hunter2",
+            "abc_def",
+            "aaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert_eq!(super::plain_word(secret), None, "{secret}");
+            let (args, error) = fail(&[secret]);
+            let json = serde_json::to_string(&result(&tree(), &args, &error)).expect("serialize");
+            assert!(!json.contains(secret), "{json}");
+        }
+        assert_eq!(
+            super::command_words(&["hosts", "list"]).as_deref(),
+            Some("hosts list")
+        );
+        assert_eq!(super::command_words(&["hosts", token]), None);
+        assert_eq!(super::command_words(&["a", "b", "c", "d"]), None);
+        assert_eq!(super::command_words(&[]), None);
     }
 
     #[test]

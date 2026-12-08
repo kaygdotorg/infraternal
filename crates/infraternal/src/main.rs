@@ -1276,6 +1276,29 @@ mod status_row_tests {
     }
 }
 
+/// Pins what `infraternal skill` says for a command that does not exist (#794).
+#[cfg(test)]
+mod skill_message_tests {
+    use super::skill_not_found_message;
+
+    /// Command words are named so a typo is easy to spot; a pasted token, a mixed-case
+    /// secret or a long path is never repeated.
+    #[test]
+    fn unknown_commands_are_named_only_when_they_look_like_commands() {
+        assert_eq!(
+            skill_not_found_message(&["hosts", "lsit"]),
+            "There is no command `infraternal hosts lsit`."
+        );
+        for pasted in [
+            &["q3Vt7x_9ZkLm2Pn8Rs4Tw6Yb1Cd5Ef0GhJiKlMnOpQr"][..],
+            &["hosts", "Hunter2"],
+            &["a", "b", "c", "d"],
+        ] {
+            assert_eq!(skill_not_found_message(pasted), "There is no such command.");
+        }
+    }
+}
+
 /// How `infraternal status` renders CA lock and expiry.
 #[cfg(all(test, feature = "remote", feature = "plugin-server"))]
 mod ca_status_tests {
@@ -1479,18 +1502,7 @@ fn run_skill(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool)
     }
     let path = command.join(" ");
     let Some(registered) = registry.find(&command).filter(|r| r.action.is_public()) else {
-        // Name the command when it is made of plain words, so a typo is easy to spot;
-        // anything else could be a pasted value and is not repeated.
-        let plain = !path.is_empty()
-            && path.len() <= 64
-            && path
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b" -_".contains(&byte));
-        let message = if plain {
-            format!("There is no command `infraternal {path}`.")
-        } else {
-            "There is no such command.".to_owned()
-        };
+        let message = skill_not_found_message(&command);
         return emit(
             CommandResult::new(
                 "skill",
@@ -1531,6 +1543,16 @@ fn run_skill(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool)
         );
     }
     ExitCode::SUCCESS
+}
+
+/// What `skill` says for a command that does not exist. It names the command when every
+/// word looks like a command word, so a typo is easy to spot; anything else could be a
+/// pasted key or token and is not repeated (#794, D299).
+fn skill_not_found_message(command: &[&str]) -> String {
+    match cli::usage::command_words(command) {
+        Some(path) => format!("There is no command `infraternal {path}`."),
+        None => "There is no such command.".to_owned(),
+    }
 }
 
 // Component groups list enabled actions from the same registry as help.
