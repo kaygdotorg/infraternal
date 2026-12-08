@@ -311,7 +311,7 @@ impl InvitationIssuer {
             host_id: host,
             mode: Mode::Rootful,
             execution_uid: 0,
-            public_origin: self.0.auth.origin().to_owned(),
+            public_origin: self.0.auth.origin().to_string(),
             token: token.secret().to_owned(),
             ca_der: B64.encode(
                 self.0
@@ -342,7 +342,7 @@ impl InvitationIssuer {
     }
     /// The server's public origin advertised in join invitations.
     #[cfg(any(feature = "ssh", test))]
-    pub(crate) fn origin(&self) -> &str {
+    pub(crate) fn origin(&self) -> std::sync::Arc<str> {
         self.0.auth.origin()
     }
     /// The enrollment store shared by machine approval, bootstrap, and promotion.
@@ -496,7 +496,7 @@ async fn admit_request(api: Api, request: Request, next: Next) -> Response {
             .headers()
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
-            != Some(api.auth.origin())
+            != Some(&*api.auth.origin())
         {
             return StatusCode::FORBIDDEN.into_response();
         }
@@ -589,7 +589,7 @@ async fn invite(
     headers: HeaderMap,
     Json(request): Json<InvitationRequest>,
 ) -> Result<Json<JoinInvitation>, StatusCode> {
-    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(api.auth.origin()) {
+    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&*api.auth.origin()) {
         return Err(StatusCode::FORBIDDEN);
     }
     let cookie =
@@ -752,7 +752,7 @@ async fn issue_invitation(
         host_id: request.host_id,
         mode: request.mode,
         execution_uid: request.execution_uid,
-        public_origin: api.auth.origin().to_owned(),
+        public_origin: api.auth.origin().to_string(),
         token: token.secret().to_owned(),
         ca_der: B64.encode(
             api.source
@@ -936,7 +936,7 @@ async fn issue_approved_machine_join(
         mode,
         // A device has no uid; 0 is only the wire's filler for it.
         execution_uid: execution_uid.unwrap_or(0),
-        public_origin: api.auth.origin().to_owned(),
+        public_origin: api.auth.origin().to_string(),
         token: token.secret().to_owned(),
         ca_der: B64.encode(
             api.source

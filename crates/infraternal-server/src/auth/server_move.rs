@@ -1,0 +1,699 @@
+//! "Move to a new address" (D478 as amended by M1-M5, #784).
+//!
+//! The owner moves the server from one HTTPS origin to another without a clean break:
+//!
+//! 1. **Start** (owner tap `server.move.start`): one transaction records the move, marks every
+//!    existing passkey with the old RP ID and every live browser session with the old origin.
+//!    After the commit the new origin becomes primary and the old one stays as "previous"
+//!    ([`super::addresses`]). Machines are told the new address over leg B.
+//! 2. **Window.** The old origin serves `/.well-known/webauthn` naming the new origin, so old
+//!    passkeys sign in there (Related Origin Requests), and the handoff: a browser with a live
+//!    old session asks for a one-use code ([`Auth::move_handoff_start`]) and redeems it on the
+//!    new origin ([`Auth::move_handoff_redeem`]), which swaps its old session for a new one.
+//!    No key material crosses: the browser never keeps the account key between sign-ins.
+//! 3. **End** (owner tap `server.move.end`), allowed at any time (M1): keep the new address,
+//!    which deletes old passkeys and old sessions, or move back, which deletes the new ones.
+//!
+//! Invariants:
+//! - At most one open move (`server_moves_one_open`).
+//! - `passkeys.rp_id` and `sessions.address` are NULL for the current address only.
+//! - Addresses in memory change only after the commit that decided them.
+//! - Handoff codes are single use, live 120 s, are stored only as hashes and are bounded.
+use super::{
+    Auth, Error, Result, TapAction, addresses::Addresses, hash, insert_session, random,
+    require_tap_tx,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{Row, SqlitePool};
+use std::collections::HashMap;
+
+/// How long a handoff code stays usable. The old page navigates at once, so two minutes is
+/// ample and keeps a leaked fragment short-lived.
+pub(crate) const HANDOFF_SECONDS: i64 = 120;
+/// Most open handoff codes. Each needs a live old session, so this only bounds memory.
+const HANDOFF_LIMIT: usize = 1024;
+
+/// Which address the owner keeps when the move ends.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Keep {
+    /// Finish the move: the new address stays, the old one stops working for sign-in.
+    New,
+    /// Move back: the old address is primary again, as before the start.
+    Old,
+}
+
+impl Keep {
+    /// The word used in the tap digest and the audit record.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Old => "old",
+        }
+    }
+}
+
+/// One open handoff: the old session it will replace.
+struct Handoff {
+    session_hash: String,
+    expires: i64,
+}
+
+/// Open handoff codes, keyed by the hash of the code.
+#[derive(Default)]
+pub(crate) struct Handoffs(HashMap<String, Handoff>);
+
+/// The newest move, as stored.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct MoveRecord {
+    pub(crate) id: String,
+    pub(crate) previous_origin: String,
+    pub(crate) new_origin: String,
+    pub(crate) state: String,
+    pub(crate) started_at: i64,
+    pub(crate) ended_at: Option<i64>,
+}
+
+/// Read the newest move, if the server ever moved.
+pub(crate) async fn latest(pool: &SqlitePool) -> Result<Option<MoveRecord>> {
+    let row = sqlx::query(
+        "SELECT id,previous_origin,new_origin,state,started_at,ended_at FROM server_moves
+         ORDER BY started_at DESC, rowid DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|row| MoveRecord {
+        id: row.get("id"),
+        previous_origin: row.get("previous_origin"),
+        new_origin: row.get("new_origin"),
+        state: row.get("state"),
+        started_at: row.get("started_at"),
+        ended_at: row.get("ended_at"),
+    }))
+}
+
+/// The server's first origin: the old address of its first move, or `configured` if it never
+/// moved. The leg-B certificate name and the default mesh DNS suffix stay on it for ever, so
+/// enrolled machines and mesh names are not disturbed by a move (hosted-instances §6.3).
+pub(crate) async fn home_origin(pool: &SqlitePool, configured: &str) -> Result<String> {
+    Ok(sqlx::query_scalar(
+        "SELECT previous_origin FROM server_moves ORDER BY started_at ASC, rowid ASC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or_else(|| configured.to_owned()))
+}
+
+/// Decide the addresses at startup from the configured one and the newest move.
+///
+/// The move wins only when the configured origin is one of its two origins, so the owner can
+/// update the service's `--public-origin` at leisure. A third address in the configuration is
+/// a deliberate manual change: it wins, with a warning.
+pub(crate) async fn startup_addresses(pool: &SqlitePool, configured: Addresses) -> Result<Addresses> {
+    let Some(record) = latest(pool).await? else {
+        return Ok(configured);
+    };
+    let ours = *configured.primary == *record.previous_origin
+        || *configured.primary == *record.new_origin;
+    if !ours {
+        tracing::warn!(
+            "the configured public origin is neither address of the last move; using the configured one"
+        );
+        return Ok(configured);
+    }
+    match record.state.as_str() {
+        "open" => Addresses::moving(&record.previous_origin, &record.new_origin),
+        "ended" => Ok(single_for(&record.new_origin, &configured)?.after_move_from(&record.previous_origin)),
+        _ => single_for(&record.previous_origin, &configured),
+    }
+}
+
+/// One address, keeping the configured RP ID when the configuration already names it.
+fn single_for(origin: &str, configured: &Addresses) -> Result<Addresses> {
+    if *configured.primary == *origin {
+        return Addresses::single(&configured.rp_id, origin);
+    }
+    let (_, _, host) = super::addresses::parse_origin(origin)?;
+    Addresses::single(&host, origin)
+}
+
+/// Undo an open move at startup (`INFRATERNAL_SERVER_MOVE_BACK=1`), for when the new address is broken and
+/// the owner cannot reach it to move back with a tap. Only whoever runs the service can ask
+/// for it, and it is recorded in the audit log. Returns whether a move was cancelled.
+pub(crate) async fn cancel_open_move(pool: &SqlitePool, now: i64) -> Result<bool> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let Some(row) = sqlx::query(
+        "SELECT id,previous_origin,new_origin FROM server_moves WHERE state='open'",
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(false);
+    };
+    let id: String = row.get("id");
+    let previous: String = row.get("previous_origin");
+    let (_, _, old_rp) = super::addresses::parse_origin(&previous)?;
+    finish_tx(&mut tx, &id, Keep::Old, &previous, &old_rp, "service", now).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// The shared end of a move: mark it, then drop the passkeys and sessions of the address that
+/// is given up and make the kept one current again. Old-address rows are recognized by their
+/// stamp; rows of the new address are the unstamped ones.
+async fn finish_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: &str,
+    keep: Keep,
+    previous_origin: &str,
+    previous_rp: &str,
+    actor: &str,
+    now: i64,
+) -> Result<()> {
+    let state = match keep {
+        Keep::New => "ended",
+        Keep::Old => "cancelled",
+    };
+    let changed = sqlx::query(
+        "UPDATE server_moves SET state=?,ended_at=MAX(?,unixepoch()),ended_by=? WHERE id=? AND state='open'",
+    )
+    .bind(state)
+    .bind(now)
+    .bind(actor)
+    .bind(id)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if changed != 1 {
+        return Err(Error::Denied);
+    }
+    match keep {
+        Keep::New => {
+            // Old passkeys would keep working wherever the old host serves its own
+            // `/.well-known/webauthn`; whoever holds that name later must not inherit them.
+            sqlx::query(
+                "DELETE FROM wraps WHERE kind='passkey' AND key_id IN (SELECT id FROM passkeys WHERE rp_id=?)",
+            )
+            .bind(previous_rp)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query("DELETE FROM passkeys WHERE rp_id=?")
+                .bind(previous_rp)
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query("DELETE FROM sessions WHERE address=?")
+                .bind(previous_origin)
+                .execute(&mut **tx)
+                .await?;
+        }
+        Keep::Old => {
+            sqlx::query(
+                "DELETE FROM wraps WHERE kind='passkey' AND key_id IN (SELECT id FROM passkeys WHERE rp_id IS NULL)",
+            )
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query("DELETE FROM passkeys WHERE rp_id IS NULL")
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query("UPDATE passkeys SET rp_id=NULL WHERE rp_id=?")
+                .bind(previous_rp)
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query("DELETE FROM sessions WHERE address IS NULL")
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query("UPDATE sessions SET address=NULL WHERE address=?")
+                .bind(previous_origin)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    // The audit log names a person. A move back by the service itself (`actor` "service") is
+    // logged under the owner, marked as the service's, since the owner is who it acts for.
+    let (person, by) = if actor == "service" {
+        let owner: String = sqlx::query_scalar(
+            "SELECT id FROM users WHERE owner=1 AND removed_at IS NULL ORDER BY rowid LIMIT 1",
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::Denied)?;
+        (owner, "service")
+    } else {
+        (actor.to_owned(), "owner")
+    };
+    audit(tx, &person, "server.move.end", json!({"move": id, "keep": keep.name(), "by": by}), now).await
+}
+
+/// Record one move event in the server audit log.
+async fn audit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    actor: &str,
+    action: &str,
+    detail: Value,
+    now: i64,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json)
+         VALUES (?,?,'server',0,MAX(?,unixepoch()),?)",
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(now)
+    .bind(detail.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// The owner check every move action shares, under the writer lock.
+async fn require_owner_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, user: &str) -> Result<()> {
+    let owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND owner=1 AND removed_at IS NULL)",
+    )
+    .bind(user)
+    .fetch_one(&mut **tx)
+    .await?;
+    if owner { Ok(()) } else { Err(Error::Denied) }
+}
+
+/// The answer to the browser's reachability check: an HMAC of its nonce under a key that only
+/// this process knows. A different server behind the new name cannot produce it.
+pub(crate) fn probe(nonce: &str) -> Option<String> {
+    use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
+    use std::{fmt::Write as _, sync::OnceLock};
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    if nonce.len() != 32
+        || !nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return None;
+    }
+    let key = PKey::hmac(KEY.get_or_init(rand::random)).ok()?;
+    let mut signer = Signer::new(MessageDigest::sha256(), &key).ok()?;
+    signer.update(b"infraternal/move-probe/v1|").ok()?;
+    signer.update(nonce.as_bytes()).ok()?;
+    let digest = signer.sign_to_vec().ok()?;
+    let mut answer = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut answer, "{byte:02x}").ok()?;
+    }
+    Some(answer)
+}
+
+/// The statement a CLI checks before it follows a move: an HMAC-SHA256 under its own API key
+/// over `infraternal/move/v1|<old>|<new>`, hex. Only a party that holds the key can make it, and
+/// the key travels only inside TLS to the address the CLI already trusts, so a redirect, a
+/// captive portal or a proxy without the key cannot point the CLI elsewhere. `old` and `new`
+/// are serialized origins.
+#[cfg(feature = "remote")]
+pub(crate) fn cli_statement(api_key: &str, old: &str, new: &str) -> Option<String> {
+    use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
+    use std::fmt::Write as _;
+    let key = PKey::hmac(api_key.as_bytes()).ok()?;
+    let mut signer = Signer::new(MessageDigest::sha256(), &key).ok()?;
+    let text = format!("infraternal/move/v1|{old}|{new}");
+    signer.update(text.as_bytes()).ok()?;
+    let digest = signer.sign_to_vec().ok()?;
+    let mut answer = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut answer, "{byte:02x}").ok()?;
+    }
+    Some(answer)
+}
+
+impl Auth {
+    /// Public: where this server lives now and, during or after a move, where it lived. The old
+    /// address's page reads this to show its handoff screen (M4). `here` is the caller's origin
+    /// relative to the move: `primary`, `previous` or `other`.
+    pub(crate) async fn move_status(&self, origin: Option<&str>) -> Result<Value> {
+        let addresses = self.addresses();
+        let here = if addresses.is_primary(origin) {
+            "primary"
+        } else if addresses.is_previous(origin) {
+            "previous"
+        } else {
+            "other"
+        };
+        let record = latest(&self.pool).await?;
+        // After the end the old address still names the new one, so a late visitor learns it.
+        let moved_from_here = record.as_ref().is_some_and(|record| {
+            record.state == "ended" && origin == Some(record.previous_origin.as_str())
+        });
+        Ok(json!({
+            "state": record.as_ref().map_or("none", |record| record.state.as_str()),
+            "primary": &*addresses.primary,
+            "previous": addresses.previous.as_ref().map(|previous| &*previous.origin),
+            "here": if moved_from_here { "moved" } else { here },
+            "moved_to": moved_from_here.then(|| record.as_ref().map(|r| r.new_origin.clone())).flatten(),
+        }))
+    }
+
+    /// Start the move to `address` (D478, M5 first tap). Owner only, from the primary origin,
+    /// spending a `server.move.start` tap bound to this exact address.
+    pub(crate) async fn move_start(&self, token: &str, address: &str, now: i64) -> Result<Value> {
+        let action = TapAction::StartMove {
+            address: address.to_owned(),
+        };
+        action.validate()?;
+        let session = self.session(token, now).await?;
+        let addresses = self.addresses();
+        if addresses.previous.is_some() || *addresses.primary == *address {
+            return Err(Error::Conflict);
+        }
+        // Built before the commit so an address webauthn-rs refuses never starts a move.
+        let next = Addresses::moving(&addresses.primary, address)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_owner_tx(&mut tx, &session.user_id).await?;
+        require_tap_tx(&mut tx, &hash(token), &session.user_id, &action, now).await?;
+        sqlx::query(
+            "INSERT INTO server_moves(id,previous_origin,new_origin,state,started_at,started_by)
+             VALUES (?,?,?,'open',MAX(?,unixepoch()),?)",
+        )
+        .bind(&id)
+        .bind(&*addresses.primary)
+        .bind(address)
+        .bind(now)
+        .bind(&session.user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| match error {
+            // The partial unique index: another move opened first.
+            sqlx::Error::Database(ref db) if db.is_unique_violation() => Error::Conflict,
+            other => Error::Storage(other),
+        })?;
+        sqlx::query("UPDATE passkeys SET rp_id=? WHERE rp_id IS NULL")
+            .bind(&*addresses.rp_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE sessions SET address=? WHERE address IS NULL")
+            .bind(&*addresses.primary)
+            .execute(&mut *tx)
+            .await?;
+        audit(
+            &mut tx,
+            &session.user_id,
+            "server.move.start",
+            json!({"move": id, "from": &*addresses.primary, "to": address}),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        self.set_addresses(next);
+        self.moved();
+        Ok(json!({"move": id, "from": &*addresses.primary, "to": address}))
+    }
+
+    /// On the old origin, with that origin's live session: issue the one-use code that moves
+    /// this browser's sign-in to the new origin (no tap). The caller checked `Origin`.
+    pub(crate) async fn move_handoff_start(&self, token: &str, now: i64) -> Result<Value> {
+        let addresses = self.addresses();
+        let previous = addresses.previous.as_ref().ok_or(Error::Denied)?;
+        let session_hash = hash(token);
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND address=? AND unlocked=1
+             AND expires>MAX(?,unixepoch()))",
+        )
+        .bind(&session_hash)
+        .bind(&*previous.origin)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
+        if !live {
+            return Err(Error::Denied);
+        }
+        let code = random();
+        let mut handoffs = self.move_handoffs.lock().await;
+        handoffs.0.retain(|_, handoff| handoff.expires > now);
+        // A second request from the same browser replaces its first code.
+        handoffs
+            .0
+            .retain(|_, handoff| handoff.session_hash != session_hash);
+        if handoffs.0.len() >= HANDOFF_LIMIT {
+            return Err(Error::Throttled);
+        }
+        handoffs.0.insert(
+            hash(&code),
+            Handoff {
+                session_hash,
+                expires: now + HANDOFF_SECONDS,
+            },
+        );
+        Ok(json!({"code": code, "to": &*addresses.primary}))
+    }
+
+    /// On the new origin: spend a handoff code. In one transaction the old session is deleted
+    /// and a new one for the same person and device is created; the caller sets its cookie.
+    pub(crate) async fn move_handoff_redeem(&self, code: &str, now: i64) -> Result<String> {
+        super::crypto::valid_secret(code)?;
+        let addresses = self.addresses();
+        let previous = addresses.previous.as_ref().ok_or(Error::Denied)?;
+        let handoff = self
+            .move_handoffs
+            .lock()
+            .await
+            .0
+            .remove(&hash(code))
+            .ok_or(Error::Denied)?;
+        if handoff.expires <= now {
+            return Err(Error::Denied);
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query(
+            "DELETE FROM sessions WHERE token_hash=? AND address=? AND unlocked=1
+             AND expires>MAX(?,unixepoch()) RETURNING user_id,device",
+        )
+        .bind(&handoff.session_hash)
+        .bind(&*previous.origin)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
+        let user: String = row.get("user_id");
+        let device: String = row.get("device");
+        let token = random();
+        insert_session(&mut tx, &token, &user, &device, now, None).await?;
+        tx.commit().await?;
+        self.sessions_ended();
+        Ok(token)
+    }
+
+    /// The service's "move back" at start (`INFRATERNAL_SERVER_MOVE_BACK=1`): cancel the open
+    /// move, if any, and answer on the old address again. Returns whether a move was cancelled.
+    pub(crate) async fn cancel_open_move_at_start(&self, now: i64) -> Result<bool> {
+        let addresses = self.addresses();
+        let Some(previous) = addresses.previous.as_ref() else {
+            return Ok(false);
+        };
+        let next = Addresses::single(&previous.rp_id, &previous.origin)?;
+        if !cancel_open_move(&self.pool, now).await? {
+            return Ok(false);
+        }
+        self.set_addresses(next);
+        Ok(true)
+    }
+
+    /// Owner only: who and what still uses the old address. Also the "who loses access" list
+    /// shown before the end (M1).
+    pub(crate) async fn move_roster(&self, token: &str, now: i64) -> Result<Value> {
+        let session = self.session(token, now).await?;
+        if !session.owner {
+            return Err(Error::Denied);
+        }
+        let Some(record) = latest(&self.pool).await? else {
+            return Ok(json!({"move": null}));
+        };
+        let open = record.state == "open";
+        let people = sqlx::query(
+            "SELECT u.id,u.username,u.display_name,
+                    EXISTS(SELECT 1 FROM passkeys p WHERE p.user_id=u.id AND p.rp_id IS NULL) AS moved
+             FROM users u WHERE u.removed_at IS NULL ORDER BY u.username",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|row| {
+            json!({"id": row.get::<String,_>("id"), "username": row.get::<String,_>("username"),
+                   "name": row.get::<String,_>("display_name"), "moved": row.get::<bool,_>("moved")})
+        })
+        .collect::<Vec<_>>();
+        let browsers = if open {
+            sqlx::query(
+                "SELECT u.username,s.device FROM sessions s JOIN users u ON u.id=s.user_id
+                 WHERE s.address=? AND s.unlocked=1 AND s.expires>? ORDER BY u.username,s.device",
+            )
+            .bind(&record.previous_origin)
+            .bind(now)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|row| {
+                json!({"username": row.get::<String,_>("username"), "device": row.get::<String,_>("device"), "moved": false})
+            })
+            .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let machines = sqlx::query(
+            "SELECT lower(hex(h.id)) AS id,h.hostname,h.mode,
+                    EXISTS(SELECT 1 FROM server_move_hosts m WHERE m.move_id=? AND m.host_id=h.id) AS moved
+             FROM remote_hosts h WHERE h.revoked_at IS NULL ORDER BY h.hostname",
+        )
+        .bind(&record.id)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|row| {
+            json!({"id": row.get::<String,_>("id"), "name": row.get::<Option<String>,_>("hostname"),
+                   "mode": row.get::<String,_>("mode"), "moved": row.get::<bool,_>("moved")})
+        })
+        .collect::<Vec<_>>();
+        // Reach machines that were offline when the move started (see `install_move_push`).
+        if open {
+            self.moved();
+        }
+        Ok(json!({"move": record, "people": people, "browsers": browsers, "machines": machines}))
+    }
+
+    /// Owner only, at any time (M1): end the open move, keeping `keep`, with the
+    /// `server.move.end` tap (M5 second tap). Returns the move's final record.
+    pub(crate) async fn move_end(&self, token: &str, keep: Keep, now: i64) -> Result<Value> {
+        let session = self.session(token, now).await?;
+        let addresses = self.addresses();
+        let previous = addresses.previous.as_ref().ok_or(Error::Denied)?;
+        let next = match keep {
+            Keep::New => Addresses::single(&addresses.rp_id, &addresses.primary)?.after_move_from(&previous.origin),
+            Keep::Old => Addresses::single(&previous.rp_id, &previous.origin)?,
+        };
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_owner_tx(&mut tx, &session.user_id).await?;
+        require_tap_tx(
+            &mut tx,
+            &hash(token),
+            &session.user_id,
+            &TapAction::EndMove { keep },
+            now,
+        )
+        .await?;
+        let id: String = sqlx::query_scalar("SELECT id FROM server_moves WHERE state='open'")
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::Denied)?;
+        finish_tx(
+            &mut tx,
+            &id,
+            keep,
+            &previous.origin,
+            &previous.rp_id,
+            &session.user_id,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        self.set_addresses(next);
+        self.sessions_ended();
+        self.moved();
+        Ok(json!({"move": id, "keep": keep.name(), "primary": &*self.origin()}))
+    }
+
+    #[cfg(feature = "remote")]
+    /// What the runtime's push to machines needs, without a clone of `Auth` itself: the push is
+    /// installed in `Auth`'s own observer slot, so holding `Auth` there would never be freed.
+    pub(crate) fn move_push(&self) -> MovePush {
+        MovePush {
+            addresses: self.addresses.clone(),
+            pool: self.pool.clone(),
+        }
+    }
+
+    /// Whether `user` still has to make a passkey for the new address (M2): a move is open and
+    /// they have none for the current RP ID.
+    pub(crate) async fn needs_move_passkey(&self, user: &str) -> Result<bool> {
+        if self.addresses().previous.is_none() {
+            return Ok(false);
+        }
+        Ok(self.current_passkey_count(user).await? == 0)
+    }
+
+    #[cfg(feature = "remote")]
+    /// Install the hook told after a move starts or ends (the runtime pushes the address to
+    /// machines). Set once; later calls are ignored.
+    pub(crate) fn on_move(&self, observer: super::SessionObserver) {
+        let _ = self.move_observer.set(observer);
+    }
+
+    /// Tell the hook that the addresses changed.
+    fn moved(&self) {
+        if let Some(observer) = self.move_observer.get() {
+            observer();
+        }
+    }
+}
+
+/// The addresses and the database, for pushing a move to machines (see `Auth::move_push`).
+#[cfg(feature = "remote")]
+#[derive(Clone)]
+pub(crate) struct MovePush {
+    addresses: super::addresses::SharedAddresses,
+    pool: SqlitePool,
+}
+
+#[cfg(feature = "remote")]
+impl MovePush {
+    /// The origin the server answers on now.
+    pub(crate) fn origin(&self) -> std::sync::Arc<str> {
+        self.addresses
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .primary
+            .clone()
+    }
+
+    /// Record that a machine confirmed the address of the open move. Nothing when none is open.
+    pub(crate) async fn confirmed(&self, host: uuid::Uuid, now: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO server_move_hosts(move_id,host_id,confirmed_at)
+             SELECT id,?,? FROM server_moves WHERE state='open'",
+        )
+        .bind(host.as_bytes().as_slice())
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+/// The response header that tells an API-key client the server moved: `<new origin>; mac=<hex>`.
+#[cfg(feature = "remote")]
+pub(crate) const MOVED_TO_HEADER: &str = "infraternal-moved-to";
+
+/// Middleware for the API-key routes: a request that reached the server through an address it
+/// moved away from (the `Host` names the old address of the open or finished move) gets
+/// [`MOVED_TO_HEADER`] on its reply, signed with the caller's own key ([`cli_statement`]). The
+/// reply itself is unchanged, so an old client simply keeps working during the window. A
+/// request with no single well-formed bearer gets nothing.
+#[cfg(feature = "remote")]
+pub(crate) async fn moved_to_header(
+    axum::extract::State(auth): axum::extract::State<Auth>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let addresses = auth.addresses();
+    let statement = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| addresses.moved_from(&format!("https://{host}")).map(str::to_owned))
+        .zip(crate::api_actions::bearer_token(request.headers()).map(str::to_owned))
+        .and_then(|(old, key)| {
+            let mac = cli_statement(&key, &old, &addresses.primary)?;
+            axum::http::HeaderValue::from_str(&format!("{}; mac={mac}", addresses.primary)).ok()
+        });
+    let mut response = next.run(request).await;
+    if let Some(value) = statement {
+        response.headers_mut().insert(MOVED_TO_HEADER, value);
+    }
+    response
+}

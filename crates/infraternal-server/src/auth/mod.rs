@@ -8,6 +8,8 @@
 pub(crate) mod account_events;
 pub(crate) use account_events::AccountSubscription;
 mod action_tap;
+/// The server's public addresses and passkey verifiers, swapped by a move (D478).
+pub(crate) mod addresses;
 mod binding;
 #[path = "../bootstrap_authorization.rs"]
 mod bootstrap_authorization;
@@ -68,6 +70,8 @@ pub(crate) mod reviews;
 #[cfg(feature = "secrets")]
 mod secrets_unlock;
 mod security_settings;
+/// "Move to a new address": the move record, handoff, roster and end (D478, #784).
+pub(crate) mod server_move;
 mod sessions;
 mod setup;
 mod webauthn;
@@ -256,6 +260,8 @@ struct Registration {
     binding: Option<String>,
     /// Start order (see [`Pending::started`]); eviction drops the lowest.
     order: u64,
+    /// The verifier this ceremony started with; a move mid-ceremony cannot change it (D478).
+    verifier: Arc<Webauthn>,
 }
 /// The capability and purpose bound to one registration ceremony.
 enum Authority {
@@ -279,6 +285,11 @@ struct Login {
     network: Option<std::net::IpAddr>,
     /// Start order (see [`Pending::started`]); eviction drops the lowest.
     order: u64,
+    /// The verifier this ceremony started with (D478). The finish uses it, never a newer one.
+    verifier: Arc<Webauthn>,
+    /// `None`: a passkey of the current address. `Some(rp_id)`: an old passkey of an open move,
+    /// used through Related Origin Requests. The finish accepts only a credential stored for it.
+    rp: Option<Arc<str>>,
 }
 #[derive(Default)]
 struct Pending {
@@ -310,13 +321,18 @@ pub struct Auth {
     /// the pool cannot open (it needs WAL); the session code then falls back
     /// to `pool`. See [`open_session_database`].
     db: Option<infraternal_db::Database>,
-    webauthn: Arc<Webauthn>,
-    origin: String,
+    /// The primary origin and, during a move, the previous one, with their passkey verifiers.
+    /// Read a snapshot with [`Auth::addresses`]; a move swaps it after its commit (D478).
+    addresses: addresses::SharedAddresses,
+    /// One-use browser handoff codes of the open move (in memory, like ceremonies).
+    move_handoffs: Arc<Mutex<server_move::Handoffs>>,
     /// Told when sign-ins ended, so direct node connections under them can be cut (#580).
     sign_out_observer: Arc<std::sync::OnceLock<SessionObserver>>,
     /// Told when activity moves a sign-in's deadline, so a direct connection
     /// waiting on that deadline can renew without an idle timer.
     session_extended_observer: Arc<std::sync::OnceLock<SessionObserver>>,
+    /// Told after a move starts or ends, so the runtime can push the address to machines (D478).
+    move_observer: Arc<std::sync::OnceLock<SessionObserver>>,
     system_service: bool,
     /// The live server paths are shown only before initial enrollment.
     setup_data_dir: Option<Arc<str>>,
@@ -420,10 +436,34 @@ impl Auth {
         &self.pool
     }
 
-    /// Return the pinned public origin; HTTP proxy headers cannot override it.
+    /// Return the primary public origin; HTTP proxy headers cannot override it. During a move
+    /// this is the new address (D478); see [`Auth::addresses`] for the previous one.
     #[must_use]
-    pub fn origin(&self) -> &str {
-        &self.origin
+    pub fn origin(&self) -> Arc<str> {
+        self.addresses().primary.clone()
+    }
+
+    /// True when an `Origin` header value is exactly the primary origin. Every browser route
+    /// uses this; only the move routes also look at the previous origin.
+    #[must_use]
+    pub fn is_origin(&self, origin: Option<&str>) -> bool {
+        self.addresses().is_primary(origin)
+    }
+
+    /// A consistent snapshot of the server's addresses and verifiers.
+    pub(crate) fn addresses(&self) -> Arc<addresses::Addresses> {
+        self.addresses
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Publish new addresses after the commit that decided them.
+    pub(crate) fn set_addresses(&self, next: addresses::Addresses) {
+        *self
+            .addresses
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next);
     }
 
     /// Bind setup instructions to the live server's service scope and socket directory.
@@ -468,22 +508,11 @@ impl Auth {
     }
 
     /// Migrate storage and pin `WebAuthn` to an HTTPS RP origin without wildcard ports/subdomains.
+    ///
+    /// `origin` is the configured address. When the database records a move that involves this
+    /// address, the move decides the addresses instead (see `server_move::startup_addresses`).
     pub async fn new(pool: SqlitePool, rp_id: &str, origin: &str) -> Result<Self> {
-        let url = url::Url::parse(origin).map_err(|_| Error::Invalid)?;
-        if url.scheme() != "https"
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(Error::Invalid);
-        }
-        let webauthn = WebauthnBuilder::new(rp_id, &url)
-            .map_err(|_| Error::Invalid)?
-            .rp_name("infraternal")
-            .build()
-            .map_err(|_| Error::Invalid)?;
+        let configured = addresses::Addresses::single(rp_id, origin)?;
         migration_compat::normalize_production_index(&pool).await?;
         let db = open_session_database(&pool).await?;
         if let Some(db) = &db {
@@ -504,13 +533,15 @@ impl Auth {
         // Read before this process writes any Activity: the newest stored row anchors the
         // key prune's idea of the time (see `keys::KeyPrune`).
         let key_prune = Arc::new(keys::KeyPrune::at_start(&pool).await?);
+        let addresses = server_move::startup_addresses(&pool, configured).await?;
         Ok(Self {
             pool,
             db,
-            webauthn: Arc::new(webauthn),
-            origin: url.origin().ascii_serialization(),
+            addresses: Arc::new(std::sync::RwLock::new(Arc::new(addresses))),
+            move_handoffs: Arc::default(),
             sign_out_observer: Arc::default(),
             session_extended_observer: Arc::default(),
+            move_observer: Arc::default(),
             system_service: false,
             setup_data_dir: None,
             admin_window,

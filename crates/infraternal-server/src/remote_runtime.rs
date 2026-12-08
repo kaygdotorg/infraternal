@@ -721,6 +721,18 @@ impl RemoteHosts {
             .collect()
     }
 
+    /// Every connected host whose authority still permits calls, with its actor: the hosts a
+    /// change of the server's address is pushed to (D478).
+    pub(crate) async fn connected(&self) -> Vec<(Uuid, EmbeddedAgent)> {
+        self.0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, host)| host.authority.permits())
+            .map(|(&id, host)| (id, host.actor.clone()))
+            .collect()
+    }
+
     pub(crate) async fn actor(&self, id: Uuid) -> Option<EmbeddedAgent> {
         self.0
             .lock()
@@ -1542,4 +1554,40 @@ mod cleanup_fairness_tests {
         drop(admitted);
         let _next = waiting.remove(0).await.unwrap();
     }
+}
+
+/// Tell connected infraternal agents where the server lives after a move starts or ends (D478,
+/// #784), and record which ones confirmed it.
+///
+/// The call is `transport.server.origin {"origin": "<https origin>"}` on the mutually
+/// authenticated leg-B control stream, so only the pinned server can make it; the agent saves
+/// the origin as its HTTPS fallback address. It needs no Hello feature bit: an agent that
+/// predates the call refuses it as an unknown action, and it simply stays "not moved" on the
+/// owner's roster. Pushes run when the addresses change and again whenever the owner reads the
+/// roster, which reaches hosts that were offline at the start; the agent's write is idempotent.
+pub(crate) fn install_move_push(auth: &crate::auth::Auth, hosts: &RemoteHosts) {
+    let push = auth.move_push();
+    let hosts = hosts.clone();
+    auth.on_move(Arc::new(move || {
+        let push = push.clone();
+        let hosts = hosts.clone();
+        tokio::spawn(async move {
+            let origin = push.origin();
+            let Ok(input) = serde_json::to_vec(&serde_json::json!({"origin": &*origin})) else {
+                return;
+            };
+            for (id, actor) in hosts.connected().await {
+                let confirmed = actor
+                    .call("transport.server.origin".to_owned(), input.clone())
+                    .await
+                    .is_ok();
+                if confirmed
+                    && let Ok(now) = crate::runtime::unix_seconds()
+                    && let Err(error) = push.confirmed(id, now).await
+                {
+                    tracing::warn!(%error, "could not record a machine's new address");
+                }
+            }
+        });
+    }));
 }

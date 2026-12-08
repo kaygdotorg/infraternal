@@ -147,7 +147,7 @@ async fn web_session(
     if headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
-        != Some(auth.origin())
+        != Some(&*auth.origin())
     {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -295,7 +295,7 @@ async fn redeem(
     }
     let transcript = serde_json::to_vec(&[
         BROWSER_EXTENSION_CONTEXT,
-        auth.origin(),
+        &*auth.origin(),
         "redeem",
         ticket,
         body,

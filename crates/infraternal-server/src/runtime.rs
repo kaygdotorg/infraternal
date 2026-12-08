@@ -545,6 +545,7 @@ async fn remote_router(
     let mut enrollment_store = crate::enrollment::EnrollmentStore::new(pool.clone());
     enrollment_store.2 = hosts.5.clone();
     enrollment_store.set_auth(auth.clone());
+    crate::remote_runtime::install_move_push(&auth, &hosts);
     // No provisioning batch survives a process restart. Consume its durable
     // retirement intent before any listener can admit the abandoned identity.
     enrollment_store
@@ -731,6 +732,27 @@ async fn build_router_core(
         .await
         .map_err(ServerError::Auth)?
         .with_setup_location(system_service, setup_data_dir.to_str());
+    // The service's last resort when a move's new address is broken and nobody can reach it to
+    // move back with a tap (D478): set this for one start, and the open move is cancelled.
+    if std::env::var_os("INFRATERNAL_SERVER_MOVE_BACK").is_some_and(|value| value == "1") {
+        let now = unix_seconds()?;
+        if auth
+            .cancel_open_move_at_start(now)
+            .await
+            .map_err(ServerError::Auth)?
+        {
+            tracing::warn!("the open move to a new address was cancelled at startup");
+        }
+    }
+    // Mesh names (the default DNS suffix and the server's own protected name) stay on the
+    // server's first address for ever, so a move does not rename machines (D478).
+    let home_origin = crate::auth::server_move::home_origin(&pool, &config.public_origin)
+        .await
+        .map_err(ServerError::Auth)?;
+    let home_host = url::Url::parse(&home_origin)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| rp_id.to_owned());
     #[cfg(feature = "remote")]
     let auth = auth
         .with_join_keeper(config.data_dir.join("roster-keeper"))
@@ -839,11 +861,11 @@ async fn build_router_core(
                 );
                 ServerError::InvalidConfiguration
             })?;
-            EmbeddedAgent::spawn_for_server(executable, Some(mesh_state), rp_id.to_owned())
+            EmbeddedAgent::spawn_for_server(executable, Some(mesh_state), home_host.clone())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            EmbeddedAgent::spawn_for_server(executable, None, rp_id.to_owned())
+            EmbeddedAgent::spawn_for_server(executable, None, home_host.clone())
         }
     };
     #[cfg(feature = "remote")]
@@ -902,7 +924,7 @@ async fn build_router_core(
         pool.clone(),
         agent,
         hosts.clone(),
-        &config.public_origin,
+        &home_origin,
     )
     .await;
     #[cfg(not(feature = "remote"))]
@@ -910,7 +932,7 @@ async fn build_router_core(
         auth.clone(),
         pool.clone(),
         agent,
-        &config.public_origin,
+        &home_origin,
     )
     .await;
     let ws_state = ws_state
@@ -945,12 +967,18 @@ async fn build_router_core(
     #[cfg(feature = "remote")]
     let action_guard = crate::api_actions::ActionGuard::new(auth.clone(), pool.clone());
     #[cfg(feature = "remote")]
+    // An API-key client that still calls an address the server moved from learns the new one,
+    // signed with its own key (D478, #784).
     let action_api = crate::api_actions::router(
         pool.clone(),
         removal.clone(),
         ws_state.clone(),
         action_guard.clone(),
-    );
+    )
+    .layer(axum::middleware::from_fn_with_state(
+        auth.clone(),
+        crate::auth::server_move::moved_to_header,
+    ));
     #[cfg(feature = "ssh")]
     bootstrap.session_notifications(ws_state.session_notifications());
     #[cfg(not(feature = "remote"))]
@@ -1617,7 +1645,7 @@ fn browser_admission_token<'a>(
             .headers()
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
-            != Some(auth.origin())
+            != Some(&*auth.origin())
     {
         return None;
     }

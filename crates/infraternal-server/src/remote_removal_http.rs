@@ -74,7 +74,7 @@ async fn deadline(
 }
 fn authority<'a>(api: &Api, headers: &'a HeaderMap) -> Result<(&'a str, i64), StatusCode> {
     let mut origins = headers.get_all(header::ORIGIN).iter();
-    if origins.next().and_then(|v| v.to_str().ok()) != Some(api.auth.origin())
+    if origins.next().and_then(|v| v.to_str().ok()) != Some(&*api.auth.origin())
         || origins.next().is_some()
     {
         return Err(StatusCode::FORBIDDEN);

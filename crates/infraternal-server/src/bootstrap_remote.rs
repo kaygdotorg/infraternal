@@ -888,7 +888,7 @@ impl Backend for RemoteBackend {
         })
     }
     fn enrollment_origin(&self) -> Option<String> {
-        Some(self.issuer.origin().to_owned())
+        Some(self.issuer.origin().to_string())
     }
     fn preflight_existing_host<'a>(
         &'a self,

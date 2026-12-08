@@ -886,7 +886,7 @@ impl Promotions {
             .map_err(|_| "payload")?;
         self.still_bound(host, generation).await?;
         let key_digest = install
-            .prepare_join_key(&binary, self.issuer.origin())
+            .prepare_join_key(&binary, &self.issuer.origin())
             .await
             .map_err(|failure| logged("stage", &failure))?;
         self.set(attempt, generation, Stage::Installing);

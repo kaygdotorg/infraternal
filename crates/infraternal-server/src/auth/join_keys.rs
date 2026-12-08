@@ -718,7 +718,7 @@ impl Auth {
         source: IpAddr,
     ) -> std::result::Result<ClaimReceipt, ClaimRefusal> {
         let key = SetupKey::parse(bearer).ok_or(ClaimRefusal::Denied)?;
-        if !key.pin.matches_origin(self.origin()) {
+        if !key.pin.matches_origin(&self.origin()) {
             return Err(ClaimRefusal::Denied);
         }
         let key_id = hash(bearer);
@@ -1031,7 +1031,7 @@ mod tests {
         let secret = Zeroizing::new([23; 32]);
         let bearer = SetupKey::new(
             Uuid::from_bytes(policy.0),
-            EnrollmentPin::new(deployment.0, pin.digest.0, auth.origin()),
+            EnrollmentPin::new(deployment.0, pin.digest.0, &auth.origin()),
             secret.clone(),
         )
         .encode();

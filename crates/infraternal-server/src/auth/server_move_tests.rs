@@ -1,0 +1,422 @@
+//! "Move to a new address" (D478, #784) against real passkey ceremonies: the software
+//! authenticator signs for one RP ID and the verifiers are the shipping webauthn-rs ones.
+//!
+//! What these prove:
+//! - the start needs the owner's exact-address tap, and only one move can be open;
+//! - an old passkey signs in on the new origin through Related Origin Requests, and its tap
+//!   adds the new-address passkey (M2), which then counts on its own;
+//! - an old passkey never satisfies a new-address ceremony, nor the reverse;
+//! - a handoff code is single use, needs a live old-origin session and moves that session;
+//! - the old origin may only read the move and start a handoff over HTTP;
+//! - the end (either way) needs its own tap and cleans the address it gives up;
+//! - a restart reads the committed move.
+use super::*;
+use axum::{body::Body, http::Request, http::StatusCode};
+
+const NEW: &str = "https://new.example.test";
+const NEW_RP: &str = "new.example.test";
+
+/// Start the move to `NEW` with a real start tap bound to the session.
+async fn start_move(f: &Fixture, now: i64) -> Value {
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"server.move.start","address":NEW}),
+        now,
+    )
+    .await;
+    f.auth.move_start(&f.session, NEW, now).await.unwrap()
+}
+
+/// Sign in on the new origin with the old passkey through Related Origin Requests, with a
+/// `passkey.add` tap, then make the new-address passkey. Returns the new session and passkey.
+async fn make_new_passkey(f: &mut Fixture, now: i64) -> (String, Software) {
+    let start = f
+        .auth
+        .login_start_at(&f.user, Some(&TapAction::AddPasskey), true, now)
+        .await
+        .unwrap();
+    // The old passkey signs for the old RP ID; the browser reports the new origin.
+    let proof = f.software.login(&start, NEW, true);
+    let session = f
+        .auth
+        .login_finish(str_field(&start, "ceremony"), proof, "laptop", now)
+        .await
+        .unwrap();
+    let add = f.auth.add_start(&session, now).await.unwrap();
+    assert_eq!(add["options"]["publicKey"]["rp"]["id"], NEW_RP);
+    let mut fresh = Software::new();
+    fresh.rp_id = NEW_RP;
+    let wrap = browser_wrap(&fresh.prf(&add), &f.dek, &f.user, "passkey");
+    f.auth
+        .registration_finish(
+            str_field(&add, "ceremony"),
+            fresh.registration(&add, NEW, true),
+            wrap,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+    (session, fresh)
+}
+
+#[tokio::test]
+async fn the_start_needs_the_owners_exact_tap_and_opens_one_move() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    // No tap: refused, nothing changes.
+    assert!(f.auth.move_start(&f.session, NEW, NOW).await.is_err());
+    // A tap for another address: refused.
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"server.move.start","address":"https://other.example.test"}),
+        NOW,
+    )
+    .await;
+    assert!(f.auth.move_start(&f.session, NEW, NOW).await.is_err());
+    assert_eq!(&*f.auth.origin(), ORIGIN);
+    // A differently spelled address is refused before any ceremony.
+    assert!(
+        TapAction::StartMove {
+            address: format!("{NEW}/")
+        }
+        .validate()
+        .is_err()
+    );
+
+    start_move(&f, NOW + 1).await;
+    let addresses = f.auth.addresses();
+    assert_eq!(&*addresses.primary, NEW);
+    assert!(addresses.is_previous(Some(ORIGIN)));
+    let stamped: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE rp_id='auth.example.test'")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(stamped, 1);
+    // The person has no passkey for the new address yet (M2).
+    assert!(f.auth.needs_move_passkey(&f.user).await.unwrap());
+
+    // A second start while one is open is refused, even with a fresh tap.
+    let other = tapped_session(
+        &f.auth,
+        &f.user,
+        json!({"kind":"server.move.start","address":"https://third.example.test"}),
+        NOW + 2,
+    )
+    .await;
+    assert!(
+        f.auth
+            .move_start(&other, "https://third.example.test", NOW + 2)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn an_old_passkey_signs_in_on_the_new_origin_and_its_tap_adds_the_new_passkey() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    start_move(&f, NOW).await;
+
+    // An old passkey never satisfies a ceremony for the new address.
+    assert!(f.auth.login_start_at(&f.user, None, false, NOW).await.is_err());
+    let discoverable = f
+        .auth
+        .discoverable_login_start_at(NOW, None, None, false)
+        .await
+        .unwrap();
+    let proof = f.software.login(&discoverable, NEW, true);
+    assert!(
+        f.auth
+            .login_finish(str_field(&discoverable, "ceremony"), proof, "x", NOW)
+            .await
+            .is_err()
+    );
+    // An unrelated origin is still refused for the old passkey.
+    let start = f.auth.login_start_at(&f.user, None, true, NOW).await.unwrap();
+    let proof = f.software.login(&start, "https://evil.example.test", true);
+    assert!(
+        f.auth
+            .login_finish(str_field(&start, "ceremony"), proof, "x", NOW)
+            .await
+            .is_err()
+    );
+
+    let (_, mut fresh) = make_new_passkey(&mut f, NOW + 1).await;
+    assert!(!f.auth.needs_move_passkey(&f.user).await.unwrap());
+    assert_eq!(f.auth.current_passkey_count(&f.user).await.unwrap(), 1);
+
+    // The new passkey signs in on the new origin, and is refused in an old-address ceremony.
+    let start = f.auth.login_start_at(&f.user, None, false, NOW + 2).await.unwrap();
+    let proof = fresh.login(&start, NEW, true);
+    f.auth
+        .login_finish(str_field(&start, "ceremony"), proof, "phone", NOW + 2)
+        .await
+        .unwrap();
+    let old = f
+        .auth
+        .discoverable_login_start_at(NOW + 2, None, None, true)
+        .await
+        .unwrap();
+    let proof = fresh.login(&old, NEW, true);
+    assert!(
+        f.auth
+            .login_finish(str_field(&old, "ceremony"), proof, "x", NOW + 2)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_handoff_code_moves_one_live_old_session_once() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    // No move: no handoff.
+    assert!(f.auth.move_handoff_start(&f.session, NOW).await.is_err());
+    start_move(&f, NOW).await;
+
+    let handoff = f.auth.move_handoff_start(&f.session, NOW + 1).await.unwrap();
+    assert_eq!(handoff["to"], NEW);
+    let code = str_field(&handoff, "code").to_owned();
+    let moved = f.auth.move_handoff_redeem(&code, NOW + 2).await.unwrap();
+    let session = f.auth.session(&moved, NOW + 2).await.unwrap();
+    assert_eq!(session.user_id, f.user);
+    // The old session is gone and the code is spent.
+    assert!(f.auth.session(&f.session, NOW + 2).await.is_err());
+    assert!(f.auth.move_handoff_redeem(&code, NOW + 2).await.is_err());
+    // A session of the new address cannot start a handoff.
+    assert!(f.auth.move_handoff_start(&moved, NOW + 3).await.is_err());
+
+    // An expired code is refused and leaves the old session in place.
+    let old = random();
+    let mut tx = f.auth.pool.begin().await.unwrap();
+    insert_session(&mut tx, &old, &f.user, "tablet", NOW + 4, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("UPDATE sessions SET address=? WHERE token_hash=?")
+        .bind(ORIGIN)
+        .bind(hash(&old))
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let late = f.auth.move_handoff_start(&old, NOW + 5).await.unwrap();
+    assert!(
+        f.auth
+            .move_handoff_redeem(
+                str_field(&late, "code"),
+                NOW + 5 + server_move::HANDOFF_SECONDS
+            )
+            .await
+            .is_err()
+    );
+    assert!(f.auth.session(&old, NOW + 6).await.is_ok());
+}
+
+#[tokio::test]
+async fn keeping_the_new_address_ends_old_passkeys_and_old_sessions() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    start_move(&f, NOW).await;
+    let (session, _) = make_new_passkey(&mut f, NOW + 1).await;
+    let roster = f.auth.move_roster(&session, NOW + 1).await.unwrap();
+    assert_eq!(roster["people"][0]["moved"], true);
+    // The owner's old-origin browser has not moved yet.
+    assert_eq!(roster["browsers"].as_array().unwrap().len(), 1);
+
+    // The end needs its own tap (M5).
+    assert!(
+        f.auth
+            .move_end(&session, server_move::Keep::New, NOW + 2)
+            .await
+            .is_err()
+    );
+    bind_tap(
+        &f.auth,
+        &session,
+        json!({"kind":"server.move.end","keep":"new"}),
+        NOW + 2,
+    )
+    .await;
+    f.auth
+        .move_end(&session, server_move::Keep::New, NOW + 2)
+        .await
+        .unwrap();
+    let addresses = f.auth.addresses();
+    assert_eq!(&*addresses.primary, NEW);
+    assert!(addresses.previous.is_none());
+    assert!(f.auth.session(&f.session, NOW + 3).await.is_err());
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE rp_id IS NOT NULL")
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    // Old passkeys are refused for good.
+    assert!(f.auth.login_start_at(&f.user, None, true, NOW + 3).await.is_err());
+
+    // A restart lands on the new address even if the service still names the old one.
+    let again = Auth::new(f.auth.pool.clone(), "auth.example.test", ORIGIN)
+        .await
+        .unwrap();
+    assert_eq!(&*again.origin(), NEW);
+    assert_eq!(
+        server_move::home_origin(&f.auth.pool, NEW).await.unwrap(),
+        ORIGIN
+    );
+}
+
+#[tokio::test]
+async fn moving_back_restores_the_old_address_and_drops_the_new_passkeys() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    start_move(&f, NOW).await;
+    let (session, _) = make_new_passkey(&mut f, NOW + 1).await;
+    // A restart while the move is open keeps both addresses.
+    let again = Auth::new(f.auth.pool.clone(), "auth.example.test", ORIGIN)
+        .await
+        .unwrap();
+    assert!(again.addresses().is_previous(Some(ORIGIN)));
+    assert_eq!(&*again.origin(), NEW);
+
+    bind_tap(
+        &f.auth,
+        &session,
+        json!({"kind":"server.move.end","keep":"old"}),
+        NOW + 2,
+    )
+    .await;
+    f.auth
+        .move_end(&session, server_move::Keep::Old, NOW + 2)
+        .await
+        .unwrap();
+    assert_eq!(&*f.auth.origin(), ORIGIN);
+    // The new-address session ended; the old one is current again.
+    assert!(f.auth.session(&session, NOW + 3).await.is_err());
+    assert!(f.auth.session(&f.session, NOW + 3).await.is_ok());
+    assert_eq!(f.auth.current_passkey_count(&f.user).await.unwrap(), 1);
+    // The old passkey works again on the old origin.
+    let start = f.auth.login_start(&f.user, NOW + 3).await.unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    f.auth
+        .login_finish(str_field(&start, "ceremony"), proof, "laptop", NOW + 3)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_service_can_cancel_an_open_move_at_startup() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    start_move(&f, NOW).await;
+    assert!(
+        server_move::cancel_open_move(&f.auth.pool, NOW + 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !server_move::cancel_open_move(&f.auth.pool, NOW + 1)
+            .await
+            .unwrap()
+    );
+    let again = Auth::new(f.auth.pool.clone(), "auth.example.test", ORIGIN)
+        .await
+        .unwrap();
+    assert_eq!(&*again.origin(), ORIGIN);
+    assert!(again.addresses().previous.is_none());
+    assert!(again.session(&f.session, NOW + 2).await.is_ok());
+}
+
+/// Send one `/auth/{action}` request with an `Origin` and a session cookie.
+async fn post(
+    auth: &Auth,
+    action: &str,
+    origin: &str,
+    token: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let response = super::router(auth.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/auth/{action}"))
+                .header("Origin", origin)
+                .header("Cookie", format!("__Host-infraternal={token}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// GET one path from the auth router.
+async fn get(auth: &Auth, path: &str) -> axum::response::Response {
+    super::router(auth.clone())
+        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn over_http_the_old_origin_may_only_read_the_move_and_start_a_handoff() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    f.auth.set_test_http_time(NOW);
+    // Before a move, Related Origin Requests are not offered.
+    assert_eq!(
+        get(&f.auth, "/.well-known/webauthn").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    start_move(&f, NOW).await;
+
+    let wellknown = get(&f.auth, "/.well-known/webauthn").await;
+    assert_eq!(wellknown.status(), StatusCode::OK);
+    let bytes = wellknown.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"origins":[NEW]})
+    );
+
+    let (status, body) = post(&f.auth, "move-status", ORIGIN, &f.session, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["here"], "previous");
+    assert_eq!(body["primary"], NEW);
+    // Every other action from the old origin is refused, even with a live old session.
+    for action in ["session", "wraps", "move-roster", "account-summary"] {
+        let (status, _) = post(&f.auth, action, ORIGIN, &f.session, json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{action}");
+    }
+    // A handoff can only start from the old origin.
+    let (status, _) = post(&f.auth, "move-handoff-start", NEW, &f.session, json!({})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, handoff) =
+        post(&f.auth, "move-handoff-start", ORIGIN, &f.session, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    // And can only be redeemed on the new one.
+    let code = json!({"token": handoff["code"]});
+    let (status, _) = post(&f.auth, "move-handoff-redeem", ORIGIN, "", code.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = post(&f.auth, "move-handoff-redeem", NEW, "", code).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The reachability probe answers with a MAC of the nonce, readable only by the primary.
+    let probe = get(
+        &f.auth,
+        "/.well-known/infraternal-move?nonce=0123456789abcdef0123456789abcdef",
+    )
+    .await;
+    assert_eq!(probe.status(), StatusCode::OK);
+    assert_eq!(probe.headers()["access-control-allow-origin"], NEW);
+    assert_eq!(
+        get(&f.auth, "/.well-known/infraternal-move?nonce=xyz")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}

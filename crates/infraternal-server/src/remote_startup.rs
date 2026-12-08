@@ -74,6 +74,11 @@ impl RemoteStartup {
     ) -> Result<RemoteService, ServerError> {
         let (identity, issuer) = crate::ca_bootstrap::retained_identity(&ca_dir.join("active"))
             .map_err(TlsPart::ActiveCa.failed())?;
+        // The leg-B name stays the name the retained leaf already carries, even when the public
+        // origin moved to a new host (D478): every enrolled machine pins this name, so changing
+        // it would cut them all off. A server that never moved has the same name either way.
+        let retained = stable_leg_b_name(&identity.certificate, name);
+        let name = retained.as_str();
         // An expired leaf must not stop the server: the web app and the CA
         // unlock still have to come up, and the first unlock reissues the
         // leaf at once (#559). Chain, purpose and name are still checked.
@@ -282,6 +287,36 @@ fn verify_server_at_any_time(
     name: &str,
 ) -> Result<(), ServerError> {
     verify_server_with(part, issuer, leaf, name, true)
+}
+
+/// The name the leg-B certificate keeps: `configured` when the leaf carries it, otherwise the
+/// leaf's own single DNS name (the host of the server's first address before a move, D478).
+fn stable_leg_b_name(leaf: &X509, configured: &str) -> String {
+    let names: Vec<String> = leaf
+        .subject_alt_names()
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|name| {
+                    name.dnsname().map(str::to_owned).or_else(|| {
+                        name.ipaddress().and_then(|bytes| match bytes.len() {
+                            4 => <[u8; 4]>::try_from(bytes)
+                                .ok()
+                                .map(|ip| std::net::IpAddr::from(ip).to_string()),
+                            16 => <[u8; 16]>::try_from(bytes)
+                                .ok()
+                                .map(|ip| std::net::IpAddr::from(ip).to_string()),
+                            _ => None,
+                        })
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if names.iter().any(|name| name.eq_ignore_ascii_case(configured)) || names.len() != 1 {
+        return configured.to_owned();
+    }
+    names.into_iter().next().unwrap_or_else(|| configured.to_owned())
 }
 
 /// Shared chain, purpose and name check; `any_time` skips validity dates.

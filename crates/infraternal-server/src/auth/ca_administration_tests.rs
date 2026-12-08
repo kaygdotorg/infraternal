@@ -827,7 +827,8 @@ async fn registered_recipient(auth: &Auth) -> (String, String, Software) {
     let user = Uuid::new_v4();
     let software = Software::new();
     let (options, state) = auth
-        .webauthn
+        .addresses()
+        .verifier
         .start_passkey_registration(user, "recipient", "Recipient", None)
         .unwrap();
     let mut start = json!({"options":options});
@@ -835,7 +836,8 @@ async fn registered_recipient(auth: &Auth) -> (String, String, Software) {
     start["options"]["publicKey"]["authenticatorSelection"]["userVerification"] = json!("required");
     let proof = serde_json::from_value(software.registration(&start, ORIGIN, true)).unwrap();
     let passkey = auth
-        .webauthn
+        .addresses()
+        .verifier
         .finish_passkey_registration(&proof, &state)
         .unwrap();
     let user = user.to_string();

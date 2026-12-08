@@ -98,6 +98,13 @@ pub(crate) enum TapAction {
     /// Hand the result of this passkey sign-in to the app that holds the verifier.
     #[serde(rename = "native.sign-in")]
     NativeSignIn { challenge: String },
+    /// Start moving this server to the new origin `address` (D478 M5, first owner tap).
+    #[serde(rename = "server.move.start")]
+    StartMove { address: String },
+    /// End the open move, keeping the new address (`"new"`) or moving back (`"old"`) (D478 M1,
+    /// M5, second owner tap).
+    #[serde(rename = "server.move.end")]
+    EndMove { keep: super::server_move::Keep },
 }
 
 impl TapAction {
@@ -137,6 +144,12 @@ impl TapAction {
                 Ok(())
             }
             Self::NativeSignIn { challenge } => super::crypto::valid_secret(challenge),
+            // Only the serialized origin (`https://host[:port]`, no slash) is accepted, so the
+            // tap's digest and the start's address can never differ by spelling.
+            Self::StartMove { address } => {
+                let (_, origin, _) = super::addresses::parse_origin(address)?;
+                if &origin == address { Ok(()) } else { Err(Error::Invalid) }
+            }
             Self::RotatePeopleInvite { id }
             | Self::CancelPeopleInvite { id }
             | Self::SetPersonRole { id, .. }
@@ -178,6 +191,12 @@ pub(crate) fn digest(action: &TapAction) -> String {
             format!("infraternal/tap/v1|people.role|{id}|{}", role.name())
         }
         TapAction::RemovePerson { id } => format!("infraternal/tap/v1|people.remove|{id}"),
+        TapAction::StartMove { address } => {
+            format!("infraternal/tap/v1|server.move.start|{address}")
+        }
+        TapAction::EndMove { keep } => {
+            format!("infraternal/tap/v1|server.move.end|{}", keep.name())
+        }
         TapAction::PeopleCommand { request } => {
             format!("infraternal/tap/v1|people.command|{request}")
         }
