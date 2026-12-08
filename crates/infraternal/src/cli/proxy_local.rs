@@ -32,10 +32,19 @@ pub fn run(command: &str, matches: &ArgMatches, json_output: bool) -> ExitCode {
     let state =
         infraternal_status::trusted_system_agent_state(&infraternal_status::Roots::detect());
     let Ok(Some(state)) = state else {
-        return answer(
-            command,
-            "No trusted system Infraternal node was found.",
-            json!({}),
+        // The vault lives with a root-run infraternal agent. Say that, and what this machine
+        // has instead, rather than "no trusted system node" (#794).
+        return emit(
+            CommandResult::new(
+                command,
+                CommandState::Refused,
+                "The credential proxy needs the infraternal agent installed as a system (root) service.",
+                json!({}),
+            )
+            .with_details(
+                "Its keys live with a root-run infraternal agent. This machine has none, or its unit is not root-owned; a user install cannot hold them.",
+            )
+            .with_next_step("Run this on the machine marked as the credential proxy, as root."),
             json_output,
             Exit::NotAllowed,
         );

@@ -83,22 +83,7 @@ pub(crate) fn run_action(
             .then(|| arguments.get_one::<String>("state"))
             .flatten()
             .map(PathBuf::from);
-        let state = action_state(
-            explicit_state,
-            &infraternal_status::Roots::detect(),
-            nix::unistd::Uid::effective().is_root(),
-        )
-        .map_err(|error| {
-            if error
-                .get_ref()
-                .and_then(|cause| cause.downcast_ref::<Cause>())
-                .is_some()
-            {
-                error
-            } else {
-                io::Error::new(io::ErrorKind::NotFound, Cause::NoRuntimeDirectory)
-            }
-        })?;
+        let state = agent_state(explicit_state)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -117,6 +102,32 @@ pub(crate) fn run_action(
         Ok(exit) => ExitCode::from(exit.code()),
         Err(error) => refuse(json_output, &command, accepts_state, &error),
     }
+}
+
+/// Find the control folder of this machine's running infraternal agent.
+///
+/// An explicit `--state` wins. Otherwise root uses the trusted system unit, and any other
+/// account reads its own installed user unit, so a user install whose service runs with
+/// its own `--state` folder is found too. Every local command uses this, so they all find
+/// the same infraternal agent (#794: `sessions` used to look only in the runtime folder).
+/// A failure carries a [`Cause`] that [`refuse`] turns into a plain reason.
+pub(crate) fn agent_state(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
+    action_state(
+        explicit,
+        &infraternal_status::Roots::detect(),
+        nix::unistd::Uid::effective().is_root(),
+    )
+    .map_err(|error| {
+        if error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<Cause>())
+            .is_some()
+        {
+            error
+        } else {
+            io::Error::new(io::ErrorKind::NotFound, Cause::NoRuntimeDirectory)
+        }
+    })
 }
 
 /// Resolve the local control runtime, keeping an explicit operator selection authoritative.
@@ -186,7 +197,12 @@ fn component_error_result(command: &str, value: &Value) -> Option<(CommandResult
 mod tests;
 
 /// Say which of the possible causes it was, and the one thing to do about it.
-fn refuse(json_output: bool, command: &str, accepts_state: bool, error: &io::Error) -> ExitCode {
+pub(crate) fn refuse(
+    json_output: bool,
+    command: &str,
+    accepts_state: bool,
+    error: &io::Error,
+) -> ExitCode {
     let cause = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<Cause>());
