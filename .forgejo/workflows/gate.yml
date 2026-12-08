@@ -178,6 +178,16 @@ jobs:
           mkdir -p -m 0700 "$tmp"
           trap 'rm -rf -- "$tmp"' EXIT
 
+          # The runner is a system service, so it starts without the
+          # XDG_RUNTIME_DIR a login session gets, although systemd keeps the
+          # user's /run/user/<uid> (lingering is on). The rootless infraternal
+          # agent requires it, and its tests fail without it (#798, gate #6132:
+          # restart::tests::same_uid_mesh_status_…). Give the gate the same
+          # directory a person's shell has, only when it is really ours.
+          if [[ -z "${XDG_RUNTIME_DIR:-}" && -O "/run/user/$(id -u)" ]]; then
+            export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          fi
+
           incremental=0
           case "$LANE" in tests|host) incremental=1 ;; esac
 
