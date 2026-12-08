@@ -225,10 +225,10 @@ pub(crate) fn begun(value: &serde_json::Value) -> Begun {
     }
     let (message, next, exit) = match value["outcome"].as_str() {
         Some("terminals") => (
-            format!(
-                "Close the {} open terminals on this host first.",
-                value["open"].as_u64().unwrap_or(1)
-            ),
+            match value["open"].as_u64().unwrap_or(1) {
+                1 => "Close the open terminal on this host first.".to_owned(),
+                open => format!("Close the {open} open terminals on this host first."),
+            },
             "The system service cannot take over running terminals yet. Close them, then run this command again.".to_owned(),
             Exit::NotAllowed,
         ),
@@ -693,6 +693,10 @@ mod tests {
             panic!("terminals must refuse")
         };
         assert!(message.contains("2 open terminals") && next.contains("Close them"));
+        let Begun::Refused(message, ..) = begun(&json!({"outcome": "terminals", "open": 1})) else {
+            panic!("one terminal must refuse")
+        };
+        assert_eq!(message, "Close the open terminal on this host first.");
         assert_eq!(exit, Exit::NotAllowed);
         let Begun::Refused(_, next, _) = begun(&json!({"outcome": "locked", "retryAfter": 61}))
         else {
