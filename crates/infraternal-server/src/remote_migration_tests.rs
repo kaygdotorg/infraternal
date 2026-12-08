@@ -244,6 +244,7 @@ async fn release_migration_history_is_complete_for_production_and_fresh_schemas(
     }
 }
 
+/// The host-join migration keeps 900 s invitations that already exist and allows new 600 s ones.
 #[tokio::test]
 async fn machine_join_migration_preserves_nine_hundred_second_invitations_and_allows_six_hundred() {
     let pool = SqlitePoolOptions::new()

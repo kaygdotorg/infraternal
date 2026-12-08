@@ -3706,6 +3706,7 @@ mod device_code_admission_tests {
         })
     }
 
+    /// Device-token guesses from other sources never use up a new source's own budget.
     #[tokio::test]
     async fn device_floods_from_other_sources_leave_a_new_source_its_whole_budget() {
         let app = app().await;

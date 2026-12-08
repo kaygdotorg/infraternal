@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { buildDocs, renderDoc } from "./docs-build";
 import { figureFile, figures, FIGURE_SCHEMES, FIGURE_SIZES, type FigureManifest } from "./docs-figure";
 
+/** Two figures with their desktop and phone sizes, one of them clipped. */
 const manifest: FigureManifest = {
   "startup-question": { desktop: { width: 640, height: 360 }, phone: { width: 393, height: 520 } },
   "add-host": { desktop: { width: 640, height: 400 }, phone: { width: 393, height: 600 }, clip: true },

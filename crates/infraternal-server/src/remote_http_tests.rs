@@ -570,6 +570,7 @@ async fn issue_bound_machine_invitation(
     serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }
 
+/// A host invitation presented with the wrong key is spent, so it cannot be retried.
 #[tokio::test]
 async fn machine_invitation_spends_capability_after_key_mismatch() {
     let (_, pool, _) = crate::enrollment::authority::tests::enrolled().await;
@@ -632,6 +633,7 @@ async fn machine_invitation_spends_capability_after_key_mismatch() {
     assert_eq!(api_keys, 0, "host approval does not mint an API key");
 }
 
+/// A host invitation redeems with the public key that was approved for it.
 #[tokio::test]
 async fn machine_invitation_redeems_with_the_approved_public_key() {
     let (_, pool, _) = crate::enrollment::authority::tests::enrolled().await;
