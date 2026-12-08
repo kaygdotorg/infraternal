@@ -28,7 +28,8 @@ export interface BranchLeaf {
   depth?: 1;
   /**
    * A caption between groups of leaves inside one section (a host's name above its sessions). It is not selectable, but it
-   * is a child of the section like a leaf, with its own branch, and the `depth: 1` leaves after it are its children.
+   * is a child of the section like a leaf, with its own branch, and the `depth: 1` leaves after it are its children. A press on a
+   * caption that has children folds or unfolds them (owner, 2026-12-08: "Tap folds", D491).
    */
   heading?: boolean;
   /** A quiet note after the label: new output (a dot), or the result of a finished command. */
@@ -67,6 +68,13 @@ export interface BranchedOptions {
    * may be renamed and what gesture starts it.
    */
   openRename?: (row: HTMLElement) => boolean;
+  /**
+   * The captions drawn folded: their `depth: 1` rows are hidden. A caption with such rows folds and unfolds on a press (a tap, a
+   * click, or Return and Space through the caller's keys) and through `setGroupOpen` (owner, 2026-12-08: "Tap folds").
+   */
+  folded?: ReadonlySet<string>;
+  /** Told each time a press on a caption folds or unfolds it, so the caller can keep the state (the sidebar keeps it per device). */
+  onFold?: (id: string, open: boolean) => void;
 }
 
 /** What a host can ask of a drawn tree: choose a row, fold a section, rename a row, and let go of it. */
@@ -80,6 +88,11 @@ export interface BranchedMenu {
    * animation. Asking for the state it already has changes nothing. A section with no leaves stays shut.
    */
   setOpen(id: string, open: boolean, instant?: boolean): void;
+  /**
+   * Folds or unfolds a caption's rows (a host's sessions), as a press on the caption does, and tells `onFold`. `instant` shows the
+   * new shape at once (a key press, #427); otherwise the rows close with the shared ease-out. A caption with no rows does nothing.
+   */
+  setGroupOpen(id: string, open: boolean, instant?: boolean): void;
   dispose(): void;
 }
 
@@ -122,7 +135,7 @@ function lineMark(paths: string, state?: BranchLeaf["state"]): HTMLElement {
 }
 
 /** Builds one section of the tree (its header, branch drawing and rows, with a host caption's quiet note where the leaf has one). A `div`: a `section` element may not carry the treeitem role. */
-function makeSection(section: BranchSection): HTMLElement {
+function makeSection(section: BranchSection, folded: ReadonlySet<string>): HTMLElement {
   const root = el("div", "bm-sec");
   root.dataset.id = section.id;
   root.setAttribute("role", "treeitem");
@@ -171,9 +184,25 @@ function makeSection(section: BranchSection): HTMLElement {
 
   const list = el("ul", "bm-list");
   list.setAttribute("role", "group");
+  /** The caption the `depth: 1` rows after it belong to, while there is one. */
+  let parent: { caption: HTMLElement; id: string; shut: boolean; count: number } | undefined;
+  /** Marks a caption that has rows as foldable, with the count of its rows that it shows when folded. */
+  const closeFamily = (): void => {
+    if (!parent?.count) return;
+    const { caption, shut, count } = parent;
+    caption.dataset.foldable = "";
+    caption.setAttribute("aria-expanded", String(!shut));
+    const hidden = el("span", "bm-meta bm-fold-count");
+    hidden.setAttribute("aria-hidden", "true");
+    hidden.textContent = String(count);
+    caption.append(hidden);
+  };
   for (const leaf of section.leaves) {
     if (leaf.heading) {
+      closeFamily();
+      parent = undefined;
       const caption = el("li", "bm-row bm-subhead");
+      if (leaf.id) parent = { caption, id: leaf.id, shut: folded.has(leaf.id), count: 0 };
       // A caption that names a thing (a host) is a row of its own for the row menu (D309): focusable, so the menu key reaches it.
       if (leaf.id) {
         const name = el("span", "bm-label");
@@ -195,6 +224,13 @@ function makeSection(section: BranchSection): HTMLElement {
     }
     const row = el("li", "bm-row");
     row.setAttribute("role", "treeitem");
+    if (!leaf.depth) { closeFamily(); parent = undefined; }
+    else if (parent) {
+      // A row of a caption's family: it folds with the caption.
+      parent.count += 1;
+      row.dataset.parent = parent.id;
+      if (parent.shut) row.dataset.folded = "";
+    }
     const button = el("button", "bm-leaf");
     button.type = "button";
     button.dataset.id = leaf.id;
@@ -230,6 +266,7 @@ function makeSection(section: BranchSection): HTMLElement {
     row.append(button);
     list.append(row);
   }
+  closeFamily();
   foldInner.append(svg, list);
   fold.append(foldInner);
   root.append(head, fold);
@@ -297,7 +334,7 @@ export function branchedMenu(
   // own boxes and runs exactly to the last row however long the list is. Only the moving marker is a child of the host.
   const markerEl = el("span", "bm-marker");
   markerEl.setAttribute("aria-hidden", "true");
-  host.append(markerEl, ...sections.map(makeSection));
+  host.append(markerEl, ...sections.map((section) => makeSection(section, opts.folded ?? new Set())));
 
   const marker = host.querySelector<HTMLElement>(".bm-marker")!;
   let active = opts.active;
@@ -326,7 +363,9 @@ export function branchedMenu(
         const [r, st, x, step] = cssPxAll(list, [["--bm-radius", RADIUS], ["--bm-stub", STUB], ["--bm-x", 0], ["--bm-step", STEP]]);
         radius = r!; stub = st!; lengths = { x: x!, step: step! };
       }
-      const items = [...list.children] as HTMLElement[];
+      // A folded row is not drawn: its caption's trunk ends at the caption.
+      const all = [...list.children] as HTMLElement[];
+      const items = all.filter((item) => !item.hasAttribute("data-folded"));
       // A nested leaf hangs from the last row before it that is not nested (its host's caption, or its parent leaf).
       let parent = -1;
       const rows: BranchRow[] = items.map((item, index) => {
@@ -335,7 +374,10 @@ export function branchedMenu(
         const mark = nested ? null : item.querySelector<HTMLElement>(".bm-line-mark, .bm-icon, .glyph");
         return { center: item.offsetTop + item.offsetHeight / 2, parent: nested ? parent : -1, markHalf: mark ? mark.offsetHeight / 2 : radius };
       });
-      const ids = items.map((item) => item.querySelector<HTMLElement>(".bm-leaf")?.dataset.id);
+      // The way to a row hidden in a folded caption is lit to the caption, so the tree still says where it is.
+      const activeItem = all.find((item) => item.querySelector<HTMLElement>(".bm-leaf")?.dataset.id === active);
+      const shown = activeItem?.hasAttribute("data-folded") ? items.find((item) => item.dataset.id === activeItem.dataset.parent) : activeItem;
+      const ids = items.map((item) => (item === shown ? active : undefined));
       return { section, leaves: [...list.querySelectorAll<HTMLElement>(".bm-leaf")], ids, rows, height: list.offsetHeight };
     });
     const heads = host.querySelectorAll<HTMLElement>(".bm-sec .bm-head");
@@ -400,9 +442,31 @@ export function branchedMenu(
     section.setAttribute("aria-expanded", String(open));
     section.classList.toggle("no-motion", instant);
   };
+  /** The one place a caption's fold is written: its state, its rows, and whether the rows move. */
+  const foldGroup = (caption: HTMLElement, open: boolean, instant: boolean): void => {
+    caption.setAttribute("aria-expanded", String(open));
+    const rows = [...caption.parentElement!.children].filter((row): row is HTMLElement => (row as HTMLElement).dataset.parent === caption.dataset.id);
+    for (const row of rows) {
+      row.classList.toggle("no-motion", instant);
+      row.toggleAttribute("data-folded", !open);
+    }
+    if (instant) requestAnimationFrame(() => { for (const row of rows) row.classList.remove("no-motion"); });
+    // The branches drop the hidden rows at once; the observer redraws them again as the rows open.
+    layout(false);
+  };
+  const captionOf = (id: string): HTMLElement | undefined =>
+    [...host.querySelectorAll<HTMLElement>(".bm-subhead[data-foldable]")].find((caption) => caption.dataset.id === id);
   const onClick = (event: MouseEvent): void => {
     const target = event.target;
     if (!(target instanceof Element)) return;
+    const caption = target.closest<HTMLElement>(".bm-subhead[data-foldable]");
+    // A press in a rename field or a row question inside the caption is that control's, not a fold.
+    if (caption && !target.closest("input, button, .ui-row-ask")) {
+      const open = caption.getAttribute("aria-expanded") !== "true";
+      foldGroup(caption, open, event.detail === 0);
+      opts.onFold?.(caption.dataset.id!, open);
+      return;
+    }
     const leaf = target.closest<HTMLButtonElement>(".bm-leaf");
     if (leaf && !leaf.disabled && leaf.dataset.id) {
       api.select(leaf.dataset.id, event.detail === 0);
@@ -465,6 +529,12 @@ export function branchedMenu(
       // The resize observer redraws the branch for the new height. An instant fold ends its "no motion" with the frame, so a later
       // press plays as usual.
       if (instant) requestAnimationFrame(() => section.classList.remove("no-motion"));
+    },
+    setGroupOpen(id, open, instant = false) {
+      const caption = captionOf(id);
+      if (!caption || (caption.getAttribute("aria-expanded") === "true") === open) return;
+      foldGroup(caption, open, instant);
+      opts.onFold?.(id, open);
     },
     rename(id) {
       const row = [...host.querySelectorAll<HTMLElement>("[data-renamable][data-id]")].find((n) => n.dataset.id === id);
