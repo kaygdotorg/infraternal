@@ -627,8 +627,7 @@ fn run_mesh_service(
             )
         {
             let plist = std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_default()
+                .map_or_default(std::path::PathBuf::from)
                 .join("Library/LaunchAgents")
                 .join(format!(
                     "{}.plist",
