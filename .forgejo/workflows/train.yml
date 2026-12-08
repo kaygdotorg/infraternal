@@ -44,7 +44,11 @@ jobs:
   train:
     runs-on: x86_64
     # Below the runner's 3 h job limit. The train itself starts no gate that
-    # might not finish inside its 120-minute budget, so this is the backstop.
+    # might not finish inside its 160-minute budget (the estimate is the
+    # latest warm gate), so this is the backstop. The 15 minutes between them
+    # cover the fetch, the merges, the pushes and a gate that runs a little
+    # long. A run that spends its budget without landing or dropping anything
+    # exits 3 (`train_stalled` in the log).
     timeout-minutes: 175
     defaults:
       run:
@@ -86,7 +90,7 @@ jobs:
           # split batch rebuilds only what changed. Both go when it ends.
           extra=()
           [ "${DRY_RUN:-false}" = true ] && extra+=(--dry-run)
-          python3 scripts/merge-train --repo . run --batch 4 --budget-minutes 120 \
+          python3 scripts/merge-train --repo . run --batch 4 --budget-minutes 160 \
             --tmp "$HOME/.t/train-r$RUN_ID" --target "$HOME/.cache/ci/train-r$RUN_ID" "${extra[@]}"
 
       - name: Remove this run's scratch directories

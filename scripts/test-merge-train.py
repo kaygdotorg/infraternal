@@ -49,16 +49,37 @@ class FakeForge:
         self.statuses.append((sha, description))
 
 
+class Clock:
+    """A clock the fake gate moves forward, so budget cases need no real waiting."""
+
+    def __init__(self):
+        """Start at zero seconds."""
+        self.now = 0.0
+
+    def __call__(self):
+        """The current fake time, in seconds."""
+        return self.now
+
+
 class FakeGate:
-    """Stands in for `scripts/verify fast`: red when the candidate has a `BAD` file."""
+    """Stands in for `scripts/verify fast`: red when the candidate has a `BAD` file.
+
+    With `costs` (seconds per gate, in order) and a `clock`, each gate advances the clock by its
+    cost and records it in `durations`, as the real gate records its measured time.
+    """
 
     def __init__(self, git):
+        """A gate over the train's clone that costs no time until a case sets `costs`."""
         self.git, self.gated, self.during = git, [], None
-        self.slowest = 0
+        self.durations, self.costs, self.clock = [], [], None
 
     def __call__(self, sha):
         """Gate `sha`; runs the case's `during` hook once, as if `dev` moved mid-gate."""
         self.gated.append(sha)
+        if self.costs:
+            cost = self.costs.pop(0)
+            self.clock.now += cost
+            self.durations.append(cost)
         if self.during:
             hook, self.during = self.during, None
             hook()
@@ -326,12 +347,43 @@ class TrainTests(unittest.TestCase):
         self.assertIsNone(self.remote("refs/tags/ready/j1-a"))
 
     def test_budget_stops_before_a_gate_that_cannot_finish(self):
-        """With no time left for another gate, the train starts none and keeps the marks."""
+        """With no time left for another gate, the train starts none, keeps the marks and says
+        it stalled (the CLI exits non-zero for that)."""
         self.branch("j1-a", {"a.rs": "a\n"})
-        ticks = iter([0, 10_000, 10_000, 10_000])
-        summary = self.train(budget=3600, clock=lambda: next(ticks)).run()
+        clock = Clock()
+        train = self.train(budget=3600, clock=clock)
+        clock.now = 10_000
+        summary = train.run()
         self.assertEqual(self.gate.gated, [])
         self.assertEqual(summary["landed"], [])
+        self.assertTrue(summary["stalled"])
+        self.assertIsNotNone(self.remote("refs/tags/ready/j1-a"))
+
+    def test_cold_first_gate_does_not_stall_the_bisection(self):
+        """A red batch after a slow cold gate still bisects: later gates are estimated warm.
+
+        Budget 120 min, first (cold) gate 62 min, warm gates 25 min. Estimating every gate at
+        62 min would stop right after the red batch with nothing landed, forever.
+        """
+        self.branch("j1-a", {"a.rs": "a\n"})
+        self.branch("j2-bad", {"BAD": "1\n"})
+        clock = Clock()
+        self.gate.clock, self.gate.costs = clock, [62 * 60, 25 * 60, 25 * 60]
+        summary = self.train(budget=120 * 60, clock=clock).run()
+        self.assertEqual([e["name"] for e in summary["landed"]], ["j1-a"])
+        self.assertEqual([e["name"] for e in summary["dropped"]], ["j2-bad"])
+        self.assertFalse(summary["stalled"])
+
+    def test_no_progress_inside_the_budget_is_a_stall(self):
+        """The budget ends after a red batch with nothing landed or dropped: `stalled`."""
+        self.branch("j1-a", {"a.rs": "a\n"})
+        self.branch("j2-bad", {"BAD": "1\n"})
+        clock = Clock()
+        self.gate.clock, self.gate.costs = clock, [62 * 60]
+        summary = self.train(budget=80 * 60, clock=clock).run()
+        self.assertEqual(len(self.gate.gated), 1)
+        self.assertEqual((summary["landed"], summary["dropped"]), ([], []))
+        self.assertTrue(summary["stalled"])
         self.assertIsNotNone(self.remote("refs/tags/ready/j1-a"))
 
     def test_lost_race_for_dev_does_not_move_it(self):

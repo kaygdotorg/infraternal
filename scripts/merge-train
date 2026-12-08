@@ -76,6 +76,10 @@ def docs_only(path):
     """True when `path` is Markdown that nothing builds, tests or lints, so a change to it cannot
     turn a green gate red. Unknown paths are not docs: the list fails closed."""
     return bool(DOCS.fullmatch(path)) and not NOT_DOCS.fullmatch(path)
+# The time budget's guesses for a gate's length before there is a measurement (see
+# Train.gate_estimate): a cold `scripts/verify fast`, and one that reuses the run's build folder.
+FIRST_GATE_GUESS = 45 * 60
+WARM_GATE_GUESS = 30 * 60
 # Who the train's merge commits and green tags are from (the repository's one identity).
 IDENTITY = ["-c", "user.name=kayg", "-c", "user.email=mail@kayg.org"]
 # The commit status the branch gate leaves: "<workflow name> / <job name> (<event>)".
@@ -281,7 +285,7 @@ class Gate:
 
     def __init__(self, workdir, tmp, target):
         self.workdir, self.tmp, self.target = workdir, Path(tmp), Path(target)
-        self.slowest = 0.0  # longest gate so far, in seconds, for the time budget
+        self.durations = []  # seconds each gate of this run took, in order, for the time budget
 
     def __call__(self, sha):
         """Gate the checked-out commit; returns True when it is green."""
@@ -300,7 +304,7 @@ class Gate:
         env = dict(gate_env(os.environ), MERGE_TRAIN_TMP=str(tmp), MERGE_TRAIN_TARGET=str(target))
         code = subprocess.run(command, cwd=self.workdir, env=env).returncode
         seconds = time.monotonic() - started
-        self.slowest = max(self.slowest, seconds)
+        self.durations.append(seconds)
         log("gate_finished", sha=sha, exit=code, seconds=int(seconds))
         return code == 0
 
@@ -314,6 +318,7 @@ class Train:
         self.budget, self.dry_run, self.clock = budget, dry_run, clock
         self.started = clock()
         self.landed, self.dropped, self.gates = [], [], 0
+        self.spent = False  # the budget stopped this run with branches still waiting
 
     # dev ---------------------------------------------------------------------------------------
 
@@ -406,35 +411,68 @@ class Train:
                 log("waiting", name=entry["name"], sha=entry["sha"], branch_gate=state)
         return ready
 
+    def gate_estimate(self):
+        """How long the next gate will probably take, in seconds.
+
+        Before any gate: FIRST_GATE_GUESS. The first gate is cold (empty build folder) and every
+        later one reuses its build, so after only the first one the guess is WARM_GATE_GUESS
+        (capped at the first gate). From the second gate on, the latest gate is the estimate: it
+        was warm too. Pinning the estimate to the cold first gate made a red batch stop before its
+        halves were gated, so nothing landed or dropped and every run repeated the same batch.
+        """
+        durations = getattr(self.gate, "durations", [])
+        if not durations:
+            return FIRST_GATE_GUESS
+        if len(durations) == 1:
+            return min(durations[0], WARM_GATE_GUESS)
+        return durations[-1]
+
     def out_of_time(self):
-        """True when another gate may not finish inside the time budget. The estimate is the
-        slowest gate so far, or 45 minutes before the first one."""
+        """True when another gate may not finish inside the time budget."""
         if self.budget is None:
             return False
-        estimate = getattr(self.gate, "slowest", 0) or 45 * 60
-        return self.clock() - self.started + estimate > self.budget
+        return self.clock() - self.started + self.gate_estimate() > self.budget
 
     def run(self):
         """Run batches of the oldest `batch` ready branches until none is left or the time
-        budget is spent. Returns a summary dict."""
+        budget is spent. Returns a summary dict.
+
+        `stalled` in the summary is true when the budget stopped the run before it landed or
+        dropped anything while branches were waiting: the next run would start from the same
+        queue, so the CLI exits non-zero and the run shows red instead of looping quietly.
+        """
         seen = set()
-        while not self.out_of_time():
+        while not self.spent:
             # A branch the train already handled in this run is not taken again: a dry run
             # leaves its ready tags in place, and a dropped one stays dropped until marked again.
             entries = [e for e in self.collect() if e["tag_object"] not in seen][: self.batch]
             if not entries:
+                break
+            if self.out_of_time():
+                self.out_of_budget(entries)
                 break
             seen.update(e["tag_object"] for e in entries)
             log("batch_started", branches=[e["name"] for e in entries], dry_run=self.dry_run)
             stack = [entries]
             while stack:
                 if self.out_of_time():
-                    log("budget_spent", left=[e["name"] for batch in stack for e in batch])
+                    self.out_of_budget([e for batch in stack for e in batch])
                     break
                 self.step(stack)
-        summary = {"gates": self.gates, "landed": self.landed, "dropped": self.dropped, "dev": self.dev()}
+        stalled = self.spent and not self.landed and not self.dropped
+        summary = {"gates": self.gates, "landed": self.landed, "dropped": self.dropped, "dev": self.dev(),
+                   "stalled": stalled}
         log("train_finished", **summary)
+        if stalled:
+            log("train_stalled", reason="the time budget ran out before any branch landed or dropped; "
+                "the next run starts from the same queue. Raise --budget-minutes or split the batch.",
+                budget_minutes=int(self.budget // 60), next_gate_estimate_minutes=int(self.gate_estimate() // 60))
         return summary
+
+    def out_of_budget(self, left):
+        """Record that the budget stopped the run with `left` still to merge."""
+        self.spent = True
+        log("budget_spent", left=[e["name"] for e in left], next_gate_estimate_seconds=int(self.gate_estimate()))
 
     def step(self, stack):
         """Handle the batch at the top of the stack once: merge, gate, then land or split."""
@@ -564,8 +602,8 @@ def main(argv=None):
     sub.add_parser("status", help="show the queue and the last green tags")
     run = sub.add_parser("run", help="run one train (CI)")
     run.add_argument("--batch", type=int, default=4)
-    run.add_argument("--budget-minutes", type=int, default=150,
-                     help="start no gate that may not finish inside this time (default 150)")
+    run.add_argument("--budget-minutes", type=int, default=160,
+                     help="start no gate that may not finish inside this time (default 160)")
     run.add_argument("--tmp", type=Path, required=True,
                      help="private TMPDIR for the gate; keep it short (test sockets live under it)")
     run.add_argument("--target", type=Path, required=True, help="the gate's build folder")
@@ -604,6 +642,8 @@ def main(argv=None):
                     # Test fixtures leave read-only files behind; make them removable first.
                     subprocess.run(["chmod", "-R", "u+w", "--", str(folder)], capture_output=True)
                     shutil.rmtree(folder, ignore_errors=True)
+            if summary["stalled"]:
+                return 3  # no progress: the next run would repeat this one, so say so loudly
             if summary["dropped"]:
                 return 2  # the run is red when it dropped a branch, so it stands out in the list
     except TrainError as error:

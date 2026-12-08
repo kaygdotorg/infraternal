@@ -70,8 +70,13 @@ push queues behind the running one.
    at most: all 4, then 2 + 2, then 1 + 1. The good branches land in that same
    run.
 7. **Repeat** with the next 4 ready branches, until the queue is empty or no
-   further gate can finish inside the 120-minute budget. The run is red when
-   it dropped a branch, so it stands out in the Actions list.
+   further gate can finish inside the 160-minute budget. The estimate for
+   the next gate is 45 minutes before the first one, then the smaller of the
+   first gate and 30 minutes (later gates reuse the first one's build), then
+   the latest gate. The run is red when it dropped a branch (exit 2), so it
+   stands out in the Actions list. A run whose budget ran out before any
+   branch landed or dropped logs `train_stalled` and exits 3: the next run
+   would start from the same queue, so it must not look green.
 
 Every step prints one JSON line to the run log. The train keeps no state of
 its own: the queue is the `ready/*` tags, the history is the `green/*` tags
