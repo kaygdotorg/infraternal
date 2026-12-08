@@ -463,7 +463,7 @@ impl Auth {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query(
             "DELETE FROM sessions WHERE token_hash=? AND address=? AND unlocked=1
-             AND expires>MAX(?,unixepoch()) RETURNING user_id,device",
+             AND expires>MAX(?,unixepoch()) RETURNING user_id,device,fresh,passkey_id,expires",
         )
         .bind(&handoff.session_hash)
         .bind(&*previous.origin)
@@ -473,8 +473,20 @@ impl Auth {
         .ok_or(Error::Denied)?;
         let user: String = row.get("user_id");
         let device: String = row.get("device");
+        let fresh: i64 = row.get("fresh");
+        let passkey: Option<String> = row.get("passkey_id");
+        let expires: i64 = row.get("expires");
         let token = random();
-        insert_session(&mut tx, &token, &user, &device, now, None).await?;
+        insert_session(&mut tx, &token, &user, &device, now, passkey.as_deref()).await?;
+        // The handoff carries the old session over as it was: live (it was unlocked), with
+        // the same deadline and the same last passkey tap. A handoff is not a tap, so it
+        // must never open or extend an admin window.
+        sqlx::query("UPDATE sessions SET unlocked=1,fresh=?,expires=? WHERE token_hash=?")
+            .bind(fresh)
+            .bind(expires)
+            .bind(hash(&token))
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         self.sessions_ended();
         Ok(token)

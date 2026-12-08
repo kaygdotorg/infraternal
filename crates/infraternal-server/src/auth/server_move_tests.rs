@@ -181,9 +181,24 @@ async fn a_handoff_code_moves_one_live_old_session_once() {
     let handoff = f.auth.move_handoff_start(&f.session, NOW + 1).await.unwrap();
     assert_eq!(handoff["to"], NEW);
     let code = str_field(&handoff, "code").to_owned();
+    let fresh_before: i64 = sqlx::query_scalar("SELECT fresh FROM sessions WHERE token_hash=?")
+        .bind(hash(&f.session))
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
     let moved = f.auth.move_handoff_redeem(&code, NOW + 2).await.unwrap();
     let session = f.auth.session(&moved, NOW + 2).await.unwrap();
     assert_eq!(session.user_id, f.user);
+    // The moved session is live (not pending) and keeps the old last-tap time: a handoff is
+    // not a passkey tap, so it opens no admin window.
+    let (unlocked, fresh): (bool, i64) =
+        sqlx::query_as("SELECT unlocked,fresh FROM sessions WHERE token_hash=?")
+            .bind(hash(&moved))
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert!(unlocked);
+    assert_eq!(fresh, fresh_before);
     // The old session is gone and the code is spent.
     assert!(f.auth.session(&f.session, NOW + 2).await.is_err());
     assert!(f.auth.move_handoff_redeem(&code, NOW + 2).await.is_err());
