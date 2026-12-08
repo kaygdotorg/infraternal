@@ -68,7 +68,10 @@ bip39 = { version = "3", features = ["rand"] }
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.11"
+# zeroize makes the SHA-256 cores wipe their state on drop. The browser
+# HMAC-SHA256 key state depends on it: hmac's own zeroize feature does not
+# switch it on (#755, guarded in crates/plugins/secrets/src/browser_crypto.rs).
+sha2 = { version = "0.11", features = ["zeroize"] }
 zeroize = { version = "1.9", features = ["serde"] }
 # Retain SQLite's unlock notification while sharing the bundled C library with rusqlite (D379).
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "sqlite-unlock-notify", "migrate", "macros"] }
@@ -107,7 +110,8 @@ getrandom = "0.4"
 # precomputed base-point table (built once on first use; it needs `std`) brings
 # key generation in WebAssembly from 650 to 175 µs, level with the old backend,
 # for 353 bytes of brotli download (#755 J1861 measurement).
-# zeroize wipes the keyed HMAC state of the transfer key when it is dropped.
+# zeroize, with sha2's zeroize above, wipes the keyed HMAC state of the transfer
+# key when it is dropped. hmac's feature alone does not wipe anything.
 hmac = { version = "0.13", features = ["zeroize"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "precomputed-tables", "std"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }

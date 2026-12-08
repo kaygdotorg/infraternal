@@ -39,6 +39,24 @@ const P256_SCALAR_BYTES: usize = 32;
 /// source is broken, not unlucky.
 const P256_DRAWS: usize = 8;
 
+/// Compile-time guard: the keyed HMAC-SHA256 state is wiped when it is dropped.
+///
+/// `Hmac<Sha256>` holds two keyed digest cores (inner and outer pad) and has
+/// no wipe of its own. It relies on the cores' `Drop`, and `sha2` only wipes
+/// those when its own `zeroize` feature is on. Turning on `hmac/zeroize` does
+/// not turn that on. Without the feature, the workspace still builds, but the
+/// transfer key's HMAC state stays in WebAssembly memory after use. This item
+/// stops the build instead, in the browser build and in native test builds
+/// (#755).
+const _: () = {
+    fn wipes_on_drop<T: hmac::digest::zeroize::ZeroizeOnDrop>() {}
+    #[allow(dead_code)]
+    fn hmac_state_wipes_on_drop() {
+        wipes_on_drop::<Sha256>();
+        wipes_on_drop::<<Sha256 as hmac::EagerHash>::Core>();
+    }
+};
+
 /// HMAC-SHA256 key setup failed. HMAC accepts keys of any length, so this
 /// only reports a broken library, never bad input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
