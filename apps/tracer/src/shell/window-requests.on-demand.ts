@@ -10,8 +10,12 @@
  * Owner rules (D491), and how this module keeps them:
  * - "never steal focus": `open` and `close` keep the window that has the keys and never switch the
  *   place on screen. The new window gets a short highlight and the note; only `focus` moves the keys.
- * - "the iPhone shows splits": a phone places windows the same way; there is no special case.
+ * - Phone, "Next page is fine": a phone shows one window per page, so the new window is the next page and the page on
+ *   screen stays.
+ * - Desktop, "Don't scroll, show a nudge": when the new window lands outside the visible part of the row, the row does
+ *   not move. A small badge on that edge points at it; a click brings the window into view and leaves the keys alone.
  */
+import { ICONS } from "../../../../packages/ui/src/icons";
 import type { MuxConnection } from "../connection";
 import { arrangement, samePlace, type LayoutEdit, type ShellLayout, type ShellPlace, type ShellTarget, type ShellWindow } from "./layout";
 import { terminalIdentity, terminalTarget } from "./sections/console-targets";
@@ -22,6 +26,8 @@ const TOPIC = "windows.requests";
 const TOUCH_GAP_MS = 5_000;
 /** How long the new window keeps its highlight before it fades. */
 const HIGHLIGHT_MS = 1_600;
+/** A window counts as on screen while at least this share of its width is inside the row. */
+const SEEN_SHARE = 0.5;
 /** Most windows listed in one answer; the server caps an answer at 7 KiB. */
 const MAX_LISTED = 40;
 
@@ -50,6 +56,8 @@ export interface WindowRequestHost {
   focus(id: string): void;
   /** A window's element, for the highlight. */
   tile(id: string): HTMLElement | undefined;
+  /** Scrolls the row so a window is in view, without giving it the keys. */
+  reveal(id: string): void;
   /** Says something in a toast; never takes the keys. */
   say(message: string): void;
   /** A window's title as the person sees it. */
@@ -87,6 +95,18 @@ function find(layout: ShellLayout, target: ShellTarget): { place: ShellPlace; wi
   return undefined;
 }
 
+/**
+ * Which edge of the row a window is hidden behind, or nothing when enough of it shows. Both boxes are in the same
+ * screen coordinates; `view` is the row's visible box. A window with no width (another page on a phone) is not
+ * "off-screen" in this sense: it has no edge to point at.
+ */
+export function offscreenSide(tile: { left: number; width: number }, view: { left: number; width: number }): "left" | "right" | undefined {
+  if (tile.width <= 0 || view.width <= 0) return undefined;
+  const shown = Math.min(tile.left + tile.width, view.left + view.width) - Math.max(tile.left, view.left);
+  if (shown >= tile.width * SEEN_SHARE) return undefined;
+  return tile.left + tile.width / 2 >= view.left + view.width / 2 ? "right" : "left";
+}
+
 /** Read one event into a request, or nothing for anything else. */
 function parse(event: Record<string, unknown>): WindowRequest | undefined {
   if (event.type !== "windows.request" || typeof event.id !== "number" || typeof event.host !== "string") return undefined;
@@ -100,6 +120,58 @@ export function startWindowRequests(host: WindowRequestHost): () => void {
   let stopped = false;
   let lastTouch = 0;
   const timers = new Set<number>();
+  /** The one edge badge on screen, if any, and how to take it down. */
+  let nudge: { id: string; remove(now?: boolean): void } | undefined;
+
+  /**
+   * Points at a window that arrived outside the visible part of the row (D491, desktop). The row stays where it is;
+   * the badge sits on the edge the window is behind and goes when the window is seen, closed, or replaced by a newer
+   * arrival. Pressing it scrolls the window into view; it never takes the keys, so the press does not focus it.
+   */
+  const point = (id: string, label: string): void => {
+    nudge?.remove();
+    nudge = undefined;
+    const tile = host.tile(id);
+    const strip = tile?.closest<HTMLElement>(".sh-window-strip");
+    const main = strip?.parentElement;
+    if (!tile || !strip || !main || tile.closest(".sh-root[data-phone]")) return;
+    const side = offscreenSide(tile.getBoundingClientRect(), strip.getBoundingClientRect());
+    if (!side) return;
+    const badge = document.createElement("button");
+    badge.type = "button";
+    badge.className = "ui-pill sh-arrival";
+    badge.dataset.side = side;
+    badge.setAttribute("aria-label", `Show ${label}`);
+    const mark = `<svg viewBox="0 0 24 24" aria-hidden="true">${side === "right" ? ICONS.next : ICONS.previous}</svg>`;
+    const name = document.createElement("span");
+    name.textContent = label;
+    badge.innerHTML = mark;
+    if (side === "right") badge.prepend(name); else badge.append(name);
+    const watching = new AbortController();
+    /** Takes the badge down: faded, or at once when the module stops. */
+    const remove = (now = false): void => {
+      watching.abort();
+      if (nudge?.id === id) nudge = undefined;
+      if (now) { badge.remove(); return; }
+      badge.dataset.leaving = "";
+      // The badge fades out on the product ease-out; it is gone well inside the motion budget.
+      const timer = window.setTimeout(() => { timers.delete(timer); badge.remove(); }, 200);
+      timers.add(timer);
+    };
+    /** The badge goes once the window is seen or gone, whatever moved the row. */
+    const check = (): void => {
+      if (!tile.isConnected || !offscreenSide(tile.getBoundingClientRect(), strip.getBoundingClientRect())) remove();
+    };
+    // A press would focus the badge and take the keys from the window that has them; only the click acts.
+    badge.addEventListener("mousedown", (event) => { event.preventDefault(); }, { signal: watching.signal });
+    badge.addEventListener("click", () => { remove(); host.reveal(id); }, { signal: watching.signal });
+    strip.addEventListener("scroll", check, { signal: watching.signal, passive: true });
+    window.addEventListener("resize", check, { signal: watching.signal, passive: true });
+    const unsubscribe = layout.subscribe(() => { requestAnimationFrame(check); });
+    watching.signal.addEventListener("abort", unsubscribe);
+    main.append(badge);
+    nudge = { id, remove };
+  };
 
   /** Tell the server this device is the one the person uses now. */
   const touch = (): void => {
@@ -109,9 +181,10 @@ export function startWindowRequests(host: WindowRequestHost): () => void {
     connection.call("windows.active", {}).catch(() => undefined);
   };
 
-  /** A short highlight on a window that arrived, and its note. Never moves the keys. */
+  /** A short highlight on a window that arrived, its note, and a badge if it landed out of sight. Never moves the keys. */
   const arrived = (id: string, label: string, note: string | null | undefined): void => {
     requestAnimationFrame(() => {
+      point(id, label);
       const tile = host.tile(id);
       if (tile) {
         tile.dataset.arrived = "";
@@ -213,6 +286,7 @@ export function startWindowRequests(host: WindowRequestHost): () => void {
     host.stage.removeEventListener("pointerdown", touch, options);
     host.stage.removeEventListener("keydown", touch, options);
     document.removeEventListener("visibilitychange", visible);
+    nudge?.remove(true);
     for (const timer of timers) window.clearTimeout(timer);
   };
 }

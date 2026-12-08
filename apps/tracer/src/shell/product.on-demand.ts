@@ -289,7 +289,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     void onDemand(() => import("./window-requests.on-demand")).then(({ startWindowRequests }) => {
       if (gone) return;
       stopWindowRequests = startWindowRequests({
-        connection, layout, stage: core.stage, focus: mounted.focus, tile: mounted.tile,
+        connection, layout, stage: core.stage, focus: mounted.focus, tile: mounted.tile, reveal: mounted.reveal,
         say: (message) => { core.toast.show({ message, tone: "ok" }); },
         title: (target) => consoleNavigation(services.console).find((row) => row.target.ref === target.ref && row.target.kind === target.kind)?.name
           ?? registry.get(target)?.title ?? target.kind,

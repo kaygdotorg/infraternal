@@ -3,7 +3,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import type { MuxConnection } from "../connection";
 import { createShellLayout, windowOrder } from "./layout";
 import { terminalTarget } from "./sections/console-targets";
-import { startWindowRequests } from "./window-requests.on-demand";
+import { offscreenSide, startWindowRequests } from "./window-requests.on-demand";
 
 /** The server's own host, as terminal targets name it. */
 const HOST = "embedded";
@@ -31,7 +31,7 @@ function fixture() {
   const focused: string[] = [];
   const said: string[] = [];
   const stop = startWindowRequests({
-    connection, layout, stage: quiet as unknown as HTMLElement, focus: (id) => focused.push(id), tile: () => undefined,
+    connection, layout, stage: quiet as unknown as HTMLElement, focus: (id) => focused.push(id), tile: () => undefined, reveal: () => undefined,
     say: (message) => said.push(message), title: () => "session",
   });
   const request = (fields: Record<string, unknown>) => {
@@ -78,4 +78,16 @@ test("list, close and a missing window answer in the CLI shape", () => {
   expect(windowOrder(layout.active())).toHaveLength(1);
   expect(request({ verb: "open", workspace: "nowhere" }).code).toBe(4);
   stop();
+});
+
+test("a window counts as out of sight only when most of it is past an edge, and the badge points at that edge", () => {
+  const row = { left: 100, width: 1000 };
+  expect(offscreenSide({ left: 300, width: 400 }, row)).toBeUndefined();
+  // Half inside still counts as seen; the person can see where it went.
+  expect(offscreenSide({ left: 900, width: 400 }, row)).toBeUndefined();
+  expect(offscreenSide({ left: 1000, width: 400 }, row)).toBe("right");
+  expect(offscreenSide({ left: 1200, width: 400 }, row)).toBe("right");
+  expect(offscreenSide({ left: -500, width: 400 }, row)).toBe("left");
+  // A window on another phone page has no box: nothing to point at.
+  expect(offscreenSide({ left: 0, width: 0 }, row)).toBeUndefined();
 });

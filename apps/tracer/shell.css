@@ -275,6 +275,18 @@
 .sh-main .ui-window { transition: border-color calc(var(--t-pop) * var(--ui-motion-scale, 1)) var(--ease-out), box-shadow var(--t-panel) var(--ease-out); }
 .sh-main .ui-window[data-arrived] { box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--accent) 70%, transparent), var(--shadow); }
 @media (prefers-reduced-motion: reduce) { .sh-main .ui-window { transition-duration: var(--t-press), var(--t-press); } }
+/* The nudge for a window that arrived out of sight (D491, owner 2026-12-08: "Don't scroll, show a nudge"): the shared pill on
+   the row's edge, centred on it, pointing at the window. It slides a few pixels in from its edge on the product ease-out
+   and fades out when it goes; reduced motion keeps only the fade. */
+.sh-arrival { --pill-h: 2rem; position: absolute; z-index: calc(var(--z-content) + 3); top: 50%; gap: var(--sh-space-4); max-width: min(16rem, 40%); padding-inline: var(--sh-space-12); color: var(--fg); font: inherit; font-size: var(--ui-size-button); cursor: pointer; translate: 0 -50%; animation: sh-arrival-in var(--t-panel) var(--ease-out) both; transition: opacity var(--t-pop) var(--ease-out), transform var(--t-press) var(--ease-out); }
+.sh-arrival[data-side="right"] { right: var(--sh-space-8); --sh-arrival-from: 0.75rem; }
+.sh-arrival[data-side="left"] { left: var(--sh-space-8); --sh-arrival-from: -0.75rem; }
+.sh-arrival > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh-arrival > svg { width: 1rem; height: 1rem; flex: none; color: var(--accent); }
+.sh-arrival[data-leaving] { opacity: 0; pointer-events: none; }
+@keyframes sh-arrival-in { from { opacity: 0; translate: var(--sh-arrival-from) -50%; } }
+@media (prefers-reduced-motion: reduce) { .sh-arrival { animation-name: sh-arrival-fade; } }
+@keyframes sh-arrival-fade { from { opacity: 0; } }
 .sh-main[data-covering] .sh-column > .ui-window { background: var(--bg); backdrop-filter: none; }
 .sh-main[data-covering] .ui-split { visibility: hidden; }
 /* Maximised: the window covers the whole app; its button or Escape brings it back. */
