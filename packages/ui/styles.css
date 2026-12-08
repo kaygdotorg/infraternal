@@ -1727,3 +1727,87 @@
 }
 /* The row of Settings → This device that opens the guide: a plain button across the card, as tall as a touch row. */
 .ui-a2hs-row { display: flex; align-items: center; inline-size: 100%; min-height: 2.75rem; margin: 0; padding: 0.5rem 1rem; border: 0; color: var(--fg); font: inherit; text-align: start; cursor: pointer; }
+
+/* ---- Secrets item fields (D455): item-fields.ts, field-view.ts, otp-ring.ts ------------------------------------------------ */
+/* A field row is a fact row with a menu button at its end. The button shows on hover and keyboard focus; a touch screen has no
+   hover, so it is always there, and on a touch screen it is the full 44 px target itself (J1911: 36 px buttons were missed). */
+.ui-fields { --ui-field-btn: 1.75rem; }
+@media (pointer: coarse) { .ui-fields { --ui-field-btn: 2.75rem; } }
+.ui-field { align-items: center; }
+.ui-field-end { display: flex; align-items: center; gap: 0.375rem; min-width: 0; margin-inline-start: auto; }
+.ui-field-end > .ui-kv-value { min-width: 0; text-align: end; }
+.ui-field .ui-kv-value .ui-kv-text { overflow-wrap: anywhere; }
+.ui-field .ui-kv-text[data-mono] { font-family: var(--font-mono, ui-monospace, monospace); font-variant-numeric: slashed-zero tabular-nums; }
+.ui-field .ui-kv-text[data-mono="masked"] { letter-spacing: 0.08em; color: var(--ui-text-secondary); }
+.ui-field .ui-kv-text[data-mono="code"] { font-size: 1.0625em; font-weight: var(--fw-label, 600); letter-spacing: 0.04em; }
+.ui-field .ui-kv-text[data-kind="url"] { color: var(--accent); }
+.ui-field[data-long] { flex-direction: column; align-items: stretch; padding-block: 0.5rem; }
+.ui-field[data-long] > .ui-field-end { margin-inline-start: 0; align-items: flex-start; }
+.ui-field[data-long] > .ui-field-end > .ui-kv-value { flex: 1; text-align: start; }
+.ui-field[data-long] .ui-kv-text[data-kind="note"] { white-space: pre-wrap; }
+.ui-field-file-size { margin-inline-start: 0.5rem; color: var(--fg-3); }
+.ui-field-more, .ui-field-grip, .ui-field-delete {
+  position: relative; flex: none; display: grid; place-items: center; inline-size: var(--ui-field-btn); block-size: var(--ui-field-btn);
+  margin: 0; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--fg-3); cursor: pointer;
+  transition: background-color var(--ui-tint-time) var(--ease-out), color var(--ui-tint-time) var(--ease-out), opacity var(--t-press) var(--ease-out), transform var(--t-press) var(--ease-out);
+  -webkit-tap-highlight-color: transparent;
+}
+.ui-field-more::after, .ui-field-grip::after, .ui-field-delete::after { content: ""; position: absolute; inset: calc((var(--ui-field-btn) - 2.75rem) / 2); }
+.ui-field-more svg, .ui-field-grip svg, .ui-field-delete svg, .ui-field-add svg { inline-size: var(--ui-icon-sm, 0.875rem); block-size: var(--ui-icon-sm, 0.875rem); fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.ui-field-more:active, .ui-field-delete:active { transform: scale(var(--ui-press-scale-soft, 0.96)); }
+.ui-field-more { opacity: 0; }
+.ui-field:hover .ui-field-more, .ui-field:focus-within .ui-field-more, .ui-field-more[aria-expanded="true"] { opacity: 1; }
+@media (hover: none) { .ui-field-more { opacity: 1; } }
+@media (hover: hover) { .ui-field-more:hover, .ui-field-grip:hover, .ui-field-delete:hover { background: var(--hover); color: var(--fg); } .ui-field-delete:hover { color: var(--danger); } }
+.ui-otp-ring { flex: none; inline-size: 1.25rem; block-size: 1.25rem; }
+.ui-otp-track, .ui-otp-arc { fill: none; stroke-width: 2.25; }
+.ui-otp-track { stroke: var(--line); }
+.ui-otp-arc { stroke: var(--accent); stroke-linecap: butt; }
+/* Editing: a grip, a name over a value, and a delete button on one row. The name sits over the value so a narrow screen has the same rows. */
+.ui-field-edit { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.25rem 0.375rem; align-items: center; padding-block: 0.5rem; padding-inline: 0.25rem 0.5rem; touch-action: pan-y; }
+.ui-field-grip { cursor: grab; touch-action: none; }
+.ui-field-edit-body { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+.ui-field-edit-head { display: flex; align-items: baseline; gap: 0.5rem; min-width: 0; }
+.ui-field-kind { flex: none; color: var(--fg-3); font: var(--ui-type-label); font-size: var(--ui-size-eyebrow); }
+.ui-field-input {
+  box-sizing: border-box; inline-size: 100%; min-width: 0; block-size: var(--ui-field-btn); padding: 0 0.5rem; border: 0; border-radius: var(--r-sm);
+  background: var(--hover); color: var(--fg); font: var(--ui-type-body); font-size: var(--text-input, 1rem); outline: none;
+}
+.ui-field-input:focus { box-shadow: inset 0 0 0 1px var(--accent); }
+.ui-field-name { flex: 1; background: none; color: var(--ui-text-secondary); font: var(--ui-type-label); font-size: var(--text-input, 1rem); padding-inline: 0.5rem; margin-inline-start: -0.5rem; inline-size: auto; }
+.ui-field-name:focus { background: var(--hover); color: var(--fg); }
+textarea.ui-field-input { block-size: auto; min-block-size: 3.5rem; padding-block: 0.375rem; resize: none; }
+.ui-field-file-line { color: var(--fg-3); font: var(--ui-type-label); }
+.ui-row-card > .ui-field-edit[data-dragging] { position: relative; z-index: 2; transition: none; background-color: color-mix(in oklab, var(--bg) 88%, var(--fg)); box-shadow: 0 0.5rem 1.25rem color-mix(in oklab, var(--fg) 18%, transparent); border-radius: var(--ui-row-corner); }
+.ui-fields[data-reordering] .ui-field-edit:not([data-dragging]) { transition: transform var(--t-pop) var(--ease-out); }
+.ui-field-add { display: flex; align-items: center; justify-content: flex-start; gap: 0.5rem; padding-inline: var(--ui-row-separator-inset); border: 0; background: none; color: var(--accent); font: var(--ui-type-body); text-align: start; cursor: pointer; }
+@media (prefers-reduced-motion: reduce) { .ui-fields[data-reordering] .ui-field-edit:not([data-dragging]) { transition: none; } }
+
+/* The full-screen views: Show large and Show as QR. The surface is opaque on purpose: nothing behind it may be read through it. */
+.ui-field-view { position: absolute; inset: 0; z-index: var(--z-toast, 60); display: flex; flex-direction: column; background: var(--bg); color: var(--fg); outline: none; }
+.ui-field-view-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: max(env(safe-area-inset-top), 1rem) 1rem 0.75rem 1.25rem; }
+.ui-field-view-title { display: flex; flex-direction: column; min-width: 0; }
+.ui-field-view-name { font: var(--ui-type-body); font-weight: var(--fw-title, 600); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-field-view-item { color: var(--fg-3); font: var(--ui-type-label); }
+.ui-field-view-close { position: relative; flex: none; display: grid; place-items: center; inline-size: 2.25rem; block-size: 2.25rem; border: 0; border-radius: 50%; background: var(--hover); color: var(--fg); cursor: pointer; transition: transform var(--t-press) var(--ease-out); }
+.ui-field-view-close::after { content: ""; position: absolute; inset: -0.25rem; }
+.ui-field-view-close:active { transform: scale(var(--ui-press-scale, 0.97)); }
+.ui-field-view-close svg { inline-size: 1.125rem; block-size: 1.125rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.ui-field-view-body { flex: 1; min-height: 0; display: grid; place-items: center; padding: 1rem 1.25rem max(env(safe-area-inset-bottom), 1.5rem); overflow: auto; }
+.ui-field-large { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem 0.375rem; max-inline-size: 60rem; }
+.ui-field-large-otp { display: flex; align-items: center; gap: 1.25rem; flex-wrap: wrap; justify-content: center; }
+.ui-field-large-otp .ui-otp-ring { inline-size: 2rem; block-size: 2rem; }
+.ui-field-cell { display: flex; flex-direction: column; align-items: center; inline-size: 2.75rem; padding: 0.5rem 0 0.375rem; border-radius: var(--r-sm); background: color-mix(in oklab, var(--fg) 5%, transparent); font-family: var(--font-mono, ui-monospace, monospace); font-variant-numeric: slashed-zero tabular-nums; }
+.ui-field-char { font-size: 1.875rem; font-weight: 600; line-height: 1.15; color: var(--fg); }
+.ui-field-pos { margin-top: 0.125rem; color: var(--fg-3); font-size: 0.6875rem; line-height: 1; }
+.ui-field-cell[data-kind="digit"] .ui-field-char { color: var(--accent); }
+.ui-field-cell[data-kind="symbol"] .ui-field-char { color: var(--warn); }
+.ui-field-cell[data-kind="space"] .ui-field-char { color: var(--fg-3); font-weight: 400; }
+@media (max-width: 40rem) { .ui-field-cell { inline-size: 2.375rem; } .ui-field-char { font-size: 1.625rem; } }
+.ui-field-cover { display: flex; flex-direction: column; align-items: center; gap: 0.75rem; max-inline-size: 22rem; text-align: center; }
+.ui-field-cover-icon svg { inline-size: 2rem; block-size: 2rem; fill: none; stroke: var(--fg-3); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.ui-field-cover-text { margin: 0; color: var(--ui-text-secondary); font: var(--ui-type-body); }
+.ui-field-qr { inline-size: min(22rem, 100%, 60vh); aspect-ratio: 1; border-radius: var(--r-md); background: #fff; overflow: hidden; }
+.ui-field-qr svg { display: block; inline-size: 100%; block-size: 100%; }
+.ui-field-qr path { fill: #000; stroke: none; }
+.ui-field-types { display: flex; flex-direction: column; padding: 0.25rem 0.75rem 0.5rem; }
