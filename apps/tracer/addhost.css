@@ -24,7 +24,7 @@
   --ah-field-h: 3rem;
   --ah-field: rgb(from var(--fg) r g b / 0.05);
   --ah-field-focus: rgb(from var(--fg) r g b / 0.09);
-  --ah-ring: color-mix(in oklab, var(--fg) 55%, transparent);
+  --ah-ring: var(--accent);
 }
 @media (pointer: coarse) {
   .terminal-screen { --ah-icon: 1.125rem; --ah-check: 1.375rem; --ah-row-pad: 0.625rem; --ah-control: 2.75rem; }

@@ -147,7 +147,7 @@ button { color: inherit; }
 .account-copy code { min-width: 0; overflow-wrap: anywhere; color: #f2f3f5; font-size: var(--ui-size-eyebrow); }
 .account-copy button { grid-column: 2; grid-row: 1 / span 2; }
 .check-row { display: flex; gap: 0.625rem; align-items: center; min-height: 2.75rem; }
-.check-row input { width: 1.25rem; height: 1.25rem; accent-color: #c8ceff; }
+.check-row input { width: 1.25rem; height: 1.25rem; accent-color: var(--accent); }
 
 .terminal-screen {
   position: fixed;
