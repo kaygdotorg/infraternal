@@ -104,6 +104,8 @@ class Git:
     """Git in one clone. `run` uses the CI workspace; `ready` and `mirror` a person's clone."""
 
     def __init__(self, path, remote="origin"):
+        """Work in the clone at `path`; `remote` is the forge's remote name in that clone (the
+        train fetches `dev` and the tags from it and pushes back to it)."""
         self.dir, self.remote = str(path), remote
 
     def __call__(self, *args, check=True, input=None):
@@ -211,6 +213,11 @@ class Forge:
     """
 
     def __init__(self, server, repository, token, run_url=None, issue=None):
+        """Talk to `server` (base URL) about `repository` ("owner/name") with `token`.
+
+        `run_url` links comments and statuses to this run; `issue` is where branches whose
+        merge message names no issue are reported. The token is kept only in memory.
+        """
         self.base = f"{server.rstrip('/')}/api/v1/repos/{repository}"
         self.token, self.run_url, self.issue = token, run_url, issue
 
@@ -315,6 +322,8 @@ class Gate:
     """
 
     def __init__(self, workdir, tmp, target):
+        """Gate in the work tree `workdir`, with `tmp` as the private TMPDIR (keep it short:
+        test sockets live under it) and `target` as the build folder all gates share."""
         self.workdir, self.tmp, self.target = workdir, Path(tmp), Path(target)
         self.durations = []  # seconds each gate of this run took, in order, for the time budget
 
@@ -345,6 +354,14 @@ class Train:
     in, so tests drive the same logic against throwaway repositories."""
 
     def __init__(self, git, forge, gate, batch=4, budget=None, dry_run=False, clock=time.monotonic):
+        """Set up one run.
+
+        `git` is the CI workspace clone, `forge` reads gate states and posts reports, `gate`
+        runs the full gate on the checked-out commit. `batch` is how many branches merge
+        together; `budget` (seconds, None for no limit) stops the run before a gate that may not
+        finish; `dry_run` moves only a private ref and posts nothing; `clock` is injectable for
+        tests.
+        """
         self.git, self.forge, self.gate, self.batch = git, forge, gate, batch
         self.budget, self.dry_run, self.clock = budget, dry_run, clock
         self.started = clock()
