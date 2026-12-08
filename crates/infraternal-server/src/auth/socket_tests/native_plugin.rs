@@ -39,7 +39,7 @@ async fn native_bulk_keeps_authenticated_control_live_and_logout_retires_worker(
         0,
         &Frame::Hello {
             version: 1,
-            caps: 8,
+            caps: infraternal_protocol::desktop::CAPABILITY,
             client_info: "native-routing",
         },
     )
@@ -177,7 +177,7 @@ async fn native_authority_read_failure_retires_socket_instead_of_only_its_worker
         0,
         &Frame::Hello {
             version: 1,
-            caps: 8,
+            caps: infraternal_protocol::desktop::CAPABILITY,
             client_info: "authority-scope",
         },
     )
@@ -238,7 +238,7 @@ async fn native_authority_read_failure_retires_socket_instead_of_only_its_worker
         0,
         &Frame::Hello {
             version: 1,
-            caps: 8,
+            caps: infraternal_protocol::desktop::CAPABILITY,
             client_info: "authority-replacement",
         },
     )

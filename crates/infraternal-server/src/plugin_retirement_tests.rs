@@ -144,7 +144,7 @@ async fn native_ingress_preserves_a_valid_small_command_burst_before_worker_poll
     let runtime = PluginRuntime::new(vec![Arc::new(NativeEcho(8))], "server");
     runtime.set_enabled("desktop", true).await.unwrap();
     let mut socket = SocketPlugins::new(runtime, host);
-    socket.set_peer_capabilities(8);
+    socket.set_peer_capabilities(infraternal_protocol::desktop::CAPABILITY);
     let mut encode = Vec::new();
     let mut opening = Vec::new();
     encode_muxed_frame_into(
@@ -252,7 +252,7 @@ async fn declared_native_streams_require_negotiation_preserve_bulk_bytes_and_wit
         socket.dispatch(&opening, &mut encode),
         Dispatch::Refused(_)
     ));
-    socket.set_peer_capabilities(8);
+    socket.set_peer_capabilities(infraternal_protocol::desktop::CAPABILITY);
     assert!(matches!(
         socket.dispatch(&opening, &mut encode),
         Dispatch::Queued
@@ -412,7 +412,7 @@ async fn queued_viewer_video_is_withdrawn_when_its_host_access_ends() {
         .await
         .unwrap();
     let mut socket = SocketPlugins::new(runtime.clone(), host);
-    socket.set_peer_capabilities(8);
+    socket.set_peer_capabilities(infraternal_protocol::desktop::CAPABILITY);
     let mut opening = Vec::new();
     encode_muxed_frame_into(
         1,
@@ -453,7 +453,7 @@ async fn private_event_withdrawal_generation_cannot_collide_with_public_native_s
     let runtime = PluginRuntime::new(vec![Arc::new(NativeEcho(100 * 1024))], "server");
     runtime.set_enabled("desktop", true).await.unwrap();
     let mut socket = SocketPlugins::new(runtime, host);
-    socket.set_peer_capabilities(8);
+    socket.set_peer_capabilities(infraternal_protocol::desktop::CAPABILITY);
     let mut encode = Vec::new();
     let mut opening = Vec::new();
     encode_muxed_frame_into(
@@ -536,7 +536,7 @@ async fn duplicate_native_opening_retires_only_that_viewer_and_keeps_its_sibling
         .await
         .unwrap();
     let mut socket = SocketPlugins::new(runtime.clone(), host);
-    socket.set_peer_capabilities(8);
+    socket.set_peer_capabilities(infraternal_protocol::desktop::CAPABILITY);
     let mut encode = Vec::new();
     let mut first = bytes::Bytes::new();
     for stream in [1, 3] {
@@ -617,7 +617,7 @@ async fn echo_socket(payload: usize) -> SocketPlugins {
     let runtime = PluginRuntime::new(vec![Arc::new(NativeEcho(payload))], "server");
     runtime.set_enabled("desktop", true).await.unwrap();
     let mut socket = SocketPlugins::new(runtime, host);
-    socket.set_peer_capabilities(8);
+    socket.set_peer_capabilities(infraternal_protocol::desktop::CAPABILITY);
     let mut opening = Vec::new();
     encode_muxed_frame_into(
         1,
