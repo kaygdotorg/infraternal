@@ -172,26 +172,24 @@ test(`a key used once, Start fresh, Ready and the sidebar after a server restart
 
     // Bug 3: once the card hands the host over, the sidebar lists it (its first session) without any Unlock, and no
     // toast offers an unlock that already happened. The row is named by the server's record of the host.
-    if (phone) {
-      // The card closes itself 0.7 s after Ready; Done closes it if it is still up. On a phone the sidebar opens from
-      // the context bar's "Show hosts" button (the header toggle it drives is not tappable at this size). That button
-      // lives on the Console canvas, and the hand-over focuses the new terminal, so first tap Console (a second tap
-      // on the current view returns to the canvas), as a person would.
-      const done = wizard.locator(".ah-foot [data-ah='finish']");
-      if (await done.isVisible().catch(() => false)) await done.click({ timeout: 5_000 }).catch(() => undefined);
-      await expect(wizard).toBeHidden({ timeout: 15_000 });
-      const hosts = page.locator("[data-context-action='hosts']");
-      if (!await hosts.isVisible().catch(() => false)) await page.locator("[data-context-action='console']").click({ timeout: 10_000 });
-      await hosts.click({ timeout: 15_000 });
-    }
     // The host's first session sits under Console, which counts it; opening Console lists the session by the host.
     const sidebar = page.locator(".sh-sidebar");
     const consoleRow = sidebar.locator(".bm-head").filter({ hasText: "Console" });
     try {
+      if (phone) {
+        // The card closes itself 0.7 s after Ready; Done closes it if it is still up. On a phone the sidebar opens from
+        // the bottom pill's sidebar button (the header toggle is not tappable at this size), found by its accessible
+        // name as a person sees it.
+        const done = wizard.locator(".ah-foot [data-ah='finish']");
+        if (await done.isVisible().catch(() => false)) await done.click({ timeout: 5_000 }).catch(() => undefined);
+        await expect(wizard).toBeHidden({ timeout: 15_000 });
+        await page.getByRole("button", { name: /^Show (sidebar|hosts)/ }).first().click({ timeout: 15_000 });
+      }
       await expect(consoleRow).toContainText("1", { timeout: 30_000 });
       await consoleRow.click();
       await expect(sidebar.locator(".bm-leaf").filter({ hasText: "shell" }).first()).toBeVisible({ timeout: 10_000 });
     } finally {
+      note(`at ${page.url()}; buttons: ${(await page.locator("button:visible").evaluateAll((all) => all.map((b) => b.getAttribute("aria-label") ?? b.textContent?.trim() ?? "")).catch(() => [])).join(" | ")}`);
       note(`sidebar: ${(await sidebar.innerText().catch(() => "")).replace(/\s+/g, " ")}`);
       note(`toasts: ${(await page.locator(".ui-toast").allInnerTexts()).join(" | ")}`);
       await capture("sidebar");
