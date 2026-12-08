@@ -7,6 +7,10 @@
  *
  *   INFRATERNAL_BIN=... bun x playwright test -c playwright.real.config.ts real/windows-open.spec.ts
  *
+ * A second test covers the desktop nudge (owner, 2026-12-08: "Don't scroll, show a nudge"): a window placed out of
+ * sight leaves the row where it is, an edge badge points at it, and a click on the badge brings it into view while the
+ * keys stay in the terminal the person is typing in.
+ *
  * The run keeps a video, screenshots and the terminal transcript under the evidence folder for the issue.
  */
 import { mkdir, writeFile } from "node:fs/promises";
@@ -125,6 +129,71 @@ for (const form of forms) test(`${form.name}: windows open --beside from inside 
     await page.screenshot({ path: `${captures}/5-focus-moved.png` });
   } finally {
     // The transcript is kept on failure too: it shows what the CLI printed.
+    await writeFile(`${captures}/transcript.txt`, printed(server).replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, ""));
+    await context.close();
+    await server.dispose();
+  }
+});
+
+test("desktop: a window placed out of sight gets an edge nudge, and its click shows the window without taking the keys", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const captures = tracerEvidencePath("windows-open", "desktop-nudge");
+  await mkdir(captures, { recursive: true });
+  const server = await startRealServer({ port: Number(process.env.TRACER_TEST_PORT ?? 4673) });
+  const viewport = { width: 1440, height: 900 };
+  const context = await browser.newContext({ viewport, ignoreHTTPSErrors: true, recordVideo: { dir: captures, size: viewport } });
+  try {
+    const page = await context.newPage();
+    await enrol(page, server);
+    await page.evaluate(() => { location.hash = "#/console"; });
+    const newTerminal = page.locator(".sh-root").getByRole("option", { name: "New terminal", exact: true }).first();
+    await expect(newTerminal).toBeVisible({ timeout: 30_000 });
+    await newTerminal.click();
+    const terminals = page.locator(".sh-root .ui-window:has(.terminal-host)");
+    await expect(terminals).toHaveCount(1, { timeout: 30_000 });
+    await terminals.first().locator(".terminal-host").click({ position: { x: 40, y: 40 } });
+    await page.keyboard.type("echo ready-$((6*7))\n", { delay: 8 });
+    await expect.poll(() => printed(server).includes("ready-42"), { timeout: 20_000 }).toBe(true);
+    const cli = (args: string): string => `${JSON.stringify(server.binary)} ${args} --state ${JSON.stringify(`${server.runtime}/infraternal`)}`;
+
+    // Two terminals fit side by side at this size; a third, put at the end of the row, lands past its right edge.
+    await page.keyboard.type(`${cli("sessions new local --name two")} && ${cli("sessions new local --name three")} && ${cli("windows open local:two --beside")} && echo second-$((2*4))\n`, { delay: 4 });
+    await expect.poll(() => printed(server).includes("second-8"), { timeout: 30_000 }).toBe(true);
+    await expect(terminals).toHaveCount(2, { timeout: 10_000 });
+    expect(await markKeys(page)).toBe(true);
+    const row = page.locator(".sh-window-strip");
+    const before = await row.evaluate((element) => element.scrollLeft);
+    await page.keyboard.type(`${cli("windows open local:three --note 'build log'")} && echo third-$((3*5))\n`, { delay: 4 });
+    await expect.poll(() => printed(server).includes("third-15"), { timeout: 20_000 }).toBe(true);
+    await expect(terminals).toHaveCount(3, { timeout: 10_000 });
+
+    // The row did not move, the badge sits on the right edge, and the keys are where they were.
+    const badge = page.locator(".sh-arrival");
+    await expect(badge).toBeVisible({ timeout: 5_000 });
+    await expect(badge).toHaveAttribute("data-side", "right");
+    await expect(badge).toHaveAccessibleName("Show three");
+    expect(await row.evaluate((element) => element.scrollLeft)).toBe(before);
+    const area = await row.boundingBox();
+    const third = await terminals.nth(2).boundingBox();
+    expect(third!.x).toBeGreaterThan(area!.x + area!.width - third!.width / 2);
+    expect(await keysStayed(page)).toBe(true);
+    await page.screenshot({ path: `${captures}/1-nudge.png` });
+    await badge.screenshot({ path: `${captures}/1-nudge-badge.png` });
+
+    // A click brings the window into view; the badge goes and the keys stay.
+    await badge.click();
+    await expect(badge).toHaveCount(0, { timeout: 5_000 });
+    await expect.poll(async () => {
+      const [shown, view] = await Promise.all([terminals.nth(2).boundingBox(), row.boundingBox()]);
+      return shown!.x + shown!.width <= view!.x + view!.width + 1;
+    }, { timeout: 5_000 }).toBe(true);
+    expect(await keysStayed(page)).toBe(true);
+    await page.screenshot({ path: `${captures}/2-shown.png` });
+    await page.keyboard.type("echo still-mine-$((4*6))\n", { delay: 8 });
+    await expect.poll(() => printed(server).includes("still-mine-24"), { timeout: 20_000 }).toBe(true);
+    expect(await keysStayed(page)).toBe(true);
+    await page.screenshot({ path: `${captures}/3-keys-stayed.png` });
+  } finally {
     await writeFile(`${captures}/transcript.txt`, printed(server).replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, ""));
     await context.close();
     await server.dispose();
