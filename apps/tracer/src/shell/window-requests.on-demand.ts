@@ -127,6 +127,9 @@ export function startWindowRequests(host: WindowRequestHost): () => void {
    * Points at a window that arrived outside the visible part of the row (D491, desktop). The row stays where it is;
    * the badge sits on the edge the window is behind and goes when the window is seen, closed, or replaced by a newer
    * arrival. Pressing it scrolls the window into view; it never takes the keys, so the press does not focus it.
+   *
+   * Whether the window shows is read by an observer on the row, not measured once: the row resizes its columns after
+   * the insert, so a window can look out of sight in the first frame and fit a moment later.
    */
   const point = (id: string, label: string): void => {
     nudge?.remove();
@@ -134,42 +137,51 @@ export function startWindowRequests(host: WindowRequestHost): () => void {
     const tile = host.tile(id);
     const strip = tile?.closest<HTMLElement>(".sh-window-strip");
     const main = strip?.parentElement;
-    if (!tile || !strip || !main || tile.closest(".sh-root[data-phone]")) return;
-    const side = offscreenSide(tile.getBoundingClientRect(), strip.getBoundingClientRect());
-    if (!side) return;
-    const badge = document.createElement("button");
-    badge.type = "button";
-    badge.className = "ui-pill sh-arrival";
-    badge.dataset.side = side;
-    badge.setAttribute("aria-label", `Show ${label}`);
-    const mark = `<svg viewBox="0 0 24 24" aria-hidden="true">${side === "right" ? ICONS.next : ICONS.previous}</svg>`;
-    const name = document.createElement("span");
-    name.textContent = label;
-    badge.innerHTML = mark;
-    if (side === "right") badge.prepend(name); else badge.append(name);
+    if (!tile || !strip || !main || tile.closest(".sh-root[data-phone]") || typeof IntersectionObserver !== "function") return;
+    let badge: HTMLButtonElement | undefined;
     const watching = new AbortController();
-    /** Takes the badge down: faded, or at once when the module stops. */
+    /** Puts the badge on `side`, or moves it there if the window went behind the other edge. */
+    const show = (side: "left" | "right"): void => {
+      if (badge) { if (badge.dataset.side !== side) badge.dataset.side = side; return; }
+      badge = document.createElement("button");
+      badge.type = "button";
+      badge.className = "ui-pill sh-arrival";
+      badge.dataset.side = side;
+      badge.setAttribute("aria-label", `Show ${label}`);
+      const name = document.createElement("span");
+      name.textContent = label;
+      badge.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${side === "right" ? ICONS.next : ICONS.previous}</svg>`;
+      if (side === "right") badge.prepend(name); else badge.append(name);
+      // A press would focus the badge and take the keys from the window that has them; only the click acts.
+      badge.addEventListener("mousedown", (event) => { event.preventDefault(); }, { signal: watching.signal });
+      badge.addEventListener("click", () => { remove(); host.reveal(id); }, { signal: watching.signal });
+      main.append(badge);
+    };
+    /** Ends the nudge: the badge fades out, or goes at once when the module stops. */
     const remove = (now = false): void => {
       watching.abort();
       if (nudge?.id === id) nudge = undefined;
-      if (now) { badge.remove(); return; }
-      badge.dataset.leaving = "";
+      const leaving = badge;
+      if (!leaving) return;
+      if (now) { leaving.remove(); return; }
+      leaving.dataset.leaving = "";
       // The badge fades out on the product ease-out; it is gone well inside the motion budget.
-      const timer = window.setTimeout(() => { timers.delete(timer); badge.remove(); }, 200);
+      const timer = window.setTimeout(() => { timers.delete(timer); leaving.remove(); }, 200);
       timers.add(timer);
     };
-    /** The badge goes once the window is seen or gone, whatever moved the row. */
-    const check = (): void => {
-      if (!tile.isConnected || !offscreenSide(tile.getBoundingClientRect(), strip.getBoundingClientRect())) remove();
-    };
-    // A press would focus the badge and take the keys from the window that has them; only the click acts.
-    badge.addEventListener("mousedown", (event) => { event.preventDefault(); }, { signal: watching.signal });
-    badge.addEventListener("click", () => { remove(); host.reveal(id); }, { signal: watching.signal });
-    strip.addEventListener("scroll", check, { signal: watching.signal, passive: true });
-    window.addEventListener("resize", check, { signal: watching.signal, passive: true });
-    const unsubscribe = layout.subscribe(() => { requestAnimationFrame(check); });
+    const seen = new IntersectionObserver((entries) => {
+      const entry = entries.at(-1);
+      if (!entry?.rootBounds) return;
+      const side = offscreenSide(entry.boundingClientRect, entry.rootBounds);
+      // Once the window has been seen, the nudge is done; a later scroll that hides it again is the person's own.
+      if (side) show(side);
+      else remove();
+    }, { root: strip, threshold: [0, SEEN_SHARE, 1] });
+    seen.observe(tile);
+    watching.signal.addEventListener("abort", () => { seen.disconnect(); });
+    // A closed window never reports again; the layout says when it went.
+    const unsubscribe = layout.subscribe(() => { requestAnimationFrame(() => { if (!tile.isConnected) remove(); }); });
     watching.signal.addEventListener("abort", unsubscribe);
-    main.append(badge);
     nudge = { id, remove };
   };
 
