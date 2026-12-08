@@ -27,20 +27,42 @@ PY
 
 # Runs the Settings browser specs (apps/tracer/test/settings-*.spec.ts) against a production build in desktop Chromium and the
 # phone-sized contexts those specs open. They are part of both gates so a Settings design change cannot leave them stale again
-# (#691: 18 of 44 cases had rotted outside the gate). Each run gets its own ports and evidence folder.
+# (#691: 18 of 44 cases had rotted outside the gate).
+#
+# The suite needs one worker per test double (they share its owner state, #377), and one worker ran its 34 cases in 9.3 min,
+# the scripts lane's longest row (#798). So it runs as VERIFY_SETTINGS_SHARDS Playwright shards side by side (default 3,
+# 1 gives the old single run). Each shard is a separate Playwright process with its own test double, ports, web build
+# (TRACER_DIST) and evidence folder, so shards share nothing. Each shard's output is printed whole when all have ended.
 ts_verify_settings_browser() {
     local repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-    local port evidence status=0
-    port="$(ts_free_port_pair)" || return 1
-    evidence="$(mktemp -d)" || return 1
-    (
-        cd -- "$repo_dir/apps/tracer" &&
-            bun install --frozen-lockfile &&
-            bun x playwright install --only-shell chromium &&
-            TRACER_TEST_PORT="$port" INFRATERNAL_EVIDENCE_DIR="$evidence" bun x playwright test test/settings-
-    ) || status=$?
+    local shards="${VERIFY_SETTINGS_SHARDS:-3}" shard port scratch status=0 pids=() ports=()
+    scratch="$(mktemp -d)" || return 1
+    (cd -- "$repo_dir/apps/tracer" && bun install --frozen-lockfile && bun x playwright install --only-shell chromium) || {
+        rm -rf -- "$scratch"
+        return 1
+    }
+    for ((shard = 1; shard <= shards; shard++)); do
+        # A fresh pair that overlaps no earlier shard's pair (the servers bind them only after their build).
+        while :; do
+            port="$(ts_free_port_pair)" || return 1
+            [[ " ${ports[*]} " != *" $port "* && " ${ports[*]} " != *" $((port + 1)) "* && " ${ports[*]} " != *" $((port - 1)) "* ]] && break
+        done
+        ports+=("$port" "$((port + 1))")
+        mkdir -p "$scratch/$shard/evidence"
+        (
+            cd -- "$repo_dir/apps/tracer" &&
+                TRACER_TEST_PORT="$port" INFRATERNAL_EVIDENCE_DIR="$scratch/$shard/evidence" TRACER_DIST="$scratch/$shard/dist" \
+                    bun x playwright test --fully-parallel --shard="$shard/$shards" test/settings-
+        ) >"$scratch/$shard/log" 2>&1 &
+        pids+=("$!")
+    done
+    for ((shard = 1; shard <= shards; shard++)); do
+        wait "${pids[shard - 1]}" || status=1
+        printf -- '--- Settings browser shard %s/%s ---\n' "$shard" "$shards"
+        cat -- "$scratch/$shard/log"
+    done
     # Keep the evidence of a failed run (traces, screenshots) and say where it is; delete it after a pass.
-    if [[ "$status" -eq 0 ]]; then rm -rf -- "$evidence"; else printf 'Settings browser evidence kept in %s\n' "$evidence" >&2; fi
+    if [[ "$status" -eq 0 ]]; then rm -rf -- "$scratch"; else printf 'Settings browser evidence kept in %s\n' "$scratch" >&2; fi
     return "$status"
 }
 
