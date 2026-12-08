@@ -449,7 +449,10 @@ will show when you next open infraternal." with `queued: true`. A server
 restart forgets queued requests. `open --beside`/`--below` with no value means
 beside or below the caller's own window; `--note` (≤280 characters) is shown
 with the window's short highlight; `--workspace` names an existing workspace.
-A new window never takes the keys; only `focus` does. A target session made by
+A new window never takes the keys; only `focus` does. On a desktop, a window
+that lands past the edge of the row does not scroll it: an edge badge points at
+the window and its click scrolls it into view, still without the keys. A phone
+shows one window per page, so the new window is the next page. A target session made by
 `sessions new` is recorded for the caller's account on first use; a session
 owned by another account is refused with exit 3.
 
