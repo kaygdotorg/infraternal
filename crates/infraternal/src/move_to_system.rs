@@ -295,6 +295,46 @@ pub(crate) fn finished(value: &serde_json::Value) -> Option<Ended> {
     Some(Ended::plain(message, next, exit))
 }
 
+/// What the promotion's status says about a `finish` whose answer never came back.
+///
+/// Once the terminal has sent `finish`, the server becomes root and starts the move even when
+/// the connection drops (J569 P2-1). So a lost answer is never "nothing changed": the CLI asks
+/// the status route what really happened (#795).
+#[cfg(any(test, all(feature = "release", feature = "ssh")))]
+pub(crate) enum AfterLost {
+    /// The try is still being decided; ask again.
+    Pending,
+    /// The try ended before root, as [`finished`] would have said.
+    Ended(Ended),
+    /// Root was reached and the move runs (or already ended): follow it.
+    Started,
+}
+
+/// Read one status answer after a lost `finish` answer.
+#[cfg(any(test, all(feature = "release", feature = "ssh")))]
+pub(crate) fn after_lost(status: &serde_json::Value) -> AfterLost {
+    let ended = |outcome: &str| {
+        finished(&json!({ "outcome": outcome })).map_or(AfterLost::Started, AfterLost::Ended)
+    };
+    match status["state"].as_str() {
+        None | Some("open" | "elevating") => AfterLost::Pending,
+        Some("wrong") => ended("wrong"),
+        Some("failed") => ended("failed"),
+        // installing, enrolled, handed_over, rolled_back, abandoned: `follow` reads these.
+        Some(_) => AfterLost::Started,
+    }
+}
+
+/// The ending when neither `finish` nor the status route said how the password went.
+#[cfg(any(test, all(feature = "release", feature = "ssh")))]
+pub(crate) fn finish_unknown() -> Ended {
+    Ended::plain(
+        "The server did not say how the password went, and the move may still be running.",
+        "Check infraternal status in a few minutes before you run this command again.",
+        Exit::Partial,
+    )
+}
+
 /// Where a running promotion is, from its status.
 #[cfg(any(test, all(feature = "release", feature = "ssh")))]
 #[derive(Debug, PartialEq, Eq)]
@@ -352,7 +392,7 @@ pub(crate) fn handed_over(state: Option<&std::path::Path>) -> Ended {
 /// The network half of the move. Built only with the signed-in client and the terminal prompt.
 #[cfg(all(feature = "release", feature = "ssh"))]
 mod drive {
-    use super::{Begun, Ended, Facts, Progress};
+    use super::{AfterLost, Begun, Ended, Facts, Progress};
     use crate::cli::{
         api_actions::{Remote, RemoteFailure, print_action_approval, prompt_tty},
         output::Exit,
@@ -367,6 +407,9 @@ mod drive {
     const FOLLOW: Duration = Duration::from_mins(15);
     /// How often it asks where the promotion is.
     const POLL: Duration = Duration::from_secs(2);
+    /// How long it asks after `finish`'s answer was lost: becoming root is bounded well
+    /// inside this on the server.
+    const LOST_ANSWER: Duration = Duration::from_mins(3);
 
     /// Drive the move from the approval link to the handover or the rollback.
     pub(super) fn run(facts: &Facts, json_output: bool) -> Ended {
@@ -449,17 +492,66 @@ mod drive {
             None => None,
             Some(key) => Some(seal_password(host, attempt, &method, &key, json_output).await?),
         };
-        let answer = remote
+        let answer = match remote
             .post(
                 "/auth/host-promote-finish",
                 &json!({ "token": request, "sealed": sealed }),
             )
             .await
-            .map_err(|_| unreachable())?;
+        {
+            Ok(answer) => answer,
+            // Never sent: the server cannot have used the password.
+            Err(RemoteFailure::NotSent) => return Err(unreachable()),
+            // Refused before the try: the approval expired or was used, or the key was revoked.
+            Err(RemoteFailure::Refused(status, _)) if status.is_client_error() => {
+                return Err(Ended::plain(
+                    "The server refused the password step, so the password never reached the host. Nothing changed on this host.",
+                    "Run this command again; if it is refused again, check this device's key with infraternal sign-in.",
+                    Exit::NotAllowed,
+                ));
+            }
+            // Sent, but no answer: the server may have become root and started the move.
+            Err(_) => return after_lost_answer(remote, &request, json_output).await,
+        };
         if let Some(ended) = super::finished(&answer) {
             return Err(ended);
         }
         follow(remote, &request, json_output).await
+    }
+
+    /// `finish` was sent and its answer lost: ask the status route what happened, for a
+    /// bounded time, and never claim nothing changed without its word.
+    async fn after_lost_answer(
+        remote: &Remote,
+        request: &str,
+        json_output: bool,
+    ) -> Result<(), Ended> {
+        let end = tokio::time::Instant::now() + LOST_ANSWER;
+        while tokio::time::Instant::now() < end {
+            match remote
+                .post("/auth/host-promote-status", &json!({ "token": request }))
+                .await
+            {
+                Ok(status) => match super::after_lost(&status) {
+                    AfterLost::Pending => {}
+                    AfterLost::Ended(ended) => return Err(ended),
+                    AfterLost::Started => return follow(remote, request, json_output).await,
+                },
+                // The server forgets a hand-off whose try ended without root, so this most
+                // likely means the password was refused; it is not certain, so say so.
+                Err(RemoteFailure::Refused(status, _)) if status.is_client_error() => {
+                    return Err(Ended::plain(
+                        "The server lost its answer to the password, and the move did not start.",
+                        "Check infraternal status; if this host still runs as a user service, run this command again.",
+                        Exit::Failed,
+                    ));
+                }
+                Err(_) => {}
+            }
+            // sleep: paces the questions to the status route; there is no push for this.
+            tokio::time::sleep(POLL).await;
+        }
+        Err(super::finish_unknown())
     }
 
     /// Wait for the owner's approval and return the promotion's answer from the receipt.
@@ -522,7 +614,8 @@ mod drive {
             .ok_or_else(invalid)?;
         let prompt = match method {
             privilege_seal::Method::Su => "Root password: ",
-            _ => "Your password for sudo on this machine: ",
+            privilege_seal::Method::Doas => "Your password for doas on this machine: ",
+            privilege_seal::Method::Sudo => "Your password for sudo on this machine: ",
         };
         let Some(password) = prompt_tty(prompt, true, json_output).await else {
             return Err(Ended::plain(
@@ -599,7 +692,8 @@ mod drive {
 #[cfg(test)]
 mod tests {
     use super::{
-        Begun, Facts, Progress, begun, check, finished, handed_over, progress, step_words,
+        AfterLost, Begun, Ended, Facts, Progress, after_lost, begun, check, finish_unknown,
+        finished, handed_over, progress, step_words,
     };
     use crate::cli::output::Exit;
     use serde_json::json;
@@ -739,6 +833,40 @@ mod tests {
                 .exit,
             Exit::Failed
         );
+    }
+
+    /// After a lost `finish` answer, only the status decides: a try still being decided waits,
+    /// a refused or failed try ends as `finish` would have said, and anything past root is
+    /// followed. The fallback never claims nothing changed (#795).
+    #[test]
+    fn a_lost_finish_answer_asks_the_status() {
+        assert!(matches!(
+            after_lost(&json!({"state": "elevating"})),
+            AfterLost::Pending
+        ));
+        assert!(matches!(after_lost(&json!({})), AfterLost::Pending));
+        let AfterLost::Ended(wrong) = after_lost(&json!({"state": "wrong", "step": "wrong"}))
+        else {
+            panic!("a recorded wrong password ends the move")
+        };
+        assert_eq!(wrong.exit, Exit::NotAllowed);
+        assert!(wrong.message.contains("password was wrong"));
+        assert!(matches!(
+            after_lost(&json!({"state": "failed"})),
+            AfterLost::Ended(Ended {
+                exit: Exit::Failed,
+                ..
+            })
+        ));
+        for state in ["installing", "enrolled", "handed_over", "rolled_back"] {
+            assert!(
+                matches!(after_lost(&json!({ "state": state })), AfterLost::Started),
+                "{state}"
+            );
+        }
+        let unknown = finish_unknown();
+        assert!(!unknown.message.contains("Nothing changed"));
+        assert_eq!(unknown.exit, Exit::Partial);
     }
 
     /// Status maps to a running step, the handover or the rollback.

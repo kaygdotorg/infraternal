@@ -180,7 +180,7 @@ async function move(account: Account, page: Page, password: string, evidence: st
   await page.locator(".auth-primary").click();
   await expect(page.locator("#people-command-title")).toHaveText("Approved", { timeout: 60_000 });
   await page.screenshot({ path: join(evidence, `${shot}-approved.png`) });
-  const prompt = await waitForText(moving.output, (text) => /(Your password for sudo on this machine: |Root password: )/.exec(text)?.[1], "password prompt");
+  const prompt = await waitForText(moving.output, (text) => /(Your password for (?:sudo|doas) on this machine: |Root password: )/.exec(text)?.[1], "password prompt");
   child.stdin?.write(`${password}\n`);
   const exit = await Promise.race([moving.exit, new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 600_000))]);
   // The QR code below the link encodes the same link, so its block-character rows go too.
