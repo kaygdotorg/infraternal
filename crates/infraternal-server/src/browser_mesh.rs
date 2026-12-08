@@ -52,8 +52,13 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{Sink, Stream};
 use infraternal_plugin_relay::{
     browser_lease::{BrowserLeaseIssuer, BrowserLeaseVerifier},
-    relay::{BrowserAdmissionScope, Limits, LocalRelayEvent, LocalRelayPeer, StreamAcceptor},
-    wire::{HostId, LinkId, Notice, Token},
+    relay::{BrowserAdmissionScope, Limits, LocalRelayPeer, StreamAcceptor},
+    wire::{HostId, Token},
+};
+#[cfg(feature = "remote")]
+use infraternal_plugin_relay::{
+    relay::LocalRelayEvent,
+    wire::{LinkId, Notice},
 };
 use rand::random;
 use serde::Deserialize;
@@ -1037,7 +1042,7 @@ mod tests {
         browser_lease::{
             HANDSHAKE_ADMITTED, HANDSHAKE_LEASE, proof_commitment, random_connection_secret,
         },
-        wire::{HostId, Notice, Request as RelayRequest, Token},
+        wire::{HostId, LinkId, Notice, Request as RelayRequest, Token},
     };
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::{
