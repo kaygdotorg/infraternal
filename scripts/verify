@@ -11,7 +11,8 @@ target_dir="${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-$repo_root/target}}"
 unset CARGO_TARGET_DIR
 export VERIFY_TARGET_DIR="$target_dir"
 # A gate builds each crate once, so incremental caches never get reused but cost about a fifth of
-# the target (12 of 56 GB, #574). Callers that iterate on one checkout may still set it to 1.
+# the target (12 of 56 GB, #574). Callers that iterate on one checkout may still set it to 1;
+# CI's warm debug lanes do (#798). scripts/static-cargo turns it off for release images.
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 
 # Cargo does not make a target directory safe to share between source roots.
@@ -58,6 +59,18 @@ if [[ "$prebuilt_latency" == 0 ]]; then
         printf 'verify requires make and perl for vendored OpenSSL\n' >&2
         exit 1
     fi
+fi
+
+# Tests put their sockets and fixture state under INFRATERNAL_TEST_STATE_ROOT. Unset, they fall
+# back to ~/.cache/codex-scratch/... or ../../target: under a long home such as the CI user's
+# /home/infraternal that is over the Unix socket path limit, and each of 37 shim tests then waits
+# its full 120 s before failing (#798, T798-cli-agent). So the gate gives them a short, private
+# directory of its own unless the caller chose one, and removes it when it ends.
+# (Set after the `exec nix shell` above, so the re-executed gate makes and removes its own.)
+if [[ -z "${INFRATERNAL_TEST_STATE_ROOT:-}" ]]; then
+    INFRATERNAL_TEST_STATE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/s.XXXX")"
+    export INFRATERNAL_TEST_STATE_ROOT
+    trap 'rm -rf -- "$INFRATERNAL_TEST_STATE_ROOT"' EXIT
 fi
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -247,8 +260,20 @@ verify_hidden_work() (
             --grep 'settled hidden tab|hidden work probe'
 )
 
+usage='usage: scripts/verify {quick|fast|iterate|nightly|integration|browser|latency|bench}, or scripts/verify lane <name>'
+if [[ "${1:-}" == lane ]]; then
+    # One lane of `fast`, for CI jobs that spread the gate over runner slots (#798).
+    # All lanes together run every row of `fast`; one lane alone is never the gate.
+    if [[ $# -ne 2 ]]; then
+        printf '%s\n' "$usage" >&2
+        exit 2
+    fi
+    cd -- "$repo_root"
+    CARGO_TARGET_DIR="$target_dir" rust_verify_lane "$2"
+    exit $?
+fi
 if [[ $# -ne 1 ]]; then
-    printf 'usage: scripts/verify {quick|fast|iterate|nightly|integration|browser|latency|bench}\n' >&2
+    printf '%s\n' "$usage" >&2
     exit 2
 fi
 
@@ -264,22 +289,10 @@ case "$1" in
         # Run "fast" before reporting work done.
         mode=final
         [[ "$1" == iterate ]] && mode=iterate
-        printf '\n==> Repository artifact size gate\n'
-        python3 "${script_dir}/verify.d/evidence-size.py"
-        printf '\n==> Release deployment functional checks\n'
-        python3 "${script_dir}/test-gate.py"
-        python3 "${script_dir}/release/deploy_test.py"
-        python3 "${script_dir}/release/staging_artifacts_test.py"
-        bun test "${script_dir}/release/deploy-review.test.ts"
-        # Check compression of staged release assets before the Rust build.
-        (cd -- "$repo_root/apps/tracer" && bun test ./precompress.test.ts)
-        python3 "${script_dir}/latency_proxy.py" self-test --samples 3 --forwarding-only
+        # Every row (Rust, scripts, release, TypeScript and browser), in parallel lanes
+        # (rust.sh, #789). The artifact size and release deployment checks that used to
+        # run first are rows of the scripts lane now, so they show in the summary (#798).
         CARGO_TARGET_DIR="$target_dir" rust_verify_fast "$mode"
-        CARGO_TARGET_DIR="$target_dir" ts_verify_fast
-        if [[ "$mode" == final ]]; then
-            printf '\n==> Required hidden browser app work\n'
-            verify_hidden_work
-        fi
         if [[ "$mode" == iterate ]]; then
             printf '\nITERATE gate passed. This is not the final gate: run scripts/verify fast before reporting done.\n'
         fi
