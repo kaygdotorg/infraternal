@@ -290,8 +290,12 @@ pub(super) async fn terminal_grant(
         )
         .await
         .map_err(|_| unavailable())?;
+        // Without ssh there are no preferred accounts, so the sign-in token goes unused.
         #[cfg(not(feature = "ssh"))]
-        let account = None;
+        let account = {
+            let _ = token;
+            None
+        };
         // A new shell with no named account runs as the node's execution account,
         // whose name only the node knows. The coordinator's record must hold the
         // account the shell really runs as, or a later rule that still allows that
