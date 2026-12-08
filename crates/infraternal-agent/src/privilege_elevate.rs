@@ -282,6 +282,24 @@ exec "$dir/relay" __privilege-relay --socket "$3" --uid "$4" --dir "$dir" >/dev/
     )
 }
 
+/// Where sudo may live, in the order tried. NixOS has no `/usr/bin/sudo`: its setuid copy is
+/// the root-owned wrapper in `/run/wrappers/bin`, so that comes last (#795).
+pub const SUDO_PATHS: [&str; 4] = [
+    "/usr/bin/sudo",
+    "/bin/sudo",
+    "/usr/local/bin/sudo",
+    "/run/wrappers/bin/sudo",
+];
+/// Where doas may live, in the order tried; see [`SUDO_PATHS`] for the NixOS wrapper.
+pub const DOAS_PATHS: [&str; 4] = [
+    "/usr/bin/doas",
+    "/bin/doas",
+    "/usr/local/bin/doas",
+    "/run/wrappers/bin/doas",
+];
+/// Where su may live, in the order tried; see [`SUDO_PATHS`] for the NixOS wrapper.
+pub const SU_PATHS: [&str; 3] = ["/bin/su", "/usr/bin/su", "/run/wrappers/bin/su"];
+
 /// The command for `way`, by absolute path, ready to run `snippet` with its
 /// four public arguments. `None` when the tool isn't installed.
 #[must_use]
@@ -302,13 +320,13 @@ pub fn command(way: Way, marker: &str, words: [&str; 4]) -> Option<(String, Vec<
     tail.extend(words.iter().map(|word| (*word).to_owned()));
     match way {
         Way::SudoNoPassword => {
-            let sudo = first(&["/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo"])?;
+            let sudo = first(&SUDO_PATHS)?;
             let mut argv = vec!["-n".to_owned(), "--".to_owned()];
             argv.extend(tail);
             Some((sudo, argv))
         }
         Way::Sudo => {
-            let sudo = first(&["/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo"])?;
+            let sudo = first(&SUDO_PATHS)?;
             // -k: always check the password, never a cached timestamp, so each
             // try is a real check. -p: our own prompt, which nothing can fake.
             let mut argv = vec![
@@ -321,13 +339,13 @@ pub fn command(way: Way, marker: &str, words: [&str; 4]) -> Option<(String, Vec<
             Some((sudo, argv))
         }
         Way::Doas => {
-            let doas = first(&["/usr/bin/doas", "/bin/doas", "/usr/local/bin/doas"])?;
+            let doas = first(&DOAS_PATHS)?;
             let mut argv = vec!["--".to_owned()];
             argv.extend(tail);
             Some((doas, argv))
         }
         Way::Su => {
-            let su = first(&["/bin/su", "/usr/bin/su"])?;
+            let su = first(&SU_PATHS)?;
             // su passes one string to root's shell, so quote each word.
             let line = tail
                 .iter()
