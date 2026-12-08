@@ -84,6 +84,10 @@ pub(crate) enum Message {
     Deferred(u32, u32, infraternal_plugin_api::ActionReply),
     Event(u32, Vec<u8>),
     RelayWake(infraternal_protocol::RelayWake),
+    /// One browser mesh peer datagram for the coordinator: the link and its opaque bytes
+    /// (`crate::browser_peers`, #580).
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    BrowserPeer(u32, Vec<u8>),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Exited(u32, Vec<u8>, oneshot::Sender<()>),
     Pong(u32, u64, u64),
@@ -554,6 +558,11 @@ async fn write_message(
         }
         Message::Event(stream, json) => write_event(tx, socket, stream, &json).await?,
         Message::RelayWake(wake) => tx.send(socket, 0, &Frame::MeshRelayWake(wake)).await?,
+        #[cfg(all(feature = "remote", target_os = "linux"))]
+        Message::BrowserPeer(link, bytes) => {
+            tx.send(socket, 0, &Frame::BrowserPeer { link, bytes: &bytes })
+                .await?;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Message::Exited(stream, json, delivered) => {
             write_event(tx, socket, stream, &json).await?;

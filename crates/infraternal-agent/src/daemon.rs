@@ -1645,6 +1645,17 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
         Some(manager.clone())
     };
     let retirements = sessions::SessionEvents::new(&state)?;
+    // Browser mesh peers end only on an enrolled remote host's authenticated leg B (#580). The
+    // embedded agent never serves them: the server's own host stays on the server path until
+    // the owner settles D427. Boxed so the loop's future does not grow by the table.
+    #[cfg(all(feature = "remote", target_os = "linux"))]
+    let mut browser_peers = (!SESSION_ONLY && execution_uid.is_some()).then(|| {
+        Box::new(crate::browser_peers::Peers::new(crate::browser_peers::Host::new(
+            state.clone(),
+            exe.clone(),
+            plugins.clone(),
+        )))
+    });
     let mut registry = crate::lifecycle::Registry::default();
     let original_id = if SESSION_ONLY {
         let session = original.ok_or_else(|| sessions::invalid("original session required"))?;
@@ -1767,6 +1778,20 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                     if let Ok(wake) = wake {
                         let _ = control.try_send(Message::RelayWake(wake));
                     }
+                }
+                outbound = async {
+                    #[cfg(all(feature = "remote", target_os = "linux"))]
+                    if let Some(peers) = browser_peers.as_mut() {
+                        return peers.next_outbound().await;
+                    }
+                    std::future::pending::<Option<(u32, Vec<u8>)>>().await
+                }, if !SESSION_ONLY && control_ready => {
+                    #[cfg(all(feature = "remote", target_os = "linux"))]
+                    if let Some((link, bytes)) = outbound {
+                        reply(&control, Message::BrowserPeer(link, bytes))?;
+                    }
+                    #[cfg(not(all(feature = "remote", target_os = "linux")))]
+                    let _ = outbound;
                 }
                 result = jobs.join_next(), if control_ready && !jobs.is_empty() => {
                     let (stream, result) = result.ok_or_else(|| sessions::invalid("missing relay task"))?.map_err(io::Error::other)?;
@@ -1989,6 +2014,28 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                                 let exe = exe.clone(); let state = state.clone(); let input = input_json.to_vec();
                                 renewals.spawn(async move { (call_id, crate::startup_guard::execute(&exe, &state, &input, execution_uid).await) });
                             }
+                        }
+                        // Browser mesh peers (#580): the coordinator opens, closes and feeds
+                        // links on the control stream only, so a browser can reach none of these.
+                        #[cfg(all(feature = "remote", target_os = "linux"))]
+                        Frame::BrowserPeer {link, bytes} if !SESSION_ONLY && stream == 0 => {
+                            if let Some(peers) = browser_peers.as_mut() {
+                                peers.deliver(link, bytes);
+                            }
+                        }
+                        #[cfg(all(feature = "remote", target_os = "linux"))]
+                        Frame::Call {call_id, action_id: action @ ("browser_peer.open" | "browser_peer.close" | "browser_peer.identity"), input_json} if !SESSION_ONLY && stream == 0 && browser_peers.is_some() => {
+                            let peers = browser_peers.as_mut().ok_or_else(|| sessions::invalid("missing browser peers"))?;
+                            let (ok, json) = if input_json.len() > infraternal_plugin_api::channel::MAX_CONTROL_JSON {
+                                (false, b"{}".to_vec())
+                            } else {
+                                match action {
+                                    "browser_peer.open" => match peers.open(input_json) { Ok(json) => (true, json), Err(_) => (false, b"{}".to_vec()) },
+                                    "browser_peer.identity" => match peers.identity_json() { Ok(json) => (true, json), Err(_) => (false, b"{}".to_vec()) },
+                                    _ => (peers.close(input_json), b"{}".to_vec()),
+                                }
+                            };
+                            reply(&control, Message::Result(0, call_id, ok, json))?;
                         }
                         Frame::Call {call_id, action_id: "terminal.end", input_json} if !SESSION_ONLY && stream == 0 => {
                             // Leg A resolves ownership and routing before asking this trusted host link.

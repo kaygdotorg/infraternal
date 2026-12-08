@@ -1,0 +1,319 @@
+//! Tests of the node's browser mesh peers: the identity key file, the post-quantum responder,
+//! the tunnel, the leg-A connection frames and the refusals (#580 U6/N1).
+//!
+//! The browser side here is the same crate the WASM build runs (`infraternal-browser-peer`),
+//! driven natively: the initiator's ML-KEM-1024 key, the pinned composite verifier and its own
+//! `BrowserPeer`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use infraternal_browser_peer::pq::{
+    PresharedSecret,
+    providers::{MlKem1024Initiator, PinnedNodeVerifier},
+};
+use infraternal_protocol::decode_muxed_frame;
+use std::os::unix::fs::PermissionsExt as _;
+
+/// A private scratch state directory removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("bp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The browser end of one link, run natively.
+struct Browser {
+    key: LocalKey,
+    host: Uuid,
+    pair_token: [u8; 16],
+}
+
+impl Browser {
+    fn new(host: Uuid) -> Self {
+        Self {
+            key: LocalKey::generate_native().unwrap(),
+            host,
+            pair_token: [0x5a; 16],
+        }
+    }
+
+    /// The coordinator's `browser_peer.open` grant for this browser.
+    fn grant(&self) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "person": Uuid::from_bytes([1; 16]),
+            "session": Uuid::from_bytes([2; 16]),
+            "account": null,
+            "login": { "any_account": true },
+            "browser_wg": BASE64.encode(self.key.public_key_array()),
+            "target_host": self.host,
+            "pair_token": BASE64.encode(self.pair_token),
+            "browser_ipv4": "100.64.200.2",
+            "node_ipv4": "100.64.200.1",
+        }))
+        .unwrap()
+    }
+}
+
+/// Open one link and return its number and the node's `WireGuard` key.
+fn open_link(peers: &mut Peers, browser: &Browser) -> (u32, [u8; 32]) {
+    let reply: serde_json::Value = serde_json::from_slice(&peers.open(&browser.grant()).unwrap()).unwrap();
+    let link = u32::try_from(reply["link"].as_u64().unwrap()).unwrap();
+    let node_wg = decode::<32>(reply["node_wg"].as_str().unwrap()).unwrap();
+    (link, node_wg)
+}
+
+/// The node's pinned identity, as the browser reads it from host inventory.
+fn pinned(peers: &Peers, host: Uuid) -> PinnedNodeVerifier {
+    let reply: serde_json::Value = serde_json::from_slice(&peers.identity_json().unwrap()).unwrap();
+    let key = BASE64.decode(reply["identity"].as_str().unwrap()).unwrap();
+    PinnedNodeVerifier::new(host.into_bytes(), &key).unwrap()
+}
+
+/// Run the browser's half of the post-quantum exchange against the node; return the key.
+async fn exchange(
+    peers: &mut Peers,
+    browser: &Browser,
+    link: u32,
+    node_wg: [u8; 32],
+    verifier: &PinnedNodeVerifier,
+) -> Result<PresharedSecret, pq::PqError> {
+    let kem = MlKem1024Initiator::generate().unwrap();
+    let hello = pq::initiator_hello(&kem).unwrap();
+    for fragment in pq::fragment(PQ_KIND_HELLO, &hello).unwrap() {
+        peers.deliver(link, &fragment);
+    }
+    let mut assembler = PqAssembler::new(PQ_KIND_REPLY);
+    let reply = loop {
+        let (from, datagram) = tokio::time::timeout(Duration::from_secs(10), peers.next_outbound())
+            .await
+            .expect("the node answers the hello")
+            .unwrap();
+        assert_eq!(from, link);
+        if let Some(reply) = assembler.push(&datagram).unwrap() {
+            break reply;
+        }
+    };
+    let binding = Binding {
+        browser_wg: browser.key.public_key_array(),
+        node_wg,
+        target_host_id: browser.host.into_bytes(),
+        pair_token: browser.pair_token,
+    };
+    pq::initiator_finish(&binding, &kem, &reply, verifier)
+}
+
+fn peers(scratch: &Scratch) -> Peers {
+    Peers::new(Host::new(scratch.0.clone(), PathBuf::from("/nonexistent"), None))
+}
+
+/// Collect leg-A frames the node sends until `want` frames arrived.
+async fn frames(peers: &mut Peers, tunnel: &mut BrowserPeer, want: usize) -> Vec<(u32, Vec<u8>)> {
+    let mut pending = Vec::new();
+    let mut out = Vec::new();
+    while out.len() < want {
+        let (_, datagram) = tokio::time::timeout(Duration::from_secs(5), peers.next_outbound())
+            .await
+            .expect("the node sends leg-A frames")
+            .unwrap();
+        for event in tunnel.receive_datagram_events(&datagram).unwrap() {
+            if let PeerEvent::Message(message) = event {
+                pending.extend_from_slice(&message);
+            }
+        }
+        while let Ok(decoded) = decode_muxed_frame(&pending) {
+            let mut raw = Vec::new();
+            encode_frame_into(&decoded.frame, &mut raw).unwrap();
+            out.push((decoded.stream_id, raw));
+            let used = decoded.wire_len;
+            pending.drain(..used);
+        }
+    }
+    out
+}
+
+/// Encrypt and deliver one leg-A frame from the browser.
+fn send_frame(peers: &mut Peers, tunnel: &mut BrowserPeer, link: u32, stream: u32, frame: &Frame<'_>) {
+    let mut bytes = Vec::new();
+    encode_muxed_frame_into(stream, frame, &mut bytes).unwrap();
+    for datagram in tunnel.send_message_frames(&bytes).unwrap() {
+        peers.deliver(link, &datagram);
+    }
+}
+
+/// The identity seed is created once, 0600, and read back as the same key; a file another
+/// account could read is refused instead of trusted.
+#[test]
+fn identity_key_is_private_stable_and_refused_when_readable() {
+    let scratch = Scratch::new();
+    let directory = scratch.0.join("browser-peer");
+    let first = load_or_create_identity(&directory).unwrap();
+    let mode = std::fs::metadata(directory.join("identity")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let again = load_or_create_identity(&directory).unwrap();
+    assert_eq!(first.public_key().to_bytes(), again.public_key().to_bytes());
+
+    std::fs::set_permissions(directory.join("identity"), std::fs::Permissions::from_mode(0o640))
+        .unwrap();
+    assert!(load_or_create_identity(&directory).is_err());
+}
+
+/// A browser that pinned this node's identity completes the post-quantum exchange, builds the
+/// tunnel with the derived key, and is greeted with `Hello` then `Welcome` on the control
+/// stream; an action other than the one session open is refused.
+#[tokio::test]
+async fn pinned_browser_completes_exchange_and_is_welcomed() {
+    let scratch = Scratch::new();
+    let mut peers = peers(&scratch);
+    let host = Uuid::from_bytes([9; 16]);
+    let browser = Browser::new(host);
+    let (link, node_wg) = open_link(&mut peers, &browser);
+    let verifier = pinned(&peers, host);
+    let psk = exchange(&mut peers, &browser, link, node_wg, &verifier)
+        .await
+        .expect("the pinned node's proof verifies");
+
+    let mut tunnel = browser
+        .key
+        .connect(&node_wg, &[100, 64, 200, 2], &[100, 64, 200, 1], &psk)
+        .unwrap();
+    peers.deliver(link, &tunnel.initiate_native().unwrap());
+    let (_, response) = tokio::time::timeout(Duration::from_secs(5), peers.next_outbound())
+        .await
+        .unwrap()
+        .unwrap();
+    for event in tunnel.receive_datagram_events(&response).unwrap() {
+        if let PeerEvent::SendToRelay(bytes) = event {
+            peers.deliver(link, &bytes);
+        }
+    }
+
+    send_frame(
+        &mut peers,
+        &mut tunnel,
+        link,
+        0,
+        &Frame::Hello {
+            version: 1,
+            caps: 0,
+            client_info: "test",
+        },
+    );
+    let greeting = frames(&mut peers, &mut tunnel, 2).await;
+    assert!(matches!(
+        infraternal_protocol::decode_frame(&greeting[0].1).unwrap().frame,
+        Frame::Hello { version: 1, .. }
+    ));
+    assert!(matches!(
+        infraternal_protocol::decode_frame(&greeting[1].1).unwrap().frame,
+        Frame::Welcome { .. }
+    ));
+
+    for (call_id, action, input) in [
+        (1, "canvas.layout.apply", br"{}".as_slice()),
+        (2, "ssh.session.open", br#"{"host_id":"00000000-0000-0000-0000-000000000001"}"#.as_slice()),
+    ] {
+        send_frame(
+            &mut peers,
+            &mut tunnel,
+            link,
+            0,
+            &Frame::Call {
+                call_id,
+                action_id: action,
+                input_json: input,
+            },
+        );
+        let reply = frames(&mut peers, &mut tunnel, 1).await;
+        let Frame::Result { call_id: got, ok, .. } =
+            infraternal_protocol::decode_frame(&reply[0].1).unwrap().frame
+        else {
+            panic!("expected a Result");
+        };
+        assert_eq!(got, call_id);
+        assert!(!ok, "{action} must be refused on this path");
+    }
+}
+
+/// A browser that pinned another key refuses the node's reply: the coordinator cannot swap
+/// in a node the person did not pin.
+#[tokio::test]
+async fn a_different_pin_refuses_the_reply() {
+    let scratch = Scratch::new();
+    let mut peers = peers(&scratch);
+    let host = Uuid::from_bytes([9; 16]);
+    let browser = Browser::new(host);
+    let (link, node_wg) = open_link(&mut peers, &browser);
+    let other = SecretKey::generate().unwrap();
+    let wrong = PinnedNodeVerifier::new(host.into_bytes(), &other.public_key().to_bytes()).unwrap();
+    assert!(matches!(
+        exchange(&mut peers, &browser, link, node_wg, &wrong).await,
+        Err(pq::PqError::NodeProof)
+    ));
+}
+
+/// Tunnel traffic before the hello ends the link; so does a second hello after the first.
+#[tokio::test]
+async fn traffic_before_the_hello_or_a_second_hello_ends_the_link() {
+    let scratch = Scratch::new();
+    let mut peers = peers(&scratch);
+    let host = Uuid::from_bytes([9; 16]);
+
+    let early = Browser::new(host);
+    let (link, _) = open_link(&mut peers, &early);
+    peers.deliver(link, &[1, 0, 0, 0, 0, 0, 0, 0]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !peers.links.get(&link).is_none_or(mpsc::Sender::is_closed) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the link ends");
+
+    let twice = Browser::new(host);
+    let (link, node_wg) = open_link(&mut peers, &twice);
+    let verifier = pinned(&peers, host);
+    exchange(&mut peers, &twice, link, node_wg, &verifier).await.unwrap();
+    let kem = MlKem1024Initiator::generate().unwrap();
+    for fragment in pq::fragment(PQ_KIND_HELLO, &pq::initiator_hello(&kem).unwrap()).unwrap() {
+        peers.deliver(link, &fragment);
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !peers.links.get(&link).is_none_or(mpsc::Sender::is_closed) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a second hello ends the link");
+}
+
+/// A malformed grant, and a grant past the link bound, are refused; `close` forgets a link.
+#[tokio::test]
+async fn grants_are_checked_and_links_are_bounded() {
+    let scratch = Scratch::new();
+    let mut peers = peers(&scratch);
+    assert!(peers.open(br#"{"person":"x"}"#).is_err());
+    let host = Uuid::from_bytes([9; 16]);
+    let mut links = Vec::new();
+    for _ in 0..MAX_LINKS {
+        links.push(open_link(&mut peers, &Browser::new(host)).0);
+    }
+    assert_eq!(
+        peers.open(&Browser::new(host).grant()).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(peers.close(format!(r#"{{"link":{}}}"#, links[0]).as_bytes()));
+    assert!(!peers.close(format!(r#"{{"link":{}}}"#, links[0]).as_bytes()));
+    open_link(&mut peers, &Browser::new(host));
+}

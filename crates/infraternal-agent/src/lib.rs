@@ -61,6 +61,9 @@ mod node_logs;
 /// Source-redacted log capture and direct delivery (D260, D416).
 #[cfg(all(feature = "logs", feature = "remote", target_os = "linux"))]
 mod node_logs_source;
+/// Browser mesh peers that end on this node: post-quantum responder, tunnel and terminal (#580).
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub mod browser_peers;
 /// The listener where clients and nodes reach this node's services directly (#580).
 #[cfg(all(feature = "remote", target_os = "linux"))]
 pub mod node_service;
