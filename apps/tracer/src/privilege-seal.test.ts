@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/** The browser sealer matches the infraternal agent's pinned format (`privilege_seal.rs`, J415 B7) byte for byte. */
+import { expect, test } from "bun:test";
+import { fromBase64, sealPassword, toBase64, uuidBytes } from "./privilege-seal";
+
+/** Lowercase hex to bytes. */
+const hex = (text: string): Uint8Array => Uint8Array.from({ length: text.length / 2 }, (_, i) => parseInt(text.slice(i * 2, i * 2 + 2), 16));
+/** Bytes to lowercase hex. */
+const toHex = (bytes: Uint8Array): string => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+// The agent's FIXED_KEYS vector: RFC 7748 §6.1 Alice as the browser's key, Bob as the host's seal key, nonce 00..0b,
+// "hunter2" sealed for host 11×16, attempt 22×16, method sudo.
+const ALICE_PRIVATE = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
+const ALICE_PUBLIC = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+const BOB_PUBLIC = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
+const SEALED = "018520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a000102030405060708090a0b7eb96ae140561fc0f6dc52d871df495040f7df36820183";
+const BINDING = { host: "11".repeat(16), attempt: "22".repeat(16), method: "sudo" } as const;
+
+test("the fixed-key vector seals to the agent's bytes", async () => {
+  const sealed = await sealPassword(toBase64(hex(BOB_PUBLIC)), BINDING, "hunter2", {
+    privateKey: hex(ALICE_PRIVATE), publicKey: hex(ALICE_PUBLIC), nonce: hex("000102030405060708090a0b"),
+  });
+  expect(toHex(fromBase64(sealed))).toBe(SEALED);
+});
+
+test("a fresh seal has the version, a new key and nonce, and the agent's size", async () => {
+  const one = fromBase64(await sealPassword(toBase64(hex(BOB_PUBLIC)), BINDING, "hunter2"));
+  const two = fromBase64(await sealPassword(toBase64(hex(BOB_PUBLIC)), BINDING, "hunter2"));
+  expect(one[0]).toBe(1);
+  expect(one.length).toBe(1 + 32 + 12 + 7 + 16);
+  expect(toHex(one.slice(1, 45))).not.toBe(toHex(two.slice(1, 45)));
+});
+
+test("the binding changes the ciphertext; bad input is refused", async () => {
+  const fixture = { privateKey: hex(ALICE_PRIVATE), publicKey: hex(ALICE_PUBLIC), nonce: hex("000102030405060708090a0b") };
+  const key = toBase64(hex(BOB_PUBLIC));
+  const su = await sealPassword(key, { ...BINDING, method: "su" }, "hunter2", fixture);
+  expect(toHex(fromBase64(su))).not.toBe(SEALED);
+  await expect(sealPassword(key, BINDING, "", fixture)).rejects.toThrow();
+  await expect(sealPassword(key, BINDING, "x".repeat(1025), fixture)).rejects.toThrow();
+  await expect(sealPassword(toBase64(new Uint8Array(31)), BINDING, "hunter2")).rejects.toThrow();
+  expect(() => uuidBytes("not-a-uuid")).toThrow();
+  expect(uuidBytes("11111111-1111-1111-1111-111111111111")).toEqual(new Uint8Array(16).fill(0x11));
+});
