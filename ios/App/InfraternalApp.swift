@@ -8,7 +8,7 @@ import UIKit
 import os
 
 @main
-/// The application entry point and root scene for Mesh and Settings.
+/// The application entry point and root scene for Console, Mesh and Settings.
 struct InfraternalApp: App {
     /// Owns the join flow while SwiftUI redraws its status.
     @StateObject private var model = JoinModel()
@@ -25,20 +25,10 @@ struct InfraternalApp: App {
         UITabBar.appearance().standardAppearance = bar
     }
 
-    /// Opens the Console and Mesh tabs.
-    /// Console uses a person session that ends when this enrolled device is removed (D427).
+    /// Opens the app's one tab bar: Console, Mesh and Settings (D487).
     var body: some Scene {
         WindowGroup {
-            TabView {
-                NativeConsole(
-                    server: model.server,
-                    enrollment: model.consoleEnrollment
-                )
-                    .tabItem { Label("Console", systemImage: "terminal") }
-                ContentView(model: model)
-                    .tabItem { Label("Mesh", systemImage: "network") }
-            }
-            .task { await model.loadExistingProfile() }
+            ContentView(model: model)
         }
     }
 }
@@ -845,8 +835,12 @@ private extension TunnelStart.Status {
     }
 }
 
-/// Tabs that contain a working part of the iPhone app.
+/// The sections of the iPhone app's one tab bar. They follow the web app's
+/// section order (Console, Mesh, …, Settings), so a person who knows one finds
+/// the same place in the other (D487). The web's other sections are not in the
+/// app yet.
 private enum AppTab: Hashable {
+    case console
     case mesh
     case settings
 }
@@ -862,7 +856,7 @@ private struct ContentView: View {
     /// Retains the user's text size in the screenshot.
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// The selected destination and the screen the screenshot service can export.
-    @State private var tab: AppTab = .mesh
+    @State private var tab: AppTab = .console
     /// The user's filter stays in place across live reports.
     @State private var peerQuery = ""
     /// A detail uses the same peer address as the engine's live report.
@@ -870,9 +864,15 @@ private struct ContentView: View {
     /// Preserves whether the review build's diagnostics rows are open.
     @State private var diagnosticsExpanded = false
 
-    /// Shows the two native tabs and runs the observers once for the whole app.
+    /// Shows the app's only tab bar and runs the observers once for the whole app.
+    /// There is exactly one bar: nesting another TabView inside a tab stacks a
+    /// second bar above this one.
     var body: some View {
         TabView(selection: $tab) {
+            // Console uses a person session that ends when this enrolled device is removed (D427).
+            Tab("Console", systemImage: "terminal", value: .console) {
+                NativeConsole(server: model.server, enrollment: model.consoleEnrollment)
+            }
             Tab("Mesh", systemImage: "network", value: .mesh) {
                 NavigationStack(path: $meshPath) {
                     Form { meshSections(exporting: false) }
