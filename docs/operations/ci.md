@@ -48,8 +48,12 @@ How it fits together:
   free slot. Each job holds a
   warm slot of its lane with `flock`: a lasting checkout and target directory
   in `~/.cache/ci/warm/<lane>/<slot>/{src,target}`, kept between runs so only
-  what changed rebuilds (#798). A slot's target that passes 90 GiB, or a disk
-  with less than 80 GiB free, is deleted and the slot starts cold. The job's
+  what changed rebuilds (#798). A slot's target starts cold when flake.nix,
+  flake.lock or rust-toolchain.toml changed, once a week (`cleaned-at`), when
+  it passes 90 GiB, or when the disk has less than 80 GiB free. The slot's dev
+  shell is a Nix profile (`devshell/profile`), so automatic garbage collection
+  keeps it. Old `~/.cache/ci/r<run id>` and `~/.t/r*` directories untouched for
+  190 minutes are swept at the start of each job. The job's
   short private `TMPDIR` (`~/.t/r<run id><lane initial>`) is deleted when it
   ends.
 - Each lane's output is also kept on its host for 7 days in
@@ -219,8 +223,7 @@ Reverse order of the apply, as root on build-compute01 unless noted:
   running job (`shutdown_timeout`), then cancels it.
 - A run that was cancelled leaves only its lane's warm slot behind, which the
   next run of that slot reuses: the workflow removes its `~/.t/r<run id>*`.
-  To start a lane cold, delete `~/.cache/ci/warm/<lane>` while no job runs;
-  `~/.cache/ci/r<run id>` directories are from the old one-job gate and can go.
+  To start a lane cold, delete `~/.cache/ci/warm/<lane>` while no job runs.
 - `scripts/root-slot-hold` names a build account called `claude` with uid
   1500. The fast gate does not call it; reconcile the account name with this
   `infraternal` user before any gate that does.

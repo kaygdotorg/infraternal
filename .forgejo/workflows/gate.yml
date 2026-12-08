@@ -85,6 +85,13 @@ jobs:
           # nix/hosts/roles/build-host/system.nix).
           export PATH="/nix/var/nix/profiles/default/bin:$PATH"
 
+          # Sweep what the old one-job gate (`~/.cache/ci/r<run id>`) and killed
+          # runs left behind (from S1b, #793). Only `r<digits>` names, and only
+          # when untouched for over 190 minutes: the runner ends every job
+          # within 3 hours, so a directory that old cannot belong to a live run.
+          find "$HOME/.cache/ci" "$HOME/.t" -mindepth 1 -maxdepth 1 -type d \
+            -name 'r[0-9]*' -mmin +190 -exec rm -rf -- {} + || :
+
           # Take the first free warm slot of this lane and hold it until the job
           # ends: the lock lives on fd 9 of this shell.
           lane_root="$HOME/.cache/ci/warm/$LANE"
@@ -103,16 +110,6 @@ jobs:
           target="$lane_root/$slot/target"
           mkdir -p "$src" "$target"
           echo "warm slot: $LANE/$slot on $(hostname)"
-
-          # A full disk fails every job on the host, so a warm target that grew
-          # past its budget, or a disk running low, starts this slot over cold.
-          target_gib="$(du -s --block-size=1G -- "$target" | cut -f1)"
-          free_gib="$(df --output=avail --block-size=1G -- "$HOME" | tail -1 | tr -d ' ')"
-          if ((target_gib > 90 || free_gib < 80)); then
-            echo "starting $LANE/$slot cold: target ${target_gib} GiB, ${free_gib} GiB free"
-            rm -rf -- "$target"
-            mkdir -p "$target"
-          fi
 
           # Check out the exact pushed commit in the lasting checkout. Safe after
           # an earlier run was killed halfway: init is a no-op on an existing
@@ -142,6 +139,30 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SHA"
           git log -1 --format='checked out %H %s'
 
+          # When a warm target starts over cold (guards from S1b, #793):
+          # - the toolchain inputs changed: Cargo notices a new rustc, but not
+          #   every new Nix store path a build script baked in (C compiler,
+          #   linker), so a changed pin wipes;
+          # - a week passed since the last wipe (`cleaned-at`): old dependency
+          #   versions and other branches' output pile up;
+          # - the target passed 90 GiB, or the disk has under 80 GiB free: a
+          #   full disk fails every job on the host.
+          slot_dir="$lane_root/$slot"
+          inputs="$(cat flake.nix flake.lock rust-toolchain.toml | sha256sum)"
+          target_gib="$(du -s --block-size=1G -- "$target" | cut -f1)"
+          free_gib="$(df --output=avail --block-size=1G -- "$HOME" | tail -1 | tr -d ' ')"
+          reason=""
+          [[ "$(cat "$slot_dir/toolchain" 2>/dev/null)" == "$inputs" ]] || reason="toolchain inputs changed"
+          [[ -e "$slot_dir/cleaned-at" && -z "$(find "$slot_dir/cleaned-at" -mtime +6)" ]] || reason="weekly clean"
+          ((target_gib <= 90 && free_gib >= 80)) || reason="target ${target_gib} GiB, ${free_gib} GiB free"
+          if [[ -n "$reason" ]]; then
+            echo "starting $LANE/$slot cold: $reason"
+            rm -rf -- "$target"
+            mkdir -p "$target"
+            printf '%s\n' "$inputs" > "$slot_dir/toolchain"
+            touch "$slot_dir/cleaned-at"
+          fi
+
           # A short, private TMPDIR. Unix socket paths are limited to about
           # 107 bytes, and several tests put sockets under TMPDIR, so it must
           # stay near the top of the home directory. /tmp is not usable: the
@@ -170,9 +191,16 @@ jobs:
           echo "lane log on $(hostname): $log"
           code=0
           started=$SECONDS
-          nix develop -c env TMPDIR="$tmp" CARGO_TARGET_DIR="$target" \
+          # The dev shell is kept as a profile in the slot (from S1b, #793): Nix
+          # registers it as a GC root in the same call, so the hosts' automatic
+          # garbage collection cannot delete the toolchain between gates. Only
+          # the newest version is kept, so old shells can still be collected.
+          mkdir -p "$slot_dir/devshell"
+          nix develop --profile "$slot_dir/devshell/profile" -c \
+            env TMPDIR="$tmp" CARGO_TARGET_DIR="$target" \
             CARGO_INCREMENTAL="$incremental" scripts/verify lane "$LANE" 2>&1 |
             tee "$log" || code=$?
+          nix profile wipe-history --profile "$slot_dir/devshell/profile" >/dev/null 2>&1 || :
           echo "VERIFY_LANE=$LANE VERIFY_EXIT=$code VERIFY_SECONDS=$((SECONDS - started))"
           exit "$code"
 
