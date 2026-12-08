@@ -873,9 +873,9 @@ pub(crate) async fn post_json(
 }
 
 /// Reads a server's public health answer over the same TLS and HTTP path, with the
-/// platform CA store. The Mac app checks an address this way before it asks for
-/// administrator approval, so a mistyped server costs nothing (#580).
-#[cfg(all(target_os = "macos", machine_up))]
+/// platform CA store. `infraternal up` and the Mac app check an address this way before
+/// they ask for administrator approval, so a mistyped server costs nothing (#580, #802).
+#[cfg(machine_up)]
 pub(crate) async fn get_health(
     url: &url::Url,
     max_response_bytes: usize,

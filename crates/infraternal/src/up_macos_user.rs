@@ -35,7 +35,7 @@ pub(crate) mod app;
 
 use super::{
     Cancellation, Failure, JoinMode, MACOS_USER_REFRESH_MESSAGE, SUDO_CANDIDATES,
-    approval_display_is_terminal, join_approval_link, joined_message, local_hostname,
+    approval_display_is_terminal, check_server, join_approval_link, joined_message, local_hostname,
     machine_key_short, machine_start_body, map_remote_failure, needs_terminal, print_approval,
     server_url, start_approval, trusted_tool, wait_for_approval,
 };
@@ -368,6 +368,9 @@ pub(crate) async fn run(
     if let Some(refusal) = joined_elsewhere(&paths, &origin) {
         return Ok(emit(refusal, json_output, Exit::NotAllowed));
     }
+    // Contact the server before the administrator prompt, the helper install or a refresh,
+    // so a wrong or unreachable address fails here with nothing installed (#802).
+    check_server(&server).await?;
     if env::var_os("INFRATERNAL_INSTALLER_JOIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
         if installer_already_joined(&paths, uid, &origin, &executable)? {
             println!("This Mac already uses this release with {origin}.");

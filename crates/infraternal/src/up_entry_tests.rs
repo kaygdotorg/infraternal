@@ -1,7 +1,7 @@
 //! Drives `up` and its root helper over a private machine (#713, #714): each refusal must
 //! happen at the entry point, before the server is contacted.
 
-use super::{Failure, INSTALL_CHECK_REQUEST, Machine, TEST_MACHINE};
+use super::{Failure, INSTALL_CHECK_REQUEST, Machine, TEST_MACHINE, TEST_SERVER_CHECK};
 use std::{
     fs, io,
     net::TcpListener,
@@ -53,6 +53,7 @@ impl Substitute {
 impl Drop for Substitute {
     fn drop(&mut self) {
         TEST_MACHINE.set(None);
+        TEST_SERVER_CHECK.set(None);
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -119,10 +120,12 @@ fn the_root_helper_names_a_missing_nft_before_it_enrolls() {
 }
 
 /// #714: with an install on record, `up` lets the root helper refuse before anything asks
-/// for an approval.
+/// for an approval. The server's health check (#802) stands in as healthy here; the
+/// listener proves no approval was requested.
 #[test]
 fn up_lets_root_refuse_a_recorded_install_before_it_contacts_the_server() {
     let machine = Substitute::new(false);
+    TEST_SERVER_CHECK.set(Some(Ok(())));
     // The records come with their own `nft`-less tree, so give this machine one.
     #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
     crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
@@ -131,6 +134,30 @@ fn up_lets_root_refuse_a_recorded_install_before_it_contacts_the_server() {
     let runs = machine.sudo_runs();
     assert!(runs.contains("__up-system"), "{runs}");
     assert_eq!(runs.lines().count(), 1, "{runs}");
+}
+
+/// #802: with an install on record but no server answering, `up` stops at the server check
+/// and never asks for administrator access.
+#[test]
+fn up_asks_for_no_administrator_access_when_the_server_does_not_answer() {
+    let machine = Substitute::new(false);
+    #[cfg(any(feature = "plugin-mesh", feature = "plugin-server"))]
+    crate::test_executable::write(&machine.0.join("tools/nft"), "#!/bin/sh\n", 0o700);
+    super::install::cut_off_before_commit(&machine.0);
+    // A port that was just freed refuses the connection at once.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let result = super::termination::scope(|cancelled| async move {
+        super::run(&format!("https://127.0.0.1:{port}"), &[], false, &cancelled)
+            .await
+            .map(|_| ())
+    })
+    .unwrap();
+    assert_eq!(result, Err(Failure::Unreachable));
+    assert_eq!(machine.sudo_runs(), "");
 }
 
 /// #714: the root helper answers the check request from the machine alone.
