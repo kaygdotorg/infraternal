@@ -84,8 +84,10 @@ WARM_GATE_GUESS = 30 * 60
 DRY_DEV = "refs/merge-train/dry-dev"
 # Who the train's merge commits and green tags are from (the repository's one identity).
 IDENTITY = ["-c", "user.name=kayg", "-c", "user.email=mail@kayg.org"]
-# The commit status the branch gate leaves: "<workflow name> / <job name> (<event>)".
-GATE_CONTEXT = re.compile(os.environ.get("MERGE_TRAIN_GATE_CONTEXT", r"Gate / verify-fast \("))
+# The commit status the branch gate leaves: "<workflow name> / <job name> (<event>)", compared
+# exactly, so a similarly named job or a run for another event never counts as the gate.
+# `MERGE_TRAIN_GATE_CONTEXT` replaces it when the gate workflow or job is renamed.
+GATE_CONTEXT = os.environ.get("MERGE_TRAIN_GATE_CONTEXT", "Gate / verify-fast (push)")
 
 
 class TrainError(Exception):
@@ -228,9 +230,22 @@ class Forge:
         Several runs can leave a status on one commit (this train's own run does too, because the
         ready tag points at the branch commit), so only the gate's context is read. The newest
         status per context wins, as the forge reports it.
+
+        When the forge cannot be asked (network, a 5xx, an answer that is not JSON), the branch
+        counts as pending: it keeps its mark and waits for a later train, and one unreachable
+        API call never stops the train or drops a branch.
         """
-        statuses = self.call("GET", f"/commits/{sha}/status").get("statuses") or []
-        states = [s.get("status") or s.get("state") for s in statuses if GATE_CONTEXT.search(s.get("context", ""))]
+        try:
+            answer = self.call("GET", f"/commits/{sha}/status")
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            log("gate_state_unknown", sha=sha, error=str(error)[:300])
+            return "pending"
+        # An empty answer (None) or an unexpected shape reads as "no statuses yet".
+        statuses = answer.get("statuses") if isinstance(answer, dict) else None
+        if not isinstance(statuses, list):
+            statuses = []
+        states = [s.get("status") or s.get("state") for s in statuses
+                  if isinstance(s, dict) and s.get("context") == GATE_CONTEXT]
         if not states:
             return "missing"
         if any(state in ("failure", "error") for state in states):

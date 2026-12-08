@@ -42,10 +42,13 @@ push queues behind the running one.
 
 1. **Collect.** Read every `ready/*` tag, oldest first. For each one, ask
    Forgejo for the branch gate's status on that exact commit (context
-   `Gate / verify-fast (push)`):
+   `Gate / verify-fast (push)`, matched exactly; `MERGE_TRAIN_GATE_CONTEXT`
+   in the workflow's environment replaces it if the gate is renamed):
    - green: the branch can go into a batch;
    - red: dropped, and its issue is told;
-   - running or missing: left for a later train (see "Known limits").
+   - running or missing: left for a later train (see "Known limits"). So is
+     a branch whose status the train could not read (network, a 5xx): it
+     logs `gate_state_unknown` and waits.
    A mark whose commit is already in `dev` is removed.
 2. **Batch.** Take the first 4. Merge them onto `dev` in order, each with
    `--no-ff` and its message, the same merge commits a person would make. A

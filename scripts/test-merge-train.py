@@ -19,6 +19,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 
 SCRIPT = Path(__file__).resolve().parent / "merge-train"
 _loader = importlib.machinery.SourceFileLoader("merge_train", str(SCRIPT))
@@ -486,6 +487,27 @@ class ForgeStatusTests(unittest.TestCase):
         self.assertEqual(self.state([gate, train]), "success")
         self.assertEqual(self.state([train]), "missing")
         self.assertEqual(self.state([]), "missing")
+
+    def test_context_is_exact(self):
+        """Only `Gate / verify-fast (push)` counts: not another event, not a longer job name."""
+        other_event = {"context": "Gate / verify-fast (pull_request)", "status": "failure"}
+        longer = {"context": "Gate / verify-fast-nightly (push)", "status": "failure"}
+        gate = {"context": "Gate / verify-fast (push)", "status": "success"}
+        self.assertEqual(self.state([other_event, longer, gate]), "success")
+        self.assertEqual(self.state([other_event, longer]), "missing")
+
+    def test_unreachable_forge_or_empty_answer_is_pending_or_missing(self):
+        """An API error keeps the branch waiting; an empty or odd answer means no status yet."""
+        forge = mt.Forge("https://forge.invalid", "o/r", "unused")
+        for error in (urllib.error.URLError("down"), urllib.error.HTTPError("u", 502, "bad", {}, None),
+                      TimeoutError("slow"), ValueError("not json")):
+            def fail(method, path, body=None, error=error):
+                raise error
+            forge.call = fail
+            self.assertEqual(forge.gate_state("0" * 40), "pending", error)
+        for answer in (None, [], {"statuses": None}, {"statuses": "x"}):
+            forge.call = lambda method, path, body=None, answer=answer: answer
+            self.assertEqual(forge.gate_state("0" * 40), "missing", answer)
 
     def test_running_and_failed(self):
         """A running gate is pending; a failed or errored one is failure."""
