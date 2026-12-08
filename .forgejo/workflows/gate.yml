@@ -5,7 +5,7 @@
 # gate by hand. Nothing else: no caches, no tiers, no merge train yet.
 #
 # Where it runs: `runs-on: x86_64` matches the one runner on build-compute01.
-# That runner has a `host` label (see nix/hosts/build/home.nix), so the steps
+# That runner has a `host` label (see nix/hosts/roles/build-host/home.nix), so the steps
 # run as the `infraternal` user directly on the machine, with no container and
 # no Node.js. That is why checkout is plain git and not a `uses:` action.
 #

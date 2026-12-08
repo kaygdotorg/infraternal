@@ -13,7 +13,7 @@
 #          that apply it. Nothing here is applied automatically.
 #
 # Check that a role evaluates and builds (no activation, safe anywhere):
-#   nix build ./nix/hosts#systemConfigs.build.config.build.toplevel --no-link
+#   nix build ./nix/hosts#systemConfigs.build --no-link
 #   nix build ./nix/hosts#homeConfigurations.infraternal-build.activationPackage --no-link
 {
   description = "infraternal build host roles (system-manager and home-manager)";
@@ -50,14 +50,14 @@
       # does not run home-manager: the two layers are applied separately so a
       # failure in one is easy to place, and the home profile needs no root.
       systemConfigs.build = system-manager.lib.makeSystemConfig {
-        modules = [ ./build/system.nix ];
+        modules = [ ./roles/build-host/system.nix ];
       };
 
       # The `infraternal` user's own files, applied as that user with
       # `home-manager switch` (after the system layer has created the user).
       homeConfigurations.infraternal-build = home-manager.lib.homeManagerConfiguration {
         inherit pkgs;
-        modules = [ ./build/home.nix ];
+        modules = [ ./roles/build-host/home.nix ];
       };
     };
 }

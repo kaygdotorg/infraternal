@@ -9,7 +9,7 @@ train, no second host and no second runner yet.
 | Piece | Where | Defined in |
 | --- | --- | --- |
 | Workflow `Gate` | every push to any branch of `kayg/infraternal` | `.forgejo/workflows/gate.yml` |
-| Runner `forgejo-runner` (label `x86_64`, host executor, 2 jobs at once) | build-compute01, as user `infraternal` (uid/gid 1500), in `infraternal-ci.slice` | `nix/hosts/build/system.nix`, `nix/hosts/build/home.nix` |
+| Runner `forgejo-runner` (label `x86_64`, host executor, 2 jobs at once) | build-compute01, as user `infraternal` (uid/gid 1500), in `infraternal-ci.slice` | `nix/hosts/roles/build-host/system.nix`, `nix/hosts/roles/build-host/home.nix` |
 | Job steps | directly on the host as `infraternal`, no container | the runner's `host` label |
 | Toolchain | the repository's own `nix develop` shell | root `flake.nix` |
 | `nft`, `iptables-nft`, browser libraries | Debian packages at the distro paths | the `apt-get` line below |
@@ -153,7 +153,7 @@ with the label `x86_64`. Then push any branch; the `Gate` workflow starts.
 
 ## Operating notes
 
-- Raise or lower parallel jobs: edit `capacity` in `nix/hosts/build/home.nix`,
+- Raise or lower parallel jobs: edit `capacity` in `nix/hosts/roles/build-host/home.nix`,
   redo step 3, then `systemctl reload forgejo-runner`.
 - Stop cleanly: `systemctl stop forgejo-runner` waits up to 10 minutes for a
   running job (`shutdown_timeout`), then cancels it.
