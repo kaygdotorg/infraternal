@@ -27,6 +27,10 @@ It writes, into the (new) output folder:
 - `server-tests`: the server crate's test executable with `remote,staging-trust`,
   which holds the proof (`deploy_staging::update_staging`).
 
+With `PROOF=handover` it builds the composite key handover proof's three instead (#823):
+`handover` (the running build), `ed25519_only` (its list signed only with a throwaway
+OpenSSH Ed25519 key, as older servers expect) and `composite`; `mode` is "handover".
+
 With `PROOF=adopt` it builds the S6 proof's four instead (#211 S6): `opt` (started
 from a fixed /opt path by an operator-written unit), `adopted` (the release
 `infraternal server update adopt` moves it onto), `newer` (applied with `server update
@@ -61,6 +65,8 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 ROLES = ("old", "unhealthy", "timeout", "migration", "exec", "kill", "reboot", "good", "unlisted", "later", "newest", "cli")
 #: The S6 proof's builds, oldest first (`PROOF=adopt`); see update_adopt_tests.rs.
 ADOPT_ROLES = ("opt", "adopted", "newer", "faulty")
+#: The handover proof's builds, oldest first (`PROOF=handover`); see update_handover_tests.rs.
+HANDOVER_ROLES = ("handover", "ed25519_only", "composite")
 #: The release payload that holds a release's web build (#211 S6).
 WEB = "infraternal-web.tar"
 #: The static target the proof VM runs.
@@ -135,10 +141,11 @@ def web_archive(path, version):
             archive.addfile(info, io.BytesIO(data))
 
 
-def bundle(destination, binary, host, keys, version, names):
+def bundle(destination, binary, host, keys, version, names, composite=True):
     """Write one signed release folder stamped `version` with the bundle file set `names`
     (see `release_file_set`): `binary` is the server image, `host` the x86_64 add-host
-    payload. `keys` is (release_key tool, composite secret file, OpenSSH key file)."""
+    payload. `keys` is (release_key tool, composite secret file, OpenSSH key file);
+    `composite=False` leaves out SHA256SUMS.csig, as a release signed only with Ed25519."""
     tool, secret, openssh = keys
     destination.mkdir(mode=0o700)
     for name in names:
@@ -164,8 +171,9 @@ def bundle(destination, binary, host, keys, version, names):
     (destination / "SHA256SUMS").write_text("".join(
         hashlib.sha256((destination / name).read_bytes()).hexdigest() + "  " + name + "\n"
         for name in names))
-    command([str(tool), "sign", str(secret), str(destination / "SHA256SUMS"),
-             str(destination / "SHA256SUMS.csig")])
+    if composite:
+        command([str(tool), "sign", str(secret), str(destination / "SHA256SUMS"),
+                 str(destination / "SHA256SUMS.csig")])
     command(["ssh-keygen", "-Y", "sign", "-f", str(openssh), "-n", "infraternal-release",
              str(destination / "SHA256SUMS")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -179,8 +187,8 @@ def main():
     output.mkdir(mode=0o700)
     releases = output / "releases"
     releases.mkdir(mode=0o700)
-    adopt = os.environ.get("PROOF") == "adopt"
-    roles = ADOPT_ROLES if adopt else ROLES
+    proof = os.environ.get("PROOF", "s4")
+    roles = {"adopt": ADOPT_ROLES, "handover": HANDOVER_ROLES, "s4": ROLES}[proof]
     target = Path(os.environ.get("CARGO_TARGET_DIR", REPOSITORY / "target"))
     names = release_file_set()
     env = dict(os.environ, INFRATERNAL_RELEASE_BUILD="1", CARGO_PROFILE_TEST_DEBUG="0")
@@ -229,7 +237,8 @@ def main():
                 raise ValueError(f"{role}: the staging image lost its compiled authority")
             if version.encode() not in stamped:
                 raise ValueError(f"{role}: the image is not stamped {version}")
-            bundle(releases / version, image, host, keys, version, names)
+            bundle(releases / version, image, host, keys, version, names,
+                   composite=role != "ed25519_only")
             print(f"BUILD role={role} version={version} bytes={len(stamped)} "
                   f"sha256={hashlib.sha256(stamped).hexdigest()} seconds={time.monotonic() - started:.0f}",
                   flush=True)
@@ -248,8 +257,8 @@ def main():
         key.unlink()
         openssh.unlink()
     (output / "versions").write_text(" ".join(versions) + "\n")
-    if adopt:
-        (output / "mode").write_text("adopt\n")
+    if proof != "s4":
+        (output / "mode").write_text(proof + "\n")
     print(f"BUILD harness={output / 'server-tests'} versions={' '.join(versions)}", flush=True)
     return 0
 
