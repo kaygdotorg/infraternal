@@ -428,18 +428,6 @@ pub(crate) fn load_api_credential(
     read_api_credential_from(&directory, server)
 }
 
-/// Whether status should prefer the one configured server key to local node status.
-pub(crate) fn has_stored_api_credentials() -> bool {
-    match load_api_credential(None) {
-        Ok(_) | Err(ApiCredentialError::Ambiguous) => true,
-        Err(
-            ApiCredentialError::Missing
-            | ApiCredentialError::InvalidServer
-            | ApiCredentialError::UnsafeStorage,
-        ) => false,
-    }
-}
-
 fn read_api_credential_from(
     directory: &Path,
     server: Option<&str>,

@@ -1247,10 +1247,14 @@ mod ca_status_tests {
     }
 }
 
+/// `infraternal status`: what runs on this machine, or the signed-in server's status with `--server`.
+///
+/// A stored device key alone does not switch the command to the server. Before #802 signing in
+/// once (on a Mac, the usual first step) made `status` print "The server status was read. Role
+/// server", so the Mac's own agent and mesh were only visible through bare `infraternal`.
 fn run_status(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool) -> ExitCode {
     #[cfg(feature = "remote")]
-    if (matches.get_one::<String>("server_override").is_some()
-        || sign_in::has_stored_api_credentials())
+    if matches.get_one::<String>("server_override").is_some()
         && let Some(action) = registry
             .find(&["status"])
             .map(|registered| registered.action)

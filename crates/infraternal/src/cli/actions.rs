@@ -324,7 +324,7 @@ fn status_action() -> ActionDefinition {
     let mut action = ActionDefinition::new(
         ["status"],
         "Show what infraternal runs on this machine.",
-        "Use this to see which infraternal services run here and whether any is down. It exits 5 when an installed service is not running.",
+        "Use this to see which infraternal services run here and whether any is down. It exits 5 when an installed service is not running. Add --server to read a signed-in server's status instead.",
         [
             "Read the service files and data folders on this machine.",
             "Read the components table: each line says whether that part is running.",

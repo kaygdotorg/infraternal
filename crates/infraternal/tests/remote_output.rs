@@ -65,3 +65,58 @@ fn node_build_refuses_server_creation() {
         .expect("run the node server-init command");
     assert!(!creation.status.success());
 }
+
+/// A stored device key does not turn `status` into the server's status (#802): without
+/// `--server` it still reads this machine, offline, so a signed-in Mac sees its own agent.
+#[test]
+fn status_stays_local_after_sign_in() {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let root = std::env::current_dir()
+        .expect("test directory")
+        .join(format!("status-signed-in-{}", std::process::id()));
+    let config = root.join("config/infraternal");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&config)
+        .expect("private config folder");
+    std::fs::set_permissions(
+        root.join("config"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("private config root");
+    let credentials = serde_json::json!({
+        "version": 1,
+        "credentials": [{
+            "server": "https://unreachable.invalid",
+            "device": "fixture",
+            "scopes": ["status:read"],
+            "api_key": "fixture-key-not-a-secret",
+        }],
+    });
+    std::io::Write::write_all(
+        &mut std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(config.join("credentials.json"))
+            .expect("credential file"),
+        credentials.to_string().as_bytes(),
+    )
+    .expect("write credential file");
+    let output = Command::new(env!("CARGO_BIN_EXE_infraternal"))
+        .args(["status", "--json"])
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the real CLI");
+    std::fs::remove_dir_all(&root).ok();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
+    assert_eq!(value["command"], "status");
+    assert!(
+        value["data"]["components"].is_array(),
+        "status read this machine: {value}"
+    );
+    assert_ne!(value["message"], "The server status was read.");
+    assert_ne!(value["error"]["code"], "unreachable");
+}
