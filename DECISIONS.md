@@ -34,6 +34,8 @@ access (#341 B19).
    `infraternal agent`. Rust, static musl builds, distribution independent.
 8. **The server is trusted.** It holds identity, roles, audit, state and the
    API. There is no end-to-end encryption between the browser and the agent.
+   - *Superseded on 2026-12-08 by the owner (#801):* see D491. The server
+     is untrusted for content and for authority.
 9. **The server never touches a host directly.** All host work happens in an
    agent. The server has an embedded agent: a subprocess of the same binary
    (`infraternal agent --fd 3`) that speaks the same protocol as a remote agent.
@@ -5821,6 +5823,7 @@ access (#341 B19).
        was the original idea so that the server does not see the actual
        traffic.
      - **Trust model.** The server stays trusted (D8).
+       *Superseded on 2026-12-08 by the owner (#801):* see D491.
      - **Order.** Less traffic through the server first, then HA.
      - **HA.** Active/active coordinators with an odd number (3) later; the
        first slice is one active and one standby that the owner promotes. The
@@ -7030,3 +7033,45 @@ access (#341 B19).
        deploys, so the test server runs the exact binary that ships.
      - **Rejected:** thin LTO for test deploys; changing production's
        optimisation level.
+491. **The server is untrusted for content and authority (owner, 2026-12-08,
+     #801, Q1–Q8; supersedes D8 and the D416 trust line; builds on D427,
+     D432, D437, D449):** the server is trusted to stay up and to hold the
+     metadata listed in `docs/design/untrusted-server.md` §3. It cannot read
+     traffic or stored data, and it cannot grant access. The owner's answers,
+     2026-12-08, quoted from the form:
+     - **Q1, trust model:** "Untrusted: content + authority". Meaning: D8
+       and the D416 trust line no longer hold; no path may show the server
+       content, and the server alone can admit no one.
+     - **Q2, web app integrity:** "Extension verifies, no plain-tab note",
+       and "every server serving its own is maybe a better model for ease
+       of use with pass keys". Meaning: each server serves its own copy of
+       the signed web app; the extension hashes it against the signed
+       release manifest and a public release log and shows verified or a
+       stop; a plain tab shows no note.
+     - **Q3, permit authority:** "Your device signs each open". Meaning: a
+       terminal open carries the person's enrolled device-key signature
+       (D437), which the node checks against the roster; the permit
+       publisher alone cannot admit anyone.
+     - **Q4, rules:** "Admin device signs, silently". Meaning: rule, tag,
+       role, publish and proxy changes are signed by the editing admin's
+       device key with no extra tap; nodes refuse unsigned rules.
+     - **Q5, screen sharing transport:** "Measure tunnel vs WebRTC".
+       Meaning: a job measures frames inside the WireGuard tunnel against
+       WebRTC on the Mac VM before anything is chosen.
+     - **Q6, fallback after the server path:** "i thought i was pretty
+       clear about no backwards compat". Meaning: no exemption and no
+       opt-in "server can see" mode; hosts without the node service (the
+       server's own host, rootless hosts, macOS hosts) end the tunnel
+       themselves before the server path is turned off.
+     - **Q7, metadata:** "Minimise now too". Meaning: the metadata list is
+       documented, and coarser session times, relay padding and encrypted
+       machine names start now, each measured against latency.
+     - **Q8, iOS direct lane:** "Measure AWS-LC vs mesh-only". Meaning: a
+       job measures AWS-LC built for iOS against iOS reaching hosts only
+       through GotaTun before anything is chosen.
+     - **Review rule:** every new surface is born end to end and passes the
+       blindness canary (U2) before it merges.
+     - **Rejected:** untrusted for content only, with the server keeping
+       authority (a forged permit reads the shell over the "end-to-end"
+       path); keeping D8 with D427 as a goal; a separate web origin for the
+       app; a plain-tab notice; any exemption or opt-in server-visible mode.
