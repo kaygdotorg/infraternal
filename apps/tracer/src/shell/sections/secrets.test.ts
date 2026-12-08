@@ -46,14 +46,24 @@ test("the sidebar lists one row per vault, and none while the source is not read
   expect(secretsNavigation({ ...source, status: () => "unavailable" })).toEqual([]);
 });
 
-test("a save changes the field values, says when, and tells listeners", async () => {
+test("a save keeps the fields as given (order, names, types, deletions), says when, and tells listeners", async () => {
   const { source } = setup();
   let heard = 0;
   source.onChange(() => { heard++; });
-  await source.save!("personal", "mail", ["new-name", "new-secret", "new.example.com"]);
-  const item = vaultById(source, "personal")!.items.find((entry) => entry.id === "mail")!;
-  expect(item.fields.map((field) => field.value)).toEqual(["new-name", "new-secret", "new.example.com"]);
-  expect(item.fields[1]!.secret).toBe(true);
+  const before = itemByRef(source, "personal/wifi")!.item.fields;
+  // Reordered, one renamed and changed, one added: the source stores exactly this list.
+  const next = [{ ...before[1]!, value: "new-secret" }, { ...before[0]!, key: "SSID" }, { id: "added", key: "Router", type: "url" as const, value: "router.example.com" }];
+  await source.save!("personal", "wifi", next);
+  const item = itemByRef(source, "personal/wifi")!.item;
+  expect(item.fields.map((field) => [field.key, field.type, field.value])).toEqual([
+    ["Passphrase", "hidden", "new-secret"], ["SSID", "text", "example-home"], ["Router", "url", "router.example.com"],
+  ]);
   expect(item.changed).toBe("Today");
   expect(heard).toBe(1);
+});
+
+test("the preview carries one field of every type, so each row and view can be tried", () => {
+  const { source } = setup();
+  const mail = itemByRef(source, "personal/mail")!.item;
+  expect(new Set(mail.fields.map((field) => field.type))).toEqual(new Set(["text", "hidden", "url", "email", "phone", "otp", "date", "note", "file"]));
 });

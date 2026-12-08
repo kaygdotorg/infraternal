@@ -6,14 +6,14 @@
  * whether this account has vaults at all (`unavailable` hides the section), lists them, and saves an edit. A real source
  * belongs to the Secrets plugin's client, which does not exist yet: today only the preview build has one
  * (`secrets-preview.ts`), so a production build shows no Secrets section and no fake data (owner rule, #691).
+ *
+ * A field is one of the nine types of D455 (`packages/ui/src/item-field-types.ts`): any item can carry any of them, in the
+ * order the person chose.
  */
+import type { ItemField } from "../../../../../packages/ui/src/item-field-types";
 
-/** One field of an item. A `secret` field is masked until the person reveals it. */
-export interface VaultField {
-  readonly key: string;
-  readonly value: string;
-  readonly secret?: boolean;
-}
+/** One field of an item: its id, name, type and value. A `hidden` field is masked until the person reveals it. */
+export type VaultField = ItemField;
 
 /** One stored item: a sign-in with fields, or a note. `changed` is the words for when it last changed. */
 export interface VaultItem {
@@ -43,12 +43,12 @@ export interface VaultSource {
   onChange(listener: () => void): () => void;
   /** Tries again after an `error`. */
   retry(): void;
-  /** Stores new values for an item's fields, in field order. Absent when the account can only read. */
-  save?(vaultId: string, itemId: string, values: readonly string[]): Promise<void>;
+  /**
+   * Stores an item's fields as they are now: their order, names, types and values, added ones included and deleted ones gone.
+   * Absent when the account can only read. A rejected promise means nothing changed.
+   */
+  save?(vaultId: string, itemId: string, fields: readonly VaultField[]): Promise<void>;
 }
-
-/** The mask drawn in place of a hidden secret: a fixed few dots, so its length tells nothing. */
-export const SECRET_MASK = "••••••••";
 
 /** Finds a vault by its id. */
 export const vaultById = (source: VaultSource, id: string): Vault | undefined => source.vaults().find((vault) => vault.id === id);

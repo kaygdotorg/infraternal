@@ -5,15 +5,22 @@
  * Three pages, all on shared parts (the grouped list, the key/value list, the window's capsule actions):
  * - Vaults: one row per vault; a row opens that vault's items beside it.
  * - Items: the items of one vault; a row opens the item beside it. A row's menu copies its first two fields.
- * - Item: its fields, read first. Reveal shows masked values; Edit turns them into a form with Save and Cancel.
+ * - Item: its fields, read first, in the shared field list (`packages/ui/src/item-fields.ts`, D455/D471): each field has a menu
+ *   with Copy, Reveal, Show large, Show as QR, Edit and Delete; Reveal in the window shows every masked value; Edit turns the
+ *   fields into inputs with Save and Cancel in the window's actions, on the page on a phone, and on Return and Escape.
  *
  * It reads a {@link VaultSource} only. A source that says `unavailable` hides the section, so a server without
  * vaults shows nothing and no placeholder data (see secrets-source.ts). Nothing here runs on a timer: the pages redraw
- * when the source tells them it changed.
+ * when the source tells them it changed (a one-time-code row has its own 30-second clock, only while it is drawn).
+ *
+ * Secrets on screen: no value of a hidden field is in a list row, and a new item opens with every field masked. A "Show
+ * large" or "Show as QR" view closes with the item's window, and the QR one covers itself when the app loses focus.
  */
 import { createGroupedList, type ListItem } from "../../../../../packages/ui/src/grouped-list";
 import { writeClipboard } from "../../../../../packages/ui/src/copy-feedback";
 import { ICONS } from "../../../../../packages/ui/src/icons";
+import { isSecretType, type ItemField } from "../../../../../packages/ui/src/item-field-types";
+import { createItemFields } from "../../../../../packages/ui/src/item-fields";
 import { createKeyValueList, type KeyValueRow } from "../../../../../packages/ui/src/kv-list";
 import type { RowAction } from "../../../../../packages/ui/src/row-menu";
 import type { ToastController } from "../../../../../packages/ui/src/toast";
@@ -24,7 +31,7 @@ import type { NavigationTarget } from "../index";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
 import { suffixRoute } from "../route";
 import { sectionHeading } from "./section-heading";
-import { itemByRef, SECRET_MASK, vaultById, type Vault, type VaultItem, type VaultSource } from "./secrets-source";
+import { itemByRef, vaultById, type Vault, type VaultItem, type VaultSource } from "./secrets-source";
 
 /** Registers the section's three pages and their deep links: `#/secrets`, `#/secrets/vault/<id>`, `#/secrets/vault/<id>/<item>`. */
 export function registerSecrets(registry: WindowRegistry, source: VaultSource, toast: ToastController): void {
@@ -58,12 +65,21 @@ function copyValue(toast: ToastController, label: string, value: string): void {
   void writeClipboard(value, { legacy: true }).then((ok) => toast.show(ok ? { message: `${label} copied.`, tone: "ok" } : { message: `Couldn’t copy the ${label.toLowerCase()}.`, tone: "error" }));
 }
 
-/** The words under an item's name in a list: its first field for a sign-in, else that it is a note. */
-const itemDetail = (item: VaultItem): string => item.kind === "login" ? item.fields[0]?.value ?? "" : "Note";
+/** A field whose value may stand in a list, unasked: not secret (hidden, a code's setup key) and not a file. */
+const plainField = (field: ItemField): boolean => !isSecretType(field.type) && field.type !== "file";
 
-/** The first two fields as copy actions, in the row menu of an item. */
+/**
+ * The words under an item's name in a list: its first plain field for a sign-in, else that it is a note. Fields can be put in
+ * any order, so the first field may be a hidden one; its value never stands in the list.
+ */
+const itemDetail = (item: VaultItem): string => item.kind === "login" ? item.fields.find(plainField)?.value ?? "" : "Note";
+
+/**
+ * The first two copyable fields as copy actions, in the row menu of an item. A code's setup key and a file are not copied from
+ * a list: the code itself is copied from the item, where it is on screen.
+ */
 function copyActions(item: VaultItem, toast: ToastController): RowAction[] {
-  return item.fields.slice(0, 2).map((field, index) => ({
+  return item.fields.filter((field) => field.type !== "otp" && field.type !== "file").slice(0, 2).map((field, index) => ({
     id: `copy-${index}`, label: `Copy ${field.key.toLowerCase()}`, icon: ICONS.copy, run: () => copyValue(toast, field.key, field.value),
   }));
 }
@@ -113,73 +129,81 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
   return { focus: list.focus, dispose: () => { off(); list.dispose(); } };
 }
 
-/** One item: its fields as facts, with Reveal and Edit in the window's actions. */
+/** One item: its fields in the shared field list, its record as facts, with Reveal, Add field and Edit in the window's actions. */
 function mountItem(context: ViewContext, source: VaultSource, toast: ToastController): MountedView {
   const { body, target, signal } = context;
   const heading = sectionHeading(context, "Secret");
   const status = el("p");
   status.setAttribute("role", "status");
-  const facts = createKeyValueList("Secret details");
-  body.append(status, facts.root);
-  let revealed = false;
-  /** The inputs of the edit form, one per field; undefined when not editing. */
-  let inputs: HTMLInputElement[] | undefined;
   let saving = false;
-
-  const stopEditing = (): void => {
-    inputs = undefined;
-    body.querySelector(".sh-edit")?.remove();
-    render();
-  };
-  const finishSave = async (): Promise<void> => {
+  /** Stores an item's new field list; says so, or that nothing changed. Resolves true when it was kept. */
+  const store = async (next: readonly ItemField[]): Promise<boolean> => {
     const found = itemByRef(source, target.ref);
-    if (!inputs || !found || !source.save || saving) return;
-    const values = inputs.map((input) => input.value);
+    if (!found || !source.save || saving) return false;
     saving = true;
     try {
-      await source.save(found.vault.id, found.item.id, values);
+      await source.save(found.vault.id, found.item.id, next);
       toast.show({ message: "Saved. The old version is in the history.", tone: "ok" });
-      stopEditing();
+      return true;
     } catch {
       toast.show({ message: "Couldn’t save. Nothing changed.", tone: "error" });
-    } finally { saving = false; render(); }
+      return false;
+    } finally { saving = false; }
   };
-  const startEditing = (): void => {
-    const found = itemByRef(source, target.ref);
-    if (!found || inputs) return;
-    const form = el("form", "sh-edit ui-row-card");
-    form.setAttribute("aria-label", `Edit ${found.item.name}`);
-    inputs = found.item.fields.map((field) => {
-      const row = el("label", "sh-edit-row ui-list-tint");
-      const input = el("input", "sh-edit-input");
-      input.value = field.value;
-      input.type = field.secret && !revealed ? "password" : "text";
-      input.autocomplete = "off";
-      input.spellcheck = false;
-      row.append(el("span", "sh-edit-key", field.key), input);
-      form.append(row);
-      return input;
-    });
-    form.addEventListener("submit", (event) => { event.preventDefault(); void finishSave(); }, { signal });
-    form.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); stopEditing(); }
-    }, { signal });
-    facts.root.hidden = true;
-    body.prepend(form);
-    render();
-    inputs[0]?.focus({ preventScroll: true });
-  };
+  const fields = createItemFields({
+    stage: context.stage,
+    // A field deleted from its menu is a save of its own; when it fails the list is drawn again from the source.
+    onChange: (next) => { void store(next).then((kept) => { if (!kept) render(); }); },
+    toast: (message) => { toast.show({ message, tone: "ok" }); },
+    onState: () => render(),
+    canEdit: Boolean(source.save),
+  });
+  /** Cancel and Save on the page while editing: a phone's window keeps few actions in view, so they would be a menu away (J1911). */
+  const editBar = el("div", "sh-edit-bar");
+  editBar.hidden = true;
+  const cancel = el("button", "ui-btn ui-btn-secondary", "Cancel");
+  const save = el("button", "ui-btn ui-btn-primary", "Save");
+  for (const button of [cancel, save]) button.type = "button";
+  editBar.append(cancel, save);
+  const facts = createKeyValueList("Record");
+  body.append(status, fields.root, editBar, facts.root);
 
-  /** The actions the window shows: Cancel and Save while editing, else Reveal (when something is masked) and Edit (when the source can save). */
+  /** Leaves the edit without keeping anything, and gives the focus back to the page. */
+  const cancelEdit = (): void => { fields.stopEdit(false); context.focus(); };
+  /** Keeps the edit when the source takes it; a refusal leaves the edit open with the person's values. */
+  const saveEdit = async (): Promise<void> => {
+    const next = fields.edited();
+    if (!next || !(await store(next))) return;
+    fields.stopEdit(true);
+    context.focus();
+  };
+  cancel.addEventListener("click", cancelEdit, { signal });
+  save.addEventListener("click", () => { void saveEdit(); }, { signal });
+  // Escape cancels the edit and Return in a one-line field saves it (owner, 2026-12-01, Secrets). A full-screen field view
+  // and the menus answer their own Escape first; a note's Return is a new line.
+  body.addEventListener("keydown", (event) => {
+    if (!fields.editing || event.defaultPrevented || event.isComposing) return;
+    if ((event.target as Element).closest(".ui-field-view")) return;
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); cancelEdit(); }
+    else if (event.key === "Enter" && event.target instanceof HTMLInputElement && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      event.preventDefault();
+      void saveEdit();
+    }
+  }, { signal });
+
+  /** The actions the window shows: Cancel and Save while editing, else Reveal (when something is masked), Add field and Edit (when the source can save). */
   const actions = (found: { item: VaultItem } | undefined): CapsuleAction[] => {
     if (!found) return [];
-    if (inputs) return [
-      { id: "cancel", label: "Cancel", icon: ICONS.close, run: stopEditing },
-      { id: "save", label: "Save", icon: ICONS.check, run: () => { void finishSave(); } },
+    if (fields.editing) return [
+      { id: "cancel", label: "Cancel", icon: ICONS.close, run: cancelEdit },
+      { id: "save", label: "Save", icon: ICONS.check, run: () => { void saveEdit(); } },
     ];
     return [
-      ...(found.item.fields.some((field) => field.secret) ? [{ id: "reveal", label: revealed ? "Hide" : "Reveal", icon: ICONS.eye, pressed: revealed, run: () => { revealed = !revealed; render(); } }] : []),
-      ...(source.save ? [{ id: "edit", label: "Edit", icon: ICONS.edit, run: startEditing }] : []),
+      ...(fields.hasHidden ? [{ id: "reveal", label: fields.allRevealed ? "Hide" : "Reveal", icon: ICONS.eye, pressed: fields.allRevealed, run: () => { fields.setRevealed(!fields.allRevealed); render(); } }] : []),
+      ...(source.save ? [
+        { id: "add-field", label: "Add field", icon: ICONS.plus, run: (button: HTMLButtonElement, from: "pointer" | "keyboard") => fields.addField(button, from) },
+        { id: "edit", label: "Edit", icon: ICONS.edit, run: () => fields.startEdit() },
+      ] : []),
     ];
   };
 
@@ -190,20 +214,24 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
     context.setIcon(lineIcon(found?.item.kind === "note" ? ICONS.note : ICONS.key));
     status.textContent = source.status() === "loading" ? "Loading this secret…" : found ? "" : "This secret is unavailable.";
     status.hidden = status.textContent === "";
-    if (!found && inputs) { inputs = undefined; body.querySelector(".sh-edit")?.remove(); }
+    if (found) {
+      // The key is the item's reference, so another item (even one of the same name) starts masked and closes any open view.
+      fields.set(found.item.fields, { key: target.ref, item: found.item.name, heading: found.item.kind === "login" ? "Sign-in" : "Note" });
+    } else {
+      if (fields.editing) fields.stopEdit(false);
+      fields.set([], { key: "", item: "", heading: "" });
+    }
+    fields.root.hidden = !found;
+    editBar.hidden = !fields.editing;
     const rows: KeyValueRow[] = found ? [
-      ...found.item.fields.map((field): KeyValueRow => ({
-        group: found.item.kind === "login" ? "Sign-in" : "Note", key: field.key,
-        value: field.secret && !revealed ? SECRET_MASK : field.value, copy: field.value,
-      })),
       { group: "Record", key: "Vault", value: found.vault.name },
       { group: "Record", key: "Changed", value: found.item.changed },
     ] : [];
     facts.set(rows);
-    facts.root.hidden = !found || Boolean(inputs);
+    facts.root.hidden = !found;
     context.setActions(actions(found));
   }
   const off = source.onChange(render);
   render();
-  return { dispose: () => { off(); facts.dispose(); } };
+  return { dispose: () => { off(); fields.dispose(); facts.dispose(); } };
 }
