@@ -61,6 +61,18 @@ if [[ "$prebuilt_latency" == 0 ]]; then
     fi
 fi
 
+# Tests put their sockets and fixture state under INFRATERNAL_TEST_STATE_ROOT. Unset, they fall
+# back to ~/.cache/codex-scratch/... or ../../target: under a long home such as the CI user's
+# /home/infraternal that is over the Unix socket path limit, and each of 37 shim tests then waits
+# its full 120 s before failing (#798, T798-cli-agent). So the gate gives them a short, private
+# directory of its own unless the caller chose one, and removes it when it ends.
+# (Set after the `exec nix shell` above, so the re-executed gate makes and removes its own.)
+if [[ -z "${INFRATERNAL_TEST_STATE_ROOT:-}" ]]; then
+    INFRATERNAL_TEST_STATE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/s.XXXX")"
+    export INFRATERNAL_TEST_STATE_ROOT
+    trap 'rm -rf -- "$INFRATERNAL_TEST_STATE_ROOT"' EXIT
+fi
+
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "${script_dir}/verify.d/rust.sh"
 source "${script_dir}/verify.d/ts.sh"
