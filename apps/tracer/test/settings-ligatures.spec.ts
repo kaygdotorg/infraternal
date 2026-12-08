@@ -4,6 +4,7 @@
  * picker in Settings > Appearance (Fonts group), on by default; turning it off is remembered across a reload. It is no longer in Terminal > Display.
  * The switch is the only ligature UI: the Terminal font list carries no ligature tag, and the switch's note says when the chosen font has none
  * (owner, 2026-12-08). A fresh account's terminal font is Cascadia Code. Runs on the production tracer build at a desktop and a phone viewport.
+ * ⌘K and the deep link #/settings/themes/ligatures land on the switch, and ⌘K's hint shows its live value (REVIEW-TA1, #691).
  */
 import { expect, test, type Page } from "playwright/test";
 import { mkdirSync } from "node:fs";
@@ -17,6 +18,15 @@ const VIEWPORTS = [
 ] as const;
 /** Where the screenshots go (outside the checkout). */
 const OUT = tracerEvidencePath("ligatures-settings");
+
+/** Whether the Ligatures row is inside the visible part of its window and shows the found highlight. */
+async function landedOnSwitch(page: Page): Promise<{ inView: boolean; found: boolean }> {
+  return page.locator('.sh-root .ui-setting[data-setting="ligatures"]:visible').first().evaluate((row) => {
+    const box = row.getBoundingClientRect();
+    const port = row.closest<HTMLElement>(".ui-window")!.getBoundingClientRect();
+    return { inView: box.top >= port.top && box.bottom <= port.bottom, found: row.hasAttribute("data-found") };
+  });
+}
 
 /** Opens the shell on one Settings page (`themes`, `terminal/scrollback`) and waits until its window is drawn. */
 async function open(page: Page, path: string, theme: string, reset = true): Promise<void> {
@@ -50,6 +60,31 @@ for (const viewport of VIEWPORTS) for (const theme of ["ink", "paper"]) {
       await page.reload();
       await expect(page.locator(".sh-root .ui-window:visible").first()).toBeVisible({ timeout: 20_000 });
       await expect(page.getByRole("switch", { name: "Ligatures" })).not.toBeChecked({ timeout: 15_000 });
+    });
+
+    test("the deep link to Ligatures scrolls to the switch and highlights it", async ({ page }) => {
+      await open(page, "themes/ligatures", theme);
+      await expect(page).toHaveURL(/#\/settings\/themes\/ligatures$/);
+      await expect(page.getByRole("switch", { name: "Ligatures" })).toHaveCount(1, { timeout: 15_000 });
+      await expect.poll(() => landedOnSwitch(page)).toEqual({ inView: true, found: true });
+    });
+
+    test("⌘K's Ligatures row shows the live value and lands on the switch", async ({ page }) => {
+      await open(page, "themes", theme);
+      const input = page.getByRole("switch", { name: "Ligatures" });
+      await expect(input).toBeChecked({ timeout: 15_000 });
+      await input.click();
+      await expect(input).not.toBeChecked();
+      await page.evaluate(() => { location.hash = "#/console"; });
+      await expect(page).toHaveURL(/#\/console$/);
+      await page.keyboard.press("Control+Shift+K");
+      await page.getByRole("searchbox").fill("Ligatures");
+      const row = page.locator('[role="option"][data-action$=":ligatures"]').first();
+      await expect(row).toBeVisible({ timeout: 15_000 });
+      await expect(row).toContainText("Off");
+      await row.click();
+      await expect(page).toHaveURL(/#\/settings\/themes\/ligatures$/);
+      await expect.poll(() => landedOnSwitch(page)).toEqual({ inView: true, found: true });
     });
 
     test("Terminal > Display no longer has a Ligatures row", async ({ page }) => {
