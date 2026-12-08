@@ -1685,6 +1685,13 @@ fn browser_admission_token<'a>(
         | "/auth/api-join-inbox"
         | "/auth/api-join-dismiss"
         | "/auth/api-join-removal-dismiss"
+        // The owner's "Move to a new address" page (D478): signed-in reads it polls and its two taps. On the shared
+        // network budget, a household behind one address could refuse the owner's own move.
+        | "/auth/move-status"
+        | "/auth/move-check"
+        | "/auth/move-start"
+        | "/auth/move-roster"
+        | "/auth/move-end"
         // The signed-in page polls this while it is visible (#580).
         | "/auth/device-waiting" => BrowserSessionLane::Browser,
         path if auth::extension_profile_route(path) == Some(auth::ExtensionProfileRoute::Browser) => {
