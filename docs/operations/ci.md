@@ -42,9 +42,14 @@ How it fits together:
   host has 82 GB) and `TasksMax=32768`. When the other project gets its
   runner it takes an equal slice; split the memory then so the two caps plus
   the operating system fit in RAM.
-- The gate sets a short private `TMPDIR` (`~/.t/r<run id>`) and a per-run
-  `CARGO_TARGET_DIR` (`~/.cache/ci/r<run id>`) inside `nix develop`, and
-  deletes both when the run ends.
+- One push starts four jobs, one per gate lane (`tests`, `host`, `cross`,
+  `scripts`), so it can take all four slots of the two hosts. Each job holds a
+  warm slot of its lane with `flock`: a lasting checkout and target directory
+  in `~/.cache/ci/warm/<lane>/<slot>/{src,target}`, kept between runs so only
+  what changed rebuilds (#798). A slot's target that passes 90 GiB, or a disk
+  with less than 80 GiB free, is deleted and the slot starts cold. The job's
+  short private `TMPDIR` (`~/.t/r<run id><lane initial>`) is deleted when it
+  ends.
 
 Trust boundary: a host executor has no isolation. Anyone who can push a branch
 to `kayg/infraternal` can run any code as `infraternal` on the machine. Keep
@@ -207,9 +212,10 @@ Reverse order of the apply, as root on build-compute01 unless noted:
   re-run the step that joins `base.yml` and `connection.yml`; a restart does.
 - Stop cleanly: `systemctl stop forgejo-runner` waits up to 10 minutes for a
   running job (`shutdown_timeout`), then cancels it.
-- A run that was cancelled leaves nothing behind: the workflow removes its
-  `~/.t/r<run id>` and `~/.cache/ci/r<run id>`. If a run was killed harder
-  (power loss), delete stale directories there by hand.
+- A run that was cancelled leaves only its lane's warm slot behind, which the
+  next run of that slot reuses: the workflow removes its `~/.t/r<run id>*`.
+  To start a lane cold, delete `~/.cache/ci/warm/<lane>` while no job runs;
+  `~/.cache/ci/r<run id>` directories are from the old one-job gate and can go.
 - `scripts/root-slot-hold` names a build account called `claude` with uid
   1500. The fast gate does not call it; reconcile the account name with this
   `infraternal` user before any gate that does.
