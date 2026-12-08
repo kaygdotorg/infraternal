@@ -54,7 +54,7 @@ flags and wording. This is the map:
 | `up <server>` | join this Linux machine or Mac to a server |
 | `uninstall` | review and remove the local install, with `--system` for system installs in scripts |
 | `agent join`, `agent run` | enrol this machine and keep the infraternal agent connected |
-| `agent move-to-system` | check whether a Linux user service can move to the system service, and show the steps (`--dry-run`); the move itself waits for its approval step (#795) |
+| `agent move-to-system` | move this account's Linux user service to the system service, keeping the host: approve the printed link with your passkey, then type the password for sudo, doas or su (sealed in the terminal, never sent readable). Needs a `hosts:write` sign-in and closed terminals; the session directory is kept, not moved. `--dry-run` only checks and shows the steps (#795) |
 | `mesh status`, `mesh peers`, `mesh up`, `mesh down` | this machine's Mesh node |
 | `publish`, `unpublish` | expose a local service through the node proxy |
 | `server` and `server init`, `setup-token`, `channel`, `release`, `restart`, `mesh` | run and manage the server |
