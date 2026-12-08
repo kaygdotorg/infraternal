@@ -1236,14 +1236,22 @@ final class FakeForgettable: ForgettableTunnel {
     let canErase: Bool
     /// Whether a start for forgetting ever comes up.
     let starts: Bool
+    /// What the server answers to the retirement request.
+    let server: ServerRetirement
     /// Each action, in order.
     var actions: [String] = []
 
     /// A tunnel in `status`.
-    init(_ status: TunnelStart.Status, canErase: Bool = true, starts: Bool = true) {
+    init(
+        _ status: TunnelStart.Status,
+        canErase: Bool = true,
+        starts: Bool = true,
+        server: ServerRetirement = .retired
+    ) {
         self.status = status
         self.canErase = canErase
         self.starts = starts
+        self.server = server
     }
 
     /// Records the stop; the tunnel is down at once.
@@ -1258,12 +1266,17 @@ final class FakeForgettable: ForgettableTunnel {
         status = starts ? .connected : .connecting
     }
 
-    /// Erases while running.
-    func erase() async -> Bool {
+    /// Asks the server first when `everywhere`, as the extension does, and erases
+    /// while running only when that allows it.
+    func erase(everywhere: Bool) async -> ForgetMessage.Reply? {
         actions.append("erase while \(status)")
-        guard status == .connected, canErase else { return false }
+        let server = everywhere ? self.server : .skipped
+        if everywhere { actions.append("server \(server.rawValue)") }
+        guard status == .connected, canErase, server.allowsErase else {
+            return ForgetMessage.Reply(erased: false, server: server)
+        }
         holdsJoin = false
-        return true
+        return ForgetMessage.Reply(erased: true, server: server)
     }
 
     /// Records the removal.
@@ -1283,10 +1296,57 @@ func forgettingErasesInEveryState() async {
         }
         report.expect(!tunnel.holdsJoin, "\(status): the join stayed")
         report.expect(
-            tunnel.actions == ["stop", "start to forget", "erase while connected", "stop", "remove profile"],
+            tunnel.actions == ["stop", "start to forget", "erase while connected", "server retired", "stop", "remove profile"],
             "\(status): \(tunnel.actions)"
         )
     }
+}
+
+/// #726: when the server does not retire this iPhone, nothing is erased and the
+/// profile stays, and the person learns what stays on the server. Forgetting here
+/// only then erases without asking the server.
+@MainActor
+func aServerThatKeepsTheDeviceKeepsTheJoin() async {
+    for server in [ServerRetirement.unknown, .unreachable, .unreadable] {
+        let tunnel = FakeForgettable(.connected, server: server)
+        var kept: ServerRetirement?
+        do {
+            try await ForgetDevice.run(tunnel, pause: { _ in })
+        } catch let error as ForgetDevice.NotRetired {
+            kept = error.server
+            report.expect(error.description == server.problem, "\(server): \(error.description)")
+        } catch {
+            report.expect(false, "\(server): \(error)")
+        }
+        report.expect(kept == server, "\(server) was not reported")
+        report.expect(tunnel.holdsJoin, "\(server): the key was erased")
+        report.expect(!tunnel.actions.contains("remove profile"), "\(server): \(tunnel.actions)")
+
+        let here = try? await ForgetDevice.run(tunnel, everywhere: false, pause: { _ in })
+        report.expect(here == .skipped, "\(server): here only gave \(String(describing: here))")
+        report.expect(!tunnel.holdsJoin, "\(server): here only kept the key")
+        report.expect(!tunnel.actions.contains("server skipped"), "here only asked the server")
+        report.expect(tunnel.actions.last == "remove profile", "\(server): \(tunnel.actions)")
+    }
+}
+
+/// #726: only the server's own answers allow an erase, and the HTTP status maps
+/// to them: 204 retired, 403 unknown, anything else or no answer unreachable.
+func serverAnswersDecideTheErase() {
+    report.expect(ServerRetirement.of(status: 204) == .retired, "204")
+    report.expect(ServerRetirement.of(status: 403) == .unknown, "403")
+    for status in [nil, 200, 202, 408, 500, 503] {
+        report.expect(ServerRetirement.of(status: status) == .unreachable, "\(String(describing: status))")
+    }
+    for server in [ServerRetirement.retired, .nothingSaved, .skipped] {
+        report.expect(server.allowsErase && server.problem == nil, "\(server)")
+    }
+    for server in [ServerRetirement.unknown, .unreachable, .unreadable] {
+        report.expect(!server.allowsErase && server.problem != nil, "\(server)")
+    }
+    let reply = ForgetMessage.Reply(erased: true, server: .retired)
+    let decoded = try? JSONDecoder().decode(ForgetMessage.Reply.self, from: JSONEncoder().encode(reply))
+    report.expect(decoded == reply, "the reply does not round-trip")
 }
 
 /// An extension that cannot erase, or never starts, keeps the profile, and the
@@ -1549,6 +1609,8 @@ let tests: [(String, () async -> Void)] = [
     ("a missing provider reply ends", aMissingProviderReplyEnds),
     ("a cancelled provider wait ends", aCancelledProviderWaitEnds),
     ("a failed erase keeps the profile", aFailedEraseKeepsTheProfile),
+    ("a server that keeps the device keeps the join", aServerThatKeepsTheDeviceKeepsTheJoin),
+    ("server answers decide the erase", serverAnswersDecideTheErase),
     ("erasing removes the record and the mesh files", erasingRemovesTheRecordAndTheMeshFiles),
     ("a start reuses a saved join", aStartReusesASavedJoin),
     ("a kept join keeps its profile", aKeptJoinKeepsItsProfile),

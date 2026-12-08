@@ -12,12 +12,16 @@ CryptoKit in Simulator or the Secure Enclave on a device. Once the server has
 accepted a join, the extension keeps the key's handle and the certificates in its
 own keychain item and resumes them at the next tunnel start, until the 7-day
 device certificate ends or the server removes the device. While a join is kept,
-the app offers Connect, Disconnect and "Forget this device", never a second
+the app offers Connect, Disconnect and "Remove this iPhone", never a second
 join. The Mesh tab shows the connection and peers, and its iOS full-page screenshot
 includes all form rows. Settings shows the device details, the bundled Maple Mono NF
-licence and the action to forget the join. Forgetting stops the tunnel, starts
-the extension only to erase its keychain
-item and mesh directory, and removes the VPN profile once the extension confirms.
+licence and the action to remove this iPhone. Removing stops the tunnel and starts
+the extension only to forget the join. The extension first asks the server to
+retire this device, with a request signed by the device's own key (#726), and
+only then erases its keychain item and mesh directory; the app removes the VPN
+profile once the extension confirms. If the server cannot be reached or does not
+know the device, nothing is erased, and Settings offers "Clear this iPhone's VPN
+setup", which erases the phone's side only.
 "Connected" means a peer answered a handshake recently; otherwise the app says
 "Signed in · no peer path yet" and lists each peer's path. Rust builds the CSR, checks the returned
 certificate, and opens the authenticated device link over HTTPS. On iPhone,

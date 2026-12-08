@@ -22,6 +22,7 @@ xcrun --sdk macosx swiftc -swift-version 5 -D INFRATERNAL_RELAY_DIAGNOSTICS -o "
     "$repo/ios/Shared/DeviceStanding.swift" \
     "$repo/ios/Shared/MeshReport.swift" \
     "$repo/ios/Shared/ForgetDevice.swift" \
+    "$repo/ios/Shared/ServerRetirement.swift" \
     "$repo/ios/Tunnel/StartPlan.swift" \
     "$repo/ios/Tunnel/TunnelRecovery.swift" \
     "$repo/ios/Tunnel/JoinStop.swift" \

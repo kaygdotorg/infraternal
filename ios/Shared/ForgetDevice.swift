@@ -12,8 +12,9 @@ protocol ForgettableTunnel {
     func stop()
     /// Starts the tunnel only to erase: the extension resumes nothing.
     func startToForget() async throws
-    /// Asks the running extension to erase its join; true once it has.
-    func erase() async -> Bool
+    /// Asks the running extension to forget its join: with `everywhere`, the
+    /// server retires this device first. Nil when the extension did not answer.
+    func erase(everywhere: Bool) async -> ForgetMessage.Reply?
     /// Removes the VPN profile.
     func removeProfile() async throws
 }
@@ -25,6 +26,10 @@ protocol ForgettableTunnel {
 /// node, then started for this one purpose. The profile goes only after the
 /// extension confirms the erase: removing it earlier would leave the key behind
 /// with nothing left to say so.
+///
+/// By default the server retires this device first, with a request only this
+/// phone's key can sign (#726). If it cannot, nothing is erased and the person is
+/// told what stays on the server; they may then forget this iPhone here only.
 enum ForgetDevice {
     /// The phone still holds the join.
     struct NotErased: Error, CustomStringConvertible {
@@ -34,15 +39,27 @@ enum ForgetDevice {
         }
     }
 
+    /// The server did not retire this iPhone, so the phone kept its join.
+    struct NotRetired: Error, CustomStringConvertible {
+        /// What the server did.
+        let server: ServerRetirement
+        /// What happened, in the person's words.
+        var description: String { server.problem ?? NotErased().description }
+    }
+
     /// The pause between two looks at the tunnel.
     static let interval: Duration = .milliseconds(100)
 
-    /// Erases the join and removes the profile, or throws and keeps both.
+    /// Erases the join and removes the profile, or throws and keeps both. With
+    /// `everywhere`, the server must retire this device before anything is erased.
+    /// Returns what the server did.
     @MainActor
+    @discardableResult
     static func run(
         _ tunnel: some ForgettableTunnel,
+        everywhere: Bool = true,
         pause: (Duration) async throws -> Void
-    ) async throws {
+    ) async throws -> ServerRetirement {
         try await stop(tunnel, pause: pause)
         try await tunnel.startToForget()
         var start = TunnelStart()
@@ -54,12 +71,18 @@ enum ForgetDevice {
             case .waiting: try await pause(interval)
             }
         }
-        guard running, await tunnel.erase() else {
+        guard running, let reply = await tunnel.erase(everywhere: everywhere) else {
             tunnel.stop()
+            throw NotErased()
+        }
+        guard reply.erased else {
+            tunnel.stop()
+            if !reply.server.allowsErase { throw NotRetired(server: reply.server) }
             throw NotErased()
         }
         try await stop(tunnel, pause: pause)
         try await tunnel.removeProfile()
+        return reply.server
     }
 
     /// Stops the tunnel and waits until the system reports it stopped.
