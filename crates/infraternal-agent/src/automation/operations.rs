@@ -83,17 +83,23 @@ fn save(state: &Path, names: &Names) -> io::Result<()> {
 fn id(session: &Session) -> String {
     uuid::Uuid::from_bytes(session.id).to_string()
 }
-fn label(session: &Session, names: &Names) -> String {
+/// The saved name of a session, or its UUID when it has none.
+pub(super) fn label(session: &Session, names: &Names) -> String {
     names
         .get(&id(session))
         .and_then(|entry| entry["name"].as_str())
         .map_or_else(|| id(session), str::to_owned)
 }
+/// One session as list and rename show it: its UUID, saved name and host.
 fn row(session: &Session, names: &Names) -> Value {
     json!({"id": id(session), "name": label(session, names), "host": "local"})
 }
+/// True when `wanted` names this session, by saved name or UUID.
+pub(super) fn matches(session: &Session, names: &Names, wanted: &str) -> bool {
+    id(session) == wanted || label(session, names) == wanted
+}
 /// Suggest a visible session name for the caller to check before retrying.
-fn missing(wanted: &str, live: &[Session], names: &Names) -> Reply {
+pub(super) fn missing(wanted: &str, live: &[Session], names: &Names) -> Reply {
     let mut reply = Reply::error(
         4,
         format!("No session called \"{wanted}\" on this host."),
@@ -207,6 +213,8 @@ pub(super) async fn run(
             ))
         }
         "send" => send_text(session, input).await,
+        "rename" => rename(state, uid, input, &session, &live, names, pending),
+        "wait" => wait(session, input, &names).await,
         "read" => {
             capture(
                 &mut session,
@@ -351,7 +359,253 @@ fn publish(
         saved
     })
 }
+/// Give a live session a new saved name. The name must not belong to another
+/// live session of this account. The rename is durable before the reply: like
+/// `new`, the save runs off the reactor and [`super::execute`] awaits it.
+fn rename(
+    state: &Path,
+    uid: u32,
+    input: &Value,
+    session: &Session,
+    others: &[Session],
+    mut names: Names,
+    pending: &mut Option<Publication>,
+) -> io::Result<Reply> {
+    let name = input["name"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
+    if others
+        .iter()
+        .any(|other| label(other, &names) == name || id(other) == name)
+    {
+        return Ok(Reply::error(
+            2,
+            format!("A session called \"{name}\" already exists."),
+            "Choose another name, or close the other session first.",
+        ));
+    }
+    let old = label(session, &names);
+    names.insert(id(session), json!({"name": name, "uid": uid}));
+    let reply = Reply::ok(
+        &format!("Renamed \"{old}\" to \"{name}\"."),
+        json!({"session": row(session, &names)}),
+    );
+    let state = state.to_owned();
+    *pending = Some(tokio::spawn(async move {
+        tokio::task::spawn_blocking(move || save(&state, &names))
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error)))
+    }));
+    Ok(reply)
+}
+
+/// The most visible text `wait --match` keeps to match against. A pattern is
+/// matched against the text since the wait began, trimmed to this tail, so a
+/// long build's output costs bounded memory and bounded scanning per chunk.
+const MATCH_WINDOW: usize = 64 * 1024;
+/// How long `wait` waits when the caller gives no `--timeout`.
+const DEFAULT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Wait until the session prints nothing for `until_idle`, or its visible text
+/// matches `match`, whichever comes first, giving up after `timeout`.
+///
+/// Output is read from `from` (default: the output head when the request
+/// arrived), so a caller that passes the cursor from `send` cannot miss output
+/// that arrived before the wait started. The wait holds one read-only link to
+/// the session and costs no CPU while the session is quiet.
+async fn wait(mut session: Session, input: &Value, names: &Names) -> io::Result<Reply> {
+    let idle = input["until_idle"].as_str().and_then(super::duration);
+    let pattern = input["match"].as_str().and_then(super::pattern_of);
+    let limit = input["timeout"]
+        .as_str()
+        .and_then(super::duration)
+        .unwrap_or(DEFAULT_WAIT);
+    let name = label(&session, names);
+    let mut cursor = input["from"].as_u64().unwrap_or(session.head);
+    send(&mut session.peer, &Frame::ReadFrom(cursor)).await?;
+    let mut reader = Reader::default();
+    let mut visible = super::visible::Visible::new();
+    let mut text = String::new();
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut quiet_until = idle.map(|idle| tokio::time::Instant::now() + idle);
+    let finished = |reason: &str, matched: Option<&str>, cursor: u64| {
+        let mut data = json!({"reason": reason, "from": cursor});
+        if let Some(matched) = matched {
+            data["matched"] = json!(matched);
+        }
+        let message = if reason == "idle" {
+            format!("\"{name}\" is idle.")
+        } else {
+            format!("\"{name}\" printed matching text.")
+        };
+        Reply::ok(&message, data)
+    };
+    // A pattern may already match output that arrived since `from`.
+    loop {
+        let idle_at = quiet_until.unwrap_or(deadline).min(deadline);
+        let frame = tokio::select! {
+            biased;
+            frame = reader.read(&mut session.peer) => frame?,
+            () = tokio::time::sleep_until(idle_at) => {
+                if quiet_until.is_some_and(|at| at <= tokio::time::Instant::now()) {
+                    return Ok(finished("idle", None, cursor));
+                }
+                return Ok(Reply {
+                    code: 1,
+                    message: format!("Gave up after {} without {}.", show(limit), if pattern.is_some() { "a match" } else { "a quiet moment" }),
+                    next: format!("Read the latest output with infraternal sessions read local:{name} --last 20, or wait again with a longer --timeout."),
+                    data: json!({"reason": "timeout", "from": cursor}),
+                });
+            }
+        };
+        let bytes = match frame {
+            Frame::Output(seq, data) => {
+                // Skip any part already seen; a later start means output scrolled away.
+                let skip = usize::try_from(cursor.saturating_sub(seq)).map_err(io::Error::other)?;
+                cursor = cursor.max(seq + data.len() as u64);
+                data.get(skip..).unwrap_or_default().to_vec()
+            }
+            Frame::Snapshot(seq, data) => {
+                cursor = seq;
+                data
+            }
+            Frame::Exited(..) => {
+                if idle.is_some() && pattern.is_none() {
+                    return Ok(finished("idle", None, cursor));
+                }
+                return Ok(Reply::error(
+                    1,
+                    format!("\"{name}\" ended before its output matched."),
+                    "Read its last output with infraternal sessions read, then start it again if needed.",
+                ));
+            }
+            _ => continue,
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        if let Some(idle) = idle {
+            quiet_until = Some(tokio::time::Instant::now() + idle);
+        }
+        if let Some(pattern) = &pattern {
+            visible.push(&bytes, &mut text);
+            if text.len() > MATCH_WINDOW {
+                let mut cut = text.len() - MATCH_WINDOW;
+                while !text.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                text.drain(..cut);
+            }
+            if let Some(found) = pattern.find(&text) {
+                let matched: String = found.as_str().chars().take(256).collect();
+                return Ok(finished("match", Some(&matched), cursor));
+            }
+        }
+    }
+}
+
+/// Write a duration the way a person would type it back, for messages.
+fn show(duration: std::time::Duration) -> String {
+    let millis = duration.as_millis();
+    if millis.is_multiple_of(3_600_000) {
+        format!("{}h", millis / 3_600_000)
+    } else if millis.is_multiple_of(60_000) {
+        format!("{}m", millis / 60_000)
+    } else if millis.is_multiple_of(1000) {
+        format!("{}s", millis / 1000)
+    } else {
+        format!("{millis}ms")
+    }
+}
+
+/// Largest output chunk `watch` sends in one reply, leaving room for the
+/// envelope inside the 8 KiB action result.
+const WATCH_CHUNK: usize = 6 * 1024;
+/// How long `watch` gathers more output before sending what it has. Output
+/// that arrives together is sent together; a lone keystroke echo waits at most this.
+const WATCH_GATHER: std::time::Duration = std::time::Duration::from_millis(15);
+
+/// Follow a session's output read-only, sending each chunk to `chunks` until the
+/// session ends or the receiver is dropped (the CLI went away).
+///
+/// Each chunk says where it ends (`from`), whether output was skipped because it
+/// scrolled out of the retained buffer (`gap`), and whether the session ended.
+pub(super) async fn watch(
+    mut session: Session,
+    input: &Value,
+    chunks: &tokio::sync::mpsc::Sender<Reply>,
+) -> io::Result<()> {
+    let mut cursor = input["from"].as_u64().unwrap_or(session.head);
+    send(&mut session.peer, &Frame::ReadFrom(cursor)).await?;
+    let mut reader = Reader::default();
+    let mut pending = Vec::new();
+    let mut gap = false;
+    loop {
+        let frame = if pending.is_empty() {
+            tokio::select! {
+                frame = reader.read(&mut session.peer) => Some(frame?),
+                () = chunks.closed() => return Ok(()),
+            }
+        } else {
+            tokio::time::timeout(WATCH_GATHER, reader.read(&mut session.peer))
+                .await
+                .ok()
+                .transpose()?
+        };
+        let timed_out = frame.is_none();
+        let ended = match frame {
+            Some(Frame::Output(seq, data)) => {
+                gap |= seq > cursor;
+                let skip = usize::try_from(cursor.saturating_sub(seq)).map_err(io::Error::other)?;
+                pending.extend_from_slice(data.get(skip..).unwrap_or_default());
+                cursor = cursor.max(seq + data.len() as u64);
+                false
+            }
+            Some(Frame::Snapshot(seq, data)) => {
+                gap = true;
+                pending.extend_from_slice(&data);
+                cursor = seq;
+                false
+            }
+            Some(Frame::Exited(..)) => true,
+            _ => false,
+        };
+        // Send when gathering timed out, the chunk is full, or the session ended.
+        if timed_out || pending.len() >= WATCH_CHUNK || ended {
+            while !pending.is_empty() || ended {
+                let take = pending.len().min(WATCH_CHUNK);
+                let mut end = take;
+                // Keep UTF-8 characters whole across chunks where possible.
+                while end > 0 && end < pending.len() && (pending[end] & 0xc0) == 0x80 {
+                    end -= 1;
+                }
+                let end = if end == 0 { take } else { end };
+                let part: Vec<u8> = pending.drain(..end).collect();
+                let last = ended && pending.is_empty();
+                let chunk_end = cursor - pending.len() as u64;
+                let reply = Reply::ok(
+                    if last {
+                        "The session ended."
+                    } else {
+                        "Session output."
+                    },
+                    json!({
+                        "text": String::from_utf8_lossy(&part),
+                        "from": chunk_end,
+                        "gap": std::mem::take(&mut gap),
+                        "ended": last,
+                    }),
+                );
+                if chunks.send(reply).await.is_err() || last {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// Types `text` into the session and reports the bytes written and the output cursor before them,
+/// so `wait --from` can look only at what the typed command printed.
 async fn send_text(session: Session, input: &Value) -> io::Result<Reply> {
+    let from = session.head;
     let text = input["text"].as_str().ok_or(io::ErrorKind::InvalidInput)?;
     // One serialized socket owns automation input; query its current cursor,
     // then await written acknowledgement. Never retry an uncertain write.
@@ -388,7 +642,10 @@ async fn send_text(session: Session, input: &Value) -> io::Result<Reply> {
             }
         }
     }
-    Ok(Reply::ok("Text sent.", json!({"bytes_sent": text.len()})))
+    Ok(Reply::ok(
+        "Text sent.",
+        json!({"bytes_sent": text.len(), "from": from}),
+    ))
 }
 
 #[cfg(test)]

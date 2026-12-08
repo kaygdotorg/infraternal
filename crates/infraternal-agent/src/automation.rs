@@ -6,15 +6,38 @@
 //! are trusted, while other UIDs are refused. No server or account boundary is crossed.
 mod metadata;
 mod operations;
+/// Strips terminal controls from output for `wait --match` and `watch`.
+mod visible;
+/// `infraternal windows`: checks a request and relays it to the server (D491).
+pub(crate) mod windows;
 use crate::sessions::{self, Session};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{io, os::unix::fs::MetadataExt, path::Path, time::Duration};
+pub use visible::Visible;
 
 /// Shared definitions generate command parsing, help and short skills.
 #[must_use]
 pub fn actions() -> Vec<infraternal_plugin_api::ActionDefinition> {
-    metadata::actions()
+    let mut actions = metadata::actions();
+    actions.extend(windows::actions());
+    actions
+}
+
+/// Validate a request for one local action id (`sessions.read`, `windows.open`)
+/// before connecting; the infraternal agent repeats this on what it receives.
+/// # Errors
+/// Returns a usage result with a concrete correction.
+pub fn validate_action(action: &str, input: &Value) -> Result<(), Reply> {
+    match action.split_once('.') {
+        Some(("windows", verb)) => windows::validate(verb, input),
+        Some(("sessions", verb)) => validate(verb, input),
+        _ => Err(Reply::error(
+            2,
+            "Unknown command.",
+            "Run infraternal --help.",
+        )),
+    }
 }
 
 /// Bounded result carried inside the existing public Call/Result framing.
@@ -60,6 +83,15 @@ impl Reply {
             data,
         }
     }
+    /// The reply when too many waits and watches already run on this host.
+    #[must_use]
+    pub fn busy() -> Self {
+        Self::error(
+            5,
+            "Too many session waits and watches are running on this host.",
+            "Finish or stop one of them (Ctrl-C), then try again.",
+        )
+    }
     /// A refusal with result `code`, a message for the caller and the `next` step to try.
     pub(super) fn error(code: u8, message: impl Into<String>, next: &str) -> Self {
         Self {
@@ -99,7 +131,7 @@ pub fn validate(verb: &str, input: &Value) -> Result<(), Reply> {
         )
     };
     let object = input.as_object().ok_or_else(bad)?;
-    let definitions = actions();
+    let definitions = metadata::actions();
     let definition = definitions
         .iter()
         .find(|a| a.command.last().map(String::as_str) == Some(verb))
@@ -116,6 +148,13 @@ pub fn validate(verb: &str, input: &Value) -> Result<(), Reply> {
     {
         return Err(bad());
     }
+    if verb == "wait" && !object.contains_key("until_idle") && !object.contains_key("match") {
+        return Err(Reply::error(
+            2,
+            "Say what to wait for.",
+            "Add --until-idle <duration> (such as 2s) or --match <regex>, or both.",
+        ));
+    }
     for (key, value) in object {
         let valid = match key.as_str() {
             "after" => value
@@ -128,6 +167,11 @@ pub fn validate(verb: &str, input: &Value) -> Result<(), Reply> {
                 .and_then(|t| t.split_once(':'))
                 .is_some_and(|(m, s)| name(m) && name(s)),
             "text" => value.as_str().is_some_and(|t| t.len() <= 4096),
+            "until_idle" | "timeout" => value.as_str().and_then(duration).is_some(),
+            "match" => value
+                .as_str()
+                .is_some_and(|pattern| pattern_of(pattern).is_some()),
+            "from" => value.as_u64().is_some(),
             "command" => value.as_array().is_some_and(|args| {
                 !args.is_empty()
                     && args
@@ -143,6 +187,48 @@ pub fn validate(verb: &str, input: &Value) -> Result<(), Reply> {
     }
     Ok(())
 }
+/// Longest wait or idle period a caller may ask for. A day covers any build;
+/// a longer wait is better written as a loop the caller controls.
+const MAX_WAIT: Duration = Duration::from_hours(24);
+
+/// Reads a duration such as `500ms`, `2s`, `10m` or `1h` (D314's `--until-idle`
+/// and `--timeout`). A bare number means seconds. Zero and anything over a day
+/// are refused, so a typo can't turn into a wait that never ends.
+#[must_use]
+pub fn duration(text: &str) -> Option<Duration> {
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    if number.is_empty() || number.len() > 9 {
+        return None;
+    }
+    let number: u64 = number.parse().ok()?;
+    let value = match unit {
+        "ms" => Duration::from_millis(number),
+        "" | "s" => Duration::from_secs(number),
+        "m" => Duration::from_secs(number.checked_mul(60)?),
+        "h" => Duration::from_secs(number.checked_mul(3600)?),
+        _ => return None,
+    };
+    (!value.is_zero() && value <= MAX_WAIT).then_some(value)
+}
+
+/// Compiles a `--match` pattern with bounded size, so a hostile pattern costs
+/// the infraternal agent a refusal and never a stall. The engine is linear in
+/// the text it scans.
+#[must_use]
+pub fn pattern_of(pattern: &str) -> Option<regex_lite::Regex> {
+    if pattern.is_empty() || pattern.len() > 512 {
+        return None;
+    }
+    regex_lite::RegexBuilder::new(pattern)
+        .size_limit(256 * 1024)
+        .nest_limit(64)
+        .build()
+        .ok()
+}
+
 fn name(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 64
@@ -201,6 +287,85 @@ fn same_account(session: &Session, uid: u32, names: &operations::Names) -> bool 
         }))
 }
 
+/// The checks every session and window request passes before it touches a
+/// session: the caller runs inside one of its own saved sessions on this host
+/// (code 3 otherwise), and the request names no other host (code 3, D288).
+/// Hands on the live sessions of the caller's account and their saved names.
+async fn check(state: &Path, uid: u32, pid: u32, input: &Value) -> io::Result<Step> {
+    let names = operations::load(state)?;
+    let mut live = sessions::discover(state).await?;
+    live.retain(|session| same_account(session, uid, &names));
+    if !live.iter().any(|s| belongs(pid, uid, s.pid)) {
+        return Ok(Step::Done(Reply::error(
+            3,
+            "Run this command from your saved infraternal session.",
+            "Open a terminal in the app on this host and account, then run the command there.",
+        )));
+    }
+    let hostname = nix::unistd::gethostname()?.to_string_lossy().into_owned();
+    let elsewhere = ["host", "target", "beside", "below"].iter().any(|key| {
+        let value = input.get(*key).and_then(Value::as_str);
+        let host = if *key == "host" {
+            value
+        } else {
+            value.and_then(|s| s.split_once(':').map(|(m, _)| m))
+        };
+        host.is_some_and(|m| m != "local" && m != hostname)
+    });
+    if elsewhere {
+        return Ok(Step::Done(Reply::error(
+            3,
+            "Cross-host session automation is not allowed yet.",
+            "Run on the target host in your saved session; remote control requires an access rule and approval.",
+        )));
+    }
+    Ok(Step::Ready(live, names))
+}
+
+/// The saved session the caller runs inside, by its kernel process tree.
+fn caller(live: &[Session], uid: u32, pid: u32) -> Option<[u8; 16]> {
+    live.iter().find(|s| belongs(pid, uid, s.pid)).map(|s| s.id)
+}
+
+/// Follow a session's output for `infraternal sessions watch`, sending each
+/// chunk as a reply on `chunks` (the local socket writes them in order). Ends
+/// with one final reply: the session ended, or a refusal with its fix. Stops
+/// without a reply when the receiver is dropped (the CLI went away).
+///
+/// Same authority as [`execute`]; watching never writes to the session.
+pub(crate) async fn watch(
+    state: &Path,
+    uid: u32,
+    pid: u32,
+    bytes: &[u8],
+    chunks: tokio::sync::mpsc::Sender<Reply>,
+) {
+    let refusal = async {
+        let input: Value = serde_json::from_slice(bytes).map_err(|_| {
+            Reply::error(2, "Invalid session request.", "Use infraternal sessions --help.")
+        })?;
+        validate("watch", &input)?;
+        let (mut live, names) = match check(state, uid, pid, &input).await {
+            Ok(Step::Ready(live, names)) => (live, names),
+            Ok(Step::Done(reply)) => return Err(reply),
+            Err(_) => return Err(Reply::error(5, "The session list could not be read.", "Check that the infraternal agent is running, then try again.")),
+        };
+        let wanted = input["target"].as_str().and_then(|t| t.split_once(':')).map_or("", |(_, s)| s);
+        let Some(index) = live.iter().position(|s| operations::matches(s, &names, wanted)) else {
+            return Err(operations::missing(wanted, &live, &names));
+        };
+        let session = live.swap_remove(index);
+        drop(live);
+        operations::watch(session, &input, &chunks).await.map_err(|_| {
+            Reply::error(1, "Lost the link to the session while watching.", "Check whether it is still running with infraternal sessions, then watch again.")
+        })
+    }
+    .await;
+    if let Err(reply) = refusal {
+        let _ = chunks.send(reply).await;
+    }
+}
+
 /// What the caller checks in [`execute`] hand on.
 enum Step {
     /// A reply decided by the checks themselves (a refusal).
@@ -255,25 +420,14 @@ pub(crate) async fn execute(state: &Path, uid: u32, pid: u32, verb: &str, bytes:
     // - the verb's shim exchange has the hang-only `EXCHANGE_HANG`.
     // The old 4 s whole-request deadline reported a loaded but progressing
     // host as unreachable (exit 5), and could cut a launch mid-start.
-    let checked = async {
-        let names = operations::load(state)?;
-        let mut live = sessions::discover(state).await?;
-        live.retain(|session| same_account(session, uid, &names));
-        if !live.iter().any(|s| belongs(pid, uid, s.pid)) {
-            return Ok(Step::Done(Reply::error(3, "Run this command from your saved infraternal session.", "Open a terminal in the app on this host and account, then run the command there.")));
-        }
-        let host = input.get("host").and_then(Value::as_str)
-            .or_else(|| input.get("target").and_then(Value::as_str).and_then(|s| s.split_once(':').map(|(m, _)| m)));
-        let hostname = nix::unistd::gethostname()?.to_string_lossy().into_owned();
-        if host.is_some_and(|m| m != "local" && m != hostname) {
-            return Ok(Step::Done(Reply::error(3, "Cross-host session automation is not allowed yet.", "Run on the target host in your saved session; remote control requires an access rule and approval.")));
-        }
-        Ok::<_, io::Error>(Step::Ready(live, names))
-    }
-    .await;
+    let checked = check(state, uid, pid, &input).await;
     let result = match checked {
         Ok(Step::Ready(live, names)) if verb == "new" => {
             Ok(operations::create(state, uid, &input, &live, names, &mut pending).await)
+        }
+        // A wait is bounded by the caller's own --timeout, not the hang guard.
+        Ok(Step::Ready(live, names)) if verb == "wait" => {
+            Ok(operations::run(state, uid, verb, &input, live, names, &mut pending).await)
         }
         Ok(Step::Ready(live, names)) => {
             tokio::time::timeout(
@@ -379,6 +533,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
         assert_eq!(reply.code, 0, "{}", reply.message);
     }
+    /// Every field is checked before connecting, including the #797 durations, regexes and cursors.
     #[test]
     fn rejects_unknown_fields_types_bounds_and_path_names() {
         for (verb, value) in [
@@ -387,10 +542,7 @@ mod tests {
             ("list", json!({"uid": 0})),
             ("list", json!({"state": "/other"})),
             ("new", json!({"host": "local", "name": "../escape"})),
-            (
-                "new",
-                json!({"host": "local", "name": "ok", "command": []}),
-            ),
+            ("new", json!({"host": "local", "name": "ok", "command": []})),
             (
                 "new",
                 json!({"host": "local", "name": "ok", "command": [""]}),
@@ -410,7 +562,13 @@ mod tests {
             assert_eq!(validate(verb, &value).unwrap_err().code, 2, "{verb}");
         }
         assert!(validate("list", &json!({})).is_ok());
-        assert!(validate("new", &json!({"host":"local", "name":"ok", "command":["/bin/echo", "", "literal; safe"]})).is_ok());
+        assert!(
+            validate(
+                "new",
+                &json!({"host":"local", "name":"ok", "command":["/bin/echo", "", "literal; safe"]})
+            )
+            .is_ok()
+        );
     }
     #[test]
     fn reply_decoder_keeps_additive_fields_and_refuses_malformed_fields() {

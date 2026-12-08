@@ -267,6 +267,16 @@ fn build_node(node: &CommandNode<'_>, inherited: &[Arg]) -> Command {
             if action.command == ["sessions", "new"] && name == "command" {
                 argument = argument.num_args(1..).last(true);
             }
+            // `windows open x --beside` alone means beside the window this runs in (D491).
+            if action.command.first().is_some_and(|word| word == "windows")
+                && matches!(name.as_str(), "beside" | "below")
+            {
+                argument = argument
+                    .num_args(0..=1)
+                    .default_missing_value("")
+                    .value_name("WINDOW")
+                    .conflicts_with(if name == "beside" { "below" } else { "beside" });
+            }
             command = command.arg(argument);
         }
         if action.command == ["skill"] {
