@@ -86,12 +86,20 @@ ts_verify_fast() {
     printf '\n==> TypeScript protocol compiler\n'
     (cd -- "$protocol_dir" && bun x --package typescript@7.0.2 tsc --project tsconfig.json) || return $?
 
-    # Resolve connection suite filenames in the shell: Bun's combined substring
-    # filters omitted them despite a green frontend row (#244). A separate run
-    # also isolates their browser globals from the canvas fixture globals.
-    # The shared UI row already runs the exhaustive theme audit.
+    # The tracer's `src` tests all run in one process in the tracer unit suite row
+    # (ts_verify_units, #503), and the shared UI row runs packages/ui/src, so this row
+    # runs only the files outside those folders. It used to rerun ~40 src files, every
+    # connection and terminal-query file and two UI files a second time (#798); the
+    # separate connection run (#244) predates the single-process src run that now
+    # catches the same filter and global-leak mistakes.
     printf '\n==> Tracer compiler and bundle transfer budget\n'
-    (cd -- "$repo_dir/apps/tracer" && bun install --frozen-lockfile && bun run check && bun test browser-build.test.ts docs-build.test.ts docs-dataset.test.ts docs-site.test.ts install-release.test.ts install-script.test.ts src/stale-screen.test.ts src/synchronized-output.test.ts src/terminal-fit-lifecycle.test.ts src/account-storage.test.ts src/hints.test.ts test/layout-coalescing-review.test.ts test/layout-identity-review.test.ts real/attachment-bookkeeping.test.ts real/restart-namespace.test.ts src/offline-drawing.test.ts precache.test.ts src/offline-shell-routes.test.ts ../../packages/ui/src/offline-reason.test.ts src/session-notifications.test.ts src/sign-out.test.ts src/canvas ../../packages/ui/src/spring.test.ts test/no-overshoot.test.ts test/motion-speed.test.ts chunk-classes.test.ts test/recovery-ui.test.ts test/recovery-crypto.test.ts test/recovery-rotation.test.ts test/add-passkey.test.ts test/recovery-wait.test.ts test/link-doubt.test.ts test/close-reasons.test.ts src/close-reasons.test.ts src/review-close-log.test.ts src/onboarding-load.test.ts src/approval-link.test.ts src/join-review.test.ts src/key-lifetime.test.ts && bun test ./src/connection*.test.ts && bun test ./src/terminal-queries.test.ts ./src/terminal-query*.test.ts ./src/terminal-write-slices.test.ts && bun run build && bun run transfer-budget.ts) || return $?
+    (cd -- "$repo_dir/apps/tracer" && bun install --frozen-lockfile && bun run check && bun test ./app-icons.test.ts ./browser-build.test.ts ./chunk-classes.test.ts ./docs-anchors.test.ts ./docs-build.test.ts ./docs-dataset.test.ts ./docs-extras.test.ts ./docs-figure.test.ts ./docs-site.test.ts ./entity-palette.test.ts ./entry-preload.test.ts ./favicon-ico.test.ts ./fingerprint.test.ts ./install-release.test.ts ./install-script.test.ts ./precache.test.ts test/layout-coalescing-review.test.ts test/layout-identity-review.test.ts real/attachment-bookkeeping.test.ts real/restart-namespace.test.ts test/no-overshoot.test.ts test/motion-speed.test.ts test/recovery-ui.test.ts test/recovery-crypto.test.ts test/recovery-rotation.test.ts test/add-passkey.test.ts test/recovery-wait.test.ts test/link-doubt.test.ts test/close-reasons.test.ts && bun run build && bun run transfer-budget.ts) || return $?
+
+    # Unit files that sit in no other row (#798): the browser peer's #580 hardening
+    # tests and the scripts' own tests. Each takes well under a second.
+    printf '\n==> Browser peer and script unit tests\n'
+    (cd -- "$repo_dir" && bun test packages/browser-peer/src scripts/release/review.test.ts \
+        scripts/owner-journeys.d/fixtures.test.ts scripts/mesh-contract-review.test.ts) || return $?
 
     printf '\n==> Settings browser specs (production build, Chromium)\n'
     ts_verify_settings_browser || return $?
