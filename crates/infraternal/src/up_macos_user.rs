@@ -1998,7 +1998,7 @@ mod rollback_tests {
         assert_eq!(fs::read(sentinel).unwrap(), b"replacement socket state");
     }
 
-    /// A refresh that finished before Ctrl-C must not ask the user to rerun it.
+    /// A second `up` to another server names both servers and the two commands that switch.
     #[test]
     fn joining_another_server_names_both_and_how_to_switch() {
         let result = super::joined_elsewhere_result("https://a.example", "https://b.example");
@@ -2022,6 +2022,48 @@ mod rollback_tests {
         );
     }
 
+    /// `up` refuses a different server than the installed enrollment's, and lets the same
+    /// server, a fresh home and an unreadable identity through to the refresh path (#802).
+    #[test]
+    fn joined_elsewhere_compares_the_installed_enrollment() {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let fixture = Home::new();
+        let paths = Paths::from_home(fixture.0.clone());
+        assert!(super::joined_elsewhere(&paths, "https://b.example").is_none());
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&paths.data)
+            .unwrap();
+        let identity = json!({
+            "host_id": uuid::Uuid::nil(),
+            "execution_uid": nix::unistd::geteuid().as_raw(),
+            "server_name": "a.example",
+            "public_origin": "https://a.example",
+            "ca_der": "",
+            "certificate_der": "",
+            "key_der": "not-a-real-key",
+        });
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(paths.data.join("identity.json"))
+            .unwrap()
+            .write_all(identity.to_string().as_bytes())
+            .unwrap();
+        let refusal = super::joined_elsewhere(&paths, "https://b.example").expect("refused");
+        assert_eq!(refusal.state, super::CommandState::Refused);
+        assert_eq!(
+            refusal.data,
+            json!({"server": "https://b.example", "joined": "https://a.example"})
+        );
+        assert!(super::joined_elsewhere(&paths, "https://a.example").is_none());
+        fs::write(paths.data.join("identity.json"), b"{not json").unwrap();
+        assert!(super::joined_elsewhere(&paths, "https://b.example").is_none());
+    }
+
+    /// A refresh that finished before Ctrl-C must not ask the user to rerun it.
     #[test]
     fn interrupted_refresh_reports_whether_the_update_finished() {
         assert_eq!(
