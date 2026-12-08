@@ -29,6 +29,10 @@ the extension starts the shared GotaTun node and enables Apple’s packet flow
 after the server's authenticated policy has been applied. The device and
 Simulator report extension memory samples where the extension is available.
 
+The app icon is `App/Assets.xcassets/AppIcon.appiconset/AppIcon.png`, one
+1024 px opaque image that Xcode scales for every size. Its source is
+`App/Icon/AppIcon.svg`; the command to regenerate the PNG is in that file.
+
 Build on `kayg@std` while holding `/tmp/infraternal-std-sim.lock`:
 
 ```sh
