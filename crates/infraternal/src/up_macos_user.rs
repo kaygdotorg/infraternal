@@ -365,6 +365,9 @@ pub(crate) async fn run(
         eprintln!("Could not lock this account for installation: {error}");
         Failure::InstallConflict
     })?;
+    if let Some(refusal) = joined_elsewhere(&paths, &origin) {
+        return Ok(emit(refusal, json_output, Exit::NotAllowed));
+    }
     if env::var_os("INFRATERNAL_INSTALLER_JOIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
         if installer_already_joined(&paths, uid, &origin, &executable)? {
             println!("This Mac already uses this release with {origin}.");
@@ -456,6 +459,32 @@ pub(crate) async fn run(
         offer_path(paths, cancelled).await;
     }
     Ok(result)
+}
+
+/// The refusal for `up <server>` on a Mac already enrolled to a different server, or `None`.
+///
+/// Without it, a second `up` refreshed the installed build, reported success and kept the
+/// old enrollment, so the server that was typed was silently ignored (#802, D311). One
+/// account holds one enrollment, so joining another server means removing this one first.
+/// An unreadable identity is left to the refresh path, which reports its own error.
+fn joined_elsewhere(paths: &Paths, origin: &str) -> Option<CommandResult<serde_json::Value>> {
+    let joined = crate::remote::local_enrollment_origin(&paths.data).ok()??;
+    (joined != origin).then(|| joined_elsewhere_result(&joined, origin))
+}
+
+/// The words of [`joined_elsewhere`]: both servers named, and the two commands that switch.
+fn joined_elsewhere_result(joined: &str, origin: &str) -> CommandResult<serde_json::Value> {
+    CommandResult::new(
+        "up",
+        CommandState::Refused,
+        format!("This Mac is already joined to {joined}, not {origin}."),
+        json!({ "server": origin, "joined": joined }),
+    )
+    .with_details(format!(
+        "To join {origin} instead, remove this installation first; that also retires this Mac on {joined}."
+    ))
+    .with_next_step("infraternal uninstall")
+    .with_next_step(format!("infraternal up {origin}"))
 }
 
 /// A repeated installer command requires the same release, enrollment and a running agent.
@@ -1967,6 +1996,29 @@ mod rollback_tests {
     }
 
     /// A refresh that finished before Ctrl-C must not ask the user to rerun it.
+    #[test]
+    fn joining_another_server_names_both_and_how_to_switch() {
+        let result = super::joined_elsewhere_result("https://a.example", "https://b.example");
+        assert_eq!(result.state, super::CommandState::Refused);
+        assert!(
+            result.message.contains("https://a.example"),
+            "{}",
+            result.message
+        );
+        assert!(
+            result.message.contains("https://b.example"),
+            "{}",
+            result.message
+        );
+        assert_eq!(
+            result.next,
+            vec![
+                "infraternal uninstall".to_owned(),
+                "infraternal up https://b.example".to_owned()
+            ]
+        );
+    }
+
     #[test]
     fn interrupted_refresh_reports_whether_the_update_finished() {
         assert_eq!(

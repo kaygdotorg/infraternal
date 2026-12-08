@@ -1310,6 +1310,20 @@ pub(crate) fn local_enrollment_matches(
         && identity.public_origin.as_deref() == Some(origin))
 }
 
+/// The server origin this machine's infraternal agent is enrolled to, read from the private
+/// identity in `data`; `None` when no identity is stored there.
+///
+/// `up` compares it with the server typed on the command line, so a second `up` to another
+/// server is refused by name instead of silently refreshing the old enrollment (#802).
+#[cfg(all(machine_up, target_os = "macos"))]
+pub(crate) fn local_enrollment_origin(data: &Path) -> io::Result<Option<String>> {
+    match load_snapshot(data) {
+        Ok((identity, _)) => Ok(identity.public_origin),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Read and migrate the private fixture identity.
 #[cfg(test)]
 fn migrate_identity(data: &Path) -> io::Result<StoredIdentity> {
