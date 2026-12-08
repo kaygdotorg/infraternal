@@ -57,8 +57,15 @@ const data: NonNullable<SettingsSource["data"]> = (component, group) => componen
 export const createProductRows = (admin: () => boolean, features?: FeatureLink, people = false) => {
   const appWindows = features ? appWindowsBacking(features) : undefined;
   const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : id === "app-windows" ? appWindows : undefined;
-  return createRowsSource({ admin, backing, data, ...(people ? { people: renderPeople } : {}) });
+  return createRowsSource({ admin, backing, data, value: liveValue, ...(people ? { people: renderPeople } : {}) });
 };
+
+/**
+ * The value ⌘K shows beside a setting that a panel saves rather than a backing: Ligatures is the account look's switch (J1854), so its
+ * hint reads the look. Before the look has started, and for every other setting, the hint shows the default.
+ */
+const liveValue: NonNullable<Parameters<typeof createRowsSource>[0]["value"]> = (setting, standard) =>
+  setting.id === "ligatures" ? lookBridge()?.ligatures() ?? standard : standard;
 
 /** Load the roster and its panel only when the administrator opens People. */
 const renderPeople: SettingsSource["render"] = (_section, pane, cx) => {
