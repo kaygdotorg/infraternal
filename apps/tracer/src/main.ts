@@ -196,6 +196,16 @@ async function start(): Promise<void> {
     scheduleBackdrop();
     return;
   }
+  // The mockup of "Move to a new address" for browsers (D478, #784): preview build only, no sign-in, no server.
+  if (__CLUSTERS_PREVIEW__ && new URLSearchParams(location.search).get("mock") === "1" && new URLSearchParams(location.search).get("proto") === "move") {
+    const { mountMoveScreens, sceneFromQuery } = await onDemand(() => import("./move-screens.on-demand"));
+    await fontsReady;
+    installTooltips();
+    authLight();
+    mountMoveScreens(app, sceneFromQuery(new URLSearchParams(location.search)));
+    scheduleBackdrop();
+    return;
+  }
   if (location.hash.startsWith("#invite=")) {
     try {
       const { mountInvitedPerson } = await onDemand(() => import("./onboarding-invite.on-demand"));
@@ -746,7 +756,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         // The preview build has invented vaults to try the Secrets section with; a production build has no source, so no section.
         ...(__CLUSTERS_PREVIEW__ && productTestMode ? await (async () => {
           const [vaults, records] = await Promise.all([import("./shell/sections/secrets-preview"), import("./shell/sections/records-preview")]);
-          return { secrets: vaults.createPreviewVaultSource(), publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource() };
+          return { secrets: vaults.createPreviewVaultSource(), publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource(), moveAddress: true as const };
         })() : {}),
         ...(__CLUSTERS_PREVIEW__ && productTestMode && query.get("layout") !== "server" ? { previewStore: new (await import("./canvas/model/store")).LocalCanvasStore(activeUserId ?? "account") } : {}),
         ...(productTestMode ? { onFirstClient: (client: TerminalClient) => {
