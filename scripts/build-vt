@@ -239,8 +239,9 @@ build_args=(
 # its own SDK package, which has no nmedit: the build stopped with "tool 'nmedit'
 # not found". When the current developer directory cannot supply nmedit, use the
 # installed Apple one, the same toolchain a build outside the nix shell (release
-# builds, the Mac VMs) already uses. Linux hosts never run that step.
-if [[ "$(uname -s)" == Darwin ]] && ! /usr/bin/xcrun --find nmedit > /dev/null 2>&1; then
+# builds, the Mac VMs) already uses. Only Apple targets run that step, and only a Mac
+# host has xcrun; other targets built on a Mac keep the environment they were given.
+if [[ "$(uname -s)" == Darwin && "$TARGET" == *-apple-* ]] && ! /usr/bin/xcrun --find nmedit > /dev/null 2>&1; then
     DEVELOPER_DIR="$(env -u DEVELOPER_DIR /usr/bin/xcode-select -p)" || {
         printf 'libghostty-vt needs the Apple developer tools (nmedit); run xcode-select --install\n' >&2
         exit 1
