@@ -114,3 +114,13 @@ export function parseServerAddress(input: string): string | undefined {
     return undefined;
   }
 }
+
+/**
+ * The server address the toolbar passed to the setup page in its hash (`setup.html#<origin>`), or "" when there is none
+ * or it is malformed. A bad escape (`#%E0`) must not stop the setup page: `decodeURIComponent` throws on it.
+ */
+export function suggestedServer(hash: string): string {
+  let text: string;
+  try { text = decodeURIComponent(hash.replace(/^#/, "")); } catch { return ""; }
+  return text ? parseServerAddress(text) ?? "" : "";
+}

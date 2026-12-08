@@ -16,6 +16,7 @@
  * one server is never offered to another. The worker does the key part when it sees the choice change.
  */
 import { extension } from "./browser";
+import { suggestedServer } from "./channel";
 import { deploymentFor, ensureBridge, forgetDeployment, parseServerAddress, readDeployment, saveDeployment } from "./deployment";
 
 /** The address form; its submit is the press that may ask the browser for access. */
@@ -42,8 +43,7 @@ async function showCurrent(): Promise<void> {
 }
 
 /** The address the toolbar passed in (`#<origin>`): the tab the person was on, or the server chosen before. */
-const suggested = decodeURIComponent(location.hash.slice(1));
-field.value = suggested ? parseServerAddress(suggested) ?? "" : "";
+field.value = suggestedServer(location.hash);
 void readDeployment().then((chosen) => { if (!field.value && chosen) field.value = chosen.origin; });
 void showCurrent();
 
