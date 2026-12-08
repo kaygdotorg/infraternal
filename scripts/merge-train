@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""The merge train: gated branches reach `dev` in batches, gated once per batch (D481, #790).
+
+Before the train, each job merged current `dev` into its branch and re-ran the full gate on that
+merge, and started again whenever `dev` moved first. Now a job gates its own head once (the
+`Gate` workflow does that on every branch push) and marks it ready:
+
+    scripts/merge-train ready j1234-thing --message-file msg.txt   # job or orchestrator
+    scripts/merge-train status                                     # what is ready, what is green
+    scripts/merge-train unready j1234-thing                        # take a branch back out
+    scripts/merge-train run                                        # the train (CI runs this)
+    scripts/merge-train mirror --to github                         # orchestrator, hd01 only
+
+The queue lives in git, so the train itself keeps no state between runs:
+
+- `ready/<name>` is an annotated tag on the exact commit that passed its branch gate. Its message
+  is the merge message, with the issue number (`#N`). Pushing it starts the `Merge train`
+  workflow (`.forgejo/workflows/train.yml`). Pushing it again moves the mark to a new commit.
+- `green/<n>` is an annotated tag on every `dev` commit the train gated green, numbered 1, 2, 3...
+  It lists the branches it brought in and the run that gated it.
+
+What `run` does:
+
+1. Collect the ready tags, oldest first. A branch whose own gate failed is dropped; one whose
+   gate is still running (or never ran) waits for a later train. The first `--batch` (4) of the
+   rest form the batch.
+2. Merge them onto `dev` in order, each with `--no-ff` and its message. A conflict drops only that
+   branch.
+3. Run the full gate once on the result.
+4. Green: push `dev` (fast-forward, compare-and-swap on the `dev` the batch was built on) and the
+   next `green/<n>` tag in one atomic push, then delete the ready tags. If `dev` moved during the
+   gate by documentation (`.md`) files only, the batch is merged again onto the new `dev` and
+   pushed without a new gate; any other move gates the batch again.
+5. Red: one branch alone is dropped. A larger batch is split into halves that are gated in turn,
+   front half first, so the good part still lands and the culprit is found by its own red gate.
+6. Every landed or dropped branch gets a comment on its issue, with a link to the run.
+
+Every step is plain git plus three Forgejo API calls (read a commit's gate status, comment on an
+issue, set a commit status). In CI they use the run's automatic token, which reaches only this
+repository and expires with the run; the train stores no secret. `--dry-run` gates for real but
+moves only a private ref and posts nothing, for measurements.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+# A ready name: no slash, nothing a shell would expand, short enough for a tag and a log line.
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
+# The first issue reference in a merge message: the issue that hears about the branch.
+ISSUE = re.compile(r"(?<![\w/])#(\d+)\b")
+# A `dev` move that touches only these paths keeps a green gate valid: Markdown anywhere.
+DOCS = re.compile(r"(.*/)?[^/]+\.md\Z")
+# Who the train's merge commits and green tags are from (the repository's one identity).
+IDENTITY = ["-c", "user.name=kayg", "-c", "user.email=mail@kayg.org"]
+# The commit status the branch gate leaves: "<workflow name> / <job name> (<event>)".
+GATE_CONTEXT = re.compile(os.environ.get("MERGE_TRAIN_GATE_CONTEXT", r"Gate / verify-fast \("))
+
+
+class TrainError(Exception):
+    """A refusal or failure the operator must read; the CLI prints it and exits non-zero."""
+
+
+def log(event, **fields):
+    """Print one event as a JSON line. In CI this is the run log; nothing else is kept."""
+    print(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event, **fields}),
+          flush=True)
+
+
+class Git:
+    """Git in one clone. `run` uses the CI workspace; `ready` and `mirror` a person's clone."""
+
+    def __init__(self, path, remote="origin"):
+        self.dir, self.remote = str(path), remote
+
+    def __call__(self, *args, check=True, input=None):
+        """Run git and return its stripped stdout, or the whole result when `check` is off."""
+        done = subprocess.run(["git", "-C", self.dir, *args], capture_output=True, text=True, input=input)
+        if check and done.returncode:
+            raise TrainError(f"git {' '.join(args)} failed: {done.stderr.strip()}")
+        return done.stdout.strip() if check else done
+
+    def ok(self, *args):
+        """True when the git command succeeds; for yes/no questions such as `--is-ancestor`."""
+        return self(*args, check=False).returncode == 0
+
+    def fetch(self):
+        """Fetch `dev`, the ready tags and the green tags. Deleted tags are pruned here too, so
+        a branch someone took out of the queue is not merged from a stale local copy."""
+        self("fetch", "-q", "--prune", "--no-tags", self.remote, "+refs/heads/dev:refs/remotes/origin/dev",
+             "+refs/tags/ready/*:refs/tags/ready/*", "+refs/tags/green/*:refs/tags/green/*")
+        return self("rev-parse", "refs/remotes/origin/dev")
+
+    def changed(self, old, new):
+        """The paths that differ between two commits."""
+        return [line for line in self("diff", "--name-only", old, new).splitlines() if line]
+
+    def merge(self, base, entries):
+        """Merge each entry's commit onto `base` in order, with `--no-ff` and its message.
+
+        Returns the result commit, the entries that merged and the entries that conflicted. A
+        conflict is aborted and skipped; the later entries still merge. The work tree ends at the
+        result, so the gate can run in place.
+        """
+        self("checkout", "-q", "--detach", "--force", base)
+        self("clean", "-qffdx")
+        merged, conflicts = [], []
+        for entry in entries:
+            done = self(*IDENTITY, "merge", "--no-ff", "-q", "-m", entry["message"], entry["sha"], check=False)
+            if done.returncode:
+                # Only a merge that stopped on a conflict (MERGE_HEAD is set) drops the branch.
+                # Anything else is the train's own fault, and stops it before it judges anyone.
+                if not self.ok("rev-parse", "-q", "--verify", "MERGE_HEAD"):
+                    raise TrainError(f"merging {entry['name']} failed without a conflict: {done.stderr.strip()}")
+                self("merge", "--abort", check=False)
+                self("reset", "-q", "--hard", "HEAD")
+                conflicts.append(entry)
+            else:
+                merged.append(entry)
+        return self("rev-parse", "HEAD"), merged, conflicts
+
+
+def ready_entries(git):
+    """The ready tags as queue entries, oldest tag first.
+
+    An entry is {name, tag, tag_object, sha, message, issue, created}. A lightweight tag has no
+    message to merge with, so it is reported and left alone.
+    """
+    fmt = "%(refname:strip=2)%00%(objecttype)%00%(objectname)%00%(*objectname)%00%(taggerdate:unix)%00%(contents)%01"
+    out = git("for-each-ref", "--sort=taggerdate", f"--format={fmt}", "refs/tags/ready/")
+    entries = []
+    for record in out.split("\x01"):
+        record = record.lstrip("\n")
+        if not record:
+            continue
+        tag, kind, tag_object, sha, created, message = record.split("\x00")
+        name = tag.removeprefix("ready/")
+        if kind != "tag":
+            log("ready_ignored", name=name, reason="lightweight tag: use `scripts/merge-train ready`")
+            continue
+        if not NAME.fullmatch(name):
+            log("ready_ignored", name=name, reason="name must be letters, digits, '.', '_' or '-'")
+            continue
+        found = ISSUE.search(message)
+        entries.append({"name": name, "tag": tag, "tag_object": tag_object, "sha": sha,
+                        "message": message.rstrip() + "\n", "issue": int(found.group(1)) if found else None,
+                        "created": int(created or 0)})
+    return entries
+
+
+class Forge:
+    """The three Forgejo API calls the train makes, with the run's automatic token.
+
+    The token is read from the environment and sent only as a request header, never in argv or
+    a log line. Tests use a stand-in with the same three methods.
+    """
+
+    def __init__(self, server, repository, token, run_url=None, issue=None):
+        self.base = f"{server.rstrip('/')}/api/v1/repos/{repository}"
+        self.token, self.run_url, self.issue = token, run_url, issue
+
+    def call(self, method, path, body=None):
+        """One API request; returns the decoded JSON answer (or None for an empty one)."""
+        request = urllib.request.Request(self.base + path, method=method,
+                                         data=None if body is None else json.dumps(body).encode(),
+                                         headers={"Authorization": f"token {self.token}",
+                                                  "Content-Type": "application/json", "Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=60) as answer:
+            text = answer.read()
+        return json.loads(text) if text else None
+
+    def gate_state(self, sha):
+        """The branch gate's result for `sha`: success, failure, pending or missing.
+
+        Several runs can leave a status on one commit (this train's own run does too, because the
+        ready tag points at the branch commit), so only the gate's context is read. The newest
+        status per context wins, as the forge reports it.
+        """
+        statuses = self.call("GET", f"/commits/{sha}/status").get("statuses") or []
+        states = [s.get("status") or s.get("state") for s in statuses if GATE_CONTEXT.search(s.get("context", ""))]
+        if not states:
+            return "missing"
+        if any(state in ("failure", "error") for state in states):
+            return "failure"
+        if all(state == "success" for state in states):
+            return "success"
+        return "pending"
+
+    def comment(self, issue, body):
+        """Comment on `issue`, or on the train's own issue when the branch named none. A failed
+        comment is logged, never fatal: dev is already right, and the run log has the details."""
+        issue = issue or self.issue
+        if not issue:
+            return
+        try:
+            self.call("POST", f"/issues/{issue}/comments", {"body": body})
+        except (urllib.error.URLError, OSError) as error:
+            log("comment_failed", issue=issue, error=str(error))
+
+    def set_status(self, sha, description):
+        """Mark a green `dev` commit with the train's own success status, linked to the run."""
+        try:
+            self.call("POST", f"/statuses/{sha}", {"state": "success", "context": "merge-train",
+                                                    "description": description, "target_url": self.run_url or ""})
+        except (urllib.error.URLError, OSError) as error:
+            log("status_failed", sha=sha, error=str(error))
+
+
+class LocalForge:
+    """Stands in for Forgejo when the train runs by hand with `--no-forge`: every branch gate
+    counts as green and comments are printed instead of posted."""
+
+    run_url = None
+
+    def gate_state(self, sha):
+        """Assume the branch gate passed; the operator checked it."""
+        return "success"
+
+    def comment(self, issue, body):
+        """Print the comment the train would post."""
+        log("comment", issue=issue, body=body)
+
+    def set_status(self, sha, description):
+        """Nothing to mark without a forge."""
+
+
+class Gate:
+    """The full gate on the work tree's current commit, the same command the `Gate` workflow
+    runs: `scripts/verify fast` in the repository's dev shell, with a short private TMPDIR and a
+    build folder that all of one train's gates share (later gates rebuild only what changed).
+
+    `MERGE_TRAIN_GATE` replaces the command (run with bash in the work tree, with
+    `MERGE_TRAIN_TMP` and `MERGE_TRAIN_TARGET` set), for gate tiers and for tests.
+    """
+
+    def __init__(self, workdir, tmp, target):
+        self.workdir, self.tmp, self.target = workdir, Path(tmp), Path(target)
+        self.slowest = 0.0  # longest gate so far, in seconds, for the time budget
+
+    def __call__(self, sha):
+        """Gate the checked-out commit; returns True when it is green."""
+        tmp, target = self.tmp, self.target
+        tmp.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target.mkdir(parents=True, exist_ok=True)
+        custom = os.environ.get("MERGE_TRAIN_GATE")
+        if custom:
+            command = ["bash", "-c", custom]
+        else:
+            # TMPDIR is set inside the dev shell, which otherwise nests its own folder under it
+            # and pushes test socket paths past the kernel's 108-byte limit.
+            command = ["nix", "develop", "-c", "env", f"TMPDIR={tmp}", f"CARGO_TARGET_DIR={target}",
+                       "scripts/verify", "fast"]
+        started = time.monotonic()
+        env = dict(os.environ, MERGE_TRAIN_TMP=str(tmp), MERGE_TRAIN_TARGET=str(target))
+        code = subprocess.run(command, cwd=self.workdir, env=env).returncode
+        seconds = time.monotonic() - started
+        self.slowest = max(self.slowest, seconds)
+        log("gate_finished", sha=sha, exit=code, seconds=int(seconds))
+        return code == 0
+
+
+class Train:
+    """One train run: collect, batch, gate, land or split. Git, the forge and the gate are passed
+    in, so tests drive the same logic against throwaway repositories."""
+
+    def __init__(self, git, forge, gate, batch=4, budget=None, dry_run=False, clock=time.monotonic):
+        self.git, self.forge, self.gate, self.batch = git, forge, gate, batch
+        self.budget, self.dry_run, self.clock = budget, dry_run, clock
+        self.started = clock()
+        self.landed, self.dropped, self.gates = [], [], 0
+
+    # dev ---------------------------------------------------------------------------------------
+
+    def dev(self):
+        """The current `dev`: origin's, or in a dry run the private ref the dry run advances."""
+        real = self.git.fetch()
+        if not self.dry_run:
+            return real
+        if not self.git.ok("rev-parse", "-q", "--verify", "refs/merge-train/dry-dev"):
+            self.git("update-ref", "refs/merge-train/dry-dev", real)
+        return self.git("rev-parse", "refs/merge-train/dry-dev")
+
+    def next_green(self):
+        """The next free green number: one more than the highest `green/<n>` tag."""
+        names = self.git("for-each-ref", "--format=%(refname:strip=3)", "refs/tags/green/").split()
+        return max([int(n) for n in names if n.isdigit()], default=0) + 1
+
+    def push(self, candidate, base, entries):
+        """Move `dev` from `base` to `candidate` and tag it, in one atomic push.
+
+        Returns the green number, or None when origin's `dev` was not `base` any more. The lease
+        on `dev` makes the push a compare-and-swap; creating the tag fails if another train took
+        the number, and then nothing moves.
+        """
+        number = self.next_green()
+        tag = f"green/{number}"
+        if self.dry_run:
+            self.git("update-ref", "refs/merge-train/dry-dev", candidate, base)
+            return number
+        body = f"{tag}: " + ", ".join(e["name"] for e in entries) + f"\n\nbase {base}\n"
+        if self.forge.run_url:
+            body += f"run {self.forge.run_url}\n"
+        self.git(*IDENTITY, "tag", "-a", "-f", "-F", "-", tag, candidate, input=body)
+        done = self.git("push", "-q", "--atomic", f"--force-with-lease=refs/heads/dev:{base}", self.git.remote,
+                        f"{candidate}:refs/heads/dev", f"refs/tags/{tag}:refs/tags/{tag}", check=False)
+        if done.returncode:
+            self.git("tag", "-d", tag, check=False)
+            log("push_rejected", detail=done.stderr.strip()[-500:])
+            return None
+        return number
+
+    def unmark(self, entry):
+        """Delete one ready tag, but only if it still holds the mark the train read: a job that
+        marked a newer commit meanwhile keeps its mark for the next train."""
+        if self.dry_run:
+            return
+        done = self.git("push", "-q", f"--force-with-lease=refs/tags/{entry['tag']}:{entry['tag_object']}",
+                        self.git.remote, f":refs/tags/{entry['tag']}", check=False)
+        if done.returncode:
+            log("unmark_skipped", name=entry["name"], detail=done.stderr.strip()[-300:])
+
+    def publish(self, candidate, base, entries):
+        """Land a green candidate. Returns (green number, dev) or None when the batch must be
+        gated again because `dev` moved by more than documentation."""
+        for _ in range(3):
+            number = self.push(candidate, base, entries)
+            if number is not None:
+                return number, candidate
+            dev = self.dev()
+            moved = self.git.changed(base, dev)
+            if not self.git.ok("merge-base", "--is-ancestor", base, dev) or not all(DOCS.fullmatch(p) for p in moved):
+                log("dev_moved", base=base, dev=dev, docs_only=False)
+                return None
+            again, merged, conflicts = self.git.merge(dev, entries)
+            extra = set(self.git.changed(candidate, again)) - set(moved)
+            if conflicts or len(merged) != len(entries) or extra:
+                log("dev_moved", base=base, dev=dev, docs_only=True, remerge_failed=True)
+                return None
+            log("dev_moved", base=base, dev=dev, docs_only=True, files=moved)
+            candidate, base = again, dev
+        return None
+
+    # Train -------------------------------------------------------------------------------------
+
+    def collect(self):
+        """Read the queue and sort it: entries to merge now, and drop the ones that cannot."""
+        base = self.dev()
+        ready = []
+        for entry in ready_entries(self.git):
+            if self.git.ok("merge-base", "--is-ancestor", entry["sha"], base):
+                log("already_in_dev", name=entry["name"], sha=entry["sha"])
+                self.unmark(entry)
+                continue
+            state = self.forge.gate_state(entry["sha"])
+            if state == "success":
+                ready.append(entry)
+            elif state == "failure":
+                self.drop(entry, "its own branch gate failed")
+            else:
+                log("waiting", name=entry["name"], sha=entry["sha"], branch_gate=state)
+        return ready
+
+    def out_of_time(self):
+        """True when another gate may not finish inside the time budget. The estimate is the
+        slowest gate so far, or 45 minutes before the first one."""
+        if self.budget is None:
+            return False
+        estimate = getattr(self.gate, "slowest", 0) or 45 * 60
+        return self.clock() - self.started + estimate > self.budget
+
+    def run(self):
+        """Run batches of the oldest `batch` ready branches until none is left or the time
+        budget is spent. Returns a summary dict."""
+        seen = set()
+        while not self.out_of_time():
+            # A branch the train already handled in this run is not taken again: a dry run
+            # leaves its ready tags in place, and a dropped one stays dropped until marked again.
+            entries = [e for e in self.collect() if e["tag_object"] not in seen][: self.batch]
+            if not entries:
+                break
+            seen.update(e["tag_object"] for e in entries)
+            log("batch_started", branches=[e["name"] for e in entries], dry_run=self.dry_run)
+            stack = [entries]
+            while stack:
+                if self.out_of_time():
+                    log("budget_spent", left=[e["name"] for batch in stack for e in batch])
+                    break
+                self.step(stack)
+        summary = {"gates": self.gates, "landed": self.landed, "dropped": self.dropped, "dev": self.dev()}
+        log("train_finished", **summary)
+        return summary
+
+    def step(self, stack):
+        """Handle the batch at the top of the stack once: merge, gate, then land or split."""
+        batch = stack[0]
+        base = self.dev()
+        candidate, merged, conflicts = self.git.merge(base, batch)
+        for entry in conflicts:
+            self.drop(entry, f"it does not merge cleanly onto dev {base[:10]} plus the branches before it")
+        if not merged:
+            stack.pop(0)
+            return
+        self.gates += 1
+        log("gate_started", candidate=candidate, base=base, branches=[e["name"] for e in merged])
+        if self.gate(candidate):
+            landed = self.publish(candidate, base, merged)
+            if landed is None:
+                stack[0] = merged  # dev moved under the gate: merge again on the new dev, gate again
+                return
+            number, dev = landed
+            self.forge.set_status(dev, f"green/{number}")
+            for entry in merged:
+                self.unmark(entry)
+                self.landed.append({"name": entry["name"], "sha": entry["sha"], "green": number, "dev": dev})
+                log("landed", name=entry["name"], green=number, dev=dev)
+                if not self.dry_run:
+                    self.forge.comment(entry["issue"], self.landed_text(entry, number, dev, merged))
+            stack.pop(0)
+        elif len(merged) == 1:
+            self.drop(merged[0], f"the full gate failed on dev {base[:10]} with this branch merged")
+            stack.pop(0)
+        else:
+            half = len(merged) // 2
+            stack[0:1] = [merged[:half], merged[half:]]
+            log("split", left=[e["name"] for e in merged[:half]], right=[e["name"] for e in merged[half:]])
+
+    def drop(self, entry, reason):
+        """Take a branch out of the queue and tell its issue why. The job fixes the branch, gates
+        the new head and marks it ready again."""
+        self.dropped.append({"name": entry["name"], "sha": entry["sha"], "reason": reason})
+        log("dropped", name=entry["name"], sha=entry["sha"], reason=reason)
+        self.unmark(entry)
+        if not self.dry_run:
+            run = f" Run: {self.forge.run_url}" if self.forge.run_url else ""
+            self.forge.comment(entry["issue"], (
+                f"Merge train: dropped `{entry['name']}` at `{entry['sha'][:10]}`: {reason}.{run}\n\n"
+                f"Fix it on the branch, let its gate pass, and mark it ready again with "
+                f"`scripts/merge-train ready {entry['name']} --message-file <file>`.\n"))
+
+    def landed_text(self, entry, number, dev, batch):
+        """The comment a landed branch's issue gets."""
+        others = [e["name"] for e in batch if e is not entry]
+        run = f" Run: {self.forge.run_url}" if self.forge.run_url else ""
+        together = f", together with {', '.join(f'`{o}`' for o in others)}" if others else ""
+        return (f"Merge train: `{entry['name']}` at `{entry['sha'][:10]}` is on dev in `green/{number}` "
+                f"(dev `{dev[:10]}`{together}).{run}\n")
+
+
+# Commands for people (the job, the orchestrator) ---------------------------------------------
+
+
+def mark_ready(git, name, message, sha=None):
+    """Mark `name` ready at `sha` (default: origin's head of the branch `name`) and push the mark.
+
+    The message becomes the merge message and must name the issue (`#N`). Marking again moves
+    the mark: the push replaces the older ready tag.
+    """
+    if not NAME.fullmatch(name):
+        raise TrainError(f"refused name {name!r}: letters, digits, '.', '_' and '-' only, no slash")
+    if not message.strip():
+        raise TrainError("the merge message is empty")
+    if not ISSUE.search(message):
+        raise TrainError("the merge message must name its issue (#N): the train comments there")
+    if sha is None:
+        git("fetch", "-q", "--no-tags", git.remote, f"+refs/heads/{name}:refs/merge-train/ready-head")
+        sha = git("rev-parse", "refs/merge-train/ready-head")
+        git("update-ref", "-d", "refs/merge-train/ready-head")
+    if git("cat-file", "-t", sha, check=False).stdout.strip() != "commit":
+        raise TrainError(f"{sha} is not a commit here; fetch it first")
+    tag = f"ready/{name}"
+    git(*IDENTITY, "tag", "-a", "-f", "-F", "-", tag, sha, input=message)
+    try:
+        git("push", "-q", "--force", git.remote, f"refs/tags/{tag}:refs/tags/{tag}")
+    finally:
+        git("tag", "-d", tag, check=False)
+    print(f"marked {tag} at {git('rev-parse', sha)}")
+    if not git.ok("cat-file", "-e", f"{sha}:.forgejo/workflows/train.yml"):
+        # Forgejo runs a tag push's workflows from the tagged commit, and this one predates the
+        # train's workflow, so nothing starts by itself.
+        print("this commit has no .forgejo/workflows/train.yml, so the push starts no train; "
+              "dispatch the `Merge train` workflow on dev")
+
+
+def mirror(git, to):
+    """Copy origin's `dev` and `main` to the public mirror (D388), fast-forward only.
+
+    This needs the mirror's credential, so it runs on the orchestrator's host, never in CI.
+    """
+    git("fetch", "-q", "--no-tags", git.remote, "+refs/heads/dev:refs/merge-train/mirror/dev",
+        "+refs/heads/main:refs/merge-train/mirror/main")
+    git("push", "-q", to, "refs/merge-train/mirror/dev:refs/heads/dev", "refs/merge-train/mirror/main:refs/heads/main")
+    print(f"mirrored dev {git('rev-parse', 'refs/merge-train/mirror/dev')[:10]} to {to}")
+
+
+def status(git):
+    """Print the ready queue and the last few green tags."""
+    git.fetch()
+    for entry in ready_entries(git):
+        when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(entry["created"]))
+        print(f"ready  {entry['name']:40} {entry['sha'][:10]} since {when}Z  #{entry['issue']}")
+    greens = git("for-each-ref", "--sort=-taggerdate", "--count=5",
+                 "--format=%(refname:strip=2) %(*objectname:short=10) %(contents:subject)", "refs/tags/green/")
+    print(greens or "no green tags yet")
+
+
+def main(argv=None):
+    """Parse the command line and run one command."""
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--repo", default=".", help="the clone to work in (default: here)")
+    parser.add_argument("--remote", default="origin")
+    sub = parser.add_subparsers(dest="command", required=True)
+    mark = sub.add_parser("ready", help="mark a branch ready for the train")
+    mark.add_argument("name")
+    mark.add_argument("--message-file", required=True, type=Path)
+    mark.add_argument("--sha", help="the commit to merge (default: origin's head of the branch)")
+    gone = sub.add_parser("unready", help="take a branch out of the queue")
+    gone.add_argument("name")
+    sub.add_parser("status", help="show the queue and the last green tags")
+    run = sub.add_parser("run", help="run one train (CI)")
+    run.add_argument("--batch", type=int, default=4)
+    run.add_argument("--budget-minutes", type=int, default=150,
+                     help="start no gate that may not finish inside this time (default 150)")
+    run.add_argument("--tmp", type=Path, required=True,
+                     help="private TMPDIR for the gate; keep it short (test sockets live under it)")
+    run.add_argument("--target", type=Path, required=True, help="the gate's build folder")
+    run.add_argument("--dry-run", action="store_true", help="gate for real, move only a private ref, post nothing")
+    run.add_argument("--no-forge", action="store_true", help="by hand: assume branch gates passed, print comments")
+    copy = sub.add_parser("mirror", help="copy dev and main to the public mirror (orchestrator)")
+    copy.add_argument("--to", required=True, help="the mirror's remote name or URL")
+    args = parser.parse_args(argv)
+
+    os.umask(0o022)  # the tests check file modes; a person's shell uses the same mask
+    git = Git(args.repo, args.remote)
+    try:
+        if args.command == "ready":
+            mark_ready(git, args.name, args.message_file.read_text(), args.sha)
+        elif args.command == "unready":
+            git("push", "-q", git.remote, f":refs/tags/ready/{args.name}")
+        elif args.command == "status":
+            status(git)
+        elif args.command == "mirror":
+            mirror(git, args.to)
+        else:
+            if args.no_forge:
+                forge = LocalForge()
+            else:
+                token = os.environ.get("FORGEJO_TOKEN")
+                if not token:
+                    raise TrainError("FORGEJO_TOKEN is not set (CI sets it; use --no-forge by hand)")
+                issue = os.environ.get("MERGE_TRAIN_ISSUE")
+                forge = Forge(os.environ["FORGEJO_SERVER_URL"], os.environ["FORGEJO_REPOSITORY"], token,
+                              os.environ.get("MERGE_TRAIN_RUN_URL"), int(issue) if issue else None)
+            gate = Gate(os.path.abspath(args.repo), args.tmp, args.target)
+            try:
+                summary = Train(git, forge, gate, args.batch, args.budget_minutes * 60, args.dry_run).run()
+            finally:
+                for folder in (args.tmp, args.target):
+                    # Test fixtures leave read-only files behind; make them removable first.
+                    subprocess.run(["chmod", "-R", "u+w", "--", str(folder)], capture_output=True)
+                    shutil.rmtree(folder, ignore_errors=True)
+            if summary["dropped"]:
+                return 2  # the run is red when it dropped a branch, so it stands out in the list
+    except TrainError as error:
+        print(f"merge-train: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
