@@ -153,6 +153,18 @@ test("a dragged window's snapshot copies no SVG ids and counts every SVG element
   expect(seen.nodes, "the snapshot is bounded").toBeLessThanOrEqual(420);
 });
 
+test("Maximise and Restore from the title pill's menu glide on a pointer, as the header button does", async ({ page }) => {
+  await threeWindows(page);
+  await still(page);
+  for (const name of ["Maximise", "Restore"]) {
+    await page.locator(".sh-window-track .ui-window:visible .ui-window-pill").first().click();
+    await page.getByRole("menuitem", { name, exact: true }).click();
+    const moving = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".sh-window-track .ui-window")].some((w) => w.getAnimations().length > 0));
+    expect(moving, `${name} from the menu glides`).toBe(true);
+    await still(page);
+  }
+});
+
 test("a dragged window is one light snapshot that docks in an opaque drop box with its header", async ({ page }) => {
   await open(page, "#/secrets");
   await page.locator(".sh-root .ui-window:visible").getByText("Personal", { exact: true }).first().click();

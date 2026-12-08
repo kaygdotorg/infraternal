@@ -491,8 +491,9 @@ export function mountShell(options: ShellOptions): Shell {
         ...(current && tile && float ? [{ id: "float", label: "Float as quick terminal", icon: ICONS.terminal, run() { close(id); float(); } }] : []),
         ...(current ? options.workspaces?.add(current) ?? [] : []),
         ...(options.workspaces?.save() ?? []),
-        // The same rule as the header (window-controls.ts): the only window has no Maximise, here or there.
-        ...(controlHasEffect("maximise", controlsOf(id, { right: true, down: true })) ? [{ id: "maximise", label: layout.active().maximised === id ? "Restore" : "Maximise", icon: layout.active().maximised === id ? ICONS.restore : ICONS.expand, run: () => maximise(id) }] : []),
+        // The same rule as the header (window-controls.ts): the only window has no Maximise, here or there. As there, a pointer sees the
+        // windows glide and a key does not.
+        ...(controlHasEffect("maximise", controlsOf(id, { right: true, down: true })) ? [{ id: "maximise", label: layout.active().maximised === id ? "Restore" : "Maximise", icon: layout.active().maximised === id ? ICONS.restore : ICONS.expand, run: () => { if (triggeredByKeyboard()) maximise(id); else strip.glide(() => maximise(id)); } }] : []),
         ...(narrow.matches ? [] : arrangeActions(layout, id, (moved) => { strip.reveal(moved, true); focus(moved); })),
         ...(inSection && !narrow.matches ? [{ id: "reset", label: "Reset layout", icon: ICONS.restart, run: resetLayout }] : []),
         { id: "close", label: "Close window", icon: ICONS.close, run: () => close(id) },
