@@ -262,6 +262,20 @@ impl Verifier {
         )
     }
 
+    /// The changes to send a peer whose head is at `after`: the suffix when
+    /// the retained history reaches back that far, otherwise every retained
+    /// change, newest last (#763 J1828f).
+    ///
+    /// A peer far behind cannot apply the retained changes, but a keeper
+    /// restored from an old snapshot can still recognize changes it signed
+    /// and halt (the keeper's `observe`), however deep the
+    /// rollback.
+    #[must_use]
+    pub fn changes_for_peer(&self, after: u64) -> Vec<Arc<[u8]>> {
+        self.suffix_after(after)
+            .unwrap_or_else(|| self.history.iter().map(|r| Arc::clone(&r.bytes)).collect())
+    }
+
     /// Restore retained changes saved with a checkpoint by
     /// [`crate::PinStore`], so a keeper-signed sibling of a recent change
     /// is still a proven fork after compaction or restart (#763 F4).

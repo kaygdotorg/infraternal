@@ -586,7 +586,8 @@ fn unproven_keeper_recovers_with_admin_statement() {
     assert!(keeper.recover(&good, &[]).is_err());
     drop(keeper);
     let keeper = Keeper::open(&path).unwrap();
-    assert_eq!(keeper.continuity(), &Continuity::Proven);
+    // Continuity holds; with machines in the roster it waits for peers.
+    assert_eq!(keeper.continuity(), &Continuity::AwaitingPeers);
     assert_eq!(keeper.changes_after(0).unwrap().len(), 2);
 }
 
@@ -628,6 +629,7 @@ fn halted_keeper_recovers_with_the_missing_change() {
         .unwrap();
     drop(keeper);
     let mut keeper = Keeper::open(&path).unwrap();
-    assert_eq!(keeper.continuity(), &Continuity::Proven);
+    assert_eq!(keeper.continuity(), &Continuity::AwaitingPeers);
+    common::confirm_restart(&mut keeper);
     assert_eq!(order_machine(&fx, &mut keeper).generation, 2);
 }

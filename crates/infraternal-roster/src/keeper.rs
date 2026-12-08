@@ -45,11 +45,35 @@
 //!   every write ([`KeeperError::Replaced`]): its key no longer orders
 //!   changes peers accept. Committed receipts stay readable.
 //!
+//! - after a restart with machines in the roster, the keeper waits for peers
+//!   ([`Continuity::AwaitingPeers`], #763 J1828f). A disk or VM snapshot
+//!   restores the database and the continuity record together, and a cloned
+//!   VM copies both, so its own files cannot show that it is behind. Live
+//!   peers can: they hold the newest head it signed. Writes are refused with
+//!   the retryable [`KeeperError::AwaitingPeers`] until [`PEER_QUORUM`]
+//!   members (or every member, when there are fewer) report exactly its head
+//!   through [`Keeper::peer_head`], no member reports a higher or conflicting
+//!   head, and both have held for [`PEER_SETTLE`]. A higher head makes the
+//!   caller fetch that peer's changes and pass them to [`Keeper::observe`],
+//!   which halts on proof. With no peer reachable, an admin's
+//!   [`Keeper::recover`] for the keeper's own head ends the wait.
+//!
+//! Why two peers and a settle window, not the first peer: every commit is
+//! gossiped to live peers and every reconnect fetches the roster, so the
+//! hosts that were online until the restore hold the true head and
+//! reconnect within seconds. A stale peer at an older generation is one that
+//! stayed offline through every lost change. One such peer reconnecting
+//! first would confirm a rolled-back head at once; two of them would have
+//! to arrive before any up-to-date peer, and the window gives the
+//! up-to-date hosts time to report. A majority is not required: offline
+//! laptops and removed-on-idle machines would block joins after every
+//! restart. What no head check can catch: a clone made at the true head
+//! confirms like the original. Peers that see both keepers' children halt
+//! on the fork ([`crate::Verifier::offer`]).
+//!
 //! Setup claims also need trustworthy time: a [`TrustedClock`] that reports
 //! no trusted time, or a time below the stored high-water mark, refuses the
-//! claim. A restore of both the database and the continuity record together
-//! is caught only by [`Keeper::observe`]; there is no automatic failover and
-//! one writer per deployment.
+//! claim. There is no automatic failover and one writer per deployment.
 //!
 //! **One process.** The keeper holds an exclusive lock on `keeper.lock` in
 //! its directory for its whole life. A second keeper on the same directory,
@@ -58,7 +82,8 @@
 //! writer.
 //!
 //! The keeper is a library in slice 1: the server will open it once a
-//! genesis exists. It runs no timer and no background task.
+//! genesis exists. It runs no timer and no background task: the settle
+//! window is checked when a peer reports and when a write arrives.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -85,6 +110,10 @@ use crate::record::MachineRecord;
 use crate::setup::SetupSecret;
 use crate::state::RosterState;
 use crate::verify::{Offer, Verifier};
+
+/// Halt reason for an admin-signed change built on a head the keeper lacks.
+const ADMIN_SAW_OTHER_HEAD: &str =
+    "an admin signed a change on a roster head this keeper does not hold";
 
 /// Schema version of the keeper database. There are no migrations (owner,
 /// 2026-12-02): a different version is refused.
@@ -114,6 +143,10 @@ pub enum Continuity {
     Unproven(&'static str),
     /// A rollback or second writer was proven; writes stop for good.
     Halted(&'static str),
+    /// The files continue, but the keeper restarted with machines in its
+    /// roster and live peers have not confirmed its head yet. Writes wait;
+    /// reads, receipt retries and existing machines keep working.
+    AwaitingPeers,
 }
 
 /// Why the keeper refused a request.
@@ -122,6 +155,10 @@ pub enum KeeperError {
     /// Continuity is not proven; nothing is written.
     #[error("roster keeper continuity is not proven: {0}")]
     Unproven(&'static str),
+    /// The keeper restarted and waits for live peers to confirm its head.
+    /// Nothing is written; retry in a few seconds.
+    #[error("roster keeper is waiting for peers to confirm its head")]
+    AwaitingPeers,
     /// The keeper halted after proof of a rollback or second writer.
     #[error("roster keeper halted: {0}")]
     Halted(&'static str),
@@ -273,6 +310,15 @@ pub fn recovery_statement(keeper_id: &DelegationId, head: &HeadTuple) -> Digest 
     )
 }
 
+/// How many members must confirm the keeper's head after a restart (or
+/// every member, when the roster has fewer). See the module docs for why
+/// two.
+pub const PEER_QUORUM: usize = 2;
+
+/// How long the quorum must hold, with no member reporting a higher or
+/// conflicting head, before the keeper writes again after a restart.
+pub const PEER_SETTLE: Duration = Duration::from_secs(5);
+
 /// The roster keeper for one deployment.
 pub struct Keeper {
     /// The keeper directory (database, key, continuity record).
@@ -290,7 +336,20 @@ pub struct Keeper {
     /// Open `keeper.lock`, holding the exclusive lock until drop.
     _lock: File,
     /// Offline observations live only until restart or authenticated reconnection.
+    ///
+    /// They are not persisted on purpose (#763 J1828f): "offline" means the
+    /// keeper saw the machine go quiet while it ran. During server downtime a
+    /// healthy machine cannot connect either, so counting downtime would
+    /// remove healthy machines after any outage longer than their window,
+    /// and the monotonic clock does not survive a reboot. A restart starts a
+    /// full window again ([`Keeper::begin_setup_presence`]): a removal comes
+    /// at most one window later per restart and never early.
     offline: HashMap<InstallationId, OfflineObservation>,
+    /// The last head each live peer reported while the keeper waits after a
+    /// restart. Only members of the keeper's roster count.
+    peers: HashMap<InstallationId, HeadTuple>,
+    /// When the current unbroken quorum of confirmations began.
+    confirmed_since: Option<Instant>,
 }
 
 /// One observation from the server's trusted roster link lifecycle.
@@ -343,12 +402,18 @@ impl Keeper {
             continuity: Continuity::Proven,
             _lock: lock,
             offline: HashMap::new(),
+            peers: HashMap::new(),
+            confirmed_since: None,
         };
         keeper.write_continuity()?;
         Ok(keeper)
     }
 
     /// Open an existing keeper, replay its chain and check continuity.
+    ///
+    /// With machines in the roster the keeper opens
+    /// [`Continuity::AwaitingPeers`] and writes once peers confirm its head
+    /// ([`Keeper::peer_head`]).
     ///
     /// # Errors
     ///
@@ -394,8 +459,16 @@ impl Keeper {
             continuity: Continuity::Proven,
             _lock: lock,
             offline: HashMap::new(),
+            peers: HashMap::new(),
+            confirmed_since: None,
         };
         keeper.continuity = keeper.check_continuity()?;
+        // Its own files cannot show a snapshot restore or a clone; live
+        // peers confirm the head first. A roster without machines has no
+        // peer to ask (accepted: a snapshot older than the first machine).
+        if keeper.continuity == Continuity::Proven && keeper.view().machine_count() > 0 {
+            keeper.continuity = Continuity::AwaitingPeers;
+        }
         Ok(keeper)
     }
 
@@ -415,6 +488,75 @@ impl Keeper {
     #[must_use]
     pub fn view(&self) -> Arc<RosterState> {
         self.verifier.view()
+    }
+
+    /// Take the head an authenticated peer reported and say what gossip
+    /// does next.
+    ///
+    /// Call it for every head a machine sends on its verified roster link
+    /// (on connect and after a commit). While the keeper waits after a
+    /// restart, a member's report counts towards confirmation, and a higher
+    /// or conflicting one blocks it. For [`crate::Next::RequestSuffix`] and
+    /// [`crate::Next::Conflict`], fetch the peer's changes
+    /// ([`crate::Verifier::changes_for_peer`]) and pass each to
+    /// [`Keeper::observe`]. A bare head claim never halts the keeper, and a
+    /// head from a machine outside its roster never confirms it.
+    pub fn peer_head(
+        &mut self,
+        peer: InstallationId,
+        head: HeadTuple,
+        clock: &dyn TrustedClock,
+    ) -> crate::gossip::Next {
+        let next = crate::gossip::compare(&self.head(), &head);
+        if self.continuity == Continuity::AwaitingPeers
+            && next != crate::gossip::Next::ForeignDeployment
+            && self.view().machine(&peer).is_some()
+        {
+            self.peers.insert(peer, head);
+            self.settle(clock.monotonic_now());
+        }
+        next
+    }
+
+    /// Forget a peer's report when its last verified link closes.
+    pub fn peer_gone(&mut self, peer: InstallationId) {
+        if self.peers.remove(&peer).is_some() {
+            self.confirmed_since = None;
+        }
+    }
+
+    /// Move from [`Continuity::AwaitingPeers`] to Proven once enough members
+    /// confirmed the head, none is ahead or forked, and that has held for
+    /// [`PEER_SETTLE`] up to `now`.
+    fn settle(&mut self, now: Instant) {
+        if self.continuity != Continuity::AwaitingPeers {
+            return;
+        }
+        let view = self.view();
+        let head = view.head_tuple();
+        let mut confirmed = 0;
+        let mut blocked = false;
+        for (id, reported) in &self.peers {
+            if view.machine(id).is_none() {
+                continue;
+            }
+            if *reported == head {
+                confirmed += 1;
+            } else if reported.generation >= head.generation {
+                blocked = true;
+            }
+        }
+        let needed = PEER_QUORUM.min(view.machine_count());
+        if blocked || confirmed < needed {
+            self.confirmed_since = None;
+            return;
+        }
+        let since = *self.confirmed_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= PEER_SETTLE {
+            self.continuity = Continuity::Proven;
+            self.peers.clear();
+            self.confirmed_since = None;
+        }
     }
 
     /// The keeper's delegation ID.
@@ -445,7 +587,13 @@ impl Keeper {
         if let Some(receipt) = self.receipt_by_digest(&digest)? {
             return Ok(receipt);
         }
-        self.check_writable()?;
+        // An admin proposal built on a head this keeper lacks proves it is
+        // behind: halt rather than answer a plain conflict.
+        if self.admin_saw_other_head(&delta, &digest) {
+            self.halt_at(delta.header.generation, ADMIN_SAW_OTHER_HEAD)?;
+            return Err(KeeperError::Halted(ADMIN_SAW_OTHER_HEAD));
+        }
+        self.check_writable(Instant::now())?;
         if delta.header.parent != self.verifier.view().head() {
             return Err(KeeperError::Conflict { head: self.head() });
         }
@@ -552,6 +700,7 @@ impl Keeper {
                 match error {
                     KeeperError::ClockUntrusted
                     | KeeperError::ClockWentBack
+                    | KeeperError::AwaitingPeers
                     | KeeperError::Refused(_) => Ok(false),
                     other => Err(other),
                 }
@@ -620,7 +769,7 @@ impl Keeper {
                 .receipt_by_generation(generation)?
                 .ok_or(KeeperError::Key("setup removal row without its change"));
         }
-        self.check_writable()?;
+        self.check_writable(clock.monotonic_now())?;
         let view = self.view();
         if view
             .offline_admissions
@@ -757,7 +906,7 @@ impl Keeper {
                 projection,
             });
         }
-        self.check_writable()?;
+        self.check_writable(clock.monotonic_now())?;
         let now = clock.now().ok_or(KeeperError::ClockUntrusted)?;
         let high_water = self.time_high_water()?;
         if now < high_water || now < view.last_accepted_at() {
@@ -883,8 +1032,17 @@ impl Keeper {
     /// Check a change seen in gossip for proof that this keeper's history
     /// was rolled back or forked. Returns `true` when the keeper halted.
     ///
-    /// Only a change carrying a valid order signature by this keeper's own
-    /// key counts as proof; a bare head claim from a peer proves nothing.
+    /// Two kinds of change count as proof; a bare head claim from a peer
+    /// proves nothing:
+    ///
+    /// - a change ordered with this keeper's own key that its database
+    ///   lacks, at any generation (a suffix, a sibling, or the newest
+    ///   changes a compacted peer still has);
+    /// - a change signed by an admin live in this keeper's roster and built
+    ///   on a head it does not hold: a generation above head + 1, or head +
+    ///   1 on another parent. An admin signs only on a head it saw, so this
+    ///   covers changes ordered after an admin replaced this keeper, whose
+    ///   new key this keeper cannot check.
     ///
     /// # Errors
     ///
@@ -893,12 +1051,17 @@ impl Keeper {
         let Ok(delta) = Delta::from_bytes(change) else {
             return Ok(false);
         };
-        let view = self.verifier.view();
-        if delta.header.deployment != view.deployment() || delta.keeper_id != self.key.delegation_id
-        {
+        if delta.header.deployment != self.verifier.view().deployment() {
             return Ok(false);
         }
         let digest = delta.digest();
+        if self.admin_saw_other_head(&delta, &digest) {
+            self.halt_at(delta.header.generation, ADMIN_SAW_OTHER_HEAD)?;
+            return Ok(true);
+        }
+        if delta.keeper_id != self.key.delegation_id {
+            return Ok(false);
+        }
         let Some(sig) = &delta.keeper_sig else {
             return Ok(false);
         };
@@ -908,16 +1071,45 @@ impl Keeper {
         if self.receipt_by_digest(&digest)?.is_some() {
             return Ok(false);
         }
-        self.db.execute(
-            "INSERT INTO meta (name, value) VALUES ('halt_generation', ?1)
-             ON CONFLICT(name) DO UPDATE SET value = max(value, excluded.value)",
-            params![&delta.header.generation.to_be_bytes()[..]],
+        self.halt_at(
+            delta.header.generation,
+            "a change ordered by this keeper is missing from its database",
         )?;
-        self.halt("a change ordered by this keeper is missing from its database")?;
         Ok(true)
     }
 
-    /// Resume an Unproven or Halted keeper from an admin-confirmed head.
+    /// True when `delta` carries a valid signature by an admin live in this
+    /// keeper's roster and was built on a head the keeper does not hold.
+    fn admin_saw_other_head(&self, delta: &Delta, digest: &Digest) -> bool {
+        let view = self.verifier.view();
+        let next = view.generation().saturating_add(1);
+        let other_head = delta.header.generation > next
+            || (delta.header.generation == next && delta.header.parent != view.head());
+        if !other_head || delta.header.deployment != view.deployment() {
+            return false;
+        }
+        let (Some(admin_id), Some(sig)) = (&delta.admin_id, &delta.admin_sig) else {
+            return false;
+        };
+        view.admin(admin_id).is_some_and(|admin| {
+            verify_with(&admin.key, contexts::CHANGE, &digest.0, sig, "admin").is_ok()
+        })
+    }
+
+    /// Store the generation of the change that proved a rollback (the
+    /// recovery floor) and halt for good.
+    fn halt_at(&mut self, generation: u64, why: &'static str) -> Result<(), KeeperError> {
+        self.db.execute(
+            "INSERT INTO meta (name, value) VALUES ('halt_generation', ?1)
+             ON CONFLICT(name) DO UPDATE SET value = max(value, excluded.value)",
+            params![&generation.to_be_bytes()[..]],
+        )?;
+        self.halt(why)
+    }
+
+    /// Resume an Unproven, Halted or waiting keeper from an admin-confirmed
+    /// head. A keeper waiting for peers that cannot reach any resumes from
+    /// its own head with no `missing` changes.
     ///
     /// `missing` are the changes after the database head, oldest first,
     /// that the keeper lacks (for example fetched from peers after a
@@ -990,20 +1182,39 @@ impl Keeper {
                 "INSERT INTO changes (generation, digest, bytes) VALUES (?1, ?2, ?3)",
                 params![generation, &delta.digest().0[..], change],
             )?;
-            if let Operation::ClaimSetupUse(claim) = &delta.op {
-                tx.execute(
-                    "INSERT INTO claims (policy_id, request_id, record, generation) VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        &claim.policy_id.0[..],
-                        &claim.request_id.0[..],
-                        claim.record.to_bytes(),
-                        generation
-                    ],
-                )?;
+            // The same journal rows and time floor as `commit`, so retries
+            // find their receipts and a rolled-back clock stays refused.
+            let time = match &delta.op {
+                Operation::ClaimSetupUse(claim) => {
+                    tx.execute(
+                        "INSERT INTO claims (policy_id, request_id, record, generation) VALUES (?1, ?2, ?3, ?4)",
+                        params![
+                            &claim.policy_id.0[..],
+                            &claim.request_id.0[..],
+                            claim.record.to_bytes(),
+                            generation
+                        ],
+                    )?;
+                    Some(claim.accepted_at)
+                }
+                Operation::RemoveOfflineSetupMachine(removal) => {
+                    tx.execute(
+                        "INSERT INTO setup_removals (installation_id, policy_id, generation) VALUES (?1, ?2, ?3)",
+                        params![
+                            removal.installation_id.0.as_slice(),
+                            removal.policy_id.0.as_slice(),
+                            generation
+                        ],
+                    )?;
+                    Some(removal.removed_at)
+                }
+                _ => None,
+            };
+            if let Some(time) = time {
                 tx.execute(
                     "INSERT INTO meta (name, value) VALUES ('time_high_water', ?1)
                      ON CONFLICT(name) DO UPDATE SET value = max(value, excluded.value)",
-                    params![&claim.accepted_at.to_be_bytes()[..]],
+                    params![&time.to_be_bytes()[..]],
                 )?;
             }
         }
@@ -1016,6 +1227,8 @@ impl Keeper {
         self.verifier = candidate;
         self.write_continuity()?;
         self.continuity = Continuity::Proven;
+        self.peers.clear();
+        self.confirmed_since = None;
         Ok(head)
     }
 
@@ -1104,11 +1317,16 @@ impl Keeper {
     /// Refuse writes unless continuity is proven and the roster still
     /// names this keeper's delegation and key. After a keeper replacement
     /// the old keeper would sign with a key peers no longer accept.
-    fn check_writable(&self) -> Result<(), KeeperError> {
+    ///
+    /// A keeper waiting for peers first checks whether the settle window
+    /// ended by `now`.
+    fn check_writable(&mut self, now: Instant) -> Result<(), KeeperError> {
+        self.settle(now);
         match self.continuity {
             Continuity::Proven => {}
             Continuity::Unproven(why) => return Err(KeeperError::Unproven(why)),
             Continuity::Halted(why) => return Err(KeeperError::Halted(why)),
+            Continuity::AwaitingPeers => return Err(KeeperError::AwaitingPeers),
         }
         if !is_current_keeper(&self.verifier.view(), &self.key, &self.public) {
             return Err(KeeperError::Replaced);

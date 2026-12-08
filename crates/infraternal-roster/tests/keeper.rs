@@ -202,6 +202,7 @@ fn idle_expiry_uses_only_signed_policy_and_committed_claim_times() {
     );
     drop(keeper);
     let mut keeper = Keeper::open(dir.path().join("k")).unwrap();
+    common::confirm_restart(&mut keeper);
     let second = claim(&fx, policy_id, vec![]);
     let mut peer = fx.verifier();
     for bytes in keeper.changes_after(0).unwrap() {
@@ -340,6 +341,7 @@ fn ephemeral_removal_stays_with_its_policy_and_continuous_offline_window() {
     assert!(peer.view().machine(&other_id).is_some());
     drop(keeper);
     let mut keeper = Keeper::open(dir.path().join("k")).unwrap();
+    common::confirm_restart(&mut keeper);
     assert_eq!(
         keeper
             .remove_offline_setup_machine(policy, first_id, &clock)
@@ -576,7 +578,8 @@ fn reopen_and_continuity() {
 
     let reopened = Keeper::open(&path).unwrap();
     assert_eq!(reopened.head(), head);
-    assert_eq!(reopened.continuity(), &Continuity::Proven);
+    // Its files continue, and it has a machine: it waits for peers.
+    assert_eq!(reopened.continuity(), &Continuity::AwaitingPeers);
     // Closing the last connection folds the WAL into the database file, so
     // a copy of that file is a complete file-level backup at generation 1.
     drop(reopened);
@@ -584,6 +587,7 @@ fn reopen_and_continuity() {
     std::fs::copy(path.join("keeper.db"), &backup).unwrap();
 
     let mut reopened = Keeper::open(&path).unwrap();
+    common::confirm_restart(&mut reopened);
     let (proposal, _) = add_proposal(&fx, &reopened);
     reopened.order(&proposal).unwrap();
     drop(reopened);
