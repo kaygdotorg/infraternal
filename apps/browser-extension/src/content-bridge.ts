@@ -3,7 +3,13 @@
 import type { Port } from "./browser";
 import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, readRequest, record, requestLane } from "./channel";
 
-/** Attach the bridge to the approved top-level page only. */
+/**
+ * Attach the bridge to the approved top-level page only, then tell the page it is there.
+ *
+ * The page cannot see an extension that has no access to it, so before this runs it shows "Not found". The one
+ * `present` message lets a page that is already open notice the moment access is granted and look again, with no
+ * reload and no polling. It carries nothing but the marker; the page still asks `status` through a port as usual.
+ */
 export function installContentBridge(
   pageWindow: Window,
   pageDocument: Document,
@@ -27,6 +33,9 @@ export function installContentBridge(
 
     const port = runtime.connect({ name: EXTENSION_CHANNEL });
     active[lane]++;
+    // Tell the page at once that the bridge exists. The worker may need a moment to wake; the page can wait for it
+    // knowing the extension is there, instead of mistaking a slow wake for "not installed".
+    page.postMessage({ type: "bridged" });
     let live = true;
     /** Drop both bridges and their listeners when the terminal no longer has a visible tab. */
     const close = (disconnect = true) => {
@@ -73,4 +82,5 @@ export function installContentBridge(
     pageWindow.addEventListener("pagehide", exitPage);
     port.postMessage(initial);
   });
+  pageWindow.postMessage({ channel: EXTENSION_CHANNEL, present: true }, origin);
 }

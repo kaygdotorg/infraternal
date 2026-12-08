@@ -10,6 +10,7 @@ function connect(request: Request) {
   const origin = "https://product.example.test";
   const posted: unknown[] = [];
   const received: unknown[] = [];
+  const announced: unknown[] = [];
   let incoming: ((event: MessageEvent) => void) | undefined;
   let reply: ((message: unknown) => void) | undefined;
   const pageWindow = {
@@ -19,6 +20,7 @@ function connect(request: Request) {
       if (type === "message") incoming = listener;
     },
     removeEventListener() {},
+    postMessage(data: unknown) { announced.push(data); },
   };
   const pageDocument = new EventTarget() as Document;
   const page = { onmessage: (_event: { data: unknown }) => {}, postMessage: (data: unknown) => received.push(data) };
@@ -31,7 +33,7 @@ function connect(request: Request) {
   };
   installContentBridge(pageWindow as unknown as Window, pageDocument, { connect: () => port }, origin);
   incoming?.({ source: pageWindow, origin, data: { channel: EXTENSION_CHANNEL, request }, ports: [page] } as unknown as MessageEvent);
-  return { posted, received, send: (data: unknown) => page.onmessage({ data }), reply };
+  return { posted, received, announced, send: (data: unknown) => page.onmessage({ data }), reply };
 }
 
 test("terminal frames cross either side with only type and bytes", () => {
@@ -42,7 +44,8 @@ test("terminal frames cross either side with only type and bytes", () => {
   bridge.send(incoming);
   bridge.reply?.(incoming);
   expect(bridge.posted).toEqual([request, { type: "bytes", bytes }]);
-  expect(bridge.received).toEqual([{ type: "bytes", bytes }]);
+  // The bridge acknowledges first, so the page knows the extension is there while the worker wakes.
+  expect(bridge.received).toEqual([{ type: "bridged" }, { type: "bytes", bytes }]);
 });
 
 test("profile ports do not forward binary messages", () => {
@@ -52,5 +55,10 @@ test("profile ports do not forward binary messages", () => {
   bridge.send(frame);
   bridge.reply?.(frame);
   expect(bridge.posted).toEqual([request]);
-  expect(bridge.received).toEqual([]);
+  expect(bridge.received).toEqual([{ type: "bridged" }]);
+});
+
+test("the bridge tells the page once that it is present, with nothing but the marker", () => {
+  const bridge = connect({ type: "status" });
+  expect(bridge.announced).toEqual([{ channel: EXTENSION_CHANNEL, present: true }]);
 });
