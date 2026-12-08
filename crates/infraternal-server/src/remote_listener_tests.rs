@@ -103,6 +103,8 @@ async fn lease_again(hosts: &RemoteHosts) -> AdditionalListener {
                 if error.kind() == io::ErrorKind::AddrInUse
                     && tokio::time::Instant::now() < deadline =>
             {
+                // A foreign holder of this exact port has no event to wait on.
+                // sleep: poll the foreign holder every 20 ms until the 3 s deadline
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             Err(error) => panic!("lease on {LEASED_IP} failed again: {error}"),
@@ -110,6 +112,9 @@ async fn lease_again(hosts: &RemoteHosts) -> AdditionalListener {
     }
 }
 
+/// A lease on the primary's port answers enrolled hosts through the overlay,
+/// keeps the underlay address the direct path discovered, and stops accepting
+/// once dropped while the primary keeps working.
 #[tokio::test]
 async fn additional_listener_keeps_underlay_address_and_retires_with_its_lease() {
     let (server, node, root, _) = identities();
@@ -136,6 +141,8 @@ async fn additional_listener_keeps_underlay_address_and_retires_with_its_lease()
     drop((replacement, overlay, direct));
 }
 
+/// A host first admitted through a lease has no underlay address yet: the
+/// tunnel source is never taken as one.
 #[tokio::test]
 async fn initial_overlay_admission_has_no_underlay_guess() {
     let (server, node, root, _) = identities();
@@ -152,6 +159,8 @@ async fn initial_overlay_admission_has_no_underlay_guess() {
     drop((overlay, additional, primary));
 }
 
+/// A lease refuses a certificate the ledger does not know before it replies
+/// to anything, even when the chain itself is valid.
 #[tokio::test]
 async fn additional_listener_refuses_unenrolled_certificate_before_proof_reply() {
     let (server, node, root, _) = identities();
