@@ -1,7 +1,7 @@
 # The untrusted server: threat model (U3)
 
-**Job:** JU3 · **Issue:** #801 · **Decision:** D491 (supersedes D8 and the D416
-trust line) · **Status:** the record of what the server may and may not do.
+**Job:** JU3 · **Issue:** #801 · **Decision:** D491 (supersedes D8, D246 and the
+D416 trust line) · **Status:** the record of what the server may and may not do.
 Nothing here is built by this note.
 **Sources:** the JUNT inventory, roadmap and questions on #801 (comments 1–3,
 read at `origin/dev` 20842c2d55), and the owner's answers to Q1–Q8
@@ -86,7 +86,7 @@ meets D491. Evidence for each row is in inventory comment 1 on #801.
 | Query replies, resize, notices | plaintext; the server filters query replies | inside the tunnel | U6–U8, U11 |
 | Remote hosts (leg B) | frames relayed in plaintext | inside the tunnel | U6–U8, U11 |
 | Direct lane | off in every build (waits for D434) | on, post-quantum | U4 (Q8 for iOS) |
-| Browser WASM mesh peer | developer switch, routes unmounted, silent fallback | default on, roster-pinned, counted fallback | U6 |
+| Browser WASM mesh peer | developer switch, routes unmounted, silent fallback | default on, roster-pinned; counted fallback only until U10/U11 removes the server path | U6 |
 | Browser extension tunnel | not built | the extension holds the WireGuard key | U7 |
 | Native clients (macOS, iOS) | `/v1/ws` through `infraternal-client-ffi` | node service or mesh | U8 (Q8) |
 | Fallback counter and server-path label (D432 steps 1–2) | not found | local counter, honest label | U1 |
@@ -131,7 +131,8 @@ meets D491. Evidence for each row is in inventory comment 1 on #801.
 | Roster keeper key | order changes, spend setup-key uses; cannot add a machine | — | keep (availability only) |
 | Mesh peer keys, endpoints, rules pushed by the coordinator | swap a peer's WireGuard key (man in the middle), add peers, change rules | keys must match the roster; rules admin-signed | U5, U13 |
 | Mesh SSH CA and login policy (D235) | log in as anyone, pose as a host | roster device keys plus signed rules | U14 |
-| Leg-B TLS leaf, relay leaf, server SSH identity, embedded node mesh key | pose as server or relay | — | keep (sees ciphertext only once traffic is end to end) |
+| Leg-B TLS leaf, relay leaf, server SSH identity | pose as server or relay | — | keep (sees ciphertext only once traffic is end to end) |
+| Embedded node mesh key (the node inside the server process) | end terminal tunnels for the server's own host, so a server compromise reads those terminals | kept only for coordinator roles (relay, roster keeper); never ends terminal or screen traffic. Terminals on the server's own host move to a separate infraternal agent service (D436) | before U10/U11 (§7) |
 | Web app JavaScript | serve a page that steals keys or typed text | extension verifies the served bundle (§6) | U22 |
 | Host install commands | run anything at install time | generated on the person's device (D416) | U15 |
 | Root upgrade password sealed to a server-delivered key | possibly read the sudo password | sealed to the roster-pinned host key | U15 |
@@ -157,8 +158,13 @@ have no node service (the server's own host, rootless hosts, macOS hosts) must
 end the tunnel themselves before U10 turns the server path off. The likely
 shape is inside the infraternal agent, in userspace, as the browser peer
 does. That work is a prerequisite for U10. It does not add a compat path.
+On the server's own host, the tunnel ends in that host's separate infraternal
+agent service (D436), never in the node embedded in the server process (§5.3).
 
 ## 8. Review rule: every new surface is born end to end
+
+This is a process rule for reviewers that enforces D491 (Q1). It is not part
+of the owner's answers recorded in D491.
 
 Every new surface (VNC, files, clipboard, the server Browser kind, feedback,
 push, and anything later) must carry its content end to end from its first

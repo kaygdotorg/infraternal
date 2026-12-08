@@ -825,6 +825,9 @@ access (#341 B19).
        coordinators (see D416). All HA is Enterprise, including the manual
        standby ("all ha in ent"), consistent with this decision; D19 stays
        for Community.
+     - *Superseded on 2026-12-08 by the owner (#801):* see D491. The server
+       is no longer the trust anchor: it is untrusted for content and for
+       authority.
 137. **Transport proof before UI (T7):** the orchestrator enrolls o1, o2 and
      minipc01 with the operator join command and runs chaos tests
      (NetBird/Tailscale restarts, agent restarts, network loss, a 300 ms+
@@ -6069,6 +6072,7 @@ access (#341 B19).
        traffic. not that we consider server as compromised. it's more about
        never caring if the server is compromised or not! it's trusted for now
        and we are slowly moving to an untrusted design."
+       *Superseded on 2026-12-08 by the owner (#801):* see D491.
 
 425. **Approval links on every surface, additive rules, one search core, the
      test server (owner, 2026-12-02, #686, #580, #691):**
@@ -7036,7 +7040,7 @@ access (#341 B19).
      - **Rejected:** thin LTO for test deploys; changing production's
        optimisation level.
 491. **The server is untrusted for content and authority (owner, 2026-12-08,
-     #801, Q1–Q8; supersedes D8 and the D416 trust line; builds on D427,
+     #801, Q1–Q8; supersedes D8, D246 and the D416 trust line; builds on D427,
      D432, D437, D449):** the server is trusted to stay up and to hold the
      metadata listed in `docs/design/untrusted-server.md` §3. It cannot read
      traffic or stored data, and it cannot grant access. The owner's answers,
@@ -7071,8 +7075,6 @@ access (#341 B19).
      - **Q8, iOS direct lane:** "Measure AWS-LC vs mesh-only". Meaning: a
        job measures AWS-LC built for iOS against iOS reaching hosts only
        through GotaTun before anything is chosen.
-     - **Review rule:** every new surface is born end to end and passes the
-       blindness canary (U2) before it merges.
      - **Rejected:** untrusted for content only, with the server keeping
        authority (a forged permit reads the shell over the "end-to-end"
        path); keeping D8 with D427 as a goal; a separate web origin for the
