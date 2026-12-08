@@ -7000,3 +7000,33 @@ access (#341 B19).
      unchanged. Today's Paper sidebar (#ededec) fails AA for the quietest
      text, and the soft tone must pass AA for every text step in all themes.
      - **Rejected:** clear, raised, keeping today's tone.
+489. **Client core: web words stay in TypeScript, one wording, ts-rs (owner,
+     2026-12-07, #781; follows D485):** "agreed" to J1988 Q1-Q4. The Rust
+     words bundle in WASM gave the same words but was worse on download
+     (11.6x), first use (9 ms Chromium, 48 ms Safari), each call (8-21x) and
+     memory, so under D485 it does not ship on the web.
+     - The web keeps its words in TypeScript. One shared test-vector file
+       (inputs and expected words) is read by both the TypeScript and Rust
+       tests, so the copies cannot drift. TUI, CLI and iOS use the Rust words.
+     - Where copies disagree: compact "5m ago" in rows, long "2 hours ago" in
+       sentences, both rounding down; byte sizes in decimal units (kB).
+     - Next slice: measure the D418 app-shell layout core with the same stop
+       rule.
+     - TypeScript types from Rust are generated with ts-rs.
+     - **Rejected:** WASM words on the web; tsify (56 errors on our types);
+       typeshare (cannot read our externally tagged enums).
+490. **Faster release builds, same binaries (owner, 2026-12-07, #780; adds to
+     D481):** the owner asked to cut the hour a deploy build takes and chose
+     the recommendations. One deploy today runs five static release builds
+     (server, host payload x2 architectures, session x2) one after another,
+     each with fat LTO and `codegen-units = 1`, from an empty target in the
+     Nix sandbox on a loaded host.
+     - Dependencies are built once per Cargo.lock as their own cached step,
+       so a deploy compiles only our crates.
+     - The five pieces build in parallel on the matching hosts (aarch64 on
+       build01, x86_64 on compute01) in a reserved slot.
+     - Automatic test deploys build only the pieces the test server uses.
+     - Fat LTO and `codegen-units = 1` stay for every build, including test
+       deploys, so the test server runs the exact binary that ships.
+     - **Rejected:** thin LTO for test deploys; changing production's
+       optimisation level.

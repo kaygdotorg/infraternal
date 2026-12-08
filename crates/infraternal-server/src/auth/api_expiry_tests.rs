@@ -43,6 +43,16 @@ async fn expiry(auth: &Auth, key: &str) -> i64 {
         .unwrap()
 }
 
+/// Read the stored deadline after the verifier has moved to ended-key history.
+async fn ended_expiry(auth: &Auth, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT expires_at FROM api_key_ended WHERE id=?")
+        .bind(id)
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap()
+}
+
+/// An expired key and an unknown bearer receive the same authorization error.
 #[tokio::test]
 async fn api_key_expiry_boundary_and_unknown_have_the_same_error() {
     let f = fixture().await;
@@ -61,6 +71,41 @@ async fn api_key_expiry_boundary_and_unknown_have_the_same_error() {
     }
     // An unsuccessful use cannot revive an expired key.
     assert!(f.auth.api_authorize(&expired, "hosts:read").await.is_err());
+}
+
+/// Expiry first observed through a bearer call archives display facts and drops its verifier.
+#[tokio::test]
+async fn an_expired_bearer_keeps_only_its_ended_record() {
+    let f = fixture().await;
+    let key = key(&f).await;
+    let verifier = hash(&key);
+    let deadline = expiry(&f.auth, &key).await;
+    f.auth.set_test_http_time(deadline);
+
+    assert!(matches!(
+        f.auth.api_authorize(&key, "hosts:read").await,
+        Err(Error::Denied)
+    ));
+    let verifier_remains: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_keys WHERE token_hash=?)")
+            .bind(&verifier)
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert!(!verifier_remains);
+    let ended: (String, String, i64) =
+        sqlx::query_as("SELECT reason,ended_by,ended_at FROM api_key_ended WHERE name='cli'")
+            .fetch_one(&f.auth.pool)
+            .await
+            .unwrap();
+    assert_eq!(ended, ("expired".into(), "system".into(), deadline));
+
+    // Keep the browser session's test clock at fixture time while reading the ended key.
+    let listed = f.auth.api_list(&f.session, NOW).await.unwrap();
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["state"], "ended");
+    assert_eq!(listed[0]["reason"], "expired");
 }
 
 #[tokio::test]
@@ -95,6 +140,7 @@ async fn api_key_use_slides_expiry_only_once_per_hour() {
 async fn api_key_denied_scope_never_renews_and_revocation_stays_immediate() {
     let f = fixture().await;
     let key = key(&f).await;
+    let id = fixture_key_id(&f.auth, &hash(&key)).await;
     f.auth.set_test_http_time(NOW + 3600);
     assert!(matches!(
         f.auth.api_authorize(&key, "terminal:connect").await,
@@ -102,7 +148,7 @@ async fn api_key_denied_scope_never_renews_and_revocation_stays_immediate() {
     ));
     assert_eq!(expiry(&f.auth, &key).await, NOW + 2_592_000);
     f.auth.api_authorize(&key, "hosts:read").await.unwrap();
-    revoke_fixture_key(&f.auth, &f.session, &hash(&key), NOW + 1).await;
+    revoke_fixture_key(&f.auth, &f.session, &id, NOW + 1).await;
     assert!(matches!(
         f.auth.api_authorize(&key, "hosts:read").await,
         Err(Error::Denied)
@@ -175,11 +221,13 @@ async fn api_key_upgrade_starts_thirty_days_at_migration_once() {
     ));
 }
 
+/// A shorter owner policy ends existing keys at its new deadline.
 #[tokio::test]
 async fn api_key_lifetime_settings_validate_and_apply_to_existing_keys() {
     use axum::http::StatusCode;
     let f = fixture().await;
     let key = key(&f).await;
+    let id = fixture_key_id(&f.auth, &hash(&key)).await;
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -228,7 +276,7 @@ async fn api_key_lifetime_settings_validate_and_apply_to_existing_keys() {
         Err(Error::Denied)
     ));
     assert_eq!(
-        expiry(&f.auth, &key).await,
+        ended_expiry(&f.auth, &id).await,
         NOW + 86_400,
         "shortened deadline is persisted without renewal"
     );
@@ -425,6 +473,7 @@ async fn api_key_expiry_is_resampled_after_database_wait() {
     use std::{future::Future, task::Poll};
     let f = fixture().await;
     let key = key(&f).await;
+    let id = fixture_key_id(&f.auth, &hash(&key)).await;
     let deadline = NOW + 30 * 86400;
     let held = f.auth.pool.acquire().await.unwrap();
     f.auth.set_test_http_time(deadline - 1);
@@ -440,7 +489,7 @@ async fn api_key_expiry_is_resampled_after_database_wait() {
         matches!(authorization.await, Err(Error::Denied)),
         "time sampled before waiting must not renew an expired key"
     );
-    assert_eq!(expiry(&f.auth, &key).await, deadline);
+    assert_eq!(ended_expiry(&f.auth, &id).await, deadline);
 }
 
 /// D383: a permanent inactivity setting does not extend a hard deadline.
