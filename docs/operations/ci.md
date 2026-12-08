@@ -45,9 +45,9 @@ to `kayg/infraternal` can run any code as `infraternal` on the machine. Keep
 write access to the repository to people you would give that account. The
 runner is registered for this one repository only (below), never globally.
 
-Unrelated, already present: `.forgejo/workflows/ci.yml` asks for a `docker`
-runner. Nothing provides that label, so its run will wait; this slice does not
-change it.
+The older `.forgejo/workflows/ci.yml` asks for a `docker` runner that does not
+exist, so its push and pull_request triggers are switched off (manual only)
+until a container-capable runner is added.
 
 ## Check the configuration builds (no activation)
 
