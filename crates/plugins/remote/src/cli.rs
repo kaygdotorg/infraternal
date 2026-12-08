@@ -123,9 +123,16 @@ pub fn agent_actions() -> Vec<ActionDefinition> {
             [
                 "Run it as the account whose user service should move, on Linux.",
                 "Use --dry-run to check the machine and see each step.",
-                "The host keeps its identity, enrolment, sessions and data.",
+                "The host keeps its identity and enrolment; saved sessions stay in the user service's directory.",
             ],
-            JsonSchema::empty_object(),
+            // `dry_run` is declared so the parser has the `--dry-run` flag the command reads.
+            JsonSchema::object(
+                [(
+                    "dry_run".to_owned(),
+                    JsonSchema::boolean("Only check this machine and show each step."),
+                )],
+                [],
+            ),
             JsonSchema::command_result(),
             ActionContract::new(
                 ActionTarget::Global,
