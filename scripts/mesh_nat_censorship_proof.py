@@ -75,6 +75,20 @@ the GotaTun engine (#260).
 Use `--direct-case` to exercise traffic from both ends, coordinator unavailability,
 or a healthy path with 1% loss and 200 ms jitter. The inherited control fixture can
 forward private wakes for the already admitted pair.
+
+Functional mode (the gate)
+--------------------------
+Without flags, the direct-cut cases also judge time: the first reply after a cut, a
+restart or a stall must come within 2 s. That is a measurement and only means something
+on a quiet machine. The `mesh carrier recovery` gate row passes `--functional` because it
+runs on shared, loaded CI hosts (docs/ENGINEERING.md P3, #798). In that mode every wait
+for an event the case expects (a reply through the relay, a candidate link, a saved-list
+commit) has one generous overall timeout, `FUNCTIONAL_EVENT_TIMEOUT_SECONDS`, and the
+verdict checks what happened, not how fast. The rows still print every latency. On a
+quiet host the first reply after a cut takes about 1.5 s. Under load it has taken 4 s,
+and the old 2 s window then failed working paths. Windows in which something must *not*
+happen (an unproved list must not commit, an idle candidate must stay quiet) and the
+waits for product timers to expire stay as they are in both modes.
 When a case fails, the outer process prints the tail of each node's log, so the gate
 log shows the failure even though the gate deletes its scratch directory.
 
@@ -124,6 +138,11 @@ LOAD_SECONDS = 8.0
 DPI_LOAD_SECONDS = 24.0
 # Span the existing WireGuard keepalive interval when comparing idle costs.
 DIRECT_CUT_IDLE_SECONDS = 30
+# In functional mode, the one overall timeout for any event a case expects. It is about
+# ten times the quiet-host latency, and well inside the profile cap.
+FUNCTIONAL_EVENT_TIMEOUT_SECONDS = 15.0
+# Set from `--functional` in main(), in both the outer and the inner process (module docs).
+FUNCTIONAL = False
 # How many lines of each node's log a failed case prints.
 FAILURE_LOG_LINES = 40
 # The documentation prefix that plays the public internet.
@@ -134,6 +153,22 @@ SERVER_ADDRESS = f"{CORE_PREFIX}.10"
 PRESENCE_POLL_SECONDS = 5.0
 # How long the server watches both nodes before the pair is opened: one 25 s keepalive plus two polls.
 WARMUP_SECONDS = 35.0
+
+
+def event_wait(budget: float) -> float:
+    """How long to wait for an event the case expects.
+
+    A measuring run uses the case's own `budget`, so a slow event fails it. Functional
+    mode waits up to `FUNCTIONAL_EVENT_TIMEOUT_SECONDS`, because a loaded host must not
+    fail a path that works (module docs). Every caller stops as soon as the event comes,
+    so the longer timeout costs nothing when the case passes.
+    """
+    return FUNCTIONAL_EVENT_TIMEOUT_SECONDS if FUNCTIONAL else budget
+
+
+def within(milliseconds: float | None, budget_ms: float) -> bool:
+    """Whether a measured latency happened, and, in a measuring run, came within `budget_ms`."""
+    return milliseconds is not None and (FUNCTIONAL or milliseconds <= budget_ms)
 
 
 @dataclass(frozen=True)
@@ -1162,7 +1197,7 @@ def cut_direct(
     pinger = pingers[-1]
     # sleep: wait beyond the 5.5 s install grace before testing an established pair.
     time.sleep(6 + phase_ms / 1000)
-    if pinger.first_after(time.monotonic(), 1) is None:
+    if pinger.first_after(time.monotonic(), event_wait(1)) is None:
         raise RuntimeError("the direct path did not settle before the cut")
     if any(relay_status(node).get("relayed") for node in members):
         raise RuntimeError("the pair used a relay before the cut")
@@ -1327,7 +1362,7 @@ def handoff(members, pinger, listed, replacement, candidate_stats, stop_saved) -
     """Require live delivery and persistence after the previous carrier closes."""
     for member in members:
         assert member.call("mesh.relays", replacement).get("accepted")
-    until = time.monotonic() + 2
+    until = time.monotonic() + event_wait(2)
     while time.monotonic() < until and not candidate_stats()["links"]:
         # sleep: observe the candidate registration before closing the old carrier.
         time.sleep(0.02)
@@ -1335,8 +1370,8 @@ def handoff(members, pinger, listed, replacement, candidate_stats, stop_saved) -
     linked = candidate_stats()["links"] > 0
     start = time.monotonic()
     stop_saved()
-    reply = pinger.first_after(start, 2, sent_after=True)
-    while time.monotonic() - start < 2:
+    reply = pinger.first_after(start, event_wait(2), sent_after=True)
+    while time.monotonic() - start < event_wait(2):
         if all(saved_relays(member) == replacement["relays"] for member in members):
             return {"kept_until_linked": kept and linked, "committed": True, "delivered": reply is not None,
                     "elapsed_ms": round((time.monotonic() - start) * 1000, 3)}
@@ -1351,8 +1386,8 @@ def unproved_handoff(members, pinger, listed, replacement, candidate_stats) -> d
     for member in members:
         reply = member.call("mesh.relays", additive)
         assert reply.get("accepted"), reply
-    delivered_on_previous = pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
-    until = time.monotonic() + 2
+    delivered_on_previous = pinger.first_after(time.monotonic(), event_wait(2), sent_after=True) is not None
+    until = time.monotonic() + event_wait(2)
     while time.monotonic() < until and not candidate_stats()["links"]:
         # sleep: let the staged carrier link while payload is still on the saved carrier.
         time.sleep(0.02)
@@ -1370,7 +1405,7 @@ def unproved_handoff(members, pinger, listed, replacement, candidate_stats) -> d
     saved = all(saved_relays(member) == listed["relays"] for member in members)
     active = all(any(pair.get("via") == RELAY_NAME for pair in relay_status(member).get("relayed", []))
                  for member in members)
-    delivered = pinger.first_after(time.monotonic(), 2, sent_after=True) is not None
+    delivered = pinger.first_after(time.monotonic(), event_wait(2), sent_after=True) is not None
     return {"candidate_links": linked, "kept_startup_list": saved,
             "kept_previous_carrier": active, "delivered": delivered,
             "kept_when_added": kept_when_added, "linked_when_added": linked_when_added,
@@ -1391,7 +1426,7 @@ def candidate_idle(topology, members, pinger, replacement, candidate_stats) -> d
         }}""")
     for member in members:
         assert member.call("mesh.relays", replacement).get("accepted")
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + event_wait(2)
     linked = False
     while time.monotonic() < deadline:
         if candidate_stats()["links"]:
@@ -1417,12 +1452,12 @@ def same_name_address(members, pinger, replacement, candidate_stats, stop_saved)
     """Hold one live registration per peer until the previous relay closes."""
     for member in members:
         assert member.call("mesh.relays", replacement).get("accepted")
-    delivered_while_old_live = pinger.first_after(time.monotonic(), 1, sent_after=True) is not None
+    delivered_while_old_live = pinger.first_after(time.monotonic(), event_wait(1), sent_after=True) is not None
     early_hosts = candidate_stats()["hosts"]
     started = time.monotonic()
     stop_saved()
     restored = None
-    while time.monotonic() - started < 2:
+    while time.monotonic() - started < event_wait(2):
         if candidate_stats()["links"]:
             restored = pinger.first_after(time.monotonic(), 0.25, sent_after=True)
             if restored is not None:
@@ -1444,38 +1479,51 @@ def one_way_dead_address(topology, members, pingers, targets, replacement) -> di
         pinger.stop()
     # sleep: let the last echo replies drain so only the one-way flow remains.
     time.sleep(1.5)
+    # The receiver stops at the expected count, or when nothing arrives for argv[3] seconds,
+    # counted from the previous packet or from its start. A slow start is therefore not a
+    # loss, and a run where every packet arrives ends at the last one. Real loss still
+    # fails the case through the count (#798).
     receiver = """import json, socket, sys, time
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind((sys.argv[1], 18231))
-s.settimeout(3)
+s.settimeout(float(sys.argv[3]))
 print("ready", flush=True)
 times = []
-while True:
+while len(times) < int(sys.argv[2]):
     try:
         s.recv(64)
         times.append(time.monotonic())
     except TimeoutError:
         break
 gaps = [round(b - a, 3) for a, b in zip(times, times[1:]) if b - a > 0.3]
-print(json.dumps({"received": len(times), "gaps": gaps}))
+print(json.dumps({"received": len(times), "gaps": gaps, "first_at": times[0] if times else None}))
 """
     sender = """import socket, sys, time
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+print(time.monotonic(), flush=True)
 for sequence in range(int(sys.argv[2])):
     s.sendto(str(sequence).encode(), (sys.argv[1], 18231))
     # sleep: pace the one-way flow at 20 packets per second.
     time.sleep(0.05)
 """
+    idle = event_wait(3)
 
     def phase(count: int) -> dict:
+        """Send `count` packets from A to B and report what arrived and when."""
         with subprocess.Popen(
-            ["ip", "netns", "exec", topology.nodes["B"], "python3", "-c", receiver, targets[0]],
+            ["ip", "netns", "exec", topology.nodes["B"], "python3", "-c", receiver, targets[0],
+             str(count), str(idle)],
             stdout=subprocess.PIPE, text=True,
         ) as sink:
             assert sink.stdout.readline().strip() == "ready"
-            ns(topology.nodes["A"], "python3", "-c", sender, targets[0], str(count))
-            out, _ = sink.communicate(timeout=10)
-        return {"sent": count, **json.loads(out)}
+            launched = time.monotonic()
+            sending = float(ns(topology.nodes["A"], "python3", "-c", sender, targets[0], str(count)).split()[0])
+            out, _ = sink.communicate(timeout=idle + 10)
+        result = json.loads(out)
+        first = result.pop("first_at")
+        # Both clocks are the host's monotonic clock: the namespaces share it.
+        return {"sent": count, **result, "sender_start_ms": round((sending - launched) * 1000, 3),
+                "first_delivery_ms": round((first - sending) * 1000, 3) if first is not None else None}
 
     control = phase(100)
     # Nothing listens on the next port: the replacement fixture holds only its own.
@@ -1495,8 +1543,8 @@ def stalled_relay(topology, members, pingers, targets, replacement, candidate_st
     outgoing = pingers[-1]
     reverse = Pinger(topology.nodes["B"], targets[1])
     pingers.append(reverse)
-    assert outgoing.first_after(time.monotonic(), 1, sent_after=True) is not None
-    assert reverse.first_after(time.monotonic(), 1, sent_after=True) is not None
+    assert outgoing.first_after(time.monotonic(), event_wait(1), sent_after=True) is not None
+    assert reverse.first_after(time.monotonic(), event_wait(1), sent_after=True) is not None
     before = control_saved("stats")
     assert before["hosts"] == 2 and before["links"] == 1 and candidate_stats()["hosts"] == 0
     assert control_saved("drop-payload")["event"] == "payload-stopped"
@@ -1567,7 +1615,7 @@ def restart_linked_handoff(
     via = [next((pair.get("via") for pair in relay_status(member).get("relayed", [])), None)
            for member in members]
     if stop_saved is not None and replies[0] is not None:
-        while time.monotonic() - started < 2 and saved_relays(members[0]) != replacement["relays"]:
+        while time.monotonic() - started < event_wait(2) and saved_relays(members[0]) != replacement["relays"]:
             # sleep: give the input observer time to commit the authenticated replacement.
             time.sleep(0.02)
     saved_after = saved_relays(members[0])
@@ -1839,6 +1887,9 @@ def wait_for_relay(
         # A TCP sender can wait for its next retransmit after the path is back.
         timeout = {"restart-handoff": 10, "restart-race": 8, "coordinator-resumes": 4,
                    "established-tcp-cut": 5, "port-only-tcp-cut": 5}.get(case, 2)
+        # An offline case expects no reply, so its window is an observation, not a wait.
+        if not case.endswith("-offline"):
+            timeout = event_wait(timeout)
         replies = [executor.submit(pinger.first_after, installed, timeout, sent_after=True)
                    for pinger in pingers]
         next_sample = installed
@@ -2367,6 +2418,8 @@ def outer(args: argparse.Namespace) -> int:
                         "--direct-case", args.direct_case]
             if args.skip_direct_idle or trial > 0:
                 command.append("--skip-direct-idle")
+        if args.functional:
+            command.append("--functional")
         started = time.monotonic()
         environment = {**os.environ, **kernel_tools, "TMPDIR": str(state)}
         if args.model == "relay":
@@ -2478,7 +2531,7 @@ def verdict(args: argparse.Namespace, rows: list[dict[str, object]]) -> int:
                                  or replacement.get("candidate_links", 0) > 0
                                  and replacement.get("kept_list_after_startup_replay")
                                  and replacement.get("kept_list_after_recovery")
-                                 and replacement["restart_reply_ms"] <= 2000)
+                                 and within(replacement["restart_reply_ms"], 2000))
                             for cut in cuts if (replacement := cut.get("replacement")))
             print(json.dumps({"trials": len(cuts), "previous_relay_restored": recovered}))
             return int(recovered != len(cuts))
@@ -2486,8 +2539,7 @@ def verdict(args: argparse.Namespace, rows: list[dict[str, object]]) -> int:
             recovered = sum(replacement.get("kept_list_after_startup_replay")
                             and replacement.get("committed_replacement")
                             and replacement.get("via") == [replacement_relay_name] * 2
-                            and replacement.get("restart_reply_ms") is not None
-                            and replacement["restart_reply_ms"] <= 2000
+                            and within(replacement.get("restart_reply_ms"), 2000)
                             for cut in cuts if (replacement := cut.get("replacement")))
             print(json.dumps({"trials": len(cuts), "replacement_carried": recovered}))
             return int(recovered != len(cuts))
@@ -2498,8 +2550,7 @@ def verdict(args: argparse.Namespace, rows: list[dict[str, object]]) -> int:
             return int(quiet != len(cuts))
         if args.direct_case == "same-name-address":
             moved = sum(handoff.get("early_hosts") == 0 and handoff.get("delivered_while_old_live")
-                        and handoff.get("replacement_reply_ms") is not None
-                        and handoff["replacement_reply_ms"] <= 2000
+                        and within(handoff.get("replacement_reply_ms"), 2000)
                         for cut in cuts if (handoff := cut.get("handoff")))
             print(json.dumps({"trials": len(cuts), "same_name_moved": moved}))
             return int(moved != len(cuts))
@@ -2517,7 +2568,7 @@ def verdict(args: argparse.Namespace, rows: list[dict[str, object]]) -> int:
         if args.direct_case == "stalled-relay":
             moved = sum(handoff.get("old_alive") and handoff.get("dropped", 0) > 0
                         and handoff.get("candidate_links", 0) > 0
-                        and handoff.get("reply_ms") is not None and handoff["reply_ms"] <= 2000
+                        and within(handoff.get("reply_ms"), 2000)
                         for cut in cuts if (handoff := cut.get("handoff")))
             print(json.dumps({"trials": len(cuts), "stalled_relay_recovered": moved}))
             return int(moved != len(cuts))
@@ -2558,7 +2609,7 @@ def verdict(args: argparse.Namespace, rows: list[dict[str, object]]) -> int:
             and (required_wakes is None or [bool(n) for n in cut.get("control_wakes", [])] == required_wakes)
             and (args.direct_case != "coordinator-resumes" or sum(cut["control_wakes"]) >= 2)
             and (args.direct_case not in {"established-tcp-cut", "port-only-tcp-cut"}
-                 or cut.get("first_wake_ms") is not None and cut["first_wake_ms"] < 2_000)
+                 or within(cut.get("first_wake_ms"), 2_000))
             and (args.direct_case != "port-only-tcp-cut" or
                  cut.get("port_only_checks", 0) > 0 and cut.get("services_blocked_direct")
                  and cut.get("services_blocked_relay"))
@@ -2569,7 +2620,7 @@ def verdict(args: argparse.Namespace, rows: list[dict[str, object]]) -> int:
         limit = 4_000 if args.direct_case in {
             "coordinator-resumes", "established-tcp-cut", "port-only-tcp-cut",
         } else 2_000
-        return int(len(cuts) != len(recovered) or spread["max_ms"] >= limit)
+        return int(len(cuts) != len(recovered) or not FUNCTIONAL and spread["max_ms"] >= limit)
     if args.relay_https_fixture:
         for row in rows:
             if "harness_error" in row:
@@ -2632,8 +2683,13 @@ def main() -> None:
         "candidate-idle", "same-name-address", "stalled-relay", "one-way-dead-address",
     ), help="select the traffic direction and coordinator availability for the direct-path proof")
     parser.add_argument("--skip-direct-idle", action="store_true", help="skip the 30 second idle baseline")
+    parser.add_argument("--functional", action="store_true",
+                        help="judge what happened, not how fast: wait for expected events up to "
+                             f"{FUNCTIONAL_EVENT_TIMEOUT_SECONDS:.0f} s (for loaded gate hosts)")
     parser.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    global FUNCTIONAL
+    FUNCTIONAL = args.functional
     if args.list:
         print(json.dumps([asdict(scenario) for scenario in SCENARIOS], indent=2))
         return

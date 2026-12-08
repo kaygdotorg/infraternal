@@ -88,6 +88,8 @@ verify_privileged() {
 }
 
 # Run the real carrier fault proof for both engines in every full gate.
+# `--functional`: this row proves recovery happens, not how fast. Gate hosts are shared
+# and loaded, and the 2 s latency checks failed working paths there (#798, docs/ENGINEERING.md P3).
 verify_mesh_carriers() (
     local scratch case
     scratch="$(mktemp -d "${TMPDIR:-/tmp}/m.XXXX")" || return
@@ -100,7 +102,7 @@ verify_mesh_carriers() (
         successful-handoff unproved-handoff stalled-relay one-way-dead-address; do
         python3 scripts/mesh_nat_censorship_proof.py \
             --model relay --scenario full-cone-both --direct-cuts 1 --direct-case "$case" \
-            --skip-direct-idle --scratch "$scratch/gotatun" \
+            --skip-direct-idle --functional --scratch "$scratch/gotatun" \
             --binary "$CARGO_TARGET_DIR/debug/infraternal" \
             --coordinator "$CARGO_TARGET_DIR/debug/examples/coordinator_fixture" \
             --relay-fixture "$CARGO_TARGET_DIR/debug/examples/relay_fixture" || return
