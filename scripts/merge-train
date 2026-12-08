@@ -163,27 +163,41 @@ def ready_entries(git):
     """The ready tags as queue entries, oldest tag first.
 
     An entry is {name, tag, tag_object, sha, message, issue, created}. A lightweight tag has no
-    message to merge with, so it is reported and left alone.
+    message to merge with, and an annotated tag on anything but a commit (a tree, a blob, another
+    tag) has nothing to merge; both are reported and left alone.
+
+    The list is read in two steps so that no tag message can break the parsing: one line per tag
+    with only fixed-shape fields (ref names hold no NUL or newline), then each message on its own.
+    A line that does not have the expected fields is reported and skipped, never fatal.
     """
-    fmt = "%(refname:strip=2)%00%(objecttype)%00%(objectname)%00%(*objectname)%00%(taggerdate:unix)%00%(contents)%01"
+    fmt = "%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)%00%(taggerdate:unix)"
     out = git("for-each-ref", "--sort=taggerdate", f"--format={fmt}", "refs/tags/ready/")
     entries = []
-    for record in out.split("\x01"):
-        record = record.lstrip("\n")
-        if not record:
+    for line in out.splitlines():
+        fields = line.split("\x00")
+        if len(fields) != 6:
+            log("ready_ignored", line=line[:200], reason="unexpected for-each-ref output")
             continue
-        tag, kind, tag_object, sha, created, message = record.split("\x00")
+        ref, kind, tag_object, target_kind, sha, created = fields
+        tag = ref.removeprefix("refs/tags/")
         name = tag.removeprefix("ready/")
         if kind != "tag":
             log("ready_ignored", name=name, reason="lightweight tag: use `scripts/merge-train ready`")
             continue
+        if target_kind != "commit":
+            log("ready_ignored", name=name, reason=f"the tag points at a {target_kind or 'nothing'}, not a commit")
+            continue
         if not NAME.fullmatch(name):
             log("ready_ignored", name=name, reason="name must be letters, digits, '.', '_' or '-'")
             continue
-        found = ISSUE.search(message)
+        message = git("for-each-ref", "--format=%(contents)", ref, check=False)
+        if message.returncode:
+            log("ready_ignored", name=name, reason=f"cannot read the tag message: {message.stderr.strip()[:200]}")
+            continue
+        found = ISSUE.search(message.stdout)
         entries.append({"name": name, "tag": tag, "tag_object": tag_object, "sha": sha,
-                        "message": message.rstrip() + "\n", "issue": int(found.group(1)) if found else None,
-                        "created": int(created or 0)})
+                        "message": message.stdout.rstrip() + "\n", "issue": int(found.group(1)) if found else None,
+                        "created": int(created) if created.isdigit() else 0})
     return entries
 
 

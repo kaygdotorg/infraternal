@@ -359,6 +359,30 @@ class TrainTests(unittest.TestCase):
         self.assertEqual(self.gate.gated, [])
         self.assertEqual(summary["landed"], [])
 
+    def test_tag_on_a_tree_is_ignored(self):
+        """An annotated ready tag on a tree (not a commit) is skipped; the other branch lands."""
+        self.branch("j1-a", {"a.rs": "a\n"})
+        tree = self.seed("rev-parse", "dev^{tree}")
+        self.seed("tag", "-a", "-m", "Merge (#5)", "ready/j0-tree", tree)
+        self.seed("push", "-q", "origin", "refs/tags/ready/j0-tree")
+        summary = self.train().run()
+        self.assertEqual([e["name"] for e in summary["landed"]], ["j1-a"])
+        self.assertEqual(summary["dropped"], [])
+
+    def test_odd_bytes_in_a_message_do_not_break_the_queue(self):
+        """A merge message holding the old record separator (\\x01) still parses, whole."""
+        self.branch("j1-a", {"a.rs": "a\n"}, ready=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            mt.mark_ready(self.seed, "j1-a", "Merge j1-a (#7)\n\nodd \x01 byte\x01\n")
+        self.branch("j2-b", {"b.rs": "b\n"})
+        self.git.fetch()
+        entries = mt.ready_entries(self.git)
+        self.assertEqual([e["name"] for e in entries], ["j1-a", "j2-b"])
+        self.assertIn("odd \x01 byte", entries[0]["message"])
+        self.assertEqual(entries[0]["issue"], 7)
+        summary = self.train().run()
+        self.assertEqual([e["name"] for e in summary["landed"]], ["j1-a", "j2-b"])
+
     def test_ready_needs_an_issue_and_a_plain_name(self):
         """The ready command refuses a message without `#N` and a name with a slash."""
         self.branch("j1-a", {"a.rs": "a\n"}, ready=False)
