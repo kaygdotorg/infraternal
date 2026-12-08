@@ -474,13 +474,51 @@ fn link_target(link: &Path) -> Option<PathBuf> {
     Some(normal)
 }
 
+/// The machine-wide folders a release of ours can be installed in, on either OS.
+///
+/// `/opt/infraternal` holds unpacked releases, `/usr/local/lib/infraternal`
+/// the world-executable copy that server updates keep, and the system data
+/// folders keep `bin/` and `updates/` (D17, D395). Each is a full path, so
+/// a folder that merely happens to be called `infraternal` elsewhere (a
+/// user's home, a checkout, a scratch folder) is never one of them (#805).
+const SYSTEM_RELEASE_ROOTS: [&str; 4] = [
+    "/opt/infraternal",
+    "/usr/local/lib/infraternal",
+    LINUX_SYSTEM_BASE,
+    "/Library/Application Support/infraternal",
+];
+
+/// Every folder whose releases count as ours when the PATH link is published.
+///
+/// That is [`SYSTEM_RELEASE_ROOTS`], the environment's Linux system base (the
+/// same folder on a real machine), and this user's own data and state
+/// folders (`~/.local/share/infraternal` and the per-user server data folder),
+/// when `$HOME` is known.
+fn release_roots(environment: &Environment) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = SYSTEM_RELEASE_ROOTS.iter().map(PathBuf::from).collect();
+    roots.push(environment.linux_system_base.clone());
+    if let Ok(home) = environment.absolute_home() {
+        roots.push(home.join(".local/share/infraternal"));
+    }
+    if let Ok(state) = server_data_dir(Scope::User, environment) {
+        roots.push(state);
+    }
+    roots
+}
+
 /// Whether the symlink `link` points at a release of ours.
 ///
 /// Ours means: exactly `binary`, or a file named `infraternal`, `live` or
-/// `current` below a folder called `infraternal` (an install folder of any
-/// release, old or new). That is how an update recognises the previous
+/// `current` inside one of `roots` (the real install folders, see
+/// [`release_roots`]). That is how an update recognises the previous
 /// release's link and re-points it, while a link to `/usr/bin/other` is foreign.
-fn points_at_ours(link: &Path, binary: &Path) -> bool {
+///
+/// The target is judged by where it really is, never by the names of the
+/// folders above it: an earlier rule accepted any target with a folder
+/// called `infraternal` anywhere in its path, so on a machine whose account
+/// is named `infraternal` almost every link in that home counted as ours
+/// and would have been replaced (#805).
+fn points_at_ours(link: &Path, binary: &Path, roots: &[PathBuf]) -> bool {
     let Some(target) = link_target(link) else {
         return false;
     };
@@ -493,24 +531,29 @@ fn points_at_ours(link: &Path, binary: &Path) -> bool {
             .any(|ours| name == *ours)
     });
     named
-        && target.parent().is_some_and(|dir| {
-            dir.components()
-                .any(|part| part.as_os_str() == "infraternal")
-        })
+        && target
+            .parent()
+            .is_some_and(|dir| roots.iter().any(|root| dir.starts_with(root)))
 }
 
 /// Point `link` at `binary`: create it, re-point our own older link, never replace anything else.
 ///
-/// A regular file, a directory or a symlink to somewhere not ours is reported
+/// `release_roots` are the folders whose releases count as ours (production
+/// passes [`release_roots`]; tests pass their scratch install folder). A
+/// regular file, a directory or a symlink to somewhere not ours is reported
 /// as [`LinkOutcome::Foreign`] and left untouched. Re-pointing builds the new
 /// symlink beside the old one and renames it over, so `PATH` never sees a gap.
-pub fn publish_link(link: &Path, binary: &Path) -> io::Result<LinkOutcome> {
+pub fn publish_link(
+    link: &Path,
+    binary: &Path,
+    release_roots: &[PathBuf],
+) -> io::Result<LinkOutcome> {
     match std::fs::symlink_metadata(link) {
         Ok(meta) if meta.file_type().is_symlink() => {
             if link_target(link).as_deref() == Some(binary) {
                 return Ok(LinkOutcome::Current(link.to_owned()));
             }
-            if !points_at_ours(link, binary) {
+            if !points_at_ours(link, binary, release_roots) {
                 return Ok(LinkOutcome::Foreign(link.to_owned()));
             }
             // Known window (J719 P3): between the check above and the rename
@@ -574,7 +617,7 @@ pub fn link_for_install(
     environment: &Environment,
 ) -> Result<LinkOutcome, PathError> {
     match path_link(scope, environment)? {
-        Some(link) => publish_link(&link, binary)
+        Some(link) => publish_link(&link, binary, &release_roots(environment))
             .map_err(|error| PathError(format!("could not link {}: {error}", link.display()))),
         None => Ok(LinkOutcome::PathAdvice(
             binary.parent().map_or_else(PathBuf::new, Path::to_owned),
@@ -960,6 +1003,7 @@ mod tests {
     fn the_link_is_created_repointed_and_never_overwrites_foreign_files() {
         let root = scratch("link");
         let releases = root.join("data/infraternal/bin");
+        let roots = [root.join("data/infraternal")];
         std::fs::create_dir_all(&releases).unwrap();
         let (old, new) = (
             releases.join("infraternal"),
@@ -968,15 +1012,15 @@ mod tests {
         std::fs::create_dir_all(new.parent().unwrap()).unwrap();
         let link = root.join("bin/infraternal");
         assert_eq!(
-            publish_link(&link, &old).unwrap(),
+            publish_link(&link, &old, &roots).unwrap(),
             LinkOutcome::Created(link.clone())
         );
         assert_eq!(
-            publish_link(&link, &old).unwrap(),
+            publish_link(&link, &old, &roots).unwrap(),
             LinkOutcome::Current(link.clone())
         );
         assert_eq!(
-            publish_link(&link, &new).unwrap(),
+            publish_link(&link, &new, &roots).unwrap(),
             LinkOutcome::Repointed(link.clone())
         );
         assert_eq!(std::fs::read_link(&link).unwrap(), new);
@@ -985,14 +1029,14 @@ mod tests {
         let file = root.join("bin/other");
         std::fs::write(&file, "mine").unwrap();
         assert_eq!(
-            publish_link(&file, &new).unwrap(),
+            publish_link(&file, &new, &roots).unwrap(),
             LinkOutcome::Foreign(file.clone())
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
         let foreign = root.join("bin/foreign");
         std::os::unix::fs::symlink("/usr/bin/true", &foreign).unwrap();
         assert_eq!(
-            publish_link(&foreign, &new).unwrap(),
+            publish_link(&foreign, &new, &roots).unwrap(),
             LinkOutcome::Foreign(foreign.clone())
         );
         assert_eq!(
@@ -1034,6 +1078,7 @@ mod tests {
     fn relative_dangling_and_directory_links_are_judged_by_their_real_target() {
         let root = scratch("relink");
         let binary = root.join("data/infraternal/bin/infraternal");
+        let roots = [root.join("data/infraternal")];
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         std::fs::write(&binary, "elf").unwrap();
         let bin = root.join("bin");
@@ -1043,7 +1088,7 @@ mod tests {
         // A relative link through `..` to exactly this binary is current, and uninstall removes it.
         std::os::unix::fs::symlink("../data/infraternal/bin/../bin/infraternal", &link).unwrap();
         assert_eq!(
-            publish_link(&link, &binary).unwrap(),
+            publish_link(&link, &binary, &roots).unwrap(),
             LinkOutcome::Current(link.clone())
         );
         assert!(remove_link(&link, &binary).unwrap());
@@ -1051,7 +1096,7 @@ mod tests {
         // A relative link to an older release of ours is re-pointed.
         std::os::unix::fs::symlink("../data/infraternal/old/../old/infraternal", &link).unwrap();
         assert_eq!(
-            publish_link(&link, &binary).unwrap(),
+            publish_link(&link, &binary, &roots).unwrap(),
             LinkOutcome::Repointed(link.clone())
         );
         assert_eq!(std::fs::read_link(&link).unwrap(), binary);
@@ -1060,7 +1105,7 @@ mod tests {
         // `..` that leaves the install folder is not ours, even if a name matches.
         std::os::unix::fs::symlink("../data/infraternal/../elsewhere/infraternal", &link).unwrap();
         assert_eq!(
-            publish_link(&link, &binary).unwrap(),
+            publish_link(&link, &binary, &roots).unwrap(),
             LinkOutcome::Foreign(link.clone())
         );
         std::fs::remove_file(&link).unwrap();
@@ -1068,7 +1113,7 @@ mod tests {
         // A dangling link of ours (its release was deleted) is re-pointed.
         std::os::unix::fs::symlink(root.join("data/infraternal/gone/infraternal"), &link).unwrap();
         assert_eq!(
-            publish_link(&link, &binary).unwrap(),
+            publish_link(&link, &binary, &roots).unwrap(),
             LinkOutcome::Repointed(link.clone())
         );
         std::fs::remove_file(&link).unwrap();
@@ -1076,7 +1121,7 @@ mod tests {
         // A dangling foreign link stays exactly as it was.
         std::os::unix::fs::symlink("/nonexistent/other-tool", &link).unwrap();
         assert_eq!(
-            publish_link(&link, &binary).unwrap(),
+            publish_link(&link, &binary, &roots).unwrap(),
             LinkOutcome::Foreign(link.clone())
         );
         assert_eq!(
@@ -1089,11 +1134,71 @@ mod tests {
         // A directory at the link path is foreign and survives publish and uninstall.
         std::fs::create_dir(&link).unwrap();
         assert_eq!(
-            publish_link(&link, &binary).unwrap(),
+            publish_link(&link, &binary, &roots).unwrap(),
             LinkOutcome::Foreign(link.clone())
         );
         assert!(!remove_link(&link, &binary).unwrap());
         assert!(link.is_dir());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A folder named `infraternal` above the scratch folder never makes a link ours (#805).
+    ///
+    /// The CI account's home is `/home/infraternal`, so the earlier name rule
+    /// called a link to `<home>/anything/infraternal` ours and re-pointed it.
+    /// This test builds that shape on purpose, whatever `TMPDIR` is: every
+    /// target sits below a parent folder called `infraternal` but outside the
+    /// release root, and must stay foreign.
+    #[test]
+    fn a_folder_named_infraternal_above_the_target_does_not_make_it_ours() {
+        let home = scratch("home").join("infraternal");
+        let install = home.join("data/infraternal");
+        let binary = install.join("bin/infraternal");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "elf").unwrap();
+        let roots = [install.clone()];
+        let link = home.join("bin/infraternal");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+
+        for target in [
+            home.join("other-tool/infraternal"),
+            home.join("src/infraternal/target/release/infraternal"),
+            home.join("cache/live"),
+            home.join("data/elsewhere/current"),
+        ] {
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(
+                publish_link(&link, &binary, &roots).unwrap(),
+                LinkOutcome::Foreign(link.clone()),
+                "{}",
+                target.display()
+            );
+            assert_eq!(std::fs::read_link(&link).unwrap(), target);
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        // The same names inside the real install folder are still ours.
+        std::os::unix::fs::symlink(install.join("old/live"), &link).unwrap();
+        assert_eq!(
+            publish_link(&link, &binary, &roots).unwrap(),
+            LinkOutcome::Repointed(link.clone())
+        );
+        std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
+    }
+
+    /// Production roots are full paths: the user's own folders and the system install folders.
+    #[test]
+    fn release_roots_are_the_real_install_folders() {
+        let roots = release_roots(&linux());
+        for expected in [
+            "/opt/infraternal",
+            "/usr/local/lib/infraternal",
+            "/var/lib/infraternal",
+            "/home/someone/.local/share/infraternal",
+            "/home/someone/.local/state/infraternal",
+        ] {
+            assert!(roots.contains(&PathBuf::from(expected)), "{expected}");
+        }
+        assert!(!roots.iter().any(|root| root == Path::new("/home/someone")));
     }
 }
