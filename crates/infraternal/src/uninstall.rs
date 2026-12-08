@@ -53,7 +53,12 @@ enum SignIns {
 impl SignIns {
     /// Look at the current account's key store.
     fn read() -> Self {
-        match crate::sign_in::stored_sign_ins() {
+        Self::from_store(crate::sign_in::stored_sign_ins())
+    }
+
+    /// Classify one read of a key store; tests feed it a scratch store.
+    fn from_store(store: std::io::Result<Option<crate::sign_in::StoredSignIns>>) -> Self {
+        match store {
             Ok(Some(stored)) => Self::Stored(stored),
             Ok(None) => Self::None,
             Err(error) => Self::Unreadable(error.to_string()),
@@ -950,6 +955,104 @@ mod tests {
         );
         let (_, lines) = finish_sign_ins(&empty, false, || Ok(())).unwrap();
         assert_eq!(lines, ["Deleted the sign-in key file."]);
+    }
+
+    /// A private scratch key store; removed again when the test ends, pass or fail.
+    struct Store(std::path::PathBuf);
+
+    impl Store {
+        fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let directory = std::env::temp_dir().join(format!(
+                "uninstall-sign-ins-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
+            Self(directory)
+        }
+
+        fn file(&self) -> std::path::PathBuf {
+            self.0.join("credentials.json")
+        }
+
+        fn read(&self) -> SignIns {
+            SignIns::from_store(crate::sign_in::stored_sign_ins_in(&self.0))
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Uninstall deletes a readable key file, names its server and where to revoke the key,
+    /// and leaves the folder's other files (#802).
+    #[test]
+    fn finish_sign_ins_removes_the_key_file() {
+        let store = Store::new();
+        std::fs::write(
+            store.file(),
+            r#"{"version":1,"credentials":[{"server":"https://infra.example","device":"t","scopes":["status:read"],"api_key":"not-a-real-key"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(store.0.join("pins"), b"kept").unwrap();
+        let sign_ins = store.read();
+        assert!(
+            matches!(&sign_ins, SignIns::Stored(stored) if stored.servers == ["https://infra.example"])
+        );
+        let (facts, lines) = finish_sign_ins(&sign_ins, false, || {
+            crate::sign_in::remove_stored_sign_ins_in(&store.0)
+        })
+        .unwrap();
+        assert_eq!(facts["removed"], true);
+        assert_eq!(facts["servers"], json!(["https://infra.example"]));
+        assert_eq!(
+            lines[0],
+            "Deleted the sign-in keys for https://infra.example."
+        );
+        assert!(lines[1].starts_with("https://infra.example keeps listing"));
+        assert!(!store.file().exists());
+        assert!(store.0.join("pins").exists());
+    }
+
+    /// `--keep-state` keeps the key file and never calls the remover (#802).
+    #[test]
+    fn finish_sign_ins_keeps_the_key_file() {
+        let store = Store::new();
+        std::fs::write(
+            store.file(),
+            r#"{"version":1,"credentials":[{"server":"https://infra.example","device":"t","scopes":["status:read"],"api_key":"not-a-real-key"}]}"#,
+        )
+        .unwrap();
+        let sign_ins = store.read();
+        let (facts, lines) = finish_sign_ins(&sign_ins, true, || {
+            panic!("--keep-state must not remove keys")
+        })
+        .unwrap();
+        assert_eq!(facts["removed"], false);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("Keep the sign-in keys for https://infra.example in "));
+        assert!(store.file().exists());
+    }
+
+    /// A key file that is not valid JSON is reported as unreadable and left alone (#802).
+    #[test]
+    fn finish_sign_ins_leaves_an_unreadable_key_file() {
+        let store = Store::new();
+        std::fs::write(store.file(), b"{not json").unwrap();
+        let sign_ins = store.read();
+        assert!(matches!(sign_ins, SignIns::Unreadable(_)));
+        let (facts, lines) =
+            finish_sign_ins(&sign_ins, false, || panic!("an unreadable store stays")).unwrap();
+        assert_eq!(facts, json!({"removed": false}));
+        assert!(lines[0].starts_with(
+            "Keep the sign-in keys in ~/.config/infraternal: they could not be checked"
+        ));
+        assert!(store.file().exists());
     }
 
     /// Keeping enrollment changes the preview and leaves the service and network targets visible.

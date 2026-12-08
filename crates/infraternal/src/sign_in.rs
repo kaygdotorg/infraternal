@@ -778,7 +778,7 @@ pub(crate) fn stored_sign_ins() -> io::Result<Option<StoredSignIns>> {
 /// [`stored_sign_ins`] for the store in `directory`, read through the same locked, private
 /// boundary as sign-in. A missing folder or file is not created.
 #[cfg(any(machine_up, test))]
-fn stored_sign_ins_in(directory: &Path) -> io::Result<Option<StoredSignIns>> {
+pub(crate) fn stored_sign_ins_in(directory: &Path) -> io::Result<Option<StoredSignIns>> {
     match fs::symlink_metadata(directory.join(CREDENTIAL_FILE_NAME)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -812,7 +812,7 @@ pub(crate) fn remove_stored_sign_ins() -> io::Result<()> {
 /// [`remove_stored_sign_ins`] for the store in `directory`, under the sign-in lock, so a
 /// concurrent sign-in either finishes first or writes a fresh file afterwards.
 #[cfg(any(machine_up, test))]
-fn remove_stored_sign_ins_in(directory: &Path) -> io::Result<()> {
+pub(crate) fn remove_stored_sign_ins_in(directory: &Path) -> io::Result<()> {
     let locked = lock_private_directory(directory)?;
     match nix::unistd::unlinkat(
         &*locked.lock,
