@@ -182,14 +182,47 @@ bytes, so a key, an echo, a paste and an ACK can be told apart by size.
   128 / 256 / 512 / 1024 / full. Direct paths are not padded: the server
   does not see them.
 - The receiving shim needs the real length. It travels in the last two
-  bytes of the frame, masked with HMAC(mask key, the packet's first 16
-  bytes), where the mask key comes from the same X25519 pair secret that
-  already makes the opaque relay token (`PairSecret`,
-  `relay_path.rs:200-233`; `crates/plugins/relay/src/token.rs`) under its
-  own label. The first 16 bytes of a WireGuard packet hold its counter or
-  its ephemeral key, so every mask is fresh. The relay cannot read the
-  length; it works with every WireGuard engine (kernel and GotaTun) and
-  needs no engine change.
+  bytes of the frame, masked with a key derived per pair and per direction.
+  The relay cannot read the length; it works with every WireGuard engine
+  (kernel and GotaTun) and needs no engine change. The rules below are a
+  **proposal for MM3 (U-slice work), not a decision**; the review on #801
+  (REVIEW-U) asked for each of them.
+  - **Key, and post-quantum.** The mask key comes from the X25519 pair
+    secret that already makes the opaque relay token (`PairSecret`,
+    `relay_path.rs:200-233`; `crates/plugins/relay/src/token.rs`) under its
+    own label. On its own that is **classical only**: a relay that records
+    traffic today could recover every relayed packet's real length once
+    X25519 falls, even though the WireGuard content stays safe under its
+    post-quantum preshared key (D434). The proposal is to mix the pair's
+    WireGuard post-quantum preshared key into the derivation:
+    `mask_key = HKDF(salt = label, ikm = PairSecret ‖ PSK, info = sender
+    public key ‖ receiver public key)`. Today only the browser peer has
+    that key (`crates/infraternal-browser-peer/src/pq.rs`); node-to-node
+    pairs get it with #755 / U4. Until a pair has it, its length hiding is
+    classical only, and MM3 must say so in the code and on the issue.
+  - **Direction.** The sender's and receiver's public keys go into `info`
+    in that order, so the two directions of one pair use different keys and
+    never share a mask stream.
+  - **Mask and padding bytes.** The shim draws a keystream of
+    `padding + 2` bytes from ChaCha20 under the direction's mask key, with
+    the nonce taken from the packet's first 16 bytes (receiver index and
+    counter for data, sender index and ephemeral key for handshakes, so it
+    is fresh for every packet). The padding bytes **are** that keystream,
+    and the 2-byte length is XORed with its last two bytes. Zero or
+    constant padding would show the relay where the ciphertext ends, which
+    is the length we want to hide. The receiver only reads the trailer: it
+    does not need to check the padding.
+  - **Tampering.** The trailer is not authenticated by itself. A relay that
+    flips it makes the receiver cut the packet at the wrong place, and
+    WireGuard's own authentication then drops it. That is the same power as
+    dropping the packet, which a relay already has.
+  - **MTU.** The trailer must fit inside the relay datagram budget, so a
+    full-size bucket never exceeds the path MTU (for example 1452 + 4 + 2
+    bytes over IPv4 UDP). `mesh_mtu::for_relay_datagram` already subtracts
+    the WireGuard overhead and the 4-byte relay link id from Quinn's
+    `max_datagram_size`; MM3 adds the 2 trailer bytes to that subtraction,
+    so the relayed peer's mesh MTU drops by 2 and the "full" bucket is
+    computed from the same budget.
 - **Measured** (`scripts/bench/relay_padding.py`, 300 keystrokes with
   human gaps plus 20 screenfuls, hd01 private netns; see "Bench" below):
 
@@ -202,7 +235,11 @@ bytes, so a key, an echo, a paste and an ACK can be told apart by size.
   Crypto cost of the bigger plaintext (OpenSSL ChaCha20-Poly1305 on hd01):
   96 bytes 0.26 µs, 128 bytes 0.19 µs, 256 bytes 0.32 µs, 1424 bytes 1.52 µs
   per packet. Buckets cost nothing measurable; full-size padding costs about
-  1.3 µs and 11× the bytes on interactive traffic. Bulk output is made of
+  1.3 µs and 11× the bytes on interactive traffic. These numbers are the
+  inner AEAD only: the bench pads inside ChaCha20-Poly1305 and does **not**
+  run the outer shim mask (key derivation once per pair, then one short
+  keystream per packet on send and on receive). MM3 must measure that
+  outer mask cost on both ends before it claims a number. Bulk output is made of
   full packets already, so buckets add only the tail of each burst.
 - What it hides: which kind of small packet crossed (key vs paste vs ACK
   vs resize). What it does **not** hide: **when** packets cross. Keystroke
@@ -245,8 +282,8 @@ not there is data, and data waits for the next tick.
   `remote_host_bootstrap.address`, canvas targets (until U17), and the
   `detail_json` of rename rows in `mesh_audit`.
 - Design: one **names key** per account. A name is padded to 64 bytes (so
-  its length does not show) and sealed with AEAD, bound to the machine id;
-  the server stores only the sealed name. People's devices open names with
+  its length does not show) and sealed with AEAD; the server stores only the
+  sealed name. People's devices open names with
   the key from the D151 device wraps (#801 U16). The mesh needs names too:
   nodes answer mesh DNS from names the coordinator pushes
   (`crates/plugins/mesh/src/dns.rs`, `node_dns_reuse.rs`), so the key is
@@ -256,6 +293,27 @@ not there is data, and data waits for the next tick.
   host name sealed to the admins' device keys; the next admin device that is
   online seals it under the names key. Until then, it shows as its install
   id.
+- The rules below are a **proposal for MM5 (U-slice work), not a
+  decision**; the review on #801 (REVIEW-U) asked for each of them.
+  - **Rotation on removal.** Removing a machine (or a device) rotates the
+    names key: the next admin device online makes a new key, re-seals every
+    name under it, and wraps it again to the remaining devices and
+    machines. A removed or stolen machine keeps only the names it could
+    already read. Every rotation raises the key's generation number.
+  - **Binding.** The AEAD associated data is `(machine_id, generation)`, so
+    a sealed name cannot be moved to another machine, and a name sealed
+    under an older key generation is refused.
+  - **Who may write a name.** A name change is signed by the editing
+    admin's device key, the same signature as rule changes (D491 Q4,
+    silent, no extra tap). Clients and nodes check it against the roster
+    and refuse unsigned names. Holding the symmetric names key is therefore
+    not enough to forge a name, and the server cannot replay an older
+    signed name for the same machine, because each signed name carries
+    the generation and a per-machine counter that only goes up.
+  - **Join keys and the roster.** A joining machine takes the admins'
+    device keys only from the verified D449 roster, never from a list the
+    coordinator hands it. Otherwise a hostile server could put its own key
+    in that list and read the host name.
 - **Measured** (Python + OpenSSL on hd01, a proxy for WebCrypto and the
   Rust core): sealing 1,000 names 1.9 ms (AES-GCM) / 2.5 ms
   (ChaCha20-Poly1305), opening 1,000 names 1.4 / 1.5 ms. 92 stored bytes
@@ -323,7 +381,7 @@ not there is data, and data waits for the next tick.
 |---|---|---|---|---|
 | **MM1** | Retention as decided: one timer prune for G1–G4, prune-on-write removed, expired sessions swept, proxy audit rotation | no new wakeups; off the hot path | none (D147, D375, D430) | **now** |
 | **MM2** | Hour-bucket session and host-activity times | zero | none | **now** |
-| **MM3** | Relay size buckets in the relay shim, length masked with the pair key | +0.05 ms p50, +24 % bytes on relayed interactive traffic, ≤0.13 µs crypto | none | **now** |
+| **MM3** | Relay size buckets in the relay shim, length masked with the pair key | +0.05 ms p50, +24 % bytes on relayed interactive traffic, inner AEAD ≤0.13 µs; outer mask cost to measure on both ends | none | **now** |
 | **MM4** | Log lines without names; journald namespace with 30 days | shorter lines; one journald process (to measure) | real-root proof for the namespace | **now** (fields), namespace after proof |
 | **MM5a** | Drop plaintext name copies no feature needs | zero | none | **now** |
 | **MM6** | Fixed-size push payload | a few bytes | push branch merged | after the push merge |

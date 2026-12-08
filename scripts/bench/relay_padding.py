@@ -80,6 +80,9 @@ SCREEN_BYTES = 24 * 1024
 INNER_FMT = '!BIH'
 KIND_COVER, KIND_KEY, KIND_ECHO, KIND_ENTER, KIND_SCREEN = range(5)
 
+# A fixed bench-only key. It seals the inner payload only: this bench does
+# not run the outer relay-shim length mask (keystream per packet on send and
+# receive) that MM3 proposes, so its crypto numbers cover the inner AEAD only.
 KEY = bytes(range(32))
 
 
