@@ -42,30 +42,86 @@ async fn control(
     (endpoint, connection, channel)
 }
 
+/// The leased address every fixture here uses; clients dial from 127.0.0.2.
+const LEASED_IP: &str = "127.0.0.3";
+
+/// How many primary ports [`primary_with_lease`] tries before it gives up.
+const LEASE_ATTEMPTS: usize = 32;
+
+/// Start a primary listener on 127.0.0.1 and lease its port on [`LEASED_IP`].
+///
+/// A lease always binds the primary's port number (one shared endpoint
+/// answers on every address), so the test cannot ask the kernel for a free
+/// lease port. Port 0 on 127.0.0.1 only promises a port that is free there:
+/// any other socket on the host may already hold the same number on
+/// 127.0.0.3, and then the lease fails with `AddrInUse` (#798). In that case
+/// this drops the pair and starts again on a fresh port, at most
+/// [`LEASE_ATTEMPTS`] times. Every other error, and a lease that is not
+/// created, still fails the test at once.
+///
+/// Returns the fresh registry, the primary and the lease. Each attempt uses a new
+/// [`RemoteHosts`], so a failed attempt leaves nothing behind in the one the
+/// test gets.
+async fn primary_with_lease(
+    server: &Identity,
+    root: &X509,
+    store: &EnrollmentStore,
+) -> (RemoteHosts, RemoteListeners, AdditionalListener) {
+    for _ in 0..LEASE_ATTEMPTS {
+        let hosts = RemoteHosts::default();
+        let primary = RemoteListeners::start(
+            "127.0.0.1:0".parse().unwrap(),
+            server,
+            std::slice::from_ref(root),
+            store.clone(),
+            hosts.clone(),
+        )
+        .await
+        .unwrap();
+        match hosts.listen(LEASED_IP.parse().unwrap()).await {
+            Ok(lease) => return (hosts, primary, lease.expect("lease factory missing")),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+            Err(error) => panic!("lease on {LEASED_IP} failed: {error}"),
+        }
+    }
+    panic!("{LEASE_ATTEMPTS} primary ports were all held on {LEASED_IP}");
+}
+
+/// Lease [`LEASED_IP`] again on the primary's port after an earlier lease there
+/// was dropped.
+///
+/// The port is fixed now, so this cannot move to another one. It waits up to
+/// three seconds for a socket that briefly holds the number on 127.0.0.3 (a
+/// closing connection, or another test's short-lived bind) to go away. A
+/// holder that stays still fails the test.
+async fn lease_again(hosts: &RemoteHosts) -> AdditionalListener {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match hosts.listen(LEASED_IP.parse().unwrap()).await {
+            Ok(lease) => return lease.expect("lease factory missing"),
+            Err(error)
+                if error.kind() == io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("lease on {LEASED_IP} failed again: {error}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn additional_listener_keeps_underlay_address_and_retires_with_its_lease() {
     let (server, node, root, _) = identities();
     let (store, _pool, host_id, _) = super::revocation::admitted_store(&node, &root).await;
-    let hosts = RemoteHosts::default();
-    let primary = RemoteListeners::start(
-        "127.0.0.1:0".parse().unwrap(),
-        &server,
-        std::slice::from_ref(&root),
-        store,
-        hosts.clone(),
-    )
-    .await
-    .unwrap();
+    // The lease exists before the direct admission; it only adds an address,
+    // so the direct path below still sets the underlay as before.
+    let (hosts, primary, additional) = primary_with_lease(&server, &root, &store).await;
     let direct = control(primary.local_addr().unwrap(), "127.0.0.1:0", &node, &root).await;
     assert_eq!(
         hosts.0.lock().await[&host_id].ip,
         "127.0.0.1".parse::<std::net::IpAddr>().unwrap()
     );
-    let additional = hosts
-        .listen("127.0.0.3".parse().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
     let address = additional.local_addr().unwrap();
     assert_eq!(address.port(), primary.local_addr().unwrap().port());
     let overlay = control(address, "127.0.0.2:0", &node, &root).await;
@@ -84,21 +140,7 @@ async fn additional_listener_keeps_underlay_address_and_retires_with_its_lease()
 async fn initial_overlay_admission_has_no_underlay_guess() {
     let (server, node, root, _) = identities();
     let (store, _pool, host_id, _) = super::revocation::admitted_store(&node, &root).await;
-    let hosts = RemoteHosts::default();
-    let primary = RemoteListeners::start(
-        "127.0.0.1:0".parse().unwrap(),
-        &server,
-        std::slice::from_ref(&root),
-        store,
-        hosts.clone(),
-    )
-    .await
-    .unwrap();
-    let additional = hosts
-        .listen("127.0.0.3".parse().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+    let (hosts, primary, additional) = primary_with_lease(&server, &root, &store).await;
     let overlay = control(
         additional.local_addr().unwrap(),
         "127.0.0.2:0",
@@ -114,21 +156,7 @@ async fn initial_overlay_admission_has_no_underlay_guess() {
 async fn additional_listener_refuses_unenrolled_certificate_before_proof_reply() {
     let (server, node, root, _) = identities();
     let (store, _pool, _) = crate::enrollment::authority::tests::enrolled().await;
-    let hosts = RemoteHosts::default();
-    let _primary = RemoteListeners::start(
-        "127.0.0.1:0".parse().unwrap(),
-        &server,
-        std::slice::from_ref(&root),
-        store,
-        hosts.clone(),
-    )
-    .await
-    .unwrap();
-    let additional = hosts
-        .listen("127.0.0.3".parse().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+    let (hosts, _primary, additional) = primary_with_lease(&server, &root, &store).await;
     let mut endpoint = quinn::Endpoint::client("127.0.0.2:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(remote_quic::client_config(&node, &[root]).unwrap());
     if let Ok(connection) = endpoint
@@ -218,21 +246,7 @@ async fn ipv6_wildcard_listener_reuses_binding_and_preserves_ipv4_discovery() {
 async fn leased_tcp_admits_current_identity_releases_lease_and_keeps_primary_usable() {
     let (server, node, root, _) = identities();
     let (store, pool, host_id, fingerprint) = super::revocation::admitted_store(&node, &root).await;
-    let hosts = RemoteHosts::default();
-    let primary = RemoteListeners::start(
-        "127.0.0.1:0".parse().unwrap(),
-        &server,
-        std::slice::from_ref(&root),
-        store.clone(),
-        hosts.clone(),
-    )
-    .await
-    .unwrap();
-    let additional = hosts
-        .listen("127.0.0.3".parse().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+    let (hosts, primary, additional) = primary_with_lease(&server, &root, &store).await;
     let leased = additional.local_addr().unwrap();
     let mut lease = Some(additional);
     let mut peers = Vec::new();
@@ -329,11 +343,7 @@ async fn leased_tcp_admits_current_identity_releases_lease_and_keeps_primary_usa
 
     // The certificate retains the same TLS settings after durable revocation,
     // but the only application reply it may receive is final retirement.
-    let additional = hosts
-        .listen("127.0.0.3".parse().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+    let additional = lease_again(&hosts).await;
     let leased = additional.local_addr().unwrap();
     store
         .revoke("owner", host_id, now().unwrap())
@@ -485,22 +495,8 @@ async fn admitted_connection_moves_to_a_leased_address_and_back_without_readmiss
     use quinn::Runtime as _;
     let (server, node, root, _) = identities();
     let (store, _pool, host_id, _) = super::revocation::admitted_store(&node, &root).await;
-    let hosts = RemoteHosts::default();
-    let primary = RemoteListeners::start(
-        "127.0.0.1:0".parse().unwrap(),
-        &server,
-        std::slice::from_ref(&root),
-        store,
-        hosts.clone(),
-    )
-    .await
-    .unwrap();
+    let (hosts, primary, lease) = primary_with_lease(&server, &root, &store).await;
     let enrolled = primary.local_addr().unwrap();
-    let lease = hosts
-        .listen("127.0.0.3".parse().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
     let leased = lease.local_addr().unwrap();
     let path = PathSocket::new(
         quinn::TokioRuntime
@@ -594,21 +590,7 @@ async fn tcp_observer_counts_leased_and_primary_admission_and_nonempty_output() 
     let capture = Capture::start(|peer| peer.ip().is_loopback());
     let (server, node, root, _) = identities();
     let (store, _pool, host_id, _) = super::revocation::admitted_store(&node, &root).await;
-    let hosts = RemoteHosts::default();
-    let primary = RemoteListeners::start(
-        "127.0.0.1:0".parse().unwrap(),
-        &server,
-        std::slice::from_ref(&root),
-        store,
-        hosts.clone(),
-    )
-    .await
-    .unwrap();
-    let lease = hosts
-        .listen("127.0.0.3".parse().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+    let (hosts, primary, lease) = primary_with_lease(&server, &root, &store).await;
     let mut seen = Vec::new();
     for (index, address) in [lease.local_addr().unwrap(), primary.local_addr().unwrap()]
         .into_iter()
