@@ -120,7 +120,11 @@ pub(crate) fn run_action(
 }
 
 /// Resolve the local control runtime, keeping an explicit operator selection authoritative.
-fn action_state(
+///
+/// Every local command that talks to the running infraternal agent uses this, so a user
+/// service installed with its own `--state` directory is found the same way for every
+/// command (#795: `sessions` used to look only in the default runtime directory).
+pub(crate) fn action_state(
     explicit: Option<PathBuf>,
     roots: &infraternal_status::Roots,
     root: bool,

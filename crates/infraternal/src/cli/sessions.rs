@@ -34,8 +34,11 @@ pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -
         return output(&command, reply, json_output);
     }
     let result = (|| {
-        let state = infraternal_agent::sessions::state_path(
+        // The same lookup as component commands, so a user service's own --state is found (#795).
+        let state = crate::component_cli::action_state(
             matches.get_one::<String>("state").map(PathBuf::from),
+            &infraternal_status::Roots::detect(),
+            nix::unistd::Uid::effective().is_root(),
         )?;
         let bytes = serde_json::to_vec(&input)?;
         if bytes.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
