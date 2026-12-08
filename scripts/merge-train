@@ -622,6 +622,18 @@ def mark_ready(git, name, message, sha=None):
               "dispatch the `Merge train` workflow on dev")
 
 
+def unmark_ready(git, name):
+    """Take `name` out of the queue by deleting its ready tag on origin.
+
+    The name is checked the same way `ready` checks it, so a typo or a pattern can never become
+    a different ref deletion (`ready/a/b`, `ready/*`, an option-like `-x`).
+    """
+    if not NAME.fullmatch(name):
+        raise TrainError(f"refused name {name!r}: letters, digits, '.', '_' and '-' only, no slash")
+    git("push", "-q", git.remote, f":refs/tags/ready/{name}")
+    print(f"removed ready/{name}")
+
+
 def mirror(git, to):
     """Copy origin's `dev` and `main` to the public mirror (D388), fast-forward only.
 
@@ -676,7 +688,7 @@ def main(argv=None):
         if args.command == "ready":
             mark_ready(git, args.name, args.message_file.read_text(), args.sha)
         elif args.command == "unready":
-            git("push", "-q", git.remote, f":refs/tags/ready/{args.name}")
+            unmark_ready(git, args.name)
         elif args.command == "status":
             status(git)
         elif args.command == "mirror":

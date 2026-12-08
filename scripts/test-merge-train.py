@@ -393,6 +393,17 @@ class TrainTests(unittest.TestCase):
             mt.mark_ready(self.seed, "wip/j1-a", "Merge (#1)\n")
         self.assertIsNone(self.remote("refs/tags/ready/j1-a"))
 
+    def test_unready_removes_a_mark_and_refuses_odd_names(self):
+        """`unready` deletes the tag; a name `ready` would refuse is refused here too."""
+        self.branch("j1-a", {"a.rs": "a\n"})
+        with contextlib.redirect_stdout(io.StringIO()):
+            for bad in ("wip/j1-a", "*", "-x", ""):
+                with self.assertRaises(mt.TrainError):
+                    mt.unmark_ready(self.seed, bad)
+            self.assertIsNotNone(self.remote("refs/tags/ready/j1-a"))
+            mt.unmark_ready(self.seed, "j1-a")
+        self.assertIsNone(self.remote("refs/tags/ready/j1-a"))
+
     def test_budget_stops_before_a_gate_that_cannot_finish(self):
         """With no time left for another gate, the train starts none, keeps the marks and says
         it stalled (the CLI exits non-zero for that)."""
