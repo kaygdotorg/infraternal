@@ -130,6 +130,10 @@ mod tests {
     use super::plugin;
     use infraternal_plugin_api::ActionAvailability;
 
+    /// The agent plugin lists exactly the hidden embedded runner, the
+    /// remote-only commands when that feature is built, and the lifecycle
+    /// placeholders, and every placeholder says honestly that it is not
+    /// available yet. The count must change whenever a command is added.
     #[test]
     fn agent_actions_are_complete_and_unavailable_until_lifecycle_exists() {
         let plugin = plugin();
