@@ -520,6 +520,18 @@ class ForgeStatusTests(unittest.TestCase):
             forge.call = lambda method, path, body=None, answer=answer: answer
             self.assertEqual(forge.gate_state("0" * 40), "missing", answer)
 
+    def test_comment_and_status_failures_are_not_fatal(self):
+        """A comment or status call that fails, or whose answer is not JSON, is logged and the
+        train goes on: dev already moved, so one bad API answer must not fail the run."""
+        forge = mt.Forge("https://forge.invalid", "o/r", "unused")
+        for error in (urllib.error.URLError("down"), urllib.error.HTTPError("u", 502, "bad", {}, None),
+                      TimeoutError("slow"), ValueError("not json")):
+            def fail(method, path, body=None, error=error):
+                raise error
+            forge.call = fail
+            forge.comment(7, "landed")
+            forge.set_status("0" * 40, "green")
+
     def test_running_and_failed(self):
         """A running gate is pending; a failed or errored one is failure."""
         self.assertEqual(self.state([{"context": "Gate / verify-fast (push)", "status": "pending"}]), "pending")

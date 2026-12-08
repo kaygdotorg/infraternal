@@ -263,21 +263,23 @@ class Forge:
 
     def comment(self, issue, body):
         """Comment on `issue`, or on the train's own issue when the branch named none. A failed
-        comment is logged, never fatal: dev is already right, and the run log has the details."""
+        comment is logged, never fatal: dev is already right, and the run log has the details.
+        An answer that is not JSON (ValueError) counts as a failed call, as in gate_state."""
         issue = issue or self.issue
         if not issue:
             return
         try:
             self.call("POST", f"/issues/{issue}/comments", {"body": body})
-        except (urllib.error.URLError, OSError) as error:
+        except (urllib.error.URLError, OSError, ValueError) as error:
             log("comment_failed", issue=issue, error=str(error))
 
     def set_status(self, sha, description):
-        """Mark a green `dev` commit with the train's own success status, linked to the run."""
+        """Mark a green `dev` commit with the train's own success status, linked to the run.
+        A failed call, including an answer that is not JSON, is logged, never fatal."""
         try:
             self.call("POST", f"/statuses/{sha}", {"state": "success", "context": "merge-train",
                                                     "description": description, "target_url": self.run_url or ""})
-        except (urllib.error.URLError, OSError) as error:
+        except (urllib.error.URLError, OSError, ValueError) as error:
             log("status_failed", sha=sha, error=str(error))
 
 
