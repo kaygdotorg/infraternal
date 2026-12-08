@@ -95,6 +95,38 @@ def record(arguments: list[str]) -> int:
     return 0
 
 
+# Where the pool keeps each binary's last wall time, inside the Cargo target so a warm CI slot
+# keeps it between gates. Only an ordering hint: a missing or broken file just means Cargo's order.
+TIMES_FILE = "verify-test-times.json"
+
+
+def binary_key(path: str) -> str:
+    """A test binary's name without Cargo's `-<hash>` suffix, so it survives a rebuild."""
+    name = os.path.basename(path)
+    stem, dash, suffix = name.rpartition("-")
+    return stem if dash and len(suffix) == 16 and all(c in "0123456789abcdef" for c in suffix) else name
+
+
+def load_times(target: str) -> dict[str, float]:
+    """The last recorded wall time per binary, or nothing when there is no usable record."""
+    try:
+        data = json.loads((Path(target) / TIMES_FILE).read_text())
+        return {str(k): float(v) for k, v in data.items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def save_times(target: str, times: dict[str, float]) -> None:
+    """Write the wall times atomically; a failure only costs the next run its ordering."""
+    path = Path(target) / TIMES_FILE
+    try:
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(times, sort_keys=True))
+        temporary.replace(path)
+    except OSError:
+        pass
+
+
 def default_jobs() -> int:
     """Half the cores, at least 2 and at most 8: the binaries mostly wait, but share a busy host."""
     return max(2, min(8, (os.cpu_count() or 4) // 2))
@@ -193,6 +225,12 @@ def run(directory: str) -> int:
     paths = sorted(Path(directory).glob("*.json"))
     entries = [json.loads(path.read_text()) for path in paths]
     entries.sort(key=lambda entry: entry["seq"])
+    # Longest first (by the last run's times): with a pool, the binary that starts last bounds the
+    # wall time, so a 100-second binary must not start after the short ones. Unknown binaries count
+    # as long, so a new test file never ends up last; ties keep Cargo's order.
+    target = entries[0]["env"].get("CARGO_TARGET_DIR", "") if entries else ""
+    times = load_times(target) if target else {}
+    entries.sort(key=lambda entry: -times.get(binary_key(entry["binary"]), float("inf")))
     jobs = int(os.environ.get("VERIFY_TEST_JOBS") or default_jobs())
     if jobs < 1:
         print("VERIFY_TEST_JOBS must be at least 1", file=sys.stderr)
@@ -202,7 +240,12 @@ def run(directory: str) -> int:
         print("test pool: Cargo recorded no test binaries", file=sys.stderr)
         return 1
     with tempfile.TemporaryDirectory(prefix="pool.") as scratch:
-        return Pool(entries, jobs, Path(scratch)).run()
+        pool = Pool(entries, jobs, Path(scratch))
+        code = pool.run()
+    if target:
+        times.update({binary_key(binary): round(duration, 1) for duration, binary, _ in pool.durations})
+        save_times(target, times)
+    return code
 
 
 def main() -> int:

@@ -366,6 +366,29 @@ def test_row_pool():
         assert "test pool: 3 binaries, 1 failed, 2 at a time" in result.stdout, result.stdout
     print("test row: every recorded binary runs in the pool, failures kept and summarised PASS")
 
+    # The pool starts the binaries that took longest last time first, and records this run's
+    # times in the target for the next one (#798). One at a time, start order is output order.
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        binaries = root / "target/debug"
+        binaries.mkdir(parents=True)
+        for name in ("a-quick", "b-slow", "c-new"):
+            (binaries / name).write_text(f'#!/bin/sh\necho "test {name}::t ... ok"\n')
+            (binaries / name).chmod(0o700)
+        (root / "target/verify-test-times.json").write_text(json.dumps({"a-quick": 1.0, "b-slow": 90.0}))
+        env = with_fake_cargo(root, dict(os.environ, CARGO_TARGET_DIR=str(root / "target"), VERIFY_TEST_JOBS="1"))
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; rust_test_workspace',
+             "verify-test-order", str(ROOT / "scripts/verify.d/rust.sh")],
+            cwd=ROOT, capture_output=True, text=True, env=env,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        order = [line.split("::")[0].split()[-1] for line in result.stdout.splitlines() if line.startswith("test ") and "::" in line]
+        assert order == ["c-new", "b-slow", "a-quick"], result.stdout
+        saved = json.loads((root / "target/verify-test-times.json").read_text())
+        assert set(saved) == {"a-quick", "b-slow", "c-new"}, saved
+    print("test row: unknown and slowest binaries start first; times kept for the next run PASS")
+
     # A binary that never ends must fail the row and be named (#596). The bound covers the
     # recording pass and the pool, never the `--no-run` build.
     with tempfile.TemporaryDirectory() as scratch:
