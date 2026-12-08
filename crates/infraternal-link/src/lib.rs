@@ -41,6 +41,9 @@ pub mod identity;
 /// The join client: redeem an invitation for a checked certificate over HTTPS.
 #[cfg(feature = "join")]
 pub mod join;
+/// Signed requests that ask the server to retire this installation or device
+/// (#717, #726). Shared by the CLI's uninstall, the iPhone's Forget and the server.
+pub mod local_retirement;
 /// Public-origin HTTPS with an observed post-quantum fallback status.
 #[cfg(feature = "public-https")]
 pub mod public_https;

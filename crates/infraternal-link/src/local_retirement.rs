@@ -1,9 +1,15 @@
-//! Proof that a Linux or macOS installation asked its server to retire it.
+//! Proof that an installation or a device asked its server to retire it.
+//!
+//! A Linux or macOS installation signs [`Request`] with its Ed25519 host key when it
+//! is uninstalled (#717). An iPhone signs the same request with its P-256 device key
+//! when the person forgets it (#726), so a fresh join never leaves the old device
+//! behind on the server. The server verifies the signature with the key it certified
+//! for that exact host and certificate, and retires only that enrollment.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Public HTTPS endpoint used by the uninstall command.
+/// Public HTTPS endpoint used by the uninstall command and the iPhone's Forget.
 pub const PATH: &str = "/remote/local-retirement";
 /// The `Prefer` value of a command that asks again until the removal is complete (#717).
 ///
@@ -21,7 +27,8 @@ pub struct Request {
     pub fingerprint: [u8; 32],
     /// UTC seconds when the installation approved removal.
     pub signed_at: i64,
-    /// Ed25519 signature of [`transcript`].
+    /// The enrolled key's signature of [`transcript`]: 64 Ed25519 bytes from a host,
+    /// or one DER ECDSA P-256/SHA-256 signature from a device.
     pub signature: Vec<u8>,
     /// A system join that failed before its service ever ran (#713). No login or session
     /// can exist, so the server completes the removal without waiting for the host's
