@@ -475,16 +475,13 @@ rust_check_browser_core() {
 #   session-image,cli,ca-handoff,async-fd   the macOS host, which has no host-login workers
 # The host-login set is run by the workspace "test" row, which unifies it, and
 # process-per-user has its own "shim process-per-user" row.
+# The three run as one pool (rust_test_pooled), side by side: each is ~330 s of the same
+# heavy differential tests under another feature set, so one after another they were the host
+# lane's longest row (#798). Every set still runs every test once, and a failure in one set
+# never hides another's.
 rust_shim_feature_sets() {
-    local failed=0 features
-    for features in "" session-image session-image,cli,ca-handoff,async-fd; do
-        if [[ -n "$features" ]]; then
-            cargo test --locked --package infraternal-shim --features "$features" --lib || failed=1
-        else
-            cargo test --locked --package infraternal-shim --lib || failed=1
-        fi
-    done
-    return "$failed"
+    local base="--locked --package infraternal-shim --lib --no-fail-fast"
+    rust_test_pooled "$base" "$base --features session-image" "$base --features session-image,cli,ca-handoff,async-fd"
 }
 
 # D244/#154 checks the shipping provider, never a GNU test executable or C probe.
@@ -615,7 +612,18 @@ rust_bounded_cargo_test() {
 # that never reported a result are listed (#596). Otherwise the row fails with Cargo's
 # code (101) when the recording pass or any binary failed.
 rust_test_workspace() {
+    rust_test_pooled "--workspace --locked --no-fail-fast"
+}
+
+# Runs one or more `cargo test` selections as ONE pool, the way the `test` row does (see
+# above): each argument is one selection's Cargo arguments, space-separated (no argument may
+# contain a space). Every selection is built first, then recorded, then all their binaries run
+# side by side, so selections that build the same crate with different features overlap
+# instead of waiting on each other (#798). The hang bound, failure list and exit codes are the
+# test row's. Usage: rust_test_pooled "<cargo test args>"...
+rust_test_pooled() {
     local log records status=0 limit="${VERIFY_TEST_TIMEOUT:-5400}" started host runner_variable remaining
+    local selection selections=("$@")
     log="$(mktemp)" || return 1
     records="$(mktemp -d)" || return 1
     host="$(cargo -vV | sed -n 's/^host: //p')"
@@ -630,15 +638,28 @@ rust_test_workspace() {
         return 1
     fi
     {
-        cargo test --workspace --locked --no-fail-fast --no-run || exit $?
+        local arguments
+        for selection in "${selections[@]}"; do
+            read -ra arguments <<<"$selection"
+            cargo test "${arguments[@]}" --no-run || exit $?
+        done
         started=$SECONDS
         local record_status=0 pool_status=0
-        (
-            export VERIFY_TEST_RECORD_DIR="$records" VERIFY_TEST_RUNNER_VARIABLE="$runner_variable"
-            export VERIFY_TEST_PRIOR_RUNNER="${!runner_variable:-}"
-            export "$runner_variable=$(pwd -P)/scripts/verify.d/test-pool.py"
-            rust_within "$limit" cargo test --workspace --locked --no-fail-fast
-        ) || record_status=$?
+        for selection in "${selections[@]}"; do
+            read -ra arguments <<<"$selection"
+            (
+                export VERIFY_TEST_RECORD_DIR="$records" VERIFY_TEST_RUNNER_VARIABLE="$runner_variable"
+                export VERIFY_TEST_PRIOR_RUNNER="${!runner_variable:-}"
+                export "$runner_variable=$(pwd -P)/scripts/verify.d/test-pool.py"
+                remaining=$((limit - (SECONDS - started)))
+                ((remaining > 0)) || remaining=1
+                rust_within "$remaining" cargo test "${arguments[@]}"
+            ) || {
+                local code=$?
+                ((code == 124 || code == 137)) && exit "$code"
+                record_status=$code
+            }
+        done
         if ((record_status == 124 || record_status == 137)); then
             exit "$record_status"
         fi
@@ -707,14 +728,28 @@ rust_lane_tests() {
 
 # The host lane; see above.
 rust_lane_host() {
+    # Three groups side by side (#798): their builds share the target's Cargo lock, but the
+    # shim test runs (minutes each, mostly one thread) overlap with everything else.
+    rust_run_groups "$1" host_shim_ppu host_shim_sets host_rest
+}
+
+# Host lane, group 1. The shared host (#205) patches the native engine and its allocator;
+# the workspace run builds neither. Its shim lib tests are the gate.
+rust_lane_host_shim_ppu() {
+    rust_run_gate "shim process-per-user" cargo test --locked --package infraternal-shim --features process-per-user --lib
+}
+
+# Host lane, group 2.
+rust_lane_host_shim_sets() {
+    rust_run_gate "shim feature sets" rust_shim_feature_sets
+}
+
+# Host lane, group 3.
+rust_lane_host_rest() {
     local mode="$1"
     # This probe is opt-in and stays outside the release feature sets.
     rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
     rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
-    # The shared host (#205) patches the native engine and its allocator;
-    # the workspace run builds neither. Its shim lib tests are the gate.
-    rust_run_gate "shim process-per-user" cargo test --locked --package infraternal-shim --features process-per-user --lib
-    rust_run_gate "shim feature sets" rust_shim_feature_sets
     if [[ "$mode" == final ]]; then
         rust_run_gate_skippable "privileged integration" verify_privileged
         rust_run_gate "mesh carrier recovery" verify_mesh_carriers

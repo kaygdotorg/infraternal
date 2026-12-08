@@ -389,6 +389,27 @@ def test_row_pool():
         assert set(saved) == {"a-quick", "b-slow", "c-new"}, saved
     print("test row: unknown and slowest binaries start first; times kept for the next run PASS")
 
+    # Several selections (the shim feature sets) build first, then run as one pool (#798).
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        binaries = root / "target/debug"
+        binaries.mkdir(parents=True)
+        for name, body in (("p-pass", 'echo "test p::ok ... ok"'), ("q-fail", 'echo "test q::bad ... FAILED"; exit 101')):
+            (binaries / name).write_text(f"#!/bin/sh\n{body}\n")
+            (binaries / name).chmod(0o700)
+        env = with_fake_cargo(root, dict(os.environ, CARGO_TARGET_DIR=str(root / "target"), VERIFY_TEST_JOBS="4"))
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; rust_test_pooled "--lib -p one" "--lib -p one --features x"',
+             "verify-test-sets", str(ROOT / "scripts/verify.d/rust.sh")],
+            cwd=ROOT, capture_output=True, text=True, env=env,
+        )
+        assert result.returncode == 101, result.stdout + result.stderr
+        calls = [line for line in result.stdout.splitlines() if line.startswith("ARGS test")]
+        assert calls == ["ARGS test --lib -p one --no-run", "ARGS test --lib -p one --features x --no-run",
+                         "ARGS test --lib -p one", "ARGS test --lib -p one --features x"], calls
+        assert "test pool: 4 binaries, 2 failed" in result.stdout, result.stdout
+    print("test row: several selections build first, then share one pool PASS")
+
     # A binary that never ends must fail the row and be named (#596). The bound covers the
     # recording pass and the pool, never the `--no-run` build.
     with tempfile.TemporaryDirectory() as scratch:
