@@ -3,6 +3,7 @@
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import type { ToastController } from "../../../../../packages/ui/src/toast";
 import type { EnrolledHost, ProvisioningService } from "../../canvas/addhost/service";
+import type { HostEntry } from "../../canvas/sessions/adapter";
 import type { LiveSessions } from "../../canvas/sessions/live";
 import { lineIcon } from "../../canvas/views/icons";
 import type { CoreScreen } from "../../core-screen";
@@ -41,6 +42,19 @@ export interface AddHostServices {
   };
 }
 
+/**
+ * The host list entry for a host the wizard just added, used until the server's own list catches up. It carries the
+ * install mode, so a host added rootless offers "Allow full access" at once rather than after a reload (#824). The
+ * wizard installs as root only with the person's consent, so anything else is the rootless infraternal agent.
+ */
+export function enrolledEntry(host: EnrolledHost, hostId: string): HostEntry & { address?: string } {
+  return {
+    id: hostId, name: host.name, os: host.os, mode: host.mode === "root" ? "rootful" : "rootless",
+    ...(host.user ? { user: host.user } : {}),
+    ...(host.address ? { address: host.address } : {}),
+  };
+}
+
 /** Registers the live wizard as an on-demand, transient Add hosts window. */
 export function registerAddHosts(registry: WindowRegistry, services: AddHostServices): void {
   registry.register({
@@ -75,11 +89,7 @@ async function mountAddHosts(context: ViewContext, services: AddHostServices): P
       return;
     }
     if (isCanonicalUuid(host.sessionId)) services.setupPendingHostIds.add(hostId);
-    services.sessions.registerHost({
-      id: hostId, name: host.name, os: host.os,
-      ...(host.user ? { user: host.user } : {}),
-      ...(host.address ? { address: host.address } : {}),
-    });
+    services.sessions.registerHost(enrolledEntry(host, hostId));
     if (!host.sessionId) {
       results.push(newTerminalTarget(hostId));
       return;
