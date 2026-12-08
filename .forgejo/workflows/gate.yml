@@ -41,7 +41,8 @@ jobs:
           set -euo pipefail
           umask 022
           # The same PATH as the next step: Nix first (it ships git too), then
-          # whatever the runner and the distribution provide.
+          # the runner's own PATH, which ends with the distribution's
+          # directories (see nix/hosts/roles/build-host/system.nix).
           export PATH="/nix/var/nix/profiles/default/bin:$PATH"
           # Safe to run twice in one workspace (a retried step): init is a
           # no-op on an existing repository, the remote is set either way, and
@@ -75,7 +76,8 @@ jobs:
           set -euo pipefail
           # The same umask a person's shell has; the tests check file modes.
           umask 022
-          # Determinate Nix lives outside the runner's PATH.
+          # Determinate Nix first; the runner's PATH already holds it too, so
+          # this only matters when a step is run by hand.
           export PATH="/nix/var/nix/profiles/default/bin:$PATH"
 
           # A short, private TMPDIR. Unix socket paths are limited to about

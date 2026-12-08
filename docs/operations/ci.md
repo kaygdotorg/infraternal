@@ -20,10 +20,16 @@ How it fits together:
   root flake is not touched, so `nix develop` and release builds do not
   evaluate system-manager or home-manager.
 - **system-manager** (root, one `switch`) owns: the `infraternal` user and
-  group, subuid/subgid ranges (200000, 65536 wide; `debian` already holds
-  100000), lingering, `/etc/sysctl.d/60-infraternal-ci.conf`
+  group, `/etc/sysctl.d/60-infraternal-ci.conf`
   (`kernel.unprivileged_userns_clone=1`, `fs.inotify.max_user_instances=8192`),
-  `tun` in `modules-load.d`, the slice and the `forgejo-runner` service.
+  `tun` in `modules-load.d`, the slice and the `forgejo-runner` service. Two
+  small idempotent one-shot services cover what system-manager's own user
+  handling does not: `infraternal-subids` adds `infraternal:200000:65536` to
+  `/etc/subuid` and `/etc/subgid` (only if the user has no line yet; `debian`
+  already holds 100000), and `infraternal-linger` runs `loginctl
+  enable-linger infraternal`. The `linger` option of system-manager is not
+  used: it disables lingering for every account it does not declare, which
+  would hit other projects' users on this shared host.
 - **home-manager** (as `infraternal`) owns: `~/.config/forgejo-runner/base.yml`
   (labels, capacity, timeouts), git, the scratch directories `~/.t`,
   `~/.cache/ci`, `~/.cache/act`.
@@ -104,7 +110,9 @@ export PATH=/nix/var/nix/profiles/default/bin:$PATH
 cd /var/tmp/infraternal-ci/nix/hosts
 nix run path:.#system-manager -- switch --flake path:.#build
 sysctl --system
+modprobe tun                    # so a fresh host has /dev/net/tun without a reboot
 id infraternal                  # uid=1500(infraternal) gid=1500(infraternal)
+systemctl status infraternal-subids infraternal-linger --no-pager   # both "active (exited)"
 grep infraternal /etc/subuid /etc/subgid   # infraternal:200000:65536 in both
 loginctl show-user infraternal | grep Linger   # Linger=yes
 systemctl cat infraternal-ci.slice
@@ -141,7 +149,7 @@ a **token** once.
 Then, on build-compute01 as root, write them straight into the runner's
 private file. Turn shell history off first so the token is not kept:
 
-```sh
+```bash
 set +o history
 install -d -m 0700 -o infraternal -g infraternal /home/infraternal/.config/forgejo-runner
 install -m 0600 -o infraternal -g infraternal /dev/null /home/infraternal/.config/forgejo-runner/connection.yml
@@ -179,14 +187,16 @@ Reverse order of the apply, as root on build-compute01 unless noted:
 3. Home layer, as `infraternal` (same clean `env -i` as step 3): list with
    `home-manager generations`, then run the `activate` script of the previous
    generation it prints. To drop the profile entirely, `home-manager uninstall`.
-4. Root layer: `nix run path:.#system-manager -- deactivate` from the tree sent
-   in step 2 removes the units, the slice and the `/etc` files it placed. To go
+4. Root layer. Step 3 deleted `/var/tmp/infraternal-ci`, so first send the tree
+   again with the `git archive` pipe from step 2, then
+   `nix run path:.#system-manager -- deactivate` from it removes the units, the slice and the `/etc` files it placed. To go
    back one generation instead: `nix-env --profile
    /nix/var/nix/profiles/system-manager-profiles --rollback`, then
    `nix run path:.#system-manager -- activate`.
-   system-manager does not delete the `infraternal` user or its home; remove
-   them by hand (`userdel -r infraternal`, then drop its two lines from
-   `/etc/subuid` and `/etc/subgid`) only when the account is truly retired.
+   system-manager does not delete the `infraternal` user, its home, its
+   subid lines or its lingering; only when the account is truly retired, run
+   `loginctl disable-linger infraternal`, `userdel -r infraternal`, then drop
+   its two lines from `/etc/subuid` and `/etc/subgid`.
 5. Distro packages from step 1 stay; they are harmless.
 
 ## Operating notes
