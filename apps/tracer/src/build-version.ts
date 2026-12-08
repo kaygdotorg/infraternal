@@ -1,10 +1,14 @@
 /**
- * The build's commit id, injected by `build.ts` as `__BUILD_COMMIT__` (the output of
- * `git rev-parse HEAD` when the bundle was made) and `__BUILD_DATE__` (its ISO time). They feed
- * Settings, About. It is never hardcoded: a build outside a
- * git checkout reports "dev". The short form is the first seven characters.
+ * The build's identity as `build.ts` injected it: the commit id (the output of
+ * `git rev-parse HEAD` when the bundle was made), its ISO build time, and the signed release
+ * version. They feed Settings, About, and the Add hosts link names the server's release
+ * channel from them (#799). Nothing here is hardcoded: a build outside a git checkout reports
+ * "dev". The short form is the first seven characters.
  */
+
+/** The full commit id the bundle was built from, injected by `build.ts`. */
 declare const __BUILD_COMMIT__: string | undefined;
+/** The ISO time the bundle was built, injected by `build.ts`. */
 declare const __BUILD_DATE__: string | undefined;
 /** The signed release version this bundle shipped in (`edge-…` or `x.y.z`), injected by `build.ts`; empty outside a release. */
 declare const __RELEASE_VERSION__: string | undefined;

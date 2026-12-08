@@ -33,8 +33,10 @@ if (docsDataset && !clustersPreview) throw new Error("TRACER_DATASET=docs needs 
 // without git history reports nothing, and the UI then says "dev". Reproducible
 // package builds supply the source revision and timestamp explicitly.
 const commit = process.env.INFRATERNAL_BUILD_COMMIT ?? Bun.spawnSync(["git", "rev-parse", "HEAD"], { stderr: "ignore" }).stdout.toString().trim();
-// The signed release this bundle ships in (`scripts/release/build` exports it), so the app can name its own release
-// channel, for example in the Add hosts link to the web install wizard (#799). Builds outside a release leave it empty.
+/**
+ * The signed release this bundle ships in (`scripts/release/build` exports it), so the app can name its own release
+ * channel, for example in the Add hosts link to the web install wizard (#799). Builds outside a release leave it empty.
+ */
 const releaseVersion = process.env.INFRATERNAL_RELEASE_VERSION ?? "";
 const plugins: BunPlugin[] = [...(docsDataset ? [docsDatasetPlugin] : []), ...(clustersPreview ? [browserFileLoader] : [browserFileLoader, {
     // Without the preview flag the mockups resolve to empty modules (their calls are unreachable: the define is false).
