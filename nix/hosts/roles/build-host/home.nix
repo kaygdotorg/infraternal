@@ -62,7 +62,13 @@ in
   # (long paths overflow unix-socket names), the per-run cargo target
   # directories, and the runner's working directory parent. Created at
   # activation so a job never races to create them.
+  #
+  # The runner's config directory is tightened here too: home-manager creates
+  # it 0755 when it links base.yml, and it is where the Maintainer later puts
+  # connection.yml (the runner token). `mkdir -m` does not change an existing
+  # directory, hence the explicit chmod.
   home.activation.ciDirectories = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
     run mkdir -p -m 0700 "${home}/.t" "${home}/.cache/ci" "${home}/.cache/act"
+    run chmod 0700 "${home}/.config/forgejo-runner"
   '';
 }
