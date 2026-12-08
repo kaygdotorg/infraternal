@@ -271,6 +271,10 @@
 .sh-main[data-style="lines"] .sh-column > .ui-window { border-radius: 0; }
 .sh-main[data-style="cards"] .sh-column > .ui-window { border-radius: var(--sh-radius-window); }
 .sh-main[data-style="cards"] .ui-window[data-active] { border-color: color-mix(in oklab, var(--accent) 55%, transparent); }
+/* A window `infraternal windows open` put on screen (D491): a ring that fades in and out on the product ease-out. It never takes the keys. */
+.sh-main .ui-window { transition: border-color calc(var(--t-pop) * var(--ui-motion-scale, 1)) var(--ease-out), box-shadow var(--t-panel) var(--ease-out); }
+.sh-main .ui-window[data-arrived] { box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--accent) 70%, transparent), var(--shadow); }
+@media (prefers-reduced-motion: reduce) { .sh-main .ui-window { transition-duration: var(--t-press), var(--t-press); } }
 .sh-main[data-covering] .sh-column > .ui-window { background: var(--bg); backdrop-filter: none; }
 .sh-main[data-covering] .ui-split { visibility: hidden; }
 /* Maximised: the window covers the whole app; its button or Escape brings it back. */

@@ -281,9 +281,23 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     ] : []),
   ]);
   phone.update();
+  let gone = false;
+  // `infraternal windows` from a host puts sessions on this screen when this is the device in use (D491).
+  // Loaded when idle, like the nudge below: it adds nothing to the first screen.
+  let stopWindowRequests: (() => void) | undefined;
+  whenIdle(() => {
+    void onDemand(() => import("./window-requests.on-demand")).then(({ startWindowRequests }) => {
+      if (gone) return;
+      stopWindowRequests = startWindowRequests({
+        connection, layout, stage: core.stage, focus: mounted.focus, tile: mounted.tile,
+        say: (message) => { core.toast.show({ message, tone: "ok" }); },
+        title: (target) => consoleNavigation(services.console).find((row) => row.target.ref === target.ref && row.target.kind === target.kind)?.name
+          ?? registry.get(target)?.title ?? target.kind,
+      });
+    }, () => undefined);
+  });
   // The Add to Home Screen nudge (an iPhone Safari tab, from the second visit, at a calm moment) and the `#install` link. Loaded when idle: off the first screen.
   let stopNudge: (() => void) | undefined;
-  let gone = false;
   whenIdle(() => {
     void onDemand(() => import("./home-nudge.on-demand")).then(({ startHomeNudge }) => {
       if (!gone) stopNudge = startHomeNudge(mounted.root, new URLSearchParams(location.search).get("nudge") === "1", openedAtInstall);
@@ -295,6 +309,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     dispose() {
       gone = true;
       stopNudge?.();
+      stopWindowRequests?.();
       offPalette();
       offGo();
       offHosts();
