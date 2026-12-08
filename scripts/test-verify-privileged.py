@@ -215,10 +215,11 @@ class PrivilegedAreas(unittest.TestCase):
         """Allow skips for the privileged row and for cross-checks that run on Linux."""
         rust = (Path(__file__).resolve().parent / 'verify.d/rust.sh').read_text()
         calls = [line.strip() for line in rust.splitlines() if line.strip().startswith('rust_run_gate_skippable ')]
-        self.assertEqual(calls, ['rust_run_gate_skippable "macOS compile" rust_check_macos_compile',
-                                 'rust_run_gate_skippable "iOS compile" rust_check_ios_compile',
-                                 'rust_run_gate_skippable "Windows compile" rust_check_windows_compile',
-                                 'rust_run_gate_skippable "privileged integration" verify_privileged'])
+        # Which rows may skip is the rule; where a lane lists them is not (#789 moved them).
+        self.assertEqual(sorted(calls), sorted(['rust_run_gate_skippable "macOS compile" rust_check_macos_compile',
+                                                'rust_run_gate_skippable "iOS compile" rust_check_ios_compile',
+                                                'rust_run_gate_skippable "Windows compile" rust_check_windows_compile',
+                                                'rust_run_gate_skippable "privileged integration" verify_privileged']))
 
     def test_gaps_are_named(self):
         """Real-root behaviour the row cannot reach is stated, not silently skipped."""

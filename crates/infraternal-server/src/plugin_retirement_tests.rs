@@ -360,6 +360,7 @@ impl infraternal_plugin_api::streams::WireLane for WindowLane {
     }
     fn retire(&self) {}
 }
+/// A viewer's queued desktop video is withdrawn once its host access ends, so no frame reaches a viewer that lost access.
 #[cfg(feature = "desktop")]
 #[tokio::test]
 async fn queued_viewer_video_is_withdrawn_when_its_host_access_ends() {
@@ -393,6 +394,7 @@ async fn queued_viewer_video_is_withdrawn_when_its_host_access_ends() {
                     canvas_height: 300.0,
                     backing_scale: 2.0,
                 },
+                passive_geometry: false,
             },
             Delivery::Reliable,
         )
@@ -483,6 +485,7 @@ async fn private_event_withdrawal_generation_cannot_collide_with_public_native_s
     assert!(matches!(decoded.frame, Frame::Event { sub_id: 77, .. }));
 }
 
+/// Opening the same native stream twice retires only the viewer that repeated it; its sibling viewer keeps streaming.
 #[cfg(feature = "desktop")]
 #[tokio::test]
 async fn duplicate_native_opening_retires_only_that_viewer_and_keeps_its_sibling() {
@@ -516,6 +519,7 @@ async fn duplicate_native_opening_retires_only_that_viewer_and_keeps_its_sibling
                     canvas_height: 300.0,
                     backing_scale: 2.0,
                 },
+                passive_geometry: false,
             },
             Delivery::Reliable,
         )
