@@ -174,6 +174,10 @@ pub struct Unit {
     masked: bool,
     /// Plain local query failure, without manager output or sensitive arguments.
     pub query_error: Option<&'static str>,
+    /// The unit exists, but only root can read its definition, so its data and
+    /// state folders are unknown to this account. A Mac's root-mode plist is
+    /// root's alone (0600); the service is still reported, with this noted (#799).
+    details_need_root: bool,
 }
 
 /// Every location the probe reads; tests substitute a temporary tree.
@@ -782,6 +786,7 @@ fn read_unit(scope: Scope, dir: &Path, name: &str, require_infraternal: bool) ->
             launchd: false,
             masked: true,
             query_error: None,
+            details_need_root: false,
         });
     }
     let words = effective_exec_words(dir, name)?;
@@ -805,6 +810,7 @@ fn read_unit(scope: Scope, dir: &Path, name: &str, require_infraternal: bool) ->
         launchd: false,
         masked: false,
         query_error: None,
+        details_need_root: false,
     })
 }
 
@@ -923,6 +929,9 @@ fn component(id: &str, role: Role, units: &[(Unit, Activity)], roots: &Roots) ->
         } else {
             format!("{} service", unit.scope.label())
         };
+        if unit.details_need_root {
+            detail.push_str(", details unavailable to this account");
+        }
         if unit.kind == Kind::Agent
             && let Some(data) = unit.data.as_deref()
         {
