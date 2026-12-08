@@ -261,6 +261,86 @@ impl Joined {
     }
 }
 
+/// A saved device enrollment's request to have the server retire it (#726): the
+/// URL to POST to and the JSON body, signed by the enrollment's own key.
+#[derive(Debug)]
+pub struct RetirementRequest {
+    /// `https://<public origin>/remote/local-retirement`.
+    pub url: String,
+    /// The [`crate::local_retirement::Request`] as JSON.
+    pub body: Vec<u8>,
+}
+
+/// Build the signed request that asks the server to retire the device enrollment
+/// in `stored` (what [`Joined::to_stored`] wrote), dated `signed_at` (UTC seconds).
+///
+/// This is how "Forget this device" proves which enrollment it means: only the key
+/// the certificate was issued to can sign it, so a fresh join can never retire
+/// another device that happens to share its name.
+///
+/// Unlike [`Joined::restore`], an expired certificate is accepted here. A phone
+/// left alone for longer than a certificate lives must still be able to retire
+/// itself; the request can only take access away, and the server still checks that
+/// the certificate is one it issued to this device for this key. The leaf must
+/// still chain to the stored CA (checked at its own start time) and certify the key.
+/// # Errors
+/// [`JoinError::Stored`] for a malformed record or a certificate that does not
+/// belong to `signer`; [`JoinError::Key`] when the key cannot sign.
+pub fn retirement_request(
+    stored: &[u8],
+    signer: Arc<dyn IdentitySigner>,
+    signed_at: i64,
+) -> Result<RetirementRequest, JoinError> {
+    use crate::local_retirement::{PATH, Request, transcript};
+    if stored.len() > MAX_STORED || signer.algorithm() != KeyAlgorithm::EcdsaP256Sha256 {
+        return Err(JoinError::Stored);
+    }
+    let record: StoredEnrolment = serde_json::from_slice(stored).map_err(|_| JoinError::Stored)?;
+    let decode = |text: &str| {
+        B64.decode(text)
+            .ok()
+            .filter(|der| !der.is_empty() && der.len() <= MAX_CERTIFICATE)
+            .map(CertificateDer::from)
+            .ok_or(JoinError::Stored)
+    };
+    let leaf = decode(&record.certificate_der)?;
+    let ca = decode(&record.ca_der)?;
+    let origin = canonical_origin(&record.public_origin).map_err(|_| JoinError::Stored)?;
+    if record.version != STORED_VERSION || origin != record.public_origin {
+        return Err(JoinError::Stored);
+    }
+    // Check the chain at the leaf's own start, so expiry alone does not refuse it.
+    let (not_before, _) =
+        crate::server_leaf_floor::validity_seconds(&leaf).map_err(|_| JoinError::Stored)?;
+    let start = u64::try_from(not_before).map_err(|_| JoinError::Stored)?;
+    chains_to_at(
+        &leaf,
+        &ca,
+        UnixTime::since_unix_epoch(Duration::from_secs(start)),
+    )
+    .map_err(|_| JoinError::Stored)?;
+    let fingerprint: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &leaf)
+        .as_ref()
+        .try_into()
+        .map_err(|_| JoinError::Stored)?;
+    let identity = keyed_identity(leaf, signer).map_err(|_| JoinError::Stored)?;
+    let mut request = Request {
+        host_id: record.host_id,
+        fingerprint,
+        signed_at,
+        signature: Vec::new(),
+        unfinished: false,
+    };
+    request.signature = identity
+        .signer
+        .sign(&transcript(&request))
+        .map_err(|_| JoinError::Key)?;
+    Ok(RetirementRequest {
+        url: format!("{origin}{PATH}"),
+        body: serde_json::to_vec(&request).map_err(|_| JoinError::Stored)?,
+    })
+}
+
 /// Accept `leaf` as this node's identity only if it chains to `ca` as a client
 /// certificate and certifies `signer`'s key.
 fn checked_identity(
@@ -269,6 +349,14 @@ fn checked_identity(
     signer: Arc<dyn IdentitySigner>,
 ) -> Result<ClientIdentity, JoinError> {
     chains_to(&leaf, ca)?;
+    keyed_identity(leaf, signer)
+}
+
+/// Pair `leaf` with `signer` only if the certificate certifies exactly that key.
+fn keyed_identity(
+    leaf: CertificateDer<'static>,
+    signer: Arc<dyn IdentitySigner>,
+) -> Result<ClientIdentity, JoinError> {
     let identity = ClientIdentity {
         chain: vec![leaf],
         signer,
