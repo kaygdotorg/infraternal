@@ -491,3 +491,88 @@ async fn the_http_routes_take_one_name_and_a_browser_session() {
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(review["hostname"], "iphone");
 }
+
+/// While host connections are locked, a machine join is refused with its own
+/// reason before any passkey tap, and again at the tap if the lock came in
+/// between. The request stays waiting, so the same link approves after an
+/// unlock (#799).
+#[tokio::test]
+async fn a_join_is_refused_while_host_connections_are_locked_and_approves_after() {
+    use crate::auth::devices::JoinSigning;
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    let waiting = join(&f, "mac01", "user", Some(501)).await;
+    // A machine's join is approved from its link, by code.
+    let target = waiting.code.as_str();
+    f.auth
+        .device_inspect(&f.session, target, NOW)
+        .await
+        .unwrap();
+
+    // Refused at the start: no ceremony, nothing approved.
+    assert!(matches!(
+        f.auth
+            .device_approve_start_with(&f.session, target, JoinSigning::Locked, NOW)
+            .await,
+        Err(Error::JoinCaLocked)
+    ));
+    assert!(
+        !f.auth
+            .device_join_approved(&waiting.poll, NOW)
+            .await
+            .unwrap()
+    );
+
+    // Locked between the start and the tap: the tap is refused the same way.
+    let start = f
+        .auth
+        .device_approve_start(&f.session, target, NOW)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    assert!(matches!(
+        f.auth
+            .device_approve_finish_with(
+                &f.session,
+                target,
+                str_field(&start, "ceremony"),
+                proof,
+                JoinSigning::Locked,
+                NOW,
+            )
+            .await,
+        Err(Error::JoinCaLocked)
+    ));
+    assert!(
+        !f.auth
+            .device_join_approved(&waiting.poll, NOW)
+            .await
+            .unwrap()
+    );
+    assert_eq!(audit(&f.auth).await, Vec::new());
+
+    // Unlocked: the same request approves.
+    let start = f
+        .auth
+        .device_approve_start_with(&f.session, target, JoinSigning::Available, NOW)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    f.auth
+        .device_approve_finish_with(
+            &f.session,
+            target,
+            str_field(&start, "ceremony"),
+            proof,
+            JoinSigning::Available,
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert!(
+        f.auth
+            .device_join_approved(&waiting.poll, NOW)
+            .await
+            .unwrap()
+    );
+}

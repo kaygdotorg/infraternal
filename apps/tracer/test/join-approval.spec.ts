@@ -110,6 +110,24 @@ test("a throttled machine review retries without starting approval", async ({ pa
   expect(mock.approvals()).toBe(0);
 });
 
+/** A join refused because host connections are locked says so, says what to do, and leaves the link usable (#799). */
+test("a join refused while host connections are locked tells the approver why", async ({ page }) => {
+  const mock = await mockJoin(page);
+  await page.route("**/auth/device-approve-start", route => route.fulfill({
+    status: 423, json: { error: "host connections are locked", code: "join_ca_locked" },
+  }));
+  await page.goto(LINK);
+  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
+  await tick(page).click();
+  await page.getByRole("button", { name: "Approve with passkey" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "Not approved: host connections are locked" })).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("Unlock host connections, then approve again.");
+  // Nothing was approved, and no passkey prompt was spent on a join that could not succeed.
+  expect(mock.approvals()).toBe(0);
+  expect(await page.evaluate(() => (window as { __passkeyPrompts?: number }).__passkeyPrompts ?? 0)).toBe(0);
+  await expect(page.getByRole("heading", { name: "Machine approved" })).toHaveCount(0);
+});
+
 test("the QR link's code is read from the fragment and removed from the address bar before any request", async ({ page }) => {
   const mock = await mockJoin(page);
   await page.goto(LINK);

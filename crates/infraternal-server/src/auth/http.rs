@@ -620,6 +620,12 @@ async fn dispatch(
             Json(json!({"error":"sign out before accepting the invite","code":"invite_signed_in"})),
         )
             .into_response(),
+        // 423 Locked: the page tells the approver the join was not approved, and why (#799).
+        Err(Error::JoinCaLocked) => (
+            StatusCode::LOCKED,
+            Json(json!({"error":"host connections are locked","code":"join_ca_locked"})),
+        )
+            .into_response(),
         Err(Error::RemoteUnavailable) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":"enrollment unavailable"})),
@@ -632,6 +638,23 @@ async fn dispatch(
             .into_response(),
     };
     refresh_session_cookie(&state.auth, &action, &headers, response).await
+}
+
+/// Whether this server can sign a machine certificate now: locked only when
+/// host connections are configured and their CA is locked (#799). Without the
+/// remote component no join is ever approved, so there is nothing to refuse.
+fn join_signing(state: &HttpState) -> super::devices::JoinSigning {
+    #[cfg(feature = "remote")]
+    if state
+        .invitation_issuer
+        .as_ref()
+        .is_some_and(crate::remote_http::InvitationIssuer::ca_locked)
+    {
+        return super::devices::JoinSigning::Locked;
+    }
+    #[cfg(not(feature = "remote"))]
+    let _ = state;
+    super::devices::JoinSigning::Available
 }
 
 // Recovery authority needs a new sample after expensive verification and writer-lock waits.
@@ -1150,14 +1173,21 @@ async fn execute(
         "device-approve-start" => {
             let b: Target = body(value)?;
             let target = approval_target(b.code.as_deref(), b.request.as_deref())?;
-            auth.device_approve_start(cookie(headers)?, target, now)
+            auth.device_approve_start_with(cookie(headers)?, target, join_signing(state), now)
                 .await?
         }
         "device-approve-finish" => {
             let b: ApproveJoin = body(value)?;
             let target = approval_target(b.code.as_deref(), b.request.as_deref())?;
-            auth.device_approve_finish(cookie(headers)?, target, &b.ceremony, b.proof, now)
-                .await?;
+            auth.device_approve_finish_with(
+                cookie(headers)?,
+                target,
+                &b.ceremony,
+                b.proof,
+                join_signing(state),
+                now,
+            )
+            .await?;
             json!({"ok":true})
         }
         "device-redeem" => {
