@@ -67,18 +67,18 @@ impl SignIns {
             Self::Stored(stored) if keep => (
                 None,
                 Some(format!(
-                    "Keep the sign-in keys for {} in {}. To remove them, delete that file.",
-                    servers_text(&stored.servers),
+                    "Keep {} in {}. To remove it, delete that file.",
+                    keys_text(&stored.servers),
                     safe_text(&stored.path.to_string_lossy())
                 )),
             ),
             Self::Stored(stored) => (
                 Some(format!(
-                    "Delete the sign-in keys for {} in {}",
-                    servers_text(&stored.servers),
+                    "Delete {} in {}",
+                    keys_text(&stored.servers),
                     safe_text(&stored.path.to_string_lossy())
                 )),
-                Some(revoke_note(&stored.servers)),
+                revoke_note(&stored.servers),
             ),
             Self::Unreadable(reason) => (
                 None,
@@ -91,28 +91,35 @@ impl SignIns {
     }
 }
 
-/// The servers named in a sign-in line, or a plain phrase when the file names none.
-fn servers_text(servers: &[String]) -> String {
+/// What a sign-in line deletes or keeps: the keys and the servers they are for, or just the
+/// key file when it names no server (an empty store left by an earlier sign-out).
+fn keys_text(servers: &[String]) -> String {
     if servers.is_empty() {
-        "no server".to_owned()
+        "the sign-in key file".to_owned()
     } else {
-        servers
-            .iter()
-            .map(|server| safe_text(server))
-            .collect::<Vec<_>>()
-            .join(", ")
+        format!(
+            "the sign-in keys for {}",
+            servers
+                .iter()
+                .map(|server| safe_text(server))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     }
 }
 
 /// Deleting a key file leaves the keys valid on the server until someone revokes them.
-fn revoke_note(servers: &[String]) -> String {
-    if servers.len() == 1 {
-        format!(
+/// `None` when the file named no server, so there is nothing to revoke anywhere.
+fn revoke_note(servers: &[String]) -> Option<String> {
+    match servers {
+        [] => None,
+        [server] => Some(format!(
             "{} keeps listing this device's sign-in key until you revoke it under Keys, Sign-in keys.",
-            safe_text(&servers[0])
-        )
-    } else {
-        "Each server keeps listing this device's sign-in key until you revoke it under Keys, Sign-in keys.".to_owned()
+            safe_text(server)
+        )),
+        _ => Some(
+            "Each server keeps listing this device's sign-in key until you revoke it under Keys, Sign-in keys.".to_owned(),
+        ),
     }
 }
 
@@ -430,7 +437,8 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
             );
         }
     };
-    let sign_in_keys = finish_sign_ins(&plan.sign_ins, keep);
+    let sign_in_keys =
+        finish_sign_ins(&plan.sign_ins, keep, crate::sign_in::remove_stored_sign_ins);
     // On a Mac the result repeats what macOS keeps after the files are gone (#615).
     let mut lines = left.clone();
     if let Some((_, text)) = &sign_in_keys {
@@ -463,8 +471,13 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
 }
 
 /// Apply the plan's sign-in key choice after the install is gone: the JSON facts and the
-/// result's lines, or `None` when there were no keys to report.
-fn finish_sign_ins(sign_ins: &SignIns, keep: bool) -> Option<(Value, Vec<String>)> {
+/// result's lines, or `None` when there were no keys to report. `remove` deletes the key
+/// file; uninstall passes the account's store, tests a scratch one.
+fn finish_sign_ins(
+    sign_ins: &SignIns,
+    keep: bool,
+    remove: impl FnOnce() -> std::io::Result<()>,
+) -> Option<(Value, Vec<String>)> {
     let SignIns::Stored(stored) = sign_ins else {
         return match sign_ins {
             SignIns::Unreadable(_) => Some((
@@ -480,16 +493,12 @@ fn finish_sign_ins(sign_ins: &SignIns, keep: bool) -> Option<(Value, Vec<String>
     if keep {
         return Some((facts(false), sign_ins.review(true).1.into_iter().collect()));
     }
-    Some(match crate::sign_in::remove_stored_sign_ins() {
+    Some(match remove() {
         Ok(()) => (
             facts(true),
-            vec![
-                format!(
-                    "Deleted the sign-in keys for {}.",
-                    servers_text(&stored.servers)
-                ),
-                revoke_note(&stored.servers),
-            ],
+            std::iter::once(format!("Deleted {}.", keys_text(&stored.servers)))
+                .chain(revoke_note(&stored.servers))
+                .collect(),
         ),
         Err(error) => (
             facts(false),
@@ -919,6 +928,28 @@ mod tests {
             "Keep the sign-in keys for https://infra.example in /home/a/.config/infraternal/credentials.json."
         )));
         assert_eq!(SignIns::None.review(false), (None, None));
+    }
+
+    /// A key file that names no server is deleted or kept as a file, with no "for no server"
+    /// wording and no revoke note, since no server holds a key to revoke (#802).
+    #[test]
+    fn empty_sign_in_store_has_no_revoke_note() {
+        let empty = SignIns::Stored(crate::sign_in::StoredSignIns {
+            path: "/home/a/.config/infraternal/credentials.json".into(),
+            servers: Vec::new(),
+        });
+        assert_eq!(
+            empty.review(false),
+            (
+                Some(
+                    "Delete the sign-in key file in /home/a/.config/infraternal/credentials.json"
+                        .to_owned()
+                ),
+                None
+            )
+        );
+        let (_, lines) = finish_sign_ins(&empty, false, || Ok(())).unwrap();
+        assert_eq!(lines, ["Deleted the sign-in key file."]);
     }
 
     /// Keeping enrollment changes the preview and leaves the service and network targets visible.
