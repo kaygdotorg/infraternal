@@ -2,9 +2,9 @@
 /**
  * The gap between the sidebar and the first window stays still while the pointer crosses it (#691, J691f).
  *
- * Owner, 2026-12-08, production recording on a desktop browser: "i have reported this flicker before ... when the cursor is
- * between the sidebar and the first window in the niri canvas - please fix". In the recording the gap switched between two
- * shades from one frame to the next while the cursor went between the arrow and the sidebar's resize cursor.
+ * Owner, 2026-12-08, production recording on a desktop browser: the gap flickers, again, when the cursor is between the
+ * sidebar and the first window on the canvas. In the recording the gap switched between two shades from one frame to the
+ * next while the cursor went between the arrow and the sidebar's resize cursor.
  *
  * Cause: the sidebar's resize handle lives in that gap, and its mark faded by `opacity`. While an opacity transition runs the
  * browser gives the mark a compositing layer of its own and takes it away when the transition ends, so each hover in and out
