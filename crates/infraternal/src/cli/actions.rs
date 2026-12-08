@@ -393,7 +393,7 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
                 [
                     (
                         "host_id".to_owned(),
-                        JsonSchema::string("ID of the host to remove."),
+                        JsonSchema::string("Name or ID of the host to remove, from `infraternal hosts list`."),
                     ),
                     (
                         "dry_run".to_owned(),
@@ -417,7 +417,7 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
                 [
                     (
                         "host_id".to_owned(),
-                        JsonSchema::string("ID of the revoked host with pending cleanup to forget."),
+                        JsonSchema::string("Name or ID of the removed host whose cleanup is still pending."),
                     ),
                     (
                         "dry_run".to_owned(),

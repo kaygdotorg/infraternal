@@ -32,19 +32,24 @@ const MAX_RESPONSE: usize = 256 * 1024;
 const MAX_DIAGNOSTIC: usize = 16 * 1024;
 const MAX_HOST_PAGES: usize = 24;
 
+/// Why a server action failed, ready for the shared result envelope.
 struct ActionFailure {
     exit: Exit,
     message: String,
     details: Option<String>,
+    /// The one command or step that fixes it, when there is one to give.
+    next: Option<String>,
     data: Value,
 }
 
 impl ActionFailure {
+    /// A failure with its exit code and message, and no details or next step yet.
     fn new(exit: Exit, message: impl Into<String>) -> Self {
         Self {
             exit,
             message: message.into(),
             details: None,
+            next: None,
             data: json!({}),
         }
     }
@@ -109,7 +114,14 @@ pub fn run(
     let credential = match sign_in::load_api_credential(server_override) {
         Ok(credential) => credential,
         Err(error) => {
-            return emit_failure(&command, credential_failure(error), json_output);
+            // Name the server the person meant: the one they passed, or the one this
+            // machine joined. A placeholder such as `<server>` leaves them guessing.
+            let server = named_server(server_override);
+            return emit_failure(
+                &command,
+                credential_failure(error, server.as_deref()),
+                json_output,
+            );
         }
     };
     let Some(scope) = definition.api_scope else {
@@ -179,10 +191,27 @@ pub fn run(
                 && matches!(definition.id, "mesh.rule.explain" | "mesh.rule.preview")
             {
                 Some(access_points(&data))
+            } else if !json_output && definition.id == "remote.host.list" {
+                Some(host_list_body(
+                    &data,
+                    unix_now(),
+                    RenderOptions::detect(std::io::stdout().is_terminal()),
+                ))
+            } else if !json_output && definition.id == "people.list" {
+                Some(people_body(
+                    &data,
+                    unix_now(),
+                    RenderOptions::detect(std::io::stdout().is_terminal()),
+                ))
             } else {
                 None
             };
             let message = match definition.id {
+                "remote.host.list" => host_list_message(&data),
+                "people.list" => people_message(&data),
+                "security.admin-window.read" | "security.admin-window.update" => {
+                    admin_window_message(&data, definition.id)
+                }
                 "keys.list" if data["keys"].as_array().is_some_and(Vec::is_empty) => {
                     "No API keys.".to_owned()
                 }
@@ -216,11 +245,15 @@ pub fn run(
             };
             emit(result, json_output, Exit::Ok)
         }
-        Err(failure) => {
+        Err(mut failure) => {
             #[cfg(feature = "ssh")]
             if failure.exit == Exit::Interrupted {
                 client_host_setup::interrupted(&command, json_output);
             }
+            // Shared refusals such as "your key expired … `infraternal sign-in <server>`"
+            // cannot know the server; this one does, so the step can be copied as is (#794).
+            let server = terminal_safe(&credential.server);
+            failure.message = failure.message.replace("<server>", &server);
             emit_failure(
                 &command,
                 scrub_failure(failure, credential.api_key.as_str()),
@@ -230,12 +263,35 @@ pub fn run(
     }
 }
 
-fn credential_failure(error: sign_in::ApiCredentialError) -> ActionFailure {
+/// The server a person means: the one passed with `--server`, or else the one this machine joined.
+fn named_server(server_override: Option<&str>) -> Option<String> {
+    server_override
+        .map(str::to_owned)
+        .or_else(|| infraternal_status::joined_server(&infraternal_status::Roots::detect()))
+}
+
+/// Say why no server key could be used, naming `server` (the one asked for, or the one this
+/// machine joined) so the next step can be copied as is.
+fn credential_failure(error: sign_in::ApiCredentialError, server: Option<&str>) -> ActionFailure {
     match error {
-        sign_in::ApiCredentialError::Missing => ActionFailure::new(
-            Exit::NotAllowed,
-            "This device is not signed in to that server. Run `infraternal sign-in <server>` and approve with your passkey.",
-        ),
+        sign_in::ApiCredentialError::Missing => {
+            let (message, next) = match server.map(terminal_safe) {
+                Some(server) => (
+                    format!(
+                        "This device is not signed in to {server}. Sign in once and approve with your passkey."
+                    ),
+                    format!("infraternal sign-in {server}"),
+                ),
+                None => (
+                    "This device is not signed in to a server. Sign in once and approve with your passkey."
+                        .to_owned(),
+                    "infraternal sign-in https://<your server>".to_owned(),
+                ),
+            };
+            let mut failure = ActionFailure::new(Exit::NotAllowed, message);
+            failure.next = Some(next);
+            failure
+        }
         sign_in::ApiCredentialError::Ambiguous => ActionFailure::new(
             Exit::Usage,
             "More than one server key is stored. Add `--server https://…` to choose one.",
@@ -862,6 +918,192 @@ fn confirm_removal(review: &Value, yes: bool, json_output: bool) -> bool {
         && answer.trim() == "yes"
 }
 
+/// Seconds since the Unix epoch, for turning the server's timestamps into "3 h ago".
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// The `hosts list` headline: how many hosts there are and how many are online now.
+fn host_list_message(data: &Value) -> String {
+    let hosts = data["hosts"].as_array().map_or(&[][..], Vec::as_slice);
+    match hosts.len() {
+        0 => "No hosts yet. Add one with `infraternal up` on the machine, or `infraternal hosts add`."
+            .to_owned(),
+        count => {
+            let online = hosts.iter().filter(|host| host["online"] == true).count();
+            let noun = if count == 1 { "host" } else { "hosts" };
+            format!("{count} {noun}, {online} online.")
+        }
+    }
+}
+
+/// One host's state in words: online, offline with when it was last seen, or its pending cleanup.
+fn host_state(host: &Value, now: u64) -> String {
+    if let Some(cleanup) = host["state"].as_str() {
+        return format!("removed, {}", terminal_safe(&cleanup.replace('_', " ")));
+    }
+    if host["online"] == true {
+        return "online".to_owned();
+    }
+    match host["last_seen"].as_u64() {
+        Some(seen) => format!(
+            "offline, seen {}",
+            infraternal_plugin_api::present::age(now.saturating_sub(seen))
+        ),
+        None => "offline".to_owned(),
+    }
+}
+
+/// The `hosts list` table: what a person recognises a host by first, its ID last so it stays copyable.
+/// JSON keeps every field, including the raw timestamps.
+fn host_list_body(data: &Value, now: u64, options: RenderOptions) -> String {
+    let Some(hosts) = data["hosts"].as_array().filter(|hosts| !hosts.is_empty()) else {
+        return String::new();
+    };
+    let text = |value: &Value| terminal_safe(value.as_str().unwrap_or_default());
+    let rows: Vec<Vec<String>> = hosts
+        .iter()
+        .map(|host| {
+            let kind = if host["device"] == true {
+                "device".to_owned()
+            } else {
+                text(&host["mode"])
+                    .replace("rootful", "root")
+                    .replace("rootless", "user")
+            };
+            vec![
+                text(&host["name"]),
+                text(&host["user"]),
+                text(&host["os"]),
+                host_state(host, now),
+                kind,
+                text(&host["id"]),
+            ]
+        })
+        .collect();
+    infraternal_plugin_api::present::styled_terminal_table(
+        &["Name", "User", "System", "State", "Install", "ID"],
+        &rows,
+        0,
+        options.usable_width().max(47),
+        options.terminal,
+        options.color,
+    )
+}
+
+/// The `people` headline: how many people, open invites and places there are.
+fn people_message(data: &Value) -> String {
+    let people = data["people"].as_array().map_or(0, Vec::len);
+    let invites = data["invites"].as_array().map_or(0, Vec::len);
+    let noun = if people == 1 { "person" } else { "people" };
+    let mut message = format!("{people} {noun}");
+    if invites > 0 {
+        let invite_noun = if invites == 1 {
+            "open invite"
+        } else {
+            "open invites"
+        };
+        let _ = write!(message, ", {invites} {invite_noun}");
+    }
+    if let Some(max) = data["max"].as_u64() {
+        let _ = write!(message, " ({max} places)");
+    }
+    message.push('.');
+    message
+}
+
+/// The `people` table: username, name and one role word, then open invites with their expiry.
+/// Account IDs stay in JSON; people know each other by username.
+fn people_body(data: &Value, now: u64, options: RenderOptions) -> String {
+    let text = |value: &Value| terminal_safe(value.as_str().unwrap_or_default());
+    let width = options.usable_width().max(47);
+    let mut rows: Vec<Vec<String>> = data["people"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|person| {
+            let mut role = if person["owner"] == true {
+                "Owner"
+            } else if person["admin"] == true {
+                "Admin"
+            } else {
+                "Member"
+            }
+            .to_owned();
+            if person["id"] == data["caller"] {
+                role.push_str(" (you)");
+            }
+            if person["ca_pending"] == true {
+                role.push_str(", CA key copy pending");
+            }
+            vec![
+                text(&person["username"]),
+                text(&person["display_name"]),
+                role,
+            ]
+        })
+        .collect();
+    rows.extend(
+        data["invites"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|invite| {
+                let role = if invite["admin"] == true {
+                    "Admin"
+                } else {
+                    "Member"
+                };
+                let left = invite["expires"].as_u64().unwrap_or(0).saturating_sub(now);
+                let expires = if left >= 86_400 {
+                    format!("{} d", left / 86_400)
+                } else if left >= 3_600 {
+                    format!("{} h", left / 3_600)
+                } else {
+                    format!("{} min", left / 60)
+                };
+                vec![
+                    text(&invite["username"]),
+                    format!("invited, expires in {expires}"),
+                    role.to_owned(),
+                ]
+            }),
+    );
+    if rows.is_empty() {
+        return String::new();
+    }
+    infraternal_plugin_api::present::styled_terminal_table(
+        &["Username", "Name", "Role"],
+        &rows,
+        0,
+        width,
+        options.terminal,
+        options.color,
+    )
+}
+
+/// The admin window as an answer: how long a browser keeps admin rights after a passkey.
+fn admin_window_message(data: &Value, id: &str) -> String {
+    let Some(minutes) = data["admin_window_minutes"].as_u64() else {
+        return success_message(id).to_owned();
+    };
+    let length = if minutes % 60 == 0 {
+        let hours = minutes / 60;
+        format!("{hours} {}", if hours == 1 { "hour" } else { "hours" })
+    } else {
+        format!("{minutes} minutes")
+    };
+    let verb = if id == "security.admin-window.update" {
+        "now keeps"
+    } else {
+        "keeps"
+    };
+    format!("A browser {verb} admin rights for {length} after a passkey sign-in.")
+}
+
 /// Render the inventory with the shared terminal table while keeping absolute timestamps in JSON.
 /// The final column preserves whole IDs even when the table falls back to labeled rows.
 fn key_list_body(data: &Value, options: RenderOptions) -> String {
@@ -1196,9 +1438,13 @@ impl Remote {
         server: Option<&str>,
         surface: Surface,
     ) -> Result<Self, (String, Exit)> {
-        let refusal = |failure: ActionFailure| (failure.message, failure.exit);
+        // This caller keeps only a sentence, so the sign-in step goes into it.
+        let refusal = |failure: ActionFailure| match failure.next {
+            Some(next) => (format!("{} Run `{next}`.", failure.message), failure.exit),
+            None => (failure.message, failure.exit),
+        };
         let credential = sign_in::load_api_credential(server)
-            .map_err(|error| refusal(credential_failure(error)))?;
+            .map_err(|error| refusal(credential_failure(error, named_server(server).as_deref())))?;
         let server = Url::parse(&credential.server).map_err(|_| {
             (
                 "The saved server address is invalid. Run sign-in again with an HTTPS origin."
@@ -1432,6 +1678,7 @@ fn success_message(action_id: &str) -> &'static str {
     }
 }
 
+/// Print a failed server action in the shared envelope, with its details and next step.
 fn emit_failure(command: &str, failure: ActionFailure, json_output: bool) -> ExitCode {
     let state = match failure.exit {
         Exit::NotAllowed => CommandState::Refused,
@@ -1442,6 +1689,9 @@ fn emit_failure(command: &str, failure: ActionFailure, json_output: bool) -> Exi
     let mut result = CommandResult::new(command, state, failure.message, failure.data);
     if let Some(details) = failure.details {
         result = result.with_details(details.clone()).with_body(details);
+    }
+    if let Some(next) = failure.next {
+        result = result.with_next_step(next);
     }
     emit(result, json_output, failure.exit)
 }
@@ -1556,6 +1806,119 @@ mod tests {
     };
     use hyper::StatusCode;
     use serde_json::json;
+
+    /// Plain text rendering options for the list fixtures below.
+    fn plain(width: usize) -> super::RenderOptions {
+        super::RenderOptions {
+            terminal: false,
+            color: infraternal_plugin_api::present::ColorDepth::None,
+            hyperlinks: false,
+            width,
+        }
+    }
+
+    /// `hosts list` answers with counts and shows names, states in words and the ID last,
+    /// never raw Unix timestamps (#794).
+    #[test]
+    fn host_list_names_hosts_and_says_when_they_were_seen() {
+        let data = json!({"hosts": [
+            {"id": "11111111-1111-4111-8111-111111111111", "name": "hd01", "user": "kayg",
+             "os": "Rocky Linux 10", "online": true, "mode": "rootless", "added_at": 1_000},
+            {"id": "22222222-2222-4222-8222-222222222222", "name": "nas", "user": "root",
+             "os": "Debian", "online": false, "mode": "rootful", "last_seen": 10_000 - 7_200},
+        ], "next": null});
+        assert_eq!(super::host_list_message(&data), "2 hosts, 1 online.");
+        let text = super::host_list_body(&data, 10_000, plain(160));
+        for expected in [
+            "hd01",
+            "kayg",
+            "online",
+            "user",
+            "offline, seen 2 h ago",
+            "root",
+            "nas",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(!text.contains("2800"), "raw timestamp: {text}");
+        let header = text.lines().next().unwrap_or_default();
+        assert!(header.to_lowercase().starts_with("name"), "{header}");
+        assert!(header.trim_end().ends_with("ID"), "{header}");
+        assert!(super::host_list_message(&json!({"hosts": []})).starts_with("No hosts yet."));
+    }
+
+    /// `people` says one role per person and marks the caller, without account IDs (#794).
+    #[test]
+    fn people_list_shows_roles_in_words_and_hides_account_ids() {
+        let data = json!({
+            "caller": "acct-1",
+            "people": [
+                {"id": "acct-1", "username": "kayg", "display_name": "K", "owner": true, "admin": false, "ca_pending": false},
+                {"id": "acct-2", "username": "sam", "display_name": "Sam", "owner": false, "admin": false, "ca_pending": false},
+            ],
+            "invites": [{"id": "inv-1", "username": "alex", "admin": true, "expires": 10_000 + 2 * 86_400}],
+            "max": 6,
+        });
+        assert_eq!(
+            super::people_message(&data),
+            "2 people, 1 open invite (6 places)."
+        );
+        let text = super::people_body(&data, 10_000, plain(120));
+        for expected in [
+            "Owner (you)",
+            "Member",
+            "alex",
+            "invited, expires in 2 d",
+            "Admin",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        for hidden in ["acct-1", "acct-2", "inv-1"] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+    }
+
+    /// The admin window answers in a sentence with its length.
+    #[test]
+    fn admin_window_is_an_answer() {
+        assert_eq!(
+            super::admin_window_message(
+                &json!({"admin_window_minutes": 60}),
+                "security.admin-window.read"
+            ),
+            "A browser keeps admin rights for 1 hour after a passkey sign-in."
+        );
+        assert_eq!(
+            super::admin_window_message(
+                &json!({"admin_window_minutes": 45}),
+                "security.admin-window.update"
+            ),
+            "A browser now keeps admin rights for 45 minutes after a passkey sign-in."
+        );
+    }
+
+    /// Not signed in names the server and gives the exact sign-in command (#794).
+    #[test]
+    fn missing_key_names_the_server_and_the_sign_in_command() {
+        let failure = super::credential_failure(
+            crate::sign_in::ApiCredentialError::Missing,
+            Some("https://infra.example.org"),
+        );
+        assert_eq!(
+            failure.message,
+            "This device is not signed in to https://infra.example.org. Sign in once and approve with your passkey."
+        );
+        assert_eq!(
+            failure.next.as_deref(),
+            Some("infraternal sign-in https://infra.example.org")
+        );
+        let unknown = super::credential_failure(crate::sign_in::ApiCredentialError::Missing, None);
+        assert!(
+            unknown
+                .next
+                .is_some_and(|next| next.starts_with("infraternal sign-in"))
+        );
+    }
 
     /// The public command can preview a key revoke without sending confirmation.
     #[test]

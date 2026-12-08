@@ -638,6 +638,22 @@ fn discover(roots: &Roots) -> Vec<Unit> {
     found
 }
 
+/// The HTTPS origin this machine's installed infraternal agent joined, if one can be read.
+///
+/// Commands use it to name the server in a message ("not signed in to https://…") instead
+/// of a placeholder. It reads the same private identity as `status`, so an account that
+/// cannot read the enrollment gets `None` rather than an error.
+#[must_use]
+pub fn joined_server(roots: &Roots) -> Option<String> {
+    discover(roots)
+        .into_iter()
+        .filter(|unit| unit.kind == Kind::Agent)
+        .find_map(|unit| {
+            let data = unit.data.as_deref()?;
+            enrollment::server(data, unit.scope).ok().flatten()
+        })
+}
+
 /// Return the data directory configured by an installed system server unit.
 ///
 /// Unlike status discovery, this lookup considers custom unit names because
