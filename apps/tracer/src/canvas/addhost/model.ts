@@ -304,7 +304,7 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
     case "setup_running": return {
       title: failure.setup_lock ? "Setup is running on " + failure.setup_lock.machine : "Setup is already running on this host",
       happened: failure.setup_lock ? setupLockLine(failure.setup_lock, true) : failure.message,
-      next: failure.setup_lock ? "Wait for it to finish, then try again. A setup that stopped releases the lock within 3 minutes." : "Another setup for this host hasn't finished. Wait for it, or try again in a moment.",
+      next: failure.setup_lock ? "Wait for it to finish, then try again. A setup that stopped releases the lock within 4 minutes." : "Another setup for this host hasn't finished. Wait for it, or try again in a moment.",
       fix: "retry",
       tone: "info",
     };

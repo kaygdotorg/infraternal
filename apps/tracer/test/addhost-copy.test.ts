@@ -42,7 +42,7 @@ test("a held setup lock identifies its machine, attempt, process and age", () =>
   const guide = guideFor("fixture host", failure);
   expect(guide.happened).toBe("Process 254 on build-node has held the setup lock since 2026-11-02T04:05:06Z.");
   // Only an upgrade journal offers a replacement; a running setup is waited for (#305).
-  expect(guide.next).toBe("Wait for it to finish, then try again. A setup that stopped releases the lock within 3 minutes.");
+  expect(guide.next).toBe("Wait for it to finish, then try again. A setup that stopped releases the lock within 4 minutes.");
   const named = guideFor("fixture host", { ...failure, setup_lock: { ...failure.setup_lock!, attempt: "1a2b3c4d" } } as FailureDetail);
   expect(named.happened).toBe("Setup attempt 1a2b3c4d (process 254) on build-node has held the setup lock since 2026-11-02T04:05:06Z.");
 });

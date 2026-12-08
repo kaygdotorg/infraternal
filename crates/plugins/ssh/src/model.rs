@@ -827,7 +827,7 @@ impl Failure {
             // Only an upgrade journal offers a replacement, and only once its
             // lease is gone; a running setup can only be waited for (#305).
             return Cow::Owned(format!(
-                "On {}, {holder} has held the setup lock since {}. Wait for it to finish, then try again. A setup that stopped releases the lock within 3 minutes of its last step.",
+                "On {}, {holder} has held the setup lock since {}. Wait for it to finish, then try again. A setup that stopped releases the lock within 4 minutes of its last step.",
                 lock.machine, lock.since
             ));
         }
