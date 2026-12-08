@@ -205,6 +205,12 @@
 .sh-root .ui-window .ui-window-pill[data-heading] { border-color: transparent !important; background: transparent !important; box-shadow: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
 .sh-root .ui-window-pill[data-heading] > .sh-pill-heading { opacity: 1; }
 .sh-root .ui-window-pill[data-heading] > :not(.sh-pill-heading) { opacity: 0; }
+/* The pill hugs the words it shows (title-pill.ts): at rest the heading is out of the flow (absolute, above); while a heading stands in
+   the pill's place it is in the flow and the pill's own words step out of it, keeping their place, so the pill is exactly as wide as
+   the heading. It starts on the pill's own left edge, where the heading stood before. */
+.sh-root .ui-window-pill[data-heading] { padding-inline-start: 0; }
+.sh-root .ui-window-pill[data-heading] > .sh-pill-heading { position: relative; inset-inline-start: auto; top: auto; translate: none; }
+.sh-root .ui-window-pill[data-heading] > :not(.sh-pill-heading) { position: absolute; }
 /* The heading whose words are in the pill's place is not drawn, but stays for assistive technology (frame.ts). */
 .sh-root [data-handed] { opacity: 0 !important; }
 /* No mask or fade lies over a page's content: the only thing under a header is the light blur of its edge (owner, 2026-12-04: "remove the fade, keep only the progressive blur"; 2026-12-06: "why is there a fade at the top again"). */
