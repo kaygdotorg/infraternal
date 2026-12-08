@@ -4,6 +4,7 @@
 from pathlib import Path
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -191,6 +192,12 @@ def ci_lanes_cover_gate():
     assert len(matrix) == 1, matrix
     assert sorted(lanes) == sorted(name.strip() for name in matrix[0].strip("[]").split(",")), (lanes, matrix)
     assert "scripts/verify lane \"$LANE\"" in workflow, "the gate workflow no longer runs one lane per job"
+    # Each lane names its runner, and the lanes that build or test shipped x86_64 binaries
+    # never leave x86_64: on another host the static build row skips its x86-only probes.
+    runners = dict(re.findall(r"-\s*\{lane:\s*([a-z]+),\s*runner:\s*([A-Za-z0-9_-]+)\}", workflow))
+    assert sorted(runners) == sorted(lanes), runners
+    for lane in ("tests", "host", "cross"):
+        assert runners[lane] == "x86_64", runners
     ran = []
     for lane in lanes:
         result = subprocess.run(

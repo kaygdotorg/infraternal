@@ -46,7 +46,17 @@ jobs:
       fail-fast: false
       matrix:
         lane: [tests, host, cross, scripts]
-    runs-on: x86_64
+        # Which runners may take each lane. tests, host and cross build and test the
+        # x86_64 binaries that ship, so they stay on x86_64. scripts (Python, Bun, Nix,
+        # WebAssembly, TypeScript) is the same on any architecture. A label must be
+        # carried by a runner that is online, or the job waits in the queue: Forgejo
+        # has no fallback between labels.
+        include:
+          - {lane: tests, runner: x86_64}
+          - {lane: host, runner: x86_64}
+          - {lane: cross, runner: x86_64}
+          - {lane: scripts, runner: x86_64}
+    runs-on: ${{ matrix.runner }}
     # The rows have their own timeouts; this is the backstop for a hung run, and
     # sits below the runner's own 3 h job limit. A cold lane takes under an hour.
     timeout-minutes: 150
