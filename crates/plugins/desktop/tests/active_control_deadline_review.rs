@@ -20,6 +20,13 @@ use infraternal_protocol::{
 };
 use std::{fs, io::Write, os::unix::fs::DirBuilderExt, path::PathBuf, sync::Arc, time::Duration};
 
+/// Hang guard for fixture progress: the helper answering its opening and the python fixture
+/// writing its marker. These waits check order, not speed, so the bound only has to catch a
+/// fixture that never gets there. On a loaded CI host a test in this file that normally takes
+/// milliseconds ran for over 60 s, and the old 3 s marker wait failed (#798). The control
+/// deadline this file reviews keeps its own short timeout.
+const FIXTURE_HANG: Duration = Duration::from_secs(300);
+
 struct Lane(tokio::sync::Notify);
 impl WireLane for Lane {
     fn stream_id(&self) -> u32 {
@@ -117,13 +124,13 @@ async fn active_helper_silent_status_retires_after_control_deadline() {
     .unwrap();
     let lane = Arc::new(Lane(tokio::sync::Notify::new()));
     let serving = tokio::spawn(bridge.serve(&WIRE, opening.into(), lane.clone()));
-    tokio::time::timeout(Duration::from_secs(3), lane.0.notified())
+    tokio::time::timeout(FIXTURE_HANG, lane.0.notified())
         .await
         .unwrap();
     let input = serde_json::to_vec(&serde_json::json!({"session_id":id})).unwrap();
     let mut status = tokio::spawn(bridge.call_async("desktop.source.clock", &input).unwrap());
     let marker_path = runtime.join("received");
-    let marker = wait_for_marker_json(&marker_path, Duration::from_secs(3), || {})
+    let marker = wait_for_marker_json(&marker_path, FIXTURE_HANG, || {})
         .await
         .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(marker["kind"], 6);
