@@ -179,7 +179,9 @@ export async function enhanceInstallPage(
     const syncVisibility = (): void => {
       const joining = state.mode === "join";
       platformWrap.hidden = !joining;
-      joinCard.hidden = !joining;
+      // `.ui-row-card` sets its own display, so the `hidden` attribute alone left the join fields showing in
+      // Install server mode.
+      joinCard.style.display = joining ? "" : "none";
       // Detach the row rather than hide it: a hidden last child would still be the card's `:last-child`, so the
       // visible Server row would keep its divider and lose its rounded hover corners.
       if (rootRowEl) {
