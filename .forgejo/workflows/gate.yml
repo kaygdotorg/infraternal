@@ -151,9 +151,13 @@ jobs:
           inputs="$(cat flake.nix flake.lock rust-toolchain.toml | sha256sum)"
           target_gib="$(du -s --block-size=1G -- "$target" | cut -f1)"
           free_gib="$(df --output=avail --block-size=1G -- "$HOME" | tail -1 | tr -d ' ')"
+          # A slot with no stamps yet (made before these guards) is stamped, not
+          # wiped: it was built from today's inputs.
+          [[ -e "$slot_dir/toolchain" ]] || printf '%s\n' "$inputs" > "$slot_dir/toolchain"
+          [[ -e "$slot_dir/cleaned-at" ]] || touch "$slot_dir/cleaned-at"
           reason=""
-          [[ "$(cat "$slot_dir/toolchain" 2>/dev/null)" == "$inputs" ]] || reason="toolchain inputs changed"
-          [[ -e "$slot_dir/cleaned-at" && -z "$(find "$slot_dir/cleaned-at" -mtime +6)" ]] || reason="weekly clean"
+          [[ "$(cat "$slot_dir/toolchain")" == "$inputs" ]] || reason="toolchain inputs changed"
+          [[ -z "$(find "$slot_dir/cleaned-at" -mtime +6)" ]] || reason="weekly clean"
           ((target_gib <= 90 && free_gib >= 80)) || reason="target ${target_gib} GiB, ${free_gib} GiB free"
           if [[ -n "$reason" ]]; then
             echo "starting $LANE/$slot cold: $reason"
