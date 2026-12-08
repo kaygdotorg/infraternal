@@ -174,14 +174,10 @@ export async function enhanceInstallPage(
     joinCard.dataset.installJoinFields = "";
 
     const platformWrap = document.createElement("div");
-    // Filled in below; a Mac joins under its own computer name (D339), so it has no Host name row (#799).
-    let nameRowEl: HTMLElement | undefined;
     const syncVisibility = (): void => {
       const joining = state.mode === "join";
       platformWrap.hidden = !joining;
       joinCard.hidden = !joining;
-      // `.ui-setting` sets its own display, so the `hidden` attribute alone would not hide the row.
-      if (nameRowEl) nameRowEl.style.display = state.platform === "macos" ? "none" : "";
     };
 
     const modeTabs = createCapsuleTabs(
@@ -205,7 +201,6 @@ export async function enhanceInstallPage(
       state.platform,
       (id) => {
         state.platform = id as InstallPlatform;
-        syncVisibility();
         updateCommand();
       },
       "Target platform",
@@ -237,16 +232,6 @@ export async function enhanceInstallPage(
         updateCommand();
       },
     );
-    const nameRow = wizardInputRow(
-      "install-host-name",
-      "Host name",
-      state.hostName,
-      "Use machine hostname",
-      (next) => {
-        state.hostName = next;
-        updateCommand();
-      },
-    );
     const rootRow = createSettingRow({
       id: "install-root",
       title: "Install as root",
@@ -260,8 +245,8 @@ export async function enhanceInstallPage(
     });
     rootRow.root.classList.add("ui-list-tint");
 
-    nameRowEl = nameRow;
-    joinCard.append(serverRow, nameRow, rootRow.root);
+    // No Host name row: every host joins under the hostname it reports (D339, #799).
+    joinCard.append(serverRow, rootRow.root);
     wizardEl.replaceChildren(tabRow, joinCard);
     syncVisibility();
   }

@@ -417,15 +417,14 @@ test("web install wizard query parsing validates https origins and defaults safe
     platform: "linux",
     channel: "stable",
     server: "",
-    hostName: "",
     root: false,
   });
+  // An old `name=` parameter is ignored: hosts join under the hostname they report (D339, #799).
   expect(parseInstallWizardQuery("?mode=join&platform=macos&channel=edge&server=https%3A%2F%2Fssh.example.test&name=studio-mac&root=1")).toEqual({
     mode: "join",
     platform: "macos",
     channel: "edge",
     server: "https://ssh.example.test",
-    hostName: "studio-mac",
     root: true,
   });
   // Passing a valid https server without explicit mode defaults to join; root stays off by default.
@@ -434,7 +433,6 @@ test("web install wizard query parsing validates https origins and defaults safe
     platform: "linux",
     channel: "stable",
     server: "https://ssh.example.test",
-    hostName: "",
     root: false,
   });
 });
@@ -443,39 +441,38 @@ test("web install wizard query parsing validates https origins and defaults safe
 const WIZARD_COMMANDS: readonly WizardCommandCase[] = [
   {
     label: "Wizard server (stable)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "stable", server: "", hostName: "", root: false }),
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "stable", server: "", root: false }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: [],
   },
   {
     label: "Wizard server (edge)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "edge", server: "", hostName: "", root: false }),
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "server", platform: "linux", channel: "edge", server: "", root: false }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--channel", "edge"],
   },
   {
     label: "Wizard join macOS (stable)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "stable", server: "https://ssh.example.test", hostName: "", root: false }),
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "stable", server: "https://ssh.example.test", root: false }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--join", "https://ssh.example.test"],
   },
   {
-    // A Mac joins under its computer name (D339): a name typed before switching to macOS is dropped, root stays (#799).
-    label: "Wizard join macOS (edge, name ignored, root)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "edge", server: "https://ssh.example.test", hostName: "studio-mac", root: true }),
+    label: "Wizard join macOS (edge, root)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "edge", server: "https://ssh.example.test", root: true }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
     expectedShArgs: ["--channel", "edge", "--join", "https://ssh.example.test", "--root"],
   },
   {
-    label: "Wizard join Linux (edge, custom name with space and apostrophe, root)",
-    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "linux", channel: "edge", server: "https://kay's.example.test", hostName: "kay's build box", root: true }),
+    label: "Wizard join Linux (edge, server with an apostrophe, root)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "linux", channel: "edge", server: "https://kay's.example.test", root: true }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
-    expectedShArgs: ["--channel", "edge", "--join", "https://kay's.example.test", "--name", "kay's build box", "--root"],
+    expectedShArgs: ["--channel", "edge", "--join", "https://kay's.example.test", "--root"],
   },
   {
     label: "Landing / static fallback (stable)",
@@ -521,7 +518,6 @@ test("unquoted --proto-redir =https fails under zsh EQUALS expansion (J1499 regr
     platform: "macos",
     channel: "stable",
     server: "https://ssh.example.test",
-    hostName: "",
     root: false,
   });
   const broken = valid.replace("'=" + "https'", "=https");
