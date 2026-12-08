@@ -1392,6 +1392,9 @@ fn copy_one_attempt(source: &Path, target: &Path, uid: u32) -> io::Result<Option
             .open(&temporary)?;
         output.set_permissions(fs::Permissions::from_mode(0o600))?;
         io::copy(&mut input, &mut output)?;
+        // Tests stop here, with the staging file written, to race a writer deterministically.
+        #[cfg(test)]
+        copy_pause::reached(target);
         output.sync_all()?;
         drop(output);
         let current = fs::symlink_metadata(source)?;
@@ -1411,6 +1414,56 @@ fn copy_one_attempt(source: &Path, target: &Path, uid: u32) -> io::Result<Option
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+/// Test-only pause point inside [`copy_one_attempt`], so a race test does not depend on timing.
+///
+/// A test registers the copy target it wants to stop at. The migration thread that reaches that
+/// target with its staging file written reports it and waits for the test to release it; every
+/// other copy passes straight through. Polling for the staging file instead lost the race on a
+/// loaded build host, where the poller was not scheduled for the whole copy (#798).
+#[cfg(test)]
+mod copy_pause {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Mutex, mpsc},
+    };
+
+    /// One registered stop: where to stop, how to report it, and the test's release.
+    struct Pause {
+        target: PathBuf,
+        reached: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    /// Stops still waiting for their copy. Each one fires once, then is removed.
+    static PAUSES: Mutex<Vec<Pause>> = Mutex::new(Vec::new());
+
+    /// Stop the next copy to `target`. Returns the "copy reached its staging file" signal and the
+    /// sender that lets the copy go on. Dropping the sender also releases it.
+    pub(super) fn register(target: PathBuf) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached, reached_signal) = mpsc::channel();
+        let (release, release_signal) = mpsc::channel();
+        PAUSES.lock().expect("copy pause registry").push(Pause {
+            target,
+            reached,
+            release: release_signal,
+        });
+        (reached_signal, release)
+    }
+
+    /// Called by the copy: wait here if a test registered this target.
+    pub(super) fn reached(target: &Path) {
+        let pause = {
+            let mut pauses = PAUSES.lock().expect("copy pause registry");
+            let index = pauses.iter().position(|pause| pause.target == target);
+            index.map(|index| pauses.swap_remove(index))
+        };
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.release.recv();
+        }
+    }
 }
 
 /// Check a pathname still names the copied inode and unlink it only when that check succeeds.
@@ -1538,6 +1591,11 @@ mod tests {
     };
 
     use sha2::Digest as _;
+
+    /// How long a test waits for a migration to reach a registered copy pause before calling it
+    /// stuck. A hang guard, not a speed check: the copy normally gets there in milliseconds, but a
+    /// loaded CI host can leave the migration thread unscheduled for tens of seconds (#798).
+    const COPY_PAUSE_HANG: std::time::Duration = std::time::Duration::from_secs(300);
 
     /// Build a unique fixture root outside the repository so no private test key is committed.
     fn fixture_root() -> PathBuf {
@@ -2230,22 +2288,23 @@ mod tests {
             .expect("make durable mesh private");
         let source = volatile.join("mesh-private-key");
         let original = [0x11; 32];
-        fs::write(
-            volatile.join("mesh-public.json"),
-            vec![b'P'; 64 * 1024 * 1024],
-        )
-        .expect("write large public state to hold the migration copy");
+        fs::write(volatile.join("mesh-public.json"), vec![b'P'; 4096]).expect("write public state");
         fs::write(&source, original).expect("write synthetic original key");
+        // Stop the migration inside its public-state copy, so the agent's update lands mid-copy
+        // on every run however the build host schedules the two threads (#798).
+        let (copy_reached, release_copy) =
+            super::copy_pause::register(durable.join("mesh-public.json"));
         let migration_source = volatile.clone();
         let migration_target = durable.clone();
         let migration =
             std::thread::spawn(move || migrate(&migration_source, &migration_target, &owned));
-        let temporary_was_published = wait_for_migration_temporary(&durable, "mesh-public.json");
+        let temporary_was_published = copy_reached.recv_timeout(COPY_PAUSE_HANG).is_ok();
         let writer_temporary = volatile.join("mesh-private-key.4242.new");
         fs::write(&writer_temporary, [0x24; 32]).expect("write synthetic rotated key");
         fs::set_permissions(&writer_temporary, fs::Permissions::from_mode(0o600))
             .expect("make rotated key private");
         fs::rename(&writer_temporary, &source).expect("atomically publish rotated key");
+        drop(release_copy);
 
         let result = migration.join().expect("migration thread");
         let durable_is_latest =
