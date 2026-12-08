@@ -86,7 +86,8 @@ fn released_lease_owner_can_stay_unreaped_without_blocking_recovery() {
 }
 
 /// Fresh payload consumption keeps transaction protection beyond the first lease interval,
-/// and an idle lease holds for exactly six 30-second checks before it retires (#807).
+/// and an idle lease holds for six 30-second checks in a row, counted again from
+/// zero after any progress, before it retires (#807).
 ///
 /// The script marks `started` once `start_setup_lease` has returned. The test
 /// does not drive any lease interval before that: the lease's intervals are
@@ -162,9 +163,12 @@ while not (root / ('release' + str(index))).exists():
     )
     .unwrap();
     std::fs::write(root.join("release0"), []).unwrap();
-    // Interval 0 saw progress; intervals 1 to 5 see none and must still hold
-    // the lease: idle protection lasts six checks (180 s), not one.
-    for index in 1..=6 {
+    // Interval 0 saw progress. Intervals 1 to 3 see none; then fresh progress
+    // arrives for interval 4, which must reset the idle count: intervals 5 to
+    // 9 see none and must still hold the lease, and interval 10 (the sixth idle
+    // check in a row) retires it. A lease that counted idle checks
+    // cumulatively would retire after interval 6 and fail here (#807).
+    for index in 1..=10 {
         while !root.join(format!("entered{index}")).exists() {
             let file = std::fs::File::open(&stage).unwrap();
             assert!(
@@ -173,6 +177,11 @@ while not (root / ('release' + str(index))).exists():
             );
             assert!(std::time::Instant::now() < guard);
             tokio::task::yield_now().await;
+        }
+        if index == 4 {
+            // The lease is blocked in interval 4's sleep, so it cannot read a
+            // half-written file.
+            std::fs::write(stage.join("transfer-progress"), b"2048\n").unwrap();
         }
         std::fs::write(root.join(format!("release{index}")), []).unwrap();
     }
