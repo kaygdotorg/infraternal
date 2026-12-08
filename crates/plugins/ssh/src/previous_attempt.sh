@@ -573,7 +573,19 @@ scan_holders() {
  # process that has exited meanwhile is moot; a permission error about one that
  # turned non-dumpable meanwhile (an ssh or a shim starting) is decided as
  # above; any other error is unknown and refuses.
- live=$( { LC_ALL=C find "$@" -maxdepth 1 \( -lname "$base/*" -o -lname "$base_real/*" \) -print 2>&1 >&4 | sed 's/^/unreadable: /'; } 4>&1 )
+ # The matches go straight out while find runs; its errors are collected apart
+ # and labelled only after it exits. Both once shared one pipe, where find's
+ # match and sed's buffered error lines were written independently: a match
+ # could land inside a half-written error line, read as an exited process,
+ # and a process holding the install went unseen whenever enough processes
+ # exited during the scan, as on a loaded host (#798).
+ # find's exit status counts too: one that was killed or failed (above 1), or
+ # that failed without saying why, may have stopped before a holder, so it
+ # adds an unreadable line and refuses. Status 1 with errors is the ordinary
+ # case of processes exiting meanwhile, decided line by line below. find runs
+ # from /, since every path is absolute and an unreadable working directory
+ # would otherwise add an error of its own.
+ live=$( { scan_rc=0; scan_errors=$(cd / && LC_ALL=C find "$@" -maxdepth 1 \( -lname "$base/*" -o -lname "$base_real/*" \) -print 2>&1 >&4) || scan_rc=$?; [ -z "$scan_errors" ] || printf '%s\n' "$scan_errors" | sed 's/^/unreadable: /'; if [ "$scan_rc" -gt 1 ] || { [ "$scan_rc" -ne 0 ] && [ -z "$scan_errors" ]; }; then printf 'unreadable: find exited %s\n' "$scan_rc"; fi; } 4>&1 )
  # One line per entry; no here-document (compaction, see install.rs) and no
  # pipeline, whose subshell would swallow exit 73.
  scan_nl=$(printf '\n_'); scan_nl=${scan_nl%_}
@@ -581,7 +593,7 @@ scan_holders() {
  for scan_line in $live; do
   case "$scan_line" in
    '') continue;;
-   "unreadable: find: "?/proc/*)
+   "unreadable: find: "?/proc/*|"unreadable: find: /proc/"*)
     scan_pid=${scan_line#*/proc/}
     scan_pid=${scan_pid%%[!0-9]*}
     [ -n "$scan_pid" ] || exit 73
@@ -592,6 +604,9 @@ scan_holders() {
      *": Permission denied") ! hidden_holder "/proc/$scan_pid" || exit 73;;
      *) exit 73;;
     esac;;
+   # Any other error (find could not run, or said something unexpected) is
+   # unknown, so it refuses rather than reading as "nothing found".
+   "unreadable: "*) exit 73;;
    *) scan_ours "$scan_line" || continue; exit 73;;
   esac
  done

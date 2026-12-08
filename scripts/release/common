@@ -25,6 +25,23 @@ release_license_files=(
     licenses/libghostty-vt/wuffs-Apache-2.0.txt
     licenses/libghostty-vt/wuffs-MIT.txt
 )
+# Every object `publish VERSION` uploads, relative to the bundle directory, one per line:
+# the signed files, then the proxy component archives. publish and its admission test
+# (scripts/release/review.test.ts) both read this list, so a new release file cannot
+# leave the test's fixture bundle incomplete again (#798).
+publication_upload_names() {
+    local version="$1"
+    printf '%s\n' VERSION infraternal infraternal-x86_64-musl infraternal-aarch64-musl \
+        infraternal-x86_64-session-musl infraternal-aarch64-session-musl \
+        proxy-traefik-darwin-amd64.json proxy-traefik-darwin-arm64.json \
+        proxy-traefik-linux-amd64.json proxy-traefik-linux-arm64.json \
+        "${release_license_files[@]}" "${release_macos_files[@]}" infraternal-web.tar
+    printf 'components/%s/proxy/%s\n' \
+        "$version" darwin/amd64/traefik_v3.8.0_darwin_amd64.tar.gz \
+        "$version" darwin/arm64/traefik_v3.8.0_darwin_arm64.tar.gz \
+        "$version" linux/amd64/traefik_v3.8.0_linux_amd64.tar.gz \
+        "$version" linux/arm64/traefik_v3.8.0_linux_arm64.tar.gz
+}
 # Local stand-ins are explicit and loopback-only; production never relaxes HTTPS.
 if [[ -n "${RELEASE_TEST_ORIGIN:-}" ]]; then
     [[ "$RELEASE_TEST_ORIGIN" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || { printf 'invalid local test origin\n' >&2; exit 2; }
