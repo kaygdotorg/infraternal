@@ -37,22 +37,34 @@ jobs:
           SERVER: ${{ forgejo.server_url }}
           REPOSITORY: ${{ forgejo.repository }}
           SHA: ${{ forgejo.sha }}
-          REF: ${{ forgejo.ref }}
         run: |
           set -euo pipefail
           umask 022
+          # The same PATH as the next step: Nix first (it ships git too), then
+          # whatever the runner and the distribution provide.
+          export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+          # Safe to run twice in one workspace (a retried step): init is a
+          # no-op on an existing repository, the remote is set either way, and
+          # the final clean removes anything an earlier attempt left behind.
           git init --quiet .
-          git remote add origin "$SERVER/$REPOSITORY.git"
+          git remote set-url origin "${SERVER%/}/$REPOSITORY.git" 2>/dev/null ||
+            git remote add origin "${SERVER%/}/$REPOSITORY.git"
+          # The token goes through git's environment, never argv, and the
+          # header is scoped to this server, so it cannot follow a redirect
+          # or a submodule URL to another host.
           export GIT_CONFIG_COUNT=1
-          export GIT_CONFIG_KEY_0=http.extraheader
+          export GIT_CONFIG_KEY_0="http.${SERVER%/}/.extraheader"
           export GIT_CONFIG_VALUE_0="Authorization: token $FORGEJO_TOKEN"
-          # Full history of the pushed branch and of `dev`: the gate compares
-          # the change against `origin/dev` (merge-base for the changed-scope,
-          # doc-comment and wait checks), so a shallow clone would break it.
-          git fetch --quiet --no-tags origin \
-            "+$REF:refs/remotes/origin/pushed" \
+          # Fetch the exact pushed commit, not the branch tip: a force-push
+          # while this run waited in the queue would otherwise move the
+          # branch and the commit would be gone. Also fetch `dev` with its
+          # history: the gate compares the change against `origin/dev`
+          # (merge-base for the changed-scope, doc-comment and wait checks),
+          # so a shallow clone would break it.
+          git fetch --quiet --no-tags origin "$SHA" \
             "+refs/heads/dev:refs/remotes/origin/dev"
-          git checkout --quiet --detach "$SHA"
+          git checkout --quiet --force --detach "$SHA"
+          git clean -ffdxq
           test "$(git rev-parse HEAD)" = "$SHA"
           git log -1 --format='checked out %H %s'
 
@@ -60,7 +72,7 @@ jobs:
         env:
           RUN_ID: ${{ forgejo.run_id }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           # The same umask a person's shell has; the tests check file modes.
           umask 022
           # Determinate Nix lives outside the runner's PATH.
@@ -83,9 +95,11 @@ jobs:
 
           # Plain foreground exec. `nohup` would make the children ignore
           # SIGHUP and break the hangup tests.
+          # `|| code=$?` keeps `set -e` from ending the step before the exit
+          # status is printed.
+          code=0
           nix develop -c env TMPDIR="$tmp" CARGO_TARGET_DIR="$target" \
-            scripts/verify fast
-          code=$?
+            scripts/verify fast || code=$?
           echo "VERIFY_EXIT=$code"
           exit "$code"
 
