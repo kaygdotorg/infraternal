@@ -13,6 +13,11 @@ default = []
 direct-lane = []
 # Public-root TLS clients opt in to the OpenSSL store helper they actually use.
 tls-roots = ["dep:openssl"]
+# Test-only: every public-root store also trusts the CA file named by
+# INFRATERNAL_TEST_TRUST_ANCHOR, so a live test of the real CLI and infraternal
+# agent can reach its own throwaway server (#355, #483, #802). Never in a shipped
+# build: the production-trust gate refuses an image holding the variable name.
+test-trust-anchor = ["tls-roots"]
 # Owned plugin operations and providers are opt-in above the terminal channel API.
 native-streams = ["native-wire", "global-work"]
 # Plugins retaining work beyond a socket opt in to synchronous withdrawal and joining.
