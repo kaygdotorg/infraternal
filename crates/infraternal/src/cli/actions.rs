@@ -1005,6 +1005,31 @@ fn uninstall_action() -> ActionDefinition {
                 "remaining".to_owned(),
                 lines("Resources left in place because they did not belong to this install."),
             ),
+            (
+                "sign_in_keys".to_owned(),
+                JsonSchema::object(
+                    [
+                        (
+                            "path".to_owned(),
+                            JsonSchema::string("The file that holds this account's sign-in keys."),
+                        ),
+                        (
+                            "servers".to_owned(),
+                            JsonSchema::array(
+                                JsonSchema::string("A server origin."),
+                                "Servers this account holds a sign-in key for.",
+                            ),
+                        ),
+                        (
+                            "removed".to_owned(),
+                            JsonSchema::boolean(
+                                "The file was deleted. Each server still lists its key until it is revoked there.",
+                            ),
+                        ),
+                    ],
+                    [],
+                ),
+            ),
         ],
         [],
     );
@@ -1015,7 +1040,7 @@ fn uninstall_action() -> ActionDefinition {
         [
             "Review which service, files and network resources will be removed.",
             "Confirm interactively, or pass --yes to confirm in a script.",
-            "Use --keep-state to save the enrollment before removal.",
+            "Use --keep-state to save the enrollment and keep your sign-in keys.",
         ],
         JsonSchema::object(
             [
@@ -1025,7 +1050,9 @@ fn uninstall_action() -> ActionDefinition {
                 ),
                 (
                     "keep_state".to_owned(),
-                    JsonSchema::boolean("Save the private enrollment in a separate directory."),
+                    JsonSchema::boolean(
+                        "Save the private enrollment in a separate directory and keep the sign-in keys.",
+                    ),
                 ),
                 (
                     "dry_run".to_owned(),

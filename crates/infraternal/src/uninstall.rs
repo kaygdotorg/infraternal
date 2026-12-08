@@ -31,6 +31,89 @@ struct Plan {
     /// The Linux join journal authorizes different files from SSH bootstrap.
     #[cfg(target_os = "linux")]
     linux_up: bool,
+    /// This account's CLI sign-in keys; only a user uninstall looks at them (#802).
+    sign_ins: SignIns,
+}
+
+/// What a user uninstall does with the CLI sign-in keys in `~/.config/infraternal` (#802).
+///
+/// Uninstall removes them with everything else, as removal cleans up after itself (D134,
+/// D273). Deleting the file does not revoke the keys on their servers, so the review and
+/// the result name each server and say where to revoke them. `--keep-state` keeps them,
+/// with the path to delete by hand.
+enum SignIns {
+    /// No key file, or a system uninstall, which leaves a person's keys alone.
+    None,
+    /// The key file and the servers it holds keys for.
+    Stored(crate::sign_in::StoredSignIns),
+    /// The key file exists but could not be read safely, so it stays.
+    Unreadable(String),
+}
+
+impl SignIns {
+    /// Look at the current account's key store.
+    fn read() -> Self {
+        match crate::sign_in::stored_sign_ins() {
+            Ok(Some(stored)) => Self::Stored(stored),
+            Ok(None) => Self::None,
+            Err(error) => Self::Unreadable(error.to_string()),
+        }
+    }
+
+    /// The review's line for removed keys, or the note for kept or unreadable ones.
+    fn review(&self, keep: bool) -> (Option<String>, Option<String>) {
+        match self {
+            Self::None => (None, None),
+            Self::Stored(stored) if keep => (
+                None,
+                Some(format!(
+                    "Keep the sign-in keys for {} in {}. To remove them, delete that file.",
+                    servers_text(&stored.servers),
+                    safe_text(&stored.path.to_string_lossy())
+                )),
+            ),
+            Self::Stored(stored) => (
+                Some(format!(
+                    "Delete the sign-in keys for {} in {}",
+                    servers_text(&stored.servers),
+                    safe_text(&stored.path.to_string_lossy())
+                )),
+                Some(revoke_note(&stored.servers)),
+            ),
+            Self::Unreadable(reason) => (
+                None,
+                Some(format!(
+                    "Keep the sign-in keys in ~/.config/infraternal: they could not be checked ({}).",
+                    safe_text(reason)
+                )),
+            ),
+        }
+    }
+}
+
+/// The servers named in a sign-in line, or a plain phrase when the file names none.
+fn servers_text(servers: &[String]) -> String {
+    if servers.is_empty() {
+        "no server".to_owned()
+    } else {
+        servers
+            .iter()
+            .map(|server| safe_text(server))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Deleting a key file leaves the keys valid on the server until someone revokes them.
+fn revoke_note(servers: &[String]) -> String {
+    if servers.len() == 1 {
+        format!(
+            "{} keeps listing this device's sign-in key until you revoke it under Keys, Sign-in keys.",
+            safe_text(&servers[0])
+        )
+    } else {
+        "Each server keeps listing this device's sign-in key until you revoke it under Keys, Sign-in keys.".to_owned()
+    }
 }
 
 impl Plan {
@@ -48,6 +131,10 @@ impl Plan {
                 safe_text(&self.data.to_string_lossy())
             ));
         }
+        let (key_target, key_note) = self.sign_ins.review(keep);
+        targets.extend(key_target);
+        let mut notes = self.notes.clone();
+        notes.extend(key_note);
         let mut body = targets
             .iter()
             .map(|target| format!("  {target}"))
@@ -55,7 +142,7 @@ impl Plan {
         if !self.retired {
             body.push("Ask the server to retire this host and end its remote sessions.".into());
         }
-        body.extend(self.notes.iter().cloned());
+        body.extend(notes.iter().cloned());
         if sudo {
             body.push("Administrator access stops the system service and removes its files and network settings.".into());
         }
@@ -63,7 +150,7 @@ impl Plan {
             "uninstall",
             CommandState::Pending,
             if self.system { "Remove the system installation?" } else { "Remove your infraternal installation?" },
-            json!({"system": self.system, "remove": targets, "notes": self.notes, "keep_state": keep, "administrator_required": sudo}),
+            json!({"system": self.system, "remove": targets, "notes": notes, "keep_state": keep, "administrator_required": sudo}),
         ).with_body(body.join("\n"))
     }
 
@@ -83,7 +170,7 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
     let yes = matches.get_flag("yes");
     let scripted = yes || json || !io::stdin().is_terminal();
     let system = matches.get_flag("system");
-    let plan = match discover(system, scripted) {
+    let mut plan = match discover(system, scripted) {
         Ok(plan) => plan,
         Err(error)
             if error.kind() == io::ErrorKind::NotFound
@@ -107,6 +194,9 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
         }
         Err(error) => return discovery_error(&error, json),
     };
+    if !plan.system {
+        plan.sign_ins = SignIns::read();
+    }
     let sudo = plan.system && !nix::unistd::Uid::effective().is_root();
     let preview = plan.preview(keep, sudo);
     if matches.get_flag("dry_run") || (!yes && (json || !io::stdin().is_terminal())) {
@@ -340,8 +430,12 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
             );
         }
     };
+    let sign_in_keys = finish_sign_ins(&plan.sign_ins, keep);
     // On a Mac the result repeats what macOS keeps after the files are gone (#615).
     let mut lines = left.clone();
+    if let Some((_, text)) = &sign_in_keys {
+        lines.extend(text.iter().cloned());
+    }
     if cfg!(target_os = "macos") {
         lines.push(retained_approvals());
     }
@@ -349,6 +443,9 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
     let mut data = removal_data(host, server, &left, &plan.notes);
     if let Some(backup) = backup {
         data["saved_state"] = json!(backup);
+    }
+    if let Some((facts, _)) = sign_in_keys {
+        data["sign_in_keys"] = facts;
     }
     let mut result = CommandResult::new(
         "uninstall",
@@ -363,6 +460,45 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
         result = result.with_next_step(step);
     }
     emit(result, json_output, Exit::Ok)
+}
+
+/// Apply the plan's sign-in key choice after the install is gone: the JSON facts and the
+/// result's lines, or `None` when there were no keys to report.
+fn finish_sign_ins(sign_ins: &SignIns, keep: bool) -> Option<(Value, Vec<String>)> {
+    let SignIns::Stored(stored) = sign_ins else {
+        return match sign_ins {
+            SignIns::Unreadable(_) => Some((
+                json!({"removed": false}),
+                sign_ins.review(keep).1.into_iter().collect(),
+            )),
+            _ => None,
+        };
+    };
+    let path = safe_text(&stored.path.to_string_lossy());
+    let facts =
+        |removed: bool| json!({"path": path, "servers": stored.servers, "removed": removed});
+    if keep {
+        return Some((facts(false), sign_ins.review(true).1.into_iter().collect()));
+    }
+    Some(match crate::sign_in::remove_stored_sign_ins() {
+        Ok(()) => (
+            facts(true),
+            vec![
+                format!(
+                    "Deleted the sign-in keys for {}.",
+                    servers_text(&stored.servers)
+                ),
+                revoke_note(&stored.servers),
+            ],
+        ),
+        Err(error) => (
+            facts(false),
+            vec![format!(
+                "Couldn't delete {path} ({}). Delete it yourself to remove the sign-in keys.",
+                safe_text(&error.to_string())
+            )],
+        ),
+    })
 }
 
 /// What the person still has to do on the server, naming only actions the web app offers
@@ -520,6 +656,7 @@ fn system_plan(caller: u32) -> io::Result<Plan> {
         )
     }));
     Ok(Plan {
+        sign_ins: SignIns::None,
         system: true,
         host: review.host.map(|host| host.simple().to_string()),
         base: "/var/lib/infraternal".into(),
@@ -550,6 +687,7 @@ fn linux_plan(uid: u32, caller: u32) -> io::Result<Plan> {
         )
     }));
     Ok(Plan {
+        sign_ins: SignIns::None,
         system: uid == 0,
         host: Some(review.context.host),
         base: review.base,
@@ -641,6 +779,7 @@ fn user_plan(uid: u32) -> io::Result<Plan> {
     notes.push(retained_approvals());
     let retired = review.retired.is_some();
     Ok(Plan {
+        sign_ins: SignIns::None,
         system: false,
         host: Some(review.host),
         base: review.base,
@@ -665,6 +804,7 @@ fn system_plan(_caller: u32) -> io::Result<Plan> {
         ));
     }
     Ok(Plan {
+        sign_ins: SignIns::None,
         system: true,
         host: review.host,
         base: service::MACHINE_BASE.into(),
@@ -755,10 +895,37 @@ mod tests {
         assert!(confirm(&mut "Remove\n".as_bytes(), &mut Vec::new()));
     }
 
+    /// Stored sign-in keys are listed for removal with where to revoke them, or kept by
+    /// --keep-state with the path to delete by hand (#802).
+    #[test]
+    fn sign_in_keys_are_named_in_the_review() {
+        let stored = SignIns::Stored(crate::sign_in::StoredSignIns {
+            path: "/home/a/.config/infraternal/credentials.json".into(),
+            servers: vec!["https://infra.example".to_owned()],
+        });
+        let (target, note) = stored.review(false);
+        assert_eq!(
+            target.as_deref(),
+            Some(
+                "Delete the sign-in keys for https://infra.example in /home/a/.config/infraternal/credentials.json"
+            )
+        );
+        assert!(note.as_deref().is_some_and(|note| {
+            note.starts_with("https://infra.example keeps listing this device's sign-in key")
+        }));
+        let (target, note) = stored.review(true);
+        assert_eq!(target, None);
+        assert!(note.as_deref().is_some_and(|note| note.starts_with(
+            "Keep the sign-in keys for https://infra.example in /home/a/.config/infraternal/credentials.json."
+        )));
+        assert_eq!(SignIns::None.review(false), (None, None));
+    }
+
     /// Keeping enrollment changes the preview and leaves the service and network targets visible.
     #[test]
     fn preview_describes_the_scope_and_saved_state() {
         let plan = Plan {
+            sign_ins: SignIns::None,
             system: true,
             host: None,
             base: "/install".into(),

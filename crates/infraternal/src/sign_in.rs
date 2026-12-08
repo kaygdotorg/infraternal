@@ -49,6 +49,47 @@ mod tests {
         assert_eq!(super::named_failure(Failure::Expired, origin), None);
     }
 
+    /// `uninstall` sees which servers hold keys and removes only the credential file (#802).
+    #[test]
+    fn stored_sign_ins_are_listed_by_server_and_removed() {
+        use std::os::unix::fs::DirBuilderExt;
+        let directory =
+            std::env::temp_dir().join(format!("sign-ins-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        assert!(super::stored_sign_ins_in(&directory).unwrap().is_none());
+        for server in [
+            "https://b.example",
+            "https://a.example",
+            "https://b.example/",
+        ] {
+            super::store_credential(
+                &directory,
+                super::StoredCredential {
+                    server: server.to_owned(),
+                    device: "test".to_owned(),
+                    scopes: vec!["status:read".to_owned()],
+                    api_key: zeroize::Zeroizing::new("not-a-real-key".to_owned()),
+                },
+            )
+            .unwrap();
+        }
+        std::fs::write(directory.join("pins"), b"kept").unwrap();
+        let stored = super::stored_sign_ins_in(&directory).unwrap().unwrap();
+        assert_eq!(stored.servers, ["https://a.example", "https://b.example"]);
+        assert_eq!(stored.path, directory.join("credentials.json"));
+        super::remove_stored_sign_ins_in(&directory).unwrap();
+        assert!(!stored.path.exists());
+        assert!(
+            directory.join("pins").exists(),
+            "the folder's other files stay"
+        );
+        assert!(super::stored_sign_ins_in(&directory).unwrap().is_none());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     /// The device is named after the machine, not "CLI device", even when `$HOSTNAME` is unset (#802).
     #[test]
     fn the_device_name_is_the_machine_host_name() {
@@ -716,6 +757,72 @@ pub(crate) fn credential_directory() -> io::Result<PathBuf> {
         })
         .ok_or_else(permission_denied)?;
     Ok(base.join("infraternal"))
+}
+
+/// The CLI sign-in keys this account keeps, as `infraternal uninstall` reviews them (#802).
+/// It names servers only; no key is copied out of the store.
+#[cfg(any(machine_up, test))]
+pub(crate) struct StoredSignIns {
+    /// The credential file that holds the keys.
+    pub(crate) path: PathBuf,
+    /// The origin of every server with a stored key, sorted, each once.
+    pub(crate) servers: Vec<String>,
+}
+
+/// Find this account's stored sign-in keys; `None` when there is no credential file.
+#[cfg(machine_up)]
+pub(crate) fn stored_sign_ins() -> io::Result<Option<StoredSignIns>> {
+    stored_sign_ins_in(&credential_directory()?)
+}
+
+/// [`stored_sign_ins`] for the store in `directory`, read through the same locked, private
+/// boundary as sign-in. A missing folder or file is not created.
+#[cfg(any(machine_up, test))]
+fn stored_sign_ins_in(directory: &Path) -> io::Result<Option<StoredSignIns>> {
+    match fs::symlink_metadata(directory.join(CREDENTIAL_FILE_NAME)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    let locked = lock_private_directory(directory)?;
+    let file = read_credential_file(&locked)?;
+    let mut servers = file
+        .credentials
+        .iter()
+        .filter_map(|credential| server_url(&credential.server).ok())
+        .map(|server| server.origin().ascii_serialization())
+        .collect::<Vec<_>>();
+    servers.sort_unstable();
+    servers.dedup();
+    Ok(Some(StoredSignIns {
+        path: directory.join(CREDENTIAL_FILE_NAME),
+        servers,
+    }))
+}
+
+/// Delete this account's credential file, and with it every stored sign-in key.
+///
+/// The keys stay valid on their servers until they are revoked there; the caller says so.
+/// Only the file goes: its folder also holds host pins.
+#[cfg(machine_up)]
+pub(crate) fn remove_stored_sign_ins() -> io::Result<()> {
+    remove_stored_sign_ins_in(&credential_directory()?)
+}
+
+/// [`remove_stored_sign_ins`] for the store in `directory`, under the sign-in lock, so a
+/// concurrent sign-in either finishes first or writes a fresh file afterwards.
+#[cfg(any(machine_up, test))]
+fn remove_stored_sign_ins_in(directory: &Path) -> io::Result<()> {
+    let locked = lock_private_directory(directory)?;
+    match nix::unistd::unlinkat(
+        &*locked.lock,
+        CREDENTIAL_FILE_NAME,
+        nix::unistd::UnlinkatFlags::NoRemoveDir,
+    ) {
+        Ok(()) | Err(nix::errno::Errno::ENOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    locked.lock.sync_all()
 }
 
 fn prepare_store(directory: &Path) -> io::Result<()> {
