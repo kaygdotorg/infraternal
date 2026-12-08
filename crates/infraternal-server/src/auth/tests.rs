@@ -1,6 +1,5 @@
 //! Defensive tests with a real ES256 software authenticator and a browser-side PRF/keywrap double.
 //! No verifier is mocked: CBOR attestation, client data, flags and signatures enter webauthn-rs.
-use super::crypto::verify_recovery;
 use super::*;
 use crate::{
     embedded::EmbeddedAgent,
@@ -1419,16 +1418,18 @@ async fn http_csrf_cookie_flags_body_limit_and_latency_evidence() {
         samples[100], samples[198]
     );
     let start = Instant::now();
-    verify_recovery(
-        f.words.clone(),
-        sqlx::query_scalar("SELECT recovery_hash FROM users WHERE id=?")
-            .bind(&f.user)
-            .fetch_one(&f.auth.pool)
-            .await
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    f.auth
+        .kdf
+        .verify_recovery(
+            f.words.clone(),
+            sqlx::query_scalar("SELECT recovery_hash FROM users WHERE id=?")
+                .bind(&f.user)
+                .fetch_one(&f.auth.pool)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     eprintln!(
         "auth Argon2id verification: {}ms (m=19456KiB,t=2,p=1)",
         start.elapsed().as_millis()
@@ -4004,7 +4005,7 @@ impl Auth {
         let words = bip39::Mnemonic::generate(bip39::WordCount::Words24)
             .unwrap()
             .to_string();
-        let stored = crypto::recovery_hash_fixture(words.clone()).await.unwrap();
+        let stored = self.kdf.recovery_hash_fixture(words.clone()).await.unwrap();
         self.pending
             .lock()
             .await
@@ -4045,7 +4046,9 @@ async fn fixture_v2() -> Fixture {
     let f = fixture().await;
     sqlx::query("UPDATE users SET recovery_hash=?,recovery_version=2 WHERE id=?")
         .bind(
-            crypto::recovery_hash_fixture(recovery_verifier(&f.words))
+            f.auth
+                .kdf
+                .recovery_hash_fixture(recovery_verifier(&f.words))
                 .await
                 .unwrap(),
         )
@@ -4154,7 +4157,7 @@ async fn recovery_unknown_identity_pays_the_same_database_and_verifier_work() {
         .unwrap();
     let auth = Auth::new(pool, "auth.example.test", ORIGIN).await.unwrap();
     let user = uuid::Uuid::new_v4().to_string();
-    let stored = crypto::recovery_hash_fixture(random()).await.unwrap();
+    let stored = auth.kdf.recovery_hash_fixture(random()).await.unwrap();
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name,recovery_version) VALUES (?,'owner',1,?,'owner','Owner',2)")
         .bind(&user).bind(stored).execute(&auth.pool).await.unwrap();
     let wrong_secret = random();
