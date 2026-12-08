@@ -1920,13 +1920,9 @@ mod tests {
     #[path = "../bootstrap_takeover_tests.rs"]
     mod takeover;
 
-    mod retirement_contention {
-        //! A separate SQLite writer can outlive the connection's busy timeout.
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/bootstrap_retirement_contention_tests.rs"
-        ));
-    }
+    /// A separate SQLite writer can outlive the connection's busy timeout.
+    #[path = "../bootstrap_retirement_contention_tests.rs"]
+    mod retirement_contention;
 
     struct Signer(Option<CaMaterial>);
     impl CaKeySource for Signer {
