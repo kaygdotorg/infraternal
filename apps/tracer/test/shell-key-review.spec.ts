@@ -64,7 +64,9 @@ test("a key on Access opens its facts in its row and asks before it revokes", as
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/settings/access");
   const leaf = page.locator(".sh-key-leaf");
-  await expect(leaf).toContainText("Build runner");
+  // The shell opens the address only after it has restored the saved workspace, which on a loaded host can take longer than the
+  // default five seconds; the first wait is long and everything after it, once the shell is up, keeps the default.
+  await expect(leaf).toContainText("Build runner", { timeout: 20_000 });
   await leaf.click();
   await expect(leaf).toHaveAttribute("aria-expanded", "true");
   await expect(page.locator(".sh-key-expand")).toContainText(key.id);
