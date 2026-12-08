@@ -53,7 +53,12 @@ impl Plan {
             .map(|target| format!("  {target}"))
             .collect::<Vec<_>>();
         if !self.retired {
-            body.push("Ask the server to retire this host and end its remote sessions.".into());
+            // Name the server when the enrollment says which one (#794).
+            let server = infraternal_status::joined_server(&infraternal_status::Roots::detect())
+                .map_or_else(|| "the server".to_owned(), |server| safe_text(&server));
+            body.push(format!(
+                "Ask {server} to retire this host and end its remote sessions."
+            ));
         }
         body.extend(self.notes.iter().cloned());
         if sudo {
@@ -112,8 +117,17 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
     if matches.get_flag("dry_run") || (!yes && (json || !io::stdin().is_terminal())) {
         let system_flag = if plan.system { " --system" } else { "" };
         let keep_flag = if keep { " --keep-state" } else { "" };
+        // A review asks no question: say that nothing was removed and what would be (#794).
+        let what = if plan.system {
+            "the system installation"
+        } else {
+            "your installation"
+        };
+        let mut preview = preview;
+        preview.message = format!("Nothing was removed. Uninstalling would remove {what}:");
         return emit(
-            preview.with_next_step(format!("Run infraternal uninstall{system_flag}{keep_flag} --yes to remove this installation.")),
+            preview
+                .with_next_step(format!("Run infraternal uninstall{system_flag}{keep_flag} --yes to remove this installation.")),
             json,
             Exit::Ok,
         );
