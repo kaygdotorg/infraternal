@@ -308,7 +308,7 @@ for (const theme of ["ink", "paper"]) for (const { w, h, touch, dpr } of [SIZES[
 });
 
 /** Every page keeps its own width at phone sizes, including Version with a full build hash. */
-const ALL_PAGES = ["themes", "layout", "shortcuts", "terminal/hosts", "you/profile", "you/passkeys", "you/admin-window", "you/recovery", "you/apps", "machines/app-windows", "developer", "connection", "about", "about/licences"] as const;
+const ALL_PAGES = ["themes", "layout", "shortcuts", "terminal/hosts", "you/profile", "you/passkeys", "you/admin-window", "you/recovery", "you/apps", "hosts/app-windows", "developer", "connection", "about", "about/licences"] as const;
 for (const viewport of PHONE_SIZES) {
   test(`no Settings page scrolls sideways at ${viewport.w}px`, async ({ browser }) => {
     test.setTimeout(240_000);
