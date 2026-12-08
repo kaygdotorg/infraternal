@@ -119,71 +119,7 @@ pub(super) async fn permit(
         .revision()
         .await
         .map_err(|_| unavailable())?;
-    // Login access (D235 Q14), fresh for every permission: a person who lost
-    // it gets no new one.
-    let login = crate::login_access::grant(&state.pool, user, Some(host))
-        .await
-        .map_err(|_| unavailable())?;
-    if login == LoginGrant::default() {
-        return Err(AgentError::OpenRefused(OpenRefusal::Permission));
-    }
-    // The account the terminal runs as, once it is known (`None`: the node's default).
-    let mut shell_account: Option<String> = None;
-    let grant = if let Some(session) = request.session_id {
-        let id = session.into_bytes();
-        if session_host_id(&state.pool, user, &id).await != Ok(Some(Some(host)))
-            || session_gone(&state.pool, user, &id).await != Ok(false)
-        {
-            return Err(unavailable());
-        }
-        // An attach runs as the account the shell already runs as, and the person's
-        // rules must allow that account now. A shell with no recorded account (or
-        // the node's default one, the host's execution account) is not known to be
-        // any account the person may use, so it needs any-account: unknown fails
-        // closed.
-        let recorded = state
-            .remote_hosts
-            .grant_keys()
-            .ends()
-            .shell_account(session)
-            .await
-            .map_err(|()| unavailable())?
-            .flatten();
-        if !crate::node_sign_in::allows_account(&login, recorded.as_deref()) {
-            return Err(AgentError::OpenRefused(OpenRefusal::Permission));
-        }
-        shell_account = recorded;
-        Grant::TerminalAttach { session }
-    } else {
-        #[cfg(feature = "ssh")]
-        let account = crate::preferred_accounts::resolve(
-            &state.pool,
-            user,
-            &crate::auth::hash(token),
-            Some(host),
-        )
-        .await
-        .map_err(|_| unavailable())?;
-        #[cfg(not(feature = "ssh"))]
-        let account = None;
-        // A new shell with no named account runs as the node's execution account,
-        // whose name only the node knows. The coordinator's record must hold the
-        // account the shell really runs as, or a later rule that still allows that
-        // account could cut it (an unknown account needs any-account). Until a
-        // trusted report from the node binds the resolved account to the
-        // generation, a direct open without a known account is therefore asked of
-        // the server route, which records the node's reported account; only an
-        // any-account grant, which allows every account, opens it directly.
-        if account.is_none() && !login.any_account {
-            return Err(unavailable());
-        }
-        shell_account.clone_from(&account);
-        Grant::TerminalOpen {
-            session: Uuid::new_v4(),
-            account,
-            login: login.clone(),
-        }
-    };
+    let (login, shell_account, grant) = terminal_grant(state, user, token, host, request.session_id).await?;
     let session = grant.terminal_session().ok_or_else(unavailable)?;
     let now = unix_seconds().map_err(|()| unavailable())?;
     // A permission never outlives the sign-in session that asked for it.
@@ -263,24 +199,7 @@ pub(super) async fn permit(
     if opens {
         // Recorded before the node creates it, so the server path can attach to
         // it too. It is listed once the node's census reports its shell.
-        let recorded = crate::terminal_session_record::record(
-            &state.auth,
-            &state.pool,
-            crate::terminal_session_record::NewSession {
-                session_id: session.into_bytes(),
-                user_id: user,
-                host: Some(host.as_bytes().to_vec()),
-                session_token: token,
-                now,
-            },
-        )
-        .await;
-        if !recorded {
-            return Err(unavailable());
-        }
-        state.sessions_changed();
-        // A quiet host's observer is asleep: wake it to arm this row's deadline.
-        crate::terminal_remote_gone::reserved();
+        record_open(state, user, token, session, host, now).await?;
     }
     let response = serde_json::to_vec(&json!({
         "session_id": session,
@@ -308,6 +227,198 @@ pub(super) async fn permit(
     .await
     .map_err(|_| unavailable())?;
     Ok(response)
+}
+
+/// The checks a terminal open or attach on `host` gets after ownership and upgrade admission,
+/// shared by `session.permit` and the browser mesh lease (`crate::browser_mesh`, #580): a fresh
+/// login grant, then for an attach the session's owner, liveness and account, or for a new
+/// shell the preferred account. Returns the login grant, the account the shell runs as, and the
+/// grant (a new session id for an open).
+///
+/// # Errors
+/// Answers every failed check with the ordinary refusals.
+pub(super) async fn terminal_grant(
+    state: &WebSocketState,
+    user: &str,
+    token: &str,
+    host: Uuid,
+    session_id: Option<Uuid>,
+) -> Result<(LoginGrant, Option<String>, Grant), AgentError> {
+    // Login access (D235 Q14), fresh for every permission: a person who lost
+    // it gets no new one.
+    let login = crate::login_access::grant(&state.pool, user, Some(host))
+        .await
+        .map_err(|_| unavailable())?;
+    if login == LoginGrant::default() {
+        return Err(AgentError::OpenRefused(OpenRefusal::Permission));
+    }
+    // The account the terminal runs as, once it is known (`None`: the node's default).
+    let mut shell_account: Option<String> = None;
+    let grant = if let Some(session) = session_id {
+        let id = session.into_bytes();
+        if session_host_id(&state.pool, user, &id).await != Ok(Some(Some(host)))
+            || session_gone(&state.pool, user, &id).await != Ok(false)
+        {
+            return Err(unavailable());
+        }
+        // An attach runs as the account the shell already runs as, and the person's
+        // rules must allow that account now. A shell with no recorded account (or
+        // the node's default one, the host's execution account) is not known to be
+        // any account the person may use, so it needs any-account: unknown fails
+        // closed.
+        let recorded = state
+            .remote_hosts
+            .grant_keys()
+            .ends()
+            .shell_account(session)
+            .await
+            .map_err(|()| unavailable())?
+            .flatten();
+        if !crate::node_sign_in::allows_account(&login, recorded.as_deref()) {
+            return Err(AgentError::OpenRefused(OpenRefusal::Permission));
+        }
+        shell_account = recorded;
+        Grant::TerminalAttach { session }
+    } else {
+        #[cfg(feature = "ssh")]
+        let account = crate::preferred_accounts::resolve(
+            &state.pool,
+            user,
+            &crate::auth::hash(token),
+            Some(host),
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        #[cfg(not(feature = "ssh"))]
+        let account = None;
+        // A new shell with no named account runs as the node's execution account,
+        // whose name only the node knows. The coordinator's record must hold the
+        // account the shell really runs as, or a later rule that still allows that
+        // account could cut it (an unknown account needs any-account). Until a
+        // trusted report from the node binds the resolved account to the
+        // generation, a direct open without a known account is therefore asked of
+        // the server route, which records the node's reported account; only an
+        // any-account grant, which allows every account, opens it directly.
+        if account.is_none() && !login.any_account {
+            return Err(unavailable());
+        }
+        shell_account.clone_from(&account);
+        Grant::TerminalOpen {
+            session: Uuid::new_v4(),
+            account,
+            login: login.clone(),
+        }
+    };
+    Ok((login, shell_account, grant))
+}
+
+/// Record a new shell before its node creates it, so the server path can attach to it too and
+/// the inventory lists it once the node's census reports it.
+///
+/// # Errors
+/// Refuses when the record cannot be written.
+pub(super) async fn record_open(
+    state: &WebSocketState,
+    user: &str,
+    token: &str,
+    session: Uuid,
+    host: Uuid,
+    now: i64,
+) -> Result<(), AgentError> {
+    let recorded = crate::terminal_session_record::record(
+        &state.auth,
+        &state.pool,
+        crate::terminal_session_record::NewSession {
+            session_id: session.into_bytes(),
+            user_id: user,
+            host: Some(host.as_bytes().to_vec()),
+            session_token: token,
+            now,
+        },
+    )
+    .await;
+    if !recorded {
+        return Err(unavailable());
+    }
+    state.sessions_changed();
+    // A quiet host's observer is asleep: wake it to arm this row's deadline.
+    crate::terminal_remote_gone::reserved();
+    Ok(())
+}
+
+/// What a browser mesh lease grants one browser on one host (`crate::browser_mesh`, #580).
+pub(crate) struct BrowserTerminal {
+    /// The signed-in person.
+    pub(crate) person: Uuid,
+    /// The one session the link may open (a new id) or attach (an existing one).
+    pub(crate) session: Uuid,
+    /// The account the shell runs as; `None` is the node's execution account.
+    pub(crate) account: Option<String>,
+    /// The person's login access on the host, checked again by the node.
+    pub(crate) login: LoginGrant,
+    /// Whether the link opens a new shell rather than attaching an existing one.
+    pub(crate) opens: bool,
+}
+
+/// Check a browser mesh terminal as a terminal open on the server path is checked: ownership,
+/// upgrade admission, a fresh login grant, the account, and an unlocked sign-in. A new shell is
+/// recorded before the node creates it, so the server path can attach it after a fallback
+/// (D422). No permission is signed: the coordinator hands the grant to the node over its
+/// authenticated leg B, so there is no classical-only signature on this path (D434).
+///
+/// The caller holds the browser's sign-in authority for the whole call.
+///
+/// # Errors
+/// Answers every failed check with the ordinary refusals.
+pub(crate) async fn browser_terminal(
+    state: &WebSocketState,
+    user: &str,
+    token: &str,
+    host: Uuid,
+    session_id: Option<Uuid>,
+) -> Result<BrowserTerminal, AgentError> {
+    let person = Uuid::parse_str(user).map_err(|_| AgentError::OpenRefused(OpenRefusal::Invalid))?;
+    owns_remote_host(state, user, host)
+        .await
+        .map_err(|()| unavailable())?;
+    // Held until the new session is recorded, so a root upgrade cannot start in between (D393).
+    let _admission = state
+        .remote_hosts
+        .admit_terminal_open(host)
+        .map_err(|refused| {
+            AgentError::OpenRefused(match refused {
+                crate::remote_runtime::AdmissionRefused::Upgrading => OpenRefusal::HostUpgrading,
+                crate::remote_runtime::AdmissionRefused::Unavailable => OpenRefusal::Unavailable,
+            })
+        })?;
+    let (login, account, grant) = terminal_grant(state, user, token, host, session_id).await?;
+    let session = grant.terminal_session().ok_or_else(unavailable)?;
+    let now = unix_seconds().map_err(|()| unavailable())?;
+    // A browser link needs the same unlocked, live sign-in a permission does.
+    let signed_in: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
+         WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL)",
+    )
+    .bind(crate::auth::hash(token))
+    .bind(user)
+    .bind(now)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| unavailable())?;
+    if !signed_in {
+        return Err(unavailable());
+    }
+    let opens = matches!(grant, Grant::TerminalOpen { .. });
+    if opens {
+        record_open(state, user, token, session, host, now).await?;
+    }
+    Ok(BrowserTerminal {
+        person,
+        session,
+        account,
+        login,
+        opens,
+    })
 }
 
 /// Tests of `session.permit`.
