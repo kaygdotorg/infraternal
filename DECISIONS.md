@@ -471,6 +471,8 @@ access (#341 B19).
     *Pointer (2026-11-08, #341 B2):* D175 made Maple Mono NF the default font
     for the UI and the terminal, in place of the Geist Mono named as the default
     here.
+    *Pointer (2026-12-08, #691):* the terminal default is now Cascadia Code
+    (D175 pointer below).
 88. **Codec on both sides, one byte format.** The browser (TypeScript) and
     the server and agent (Rust) each have a native codec for the wire format.
     Shared golden vectors and differential tests keep them identical. No
@@ -1374,6 +1376,11 @@ access (#341 B19).
      self-hosted as woff2 to keep load time low; ligatures are on in the UI,
      and in the terminal only where they keep every glyph on its cell
      (measured, with cursor-alignment tests).
+     *Pointer (2026-12-08, #691):* the owner's default-fonts round of
+     2026-12-03/04 made **Cascadia Code** the terminal default (J1752c,
+     `4320ecc62a`); the UI stays Maple Mono NF. Owner, 2026-12-08: "why is
+     cascadia code not the default terminal font like we decided?" Shipped
+     by J1959.
 176. **QUIC stays on quinn + rustls + ring (owner, 2026-10-08, #88):** measured
      against OpenSSL's native QUIC on the same harness. rustls + ring
      handshakes in 0.96 ms vs 4.9 ms, holds 44 KB per idle connection vs
