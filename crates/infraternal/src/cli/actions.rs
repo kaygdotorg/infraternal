@@ -58,7 +58,11 @@ fn factories() -> &'static [PluginFactory] {
             id: infraternal_plugin_release::descriptor::DESCRIPTOR.id,
             build: release_plugin,
         },
-        #[cfg(feature = "plugin-server")]
+        // The server runs only on Linux (D20). The macOS host build still links the server
+        // crate, because `desktop` needs its app-window relay, but a Mac must not offer
+        // `server`, `server init` (which would write a systemd unit) or a "server" row in
+        // `status` (#802).
+        #[cfg(all(feature = "plugin-server", not(target_os = "macos")))]
         PluginFactory {
             id: infraternal_server::cli::ID,
             build: infraternal_server::cli::plugin,
