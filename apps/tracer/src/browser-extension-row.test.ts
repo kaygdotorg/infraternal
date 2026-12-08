@@ -56,8 +56,12 @@ function page(script: { local?: { id?: string; paused?: boolean } | "unavailable
     storage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => { store.set(k, v); }, removeItem: (k) => { store.delete(k); } },
     now: () => Date.UTC(2026, 11, 5),
     browser: () => "Chrome",
+    onPresent(listener) { present.add(listener); return () => { present.delete(listener); }; },
+    onVisible(listener) { visible.add(listener); return () => { visible.delete(listener); }; },
   };
-  return { calls, store, controller: createExtensionConnect(deps) };
+  const present = new Set<() => void>();
+  const visible = new Set<() => void>();
+  return { calls, store, present, visible, controller: createExtensionConnect(deps) };
 }
 
 /** Waits for the controller to leave the transient states. */
@@ -105,6 +109,55 @@ describe("the controller", () => {
     await new Promise((r) => setTimeout(r, 0)); await settle(limit.controller);
     expect(limit.controller.state()).toEqual({ kind: "error", problem: "limit" });
   });
+  test("the extension arriving in an open page turns Not found into Connect, with no reload", async () => {
+    const script: Parameters<typeof page>[0] = { local: "unavailable" };
+    const p = page(script);
+    await p.controller.refresh();
+    expect(p.controller.state().kind).toBe("missing");
+    script.local = {};
+    for (const heard of p.present) heard();
+    expect(p.controller.state().kind).toBe("checking");
+    await settle(p.controller);
+    expect(p.controller.state().kind).toBe("ready");
+    p.controller.dispose();
+    expect(p.present.size).toBe(0);
+  });
+  test("a check refused while the tab was hidden is repeated when the person comes back to it", async () => {
+    const script: Parameters<typeof page>[0] = { local: "unavailable" };
+    const p = page(script);
+    await p.controller.refresh();
+    expect(p.controller.state().kind).toBe("missing");
+    script.local = {};
+    for (const shown of p.visible) shown();
+    await settle(p.controller);
+    expect(p.controller.state().kind).toBe("ready");
+    // A linked or linkable browser is not looked at again on every tab switch.
+    p.calls.length = 0;
+    for (const shown of p.visible) shown();
+    expect(p.calls).toEqual([]);
+  });
+  test("a connected browser shows today's name of this browser, not an older record's", async () => {
+    const id = "p".repeat(43);
+    const p = page({ local: { id } });
+    p.store.set(RECORD_KEY, JSON.stringify({ id, at: 0, browser: "Old name" }));
+    await p.controller.refresh();
+    expect(p.controller.state()).toEqual({ kind: "connected", browser: "Chrome", since: "1 Jan 1970", paused: false });
+  });
+  test("a paused link offers Resume next to Disconnect, and Resume asks only the extension", async () => {
+    const id = "p".repeat(43);
+    const script: Parameters<typeof page>[0] = { local: { id, paused: true } };
+    const p = page(script);
+    await p.controller.refresh();
+    const rows = extensionRows(p.controller.state(), p.controller.actions);
+    expect(rows.map((row) => row.value)).toContain("Resume this browser");
+    expect(rows.at(-1)?.value).toBe("Disconnect this browser");
+    script.local = { id, paused: false };
+    p.calls.length = 0;
+    p.controller.actions.resume!();
+    await new Promise((r) => setTimeout(r, 0)); await settle(p.controller);
+    expect(p.calls).toEqual(["bridge:status", "bridge:resume", "bridge:status", "fetch:status"]);
+    expect(p.controller.state()).toMatchObject({ kind: "connected", paused: false });
+  });
   test("disconnect revokes on the server, clears the extension and the record", async () => {
     const id = "p".repeat(43);
     const { calls, controller, store } = page({ local: { id } });
@@ -121,4 +174,9 @@ test("browserName reads the browser's own word", () => {
   expect(browserName("Mozilla/5.0 Firefox/140.0")).toBe("Firefox");
   expect(browserName("Mozilla/5.0 Chrome/148.0 Safari/537.36 Edg/148.0")).toBe("Edge");
   expect(browserName("Mozilla/5.0 Chrome/148.0 Safari/537.36")).toBe("Chrome");
+  // A Chromium-based browser names itself in its brand list; its user-agent string only says Chrome.
+  const ua = "Mozilla/5.0 Chrome/148.0 Safari/537.36";
+  expect(browserName(ua, [{ brand: "Not)A;Brand" }, { brand: "Chromium" }, { brand: "Google Chrome" }])).toBe("Chrome");
+  expect(browserName(ua, [{ brand: "Chromium" }, { brand: "Not_A Brand" }, { brand: "Brave" }])).toBe("Brave");
+  expect(browserName(ua, [{ brand: "Chromium" }, { brand: "Not/A)Brand" }])).toBe("Chromium");
 });
