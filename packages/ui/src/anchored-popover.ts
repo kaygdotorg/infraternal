@@ -129,13 +129,24 @@ function contentHeight(root: HTMLElement): number {
   return height;
 }
 
+/**
+ * Whether a bar marked {@link KEEP_CLEAR} is really shown. A bar can keep its box while it is put away: the phone's merged bar is inert
+ * and faded to `opacity: 0` while the dock is open, and a bar can be `visibility: hidden`. Such a bar covers nothing, so a popover must
+ * not make room for it.
+ */
+function showing(bar: HTMLElement): boolean {
+  if (bar.closest("[inert]")) return false;
+  const style = getComputedStyle(bar);
+  return style.visibility !== "hidden" && style.opacity !== "0";
+}
+
 /** The client y range left between the visible bars marked {@link KEEP_CLEAR}: read when a popover is placed, never at rest. */
 function clearOfBars(): { top: number; bottom: number } {
   const height = window.visualViewport?.height ?? innerHeight;
   let top = -Infinity, bottom = Infinity;
   for (const bar of document.querySelectorAll<HTMLElement>(`[${KEEP_CLEAR}]`)) {
     const box = bar.getBoundingClientRect();
-    if (!box.height || !box.width) continue;
+    if (!box.height || !box.width || !showing(bar)) continue;
     if (box.top + box.height / 2 > height / 2) bottom = Math.min(bottom, box.top);
     else top = Math.max(top, box.bottom);
   }

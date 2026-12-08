@@ -167,6 +167,40 @@ test("every column under the closed sidebar's button makes room for it, also whe
   expect(seen.unmarkedUnder, "every column under the button makes room for it").toBe(0);
 });
 
+// REVIEW-TA2 on #691: a bar that is put away (inert, faded out, hidden) keeps its box but covers nothing, so a list makes no room for it.
+test("an open select list makes no room for a bar that is put away", async ({ browser }) => {
+  const page = await pageFor(browser, "phone");
+  await open(page, 393, 852, "#/settings/themes");
+  const trigger = page.getByRole("button", { name: /^Terminal:/ }).first();
+  await trigger.evaluate((e) => e.scrollIntoView({ block: "center" }));
+  const list = page.locator(".ui-select-list").first();
+  const openBox = async (): Promise<number[]> => {
+    await trigger.click();
+    await expect(list).toBeVisible();
+    // sleep: the list opens over --t-pop (at most 300 ms) and has no completion event; read it at rest
+    await page.waitForTimeout(400);
+    const box = await list.evaluate((menu) => { const r = menu.getBoundingClientRect(); return [r.top, r.bottom].map(Math.round); });
+    await page.keyboard.press("Escape");
+    await expect(list).toHaveCount(0);
+    return box;
+  };
+  const before = await openBox();
+  // Three put-away bars across the middle of the open list, each hidden a different way.
+  await page.evaluate(([top, bottom]) => {
+    for (const [index, hide] of ["inert", "opacity", "visibility"].entries()) {
+      const bar = document.createElement("div");
+      bar.setAttribute("data-keep-clear", "");
+      bar.className = "ta2-bar";
+      bar.style.cssText = `position:fixed;left:0;right:0;height:8px;top:${Math.round((top! + bottom!) / 2) + index * 10}px;pointer-events:none`;
+      if (hide === "inert") { bar.inert = true; bar.style.opacity = "0.01"; }
+      else if (hide === "opacity") bar.style.opacity = "0";
+      else bar.style.visibility = "hidden";
+      document.body.append(bar);
+    }
+  }, before);
+  expect(await openBox(), "the list opens where it did with no bars").toEqual(before);
+});
+
 // J1959 on #691, 2026-12-08: the open Terminal font list ran under the floating window bar and the dock.
 test("on a phone an open select list stays clear of the floating bars", async ({ browser }) => {
   const page = await pageFor(browser, "phone");
