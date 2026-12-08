@@ -1,16 +1,35 @@
 /** UI size (#283): the slider's range, old-base size conversion, and the keys that store it. */
-import { beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { clampUiSize, migrateLegacy, migratePreviousUiBase, readUiSize, setUiSize } from "./ui-scale";
 
 let store: Map<string, string>;
 let style: Map<string, string>;
 let events: string[];
 
+/**
+ * The browser globals these stubs replace. All files of `bun test src` share one process and its order of files follows
+ * the directory listing, so a stub left behind breaks whichever file runs next and reads `document` (#798, gate #6166:
+ * glass-rules saw this `documentElement` with no `hasAttribute`).
+ */
+const stubbed = ["localStorage", "document", "window"] as const;
+/** Each stubbed global's own descriptor from before the test (`undefined` when it had none), restored after it. */
+let saved: Map<string, PropertyDescriptor | undefined>;
+
+afterEach(() => {
+  const g = globalThis as unknown as Record<string, unknown>;
+  for (const name of stubbed) {
+    const before = saved.get(name);
+    if (before) Object.defineProperty(g, name, before);
+    else delete g[name];
+  }
+});
+
 beforeEach(() => {
   store = new Map();
   style = new Map();
   events = [];
   const g = globalThis as unknown as Record<string, unknown>;
+  saved = new Map(stubbed.map((name) => [name, Object.getOwnPropertyDescriptor(g, name)]));
   g.localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v); }, removeItem: (k: string) => { store.delete(k); } };
   g.document = { documentElement: { style: { setProperty: (k: string, v: string) => { style.set(k, v); }, removeProperty: (k: string) => { style.delete(k); }, getPropertyValue: (k: string) => style.get(k) ?? "" } } };
   g.window = { dispatchEvent: (e: { type: string }) => { events.push(e.type); return true; }, addEventListener: () => undefined };
