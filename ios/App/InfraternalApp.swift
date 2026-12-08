@@ -79,6 +79,9 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     @Published var forgetting = false
     /// Keeps the result of a failed Forget visible after the VPN changes status.
     @Published private(set) var forgetFailure: String?
+    /// Set when the server did not retire this iPhone, so the phone kept its join
+    /// and the person may choose to forget it here only (#726).
+    @Published private(set) var serverKeptDevice = false
     /// Whether Connect is reading or saving the VPN settings.
     @Published private(set) var preparingConnect = false
     /// Whether the initial VPN profile read has completed (J1722 P2-D).
@@ -324,13 +327,22 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         status == .connected || status == .connecting || status == .reasserting
     }
 
-    /// Forgets the kept join: stops the tunnel, erases the key and removes the VPN
-    /// profile. Also stops a join in progress.
-    func stop() {
+    /// Forgets the kept join: the server retires this iPhone, then the tunnel
+    /// stops, the key is erased and the VPN profile removed. Also stops a join in
+    /// progress.
+    func stop() { forget(everywhere: true) }
+
+    /// Forgets the join on this iPhone only, after the server could not retire it.
+    /// The device stays listed on the server until someone removes it on the web.
+    func forgetHereOnly() { forget(everywhere: false) }
+
+    /// Forgets the kept join, asking the server to retire it first when `everywhere`.
+    private func forget(everywhere: Bool) {
         // One erase at a time: it stops and starts the tunnel itself.
         guard !forgetting, !preparingConnect else { return }
         forgetting = true
         forgetFailure = nil
+        serverKeptDevice = false
         waiting = nil
         let joining = joinTask
         joining?.cancel()
@@ -341,7 +353,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             // A cancelled join may still be saving the profile. Let it finish
             // that step before deciding which profile to erase.
             await joining?.value
-            await forgetAndRemoveProfile()
+            await forgetAndRemoveProfile(everywhere: everywhere)
         }
     }
 
@@ -525,9 +537,10 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         }
     }
 
-    /// Erases this phone's join and removes its VPN profile. Both stay, and the
-    /// screen says so, when the extension cannot confirm the erase.
-    private func forgetAndRemoveProfile() async {
+    /// Erases this phone's join and removes its VPN profile, after the server has
+    /// retired this iPhone when `everywhere`. Both stay, and the screen says so, when
+    /// the server or the extension cannot confirm its part.
+    private func forgetAndRemoveProfile(everywhere: Bool) async {
         defer { forgetting = false }
         guard let manager else {
             dropJoin()
@@ -536,18 +549,26 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             return
         }
         busy = true
-        status = "Forgetting"
-        detail = "Erasing this device's key."
+        status = everywhere ? "Removing" : "Clearing"
+        detail = everywhere ? "Removing this iPhone from the server." : "Erasing this device's key."
         do {
-            try await ForgetDevice.run(
+            let server = try await ForgetDevice.run(
                 SystemTunnel(manager: manager, model: self),
+                everywhere: everywhere,
                 pause: { try await Task.sleep(for: $0) }
             )
             self.manager = nil
             dropJoin()
             tunnelUp = false
             status = "Not joined"
-            detail = "This device's key is erased."
+            detail = server == .skipped
+                ? "This iPhone's key is erased. Remove it on the web to end its access."
+                : "This iPhone is removed from the server and its key is erased."
+        } catch let error as ForgetDevice.NotRetired {
+            status = "Not forgotten"
+            detail = error.description
+            forgetFailure = error.description
+            serverKeptDevice = true
         } catch {
             status = "Not forgotten"
             let message = String(describing: ForgetDevice.NotErased())
@@ -557,11 +578,18 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         busy = false
     }
 
-    /// Asks a running extension to erase its join.
-    fileprivate func askToErase(_ session: NETunnelProviderSession) async -> Bool {
-        guard let bytes = try? await sendProviderMessage(session, command: "forget", timeout: .seconds(10)),
-              let reply = try? JSONDecoder().decode([String: Bool].self, from: bytes) else { return false }
-        return reply["erased"] == true
+    /// Asks a running extension to forget its join, after the server has retired
+    /// this iPhone when `everywhere`. Nil when the extension did not answer. The
+    /// server request has its own 15 s limit, so the wait here is longer.
+    fileprivate func askToErase(
+        _ session: NETunnelProviderSession,
+        everywhere: Bool
+    ) async -> ForgetMessage.Reply? {
+        let command = everywhere ? ForgetMessage.everywhere : ForgetMessage.hereOnly
+        guard let bytes = try? await sendProviderMessage(session, command: command, timeout: .seconds(25)) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(ForgetMessage.Reply.self, from: bytes)
     }
 
     /// Asks a running extension whether it keeps a join; nil when it cannot say.
@@ -726,10 +754,10 @@ private struct SystemTunnel: ForgettableTunnel {
         try session.startVPNTunnel(options: ["forget": NSNumber(value: true)])
     }
 
-    /// Asks the running extension to erase.
-    func erase() async -> Bool {
-        guard let session = manager.connection as? NETunnelProviderSession else { return false }
-        return await model.askToErase(session)
+    /// Asks the running extension to forget, on the server too when `everywhere`.
+    func erase(everywhere: Bool) async -> ForgetMessage.Reply? {
+        guard let session = manager.connection as? NETunnelProviderSession else { return nil }
+        return await model.askToErase(session, everywhere: everywhere)
     }
 
     /// Removes the profile.
@@ -1112,6 +1140,8 @@ private struct DeviceSettings: View {
     @ObservedObject var model: JoinModel
     /// The last row asks before it erases the enrollment.
     @State private var confirmingForget = false
+    /// Asks before forgetting on this iPhone only, which leaves the server's record.
+    @State private var confirmingHereOnly = false
 
     /// Shows device details, the font licence and a final destructive action.
     var body: some View {
@@ -1129,7 +1159,7 @@ private struct DeviceSettings: View {
                 if model.standing == .off || model.standing == .on {
                     Section {
                         Button(role: .destructive) { confirmingForget = true } label: {
-                            Text("Forget this device")
+                            Text("Remove this iPhone")
                                 .frame(maxWidth: .infinity)
                                 .contentShape(Rectangle())
                         }
@@ -1138,17 +1168,36 @@ private struct DeviceSettings: View {
                             Text(failure).font(.canvas(.footnote)).foregroundStyle(.secondary)
                         }
                     }
+                    if model.serverKeptDevice {
+                        Section {
+                            Button(role: .destructive) { confirmingHereOnly = true } label: {
+                                Text("Clear this iPhone's VPN setup")
+                                    .frame(maxWidth: .infinity)
+                                    .contentShape(Rectangle())
+                            }
+                            .disabled(model.preparingConnect)
+                        } footer: {
+                            Text("The server keeps listing this iPhone until you remove it on the web.")
+                                .font(.canvas(.footnote))
+                        }
+                    }
                 } else if model.standing == .forgetting {
                     Section { Text("Removing this iPhone…") }
                 }
             }
             .canvasTitle("Settings")
             // The system keeps both choices visible above the tab bar.
-            .alert("Forget this device?", isPresented: $confirmingForget) {
+            .alert("Remove this iPhone?", isPresented: $confirmingForget) {
                 Button("Keep", role: .cancel) {}
-                Button("Forget", role: .destructive, action: model.stop)
+                Button("Remove", role: .destructive, action: model.stop)
             } message: {
-                Text("This deletes the VPN profile and its key. Remove the device on the web to revoke its access.")
+                Text("The server stops listing this iPhone, then its VPN profile and key are deleted. Joining again needs a new approval.")
+            }
+            .alert("Clear this iPhone's VPN setup?", isPresented: $confirmingHereOnly) {
+                Button("Keep", role: .cancel) {}
+                Button("Clear", role: .destructive, action: model.forgetHereOnly)
+            } message: {
+                Text("This deletes the VPN profile and key from this iPhone only. The server keeps listing it until you remove it on the web.")
             }
         }
     }
