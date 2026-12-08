@@ -209,7 +209,12 @@ impl Terminal {
                 match limits.byte(byte) {
                     Action::Keep => {}
                     action => {
-                        self.process_unbounded(&bytes[start..index]);
+                        // Inside a discarded string every byte is an action, so the run
+                        // before it is usually empty. Passing it on anyway cost one native
+                        // call per hidden byte (#798); the last call below still runs once.
+                        if start < index {
+                            self.process_unbounded(&bytes[start..index]);
+                        }
                         match action {
                             Action::Restart => self.process_unbounded(&[0x1b, byte]),
                             Action::Start(introducer) => {
