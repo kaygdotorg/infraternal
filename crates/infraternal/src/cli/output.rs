@@ -180,6 +180,18 @@ impl<T> CommandResult<T> {
         self.frame_body = true;
         self
     }
+
+    /// Show people exactly `body` below the headline, even when it is empty.
+    ///
+    /// Use it when the headline already says everything: unlike [`Self::with_body`], an
+    /// empty body here does not fall back to printing `data` field by field, which would
+    /// only repeat the headline as rows (#794). JSON keeps `data` whole either way.
+    #[must_use]
+    pub fn with_exact_panel(mut self, body: impl Into<String>) -> Self {
+        self.body = Some(body.into());
+        self.frame_body = true;
+        self
+    }
 }
 
 /// Stable state values used by text output and JSON consumers.
@@ -1042,6 +1054,21 @@ mod tests {
             }),
         )
         .with_next_step("infraternal mesh up")
+    }
+
+    /// An exact empty panel prints only the headline and next step, while JSON keeps all of
+    /// `data` (#794: `publish` with nothing published repeated its reply as rows).
+    #[test]
+    fn an_exact_empty_panel_prints_no_data_rows_and_keeps_json_data() {
+        let result = status().with_exact_panel(String::new());
+        let text = render_pretty(&result, PLAIN).expect("render status");
+        assert_eq!(
+            text,
+            "The server is running and this node is connected.\n\n-> Run infraternal mesh up\n"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&render_json(&result).expect("json")).expect("parse");
+        assert_eq!(json["data"]["role"], "managed node");
     }
 
     /// A pipe gets the answer, aligned data and the action in reading order.

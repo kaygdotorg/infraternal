@@ -426,7 +426,9 @@ async fn execute(
         presented.message.clone(),
         presented.data.clone(),
     )
-    .with_panel(presented.body.clone());
+    // A presenter's message and body are its whole text answer: an empty body means the
+    // headline said it all, not "print `data` field by field" (#794).
+    .with_exact_panel(presented.body.clone());
     for next in &presented.next {
         result = result.with_next_step(next.clone());
     }
