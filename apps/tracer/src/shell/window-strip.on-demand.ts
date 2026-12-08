@@ -410,7 +410,8 @@ export function mountShellStrip(host: StripHost): ShellStrip {
         const at = previewStrip(frame, x - area.left, y - area.top, scroll, (id) => tops.get(id) ?? 0, moving?.id, insert, card && CARD_EDGE_PX);
         part(at?.part);
         drop = at?.drop;
-        return at && { rect: { ...at.rect, x: area.left + at.rect.x, y: area.top + at.rect.y }, label: words(at.drop, Boolean(moving)) };
+        // Every place in the row is one the window would fill, so the dragged window docks in its box (window-drag.ts).
+        return at && { rect: { ...at.rect, x: area.left + at.rect.x, y: area.top + at.rect.y }, label: words(at.drop, Boolean(moving)), dock: true };
       },
       nudge(x) {
         const g = geometry();
