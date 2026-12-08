@@ -80,14 +80,24 @@ fn node_build_refuses_server_creation() {
     assert!(!creation.status.success());
 }
 
+/// A scratch folder under the system temporary directory, never inside the checkout, that
+/// is removed when the test ends, whether it passes or panics.
+struct Scratch(std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A stored device key does not turn `status` into the server's status (#802): without
 /// `--server` it still reads this machine, offline, so a signed-in Mac sees its own agent.
 #[test]
 fn status_stays_local_after_sign_in() {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let root = std::env::current_dir()
-        .expect("test directory")
-        .join(format!("status-signed-in-{}", std::process::id()));
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("status-signed-in-{}", std::process::id())));
+    let root = &scratch.0;
     let config = root.join("config/infraternal");
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -124,7 +134,6 @@ fn status_stays_local_after_sign_in() {
         .stdin(Stdio::null())
         .output()
         .expect("run the real CLI");
-    std::fs::remove_dir_all(&root).ok();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
     assert_eq!(value["command"], "status");
     assert!(
