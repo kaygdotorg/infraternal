@@ -194,6 +194,7 @@ impl Ended {
 }
 
 /// What the approval receipt asks the terminal to do next.
+#[cfg(any(test, all(feature = "release", feature = "ssh")))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Begun {
     /// The promotion began: seal the password to `seal_key` (none for passwordless sudo).
@@ -210,6 +211,7 @@ pub(crate) enum Begun {
 }
 
 /// Read the promotion's answer from the approval receipt.
+#[cfg(any(test, all(feature = "release", feature = "ssh")))]
 pub(crate) fn begun(value: &serde_json::Value) -> Begun {
     if let (Some(attempt), Some(method)) = (
         value["attempt"]
@@ -260,6 +262,7 @@ pub(crate) fn begun(value: &serde_json::Value) -> Begun {
 }
 
 /// What the promotion's `finish` answered, as an ending when it ended the move.
+#[cfg(any(test, all(feature = "release", feature = "ssh")))]
 pub(crate) fn finished(value: &serde_json::Value) -> Option<Ended> {
     let (message, next, exit) = match value["outcome"].as_str() {
         Some("started") => return None,
@@ -293,6 +296,7 @@ pub(crate) fn finished(value: &serde_json::Value) -> Option<Ended> {
 }
 
 /// Where a running promotion is, from its status.
+#[cfg(any(test, all(feature = "release", feature = "ssh")))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Progress {
     /// Still going; the step to show.
@@ -304,6 +308,7 @@ pub(crate) enum Progress {
 }
 
 /// Read one status answer.
+#[cfg(any(test, all(feature = "release", feature = "ssh")))]
 pub(crate) fn progress(status: &serde_json::Value) -> Progress {
     match (status["state"].as_str(), status["step"].as_str()) {
         (Some("handed_over"), _) | (_, Some("done")) => Progress::Done,
@@ -315,6 +320,7 @@ pub(crate) fn progress(status: &serde_json::Value) -> Progress {
 }
 
 /// The plain sentence for a running step.
+#[cfg(any(test, all(feature = "release", feature = "ssh")))]
 pub(crate) fn step_words(step: &str) -> &'static str {
     match step {
         "elevated" => "Became root.",
@@ -326,6 +332,7 @@ pub(crate) fn step_words(step: &str) -> &'static str {
 }
 
 /// The ending of a finished handover, naming the kept session directory.
+#[cfg(any(test, all(feature = "release", feature = "ssh")))]
 pub(crate) fn handed_over(state: Option<&std::path::Path>) -> Ended {
     let details = state.map(|state| {
         format!(

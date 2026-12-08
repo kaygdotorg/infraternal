@@ -1231,6 +1231,7 @@ struct Snapshot {
 ///
 /// # Errors
 /// The identity is missing, unsafe or unreadable.
+#[cfg(all(feature = "release", feature = "ssh"))]
 pub(crate) fn enrolled_host(data: &Path) -> io::Result<(uuid::Uuid, Option<String>)> {
     let (stored, _) = load_snapshot(data)?;
     Ok((stored.host_id, stored.public_origin))

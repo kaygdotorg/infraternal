@@ -25,8 +25,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(feature = "ssh")]
 #[path = "client_host_setup.rs"]
 mod client_host_setup;
-/// The no-echo terminal prompt, shared with `infraternal agent move-to-system` (#795).
-#[cfg(feature = "ssh")]
+/// The no-echo terminal prompt, shared with `infraternal agent move-to-system` (#795), whose driver needs both features.
+#[cfg(all(feature = "release", feature = "ssh"))]
 pub(crate) use client_host_setup::prompt_tty;
 /// A governed action may download and verify a release; wait a little longer than the server does.
 #[cfg(feature = "release")]
