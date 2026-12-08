@@ -36,7 +36,7 @@
 //!
 //! ```text
 //! current -> releases/<v>     the release that starts (after its health check)
-//! releases/<v>/               VERSION, SHA256SUMS, SHA256SUMS.sig and the image (0700),
+//! releases/<v>/               VERSION, SHA256SUMS, SHA256SUMS.csig and the image (0700),
 //!                             plus web/, the release's unpacked web build (#211 S6)
 //! previous/                   the image that ran before the last switch, its web/
 //!                             (hard links), and database.sqlite, its D295 database copy

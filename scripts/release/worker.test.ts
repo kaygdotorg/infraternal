@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import worker from "../../apps/release-signer/src/index.js";
+// The Worker's composite core, built by scripts/build-release-signer-wasm (#823).
+import { initSync, release_public_key } from "../../apps/release-signer/src/generated/release-core.js";
 import { onRequest as serveRelease } from "../../apps/website/functions/releases/[[path]].js";
 const enc = new TextEncoder();
 /** The complete set of human-readable notices covered by every new signature. */
@@ -74,7 +76,11 @@ async function fixture(version: string) {
   store.set(`releases/${version}/${name}`, enc.encode(`fixture-${name}`));
  }
  store.set(`releases/${version}/MACOS-BUILD`, enc.encode(`source ${"a".repeat(40)}\nversion ${version}\nnotarization Accepted\n`));
+ initSync({ module: await WebAssembly.compile(await Bun.file(new URL("../../apps/release-signer/src/generated/release-core_bg.wasm", import.meta.url)).arrayBuffer()) });
+ const seeds=crypto.getRandomValues(new Uint8Array(64));
  const env={ CALLER_TOKEN:"fixture",SIGNING_KEY:`-----BEGIN PRIVATE KEY-----\n${Buffer.from(der).toString("base64")}\n-----END PRIVATE KEY-----`,PUBLIC_KEY:`ssh-ed25519 ${Buffer.from(blob).toString("base64")}`,
+ COMPOSITE_SIGNING_KEY:Buffer.from(seeds).toString("base64") as string | undefined,
+ COMPOSITE_PUBLIC_KEY:`release@infraternal.com mldsa65-ed25519 ${Buffer.from(release_public_key(seeds)).toString("base64")} fixture`,
  BUILDS: {
   head: read,
   get: read,
@@ -82,12 +88,12 @@ async function fixture(version: string) {
    objects: [...store.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })),
    truncated: false,
   }),
-  async put(name: string, body: string, options?: { onlyIf?: Headers; customMetadata?: Record<string, string> }) {
+  async put(name: string, body: string | Uint8Array, options?: { onlyIf?: Headers; customMetadata?: Record<string, string> }) {
    const before = store.get(name);
    const expected = options?.onlyIf?.get("If-Match");
    if (expected && (!before || object(before).httpEtag !== expected)) return null;
    if (before && options?.onlyIf?.get("If-None-Match") === "*") return null;
-   const bytes = enc.encode(body);
+   const bytes = typeof body === "string" ? enc.encode(body) : new Uint8Array(body);
    store.set(name, bytes);
    if (options?.customMetadata) metadata.set(name, options.customMetadata);
    else metadata.delete(name);
@@ -149,6 +155,8 @@ for(const [version,channel] of [["0.1.0","stable"],["edge-20261011T071500Z","edg
   }
   checkPointer(pointer, signature!, env.PUBLIC_KEY);
   expect(store.has(`releases/${version}/SHA256SUMS.sig`)).toBe(true);
+  // The raw composite signature every infraternal binary checks (#823).
+  expect(store.get(`releases/${version}/SHA256SUMS.csig`)?.length).toBe(3373);
   const sums=new TextDecoder().decode(store.get(`releases/${version}/SHA256SUMS`));
   for (const arch of ["x86_64", "aarch64"]) {
    const name=`infraternal-${arch}-session-musl`;
@@ -166,6 +174,20 @@ for(const [version,channel] of [["0.1.0","stable"],["edge-20261011T071500Z","edg
   expect([...store.keys()].filter(k=>k.startsWith("releases/channels/")).length).toBe(1);
  });
 }
+test("refuses to sign without a matching composite key (#823)",async()=>{
+ for (const change of ["missing", "other"]) {
+  const {env,store}=await fixture("0.3.0");
+  if (change === "missing") env.COMPOSITE_SIGNING_KEY = undefined;
+  else env.COMPOSITE_SIGNING_KEY = Buffer.from(crypto.getRandomValues(new Uint8Array(64))).toString("base64");
+  const response=await worker.fetch(new Request("http://127.0.0.1/sign",{method:"POST",headers:{authorization:"Bearer fixture"},body:JSON.stringify({version:"0.3.0"})}),env);
+  expect(response.status).toBe(500);
+  const text = await response.text();
+  expect(text).toContain("COMPOSITE_SIGNING_KEY");
+  expect(text).not.toContain(env.COMPOSITE_SIGNING_KEY ?? "never");
+  expect(store.has("releases/0.3.0/SHA256SUMS.sig")).toBe(false);
+  expect(store.has("releases/0.3.0/SHA256SUMS.csig")).toBe(false);
+ }
+});
 test("refuses to sign a release that omits any engine or dependency notice",async()=>{
  const {env,store}=await fixture("0.2.0");
  store.delete("releases/0.2.0/licenses/libghostty-vt/Unicode-3.0.txt");
@@ -273,7 +295,7 @@ test("uses a conditional ETag write when appending to the public index", async (
    const data = await get(name);
    return data && name === index ? { ...data, etag, httpEtag: `"${etag}"` } : data;
   },
-  async put(name: string, body: string, options?: { onlyIf?: Headers }) {
+  async put(name: string, body: string | Uint8Array, options?: { onlyIf?: Headers }) {
    if (name !== index) {
     return put(name, body, options);
    }

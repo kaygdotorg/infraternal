@@ -1,5 +1,5 @@
 //! End-to-end proof of the update check, download and staging (#211 S3) against a
-//! throwaway loopback channel. Every release is signed by a fresh `ssh-keygen` key
+//! throwaway loopback channel. Every release is signed by a fresh composite key (#823)
 //! that only this test trusts; real release keys are never used.
 //!
 //! Covered: a new release is staged; the same version does nothing; an older or
@@ -69,6 +69,7 @@ fn updater_with_trust(release: &Release, origin: &str, current: &str, trust: &st
         artifact().into(),
         Arc::new(Engine {
             trust: Some(trust.into()),
+            channel_trust: None,
         }),
         Arc::new(|| Box::pin(async { Ok((true, "edge".to_owned())) })),
     )
@@ -146,7 +147,7 @@ async fn a_newer_release_is_verified_and_staged_privately() {
         updater.check(None, Admission::Forward).await,
         Ok(Outcome::Staged(NEW.into()))
     );
-    // Pointer, SHA256SUMS, SHA256SUMS.sig, VERSION, then the image.
+    // Pointer, SHA256SUMS, SHA256SUMS.csig, VERSION, then the image.
     assert_eq!(image_requests(&bucket), 5);
     assert_eq!(leftovers(&release), ["staged", "state.json"]);
     let staged = release.root.join("updates/staged");
@@ -157,7 +158,7 @@ async fn a_newer_release_is_verified_and_staged_privately() {
     files.sort();
     let mut expected = vec![
         "SHA256SUMS",
-        "SHA256SUMS.sig",
+        "SHA256SUMS.csig",
         "VERSION",
         "pointer.json",
         artifact(),
@@ -338,6 +339,73 @@ async fn tampered_or_wrongly_signed_releases_are_refused_and_nothing_is_kept() {
     assert_eq!(state(&release, OLD).staged, None);
 }
 
+/// After the handover (#823) the updater takes only composite signatures: a release whose
+/// list is signed Ed25519-only (`SHA256SUMS.sig`, the format older servers read), or that
+/// carries a signature by an ML-DSA-only or Ed25519-only matching key, is never staged.
+#[tokio::test]
+async fn an_ed25519_only_release_is_refused_after_the_handover() {
+    use infraternal_sig::{SECRET_KEY_BYTES, SecretKey, release::sign_manifest};
+    let (release, bucket) = channel(NEW);
+    let updater = updater(&release, &bucket.origin, OLD);
+    let csig = format!("/releases/{NEW}/SHA256SUMS.csig");
+    // Only the OpenSSH Ed25519 signature is published, as by the pre-#823 signer.
+    bucket.files.lock().unwrap().remove(&csig);
+    assert!(
+        release
+            .files
+            .contains_key(&format!("/releases/{NEW}/SHA256SUMS.sig"))
+    );
+    assert!(updater.check(None, Admission::Forward).await.is_err());
+    assert_eq!(state(&release, OLD).staged, None);
+    // The same OpenSSH signature served under the composite name is malformed.
+    let legacy = release.files[&format!("/releases/{NEW}/SHA256SUMS.sig")].clone();
+    bucket.files.lock().unwrap().insert(csig.clone(), legacy);
+    assert_eq!(
+        updater.check(None, Admission::Forward).await,
+        Err("release VERSION could not be verified")
+    );
+    // One half from a trusted key is not enough: build keys that share exactly one
+    // component seed with a trusted key and sign the real list with them.
+    let mut seeds = zeroize::Zeroizing::new([0; SECRET_KEY_BYTES]);
+    seeds[..32].fill(7);
+    seeds[32..].fill(8);
+    let trusted = SecretKey::from_seed_bytes(seeds.clone());
+    let trust = format!(
+        "{}\n",
+        infraternal_sig::release::trust_line(trusted.public_key(), "trusted")
+    );
+    let half = updater_with_trust(&release, &bucket.origin, OLD, &trust);
+    let sums = release.files[&format!("/releases/{NEW}/SHA256SUMS")].clone();
+    for (ml_dsa, ed25519) in [(9, 8), (7, 9)] {
+        let mut mixed = zeroize::Zeroizing::new([0; SECRET_KEY_BYTES]);
+        mixed[..32].fill(ml_dsa);
+        mixed[32..].fill(ed25519);
+        let signature = sign_manifest(&SecretKey::from_seed_bytes(mixed), &sums).unwrap();
+        bucket
+            .files
+            .lock()
+            .unwrap()
+            .insert(csig.clone(), signature.as_bytes().to_vec());
+        assert_eq!(
+            half.check(None, Admission::Forward).await,
+            Err("release VERSION could not be verified"),
+            "ML-DSA seed {ml_dsa}, Ed25519 seed {ed25519}"
+        );
+    }
+    // The full composite signature by that key is staged.
+    let signature = sign_manifest(&trusted, &sums).unwrap();
+    bucket
+        .files
+        .lock()
+        .unwrap()
+        .insert(csig, signature.as_bytes().to_vec());
+    assert_eq!(
+        half.check(None, Admission::Forward).await,
+        Ok(Outcome::Staged(NEW.into()))
+    );
+    assert_eq!(leftovers(&release), ["staged", "state.json"]);
+}
+
 /// An unreachable builds host fails with a fixed reason, counts consecutive failures, and one clean check resets them.
 #[tokio::test]
 async fn offline_checks_fail_quietly_and_count_failures() {
@@ -419,7 +487,7 @@ async fn a_release_without_a_server_image_is_refused_and_nothing_is_staged() {
         updater.check(None, Admission::Forward).await,
         Err("the release does not publish a server image for this machine")
     );
-    // Pointer, SHA256SUMS, SHA256SUMS.sig and VERSION; no image.
+    // Pointer, SHA256SUMS, SHA256SUMS.csig and VERSION; no image.
     assert_eq!(image_requests(&bucket), 4, "no image is downloaded");
     assert_eq!(leftovers(&release), ["state.json"]);
     let saved = state(&release, OLD);
@@ -703,6 +771,7 @@ async fn refusals_and_disabled_updates_never_back_off() {
         artifact().into(),
         Arc::new(Engine {
             trust: Some(format!("{}{}", release.trust, stable.trust)),
+            channel_trust: None,
         }),
         Arc::new(|| Box::pin(async { Ok((true, "stable".to_owned())) })),
     );
@@ -747,6 +816,7 @@ async fn refusals_and_disabled_updates_never_back_off() {
         artifact().into(),
         Arc::new(Engine {
             trust: Some(release.trust.clone()),
+            channel_trust: None,
         }),
         Arc::new(|| Box::pin(async { Ok((false, "edge".to_owned())) })),
     );
@@ -891,6 +961,7 @@ async fn owner_controls_need_a_fresh_owner_and_reach_the_applier() {
         bucket.origin.clone(),
         Arc::new(Engine {
             trust: Some(trust.clone()),
+            channel_trust: None,
         }),
     )
     .with_updates(Ok(()))
@@ -1070,6 +1141,7 @@ async fn switched_off_updates_refuse_even_a_held_stage() {
         artifact().into(),
         Arc::new(Engine {
             trust: Some(format!("{}{}", release.trust, old.trust)),
+            channel_trust: None,
         }),
         Arc::new(move || {
             let on = switch.load(Ordering::Relaxed);
@@ -1203,6 +1275,7 @@ async fn the_local_control_socket_updates_without_a_passkey_and_refuses_other_ac
         bucket.origin.clone(),
         Arc::new(Engine {
             trust: Some(trust.clone()),
+            channel_trust: None,
         }),
     )
     .with_updates(Ok(()))

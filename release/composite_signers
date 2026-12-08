@@ -1,0 +1,10 @@
+# infraternal release signing public keys: composite ML-DSA-65 + Ed25519 (D224, D434, #823).
+# Every release's SHA256SUMS is signed with the signing key by the release-signer Worker, as
+# the raw signature SHA256SUMS.csig. The spare stays offline and signs only a rotation that
+# retires the signing key. Each line:
+#   release@infraternal.com mldsa65-ed25519 <base64 public key> <name>
+# Verify a release offline with:
+#   cargo run -q -p infraternal-sig --example release_key -- \
+#     verify release/composite_signers SHA256SUMS SHA256SUMS.csig
+# The keys are added after the owner's key ceremony (#823). Until then this list is empty
+# and release builds refuse to build, so no binary ships that could never update.

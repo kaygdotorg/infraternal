@@ -444,7 +444,7 @@ fn plan_lines(
         )
     } else {
         format!(
-            "Would install {} as {} (VERSION, SHA256SUMS, SHA256SUMS.sig, the image{})",
+            "Would install {} as {} (VERSION, SHA256SUMS, SHA256SUMS.csig, the image{})",
             release.display(),
             folder.display(),
             if plan.web {

@@ -30,11 +30,25 @@
  * so a mismatched pair is refused instead of publishing signatures nobody can verify.
  * Errors name the problem (format, mismatch, storage) but never key material.
  *
- * Bindings: BUILDS (R2 bucket). Secrets: SIGNING_KEY, CALLER_TOKEN.
+ * Composite signature (D434, #823). Every release is also signed with the composite
+ * ML-DSA-65 + Ed25519 key: releases/<version>/SHA256SUMS.csig is the raw RFC 10073
+ * signature of SHA256SUMS under the context "infraternal.release-manifest.v1", made by the
+ * shared signer crate compiled to WebAssembly (scripts/build-release-signer-wasm, run
+ * before every deploy). Every infraternal binary from the handover release on checks only
+ * that file. The OpenSSH SHA256SUMS.sig is still written for the verifiers that can only use
+ * the system `ssh-keygen` (the public installer and a new host's own check, #721) and for
+ * servers that predate the handover. A Worker without COMPOSITE_SIGNING_KEY refuses to sign:
+ * no release after the handover can come out without the composite signature.
+ *
+ * Bindings: BUILDS (R2 bucket). Secrets: SIGNING_KEY, COMPOSITE_SIGNING_KEY, CALLER_TOKEN.
  * Optional owner-only secret: ROLLBACK_TOKEN, for POST /rollback {version, reason}.
- * Variables: PUBLIC_KEY (the "ssh-ed25519 AAAA…" line of the signing key).
+ * Variables: PUBLIC_KEY (the "ssh-ed25519 AAAA…" line of the signing key),
+ * COMPOSITE_PUBLIC_KEY (the composite signing key's release/composite_signers line).
  * Optional variable: NOTIFY_URL.
  */
+
+import { initSync, release_public_key, sign_release } from "./generated/release-core.js";
+import releaseCoreModule from "./generated/release-core_bg.wasm";
 
 /** SSH signature namespace; a verifier must pass the same `-n` value or the signature is rejected. */
 const NAMESPACE = "infraternal-release";
@@ -166,6 +180,7 @@ async function signRelease(env, version) {
     throw new Refusal("release has no matching notarized macOS receipt");
   }
   const key = await signingKey(env);
+  const composite = await compositeSigner(env);
   names.sort();
 
   let sums = "";
@@ -175,7 +190,10 @@ async function signRelease(env, version) {
   }
   const pub = publicBlob(env.PUBLIC_KEY);
   const signature = await sshsig(key, pub, enc.encode(sums));
+  const compositeSignature = composite(enc.encode(sums));
   await env.BUILDS.put(`${prefix}SHA256SUMS`, sums, { httpMetadata: { contentType: "text/plain" } });
+  // The composite signature lands before SHA256SUMS.sig, whose presence marks a signed release.
+  await env.BUILDS.put(`${prefix}SHA256SUMS.csig`, compositeSignature, { httpMetadata: { contentType: "application/octet-stream" } });
   await env.BUILDS.put(`${prefix}SHA256SUMS.sig`, signature, { httpMetadata: { contentType: "text/plain" } });
 
   const entry = { version, channel, files: names, sums_sha256: hex(await digest(enc.encode(sums))), signed_at: new Date().toISOString() };
@@ -307,6 +325,57 @@ async function signingKey(env) {
   const verifier = await crypto.subtle.importKey("raw", rawPub, { name: "Ed25519" }, false, ["verify"]);
   if (!(await crypto.subtle.verify("Ed25519", verifier, sig, probe))) throw new KeyProblem("SIGNING_KEY does not match PUBLIC_KEY");
   return key;
+}
+
+/** The composite trust line principal and algorithm (release/composite_signers). */
+const COMPOSITE_PREFIX = "release@infraternal.com mldsa65-ed25519 ";
+/** A composite secret key's size: the ML-DSA-65 seed and the Ed25519 seed, 32 bytes each. */
+const COMPOSITE_SEED_BYTES = 64;
+/** A raw composite public key's size: ML-DSA-65 (1,952 bytes) then Ed25519 (32 bytes). */
+const COMPOSITE_PUBLIC_BYTES = 1984;
+/** The instantiated WebAssembly signing core, created on first use. */
+let releaseCore;
+
+/**
+ * Instantiate the composite signing core once. The Workers runtime hands the imported
+ * `.wasm` over as a compiled module; the local test runner hands over its file path.
+ */
+async function loadReleaseCore() {
+  if (releaseCore) return;
+  const module = typeof releaseCoreModule === "string"
+    ? await WebAssembly.compile(await globalThis.Bun.file(releaseCoreModule).arrayBuffer())
+    : releaseCoreModule;
+  initSync({ module });
+  releaseCore = true;
+}
+
+/**
+ * The composite release signer: a function from manifest bytes to the raw signature.
+ * COMPOSITE_SIGNING_KEY is the base64 of the key's 64 seed bytes, exactly as the key
+ * ceremony's secret file holds it. Before any release is signed, the public key derived
+ * from it must equal COMPOSITE_PUBLIC_KEY, so a mismatched pair never publishes.
+ */
+async function compositeSigner(env) {
+  const line = String(env.COMPOSITE_PUBLIC_KEY ?? "").trim();
+  if (!line.startsWith(COMPOSITE_PREFIX)) throw new KeyProblem("COMPOSITE_PUBLIC_KEY must be a release/composite_signers line");
+  const fields = line.split(/\s+/);
+  if (fields.length !== 4) throw new KeyProblem("COMPOSITE_PUBLIC_KEY must be a release/composite_signers line");
+  let expected;
+  let seeds;
+  try { expected = Uint8Array.from(atob(fields[2]), (c) => c.charCodeAt(0)); } catch { throw new KeyProblem("COMPOSITE_PUBLIC_KEY is not valid base64"); }
+  if (expected.length !== COMPOSITE_PUBLIC_BYTES) throw new KeyProblem("COMPOSITE_PUBLIC_KEY is not a composite public key");
+  if (!env.COMPOSITE_SIGNING_KEY) throw new KeyProblem("COMPOSITE_SIGNING_KEY is not set");
+  try { seeds = Uint8Array.from(atob(String(env.COMPOSITE_SIGNING_KEY).trim()), (c) => c.charCodeAt(0)); } catch { throw new KeyProblem("COMPOSITE_SIGNING_KEY is not valid base64"); }
+  if (seeds.length !== COMPOSITE_SEED_BYTES) throw new KeyProblem("COMPOSITE_SIGNING_KEY is not a composite release key");
+  await loadReleaseCore();
+  const derived = release_public_key(seeds);
+  if (derived.length !== expected.length || derived.some((byte, index) => byte !== expected[index])) {
+    seeds.fill(0);
+    throw new KeyProblem("COMPOSITE_SIGNING_KEY does not match COMPOSITE_PUBLIC_KEY");
+  }
+  return (manifest) => {
+    try { return sign_release(seeds, manifest); } finally { seeds.fill(0); }
+  };
 }
 
 /**

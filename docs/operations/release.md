@@ -7,7 +7,7 @@ use `edge-YYYYMMDDTHHMMSSZ`, stamped from UTC at build time [226]. The Pages Fun
 contains `releases/<version>/infraternal-{x86_64,aarch64}-musl` (the add-host
 payloads, without a `server` command), the initial-shell
 `infraternal-{x86_64,aarch64}-session-musl` images, the x86_64 server image
-`infraternal` (the only file a server's updater stages, J1134), the web app `infraternal-web.tar` (#211 S6), `VERSION`, `SHA256SUMS`, `SHA256SUMS.sig`, `releases/index.json`, and `releases/channels/<channel>.json`.
+`infraternal` (the only file a server's updater stages, J1134), the web app `infraternal-web.tar` (#211 S6), `VERSION`, `SHA256SUMS`, `SHA256SUMS.csig` (composite signature, #823), `SHA256SUMS.sig` (OpenSSH signature), `releases/index.json`, and `releases/channels/<channel>.json`.
 The release-signer Worker hashes R2 objects itself, signs the manifest and adds
 the index entry and signed channel pointer. The pipeline never holds the signing private key [224]. The signed `VERSION`
 file contains the build version followed by a newline. The channel comes from
@@ -310,11 +310,22 @@ Anyone can verify a published release, without credentials:
 scripts/release/verify 0.1.0
 ```
 
-Both public trust anchors are in `release/allowed_signers`, compiled into the
-binary using `include_str!`. The signature has Ed25519 algorithm, SHA-512
-message hash and namespace `infraternal-release`. Local manual verification is:
+Every release's `SHA256SUMS` carries two signatures (#823, D434):
+
+- `SHA256SUMS.csig`: the raw composite ML-DSA-65 + Ed25519 signature (RFC 10073,
+  3,373 bytes, context `infraternal.release-manifest.v1`). It is checked against
+  `release/composite_signers`, the signing key and the spare, which are compiled into the
+  binary with `include_str!`. Every infraternal binary from the handover release on
+  accepts only this signature.
+- `SHA256SUMS.sig`: an OpenSSH Ed25519 signature (namespace `infraternal-release`)
+  against `release/allowed_signers`, for `ssh-keygen` verifiers only: `install.sh`,
+  a new host's own check (#721) and servers from before the handover.
+
+Local manual verification is:
 
 ```sh
+cargo run -q -p infraternal-sig --example release_key -- \
+  verify release/composite_signers SHA256SUMS SHA256SUMS.csig
 ssh-keygen -Y verify -f release/allowed_signers -I release@infraternal.com \
   -n infraternal-release -s SHA256SUMS.sig < SHA256SUMS
 sha256sum --strict --check SHA256SUMS
@@ -470,8 +481,8 @@ A check reads the channel pointer and the release's signed metadata. When the
 release is strictly newer than the running version and on the same channel,
 the server downloads the server image `infraternal`, and `infraternal-web.tar` when the
 signed list names it, verifies them with the same
-verifier as `restart --binary` (signed `SHA256SUMS`, `SHA256SUMS.sig` and
-`VERSION`) and keeps them in `<data>/updates/staged/`. The same version does
+verifier as `restart --binary` (signed `SHA256SUMS`, its composite signature
+`SHA256SUMS.csig` and `VERSION`) and keeps them in `<data>/updates/staged/`. The same version does
 nothing. A release whose signed list names no `infraternal` is refused before any
 image download ("the release does not publish a server image for this machine"):
 the `infraternal-<arch>-musl` files beside it are the add-host payloads, which have no
@@ -751,7 +762,7 @@ Production today: root, data `/var/lib/infraternal`, unit
    ```sh
    v=<version>; b=https://infraternal.com/releases/$v
    sudo install -d -m 700 /root/releases/$v && cd /root/releases/$v
-   for f in SHA256SUMS SHA256SUMS.sig VERSION infraternal infraternal-web.tar; do
+   for f in SHA256SUMS SHA256SUMS.csig VERSION infraternal infraternal-web.tar; do
      sudo curl -fsSLo "$f" "$b/$f"
    done
    sudo chmod 700 infraternal
@@ -800,7 +811,7 @@ sudo infraternal server restart --binary /opt/infraternal/<build>/infraternal --
 ```
 `--rollback` hands the mesh identity back first (see `server restart`). `restart
 --binary` admits only a signed image, so the `/opt` folder must still hold its signed
-`SHA256SUMS`, `SHA256SUMS.sig` and `VERSION`; otherwise `sudo systemctl restart
+`SHA256SUMS`, `SHA256SUMS.csig` and `VERSION`; otherwise `sudo systemctl restart
 infraternal-server` starts it cold (the CA then needs a passkey unlock). The boot
 pointer stays in `updates/`, unused.
 

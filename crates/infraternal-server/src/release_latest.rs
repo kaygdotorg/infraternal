@@ -10,9 +10,14 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+/// The server's downloader and verifiers. Tests may replace the compiled-in keys.
 struct Engine {
+    /// Composite manifest keys in place of [`crate::release_verify::TRUST`].
     #[cfg(test)]
     trust: Option<String>,
+    /// OpenSSH channel keys in place of [`crate::release_verify::OPENSSH_TRUST`].
+    #[cfg(test)]
+    channel_trust: Option<String>,
 }
 impl ReleaseEngine for Engine {
     fn download<'a>(
@@ -46,9 +51,9 @@ impl ReleaseEngine for Engine {
         })
     }
     fn authentic_channel(&self, channel: &str, version: &str, signature: &str) -> bool {
-        let trust = crate::release_verify::TRUST;
+        let trust = crate::release_verify::OPENSSH_TRUST;
         #[cfg(test)]
-        let trust = self.trust.as_deref().unwrap_or(trust);
+        let trust = self.channel_trust.as_deref().unwrap_or(trust);
         crate::release_verify::verify_channel(channel, version, signature, trust).is_ok()
     }
     fn manifest_lists(&self, name: &str, sums: &[u8]) -> bool {
@@ -148,6 +153,8 @@ pub(crate) fn start_updates(
         Arc::new(Engine {
             #[cfg(test)]
             trust: None,
+            #[cfg(test)]
+            channel_trust: None,
         }),
         infraternal_plugin_release::service::settings_reader(storage.clone()),
     );
@@ -188,6 +195,8 @@ pub async fn local_release_latest(
         Arc::new(Engine {
             #[cfg(test)]
             trust: None,
+            #[cfg(test)]
+            channel_trust: None,
         }),
     )
     .latest(channel)
@@ -220,6 +229,8 @@ fn release_service_with_storage(
         Arc::new(Engine {
             #[cfg(test)]
             trust: None,
+            #[cfg(test)]
+            channel_trust: None,
         })
     };
     let mut lookup = VerifiedLookup::new(state.to_owned(), origin(), engine())
@@ -278,9 +289,13 @@ pub(crate) mod test_services {
             .map(|(_, service)| service.clone())
     }
 
-    /// The server's downloader and verifier, trusting only the fixture keys in `trust`.
+    /// The server's downloader and verifier, trusting only the composite fixture keys in
+    /// `trust` and no channel key.
     pub(crate) fn engine(trust: String) -> Arc<dyn ReleaseEngine> {
-        Arc::new(super::Engine { trust: Some(trust) })
+        Arc::new(super::Engine {
+            trust: Some(trust),
+            channel_trust: Some(String::new()),
+        })
     }
 }
 

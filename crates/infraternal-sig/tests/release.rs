@@ -32,6 +32,7 @@ fn trust(keys: &[&SecretKey]) -> String {
     text
 }
 
+/// Both listed keys, the signing key and the spare (D224), produce accepted signatures.
 #[test]
 fn accepts_a_composite_signature_from_the_signing_key_or_the_spare() {
     let signing = key(1, 2);
@@ -81,6 +82,7 @@ fn rejects_an_ed25519_only_openssh_signature() {
     );
 }
 
+/// Wrong lengths, changed bytes in either half and signatures for another context are refused.
 #[test]
 fn rejects_wrong_lengths_changed_bytes_and_other_contexts() {
     let signing = key(1, 2);
@@ -120,6 +122,7 @@ fn rejects_wrong_lengths_changed_bytes_and_other_contexts() {
     );
 }
 
+/// An unlisted key is invalid, and an empty or malformed trust list refuses everything.
 #[test]
 fn an_untrusted_key_or_an_unusable_list_fails_closed() {
     let signing = key(1, 2);

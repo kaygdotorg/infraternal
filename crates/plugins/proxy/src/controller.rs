@@ -9,7 +9,6 @@ use crate::{
     download::{ComponentDownloader, CurlTransport},
     identity,
     installer::ComponentInstaller,
-    manifest::OpenSshManifestVerifier,
     mesh_context::AcceptedMeshContext,
     names::{CertificateName, NameShape, exposure_names},
     supervisor::{ProxyLog, SupervisorSettings, TraefikSupervisor},
@@ -659,8 +658,8 @@ struct DownloadedTraefikFactory {
 }
 
 impl DownloadedTraefikFactory {
-    // One Traefik process: its own config directory, ACME file, health port and locks. Two
-    // processes never share an ACME file, so neither can overwrite the other's account state.
+    /// One Traefik process: its own config directory, ACME file, health port and locks. Two
+    /// processes never share an ACME file, so neither can overwrite the other's account state.
     fn start_process(
         &self,
         context: &AcceptedMeshContext,
@@ -689,7 +688,7 @@ impl DownloadedTraefikFactory {
             &self.release_version,
             os,
             arch,
-            &OpenSshManifestVerifier,
+            &crate::release_signature::CompositeReleaseVerifier,
         )?;
 
         let mut proxy_state = self.state_dir.join("proxy");

@@ -8,6 +8,7 @@
 //!
 //! [`release`] fixes the release manifest format on top of this (#823).
 
+/// The release manifest format on the composite signer: trust lists, signing and checks (#823).
 pub mod release;
 
 use ed25519_dalek::{

@@ -375,7 +375,7 @@ fn adopt_cli_action() -> infraternal_plugin_api::ActionDefinition {
         "Move this server onto signed releases that update themselves.",
         "Use this once, as root on the server machine, to move a server that a service starts from a fixed path onto the boot pointer, so updates survive restarts.",
         [
-            "Pass the folder of a signed release (as the release build writes it, with SHA256SUMS, SHA256SUMS.sig, VERSION and the image for this machine).",
+            "Pass the folder of a signed release (as the release build writes it, with SHA256SUMS, SHA256SUMS.csig, VERSION and the image for this machine).",
             "It checks the running server, its service unit and the release first, and refuses with the reason if anything does not match.",
             "It installs the release under the data folder's updates/releases/, points updates/current at it, backs up the unit and rewrites only its ExecStart to start updates/current/<image>, keeping every other flag.",
             "Then it restarts the running server into the release warm: the PID, the open terminal sessions and the unlocked certificate authority stay.",
