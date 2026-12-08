@@ -24,6 +24,7 @@ fn read_result(result: &std::path::Path, what: &str) -> String {
             break text;
         }
         assert!(std::time::Instant::now() < deadline, "{what} timed out");
+        // sleep: the detached child reports only through this file, so poll it.
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     std::fs::remove_file(result).unwrap();
