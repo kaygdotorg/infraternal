@@ -29,8 +29,9 @@ What `run` does:
 3. Run the full gate once on the result.
 4. Green: push `dev` (fast-forward, compare-and-swap on the `dev` the batch was built on) and the
    next `green/<n>` tag in one atomic push, then delete the ready tags. If `dev` moved during the
-   gate by documentation (`.md`) files only, the batch is merged again onto the new `dev` and
-   pushed without a new gate; any other move gates the batch again.
+   gate only by Markdown on the `DOCS` allowlist (notes no build or test reads), the batch is
+   merged again onto the new `dev` and pushed without a new gate; any other move gates the batch
+   again.
 5. Red: one branch alone is dropped. A larger batch is split into halves that are gated in turn,
    front half first, so the good part still lands and the culprit is found by its own red gate.
 6. Every landed or dropped branch gets a comment on its issue, with a link to the run.
@@ -57,8 +58,24 @@ import urllib.request
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 # The first issue reference in a merge message: the issue that hears about the branch.
 ISSUE = re.compile(r"(?<![\w/])#(\d+)\b")
-# A `dev` move that touches only these paths keeps a green gate valid: Markdown anywhere.
-DOCS = re.compile(r"(.*/)?[^/]+\.md\Z")
+# A `dev` move that touches only these paths keeps a green gate valid. This is an allowlist of
+# Markdown that no build, test or lint reads, so anything else (code, and Markdown that is a build
+# input) gates the batch again. Markdown that IS an input, and so must stay out of this list:
+# `docs/user/**` and the pages `apps/tracer/site-build.ts` copies (`docs/CLI.md`,
+# `docs/ARCHITECTURE.md`, `docs/ENGINEERING.md`, `docs/operations/deploy.md`,
+# `docs/operations/nix-package.md`), `contracts/*.md` (read by tests), crate READMEs pulled in with
+# `include_str!`, `THIRD_PARTY_NOTICES.md` (shipped by the tracer build), `docs/PROCESS.md` (read
+# by a script test) and the vendored crates' READMEs. `test-merge-train.py` scans the repository
+# for code that names a Markdown file and fails when one of them matches this list.
+DOCS = re.compile(r"DECISIONS\.md|docs/(design|verification|perf|reviews|proposals|upstream|operations)/.+\.md\Z")
+# Build inputs inside the folders above.
+NOT_DOCS = re.compile(r"docs/operations/(deploy|nix-package|app-window-owner-test)\.md\Z")
+
+
+def docs_only(path):
+    """True when `path` is Markdown that nothing builds, tests or lints, so a change to it cannot
+    turn a green gate red. Unknown paths are not docs: the list fails closed."""
+    return bool(DOCS.fullmatch(path)) and not NOT_DOCS.fullmatch(path)
 # Who the train's merge commits and green tags are from (the repository's one identity).
 IDENTITY = ["-c", "user.name=kayg", "-c", "user.email=mail@kayg.org"]
 # The commit status the branch gate leaves: "<workflow name> / <job name> (<event>)".
@@ -100,8 +117,16 @@ class Git:
         return self("rev-parse", "refs/remotes/origin/dev")
 
     def changed(self, old, new):
-        """The paths that differ between two commits."""
-        return [line for line in self("diff", "--name-only", old, new).splitlines() if line]
+        """The paths that differ between two commits.
+
+        Renames are reported as a deletion plus an addition (`--no-renames`), so moving
+        `src/a.rs` to `docs/design/a.md` lists the deleted `.rs` too. `-z` keeps unusual file
+        names (quotes, newlines) intact instead of C-quoting them.
+        """
+        out = self("diff", "--name-only", "--no-renames", "-z", old, new, check=False)
+        if out.returncode:
+            raise TrainError(f"git diff {old} {new} failed: {out.stderr.strip()}")
+        return [path for path in out.stdout.split("\0") if path]
 
     def merge(self, base, entries):
         """Merge each entry's commit onto `base` in order, with `--no-ff` and its message.
@@ -349,7 +374,7 @@ class Train:
                 return number, candidate
             dev = self.dev()
             moved = self.git.changed(base, dev)
-            if not self.git.ok("merge-base", "--is-ancestor", base, dev) or not all(DOCS.fullmatch(p) for p in moved):
+            if not self.git.ok("merge-base", "--is-ancestor", base, dev) or not all(docs_only(p) for p in moved):
                 log("dev_moved", base=base, dev=dev, docs_only=False)
                 return None
             again, merged, conflicts = self.git.merge(dev, entries)

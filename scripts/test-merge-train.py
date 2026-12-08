@@ -14,6 +14,8 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import posixpath
+import re
 import subprocess
 import tempfile
 import unittest
@@ -84,7 +86,7 @@ class TrainTests(unittest.TestCase):
         self.seed = mt.Git(self.seed_dir)
         self.seed("remote", "add", "origin", str(self.origin))
         self.write("src/lib.rs", "one\n")
-        self.write("docs/notes.md", "notes\n")
+        self.write("docs/design/notes.md", "notes\n")
         self.commit("start")
         self.seed("push", "-q", "origin", "dev")
         sh("git", "init", "-q", str(self.ws))
@@ -221,12 +223,12 @@ class TrainTests(unittest.TestCase):
     def test_docs_only_dev_move_lands_without_a_second_gate(self):
         """`dev` gains a Markdown change during the gate: the batch is merged again and lands."""
         self.branch("j1-a", {"a.rs": "a\n"})
-        self.gate.during = lambda: self.dev_commit({"docs/notes.md": "newer notes\n"})
+        self.gate.during = lambda: self.dev_commit({"docs/design/notes.md": "newer notes\n"})
         summary = self.train().run()
         self.assertEqual(len(self.gate.gated), 1)
         self.assertEqual([e["name"] for e in summary["landed"]], ["j1-a"])
         self.assertTrue(self.dev_has("a.rs"))
-        text = subprocess.run(["git", "-C", str(self.origin), "show", "dev:docs/notes.md"],
+        text = subprocess.run(["git", "-C", str(self.origin), "show", "dev:docs/design/notes.md"],
                               capture_output=True, text=True).stdout
         self.assertEqual(text, "newer notes\n")
 
@@ -239,6 +241,29 @@ class TrainTests(unittest.TestCase):
         self.assertEqual(len(self.gate.gated), 2)
         self.assertEqual([e["name"] for e in summary["landed"]], ["j1-a"])
         self.assertTrue(self.git.ok("merge-base", "--is-ancestor", moved["sha"], summary["dev"]))
+
+    def test_rename_into_docs_gates_again(self):
+        """`dev` renames code into a docs folder: the deleted source counts, so the batch is gated again."""
+        self.branch("j1-a", {"a.rs": "a\n"})
+
+        def rename():
+            self.seed("fetch", "-q", "origin", "dev")
+            self.seed("checkout", "-q", "-B", "dev", "origin/dev")
+            self.seed("mv", "src/lib.rs", "docs/design/lib.md")
+            self.commit("move")
+            self.seed("push", "-q", "origin", "dev")
+
+        self.gate.during = rename
+        summary = self.train().run()
+        self.assertEqual(len(self.gate.gated), 2)
+        self.assertEqual([e["name"] for e in summary["landed"]], ["j1-a"])
+
+    def test_build_input_markdown_move_gates_again(self):
+        """`dev` changes Markdown that a build reads (user docs): the batch is gated again."""
+        self.branch("j1-a", {"a.rs": "a\n"})
+        self.gate.during = lambda: self.dev_commit({"docs/user/index.md": "# Hi\n"})
+        self.train().run()
+        self.assertEqual(len(self.gate.gated), 2)
 
     def test_new_mark_during_the_train_is_kept(self):
         """A job marks a newer commit while its old mark is in the train: the old mark's landing
@@ -371,6 +396,52 @@ class GateEnvTests(unittest.TestCase):
         self.assertNotIn("t0ken", "".join(env.values()))
         self.assertEqual(env["KEEP_ME"], "yes")
         self.assertEqual(env["MERGE_TRAIN_TMP"], str(Path(scratch) / "t"))
+
+
+class DocsOnlyTests(unittest.TestCase):
+    """Which `dev` moves keep a green gate valid. The list fails closed."""
+
+    def test_allowlist(self):
+        """Design and operations notes are docs; build inputs and unknown Markdown are not."""
+        for path in ["DECISIONS.md", "docs/design/TASTE.md", "docs/operations/merge-train.md",
+                     "docs/verification/x/notes.md"]:
+            self.assertTrue(mt.docs_only(path), path)
+        for path in ["README.md", "docs/user/index.md", "docs/user/20-terminal/10-multiplexer.md",
+                     "docs/CLI.md", "docs/ARCHITECTURE.md", "docs/ENGINEERING.md", "docs/PROCESS.md",
+                     "docs/operations/deploy.md", "docs/operations/nix-package.md", "contracts/wire.md",
+                     "crates/infraternal-mesh/README.md", "THIRD_PARTY_NOTICES.md", "src/lib.rs",
+                     "docs/design/logo.svg", "research/x/REPORT.md", "vendor/russh/README.md"]:
+            self.assertFalse(mt.docs_only(path), path)
+
+    def test_no_code_reads_an_allowed_markdown_file(self):
+        """Scan the repository: a file that names a Markdown path in a string (include_str!, a
+        copy list, a test that reads it) makes that path a build input, so it must not be docs."""
+        root = SCRIPT.parent.parent
+        listed = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, text=True)
+        if listed.returncode:
+            self.skipTest("not in a git checkout")
+        tracked = set(listed.stdout.split("\0")) - {""}
+        literal = re.compile(r"""["'`]([^"'`\s]*\.md)["'`]""")
+        # A comment that points a reader at a design note reads nothing; `#!`/`#[` are code.
+        comment = re.compile(r"\s*(//|\*|/\*|<!--|--|#(?![!\[]))")
+        # The size gate names DECISIONS.md only to exempt it, so no edit to it can fail the gate.
+        exempt = {("scripts/verify.d/evidence-size.py", "DECISIONS.md")}
+        offenders = []
+        for name in sorted(tracked):
+            if name.endswith(".md") or name in ("scripts/merge-train", "scripts/test-merge-train.py"):
+                continue
+            try:
+                text = (root / name).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            code = "\n".join(line for line in text.splitlines() if not comment.match(line))
+            for found in literal.finditer(code):
+                value = found.group(1)
+                for path in (posixpath.normpath(value.lstrip("/")),
+                             posixpath.normpath(posixpath.join(posixpath.dirname(name), value))):
+                    if path in tracked and mt.docs_only(path) and (name, path) not in exempt:
+                        offenders.append(f"{name} reads {path}")
+        self.assertEqual(offenders, [])
 
 
 def sh(*args):
