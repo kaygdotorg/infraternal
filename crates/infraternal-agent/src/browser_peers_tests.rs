@@ -100,6 +100,10 @@ async fn exchange(
             .await
             .expect("the node answers the hello")
             .unwrap();
+        // An earlier link's "link ended" notice may still be queued.
+        if datagram.is_empty() && from != link {
+            continue;
+        }
         assert_eq!(from, link);
         if let Some(reply) = assembler.push(&datagram).unwrap() {
             break reply;
@@ -253,8 +257,8 @@ async fn pinned_browser_completes_exchange_and_is_welcomed() {
 }
 
 /// A granted shell this node cannot open (here: no infraternal executable to start it) ends the
-/// link without an answer, so the browser falls back to the server path instead of showing a
-/// refusal (D422).
+/// link without an answer and tells the coordinator so at once, so the browser falls back to the
+/// server path instead of showing a refusal or waiting (D422).
 #[tokio::test]
 async fn a_shell_the_node_cannot_open_ends_the_link_unanswered() {
     let scratch = Scratch::new();
@@ -274,28 +278,24 @@ async fn a_shell_the_node_cannot_open_ends_the_link_unanswered() {
             input_json: &input,
         },
     );
+    // The coordinator hears "link ended" (an empty datagram) and nothing that decrypts to an answer.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            tokio::select! {
-                outbound = peers.next_outbound() => {
-                    let (_, datagram) = outbound.unwrap();
-                    for event in tunnel.receive_datagram_events(&datagram).unwrap() {
-                        assert!(
-                            !matches!(event, PeerEvent::Message(_)),
-                            "a refused open must not be answered"
-                        );
-                    }
-                }
-                () = tokio::task::yield_now() => {
-                    if peers.links.get(&link).is_none_or(mpsc::Sender::is_closed) {
-                        break;
-                    }
-                }
+            let (from, datagram) = peers.next_outbound().await.unwrap();
+            if datagram.is_empty() {
+                assert_eq!(from, link);
+                break;
+            }
+            for event in tunnel.receive_datagram_events(&datagram).unwrap() {
+                assert!(
+                    !matches!(event, PeerEvent::Message(_)),
+                    "a refused open must not be answered"
+                );
             }
         }
     })
     .await
-    .expect("the link ends");
+    .expect("the node tells the coordinator the link ended");
 }
 
 /// A browser that pinned another key refuses the node's reply: the coordinator cannot swap

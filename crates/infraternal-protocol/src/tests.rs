@@ -586,12 +586,13 @@ fn browser_peer_datagram_is_bounded_and_round_trips() {
         )
         .is_err()
     );
-    assert!(
-        encode_muxed_frame_into(0, &Frame::BrowserPeer { link: 1, bytes: &[] }, &mut Vec::new())
-            .is_err()
-    );
-    // A body with only the link, or a hand-built oversize body, is refused on decode.
-    for body_len in [4_usize, 4 + crate::MAX_BROWSER_PEER_DATAGRAM + 1] {
+    // An empty body is the "link ended" notice and round-trips as one.
+    let ended = Frame::BrowserPeer { link: 9, bytes: &[] };
+    let mut encoded = Vec::new();
+    encode_muxed_frame_into(0, &ended, &mut encoded).unwrap();
+    assert_eq!(decode_muxed_frame(&encoded).unwrap().frame, ended);
+    // A body too short for the link, or a hand-built oversize body, is refused on decode.
+    for body_len in [3_usize, 4 + crate::MAX_BROWSER_PEER_DATAGRAM + 1] {
         let mut raw = vec![0_u8];
         let len = u32::try_from(body_len + 1).unwrap();
         let mut varint = Vec::new();

@@ -4290,8 +4290,11 @@ impl BrowserLinks {
     /// Hand one datagram to `link`'s pump; drop it for an unknown link.
     fn deliver(&self, link: u32, bytes: Vec<u8>) {
         let mut table = self.table();
+        // An empty datagram is the node's "link ended": hand it on (the bridge unlinks the relay
+        // pair) and forget the link, which also ends its pump.
+        let ended = bytes.is_empty();
         if let Some(sender) = table.get(&link)
-            && sender.try_send(bytes).is_err()
+            && (sender.try_send(bytes).is_err() || ended)
         {
             table.remove(&link);
         }

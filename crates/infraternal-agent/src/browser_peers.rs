@@ -250,10 +250,14 @@ impl Peers {
         let outbound = self.outbound_tx.clone();
         let host = Arc::clone(&self.host);
         tokio::spawn(async move {
+            let ended = outbound.clone();
             if let Err(error) = run_link(link, grant, key, identity, inbound_rx, outbound, host).await {
                 // The kind only: nothing the browser sent and no key material is logged.
                 eprintln!("Browser mesh link ended: {:?}", error.kind());
             }
+            // Tell the coordinator at once (an empty datagram), so it unlinks the relay pair and
+            // the browser falls back instead of waiting for an answer that never comes.
+            let _ = ended.send((link, Vec::new())).await;
         });
         Ok(serde_json::to_vec(&serde_json::json!({
             "link": link,
@@ -278,6 +282,11 @@ impl Peers {
     /// Hand one datagram from the coordinator to its link. A datagram for an unknown link is
     /// dropped; a link whose queue is full is ended rather than allowed to grow.
     pub(crate) fn deliver(&mut self, link: u32, bytes: &[u8]) {
+        // An empty datagram is the coordinator's "link ended"; `browser_peer.close` ends it too.
+        if bytes.is_empty() {
+            self.links.remove(&link);
+            return;
+        }
         let Some(sender) = self.links.get(&link) else {
             return;
         };

@@ -193,10 +193,12 @@ pub enum Frame<'a> {
     /// accepted with the `browser_peer.open` call; `bytes` is opaque to the coordinator: a
     /// post-quantum handshake fragment or `WireGuard` ciphertext. At most
     /// [`MAX_BROWSER_PEER_DATAGRAM`] bytes, the largest datagram the browser relay forwards.
+    /// An empty `bytes` says the sender ended the link, so the other side lets it go at once
+    /// instead of waiting for a datagram that never comes.
     BrowserPeer {
         /// The node-assigned link of one accepted browser peer.
         link: u32,
-        /// One opaque datagram: never plaintext terminal bytes.
+        /// One opaque datagram (never plaintext terminal bytes), or empty for "link ended".
         bytes: &'a [u8],
     },
 }
@@ -948,10 +950,10 @@ fn decode_control_body(frame_type: u8, body: &[u8]) -> Result<Frame<'_>, DecodeE
             let bytes = body
                 .get(4..)
                 .ok_or_else(|| invalid_body(frame_type, "missing browser peer link"))?;
-            if bytes.is_empty() || bytes.len() > MAX_BROWSER_PEER_DATAGRAM {
+            if bytes.len() > MAX_BROWSER_PEER_DATAGRAM {
                 return Err(invalid_body(
                     frame_type,
-                    "browser peer datagram must be 1 to 1500 bytes",
+                    "browser peer datagram must be at most 1500 bytes",
                 ));
             }
             Ok(Frame::BrowserPeer { link, bytes })
@@ -1100,7 +1102,7 @@ fn body_len(frame: &Frame<'_>) -> Result<usize, EncodeError> {
             .ok_or(EncodeError::LengthOverflow),
         Frame::MeshRelayWake(_) => Ok(32),
         Frame::BrowserPeer { bytes, .. } => {
-            if bytes.is_empty() || bytes.len() > MAX_BROWSER_PEER_DATAGRAM {
+            if bytes.len() > MAX_BROWSER_PEER_DATAGRAM {
                 return Err(EncodeError::LengthOverflow);
             }
             Ok(4 + bytes.len())
