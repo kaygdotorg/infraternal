@@ -32,6 +32,7 @@ FINAL_ONLY_ROWS = [
     "privileged integration", "mesh carrier recovery", "probe release exclusion",
     "nightly fuzz reporter", "strict umask fixtures", "nightly browser suite reporter",
     "nightly up-approval run", "static builds", "hidden browser app work",
+    "browser extension end to end",
 ]
 
 
