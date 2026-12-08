@@ -156,26 +156,26 @@ test("desktop: a window placed out of sight gets an edge nudge, and its click sh
     await expect.poll(() => printed(server).includes("ready-42"), { timeout: 20_000 }).toBe(true);
     const cli = (args: string): string => `${JSON.stringify(server.binary)} ${args} --state ${JSON.stringify(`${server.runtime}/infraternal`)}`;
 
-    // Two terminals fit side by side at this size; a third, put at the end of the row, lands past its right edge.
-    await page.keyboard.type(`${cli("sessions new local --name two")} && ${cli("sessions new local --name three")} && ${cli("windows open local:two --beside")} && echo second-$((2*4))\n`, { delay: 4 });
-    await expect.poll(() => printed(server).includes("second-8"), { timeout: 30_000 }).toBe(true);
-    await expect(terminals).toHaveCount(2, { timeout: 10_000 });
+    // The row holds the Console list and this terminal; a second terminal beside it is wider than what is left, so it
+    // lands mostly past the right edge.
+    await page.keyboard.type(`${cli("sessions new local --name two")} && echo made-$((2*4))\n`, { delay: 4 });
+    await expect.poll(() => printed(server).includes("made-8"), { timeout: 20_000 }).toBe(true);
     expect(await markKeys(page)).toBe(true);
     const row = page.locator(".sh-window-strip");
     const before = await row.evaluate((element) => element.scrollLeft);
-    await page.keyboard.type(`${cli("windows open local:three --note 'build log'")} && echo third-$((3*5))\n`, { delay: 4 });
-    await expect.poll(() => printed(server).includes("third-15"), { timeout: 20_000 }).toBe(true);
-    await expect(terminals).toHaveCount(3, { timeout: 10_000 });
+    await page.keyboard.type(`${cli("windows open local:two --beside --note 'build log'")} && echo opened-$((3*5))\n`, { delay: 4 });
+    await expect.poll(() => printed(server).includes("opened-15"), { timeout: 20_000 }).toBe(true);
+    await expect(terminals).toHaveCount(2, { timeout: 10_000 });
 
     // The row did not move, the badge sits on the right edge, and the keys are where they were.
     const badge = page.locator(".sh-arrival");
     await expect(badge).toBeVisible({ timeout: 5_000 });
     await expect(badge).toHaveAttribute("data-side", "right");
-    await expect(badge).toHaveAccessibleName("Show three");
+    await expect(badge).toHaveAccessibleName("Show two");
     expect(await row.evaluate((element) => element.scrollLeft)).toBe(before);
     const area = await row.boundingBox();
-    const third = await terminals.nth(2).boundingBox();
-    expect(third!.x).toBeGreaterThan(area!.x + area!.width - third!.width / 2);
+    const second = await terminals.nth(1).boundingBox();
+    expect(second!.x).toBeGreaterThan(area!.x + area!.width - second!.width / 2);
     expect(await keysStayed(page)).toBe(true);
     await page.screenshot({ path: `${captures}/1-nudge.png` });
     await badge.screenshot({ path: `${captures}/1-nudge-badge.png` });
@@ -183,10 +183,13 @@ test("desktop: a window placed out of sight gets an edge nudge, and its click sh
     // A click brings the window into view; the badge goes and the keys stay.
     await badge.click();
     await expect(badge).toHaveCount(0, { timeout: 5_000 });
-    await expect.poll(async () => {
-      const [shown, view] = await Promise.all([terminals.nth(2).boundingBox(), row.boundingBox()]);
-      return shown!.x + shown!.width <= view!.x + view!.width + 1;
-    }, { timeout: 5_000 }).toBe(true);
+    // How far the window's right edge still sticks out past the row's, in pixels; a failure prints the number. The row
+    // stops at the column's own snap point, which can leave the card's border a pixel or two over the row's edge.
+    const past = async (): Promise<number> => {
+      const [shown, view] = await Promise.all([terminals.nth(1).boundingBox(), row.boundingBox()]);
+      return Math.round(shown!.x + shown!.width - (view!.x + view!.width));
+    };
+    await expect.poll(past, { timeout: 5_000 }).toBeLessThanOrEqual(4);
     expect(await keysStayed(page)).toBe(true);
     await page.screenshot({ path: `${captures}/2-shown.png` });
     await page.keyboard.type("echo still-mine-$((4*6))\n", { delay: 8 });
