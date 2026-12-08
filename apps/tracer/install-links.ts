@@ -2,7 +2,7 @@
 /**
  * Browser entrypoint for `/install/` (`/docs/install-links.js`, lazy-imported by `doc.js` only on the install page).
  *
- * Mounts the web install wizard (Mode, Platform, Channel, Server, Host name, Root) using shared `packages/ui`
+ * Mounts the web install wizard (Mode, Platform, Channel, Server, and Root for Linux only) using shared `packages/ui`
  * components (`createCapsuleTabs`, `createSettingRow`, `.ui-row-card`), keeps the zsh-safe `curl | sh` command
  * updated live, and resolves the signed channel pointer against the embedded `release/allowed_signers` trust
  * anchors before populating any download link. Refuses unverified releases and never falls back from stable to edge.
@@ -156,7 +156,7 @@ export async function enhanceInstallPage(
       if (state.mode === "join") {
         hintEl.hidden = false;
         hintEl.textContent = state.platform === "macos"
-          ? "Run in Terminal on the Mac, allow Local Network if asked, and open the link it prints to approve the Mac with your passkey."
+          ? "Run in Terminal on the Mac and open the link it prints to approve the Mac with your passkey. When macOS then asks, allow infraternal on the Local Network."
           : "Run on the Linux machine, then open the link it prints to approve the host with your passkey.";
       } else {
         hintEl.hidden = true;
@@ -180,8 +180,12 @@ export async function enhanceInstallPage(
       const joining = state.mode === "join";
       platformWrap.hidden = !joining;
       joinCard.hidden = !joining;
-      // `.ui-setting` sets its own display, so the `hidden` attribute alone would not hide the row.
-      if (rootRowEl) rootRowEl.style.display = state.platform === "macos" ? "none" : "";
+      // Detach the row rather than hide it: a hidden last child would still be the card's `:last-child`, so the
+      // visible Server row would keep its divider and lose its rounded hover corners.
+      if (rootRowEl) {
+        if (state.platform === "macos") rootRowEl.remove();
+        else if (!rootRowEl.isConnected) joinCard.append(rootRowEl);
+      }
     };
 
     const modeTabs = createCapsuleTabs(
@@ -252,7 +256,7 @@ export async function enhanceInstallPage(
 
     // No Host name row: every host joins under the hostname it reports (D339, #799).
     rootRowEl = rootRow.root;
-    joinCard.append(serverRow, rootRow.root);
+    joinCard.append(serverRow);
     wizardEl.replaceChildren(tabRow, joinCard);
     syncVisibility();
   }
