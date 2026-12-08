@@ -98,6 +98,8 @@ async function readKeys(signal: AbortSignal): Promise<ApiKey[]> {
     if (!isKeyPage(page)) throw new Error("Couldn’t read your API keys.");
     active.push(...page.keys.filter((key) => key.state === "active"));
     if (page.next_cursor === null) return active;
+    // The cursor only moves forward; a stuck or backward one would loop, so fail closed at once.
+    if (page.next_cursor < 0 || (after !== undefined && page.next_cursor <= after)) throw new Error("Couldn’t read your API keys.");
     after = page.next_cursor;
   }
   throw new Error("Couldn’t read your API keys.");

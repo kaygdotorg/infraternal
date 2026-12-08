@@ -129,3 +129,13 @@ test("the keys list follows the cursor, hides ended keys and shows a key with no
   await expect(group).not.toContainText("Old laptop");
   expect(asked).toEqual([{}, { after: 7 }]);
 });
+
+test("a cursor that does not move forward fails at once instead of looping", async ({ page }) => {
+  await page.request.post("/__mock/reset");
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  let asked = 0;
+  await page.route("**/auth/api-list", (route) => { asked += 1; return route.fulfill({ json: listing([key], 7) }); });
+  await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/settings/access");
+  await expect(page.locator(".sh-access-keys-group")).toContainText("Couldn’t read your API keys.");
+  expect(asked).toBe(2);
+});
