@@ -29,6 +29,12 @@ export interface StripHost {
   workspaceRows?(): { id: string; rect: DOMRect; label: string }[];
   addToWorkspace?(target: ShellTarget, id: string): void;
   refuse?(message: string): void;
+  /**
+   * Says, after each placement, whether a window has room to split: half its drawn width (or height) is still at least the least
+   * width of its kind (or the least height). The shell hides the split controls that would do nothing (window-controls.ts). It is the
+   * drawn size, not the column's saved fraction: a lone window fills the row whatever its fraction says (#691).
+   */
+  fitted?(item: ShellWindow, room: { readonly right: boolean; readonly down: boolean }): void;
 }
 
 /** One strip mount can be updated in place until the signed-in shell ends. */
@@ -242,15 +248,17 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       for (const [row, window] of column.windows.entries()) {
         const node = host.window(window);
         if (!node) continue;
+        let drawn: StripRect | undefined;
         if (frame.covering?.window.id === window.id) {
           position(covering, frame.covering.rect);
           parent(node, covering);
-          position(node, frame.covering.rect);
+          position(node, drawn = frame.covering.rect);
         } else {
           parent(node, element);
           const item = box?.windows[row];
-          if (item && box) position(node, { ...item.rect, x: 0, y: item.rect.y - box.rect.y });
+          if (item && box) position(node, drawn = { ...item.rect, x: 0, y: item.rect.y - box.rect.y });
         }
+        if (drawn) host.fitted?.(window, { right: drawn.width / 2 >= minWidth(window), down: drawn.height / 2 >= minHeight });
       }
       if (!box || column.windows.some(({ provisional }) => provisional)) continue;
       const next = frame.columns[index + 1];
