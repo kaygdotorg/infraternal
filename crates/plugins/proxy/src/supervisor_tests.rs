@@ -1,7 +1,7 @@
 //! Exercises drain, restart, and secret-safe proxy log behavior [#281, #289].
 
 use super::supervisor::{
-    DRAIN_TIMEOUT, Lifecycle, LifecycleAction, LifecyclePhase, SupervisorSettings, TraefikChild,
+    DRAIN_TIMEOUT, Lifecycle, LifecycleAction, LifecyclePhase, SupervisorSettings,
     TraefikSupervisor, check_private_ping, redact_log_line,
 };
 use crate::{
@@ -13,7 +13,6 @@ use crate::{
 };
 use infraternal_mesh::proxy_ports::ListenerPortPair;
 use std::{
-    env,
     io::{BufRead, Write},
     net::{SocketAddr, TcpListener},
     os::unix::fs::PermissionsExt,
@@ -171,7 +170,7 @@ const PID_REPORTING_CHILD: &[u8] =
 #[cfg(target_os = "linux")]
 #[test]
 fn abrupt_parent_helper_exits() {
-    let Some(root) = env::var_os("PROXY_CRASH_HELPER_ROOT") else {
+    let Some(root) = std::env::var_os("PROXY_CRASH_HELPER_ROOT") else {
         return;
     };
     let root = PathBuf::from(root);
@@ -188,7 +187,8 @@ fn abrupt_parent_helper_exits() {
         }
     });
 
-    let _child = TraefikChild::spawn(&executable, &config, &[], log).expect("spawn child");
+    let _child = super::supervisor::TraefikChild::spawn(&executable, &config, &[], log)
+        .expect("spawn child");
     let pid = received
         .recv_timeout(Duration::from_secs(3))
         .expect("fake child did not report its process id");
@@ -910,7 +910,8 @@ fn the_parent_death_signal_survives_the_credential_drop() {
         }
     });
 
-    let mut child = TraefikChild::spawn(&executable, &config, &[], log).expect("spawn probe");
+    let mut child = super::supervisor::TraefikChild::spawn(&executable, &config, &[], log)
+        .expect("spawn probe");
     let signal = received.recv_timeout(Duration::from_secs(10));
     child.stop().expect("stop probe");
     std::fs::remove_dir_all(root).expect("remove probe fixture");
