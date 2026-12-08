@@ -38,6 +38,17 @@ on:
   push:
     branches: ['**']
 
+# One gate per branch: a newer push cancels that branch's older run, whether it
+# is still queued or already running, because only the newest commit's verdict
+# matters. Forgejo's implicit default did not cancel queued runs (#6201 waited
+# behind its branch's newer #6222, 2026-12-08), so the group is explicit. The
+# group is per branch ref, so pushes to different branches never cancel each
+# other. Pushes to dev cancel older dev runs too: the newer dev head contains
+# the older one.
+concurrency:
+  group: gate-${{ forgejo.ref }}
+  cancel-in-progress: true
+
 jobs:
   lane:
     name: verify ${{ matrix.lane }}
