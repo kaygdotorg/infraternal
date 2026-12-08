@@ -786,6 +786,20 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (sign_in, session, host, T0 + 5, 0, T0 + 8 * 86_400, 1),
         )
+    if "server_moves" in table_names(conn):
+        # One finished "Move to a new address" (D478) and the machine that confirmed it. It is
+        # ended, and its made-up addresses match no configured origin, so a server opening
+        # this database starts on its own address as before.
+        conn.execute(
+            "INSERT INTO server_moves(id, previous_origin, new_origin, state, started_at, started_by, "
+            "ended_at, ended_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (uuid_str(950), "https://old.fixture.example", "https://new.fixture.example", "ended",
+             T0 + 700, "u-owner", T0 + 800, "u-owner"),
+        )
+        conn.execute(
+            "INSERT INTO server_move_hosts(move_id, host_id, confirmed_at) VALUES (?, ?, ?)",
+            (uuid_str(950), b"\x03" * 16, T0 + 720),
+        )
     conn.commit()
 
 
