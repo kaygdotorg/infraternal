@@ -1,7 +1,7 @@
 /** Verifies publication admission and fail-closed storage response parsing (#157, D184). */
 import { expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const root = join(import.meta.dir, "../..");
 
@@ -11,7 +11,13 @@ test("publication with two build directories admits only one writer", async () =
   const directory = await mkdtemp(join(scratch, "publication-"));
   const manifest = await Bun.file(join(root, "Cargo.toml")).text();
   const version = manifest.match(/\[workspace\.package\][\s\S]*?^version = "([^"]+)"/m)![1]!;
-  const names = ["VERSION", "infraternal", "infraternal-x86_64-musl", "infraternal-aarch64-musl", "infraternal-x86_64-session-musl", "infraternal-aarch64-session-musl"];
+  // The publisher's own upload list, so the fixture bundle is always complete: a
+  // missing file stops publish before admission and the test would prove nothing.
+  const listing = Bun.spawnSync(["bash", "-c", 'source "$1"; publication_upload_names "$2"', "names",
+    join(root, "scripts/release/common"), version], { env: { ...process.env, CARGO_TARGET_DIR: directory } });
+  expect(listing.exitCode).toBe(0);
+  const names = listing.stdout.toString().split("\n").filter(Boolean);
+  expect(names).toContain("VERSION");
   let releaseAdmission!: () => void;
   const admission = new Promise<void>((resolve) => { releaseAdmission = resolve; });
   let lists = 0;
@@ -28,7 +34,7 @@ test("publication with two build directories admits only one writer", async () =
         lists += 1;
         if (lists === 2) releaseAdmission();
         await admission;
-        return new Response('<ListBucketResult><Name>infraternal-builds</Name><Prefix>releases/x/</Prefix><KeyCount>0</KeyCount><MaxKeys>10</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>');
+        return new Response(`<ListBucketResult><Name>infraternal-builds</Name><Prefix>releases/${version}/</Prefix><KeyCount>0</KeyCount><MaxKeys>10</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`);
       }
       if (request.method === "PUT") {
         uploads += 1;
@@ -53,6 +59,7 @@ test("publication with two build directories admits only one writer", async () =
       const bundle = join(target, "releases", version);
       await mkdir(bundle, { recursive: true });
       for (const name of names) {
+        await mkdir(dirname(join(bundle, name)), { recursive: true });
         await writeFile(join(bundle, name), name === "VERSION" ? `${version}\n` : `${label}-${name}\n`);
       }
       const child = Bun.spawn(["bash", join(root, "scripts/release/publish"), version], {

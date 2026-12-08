@@ -197,6 +197,46 @@ fn publish_refuses_foreign_symlink_without_touching_anything() {
     assert!(!f.paths.lib_dir.exists());
 }
 
+/// A folder named `infraternal` above the target never makes a link ours (#805).
+///
+/// The earlier rule accepted any target with an `infraternal` folder anywhere
+/// in its path, so root would have replaced a link into `/home/infraternal/`.
+/// Every target here sits below such a folder but outside the CLI image folder
+/// and the system install folders, so the link must be refused and kept.
+#[test]
+fn a_folder_named_infraternal_above_the_target_does_not_make_it_ours() {
+    let f = Fixture::new();
+    let img_a = f.image("v1", b"release-v1-binary");
+    std::fs::create_dir_all(f.paths.path_link.parent().unwrap()).unwrap();
+    let home = f.root.join("home/infraternal");
+    for target in [
+        home.join("tool/infraternal"),
+        home.join("src/infraternal/target/release/live"),
+        PathBuf::from("/opt/infraternal-other/current"),
+        PathBuf::from("/home/infraternal/bin/infraternal"),
+    ] {
+        std::os::unix::fs::symlink(&target, &f.paths.path_link).unwrap();
+        let err = publish(&img_a, &f.paths, noop_label).unwrap_err();
+        assert!(
+            matches!(err, CliLinkError::Foreign { .. }),
+            "{target:?}: {err}"
+        );
+        assert_eq!(std::fs::read_link(&f.paths.path_link).unwrap(), target);
+        std::fs::remove_file(&f.paths.path_link).unwrap();
+    }
+    assert!(!f.paths.lib_dir.exists());
+
+    // The same names inside the CLI image folder or a system install folder are ours.
+    for target in [
+        f.paths.lib_dir.join("old/live"),
+        PathBuf::from("/var/lib/infraternal/updates/current/infraternal"),
+    ] {
+        std::os::unix::fs::symlink(&target, &f.paths.path_link).unwrap();
+        assert_eq!(check_link(&f.paths).unwrap(), LinkStatus::Ours(target));
+        std::fs::remove_file(&f.paths.path_link).unwrap();
+    }
+}
+
 /// A directory at `/usr/local/bin/infraternal` is refused loudly and left untouched.
 #[test]
 fn publish_refuses_foreign_directory() {
