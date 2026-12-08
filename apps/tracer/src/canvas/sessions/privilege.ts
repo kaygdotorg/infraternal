@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 /**
  * What the privileged-access consent (windows/access-level.on-demand.ts, #215, D286) needs from an instance: whether the
  * infraternal agent on a machine already has full access, how this person can become privileged there (sudo, doas, or only
@@ -7,6 +8,8 @@
  * `host` is whatever key the caller uses for a machine (the product passes the server's host id); `nameOf` turns it into the
  * name people read.
  */
+
+/** How this person becomes privileged on a machine: their own sudo or doas password, or only the root password (su). */
 export type Method = "sudo" | "doas" | "root";
 
 /** How a machine answers "can this person become privileged here?". */

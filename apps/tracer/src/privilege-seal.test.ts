@@ -10,10 +10,15 @@ const toHex = (bytes: Uint8Array): string => [...bytes].map((b) => b.toString(16
 
 // The agent's FIXED_KEYS vector: RFC 7748 §6.1 Alice as the browser's key, Bob as the host's seal key, nonce 00..0b,
 // "hunter2" sealed for host 11×16, attempt 22×16, method sudo.
+/** RFC 7748 §6.1 Alice's private key, standing in for the browser's one-use key. */
 const ALICE_PRIVATE = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
+/** Alice's public key, the first 32 bytes after the version byte in the sealed output. */
 const ALICE_PUBLIC = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+/** RFC 7748 §6.1 Bob's public key, standing in for the host's seal key. */
 const BOB_PUBLIC = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
+/** The exact bytes `privilege_seal.rs` produces for this vector (its FIXED_KEYS test). */
 const SEALED = "018520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a000102030405060708090a0b7eb96ae140561fc0f6dc52d871df495040f7df36820183";
+/** The host, attempt and method the vector is sealed to. */
 const BINDING = { host: "11".repeat(16), attempt: "22".repeat(16), method: "sudo" } as const;
 
 test("the fixed-key vector seals to the agent's bytes", async () => {

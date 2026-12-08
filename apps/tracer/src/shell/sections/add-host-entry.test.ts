@@ -5,7 +5,9 @@ import type { EnrolledHost } from "../../canvas/addhost/service";
 import { canRaise } from "../../canvas/sessions/privilege-hosts";
 import { enrolledEntry } from "./add-host.on-demand";
 
+/** The id the server gave the added host. */
 const ID = "14326102-a78e-4806-b955-365560b7e364";
+/** The wizard's result for kayg@127.0.0.1, added rootless or as root. */
 const added = (mode: EnrolledHost["mode"]): EnrolledHost => ({ id: "kayg@127.0.0.1", hostId: ID, name: "127.0.0.1", user: "kayg", os: "debian", address: "127.0.0.1", mode });
 
 describe("enrolledEntry", () => {
