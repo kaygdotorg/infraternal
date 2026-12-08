@@ -1,0 +1,28 @@
+# Standalone measurement crate for #801 / JU10d (Q6: the infraternal agent ends the WireGuard
+# tunnel itself, with no TUN device). It is NOT a member of the infraternal workspace (the empty
+# [workspace] table keeps cargo from looking for the parent one) and nothing in the product
+# depends on it. Throwaway prototype: it measures, it does not ship.
+[package]
+name = "agent-tunnel-bench"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "Keystroke echo, throughput, CPU and memory of three ways for an infraternal agent to end a WireGuard tunnel (#801, JU10d)"
+
+[workspace]
+
+[dependencies]
+bytes = "1"
+# The workspace's GotaTun pin and backend, so all three shapes run the same crypto as the node.
+gotatun = { version = "0.11.0", git = "https://github.com/kaygdotorg/gotatun", rev = "e9fc584a298fc283f25847f80a38c9122abc9662", default-features = false, features = ["device", "ring", "tun"] }
+ipnetwork = "0.21.1"
+libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
