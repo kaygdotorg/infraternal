@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { describe, expect, test } from "bun:test";
 import { awaitingFresh, foldEvent, pendingTarget, type BootstrapEvent, type FailureDetail, type FailureKind } from "../../provisioning-client";
-import { authLabel, failureDiagnostics, failureLine, guideFor, looksLikeSshConfig, matchListed, parseSshConfig, parseTarget, stagesOf } from "./model";
+import { authLabel, failureDiagnostics, failureLine, guideFor, looksLikeSshConfig, matchListed, parseSshConfig, parseTarget, stagesOf, webInstallWizardUrl } from "./model";
+import { releaseChannel } from "../../build-version";
+import { parseInstallWizardQuery } from "../../../install-release";
 
 const event = (step: BootstrapEvent["step"], extra: Partial<BootstrapEvent> = {}): BootstrapEvent => ({ sequence: 1, target: "h", attempt: 1, step, message: `${step} message`, elapsed_ms: 1, log_tail: [], ...extra });
 const fold = (...events: BootstrapEvent[]) => events.reduce(foldEvent, pendingTarget());
@@ -316,4 +318,40 @@ test("manager failures without exit status have a generic setup headline and ret
     expect(failureLine(failure)).toBe("Installing on the host didn't finish");
     expect(guide.fix).toBe("retry");
   }
+});
+
+describe("web install wizard link (#799)", () => {
+  /** What the wizard page starts with when opened from `url`. */
+  const opened = (url: string) => parseInstallWizardQuery(new URL(url).search);
+
+  test("carries the server, and nothing it does not know", () => {
+    const url = webInstallWizardUrl("https://ssh.example.org");
+    expect(url.startsWith("https://infraternal.com/install/?")).toBe(true);
+    expect(opened(url)).toMatchObject({ mode: "join", server: "https://ssh.example.org", channel: "stable", platform: "linux" });
+  });
+
+  test("an edge server sends the person to edge, so the command installs a release that exists", () => {
+    expect(opened(webInstallWizardUrl("https://ssh.example.org:8443", { channel: "edge" }))).toMatchObject({ channel: "edge", server: "https://ssh.example.org:8443" });
+  });
+
+  test("a host found to be a Mac opens the wizard on macOS", () => {
+    expect(opened(webInstallWizardUrl("https://ssh.example.org", { channel: "edge", platform: "macos" }))).toMatchObject({ platform: "macos", channel: "edge" });
+  });
+
+  test("an origin that is not plain https is left out", () => {
+    expect(opened(webInstallWizardUrl("http://ssh.example.org/path")).server).toBe("");
+  });
+});
+
+describe("releaseChannel (#799)", () => {
+  test("names the channel of a signed release version", () => {
+    expect(releaseChannel("edge-20261207T145146Z")).toBe("edge");
+    expect(releaseChannel("1.2.3")).toBe("stable");
+  });
+
+  test("knows nothing outside a release", () => {
+    expect(releaseChannel("")).toBeUndefined();
+    expect(releaseChannel("edge-latest")).toBeUndefined();
+    expect(releaseChannel(undefined)).toBeUndefined();
+  });
 });

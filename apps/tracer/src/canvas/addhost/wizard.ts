@@ -27,6 +27,7 @@
 import { createSpinner, hostIconMarkup, hostSourceIconMarkup, installFocusRing, mountChipInput, mountStepStatus, PaneStepper, Spring, springCheckbox, createKeyValueList } from "../../../../../packages/ui/src/index";
 import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source";
 import type { Chip, ChipInputController, HostPlatform, HostSource, StepStatusController, Tick, ToastController } from "../../../../../packages/ui/src/index";
+import { releaseChannel } from "../../build-version";
 import { awaitingFresh, awaitingKey, foldEvent, pendingTarget, ProvisioningRun, targetIdFor } from "../../provisioning-client";
 import type { BootstrapEvent, FailureDetail, StartTarget, TargetView } from "../../provisioning-client";
 import type { FlowHost, FlowSurface } from "./flow-host";
@@ -343,9 +344,13 @@ export class Wizard {
     </label>`;
   }
 
-  /** Quiet pointer to Way 2 (CLI or app on the machine) and Way 3 (web install wizard), with no copyable command. */
-  private otherWaysLine(): string {
-    const href = escapeHtml(webInstallWizardUrl(location.origin));
+  /**
+   * Quiet pointer to Way 2 (CLI or app on the machine) and Way 3 (web install wizard), with no copyable command. The
+   * wizard link carries this server's release channel, and `platform` when the host the person tried is known to be a
+   * Mac, so the command it builds installs a release that exists (#799).
+   */
+  private otherWaysLine(platform?: "macos"): string {
+    const href = escapeHtml(webInstallWizardUrl(location.origin, { channel: releaseChannel(), platform }));
     return `<p class="ah-other-ways" data-ah-other-ways>Other ways: run the app or CLI on that machine, or use the <a class="ah-link" href="${href}" target="_blank" rel="noopener noreferrer" data-ah-web-wizard>web install wizard</a>.</p>`;
   }
 
@@ -922,7 +927,7 @@ export class Wizard {
     const retirement = guide.fix === "retire-install" ? job.view.failure?.retirement : undefined;
     page.innerHTML = `${this.hero(icon, guide.tone === "danger" ? "danger" : "")}<h1 class="ah-title">${escapeHtml(guide.title)}</h1>
       <p class="ah-lede">${escapeHtml(guide.happened)}</p>${guide.next ? `
-      <p class="ah-text">${escapeHtml(guide.next)}</p>` : ""}${showOtherWays ? this.otherWaysLine() : ""}${closing.length ? `
+      <p class="ah-text">${escapeHtml(guide.next)}</p>` : ""}${showOtherWays ? this.otherWaysLine(job.view.failure?.join_locally === "macos" ? "macos" : undefined) : ""}${closing.length ? `
       <p class="ah-text" data-terminal-summary>${closing.length === 1 ? "1 open terminal. Start fresh closes it." : `${closing.length} open terminals. Start fresh closes them.`}</p>
       <div class="ah-keyblock" data-kv></div>` : ""}${retirement?.install ? `<div class="ah-keyblock" data-retirement></div>` : ""}${this.detailsBlock(job)}`;
     if (closing.length) {
