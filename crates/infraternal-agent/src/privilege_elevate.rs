@@ -172,6 +172,12 @@ impl Transcript {
             Outcome::Mismatch
         } else if self.denied() {
             Outcome::Denied
+        } else if self.typed && contains(&self.tail, b"not found") {
+            // The password was right: root's shell ran the snippet and lacked a
+            // command it needs (#795: NixOS keeps none on the fixed PATH). No
+            // sudo, doas or su refusal says "not found", so this never hides a
+            // wrong password from D376's count.
+            Outcome::Failed
         } else if self.typed {
             // sudo, doas and su all exit non-zero after a refused password;
             // the phrase may be missing when the terminal closed first.
@@ -845,6 +851,25 @@ mod tests {
         assert_eq!(mismatch.exited(Some(MISMATCH_CODE)), Outcome::Mismatch);
     }
 
+    /// A right password whose snippet then lacks a command is a failure, not
+    /// a wrong password (#795: seen on NixOS, whose tools aren't on the
+    /// snippet's fixed PATH).
+    #[test]
+    fn a_missing_command_after_the_password_is_not_a_wrong_password() {
+        let mut transcript = Transcript::new(Way::Sudo, MARK);
+        transcript.typed();
+        transcript.feed(b"\r\n/bin/sh: line 6: mktemp: command not found\r\n");
+        assert_eq!(transcript.exited(Some(127)), Outcome::Failed);
+        let mut dash = Transcript::new(Way::Su, MARK);
+        dash.typed();
+        dash.feed(b"\r\nsh: 6: mktemp: not found\r\n");
+        assert_eq!(dash.exited(Some(127)), Outcome::Failed);
+        // A refusal with no such line still counts as wrong.
+        let mut refused = Transcript::new(Way::Su, MARK);
+        refused.typed();
+        refused.feed(b"\r\nsu: Authentication failure\r\n");
+        assert_eq!(refused.exited(Some(1)), Outcome::Wrong);
+    }
     /// The sudo command checks the password every time and runs the snippet
     /// with its four public arguments; no secret is ever in argv.
     #[test]
