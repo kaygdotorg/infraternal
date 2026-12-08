@@ -65,10 +65,16 @@ push queues behind the running one.
    ready tags are deleted. Each deletion is leased on the tag the train read,
    so a job that marked a newer commit in the meantime keeps its mark. A
    commit status `merge-train` with the run link is set on the new `dev`.
-5. **`dev` moved during the gate.** If the move changed only Markdown files,
-   the batch is merged again onto the new `dev` and lands without a second
-   gate (the PROCESS rule of 2026-11-11). Any other move gates the batch
-   again on the new `dev`.
+5. **`dev` moved during the gate.** If the move changed only notes that no
+   build or test reads, the batch is merged again onto the new `dev` and
+   lands without a second gate (the PROCESS rule of 2026-11-11). Those notes
+   are an allowlist (`DOCS` in the script): `DECISIONS.md` and Markdown
+   under `docs/design`, `docs/operations`, `docs/verification`, `docs/perf`,
+   `docs/reviews`, `docs/proposals` and `docs/upstream`, minus the pages the
+   site build copies. Markdown that is a build input (`docs/user/`,
+   `contracts/`, crate READMEs, `THIRD_PARTY_NOTICES.md`) is not on it. A
+   rename counts as a deletion plus an addition. Any other move gates the
+   batch again on the new `dev`.
 6. **Red: bisect.** A single branch is dropped. A larger batch is split into
    halves that are gated in turn, front half first. Green halves land, red
    halves split again. With one bad branch in a batch of 4, that is 5 gates
