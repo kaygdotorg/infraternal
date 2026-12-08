@@ -53,7 +53,11 @@ function manifest(browser: Browser, version: string, release: boolean) {
 
 /** The command line after `bun run build.ts`. */
 const args = Bun.argv.slice(2);
-/** A release takes its version explicitly so store submissions and updates agree; a preview uses package.json's. */
+/**
+ * A release takes its version explicitly so store submissions and updates agree; a preview uses package.json's.
+ * The preview version is only there because browsers require the manifest field: it stays fixed at 0.1.0 and is never
+ * shown to people, in the page, the docs or package names (owner 2026-12-08: no version numbers on the extension yet).
+ */
 const release = args[0] === "--release";
 const [output = "dist", releaseVersion, ...extra] = release ? args.slice(1) : args;
 const version = release ? releaseVersion : pkg.version;
