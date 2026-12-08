@@ -2,8 +2,11 @@
 /** Checks the key review's read and write requests in the signed-in shell. */
 import { expect, test } from "playwright/test";
 
-/** One active fixture key, identified by its public one-way handle. */
-const key = { id: "fixture-key", device: "Build runner", scopes: ["status:read"], expires_at: 2_000_000_000, active: true };
+/** One active fixture key, identified by its public one-way handle, in the shape the server lists it. */
+const key = { id: "fixture-key", device: "Build runner", name: "Build runner", scopes: ["status:read"], state: "active", expires_at: 2_000_000_000, hard_expires_at: null };
+
+/** The server's own reply to `POST /auth/api-list`: a page of keys and the cursor of the next page, or null. */
+const listing = (keys: unknown[], next_cursor: number | null = null) => ({ keys, next_cursor });
 
 /** A direct link must be as safe as opening review from a key row. */
 const review = `/?mock=1&proto=product&fresh=1&theme=ink#/settings/access/api-keys/revoke/${key.id}`;
@@ -12,7 +15,7 @@ test("opening or cancelling key review sends zero revocations", async ({ page })
   await page.request.post("/__mock/reset");
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
   const writes: unknown[] = [];
-  await page.route("**/auth/api-list", (route) => route.fulfill({ json: [key] }));
+  await page.route("**/auth/api-list", (route) => route.fulfill({ json: listing([key]) }));
   await page.route("**/auth/api-revoke", (route) => {
     writes.push(route.request().postDataJSON());
     return route.fulfill({ json: { ok: true } });
@@ -32,10 +35,10 @@ test("opening or cancelling key review sends zero revocations", async ({ page })
   expect(writes).toEqual([{ id: key.id, confirm_name: key.device }]);
 });
 
-test("key review stays unavailable with the older inventory contract", async ({ page }) => {
+test("key review stays unavailable with a bare-list reply the server no longer sends", async ({ page }) => {
   await page.request.post("/__mock/reset");
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
-  await page.route("**/auth/api-list", (route) => route.fulfill({ json: [{ id: key.id, device: key.device, scopes: key.scopes }] }));
+  await page.route("**/auth/api-list", (route) => route.fulfill({ json: [{ id: key.id, device: key.device, scopes: key.scopes, expires_at: key.expires_at, active: true }] }));
   const writes: string[] = [];
   await page.route("**/auth/api-revoke", (route) => {
     writes.push(route.request().url());
@@ -52,7 +55,7 @@ test("a key on Access opens its facts in its row and asks before it revokes", as
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
   let keys = [key];
   const writes: unknown[] = [];
-  await page.route("**/auth/api-list", (route) => route.fulfill({ json: keys }));
+  await page.route("**/auth/api-list", (route) => route.fulfill({ json: listing(keys) }));
   await page.route("**/auth/api-revoke", (route) => {
     writes.push(route.request().postDataJSON());
     keys = [];
@@ -86,7 +89,7 @@ test("the keys on Access can be asked for again after a failure, and open their 
   await page.request.post("/__mock/reset");
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
   let fails = true;
-  await page.route("**/auth/api-list", (route) => fails ? route.fulfill({ status: 500, json: {} }) : route.fulfill({ json: [key] }));
+  await page.route("**/auth/api-list", (route) => fails ? route.fulfill({ status: 500, json: {} }) : route.fulfill({ json: listing([key]) }));
   await page.setViewportSize({ width: 393, height: 852 });
   await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/settings/access");
   const again = page.locator(".sh-access-keys-group").getByRole("button", { name: "Try again" });
@@ -95,4 +98,34 @@ test("the keys on Access can be asked for again after a failure, and open their 
   await again.click();
   await page.locator(".sh-key-leaf").click();
   await expect(page).toHaveURL(/#\/settings\/access\/api-keys\/fixture-key$/);
+});
+
+test("an account with no keys sees an empty list, not an error", async ({ page }) => {
+  await page.request.post("/__mock/reset");
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.route("**/auth/api-list", (route) => route.fulfill({ json: listing([]) }));
+  await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/settings/access");
+  await expect(page.locator(".sh-access-keys-group")).toContainText("No API keys");
+  await expect(page.getByText("Couldn’t read your API keys.")).toHaveCount(0);
+  await expect(page.locator(".sh-access-keys-group").getByRole("button", { name: "Try again" })).toHaveCount(0);
+});
+
+test("the keys list follows the cursor, hides ended keys and shows a key with no expiry", async ({ page }) => {
+  await page.request.post("/__mock/reset");
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  const ended = { ...key, id: "ended-key", device: "Old laptop", state: "ended", ended_at: 1_700_000_000, ended_by: "system", reason: "expired" };
+  const forever = { ...key, id: "forever-key", device: "Standing key", expires_at: null };
+  const asked: unknown[] = [];
+  await page.route("**/auth/api-list", (route) => {
+    const body = route.request().postDataJSON() as { after?: number };
+    asked.push(body);
+    return route.fulfill({ json: body.after === 7 ? listing([forever]) : listing([ended, key], 7) });
+  });
+  await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/settings/access");
+  const group = page.locator(".sh-access-keys-group");
+  await expect(group).toContainText("Build runner");
+  await expect(group).toContainText("Standing key");
+  await expect(group).toContainText("Never");
+  await expect(group).not.toContainText("Old laptop");
+  expect(asked).toEqual([{}, { after: 7 }]);
 });
