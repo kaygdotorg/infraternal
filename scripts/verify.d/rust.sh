@@ -458,10 +458,13 @@ rust_check_ios_dependency_guard() {
     return "$failed"
 }
 
-# Require AWS-LC on native builds (D434). Resolve the actual Cargo graph:
-# Cargo.lock also lists optional dependencies used only by other targets.
+# Require AWS-LC on native builds (D434) and keep ring out of the browser
+# builds too (#755): AWS-LC does not build for wasm32-unknown-unknown, so the
+# browser packages use pure-Rust crypto, and ring must not come back through a
+# dependency. Resolve the actual Cargo graph: Cargo.lock also lists optional
+# dependencies used only by other targets.
 rust_check_ring_dependency_guard() {
-    local target manifest failed=0
+    local target manifest package failed=0
     for target in \
         x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
         x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
@@ -470,6 +473,10 @@ rust_check_ring_dependency_guard() {
         aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android \
         x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-pc-windows-gnu; do
         rust_require_no_ring "$target" --target "$target" --workspace || failed=1
+    done
+    # The two packages the web app loads as WebAssembly: the Secrets core and the mesh browser peer.
+    for package in infraternal-secrets-wasm infraternal-browser-peer; do
+        rust_require_no_ring "$package (wasm32)" --target wasm32-unknown-unknown --package "$package" || failed=1
     done
     for manifest in fuzz/Cargo.toml crates/infraternal-mesh/fuzz/Cargo.toml crates/plugins/mesh/fuzz/Cargo.toml; do
         rust_require_no_ring "$manifest" --manifest-path "$manifest" || failed=1
