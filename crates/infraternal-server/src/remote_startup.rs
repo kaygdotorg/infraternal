@@ -292,31 +292,35 @@ fn verify_server_at_any_time(
 /// The name the leg-B certificate keeps: `configured` when the leaf carries it, otherwise the
 /// leaf's own single DNS name (the host of the server's first address before a move, D478).
 fn stable_leg_b_name(leaf: &X509, configured: &str) -> String {
-    let names: Vec<String> = leaf
-        .subject_alt_names()
-        .map(|names| {
-            names
-                .iter()
-                .filter_map(|name| {
-                    name.dnsname().map(str::to_owned).or_else(|| {
-                        name.ipaddress().and_then(|bytes| match bytes.len() {
-                            4 => <[u8; 4]>::try_from(bytes)
-                                .ok()
-                                .map(|ip| std::net::IpAddr::from(ip).to_string()),
-                            16 => <[u8; 16]>::try_from(bytes)
-                                .ok()
-                                .map(|ip| std::net::IpAddr::from(ip).to_string()),
-                            _ => None,
-                        })
+    let names: Vec<String> = leaf.subject_alt_names().map_or_default(|names| {
+        names
+            .iter()
+            .filter_map(|name| {
+                name.dnsname().map(str::to_owned).or_else(|| {
+                    name.ipaddress().and_then(|bytes| match bytes.len() {
+                        4 => <[u8; 4]>::try_from(bytes)
+                            .ok()
+                            .map(|ip| std::net::IpAddr::from(ip).to_string()),
+                        16 => <[u8; 16]>::try_from(bytes)
+                            .ok()
+                            .map(|ip| std::net::IpAddr::from(ip).to_string()),
+                        _ => None,
                     })
                 })
-                .collect()
-        })
-        .unwrap_or_default();
-    if names.iter().any(|name| name.eq_ignore_ascii_case(configured)) || names.len() != 1 {
+            })
+            .collect()
+    });
+    if names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(configured))
+        || names.len() != 1
+    {
         return configured.to_owned();
     }
-    names.into_iter().next().unwrap_or_else(|| configured.to_owned())
+    names
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| configured.to_owned())
 }
 
 /// Shared chain, purpose and name check; `any_time` skips validity dates.

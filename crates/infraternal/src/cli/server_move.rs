@@ -43,7 +43,11 @@ fn statement(api_key: &str, old: &str, new: &str) -> Option<Vec<u8>> {
 
 /// Decode lowercase hex; anything else is refused.
 fn hex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    if !text.len().is_multiple_of(2)
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return None;
     }
     (0..text.len())
@@ -69,13 +73,19 @@ pub(crate) fn check(value: &str, old: &str, api_key: &str) -> Option<String> {
 
 /// Note the header of one reply from `old`, when it is present and checks out.
 pub(crate) fn note(old: &str, api_key: &str, headers: &hyper::HeaderMap) {
-    let Some(value) = headers.get(MOVED_TO_HEADER).and_then(|value| value.to_str().ok()) else {
+    let Some(value) = headers
+        .get(MOVED_TO_HEADER)
+        .and_then(|value| value.to_str().ok())
+    else {
         return;
     };
     if let Some(new) = check(value, old, api_key)
         && let Ok(mut noted) = NOTED.lock()
     {
-        *noted = Some(Moved { old: old.to_owned(), new });
+        *noted = Some(Moved {
+            old: old.to_owned(),
+            new,
+        });
     }
 }
 
@@ -98,21 +108,35 @@ mod tests {
     /// The notice a server would send to the holder of `key` about a move from `old` to `new`.
     fn header(key: &str, old: &str, new: &str) -> String {
         let mac = statement(key, old, new).unwrap();
-        let hex: String = mac.iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex = mac.iter().fold(String::new(), |mut out, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+            out
+        });
         format!("{new}; mac={hex}")
     }
 
     /// A notice signed with our key is followed.
     #[test]
     fn a_notice_signed_with_our_key_is_followed() {
-        assert_eq!(check(&header("key-1", OLD, NEW), OLD, "key-1").as_deref(), Some(NEW));
+        assert_eq!(
+            check(&header("key-1", OLD, NEW), OLD, "key-1").as_deref(),
+            Some(NEW)
+        );
     }
 
     /// A notice signed with another key, or about another pair of addresses, is ignored.
     #[test]
     fn a_notice_signed_with_another_key_or_for_another_address_is_ignored() {
         assert_eq!(check(&header("other", OLD, NEW), OLD, "key-1"), None);
-        assert_eq!(check(&header("key-1", "https://third.example.test", NEW), OLD, "key-1"), None);
+        assert_eq!(
+            check(
+                &header("key-1", "https://third.example.test", NEW),
+                OLD,
+                "key-1"
+            ),
+            None
+        );
         let tampered = header("key-1", OLD, NEW).replace(NEW, "https://evil.example.test");
         assert_eq!(check(&tampered, OLD, "key-1"), None);
     }
@@ -121,7 +145,10 @@ mod tests {
     #[test]
     fn malformed_notices_are_ignored() {
         let good = header("key-1", OLD, NEW);
-        assert_eq!(check(&good.replace("https://", "http://"), OLD, "key-1"), None);
+        assert_eq!(
+            check(&good.replace("https://", "http://"), OLD, "key-1"),
+            None
+        );
         assert_eq!(check(&good.replace("; mac=", ";mac="), OLD, "key-1"), None);
         assert_eq!(check(&format!("{NEW}/path; mac=00"), OLD, "key-1"), None);
         assert_eq!(check(&format!("{NEW}; mac=zz"), OLD, "key-1"), None);
@@ -135,7 +162,13 @@ mod tests {
         headers.insert(MOVED_TO_HEADER, header("key-1", OLD, NEW).parse().unwrap());
         note(OLD, "key-1", &headers);
         assert_eq!(take("https://third.example.test"), None);
-        assert_eq!(take(OLD), Some(Moved { old: OLD.to_owned(), new: NEW.to_owned() }));
+        assert_eq!(
+            take(OLD),
+            Some(Moved {
+                old: OLD.to_owned(),
+                new: NEW.to_owned()
+            })
+        );
         assert_eq!(take(OLD), None);
     }
 }

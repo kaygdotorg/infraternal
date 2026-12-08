@@ -148,7 +148,11 @@ impl TapAction {
             // tap's digest and the start's address can never differ by spelling.
             Self::StartMove { address } => {
                 let (_, origin, _) = super::addresses::parse_origin(address)?;
-                if &origin == address { Ok(()) } else { Err(Error::Invalid) }
+                if &origin == address {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid)
+                }
             }
             Self::RotatePeopleInvite { id }
             | Self::CancelPeopleInvite { id }

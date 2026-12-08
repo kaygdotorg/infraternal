@@ -171,7 +171,10 @@ mod tests {
             .iter()
             .map(|url| url.origin().ascii_serialization())
             .collect();
-        assert_eq!(allowed, ["https://old.example.test", "https://new.example.test"]);
+        assert_eq!(
+            allowed,
+            ["https://old.example.test", "https://new.example.test"]
+        );
     }
 
     /// Only a call to the address the server left gets a moved-to notice; the new one gets none.
@@ -179,12 +182,18 @@ mod tests {
     fn api_clients_are_told_only_about_the_address_the_server_left() {
         let moving =
             Addresses::moving("https://old.example.test", "https://new.example.test").unwrap();
-        assert_eq!(moving.moved_from("https://old.example.test"), Some("https://old.example.test"));
+        assert_eq!(
+            moving.moved_from("https://old.example.test"),
+            Some("https://old.example.test")
+        );
         assert_eq!(moving.moved_from("https://new.example.test"), None);
         let ended = Addresses::single("new.example.test", "https://new.example.test")
             .unwrap()
             .after_move_from("https://old.example.test");
-        assert_eq!(ended.moved_from("https://old.example.test"), Some("https://old.example.test"));
+        assert_eq!(
+            ended.moved_from("https://old.example.test"),
+            Some("https://old.example.test")
+        );
         assert_eq!(ended.moved_from("https://other.example.test"), None);
         let never = Addresses::single("old.example.test", "https://old.example.test").unwrap();
         assert_eq!(never.moved_from("https://old.example.test"), None);

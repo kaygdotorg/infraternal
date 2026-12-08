@@ -108,7 +108,10 @@ fn router_with_state(state: HttpState) -> Router {
     let profiles = super::extension_profiles::router(state.auth.clone());
     let wellknown = Router::new()
         .route("/.well-known/webauthn", axum::routing::get(related_origins))
-        .route("/.well-known/infraternal-move", axum::routing::get(move_probe))
+        .route(
+            "/.well-known/infraternal-move",
+            axum::routing::get(move_probe),
+        )
         .with_state(state.auth.clone());
     Router::new()
         .route("/auth/{action}", post(dispatch))
@@ -132,7 +135,9 @@ struct Setup {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct User {
-    user_id: Option<String>,
+    /// The person to sign in; absent for a discoverable sign-in that lets the passkey say.
+    #[serde(rename = "user_id")]
+    person: Option<String>,
     /// The one per-action change this tap is for (`action_tap`, D336). Absent: a plain sign-in.
     action: Option<super::TapAction>,
     /// Use an old passkey of an open move through Related Origin Requests (D478).
@@ -413,9 +418,10 @@ async fn authenticated_session(
 ) -> super::Result<AuthenticatedSession> {
     let move_passkey = if auth.needs_move_passkey(&session.user_id).await? {
         let addresses = auth.addresses();
-        addresses.previous.as_ref().map(|previous| {
-            json!({"from": &*previous.origin, "to": &*addresses.primary})
-        })
+        addresses
+            .previous
+            .as_ref()
+            .map(|previous| json!({"from": &*previous.origin, "to": &*addresses.primary}))
     } else {
         None
     };
@@ -575,7 +581,9 @@ async fn move_probe(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Response {
     // The query is exactly `nonce=<32 lowercase hex>`; `probe` checks the nonce itself.
-    let nonce = query.as_deref().and_then(|query| query.strip_prefix("nonce="));
+    let nonce = query
+        .as_deref()
+        .and_then(|query| query.strip_prefix("nonce="));
     let Some(answer) = nonce.and_then(super::server_move::probe) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -1577,7 +1585,7 @@ async fn login_start(
 ) -> super::Result<Value> {
     let b: User = body(value)?;
     let action = b.action.as_ref();
-    match b.user_id {
+    match b.person {
         Some(user) => {
             if auth.session(cookie(headers)?, now).await?.user_id != user {
                 return Err(Error::Denied);
@@ -1718,8 +1726,10 @@ async fn ingress(
     // A browser receipt uses the original session and the installed Origin check.
     let scoped_receipt =
         action == "action-approval-result" && headers.contains_key(header::AUTHORIZATION);
-    if !scoped_receipt
-        && !matches!(
+    // Who may reach this action from where: bearer and CLI actions check their own origin,
+    // everything else needs the primary origin, with two exceptions for a move (D478).
+    let admitted = scoped_receipt
+        || matches!(
             action,
             "device-start"
                 | "device-redeem"
@@ -1734,13 +1744,13 @@ async fn ingress(
                 | "admin-window-cli-update"
                 | "admin-window-cli-result"
         )
-        && !auth.is_origin(origin_header(headers))
+        || auth.is_origin(origin_header(headers))
         // The two public reads change nothing and use no cookie. They also answer the old
         // address after a move ended, so a late visitor learns where the server went (D478).
-        && !matches!(action, "status" | "move-status")
+        || matches!(action, "status" | "move-status")
         // During a move the old origin may also start its browser's handoff.
-        && !(action == "move-handoff-start" && auth.addresses().is_previous(origin_header(headers)))
-    {
+        || (action == "move-handoff-start" && auth.addresses().is_previous(origin_header(headers)));
+    if !admitted {
         return Err(Error::Denied);
     }
     // Revocation remains available when public request capacity is exhausted.

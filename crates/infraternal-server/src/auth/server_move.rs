@@ -110,12 +110,15 @@ pub(crate) async fn home_origin(pool: &SqlitePool, configured: &str) -> Result<S
 /// The move wins only when the configured origin is one of its two origins, so the owner can
 /// update the service's `--public-origin` at leisure. A third address in the configuration is
 /// a deliberate manual change: it wins, with a warning.
-pub(crate) async fn startup_addresses(pool: &SqlitePool, configured: Addresses) -> Result<Addresses> {
+pub(crate) async fn startup_addresses(
+    pool: &SqlitePool,
+    configured: Addresses,
+) -> Result<Addresses> {
     let Some(record) = latest(pool).await? else {
         return Ok(configured);
     };
-    let ours = *configured.primary == *record.previous_origin
-        || *configured.primary == *record.new_origin;
+    let ours =
+        *configured.primary == *record.previous_origin || *configured.primary == *record.new_origin;
     if !ours {
         tracing::warn!(
             "the configured public origin is neither address of the last move; using the configured one"
@@ -124,7 +127,10 @@ pub(crate) async fn startup_addresses(pool: &SqlitePool, configured: Addresses) 
     }
     match record.state.as_str() {
         "open" => Addresses::moving(&record.previous_origin, &record.new_origin),
-        "ended" => Ok(single_for(&record.new_origin, &configured)?.after_move_from(&record.previous_origin)),
+        "ended" => {
+            Ok(single_for(&record.new_origin, &configured)?
+                .after_move_from(&record.previous_origin))
+        }
         _ => single_for(&record.previous_origin, &configured),
     }
 }
@@ -143,11 +149,10 @@ fn single_for(origin: &str, configured: &Addresses) -> Result<Addresses> {
 /// for it, and it is recorded in the audit log. Returns whether a move was cancelled.
 pub(crate) async fn cancel_open_move(pool: &SqlitePool, now: i64) -> Result<bool> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let Some(row) = sqlx::query(
-        "SELECT id,previous_origin,new_origin FROM server_moves WHERE state='open'",
-    )
-    .fetch_optional(&mut *tx)
-    .await?
+    let Some(row) =
+        sqlx::query("SELECT id,previous_origin,new_origin FROM server_moves WHERE state='open'")
+            .fetch_optional(&mut *tx)
+            .await?
     else {
         return Ok(false);
     };
@@ -242,7 +247,14 @@ async fn finish_tx(
     } else {
         (actor.to_owned(), "owner")
     };
-    audit(tx, &person, "server.move.end", json!({"move": id, "keep": keep.name(), "by": by}), now).await
+    audit(
+        tx,
+        &person,
+        "server.move.end",
+        json!({"move": id, "keep": keep.name(), "by": by}),
+        now,
+    )
+    .await
 }
 
 /// Record one move event in the server audit log.
@@ -576,7 +588,8 @@ impl Auth {
         let addresses = self.addresses();
         let previous = addresses.previous.as_ref().ok_or(Error::Denied)?;
         let next = match keep {
-            Keep::New => Addresses::single(&addresses.rp_id, &addresses.primary)?.after_move_from(&previous.origin),
+            Keep::New => Addresses::single(&addresses.rp_id, &addresses.primary)?
+                .after_move_from(&previous.origin),
             Keep::Old => Addresses::single(&previous.rp_id, &previous.origin)?,
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -697,7 +710,11 @@ pub(crate) async fn moved_to_header(
         .headers()
         .get(axum::http::header::HOST)
         .and_then(|host| host.to_str().ok())
-        .and_then(|host| addresses.moved_from(&format!("https://{host}")).map(str::to_owned))
+        .and_then(|host| {
+            addresses
+                .moved_from(&format!("https://{host}"))
+                .map(str::to_owned)
+        })
         .zip(crate::api_actions::bearer_token(request.headers()).map(str::to_owned))
         .and_then(|(old, key)| {
             let mac = cli_statement(&key, &old, &addresses.primary)?;

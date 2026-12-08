@@ -415,13 +415,26 @@ mod tests {
     /// A moved server's origin is accepted only in its exact serialized https form (D478).
     #[test]
     fn only_serialized_https_origins_are_saved() {
-        for good in ["https://new.example.test", "https://new.example.test:8443", "https://[::1]", "https://[::1]:443"] {
+        for good in [
+            "https://new.example.test",
+            "https://new.example.test:8443",
+            "https://[::1]",
+            "https://[::1]:443",
+        ] {
             assert!(serialized_https_origin(good), "{good}");
         }
         for bad in [
-            "http://new.example.test", "https://New.example.test", "https://new.example.test/",
-            "https://new.example.test/x", "https://u@new.example.test", "https://new.example.test?q",
-            "https://new.example.test#f", "https://", "https://a:", "https://a:123456", "new.example.test",
+            "http://new.example.test",
+            "https://New.example.test",
+            "https://new.example.test/",
+            "https://new.example.test/x",
+            "https://u@new.example.test",
+            "https://new.example.test?q",
+            "https://new.example.test#f",
+            "https://",
+            "https://a:",
+            "https://a:123456",
+            "new.example.test",
         ] {
             assert!(!serialized_https_origin(bad), "{bad}");
         }

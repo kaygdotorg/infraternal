@@ -1190,7 +1190,11 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     // which address each browser session belongs to.
     expected.push(("table".into(), "server_moves".into()));
     expected.push(("table".into(), "server_move_hosts".into()));
-    for index in ["server_moves_one_open", "server_moves_started", "sessions_address"] {
+    for index in [
+        "server_moves_one_open",
+        "server_moves_started",
+        "sessions_address",
+    ] {
         expected.push(("index".into(), index.into()));
     }
     expected.sort();

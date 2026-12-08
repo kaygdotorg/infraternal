@@ -126,7 +126,12 @@ async fn an_old_passkey_signs_in_on_the_new_origin_and_its_tap_adds_the_new_pass
     start_move(&f, NOW).await;
 
     // An old passkey never satisfies a ceremony for the new address.
-    assert!(f.auth.login_start_at(&f.user, None, false, NOW).await.is_err());
+    assert!(
+        f.auth
+            .login_start_at(&f.user, None, false, NOW)
+            .await
+            .is_err()
+    );
     let discoverable = f
         .auth
         .discoverable_login_start_at(NOW, None, None, false)
@@ -140,7 +145,11 @@ async fn an_old_passkey_signs_in_on_the_new_origin_and_its_tap_adds_the_new_pass
             .is_err()
     );
     // An unrelated origin is still refused for the old passkey.
-    let start = f.auth.login_start_at(&f.user, None, true, NOW).await.unwrap();
+    let start = f
+        .auth
+        .login_start_at(&f.user, None, true, NOW)
+        .await
+        .unwrap();
     let proof = f.software.login(&start, "https://evil.example.test", true);
     assert!(
         f.auth
@@ -154,7 +163,11 @@ async fn an_old_passkey_signs_in_on_the_new_origin_and_its_tap_adds_the_new_pass
     assert_eq!(f.auth.current_passkey_count(&f.user).await.unwrap(), 1);
 
     // The new passkey signs in on the new origin, and is refused in an old-address ceremony.
-    let start = f.auth.login_start_at(&f.user, None, false, NOW + 2).await.unwrap();
+    let start = f
+        .auth
+        .login_start_at(&f.user, None, false, NOW + 2)
+        .await
+        .unwrap();
     let proof = fresh.login(&start, NEW, true);
     f.auth
         .login_finish(str_field(&start, "ceremony"), proof, "phone", NOW + 2)
@@ -183,7 +196,11 @@ async fn a_handoff_code_moves_one_live_old_session_once() {
     assert!(f.auth.move_handoff_start(&f.session, NOW).await.is_err());
     start_move(&f, NOW).await;
 
-    let handoff = f.auth.move_handoff_start(&f.session, NOW + 1).await.unwrap();
+    let handoff = f
+        .auth
+        .move_handoff_start(&f.session, NOW + 1)
+        .await
+        .unwrap();
     assert_eq!(handoff["to"], NEW);
     let code = str_field(&handoff, "code").to_owned();
     let fresh_before: i64 = sqlx::query_scalar("SELECT fresh FROM sessions WHERE token_hash=?")
@@ -276,7 +293,12 @@ async fn keeping_the_new_address_ends_old_passkeys_and_old_sessions() {
         .unwrap();
     assert_eq!(left, 0);
     // Old passkeys are refused for good.
-    assert!(f.auth.login_start_at(&f.user, None, true, NOW + 3).await.is_err());
+    assert!(
+        f.auth
+            .login_start_at(&f.user, None, true, NOW + 3)
+            .await
+            .is_err()
+    );
 
     // A restart lands on the new address even if the service still names the old one.
     let again = Auth::new(f.auth.pool.clone(), "auth.example.test", ORIGIN)
@@ -375,7 +397,10 @@ async fn post(
         .unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 /// GET one path from the auth router.

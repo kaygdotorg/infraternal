@@ -1,12 +1,12 @@
 //! Single-use registration/login ceremonies, verified metadata and writer-locked counters [24,28].
-use std::sync::Arc;
-use webauthn_rs::prelude::Webauthn;
 use super::{
     Auth, Authority, B64, CEREMONY, Engine, Error, Login, LoginState, Passkey, Pending,
     PublicKeyCredential, RegisterPublicKeyCredential, Registration, Result, Row, TapAction, Uuid,
     Value, Wrap, action_tap, constant_prf_input, hash, insert_session, json, prf_salt, put_wrap,
     random, recovery_hash, require_tap_tx, setup::valid_username,
 };
+use std::sync::Arc;
+use webauthn_rs::prelude::Webauthn;
 
 // The successful verifier retains its counter transaction until the caller
 // publishes a session or commits a proof-only operation. Cancellation rolls it back.
@@ -20,8 +20,8 @@ struct VerifiedLogin {
 
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
-/// Start a passkey registration for `user` under `authority`, with the verifier of the current
-/// address, and return the options the browser passes to the authenticator.
+    /// Start a passkey registration for `user` under `authority`, with the verifier of the current
+    /// address, and return the options the browser passes to the authenticator.
     pub(super) async fn registration(
         &self,
         user: String,
@@ -135,7 +135,7 @@ impl Auth {
         if registration.expires <= now {
             return Err(Error::Denied);
         }
-        let (key, aaguid) = self.validated_registration(
+        let (key, aaguid) = Self::validated_registration(
             &registration,
             proof,
             &passkey_wrap,
@@ -202,11 +202,12 @@ impl Auth {
                 .await?;
                 // Old-address passkeys of an open move do not count (D478): the person makes
                 // one for the new address while still holding up to two old ones.
-                let count: i64 =
-                    sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE user_id=? AND rp_id IS NULL")
-                        .bind(&registration.user)
-                        .fetch_one(&mut *tx)
-                        .await?;
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM passkeys WHERE user_id=? AND rp_id IS NULL",
+                )
+                .bind(&registration.user)
+                .fetch_one(&mut *tx)
+                .await?;
                 if count >= 2 {
                     return Err(Error::Denied);
                 }
@@ -250,7 +251,6 @@ impl Auth {
 
     /// Validate proof and envelope shapes before any database mutation.
     fn validated_registration(
-        &self,
         registration: &Registration,
         proof: Value,
         passkey_wrap: &Wrap,
@@ -580,8 +580,8 @@ impl Auth {
         .bind(B64.encode(proof.get_credential_id()))
         .bind(login.rp.as_deref())
         .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error::Denied)?;
+        .await?
+        .ok_or(Error::Denied)?;
         let mut key: Passkey = serde_json::from_str(row.get("credential"))?;
         let verifier = login.verifier;
         let result = match login.state {

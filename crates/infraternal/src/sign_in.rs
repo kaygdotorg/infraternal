@@ -718,8 +718,7 @@ pub(crate) fn replace_saved_server(old: &str, new: &str) -> io::Result<usize> {
     let mut file = read_credential_file(&locked_directory)?;
     let mut changed = 0;
     for credential in &mut file.credentials {
-        if server_url(&credential.server)
-            .is_ok_and(|url| url.origin().ascii_serialization() == old)
+        if server_url(&credential.server).is_ok_and(|url| url.origin().ascii_serialization() == old)
         {
             new.clone_into(&mut credential.server);
             changed += 1;

@@ -928,13 +928,9 @@ async fn build_router_core(
     )
     .await;
     #[cfg(not(feature = "remote"))]
-    let ws_state = WebSocketState::new_with_public_origin(
-        auth.clone(),
-        pool.clone(),
-        agent,
-        &home_origin,
-    )
-    .await;
+    let ws_state =
+        WebSocketState::new_with_public_origin(auth.clone(), pool.clone(), agent, &home_origin)
+            .await;
     let ws_state = ws_state
         .map_err(|_| ServerError::InvalidConfiguration)?
         .with_plugin_descriptors(catalog.unwrap_or_else(infraternal_agent::plugins::descriptors));
