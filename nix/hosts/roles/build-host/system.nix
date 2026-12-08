@@ -23,6 +23,8 @@ let
   # fixed settings, and where the Maintainer puts the one secret part (the
   # `server:` section with the runner uuid and token). See docs/operations/ci.md.
   runnerDir = "${home}/.config/forgejo-runner";
+  # Store tools the runner and its job shells need.
+  runnerTools = with pkgs; [ bash coreutils git findutils gnugrep gnused gnutar gzip xz curl ];
 in
 {
   nixpkgs.hostPlatform = "x86_64-linux";
@@ -41,15 +43,14 @@ in
     shell = "${pkgs.bashInteractive}/bin/bash";
     # No `wheel`, no `sudo`: jobs run arbitrary branch code as this user.
     extraGroups = [ ];
-    # Rootless user namespaces: the privileged test row maps ids with
-    # newuidmap. The range must be at least 65536 wide and must not overlap
-    # another user's range; /etc/subuid on build-compute01 already gives
-    # `debian` 100000-165535, so this one starts at 200000.
-    subUidRanges = [ { startUid = 200000; count = 65536; } ];
-    subGidRanges = [ { startGid = 200000; count = 65536; } ];
-    # Keep the user's systemd instance (and `$XDG_RUNTIME_DIR`) alive with no
-    # login, so tools that expect a user manager still work in a job.
-    linger = true;
+    # Subordinate id ranges and lingering are NOT set here, on purpose; see
+    # the two oneshot services below. system-manager creates accounts with
+    # userborn, which writes only passwd, group and shadow, so `subUidRanges`
+    # would be silently ignored. Its `linger` option is worse: the generated
+    # service runs `loginctl disable-linger` for every user it does not
+    # declare, which would switch off other projects' accounts on this shared
+    # host. `autoSubUidGidRange` is off so nothing implies a range exists.
+    autoSubUidGidRange = false;
   };
 
   # --- Kernel settings the gate relies on ----------------------------------
@@ -72,6 +73,51 @@ in
   environment.etc."modules-load.d/infraternal-ci.conf" = {
     text = "tun\n";
     replaceExisting = true;
+  };
+
+  # --- Subordinate ids and lingering ----------------------------------------
+  # Both are one-shot, idempotent and touch only the `infraternal` account.
+  #
+  # Subordinate ids: the privileged test row maps ids with newuidmap, which
+  # needs a range of at least 65536 that overlaps no other user's.
+  # /etc/subuid on build-compute01 already gives `debian` 100000-165535, so
+  # this range starts at 200000. The guard makes a second run (every
+  # `system-manager switch`) a no-op, and never edits an existing entry.
+  systemd.services.infraternal-subids = {
+    description = "Subordinate uid/gid ranges for infraternal";
+    wantedBy = [ "system-manager.target" ];
+    # The account must exist before usermod can name it.
+    after = [ "userborn.service" ];
+    wants = [ "userborn.service" ];
+    path = [ pkgs.shadow pkgs.gnugrep ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      set -eu
+      if ! grep -q '^infraternal:' /etc/subuid; then
+        usermod --add-subuids 200000-265535 infraternal
+      fi
+      if ! grep -q '^infraternal:' /etc/subgid; then
+        usermod --add-subgids 200000-265535 infraternal
+      fi
+    '';
+  };
+
+  # Lingering keeps the user's systemd instance (and `$XDG_RUNTIME_DIR`) alive
+  # with no login, for tools that expect a user manager inside a job. This is
+  # the plain `enable-linger` for one user, which changes nobody else.
+  systemd.services.infraternal-linger = {
+    description = "Enable lingering for infraternal";
+    wantedBy = [ "system-manager.target" ];
+    after = [ "userborn.service" "systemd-logind.service" ];
+    wants = [ "userborn.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = "/usr/bin/loginctl enable-linger infraternal";
+    };
   };
 
   # --- Resource slice -------------------------------------------------------
@@ -105,9 +151,17 @@ in
 
     # Tools the runner itself needs to start jobs. Job steps run with this
     # PATH (host executor), so it also holds what the workflow's shell and
-    # checkout use. Nix itself comes from the Determinate install, which sits
-    # outside the store; the workflow adds it to PATH explicitly.
-    path = with pkgs; [ bash coreutils git findutils gnugrep gnused gnutar gzip xz curl ];
+    # checkout use.
+    path = runnerTools;
+    # The `path` option alone would leave only store directories, hiding the
+    # distribution's own tools from jobs (/usr/bin/newuidmap, /usr/sbin/nft).
+    # So the PATH is spelled out: store tools first, then Determinate Nix, then
+    # the distribution. gate.yml puts the same Nix directory in front, so a
+    # step behaves the same when run by hand.
+    environment.PATH = lib.mkForce (
+      lib.makeBinPath runnerTools
+      + ":/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    );
 
     serviceConfig = {
       User = "infraternal";
@@ -136,8 +190,11 @@ in
         cat -- "$base" "$connection" > "$RUNTIME_DIRECTORY/config.yml"
       '';
       ExecStart = "${pkgs.forgejo-runner}/bin/forgejo-runner daemon --config /run/forgejo-runner/config.yml";
-      # `systemctl reload` makes the runner re-read the config.
-      ExecReload = "${pkgs.coreutils}/bin/kill -s HUP $MAINPID";
+      # No ExecReload, on purpose. The runner traps only SIGINT and SIGTERM, so
+      # a SIGHUP would kill it at once, and system-manager reloads a changed
+      # unit on `switch`: that would cut running gates off. Without it, a
+      # switch does a clean stop (SIGTERM, jobs drain up to
+      # `shutdown_timeout`) and start, which also re-runs ExecStartPre.
 
       Restart = "on-failure";
       RestartSec = 10;
