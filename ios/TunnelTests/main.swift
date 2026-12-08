@@ -342,6 +342,18 @@ func theAppRecognisesTunnelReasons() async {
     report.expect(TunnelEnd(nil) == nil, "no error was taken for a reason")
 }
 
+/// A fresh install, and an unsigned build that has no Keychain group, open on
+/// the first-run screen; only a real read failure is an error (#804).
+func aFreshInstallHasNoSavedSignInError() async {
+    report.expect(SavedSignInRead(status: errSecItemNotFound) == .nothingSaved, "not found was an error")
+    report.expect(SavedSignInRead(status: errSecMissingEntitlement) == .nothingSaved,
+                  "an unsigned build's missing entitlement was an error")
+    report.expect(SavedSignInRead(status: errSecInteractionNotAllowed) == .failed,
+                  "a locked Keychain was taken for nothing saved")
+    report.expect(SavedSignInRead.saveFailure(status: errSecMissingEntitlement).contains("unsigned build"),
+                  "an unsigned build's save failure did not say why")
+}
+
 /// A reason that arrives during a new join, for another profile, or after the tunnel
 /// came back must not replace the screen (J1400 P1-3).
 func aStaleReasonIsNotShown() async {
@@ -1626,6 +1638,7 @@ let tests: [(String, () async -> Void)] = [
     ("a local failure leaves the tunnel up", aLocalFailureLeavesTheTunnelUp),
     ("a stale enrolment cannot cancel the tunnel", aStaleEnrolmentCannotCancelTheTunnel),
     ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
+    ("a fresh install has no saved sign-in error", aFreshInstallHasNoSavedSignInError),
     ("a stale reason is not shown", aStaleReasonIsNotShown),
     ("a stop waits for a session that retired itself", aStopWaitsForASessionThatRetiredItself),
     ("a stop answers waiting clears", aStopAnswersWaitingClears),

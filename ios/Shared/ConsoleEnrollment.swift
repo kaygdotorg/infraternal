@@ -95,3 +95,36 @@ struct ConsoleEnrollmentCoordinator: Equatable {
         activeSessionHostId = nil
     }
 }
+
+/// What a Keychain read of the saved Console sign-in means for the screen (#804).
+///
+/// A fresh install has nothing saved, which is the normal first-run screen and
+/// never an error. A build without a Keychain access group (an unsigned
+/// Simulator build has no `application-identifier` entitlement) cannot have
+/// saved anything either: the system answers "missing entitlement" instead of
+/// "not found", and that is the same first run. Only a real failure to read an
+/// item that may exist, such as a locked device, is shown.
+enum SavedSignInRead: Equatable {
+    /// Nothing is saved, or nothing could ever have been saved by this build.
+    case nothingSaved
+    /// The read failed; a saved sign-in may exist but could not be read.
+    case failed
+
+    /// `errSecItemNotFound`: no item matches.
+    static let itemNotFound: Int32 = -25300
+    /// `errSecMissingEntitlement`: this build has no Keychain access group.
+    static let missingEntitlement: Int32 = -34018
+
+    /// Sorts a failed `SecItemCopyMatching` status; success is handled by the caller.
+    init(status: Int32) {
+        self = status == Self.itemNotFound || status == Self.missingEntitlement ? .nothingSaved : .failed
+    }
+
+    /// The words for a sign-in that could not be saved, so the person knows
+    /// whether trying again can help.
+    static func saveFailure(status: Int32) -> String {
+        status == missingEntitlement
+            ? "This build can’t keep a sign-in (unsigned build). A signed build can."
+            : "Couldn’t save your sign-in in Keychain."
+    }
+}
