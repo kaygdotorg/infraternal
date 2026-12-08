@@ -186,7 +186,9 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                 logger.notice("J687_CONNECT_FAILED vpn_code=\(failure.code, privacy: .public)")
             }
             status = "VPN off"
-            detail = "The VPN could not start. Try Connect again. Your approval is saved."
+            let reason = JoinFailure.words(for: error, simulator: Self.isSimulator)
+                ?? "The VPN could not start. Try Connect again."
+            detail = "\(reason) Your approval is saved."
         }
     }
 
@@ -315,6 +317,15 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// The id the extension ties its saved join to.
     private static func profileID(of manager: NETunnelProviderManager?) -> String? {
         manager?.savedProfileID
+    }
+
+    /// Whether this is a Simulator build, which can never save a VPN setup.
+    private static var isSimulator: Bool {
+#if targetEnvironment(simulator)
+        true
+#else
+        false
+#endif
     }
 
     /// Whether a status means the tunnel is up or on its way up.
@@ -517,7 +528,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                 detail = "This device is already joined."
             } else {
                 status = "Join failed"
-                detail = String(describing: error)
+                // System errors arrive as a domain and a number; say them in words (#804).
+                detail = JoinFailure.words(for: error, simulator: Self.isSimulator) ?? String(describing: error)
             }
             busy = false
         }
