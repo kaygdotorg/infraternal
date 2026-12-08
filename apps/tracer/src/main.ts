@@ -196,16 +196,6 @@ async function start(): Promise<void> {
     scheduleBackdrop();
     return;
   }
-  // The mockup of "Move to a new address" for browsers (D478, #784): preview build only, no sign-in, no server.
-  if (__CLUSTERS_PREVIEW__ && new URLSearchParams(location.search).get("mock") === "1" && new URLSearchParams(location.search).get("proto") === "move") {
-    const { mountMoveScreens, sceneFromQuery } = await onDemand(() => import("./move-screens.on-demand"));
-    await fontsReady;
-    installTooltips();
-    authLight();
-    mountMoveScreens(app, sceneFromQuery(new URLSearchParams(location.search)));
-    scheduleBackdrop();
-    return;
-  }
   if (location.hash.startsWith("#invite=")) {
     try {
       const { mountInvitedPerson } = await onDemand(() => import("./onboarding-invite.on-demand"));
@@ -246,6 +236,13 @@ async function start(): Promise<void> {
     installTooltips();
     await showDeviceApproval(deviceApprovalLink.kind, undefined, deviceApprovalLink.error);
     return;
+  }
+  // A handoff from the server's old address (D478): the code leaves the address bar before any request, then is spent
+  // once. Whatever happens, the normal start-up follows: a moved sign-in opens the app, anything else signs in.
+  if (location.hash.startsWith("#move-handoff=")) {
+    const { takeHandoffCode, receiveHandoff } = await onDemand(() => import("./move-flow.on-demand"));
+    const code = takeHandoffCode();
+    if (code) await receiveHandoff(code);
   }
   try {
     const statusRequest = checkStatus();
@@ -386,6 +383,19 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     }
     return;
   }
+  // The server's old address (D478): during the move it only hands this browser over (M4); after the end it only
+  // names the new address. Its session probe was refused by the origin check, so it is not read.
+  const move = status.move;
+  if (move && ((move.here === "previous" && move.previous) || (move.here === "moved" && move.moved_to))) {
+    endStartupWait();
+    await fontsReady;
+    authLight();
+    const flow = await onDemand(() => import("./move-flow.on-demand"));
+    if (move.here === "previous") void flow.mountHandoff(app, move.previous!, move.primary);
+    else flow.mountMoved(app, move.moved_to!);
+    scheduleBackdrop();
+    return;
+  }
   const session = status.setupRequired ? undefined : await (probe ?? checkSession());
   endStartupWait();
   if (session) {
@@ -394,7 +404,7 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     await showTerminal(session);
   } else {
     await fontsReady;
-    renderAuth(status.setupRequired, "", status.setupTokenCommand);
+    renderAuth(status.setupRequired, "", status.setupTokenCommand, move?.state === "open" && move.here === "primary" ? move.previous ?? undefined : undefined);
   }
 }
 
@@ -489,6 +499,8 @@ function renderAuth(
   setupRequired: boolean,
   message = "",
   setupTokenCommand = "infraternal server setup-token",
+  /** During a move, on the new address: the old origin, so the card offers the old passkey (D478). */
+  moveFrom?: string,
 ): void {
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
@@ -502,7 +514,7 @@ function renderAuth(
     }
     if (firstSetup) showWelcome(welcomeName ?? "", instant);
     else void showTerminal(undefined, instant);
-  }, setupTokenCommand);
+  }, setupTokenCommand, moveFrom);
   scheduleBackdrop();
 }
 
@@ -657,6 +669,17 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   // No session at all is a 401: the cookie is gone or no longer valid (another sign-in, a server restart). That sends the
   // person to sign-in, exactly as the background session check does; it is not a server whose name could not be read.
   if (!identity) { endSession("Your session ended. Sign in again to continue."); return; }
+  // D478 M2: during a move, a person with no passkey for the new address makes one before anything else opens.
+  const movePasskey = "move_passkey" in identity ? identity.move_passkey : undefined;
+  if (movePasskey) {
+    const userId = identity.user_id;
+    authLight();
+    const { mountMovePasskey } = await onDemand(() => import("./move-flow.on-demand"));
+    if (generation !== sessionGeneration) return;
+    mountMovePasskey(app, userId, movePasskey.from, movePasskey.to, () => { void showTerminal(undefined, true); });
+    scheduleBackdrop();
+    return;
+  }
   const hostName = sessionHostname(identity);
   if (!hostName) {
     renderUnavailable("Could not read this server's name. Try again.");
@@ -756,7 +779,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         // The preview build has invented vaults to try the Secrets section with; a production build has no source, so no section.
         ...(__CLUSTERS_PREVIEW__ && productTestMode ? await (async () => {
           const [vaults, records] = await Promise.all([import("./shell/sections/secrets-preview"), import("./shell/sections/records-preview")]);
-          return { secrets: vaults.createPreviewVaultSource(), publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource(), moveAddress: true as const };
+          return { secrets: vaults.createPreviewVaultSource(), publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource() };
         })() : {}),
         ...(__CLUSTERS_PREVIEW__ && productTestMode && query.get("layout") !== "server" ? { previewStore: new (await import("./canvas/model/store")).LocalCanvasStore(activeUserId ?? "account") } : {}),
         ...(productTestMode ? { onFirstClient: (client: TerminalClient) => {

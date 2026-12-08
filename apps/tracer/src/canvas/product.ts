@@ -51,8 +51,6 @@ export interface ProductShellOptions {
   /** Published services and containers: same rule as `secrets`, preview only until the machines report them. */
   publish?: import("../shell/sections/publish.on-demand").PublishSource;
   containers?: import("../shell/sections/containers.on-demand").ContainerSource;
-  /** Shows the mockup of "Move to a new address" (D478, #784). Preview only: D452 keeps it out of production until the owner approves it. */
-  moveAddress?: true;
   /** The embedded host's name and the person's login. */
   host: { name: string; user?: string };
   /** Layouts are kept per account. */
@@ -428,7 +426,6 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
       ...(options.secrets ? { secrets: options.secrets } : {}),
       ...(options.publish ? { publish: options.publish } : {}),
       ...(options.containers ? { containers: options.containers } : {}),
-      ...(options.moveAddress ? { moveAddress: true as const } : {}),
       console: { sessions, inventory, authority, appWindows, setupHandoffs },
       addHosts: { core, sessions, setupPendingHostIds, setupHandoffs, removal },
       settings: { settings, appWindows, startupHints, authority }, rows: productRows, refreshInbox,

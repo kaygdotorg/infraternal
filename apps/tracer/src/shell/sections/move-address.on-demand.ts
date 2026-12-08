@@ -1,55 +1,57 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * Settings > "Move to a new address" (D478, #784): the owner's side of moving a server to a new address.
- * This is a MOCKUP page. It runs on invented data from {@link ./move-preview}, only in the preview build, and does nothing real.
+ * Settings > "Move to a new address" (D478 as amended M1-M5, #784): the owner's side of moving this server to a new address.
  *
- * One window, one address per state, so the owner (and the person reviewing the mockup) can link to each:
+ * One window, one address per state, so the owner can link to each:
  *
- *   address → checking (or checks-failed) → ready → tap → moving (or moving-all) → end (or end-all) → tap-end → ended
+ *   address → checking (or checks-failed) → ready → tap → (the page moves to the new address) → moving → end → tap-end → ended
+ *
+ * The server is the truth: every mount reads the move roster first, and a state that does not fit the server's state (a
+ * link to "end" with no open move, say) falls back to the one that does. Starting needs one passkey tap bound to the exact
+ * address, ending needs one more (M5). Ending is allowed at any time (M1): the page first lists who loses access.
+ * "Move back" ends the move the other way, for a new address that broke during the window.
  *
  * Every state is built from shared parts: the Settings text row, the inset group, the key/value list, the impact review,
- * the step status, the copy command and the status line. This file only decides which parts each state shows and what its
- * words say. Words follow the owner's rule for Simplified Technical English: short, active, one idea per sentence.
+ * the step status and the status line. This file only decides which parts each state shows and what its words say.
  *
- * What wakes up: the checks list runs a few timers, one per check, and only while it is on screen. Nothing polls. A
- * real page would receive the roster by events from the server.
+ * What wakes up: one roster read per mount and one reachability check on the checks state. Nothing polls; the roster is
+ * read again when the owner opens the page again.
  */
-import { createCopyCommand } from "../../../../../packages/ui/src/copy-command";
 import { ICONS, icon } from "../../../../../packages/ui/src/icons";
 import { createImpactReview, type ImpactReview } from "../../../../../packages/ui/src/impact-review";
 import { createInsetGroup } from "../../../../../packages/ui/src/inset-group";
 import { createKeyValueList, type KeyValueRow } from "../../../../../packages/ui/src/kv-list";
 import { createSettingRow, type SettingRow } from "../../../../../packages/ui/src/setting-row";
 import { statusLine } from "../../../../../packages/ui/src/status-line";
-import { mountStepStatus, type StepStatus } from "../../../../../packages/ui/src/step-status";
+import { mountStepStatus } from "../../../../../packages/ui/src/step-status";
 import { el } from "../../canvas/dom";
+import { checkNewAddress, endMove, originOf, readMoveRoster, startMove, type MoveRoster } from "../../move-client";
+import { deviceName, safeAuthMessage } from "../../onboarding";
 import type { MountedView, ViewContext, WindowRegistry, WindowTarget } from "../registry";
-import { suffixRoute } from "../route";
-import {
-  ADDRESS_PATTERN, ADDRESS_RULE, OLD_ADDRESS, ROSTER, ROSTER_ALL_MOVED, SUGGESTED_ADDRESS,
-  dnsProof, isHosted, progress, waiting, type Mover, type Moved,
-} from "./move-preview";
 
 /** Every state of the owner's flow, in the order a move normally takes them. It is the last part of the window's address. */
-export const MOVE_STATES = [
-  "address", "checking", "checks-failed", "ready", "tap", "moving", "moving-all", "end", "end-all", "tap-end", "ended",
-] as const;
+export const MOVE_STATES = ["address", "checking", "checks-failed", "ready", "tap", "moving", "end", "back", "tap-end", "ended"] as const;
 /** One state of the flow. */
 export type MoveState = typeof MOVE_STATES[number];
 
 /** The five steps in the bar, and which of them each state belongs to. */
 const STEPS = ["Address", "Checks", "Start", "Moving", "Done"] as const;
 const STEP_OF: Readonly<Record<MoveState, number>> = {
-  address: 0, checking: 1, "checks-failed": 1, ready: 2, tap: 2, moving: 3, "moving-all": 3, end: 3, "end-all": 3, "tap-end": 3, ended: 4,
+  address: 0, checking: 1, "checks-failed": 1, ready: 2, tap: 2, moving: 3, end: 3, back: 3, "tap-end": 3, ended: 4,
 };
 /** Where a click on an earlier step goes. The bar only goes back before the move starts. */
 const STEP_HOME: readonly MoveState[] = ["address", "checking", "ready"];
+/** The states that belong to an open move; the others belong to no move or to an ended one. */
+const OPEN_STATES: ReadonlySet<MoveState> = new Set(["moving", "end", "back", "tap-end"]);
 
 /** The address of one state of the flow. */
 export const moveTarget = (state: MoveState): WindowTarget => ({ section: "settings", kind: "move-address", ref: state });
 
-/** What one run of the flow remembers between its states: the address typed, and where a passkey tap leads. */
-interface Draft { address: string }
+/**
+ * What one run of the flow remembers between its states: the checked origin, why the check failed, and which way the
+ * owner chose to end the move. Opening a later state by its link without a checked origin goes back to "address".
+ */
+interface Draft { origin: string; failure: "unreachable" | "other-server" | ""; keep: "new" | "old" }
 
 /** A button in the shared action style. */
 function button(label: string, run: () => void, tone: "primary" | "secondary" | "danger" = "secondary"): HTMLButtonElement {
@@ -68,13 +70,27 @@ function actions(...buttons: HTMLButtonElement[]): HTMLElement {
 
 /** One plain sentence under a card. */
 function note(text: string): HTMLElement {
-  const line = el("p", "ui-setting-note", text);
-  return line;
+  return el("p", "ui-setting-note", text);
 }
 
-/** Registers the page. `open` lets the Settings list and the palette reach it. */
+/** A status line with its first sentence. */
+function status(state: "idle" | "ok" | "error", text: string): { root: HTMLElement; set: ReturnType<typeof statusLine>["set"] } {
+  const root = el("div", "ui-status-line");
+  root.setAttribute("role", "status");
+  const line = statusLine(root);
+  line.set(state, text);
+  return { root, set: (next, words) => line.set(next, words) };
+}
+
+/** The host part of an origin, for sentences. */
+const hostOf = (origin: string): string => { try { return new URL(origin).host; } catch { return origin; } };
+
+/** A date for the facts list, in the person's own locale and time zone. */
+const when = (seconds: number): string => new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+/** Registers the page for the owner and administrators. The server refuses every move action to anyone but the owner. */
 export function registerMoveAddress(registry: WindowRegistry): void {
-  const draft: Draft = { address: "" };
+  const draft: Draft = { origin: "", failure: "", keep: "new" };
   registry.register({
     section: "settings", kind: "move-address", title: "Move to a new address", icon: ICONS.publish, order: 70, persist: false,
     route: {
@@ -91,15 +107,61 @@ export function registerMoveAddress(registry: WindowRegistry): void {
   });
 }
 
-/** Draws the step bar, the state's body, and returns what to release. */
+/** What every state's drawing function receives. */
+interface Ctx {
+  readonly page: HTMLElement;
+  readonly go: (next: MoveState) => void;
+  readonly draft: Draft;
+  readonly roster: MoveRoster;
+  readonly cleanups: Array<() => void>;
+  readonly signal: AbortSignal;
+}
+
+/**
+ * The state to draw: the one asked for when it fits the server's state, else the nearest one that does. An open move
+ * always shows the window; no open move never shows it. A state past "address" needs a checked origin from this run.
+ */
+function fitState(asked: MoveState, roster: MoveRoster, draft: Draft): MoveState {
+  const open = roster.move?.state === "open";
+  if (open) return OPEN_STATES.has(asked) ? asked : "moving";
+  if (OPEN_STATES.has(asked)) return roster.move?.state === "ended" ? "ended" : "address";
+  if (asked === "ended") return roster.move?.state === "ended" ? "ended" : "address";
+  if (asked !== "address" && !draft.origin) return "address";
+  return asked;
+}
+
+/** Draws the step bar, reads the roster, then draws the state's body. Returns what to release. */
 function mountMove(context: ViewContext, draft: Draft): MountedView {
-  const state = MOVE_STATES.find((item) => item === context.target.ref) ?? "address";
+  const asked = MOVE_STATES.find((item) => item === context.target.ref) ?? "address";
   context.setTitle("Move to a new address", "Settings");
   const stop = new AbortController();
   const cleanups: Array<() => void> = [() => stop.abort()];
   const go = (next: MoveState): void => context.replaceTarget(moveTarget(next));
-  const at = STEP_OF[state];
+  const page = el("div", "sh-move");
+  const loading = status("idle", "Reading the move…");
+  page.append(loading.root);
+  context.body.append(page);
+  void readMoveRoster().then((roster) => {
+    if (stop.signal.aborted) return;
+    const state = fitState(asked, roster, draft);
+    if (state !== asked) { go(state); return; }
+    loading.root.remove();
+    page.before(stepBar(state, go, stop.signal));
+    const ctx: Ctx = { page, go, draft, roster, cleanups, signal: stop.signal };
+    const draw: Record<MoveState, (ctx: Ctx) => void> = {
+      address: drawAddress, checking: drawChecks, "checks-failed": drawChecks, ready: drawReady, tap: drawStartTap,
+      moving: drawMoving, end: (c) => drawEnd(c, "new"), back: (c) => drawEnd(c, "old"), "tap-end": drawEndTap, ended: drawEnded,
+    };
+    draw[state](ctx);
+  }, (error: unknown) => {
+    if (!stop.signal.aborted) loading.set("error", safeAuthMessage(error));
+  });
+  return { dispose() { for (const clean of cleanups.reverse()) clean(); } };
+}
 
+/** The five-step bar. Earlier steps are buttons only before the move starts. */
+function stepBar(state: MoveState, go: (next: MoveState) => void, signal: AbortSignal): HTMLElement {
+  const at = STEP_OF[state];
   const bar = el("ol", "sh-step-bar");
   bar.setAttribute("aria-label", "Move steps");
   for (const [index, name] of STEPS.entries()) {
@@ -109,163 +171,108 @@ function mountMove(context: ViewContext, draft: Draft): MountedView {
     pill.type = "button";
     pill.disabled = !(index < at && at <= 2);
     if (index === at) pill.setAttribute("aria-current", "step");
-    else if (!pill.disabled) pill.addEventListener("click", () => go(STEP_HOME[index]!), { signal: stop.signal });
+    else if (!pill.disabled) pill.addEventListener("click", () => go(STEP_HOME[index]!), { signal });
     item.append(pill);
     bar.append(item);
   }
-  const page = el("div", "sh-move");
-  context.body.append(bar, page);
-
-  const ctx: Ctx = { page, go, draft, cleanups, signal: stop.signal };
-  const draw: Record<MoveState, (ctx: Ctx) => void> = {
-    address: drawAddress, checking: (c) => drawChecks(c, false), "checks-failed": (c) => drawChecks(c, true), ready: drawReady,
-    tap: (c) => drawTap(c, "moving"), moving: (c) => drawMoving(c, false), "moving-all": (c) => drawMoving(c, true),
-    end: (c) => drawEnd(c, false), "end-all": (c) => drawEnd(c, true), "tap-end": (c) => drawTap(c, "ended"), ended: drawEnded,
-  };
-  draw[state](ctx);
-  return { dispose() { for (const clean of cleanups.reverse()) clean(); } };
+  return bar;
 }
-
-/** What every state's drawing function receives. */
-interface Ctx {
-  readonly page: HTMLElement;
-  readonly go: (next: MoveState) => void;
-  readonly draft: Draft;
-  readonly cleanups: Array<() => void>;
-  readonly signal: AbortSignal;
-}
-
-/** The address the flow works on: what was typed, or the suggestion when a state is opened by its link. */
-const addressOf = (draft: Draft): string => draft.address || SUGGESTED_ADDRESS;
 
 /** State 1. Type the new address. Nothing changes for anyone yet, and the page says so. */
 function drawAddress({ page, go, draft, cleanups }: Ctx): void {
   const group = createInsetGroup("New address");
   const row: SettingRow = createSettingRow({
     id: "move-new-address", title: "Address", layout: "inline",
-    explain: "", value: draft.address,
-    spec: { kind: "text", default: "", pattern: ADDRESS_PATTERN, rule: ADDRESS_RULE },
-    onSave: (value) => { draft.address = String(value); },
+    explain: "", value: draft.origin ? hostOf(draft.origin) : "",
+    spec: { kind: "text", default: "", pattern: /^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,}(:\d{1,5})?$/, rule: "Use a name such as infra.example.org: letters, digits, hyphens and dots." },
+    onSave: () => undefined,
   });
   row.root.classList.add("ui-list-tint");
   group.card.append(row.root);
   cleanups.push(() => row.dispose());
   const field = row.root.querySelector<HTMLInputElement>("input")!;
-  field.placeholder = SUGGESTED_ADDRESS;
+  field.placeholder = "infra.example.org";
   const check = button("Check address", () => {
-    const typed = field.value.trim().toLowerCase();
-    if (!ADDRESS_PATTERN.test(typed)) { field.focus(); field.dispatchEvent(new Event("input")); return; }
-    draft.address = typed;
+    const origin = originOf(field.value);
+    if (!origin || origin === location.origin) { field.focus(); field.dispatchEvent(new Event("input")); return; }
+    draft.origin = origin;
     go("checking");
   }, "primary");
   page.append(
-    note(`People use ${OLD_ADDRESS} today. After the move they use the new address.`),
+    note(`People use ${location.host} today. After the move they use the new address.`),
     group.root,
-    note("A name under my.infraternal.cloud needs no DNS record. Any other name needs a DNS record that proves you own it."),
+    note("Before you check: the name must point to this server, and its certificate must be ready."),
     note("Nothing changes for anyone until you start the move."),
     actions(check),
   );
 }
 
-/** One check of the list: what is checked, and what it shows when it fails. */
-interface Check { label: string; failed: string }
-
-/** The checks for an address. A hosted name skips the DNS proof and the DNS pointer. */
-function checksFor(address: string): Check[] {
-  const hosted = isHosted(address);
-  return [
-    { label: "The name is free", failed: "Another instance uses this name." },
-    ...(hosted ? [] : [
-      { label: "DNS proof found", failed: "No proof record yet. Add the record below, then check again." },
-      { label: `${address} points to this server`, failed: "The name does not point to this server yet." },
-    ]),
-    { label: "Certificate issued", failed: "The certificate is not ready." },
-    { label: "Answers over HTTPS", failed: "The address does not answer yet." },
-  ];
-}
-
 /**
- * State 2 and its failed twin. The checks run one after the other, each with the shared step glyph. The failed twin is
- * frozen with the DNS proof failing, and shows the record to add with the shared copy command.
+ * State 2 and its failed twin. This browser asks the new address for a proof that only this server can make, so a pass
+ * means DNS, the certificate and the proxy all work for people too. A failure names what to fix.
  */
-function drawChecks({ page, go, draft, cleanups }: Ctx, failing: boolean): void {
-  const address = addressOf(draft);
-  const checks = checksFor(address);
-  const failAt = failing ? checks.findIndex((check) => check.label === "DNS proof found") : -1;
+function drawChecks({ page, go, draft, signal }: Ctx): void {
   const group = createInsetGroup("Checks");
-  const glyphs: Array<ReturnType<typeof mountStepStatus>> = [];
-  const details: HTMLElement[] = [];
-  for (const check of checks) {
+  const rows = [
+    { label: `${hostOf(draft.origin)} answers over HTTPS`, failed: "No answer with a trusted certificate. Check DNS, the certificate and the proxy." },
+    { label: "It reaches this server", failed: "The name reaches a different server. Check the proxy." },
+  ].map((check) => {
     const row = el("div", "sh-move-check");
     const glyph = el("span");
     const text = el("div", "sh-move-check-text");
-    text.append(el("span", "sh-move-check-label", check.label));
-    const detail = el("span", "sh-move-check-detail");
+    const detail = el("span", "sh-move-check-detail", check.failed);
     detail.hidden = true;
-    details.push(detail);
-    text.append(detail);
+    text.append(el("span", "sh-move-check-label", check.label), detail);
     row.append(glyph, text);
-    glyphs.push(mountStepStatus(glyph, "pending"));
     group.card.append(row);
-  }
-  const status = el("div", "ui-status-line");
-  status.setAttribute("role", "status");
-  const line = statusLine(status);
+    return { step: mountStepStatus(glyph, "pending"), detail };
+  });
+  const line = status("idle", "Checking…");
   const proceed = button("Continue", () => go("ready"), "primary");
-  const again = button("Check again", () => go("checking"), "primary");
+  const again = button("Check again", () => go("checking"));
   const change = button("Change address", () => go("address"));
   proceed.disabled = true;
-  const set = (index: number, state: StepStatus): void => glyphs[index]!.set(state);
-  const fail = (index: number): void => {
-    set(index, "failed");
-    details[index]!.textContent = checks[index]!.failed;
-    details[index]!.hidden = false;
-  };
-  page.append(note(`Checking ${address}.`), group.root, status);
-  if (failing) {
-    for (let i = 0; i < checks.length; i++) {
-      if (i < failAt) set(i, "done"); else if (i === failAt) fail(i);
+  again.hidden = true;
+  page.append(note(`Checking ${hostOf(draft.origin)}.`), group.root, line.root, actions(change, again, proceed));
+  rows[0]!.step.set("running");
+  void checkNewAddress(draft.origin, signal).then((result) => {
+    if (signal.aborted) return;
+    if (result.ok) {
+      rows[0]!.step.set("done"); rows[1]!.step.set("done");
+      line.set("ok", "All checks passed.");
+      proceed.disabled = false;
+      return;
     }
-    line.set("error", "The DNS proof is missing. Nothing changed.");
-    const proof = createCopyCommand(dnsProof(address), { label: "Copy the DNS record" });
-    page.append(
-      el("h3", "ui-kv-group", "Add this record to DNS"),
-      proof.root,
-      actions(change, again),
-    );
-    return;
-  }
-  line.set("idle", "Checking…");
-  page.append(actions(change, proceed));
-  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  let index = 0;
-  let timer = 0;
-  const step = (): void => {
-    if (index > 0) set(index - 1, "done");
-    if (index === checks.length) { line.set("ok", "All checks passed."); proceed.disabled = false; return; }
-    set(index, "running");
-    index++;
-    timer = window.setTimeout(step, reduce ? 120 : 650);
-  };
-  step();
-  cleanups.push(() => window.clearTimeout(timer));
+    const failed = result.reason === "unreachable" ? 0 : 1;
+    if (failed === 1) rows[0]!.step.set("done");
+    rows[failed]!.step.set("failed");
+    rows[failed]!.detail.hidden = false;
+    line.set("error", "The check failed. Nothing changed.");
+    again.hidden = false;
+  }, (error: unknown) => {
+    if (signal.aborted) return;
+    rows[0]!.step.set("failed");
+    line.set("error", safeAuthMessage(error));
+    again.hidden = false;
+  });
 }
 
 /** State 3. What starting does, in the shared impact review, and the way to start. */
 function drawReady({ page, go, draft, cleanups }: Ctx): void {
-  const address = addressOf(draft);
+  const to = hostOf(draft.origin);
   const review: ImpactReview = createImpactReview({
     notice: { text: "Starting the move needs your passkey.", tone: "info" },
     sections: [
       { title: "What happens when you start", points: [
-        { text: `${address} becomes the main address.` },
-        { text: `${OLD_ADDRESS} stays up while the move window is open. It sends people to ${address}.` },
-        { text: "Each browser moves its keys by itself when it opens the old address. Nobody taps." },
-        { text: "Each person makes one new passkey on the new address. That is one tap." },
-        { text: "Machines get the new address from this server. They keep both addresses." },
+        { text: `${to} becomes the main address.` },
+        { text: `${location.host} stays up while the move window is open. It sends each browser to ${to}.` },
+        { text: "Each browser moves its sign-in by itself when it opens the old address. Nobody taps." },
+        { text: `Each person makes a passkey for ${to} at their first sign-in there. They use the old passkey once, then make the new one.` },
+        { text: "Machines get the new address from this server. They keep the old one as a fallback." },
       ] },
       { title: "What you do by hand", points: [
         { text: "Add the home-screen web app again on each phone.", tone: "warn" },
+        { text: "Update the browser extension to a build for the new address.", tone: "warn" },
         { text: "Change the redirect address at your sign-in provider, if you use one.", tone: "warn" },
       ] },
     ],
@@ -278,113 +285,169 @@ function drawReady({ page, go, draft, cleanups }: Ctx): void {
   cleanups.push(() => review.dispose());
 }
 
-/**
- * The passkey tap (the owner's rule: report every new tap as a question). The real tap is the browser's own sheet. This
- * state shows what the page does while the sheet is open, then moves on after a short wait in the mockup.
- */
-function drawTap({ page, go, cleanups }: Ctx, then: MoveState): void {
+/** The tap card both taps share: what the passkey confirms, and the status line under it. */
+function tapCard(page: HTMLElement, title: string, back: () => void): { set: ReturnType<typeof status>["set"]; cancel: HTMLButtonElement } {
   const group = createInsetGroup();
   const row = el("div", "sh-move-tap");
   const mark = el("span", "sh-move-tap-icon");
   mark.innerHTML = icon(ICONS.key);
   const text = el("div", "sh-move-tap-text");
-  text.append(
-    el("strong", "", then === "ended" ? "Confirm that you end the move window" : "Confirm that you start the move"),
-    el("span", "", "Use your passkey when your browser asks."),
-  );
+  text.append(el("strong", "", title), el("span", "", "Use your passkey when your browser asks."));
   row.append(mark, text);
   group.card.append(row);
-  const status = el("div", "ui-status-line");
-  status.setAttribute("role", "status");
-  statusLine(status).set("idle", "Waiting for your passkey…");
-  const cancel = button("Cancel", () => go(then === "ended" ? "end" : "ready"));
-  page.append(group.root, status, actions(cancel));
-  const timer = window.setTimeout(() => go(then), 2600);
-  cleanups.push(() => window.clearTimeout(timer));
-}
-
-/** The facts at the top of the moving page: both addresses, when the window opened, and how it ends. */
-function windowFacts(address: string, roster: readonly Moved[]): KeyValueRow[] {
-  const line = (kind: Mover): string => { const { moved, total } = progress(roster, kind); return `${moved} of ${total} moved`; };
-  return [
-    { group: "Move window", key: "New address", value: address },
-    { group: "Move window", key: "Old address", value: `${OLD_ADDRESS} (sends people to the new address)` },
-    { group: "Move window", key: "Opened", value: "Dec 7, 09:12" },
-    { group: "Move window", key: "Ends", value: "When you end it" },
-    { group: "Progress", key: "People", value: line("People") },
-    { group: "Progress", key: "Browsers", value: line("Browsers") },
-    { group: "Progress", key: "Machines", value: line("Machines") },
-  ];
-}
-
-/** The "Not moved yet" rows: one per person, browser or machine that still uses the old address, grouped with a count. */
-function waitingRows(roster: readonly Moved[]): KeyValueRow[] {
-  const count = (kind: Mover): number => waiting(roster).filter((row) => row.kind === kind).length;
-  return waiting(roster).map((row): KeyValueRow => ({ group: `${row.kind} (${count(row.kind)})`, key: row.name, value: row.waiting, mark: "warn" }));
+  const line = status("idle", "Waiting for your passkey…");
+  const cancel = button("Back", back);
+  page.append(group.root, line.root, actions(cancel));
+  return { set: line.set, cancel };
 }
 
 /**
- * State 4 (and its "everyone moved" twin). The window is open. The page lists what still uses the old address, so the
- * owner knows what ending the window costs. When the list is empty it says so, and ending has nothing to lose.
+ * Tap 1 (M5). The tap is bound to this exact address. After the start this page is on the old address, which now only
+ * hands browsers over, so it loads again: the handoff screen takes this browser to the new address with no tap (M4).
  */
-function drawMoving({ page, go, draft, cleanups }: Ctx, everyone: boolean): void {
-  const roster = everyone ? ROSTER_ALL_MOVED : ROSTER;
-  const facts = createKeyValueList("Move window");
-  facts.set(windowFacts(addressOf(draft), roster), true);
-  cleanups.push(() => facts.dispose());
+function drawStartTap({ page, go, draft, signal }: Ctx): void {
+  const { set, cancel } = tapCard(page, `Confirm that you move to ${hostOf(draft.origin)}`, () => go("ready"));
+  void startMove(deviceName(), draft.origin).then(() => {
+    set("ok", `Started. Opening ${hostOf(draft.origin)}…`);
+    cancel.disabled = true;
+    location.reload();
+  }, (error: unknown) => {
+    if (!signal.aborted) set("error", safeAuthMessage(error));
+  });
+}
+
+/** The facts at the top of the moving page: both addresses, when the window opened, and how far the move is. */
+function windowFacts(roster: MoveRoster): KeyValueRow[] {
+  const move = roster.move!;
+  const count = <T extends { moved: boolean }>(rows: readonly T[]): string => `${rows.filter((row) => row.moved).length} of ${rows.length} moved`;
+  return [
+    { group: "Move window", key: "New address", value: hostOf(move.new_origin) },
+    { group: "Move window", key: "Old address", value: `${hostOf(move.previous_origin)} (sends browsers to the new address)` },
+    { group: "Move window", key: "Opened", value: when(move.started_at) },
+    { group: "Move window", key: "Ends", value: "When you end it" },
+    { group: "Progress", key: "People", value: count(roster.people) },
+    // The server lists only browsers that still have a sign-in on the old address: moved ones have none there to count.
+    { group: "Progress", key: "Browsers", value: roster.browsers.length ? `${roster.browsers.length} still on the old address` : "All moved" },
+    { group: "Progress", key: "Machines", value: count(roster.machines) },
+  ];
+}
+
+/** Everything that still uses the old address, by kind. */
+function waiting(roster: MoveRoster): { people: string[]; browsers: string[]; machines: string[] } {
+  return {
+    people: roster.people.filter((row) => !row.moved).map((row) => row.name || row.username),
+    browsers: roster.browsers.filter((row) => !row.moved).map((row) => `${row.username} · ${row.device}`),
+    machines: roster.machines.filter((row) => !row.moved).map((row) => row.name ?? row.id),
+  };
+}
+
+/** The "Not moved yet" rows: one per person, browser or machine that still uses the old address, grouped with a count. */
+function waitingRows(roster: MoveRoster): KeyValueRow[] {
   const open = waiting(roster);
-  const list = createKeyValueList("Not moved yet");
+  const rows = (group: string, names: string[], value: string): KeyValueRow[] =>
+    names.map((name) => ({ group: `${group} (${names.length})`, key: name, value, mark: "warn" as const }));
+  return [
+    ...rows("People", open.people, "No passkey for the new address yet"),
+    ...rows("Browsers", open.browsers, "Has not opened the old address"),
+    ...rows("Machines", open.machines, "Still uses the old address"),
+  ];
+}
+
+/**
+ * State 4. The window is open. The page lists what still uses the old address, so the owner knows what ending the window
+ * costs. When the list is empty it says so, and ending has nothing to lose.
+ */
+function drawMoving({ page, go, roster, cleanups }: Ctx): void {
+  const facts = createKeyValueList("Move window");
+  facts.set(windowFacts(roster), true);
+  cleanups.push(() => facts.dispose());
   page.append(facts.root);
-  if (open.length) {
-    list.set(waitingRows(roster), true);
-    page.append(note(`Not moved yet: ${open.length} still use the old address.`), list.root);
+  const rows = waitingRows(roster);
+  if (rows.length) {
+    const list = createKeyValueList("Not moved yet");
+    list.set(rows, true);
+    cleanups.push(() => list.dispose());
+    page.append(note(`Not moved yet: ${rows.length} still use the old address.`), list.root);
   } else {
     page.append(note("Not moved yet: nobody. Everyone has moved. You can end the move window."));
   }
-  cleanups.push(() => list.dispose());
-  page.append(actions(button("End move window…", () => go(everyone ? "end-all" : "end"), everyone ? "primary" : "secondary")));
+  page.append(actions(
+    button("Move back…", () => go("back")),
+    button("End move window…", () => go("end"), rows.length ? "secondary" : "primary"),
+  ));
 }
 
-/** State 5. What ending costs. Anyone still on the old address loses it: the review names them. */
-function drawEnd({ page, go, draft, cleanups }: Ctx, everyone: boolean): void {
-  const address = addressOf(draft);
-  const open = waiting(everyone ? ROSTER_ALL_MOVED : ROSTER);
-  const lose = (kind: Mover): string[] => open.filter((row) => row.kind === kind).map((row) => row.name);
-  const people = lose("People"), browsers = lose("Browsers"), machines = lose("Machines");
-  const review = createImpactReview({
-    ...(open.length ? { notice: { text: `${open.length} still use the old address. They lose it when you end the window.`, tone: "warn" as const } } : {}),
+/**
+ * State 5 and its "move back" twin (M1). What ending costs: anything still on the address that goes away loses access,
+ * and the review names each. Moving back costs the new address instead: new passkeys and sign-ins made there.
+ */
+function drawEnd({ page, go, draft, roster, cleanups }: Ctx, keep: "new" | "old"): void {
+  const move = roster.move!;
+  const from = hostOf(move.previous_origin), to = hostOf(move.new_origin);
+  const open = waiting(roster);
+  const lost = open.people.length + open.browsers.length + open.machines.length;
+  const review = keep === "new" ? createImpactReview({
+    ...(lost ? { notice: { text: `${lost} still use ${from}. They lose access when you end the window.`, tone: "warn" as const } } : {}),
     sections: [
       { title: "What happens when you end it", points: [
-        { text: `${OLD_ADDRESS} only sends pages to ${address}. It stops accepting old passkeys.` },
-        { text: "Browsers can no longer move their keys by themselves." },
-        { text: "You cannot open the window again. You can move to another address later." },
+        { text: `${from} only names ${to}. It stops accepting old passkeys and holds no sign-ins.` },
+        { text: "Browsers can no longer move their sign-in by themselves." },
+        { text: "You cannot open this window again. You can move to another address later." },
+        { text: `Keep ${from} in your name until then: give it up only after the window ends.` },
       ] },
-      ...(open.length ? [{ title: "Who loses the old address", points: [
-        ...people.map((name) => ({ text: `${name} signs in with a QR code or the recovery key.`, tone: "warn" as const })),
-        ...browsers.map((name) => ({ text: `${name} signs in with a QR code or the recovery key.`, tone: "warn" as const })),
-        ...machines.map((name) => ({ text: `${name} must join again.`, tone: "danger" as const })),
-      ] }] : [{ title: "Who loses the old address", points: [{ text: "Nobody. Everyone has moved.", tone: "ok" as const }] }]),
+      ...(lost ? [{ title: "Who loses access", points: [
+        ...open.people.map((name) => ({ text: `${name} signs in with a QR code from a signed-in device or the recovery key (24-hour wait).`, tone: "warn" as const })),
+        ...open.browsers.map((name) => ({ text: `${name} signs in again.`, tone: "warn" as const })),
+        ...open.machines.map((name) => ({ text: `${name} keeps ${from} as a fallback only. Bring it online first, or it must join again.`, tone: "danger" as const })),
+      ] }] : [{ title: "Who loses access", points: [{ text: "Nobody. Everyone has moved.", tone: "ok" as const }] }]),
     ],
     actions: [
-      { label: "Keep window open", tone: "secondary", initialFocus: true, run: () => go(everyone ? "moving-all" : "moving") },
-      { label: "End move window", tone: open.length ? "danger" : "primary", run: () => go("tap-end") },
+      { label: "Keep window open", tone: "secondary", initialFocus: true, run: () => go("moving") },
+      { label: "End move window", tone: lost ? "danger" : "primary", run: () => { draft.keep = "new"; go("tap-end"); } },
+    ],
+  }) : createImpactReview({
+    notice: { text: `Use this when ${to} does not work. The server goes back to ${from}.`, tone: "warn" },
+    sections: [
+      { title: "What happens when you move back", points: [
+        { text: `${from} is the main address again. ${to} stops answering for this server.` },
+        { text: `Passkeys made for ${to} are removed. Old passkeys keep working.` },
+        { text: `Browsers that moved sign in again on ${from} with their old passkey.` },
+        { text: `Machines get ${from} back from this server.` },
+      ] },
+    ],
+    actions: [
+      { label: "Keep window open", tone: "secondary", initialFocus: true, run: () => go("moving") },
+      { label: "Move back", tone: "danger", run: () => { draft.keep = "old"; go("tap-end"); } },
     ],
   });
   page.append(review.root);
   cleanups.push(() => review.dispose());
 }
 
-/** State 6. The move is over. Says what the old address does now, and what is left to do. */
-function drawEnded({ page, draft, cleanups }: Ctx): void {
+/** Tap 2 (M5): ends the move the way the owner chose. Moving back leaves this address, so the page goes to the old one. */
+function drawEndTap({ page, go, draft, roster, signal }: Ctx): void {
+  const move = roster.move!;
+  const back = draft.keep === "old";
+  const { set, cancel } = tapCard(page, back ? `Confirm that you move back to ${hostOf(move.previous_origin)}` : "Confirm that you end the move window", () => go(back ? "back" : "end"));
+  void endMove(deviceName(), draft.keep).then(() => {
+    cancel.disabled = true;
+    if (back) { set("ok", `Moved back. Opening ${hostOf(move.previous_origin)}…`); location.assign(`${move.previous_origin}/`); return; }
+    go("ended");
+  }, (error: unknown) => {
+    if (!signal.aborted) set("error", safeAuthMessage(error));
+  });
+}
+
+/** State 6. The move is over. Says what the old address does now. */
+function drawEnded({ page, roster, cleanups }: Ctx): void {
+  const move = roster.move!;
   const list = createKeyValueList("Move finished");
   list.set([
-    { group: "Now", key: "Main address", value: addressOf(draft), mark: "ok" },
-    { group: "Now", key: "Old address", value: `${OLD_ADDRESS} sends pages to the new address` },
-    { group: "Now", key: "Old passkeys", value: "Stopped", mark: "ok" },
-    { group: "Closed", key: "Window", value: "Dec 7 to Dec 21 (14 days)" },
-    { group: "Closed", key: "Moved", value: "9 of 11" },
-    { group: "Still on the old address", key: "laptop-ana", value: "Must join again", mark: "warn" },
+    { group: "Now", key: "Main address", value: hostOf(move.new_origin), mark: "ok" },
+    { group: "Now", key: "Old address", value: `${hostOf(move.previous_origin)} only names the new address` },
+    { group: "Now", key: "Old passkeys", value: "Removed", mark: "ok" },
+    { group: "Closed", key: "Window", value: `${when(move.started_at)} to ${move.ended_at ? when(move.ended_at) : "now"}` },
   ], true);
   cleanups.push(() => list.dispose());
-  page.append(note("The move is finished."), list.root, note("People who did not move sign in with a QR code or the recovery key."));
+  page.append(note("The move is finished."), list.root, note("People who did not move sign in with a QR code from a signed-in device or the recovery key."));
 }

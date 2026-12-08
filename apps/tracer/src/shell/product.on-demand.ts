@@ -51,8 +51,6 @@ export interface ProductShellServices {
   readonly publish?: PublishSource;
   /** The containers on the account's machines. Absent where no source exists, and then the shell has no Containers section. */
   readonly containers?: ContainerSource;
-  /** The mockup of "Move to a new address" (D478). Set by the preview build only; D452 keeps it out of production until approved. */
-  readonly moveAddress?: true;
   refreshInbox(): void;
 }
 
@@ -122,8 +120,8 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   registerMesh(registry, { core, mesh, actions: connection, peopleAdmin: services.peopleAdmin });
   registerAddHosts(registry, services.addHosts);
   registerDocs(registry, core.toast);
-  // Preview only (D452): the build removes this branch and its chunk when `__CLUSTERS_PREVIEW__` is false.
-  const move = __CLUSTERS_PREVIEW__ && services.moveAddress ? await import("./sections/move-address.on-demand") : undefined;
+  // "Move to a new address" (D478): administrators see it; the server allows every move action to the owner only.
+  const move = services.peopleAdmin ? await import("./sections/move-address.on-demand") : undefined;
   move?.registerMoveAddress(registry);
   if (services.secrets) registerSecrets(registry, services.secrets, core.toast);
   const publishNavigation = services.publish ? registerPublish(registry, services.publish, core.toast) : undefined;
