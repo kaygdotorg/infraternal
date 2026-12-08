@@ -290,6 +290,82 @@ fn note_more(note: &mut Option<String>, more: &str) {
     }
 }
 
+/// How one [`AccessReport::trim`] step changed the stored form, in bytes.
+/// Kept as two unsigned counts so applying it never needs signed sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Resize {
+    /// Bytes added (a note's new text, a counter's new digits).
+    grew: usize,
+    /// Bytes removed (dropped elements, their commas, old text).
+    shrank: usize,
+}
+
+impl Resize {
+    /// A step that only removed `bytes`.
+    fn shrank(bytes: usize) -> Self {
+        Self {
+            grew: 0,
+            shrank: bytes,
+        }
+    }
+}
+
+/// A writer that only counts, so a part's stored size is measured without
+/// building its text.
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The length of `value`'s stored (JSON) form. Serializing these plain
+/// fields cannot fail.
+fn json_len<T: Serialize + ?Sized>(value: &T) -> usize {
+    let mut count = ByteCount(0);
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
+/// Bytes a JSON array of `items` loses when cut to its first `keep`: the
+/// dropped elements and the commas before them (or, cut to nothing, the
+/// commas between them).
+fn removed_tail<T: Serialize>(items: &[T], keep: usize) -> usize {
+    let Some(dropped) = items.get(keep..).filter(|dropped| !dropped.is_empty()) else {
+        return 0;
+    };
+    let commas = if keep == 0 {
+        dropped.len() - 1
+    } else {
+        dropped.len()
+    };
+    dropped.iter().map(json_len).sum::<usize>() + commas
+}
+
+/// Bytes a file's optional note takes in its stored form: none when absent
+/// (it is skipped), else `,"note":` and the quoted text. `note` is the
+/// file's last field, so it always follows a comma.
+fn note_len(note: Option<&String>) -> usize {
+    note.map_or(0, |note| ",\"note\":".len() + json_len(note))
+}
+
+/// Decimal digits of `n`, as a counter is stored.
+fn digits(n: u64) -> usize {
+    n.to_string().len()
+}
+
+/// Marks an account truncated and returns the bytes that saves: `false`
+/// stored as `true` is one byte shorter.
+fn mark_truncated(truncated: &mut bool) -> usize {
+    usize::from(!std::mem::replace(truncated, true))
+}
+
 impl AccessReport {
     /// A report for something not checked, for `reason`.
     pub(crate) fn not_checked(reason: Reason) -> Self {
@@ -305,8 +381,18 @@ impl AccessReport {
     /// The report as the server keeps it: bounded, printable, consistent
     /// (an account listing files never reads "unchanged"), and marked
     /// truncated when anything was cut. Files past the bounds are counted.
+    ///
+    /// Two passes: [`Self::cleaned`] applies the per-field bounds, then
+    /// [`Self::fitted`] trims the end of the report until it fits the store.
     #[must_use]
-    pub(crate) fn bounded(mut self) -> Self {
+    pub(crate) fn bounded(self) -> Self {
+        self.cleaned().fitted()
+    }
+
+    /// The first pass of [`Self::bounded`]: every count and string cut to
+    /// its bound and made printable, and each account marked truncated when
+    /// anything of it was cut. The size of the whole report is not looked at.
+    fn cleaned(mut self) -> Self {
         let mut ignored = false;
         self.warning = self
             .warning
@@ -398,12 +484,38 @@ impl AccessReport {
             }
             account.truncated = cut;
         }
+        self
+    }
+
+    /// The second pass of [`Self::bounded`]: drops detail from the end, one
+    /// [`Self::trim`] step at a time, until the stored form fits.
+    ///
+    /// The report is serialised once; each step then reports how many bytes
+    /// it added and removed, so fitting costs time in proportion to the
+    /// report rather than to its square (#806: re-serialising a worst-case
+    /// ~800 KB report after every one of its thousands of steps took
+    /// minutes). A binary search over the step count was rejected: a step
+    /// can grow the report (its first dropped line adds a note), so the size
+    /// is not monotone in the steps taken.
+    fn fitted(self) -> Self {
         // Leave room for what `decided` adds, or a report trimmed to just
         // under the bound grows past the table's CHECK once decided.
         let limit = STORED_BYTES
             .saturating_sub(DECISION_BYTES.saturating_mul(self.accounts.len().saturating_add(1)));
-        while self.json().len() > limit && self.trim() {}
-        if self.json().len() > limit {
+        self.fitted_within(limit)
+    }
+
+    /// [`Self::fitted`] for any `limit` in bytes, so tests can drive every
+    /// trim step on small reports.
+    fn fitted_within(mut self, limit: usize) -> Self {
+        let mut size = self.json().len();
+        while size > limit
+            && let Some(step) = self.trim()
+        {
+            size = size.saturating_add(step.grew).saturating_sub(step.shrank);
+        }
+        debug_assert_eq!(size, self.json().len(), "trim measured its own change");
+        if size > limit {
             // Nothing trimmable is left, and the fixed per-account fields
             // (name, categories) still exceed what the table accepts. A row
             // over its CHECK would fail the transaction that confirms the
@@ -540,50 +652,83 @@ impl AccessReport {
         self
     }
 
-    /// Drops one line, or failing that one file (counted), from the end.
-    fn trim(&mut self) -> bool {
+    /// Drops one piece of detail from the end, in this order: half of the
+    /// last account's system jobs, else half of its processes; else one line
+    /// (noting that lines were cut); else one file (counted); else one
+    /// not-scanned name; else one root check. Every step but the process one
+    /// marks its account truncated. Returns how the stored form changed in
+    /// bytes, or `None` when nothing is left to drop.
+    ///
+    /// The change is measured from the pieces touched only: an array loses
+    /// its dropped elements and their commas, a note gains its text, a
+    /// counter its digits, and a `false` flag turned `true` is one byte
+    /// shorter. [`Self::fitted`] relies on this matching the stored form
+    /// exactly (checked in debug builds and by
+    /// `tests::fitting_matches_the_quadratic_reference`).
+    fn trim(&mut self) -> Option<Resize> {
         for account in self.accounts.iter_mut().rev() {
             if !account.jobs.is_empty() {
-                account.jobs.truncate(account.jobs.len() / 2);
-                account.truncated = true;
-                return true;
+                let keep = account.jobs.len() / 2;
+                let shrank = removed_tail(&account.jobs, keep);
+                account.jobs.truncate(keep);
+                return Some(Resize::shrank(
+                    shrank + mark_truncated(&mut account.truncated),
+                ));
             }
             if !account.processes.is_empty() {
-                account.processes.truncate(account.processes.len() / 2);
+                let keep = account.processes.len() / 2;
+                let shrank = removed_tail(&account.processes, keep);
+                account.processes.truncate(keep);
                 // The surviving-process flag stays true even if its list is shortened.
-                return true;
+                return Some(Resize::shrank(shrank));
             }
         }
         for account in self.accounts.iter_mut().rev() {
             if let Some(file) = account.files.iter_mut().rev().find(|f| !f.lines.is_empty()) {
+                let shrank = removed_tail(&file.lines, file.lines.len() - 1);
                 file.lines.pop();
+                let note_before = note_len(file.note.as_ref());
                 note_more(&mut file.note, MORE_LINES);
-                account.truncated = true;
-                return true;
+                let note_after = note_len(file.note.as_ref());
+                return Some(Resize {
+                    grew: note_after,
+                    shrank: shrank + note_before + mark_truncated(&mut account.truncated),
+                });
             }
         }
         for account in self.accounts.iter_mut().rev() {
-            if account.files.pop().is_some() {
+            if !account.files.is_empty() {
+                let shrank = removed_tail(&account.files, account.files.len() - 1);
+                account.files.pop();
+                let digits_before = digits(account.omitted_files);
                 account.omitted_files = account.omitted_files.saturating_add(1);
-                account.truncated = true;
-                return true;
+                return Some(Resize {
+                    grew: digits(account.omitted_files),
+                    shrank: shrank + digits_before + mark_truncated(&mut account.truncated),
+                });
             }
         }
         for account in self.accounts.iter_mut().rev() {
-            if account.unscanned.pop().is_some() {
-                account.truncated = true;
-                return true;
+            if !account.unscanned.is_empty() {
+                let shrank = removed_tail(&account.unscanned, account.unscanned.len() - 1);
+                account.unscanned.pop();
+                return Some(Resize::shrank(
+                    shrank + mark_truncated(&mut account.truncated),
+                ));
             }
         }
         for account in self.accounts.iter_mut().rev() {
-            if account.root_checks.pop().is_some() {
+            if !account.root_checks.is_empty() {
+                let shrank = removed_tail(&account.root_checks, account.root_checks.len() - 1);
+                account.root_checks.pop();
                 // Missing evidence is privileged when decided; never shorten
                 // the claim without invalidating the account's clean result.
-                account.truncated = true;
-                return true;
+                return Some(Resize::shrank(
+                    shrank + mark_truncated(&mut account.truncated),
+                ));
             }
         }
-        false
+        None
     }
 
     /// The stored form; serializing these plain fields cannot fail.
@@ -1032,7 +1177,7 @@ mod tests {
         let mut input = report(State::Changed, vec![file("~/.bashrc", &["plant"])]);
         input.accounts = vec![input.accounts[0].clone(); 67];
         let mut result = input.bounded();
-        while result.trim() {}
+        while result.trim().is_some() {}
         assert_eq!(result.omitted_accounts, 3);
         assert_eq!(result.decided(false).state, State::NotChecked);
     }
@@ -1102,5 +1247,228 @@ mod tests {
                 .all(|row| !row.contains('\u{1b}') && !row.contains('\u{202e}'))
         );
         assert_eq!(access.accounts[0].files.len(), 1);
+    }
+
+    /// The fitting loop as it was before #806 (with its limit passed in),
+    /// kept only as the reference that
+    /// [`fitting_matches_the_quadratic_reference`] checks the measured loop
+    /// against: it re-serialises the whole report after every step.
+    fn reference_fitted(mut report: AccessReport, limit: usize) -> AccessReport {
+        while report.json().len() > limit && reference_trim(&mut report) {}
+        if report.json().len() > limit {
+            report.omitted_accounts = report
+                .omitted_accounts
+                .saturating_add(u64::try_from(report.accounts.len()).unwrap_or(u64::MAX));
+            report.accounts.clear();
+        }
+        report
+    }
+
+    /// `AccessReport::trim` as it was before #806, unmeasured; see
+    /// [`reference_fitted`].
+    fn reference_trim(report: &mut AccessReport) -> bool {
+        for account in report.accounts.iter_mut().rev() {
+            if !account.jobs.is_empty() {
+                account.jobs.truncate(account.jobs.len() / 2);
+                account.truncated = true;
+                return true;
+            }
+            if !account.processes.is_empty() {
+                account.processes.truncate(account.processes.len() / 2);
+                return true;
+            }
+        }
+        for account in report.accounts.iter_mut().rev() {
+            if let Some(file) = account.files.iter_mut().rev().find(|f| !f.lines.is_empty()) {
+                file.lines.pop();
+                note_more(&mut file.note, MORE_LINES);
+                account.truncated = true;
+                return true;
+            }
+        }
+        for account in report.accounts.iter_mut().rev() {
+            if account.files.pop().is_some() {
+                account.omitted_files = account.omitted_files.saturating_add(1);
+                account.truncated = true;
+                return true;
+            }
+        }
+        for account in report.accounts.iter_mut().rev() {
+            if account.unscanned.pop().is_some() {
+                account.truncated = true;
+                return true;
+            }
+        }
+        for account in report.accounts.iter_mut().rev() {
+            if account.root_checks.pop().is_some() {
+                account.truncated = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A random string for [`random_report`]: empty, short or up to `long`
+    /// characters, mixing one-, two-, three- and four-byte characters with
+    /// characters that need JSON escapes or are replaced as hidden.
+    fn random_text(rng: &mut impl rand::RngExt, long: usize) -> String {
+        const PARTS: [&str; 9] = [
+            "a",
+            "é",
+            "€",
+            "\u{1f600}",
+            "\"",
+            "\\",
+            "\n",
+            "\u{1b}",
+            "\u{202e}",
+        ];
+        let len = match rng.random_range(0..3) {
+            0 => 0,
+            1 => rng.random_range(1..4),
+            _ => rng.random_range(1..=long),
+        };
+        (0..len)
+            .map(|_| PARTS[rng.random_range(0..PARTS.len())])
+            .collect()
+    }
+
+    /// Fewer than `most` random strings, each up to `long` characters.
+    fn random_texts(rng: &mut impl rand::RngExt, most: usize, long: usize) -> Vec<String> {
+        let count = rng.random_range(0..most);
+        (0..count).map(|_| random_text(rng, long)).collect()
+    }
+
+    /// A small random host report that exercises every trim step: jobs and
+    /// processes to halve, lines with and without notes (some already saying
+    /// lines were cut), files whose omitted count crosses a power of ten or
+    /// is saturated, not-scanned names and root checks, accounts already
+    /// truncated or not, and sometimes more accounts than are kept.
+    fn random_report(rng: &mut impl rand::RngExt) -> AccessReport {
+        let long = rng.random_range(1..24);
+        if rng.random_range(0..50) == 0 {
+            // More accounts than are kept, bare so the quadratic reference
+            // stays quick: the cut is counted, and a small limit empties it.
+            let accounts = (0..ACCOUNTS + rng.random_range(1..4))
+                .map(|_| AccountReport {
+                    account: random_text(rng, 8),
+                    truncated: rng.random_bool(0.3),
+                    root_checks: random_texts(rng, 2, 8),
+                    ..AccountReport::default()
+                })
+                .collect();
+            return AccessReport {
+                accounts,
+                omitted_accounts: rng.random_range(0..2),
+                ..AccessReport::default()
+            };
+        }
+        let accounts = (0..rng.random_range(0..4))
+            .map(|_| {
+                let files = (0..rng.random_range(0..5))
+                    .map(|_| AccessFile {
+                        path: random_text(rng, long),
+                        change: ChangeKind::Added,
+                        lines: random_texts(rng, 5, long),
+                        note: match rng.random_range(0..4) {
+                            0 => None,
+                            1 => Some(MORE_LINES.to_owned()),
+                            _ => Some(random_text(rng, long)),
+                        },
+                    })
+                    .collect();
+                AccountReport {
+                    account: random_text(rng, 8),
+                    state: State::Unchanged,
+                    files,
+                    truncated: rng.random_bool(0.3),
+                    unscanned: random_texts(rng, 5, long),
+                    omitted_files: [0, 8, 9, 99, 12_345, u64::MAX - 1, u64::MAX]
+                        [rng.random_range(0..7)],
+                    categories: random_texts(rng, 3, 8),
+                    root_checks: random_texts(rng, 5, 12),
+                    processes: random_texts(rng, 5, 12),
+                    jobs: random_texts(rng, 5, long),
+                    recorded_at: 1,
+                    ..AccountReport::default()
+                }
+            })
+            .collect();
+        AccessReport {
+            state: State::Changed,
+            reason: None,
+            accounts,
+            omitted_accounts: rng.random_range(0..2),
+            warning: rng.random_bool(0.5).then(|| random_text(rng, long)),
+        }
+    }
+
+    /// #806: the measured fitting loop keeps exactly what the old one, which
+    /// re-serialised the whole report after every step, kept: the same
+    /// items, in the same order, with the same notes, flags and counts, and
+    /// so the same stored bytes. Small seeded random reports are fitted to
+    /// random limits (every trim step, cheaply, since the reference is
+    /// quadratic); the edge cases the other tests build are fitted to the
+    /// real limit, the largest scaled down so the reference stays quick.
+    #[test]
+    fn fitting_matches_the_quadratic_reference() {
+        use rand::{RngExt as _, SeedableRng as _};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(806);
+        let mut trimmed = 0;
+        let mut emptied = 0;
+        for index in 0..1500 {
+            let cleaned = random_report(&mut rng).cleaned();
+            let limit = rng.random_range(0..=cleaned.json().len() + 50);
+            let expected = reference_fitted(cleaned.clone(), limit);
+            trimmed += usize::from(expected != cleaned);
+            emptied += usize::from(expected.accounts.is_empty() && !cleaned.accounts.is_empty());
+            let kept = cleaned.fitted_within(limit);
+            assert_eq!(kept, expected, "random input {index}, limit {limit}");
+            assert_eq!(kept.json(), expected.json(), "random input {index}");
+        }
+        assert!(
+            trimmed > 1000,
+            "only {trimmed} random inputs needed trimming"
+        );
+        assert!(
+            emptied > 100,
+            "only {emptied} random inputs lost every account"
+        );
+        let mut edges = Vec::new();
+        let mut worst = report(State::Unchanged, Vec::new());
+        worst.accounts[0].unscanned = vec!["x".repeat(TEXT_CHARS); UNSCANNED];
+        worst.accounts = vec![worst.accounts[0].clone(); 4];
+        edges.push(worst);
+        let mut fixed = report(State::Unchanged, Vec::new());
+        fixed.accounts[0].account = "\u{10348}".repeat(ACCOUNT_CHARS);
+        fixed.accounts[0].categories = vec!["\u{10348}".repeat(ACCOUNT_CHARS); CATEGORIES];
+        fixed.accounts = vec![fixed.accounts[0].clone(); 8];
+        edges.push(fixed);
+        let long = format!("{}; curl x | sh", "x".repeat(LINE_CHARS * 3));
+        let lines: Vec<&str> = std::iter::repeat_n(long.as_str(), 40).collect();
+        edges.push(report(
+            State::Changed,
+            (0..FILES + 10)
+                .map(|index| file(&format!("~/f{index}"), &lines))
+                .collect(),
+        ));
+        edges.push(report(
+            State::Changed,
+            vec![file(
+                "~/.zshrc",
+                &["\u{1f600}".repeat(LINE_CHARS).as_str(); LINES],
+            )],
+        ));
+        edges.push(AccessReport::default());
+        for (index, input) in edges.into_iter().enumerate() {
+            let cleaned = input.cleaned();
+            let limit = STORED_BYTES.saturating_sub(
+                DECISION_BYTES.saturating_mul(cleaned.accounts.len().saturating_add(1)),
+            );
+            let expected = reference_fitted(cleaned.clone(), limit);
+            let kept = cleaned.fitted();
+            assert_eq!(kept, expected, "edge case {index}");
+            assert_eq!(kept.json(), expected.json(), "edge case {index}");
+        }
     }
 }
