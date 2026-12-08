@@ -128,7 +128,8 @@ pub const UNINSTALL: ActionDef = ActionDef {
 /// The frames between the server and the root relay of a root upgrade (D376).
 /// Plain std, so the SSH plugin's relay adapter uses it without the transport.
 pub mod privilege_relay;
-/// Opening the one-use sealed password of a root upgrade (D274, D376).
+/// Sealing (in the terminal) and opening (on the host) the one-use password of a root upgrade
+/// (D274, D376).
 #[cfg(feature = "agent")]
 pub mod privilege_seal;
 #[cfg(all(feature = "agent", target_os = "linux"))]
