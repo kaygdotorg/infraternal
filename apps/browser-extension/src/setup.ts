@@ -18,9 +18,13 @@
 import { extension } from "./browser";
 import { deploymentFor, ensureBridge, forgetDeployment, parseServerAddress, readDeployment, saveDeployment } from "./deployment";
 
+/** The address form; its submit is the press that may ask the browser for access. */
 const form = document.querySelector<HTMLFormElement>("#setup")!;
+/** The server address field. */
 const field = document.querySelector<HTMLInputElement>("#server")!;
+/** The one-sentence answer under the button: waiting, allowed, or what went wrong. */
 const status = document.querySelector<HTMLElement>("#status")!;
+/** Which server is chosen now, and whether it is allowed. */
 const current = document.querySelector<HTMLElement>("#current")!;
 
 /** One plain sentence under the button. `tone` colours it: neutral, done, or a problem. */
@@ -37,6 +41,7 @@ async function showCurrent(): Promise<void> {
   current.textContent = allowed ? `Works with ${chosen.origin}.` : `Chosen: ${chosen.origin}. Not allowed yet: press the button to allow it.`;
 }
 
+/** The address the toolbar passed in (`#<origin>`): the tab the person was on, or the server chosen before. */
 const suggested = decodeURIComponent(location.hash.slice(1));
 field.value = suggested ? parseServerAddress(suggested) ?? "" : "";
 void readDeployment().then((chosen) => { if (!field.value && chosen) field.value = chosen.origin; });

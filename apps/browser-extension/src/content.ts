@@ -13,6 +13,7 @@ import { readDeployment } from "./deployment";
 
 /** The isolated world's marker that this document already has its bridge. */
 const INSTALLED = Symbol.for("infraternal.browser-peer.bridge");
+/** This isolated world, typed to hold the marker. */
 const world = globalThis as typeof globalThis & { [INSTALLED]?: true };
 if (!world[INSTALLED]) {
   world[INSTALLED] = true;

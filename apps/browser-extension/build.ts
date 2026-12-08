@@ -51,6 +51,7 @@ function manifest(browser: Browser, version: string, release: boolean) {
   };
 }
 
+/** The command line after `bun run build.ts`. */
 const args = Bun.argv.slice(2);
 /** A release takes its version explicitly so store submissions and updates agree; a preview uses package.json's. */
 const release = args[0] === "--release";
