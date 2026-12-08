@@ -2620,6 +2620,8 @@ access (#341 B19).
      D8):** end-to-end encryption between browser and host is not added now.
      Native apps are mesh nodes and get it over WireGuard. A per-session
      private mode in the browser is measured before it is offered.
+     - *Superseded on 2026-12-08 by the owner (#801):* see D491. Browser
+       sessions are end to end too; the server is untrusted for content.
 247. **Real logins go through the host's own login path (owner, 2026-10-12,
      #172; amends D240, keeps D7):** the static binary does not load PAM
      itself. On systemd hosts, the per-person login (D240) is a long-lived
