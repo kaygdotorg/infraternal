@@ -3,6 +3,28 @@ use crate::{
     API_VERSION, ActionDef, AgentPlugin, Effect, PluginDescriptor, PluginError, PluginRegistry,
 };
 
+/// Public API key IDs use a fixed lowercase-hex shape and reject the old secret-derived form.
+#[test]
+fn api_key_ids_are_separate_lowercase_hex_values() {
+    let valid = "a".repeat(64);
+    assert!(crate::is_api_key_id(&valid));
+    assert!(!crate::is_api_key_id(&"A".repeat(64)));
+    assert!(!crate::is_api_key_id(&"a".repeat(43)));
+}
+
+/// A join key ID is the 43-character base64url digest; no other length or character passes.
+#[test]
+fn join_key_ids_are_exact_base64url_digests() {
+    assert!(crate::is_join_key_id(&"A".repeat(43)));
+    assert!(crate::is_join_key_id(&format!("{}-_", "a".repeat(41))));
+    assert!(!crate::is_join_key_id(&"A".repeat(42)));
+    assert!(!crate::is_join_key_id(&"A".repeat(44)));
+    assert!(!crate::is_join_key_id(&format!("{}=", "A".repeat(42))));
+    assert!(!crate::is_join_key_id(&format!("{}+", "A".repeat(42))));
+    assert!(!crate::is_join_key_id(&format!("{} ", "A".repeat(42))));
+    assert!(!crate::is_join_key_id(&"a".repeat(64)));
+}
+
 const ACTIONS: &[ActionDef] = &[ActionDef {
     target: crate::Target::Node,
     dry_run: crate::DryRun::Unsupported,

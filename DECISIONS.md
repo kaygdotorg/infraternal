@@ -6984,3 +6984,49 @@ access (#341 B19).
      - **Rejected:** authentik-only; a passkey tap for the admin window
        after OIDC sign-in; passkey-required accounts; email linking; the
        5-minute recheck.
+487. **One tab bar on the phone: the window bar (owner, 2026-12-07, #691):**
+     "agreed" to J1957 option A: a round section button, then the window
+     pill with the keyboard toggle and previous/next, then Search. The round
+     button opens the drawer with every section and the Inbox (D459); Close
+     moves into the pill's menu. Bottom bars go from 132 to about 66 px.
+     The owner asked to see how tapping the left (section) button animates
+     to show the rest before it ships: a mockup of that motion comes first.
+     - **Rejected:** B, tabs that name the window (conflicts with D447,
+       animates the open tab's width); C, the window pill on top (a top bar,
+       against D418); keeping two bars.
+488. **Sidebar and content tone: soft (owner, 2026-12-07, #691):** "soft"
+     (J1960 option A). On the solid background the sidebar takes the soft
+     tone (Ink #121316, Paper #fefefc); gradient and shader looks are
+     unchanged. Today's Paper sidebar (#ededec) fails AA for the quietest
+     text, and the soft tone must pass AA for every text step in all themes.
+     - **Rejected:** clear, raised, keeping today's tone.
+489. **Client core: web words stay in TypeScript, one wording, ts-rs (owner,
+     2026-12-07, #781; follows D485):** "agreed" to J1988 Q1-Q4. The Rust
+     words bundle in WASM gave the same words but was worse on download
+     (11.6x), first use (9 ms Chromium, 48 ms Safari), each call (8-21x) and
+     memory, so under D485 it does not ship on the web.
+     - The web keeps its words in TypeScript. One shared test-vector file
+       (inputs and expected words) is read by both the TypeScript and Rust
+       tests, so the copies cannot drift. TUI, CLI and iOS use the Rust words.
+     - Where copies disagree: compact "5m ago" in rows, long "2 hours ago" in
+       sentences, both rounding down; byte sizes in decimal units (kB).
+     - Next slice: measure the D418 app-shell layout core with the same stop
+       rule.
+     - TypeScript types from Rust are generated with ts-rs.
+     - **Rejected:** WASM words on the web; tsify (56 errors on our types);
+       typeshare (cannot read our externally tagged enums).
+490. **Faster release builds, same binaries (owner, 2026-12-07, #780; adds to
+     D481):** the owner asked to cut the hour a deploy build takes and chose
+     the recommendations. One deploy today runs five static release builds
+     (server, host payload x2 architectures, session x2) one after another,
+     each with fat LTO and `codegen-units = 1`, from an empty target in the
+     Nix sandbox on a loaded host.
+     - Dependencies are built once per Cargo.lock as their own cached step,
+       so a deploy compiles only our crates.
+     - The five pieces build in parallel on the matching hosts (aarch64 on
+       build01, x86_64 on compute01) in a reserved slot.
+     - Automatic test deploys build only the pieces the test server uses.
+     - Fat LTO and `codegen-units = 1` stay for every build, including test
+       deploys, so the test server runs the exact binary that ships.
+     - **Rejected:** thin LTO for test deploys; changing production's
+       optimisation level.
