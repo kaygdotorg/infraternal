@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import type { Port } from "./browser";
 import { EXTENSION_CHANNEL, type Request } from "./channel";
-import { installContentBridge } from "./content-bridge";
+import { installContentBridge, installOnce } from "./content-bridge";
 
 /** Connect a fake page and worker through the real content bridge. */
 function connect(request: Request) {
@@ -61,4 +61,37 @@ test("profile ports do not forward binary messages", () => {
 test("the bridge tells the page once that it is present, with nothing but the marker", () => {
   const bridge = connect({ type: "status" });
   expect(bridge.announced).toEqual([{ channel: EXTENSION_CHANNEL, present: true }]);
+});
+
+test("the bridge says whether it attached: only on the chosen server's top-level page (review #4)", () => {
+  const pageWindow = { location: { origin: "https://product.example.test" }, get top() { return this; }, addEventListener() {}, postMessage() {} };
+  const runtime = { connect: () => { throw new Error("not reached"); } };
+  const doc = new EventTarget() as Document;
+  expect(installContentBridge(pageWindow as unknown as Window, doc, runtime, undefined)).toBe(false);
+  expect(installContentBridge(pageWindow as unknown as Window, doc, runtime, "https://other.example.test")).toBe(false);
+  expect(installContentBridge(pageWindow as unknown as Window, doc, runtime, "https://product.example.test")).toBe(true);
+});
+
+test("a run that did not attach leaves no marker, so a later run in the same document can attach (review #4)", async () => {
+  const world: Record<symbol, unknown> = {};
+  const marker = Symbol("bridge");
+  let attempts = 0;
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  // No server chosen yet: nothing attaches, and the marker is given back.
+  installOnce(world, marker, async () => { attempts++; return false; });
+  await settle();
+  expect(world[marker]).toBeUndefined();
+  // The server is chosen and access granted: the next run attaches and keeps the marker.
+  installOnce(world, marker, async () => { attempts++; return true; });
+  await settle();
+  expect(world[marker]).toBe(true);
+  // A third run in the same document does nothing.
+  installOnce(world, marker, async () => { attempts++; return true; });
+  await settle();
+  expect(attempts).toBe(2);
+  // A read that fails counts as "not attached".
+  const failing: Record<symbol, unknown> = {};
+  installOnce(failing, marker, async () => { throw new Error("storage"); });
+  await settle();
+  expect(failing[marker]).toBeUndefined();
 });

@@ -9,14 +9,16 @@ import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, readRequest, record, reque
  * The page cannot see an extension that has no access to it, so before this runs it shows "Not found". The one
  * `present` message lets a page that is already open notice the moment access is granted and look again, with no
  * reload and no polling. It carries nothing but the marker; the page still asks `status` through a port as usual.
+ *
+ * Returns whether the bridge attached: false for any page that is not the chosen server's top-level page.
  */
 export function installContentBridge(
   pageWindow: Window,
   pageDocument: Document,
   runtime: { connect(details: {name: string}): Port },
   origin: string | undefined,
-): void {
-  if (!origin || pageWindow.location.origin !== origin || pageWindow !== pageWindow.top) return;
+): boolean {
+  if (!origin || pageWindow.location.origin !== origin || pageWindow !== pageWindow.top) return false;
   const limits = { terminal: 8, control: 2, stop: 2 };
   const active = { terminal: 0, control: 0, stop: 0 };
   pageWindow.addEventListener("message", (event: MessageEvent<unknown>) => {
@@ -83,4 +85,19 @@ export function installContentBridge(
     port.postMessage(initial);
   });
   pageWindow.postMessage({ channel: EXTENSION_CHANNEL, present: true }, origin);
+  return true;
+}
+
+/**
+ * Runs `attach` at most once per document that it actually attached in.
+ *
+ * The content script can run twice in one document (registered, and again when access is granted to an open tab).
+ * The marker on `world` (the extension's isolated world, which the page cannot touch) is claimed before the attempt so
+ * two quick runs cannot both attach, and given back if the attempt did not attach (no server chosen yet, another
+ * origin, a failed read), so a later run in the same document can still attach once the server is chosen.
+ */
+export function installOnce(world: Record<symbol, unknown>, marker: symbol, attach: () => Promise<boolean>): void {
+  if (world[marker]) return;
+  world[marker] = true;
+  void attach().then((attached) => attached, () => false).then((attached) => { if (!attached) delete world[marker]; });
 }
