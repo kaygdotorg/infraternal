@@ -315,32 +315,44 @@ impl infraternal_plugin_api::streams::NodeHost for WindowNode {
             Ok(serde_json::to_vec(&serde_json::json!({"session_id":input["session_id"]})).unwrap())
         })
     }
+    /// Answers like a real host: it echoes the opening's attachment id in
+    /// `AttachAccepted`, then sends one keyframe. Since 28ac8e2949 (#580) the
+    /// relay forwards no media until that echo arrives.
     fn open<'a>(
         &'a self,
         _: &'static infraternal_plugin_api::streams::WireStreamDef,
-        _: &'a [u8],
+        opening: &'a [u8],
     ) -> Operation<'a, Result<Arc<dyn infraternal_plugin_api::streams::WireLane>, ()>> {
+        use infraternal_protocol::desktop::Message;
         Box::pin(async move {
-            let mut wire = Vec::new();
-            infraternal_protocol::encode_frame_into(
-                &Frame::Desktop(infraternal_protocol::desktop::Message::Video {
+            let Frame::Desktop(Message::NativeAttach { attachment_id, .. }) =
+                infraternal_protocol::decode_frame(opening).unwrap().frame
+            else {
+                panic!("the relay opened a native lane without NativeAttach");
+            };
+            let mut packets = std::collections::VecDeque::new();
+            for message in [
+                Message::AttachAccepted { attachment_id },
+                Message::Video {
                     sequence: 1,
                     capture_ns: 1,
                     keyframe: true,
                     bytes: &[7; 100],
-                }),
-                &mut wire,
-            )
-            .unwrap();
-            Ok(Arc::new(WindowLane(tokio::sync::Mutex::new(Some(
-                bytes::Bytes::from(wire),
-            ))))
+                },
+            ] {
+                let mut wire = Vec::new();
+                infraternal_protocol::encode_frame_into(&Frame::Desktop(message), &mut wire)
+                    .unwrap();
+                packets.push_back(bytes::Bytes::from(wire));
+            }
+            Ok(Arc::new(WindowLane(tokio::sync::Mutex::new(packets)))
                 as Arc<dyn infraternal_plugin_api::streams::WireLane>)
         })
     }
 }
+/// A fake host lane that plays back a fixed list of packets, then stays quiet.
 #[cfg(feature = "desktop")]
-struct WindowLane(tokio::sync::Mutex<Option<bytes::Bytes>>);
+struct WindowLane(tokio::sync::Mutex<std::collections::VecDeque<bytes::Bytes>>);
 #[cfg(feature = "desktop")]
 impl infraternal_plugin_api::streams::WireLane for WindowLane {
     fn stream_id(&self) -> u32 {
@@ -348,7 +360,7 @@ impl infraternal_plugin_api::streams::WireLane for WindowLane {
     }
     fn receive(&self) -> Operation<'_, Result<bytes::Bytes, ()>> {
         Box::pin(async move {
-            if let Some(wire) = self.0.lock().await.take() {
+            if let Some(wire) = self.0.lock().await.pop_front() {
                 Ok(wire)
             } else {
                 std::future::pending().await
