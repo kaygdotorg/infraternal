@@ -65,7 +65,6 @@ export interface ShellOptions {
   initialTarget?: WindowTarget;
   /** Makes a terminal window the Quick Terminal's card. Absent where the card cannot show it. */
   float?(target: WindowTarget, tile: DOMRect, radius: number): (() => void) | undefined;
-  windowEdges?(): "lines" | "cards";
   refreshInbox?(): void;
   /** What the menus offer for named workspaces. Absent while this account cannot save one. */
   workspaces?: WorkspaceMenus;
@@ -166,7 +165,6 @@ export function mountShell(options: ShellOptions): Shell {
   area.className = "sh-main";
   // The compact switch (packages/ui/shell.css): with a pointer, a switch never fills a 32 px row.
   root.dataset.switch = "compact";
-  root.dataset.style = area.dataset.style = "lines";
   const narrow = matchMedia("(max-width: 639px)");
   let sidebarOpen = !narrow.matches;
   let capture: string | undefined;
@@ -534,7 +532,6 @@ export function mountShell(options: ShellOptions): Shell {
       slots.set(item.id, { item, frame, offTitle: strip.bindTitle(pill, item.id) });
     }
     // Deactivate the old terminal before the new one takes the common input tray.
-    root.dataset.style = area.dataset.style = options.windowEdges?.() ?? "lines";
     const covering = arrangement.maximised;
     for (const [id, slot] of slots) if (id !== arrangement.focus) slot.frame.present(false, !document.hidden && !narrow.matches && (!covering || covering === id));
     const focused = arrangement.focus ? slots.get(arrangement.focus) : undefined;

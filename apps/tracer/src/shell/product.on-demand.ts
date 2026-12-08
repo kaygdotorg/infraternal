@@ -104,7 +104,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const savedTabs = readLocal("tracer.shell.phone-tabs");
   let tabs = savedTabs === null ? defaultTabs : savedTabs.split(",").filter((id) => /^[a-z-]+$/.test(id)).slice(0, 4);
   const tabListeners = new Set<() => void>();
-  let windowEdges: "lines" | "cards" = readLocal("tracer.shell.edges") === "cards" ? "cards" : "lines";
   let settleWorkspace: (() => void) | undefined;
   let canSave = false;
   const restored = services.workspace ? new Promise<void>((resolve) => { settleWorkspace = resolve; }) : undefined;
@@ -141,10 +140,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       set(next) { tabs = [...next]; writeLocal("tracer.shell.phone-tabs", tabs.join(",")); for (const redraw of tabListeners) redraw(); },
       onChange(refresh) { tabListeners.add(refresh); return () => tabListeners.delete(refresh); },
     },
-    windowEdges: {
-      get: () => windowEdges,
-      set(value) { windowEdges = value; writeLocal("tracer.shell.edges", value); shell?.refresh(); },
-    },
   });
   registerConnection(registry, services.connectionSource);
 
@@ -156,7 +151,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const mounted = mountShell({
     core, registry, layout, ...(services.person ? { person: services.person } : {}),
     ...(restored ? { restored } : {}),
-    windowEdges: () => windowEdges,
     float(target, box, radius) {
       if (!quick?.sessions().some(({ ref }) => target.kind === "terminal" && ref === target.ref)) return undefined;
       return () => quick?.show(target.ref, "pointer", { box, radius });
@@ -170,8 +164,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     createStrip: (host) => mountShellStrip({
       ...host, layout, stage: core.stage,
       listWidth: () => cssPixels(core.stage, "--sh-min-list", 260),
-      gap: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
-      inset: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
       minWidth: (item) => {
         const definition = registry.get(item.target);
         if (definition?.interactive) return cssPixels(core.stage, "--sh-min-terminal", 400);
