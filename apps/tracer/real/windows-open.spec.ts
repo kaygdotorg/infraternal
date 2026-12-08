@@ -107,7 +107,9 @@ for (const form of forms) test(`${form.name}: windows open --beside from inside 
     expect(await page.evaluate(() => (window as unknown as { noted?: boolean }).noted)).toBe(true);
     if (form.phone) {
       // Today's phone shell shows one window per page: the new one is the next page (the › button or a swipe), and the
-      // page on screen stays the one the command ran in (checked below by where the keys are).
+      // page on screen stays the one the command ran in (checked below by where the keys are). The owner's answer was
+      // "Next page is fine", so a phone shows no edge badge.
+      await expect(page.locator(".sh-arrival")).toHaveCount(0);
     } else {
       // Beside: to the right of the window it was run in.
       const [first, second] = await Promise.all([terminals.nth(0).boundingBox(), terminals.nth(1).boundingBox()]);
