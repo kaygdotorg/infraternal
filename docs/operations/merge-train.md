@@ -18,6 +18,8 @@ Everything is in two files:
 1. Push the branch. The `Gate` workflow runs `scripts/verify fast` on its
    head (docs/operations/ci.md).
 2. When that gate is green, mark the branch ready with its merge message.
+   If the branch changes `.forgejo/workflows/train.yml`, wait for the
+   orchestrator's review first (see "Trust boundary" below).
    The message must name the issue (`#N`), because the train reports there:
 
    ```sh
@@ -130,7 +132,21 @@ branch could change the workflow. The train's logic is always taken from
 not against a malicious writer. That would need a protected `dev` with the
 train as its only writer, which the owner declined. Anyone with access to
 the build host account can read the token while a run lasts. That account
-can already push.
+can already push. The gate itself runs without the token: the train strips
+`FORGEJO_TOKEN` and every `GIT_CONFIG_*` variable from the gate's
+environment, so the batched branches' code cannot read it.
+
+**A branch that changes `train.yml` is reviewed before it is marked ready.**
+Pushing `ready/<name>` runs `.forgejo/workflows/train.yml` from the tagged
+commit, not from `dev`, with the repository-write token in its environment.
+A branch that edits that file therefore runs its own version with that
+token the moment it is marked, before any gate or review looks at it. So a
+branch whose diff touches `.forgejo/workflows/train.yml` is reviewed by the
+orchestrator first, and only then marked ready. Check before marking:
+
+```sh
+git diff --name-only origin/dev...origin/<branch> -- .forgejo/workflows/train.yml
+```
 
 **Scripts, not AI.** Every step above is deterministic git and three API
 calls. Nothing in the train asks a model anything.
