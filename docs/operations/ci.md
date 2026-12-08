@@ -68,8 +68,12 @@ The privileged test row binds the host's `/usr` into its sandbox, so these
 must be real Debian files (`/usr/sbin/nft`, `/usr/sbin/iptables-nft`). Most
 are already installed; the line is safe to repeat.
 
+`git` is there for the workflow's checkout step; the runner's own PATH also
+carries a Nix copy, but the distro one keeps the host usable without it.
+
 ```sh
-apt-get install --yes nftables iptables uidmap fonts-liberation \
+apt-get update
+apt-get install --yes git nftables iptables uidmap fonts-liberation \
   libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 \
   libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
   libasound2t64 libpango-1.0-0 libcairo2 libx11-6 libxext6 libxcb1 libdbus-1-3
@@ -77,14 +81,26 @@ apt-get install --yes nftables iptables uidmap fonts-liberation \
 
 ### 2. Root-level state (system-manager)
 
-Clone the branch to a place `infraternal` can read too (step 3 reuses it), then
-switch. `path:` flake references avoid Git's "not owned by current user"
-check, since the clone is root's and `infraternal` reads it in step 3.
-`.#system-manager` is the lock-pinned system-manager from the same
-flake, so the tool and the configuration cannot drift.
+The repository is private and the host holds no credential for it, so the
+operator (the Maintainer, from a machine that can read the repository) sends
+the tree in. Only `nix/hosts` is needed. Once this work is merged, use `dev`
+in place of `infra-s1-ci-gate`.
 
 ```sh
-git clone --branch infra-s1-ci-gate https://git.kayg.org/kayg/infraternal.git /var/tmp/infraternal-ci
+# On the operator's machine, inside a clone of kayg/infraternal:
+git archive infra-s1-ci-gate nix/hosts \
+  | netbird ssh root@build-compute01.vpn.kayg.org \
+      'rm -rf /var/tmp/infraternal-ci && mkdir -p /var/tmp/infraternal-ci && tar -x -C /var/tmp/infraternal-ci'
+```
+
+Then on build-compute01, as root. `path:` flake references avoid Git's "not
+owned by current user" check and need no `.git` directory. `.#system-manager`
+is the lock-pinned system-manager from the same flake, so the tool and the
+configuration cannot drift. `PATH` is set explicitly because a root shell on
+Debian does not always carry the Nix profile.
+
+```sh
+export PATH=/nix/var/nix/profiles/default/bin:$PATH
 cd /var/tmp/infraternal-ci/nix/hosts
 nix run path:.#system-manager -- switch --flake path:.#build
 sysctl --system
@@ -102,7 +118,8 @@ is kept as `*.system-manager-backup`.
 
 ```sh
 cd /var/tmp/infraternal-ci/nix/hosts
-runuser -u infraternal -- env HOME=/home/infraternal \
+runuser -u infraternal -- env -i HOME=/home/infraternal USER=infraternal \
+  PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin \
   nix run path:.#home-manager -- switch --flake path:.#infraternal-build
 ls -la /home/infraternal/.config/forgejo-runner/base.yml
 rm -rf /var/tmp/infraternal-ci
@@ -144,17 +161,40 @@ set -o history
 ```sh
 systemctl restart forgejo-runner      # the unit is inert until connection.yml exists
 systemctl status forgejo-runner --no-pager
-journalctl -u forgejo-runner -n 30 --no-pager   # "declared successfully", labels [x86_64:host]
+journalctl -u forgejo-runner -n 30 --no-pager   # "declared successfully", labels [x86_64]
 systemd-cgls -u infraternal-ci.slice            # the runner sits in the slice
 ```
 
 In the web UI the runner (Settings > Actions > Runners) must show **Idle**
 with the label `x86_64`. Then push any branch; the `Gate` workflow starts.
 
+## Rollback
+
+Reverse order of the apply, as root on build-compute01 unless noted:
+
+1. `systemctl stop forgejo-runner` (waits up to 10 minutes for running jobs).
+2. In the web UI remove the runner (Settings > Actions > Runners), then
+   `rm /home/infraternal/.config/forgejo-runner/connection.yml`. This also
+   revokes its token.
+3. Home layer, as `infraternal` (same clean `env -i` as step 3): list with
+   `home-manager generations`, then run the `activate` script of the previous
+   generation it prints. To drop the profile entirely, `home-manager uninstall`.
+4. Root layer: `nix run path:.#system-manager -- deactivate` from the tree sent
+   in step 2 removes the units, the slice and the `/etc` files it placed. To go
+   back one generation instead: `nix-env --profile
+   /nix/var/nix/profiles/system-manager-profiles --rollback`, then
+   `nix run path:.#system-manager -- activate`.
+   system-manager does not delete the `infraternal` user or its home; remove
+   them by hand (`userdel -r infraternal`, then drop its two lines from
+   `/etc/subuid` and `/etc/subgid`) only when the account is truly retired.
+5. Distro packages from step 1 stay; they are harmless.
+
 ## Operating notes
 
 - Raise or lower parallel jobs: edit `capacity` in `nix/hosts/roles/build-host/home.nix`,
-  redo step 3, then `systemctl reload forgejo-runner`.
+  redo step 3, then `systemctl restart forgejo-runner`. The runner reads its
+  config once and handles only SIGINT and SIGTERM, so a reload would not
+  re-run the step that joins `base.yml` and `connection.yml`; a restart does.
 - Stop cleanly: `systemctl stop forgejo-runner` waits up to 10 minutes for a
   running job (`shutdown_timeout`), then cancels it.
 - A run that was cancelled leaves nothing behind: the workflow removes its
