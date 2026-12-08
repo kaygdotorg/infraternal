@@ -7056,3 +7056,11 @@ access (#341 B19).
        short highlight and the note. Only `windows focus` moves the keyboard.
      - **The iPhone shows splits**, so beside and below apply there too,
        with no phone special case.
+     - **Where the new window shows (owner, 2026-12-08, follow-up on
+       #797).** Phone: "Next page is fine". The phone keeps one window per
+       page; the new window is the next page and the page on screen stays.
+       Desktop: "Don't scroll, show a nudge". When the new window lands
+       outside the visible part of the row, the row stays where it is and a
+       small badge on that edge points at the window. A click on the badge
+       brings the window into view and does not move the keys. Motion is
+       ease-out, at most 300 ms (TASTE).
