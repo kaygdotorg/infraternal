@@ -28,6 +28,10 @@ const TOUCH_GAP_MS = 5_000;
 const HIGHLIGHT_MS = 1_600;
 /** A window counts as on screen while at least this share of its width is inside the row. */
 const SEEN_SHARE = 0.5;
+/** Report points for the arrival observer: every tenth of the window's area. */
+const THRESHOLDS = Array.from({ length: 11 }, (_, index) => index / 10);
+/** How long the row takes to place a new column, at most: the product's motion budget (TASTE). */
+const SETTLE_MS = 300;
 /** Most windows listed in one answer; the server caps an answer at 7 KiB. */
 const MAX_LISTED = 40;
 
@@ -120,69 +124,107 @@ export function startWindowRequests(host: WindowRequestHost): () => void {
   let stopped = false;
   let lastTouch = 0;
   const timers = new Set<number>();
-  /** The one edge badge on screen, if any, and how to take it down. */
-  let nudge: { id: string; remove(now?: boolean): void } | undefined;
+  /** One arrival being watched: the window it is for, and how to end the watch and take down its badge. */
+  interface Watch { readonly id: string; end(now?: boolean): void }
+  /** Every arrival still being watched, with a badge or not yet decided, so stopping the module ends them all. */
+  const watches = new Set<Watch>();
+  /** The watch whose badge is on screen. There is at most one badge at a time. */
+  let shown: Watch | undefined;
 
   /**
    * Points at a window that arrived outside the visible part of the row (D491, desktop). The row stays where it is;
    * the badge sits on the edge the window is behind and goes when the window is seen, closed, or replaced by a newer
-   * arrival. Pressing it scrolls the window into view; it never takes the keys, so the press does not focus it.
+   * badge. Pressing it scrolls the window into view; it never takes the keys, so the press does not focus it.
    *
    * Whether the window shows is read by an observer on the row, not measured once: the row resizes its columns after
-   * the insert, so a window can look out of sight in the first frame and fit a moment later.
+   * the insert, so a window can look out of sight in the first frame and fit a moment later. Only the horizontal place
+   * counts (offscreenSide); thresholds every tenth of the area make a stacked window that is cut off at the bottom
+   * still report while it moves sideways.
+   *
+   * A new arrival takes over the badge only once its own window turns out to be out of sight, and then at once, so two
+   * badges never overlap; an arrival that lands in sight leaves an earlier, still unseen badge where it is.
    */
   const point = (id: string, label: string): void => {
-    nudge?.remove();
-    nudge = undefined;
+    for (const watch of watches) if (watch.id === id) watch.end(true);
     const tile = host.tile(id);
     const strip = tile?.closest<HTMLElement>(".sh-window-strip");
     const main = strip?.parentElement;
     if (!tile || !strip || !main || tile.closest(".sh-root[data-phone]") || typeof IntersectionObserver !== "function") return;
     let badge: HTMLButtonElement | undefined;
+    /** What had the keyboard before the badge was reached by Tab; it gets the keys back when the badge goes. */
+    let before: HTMLElement | null = null;
+    const name = document.createElement("span");
+    name.textContent = label;
     const watching = new AbortController();
-    /** Puts the badge on `side`, or moves it there if the window went behind the other edge. */
+    const watch: Watch = {
+      id,
+      /** Ends the watch: the badge fades out, or goes at once when it is replaced or the module stops. */
+      end(now = false) {
+        watching.abort();
+        watches.delete(watch);
+        if (shown === watch) shown = undefined;
+        const leaving = badge;
+        badge = undefined;
+        if (!leaving) return;
+        // A badge reached with the keyboard hands the keys back where they were, without moving the row.
+        if (document.activeElement === leaving && before?.isConnected) before.focus({ preventScroll: true });
+        leaving.tabIndex = -1;
+        leaving.disabled = true;
+        if (now) { leaving.remove(); return; }
+        leaving.dataset.leaving = "";
+        // The badge fades out on the product ease-out; it is gone well inside the motion budget.
+        const timer = window.setTimeout(() => { timers.delete(timer); leaving.remove(); }, 200);
+        timers.add(timer);
+      },
+    };
+    /** Draws the badge for `side`: the chevron points out of the row and the name sits on the inner side of it. */
+    const paint = (button: HTMLButtonElement, side: "left" | "right"): void => {
+      button.dataset.side = side;
+      button.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${side === "right" ? ICONS.next : ICONS.previous}</svg>`;
+      if (side === "right") button.prepend(name); else button.append(name);
+    };
+    /** Puts the badge on `side`, taking over from an earlier badge, or moves it if the window went behind the other edge. */
     const show = (side: "left" | "right"): void => {
-      if (badge) { if (badge.dataset.side !== side) badge.dataset.side = side; return; }
+      if (badge) { if (badge.dataset.side !== side) paint(badge, side); return; }
+      if (shown && shown !== watch) shown.end(true);
+      shown = watch;
       badge = document.createElement("button");
       badge.type = "button";
       badge.className = "ui-pill sh-arrival";
-      badge.dataset.side = side;
       badge.setAttribute("aria-label", `Show ${label}`);
-      const name = document.createElement("span");
-      name.textContent = label;
-      badge.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${side === "right" ? ICONS.next : ICONS.previous}</svg>`;
-      if (side === "right") badge.prepend(name); else badge.append(name);
+      paint(badge, side);
       // A press would focus the badge and take the keys from the window that has them; only the click acts.
       badge.addEventListener("mousedown", (event) => { event.preventDefault(); }, { signal: watching.signal });
-      badge.addEventListener("click", () => { remove(); host.reveal(id); }, { signal: watching.signal });
+      badge.addEventListener("focus", (event) => { before = event.relatedTarget as HTMLElement | null; }, { signal: watching.signal });
+      badge.addEventListener("click", () => { watch.end(); host.reveal(id); }, { signal: watching.signal });
       main.append(badge);
     };
-    /** Ends the nudge: the badge fades out, or goes at once when the module stops. */
-    const remove = (now = false): void => {
-      watching.abort();
-      if (nudge?.id === id) nudge = undefined;
-      const leaving = badge;
-      if (!leaving) return;
-      if (now) { leaving.remove(); return; }
-      leaving.dataset.leaving = "";
-      // The badge fades out on the product ease-out; it is gone well inside the motion budget.
-      const timer = window.setTimeout(() => { timers.delete(timer); leaving.remove(); }, 200);
-      timers.add(timer);
-    };
+    // The row places and glides the new column over a few frames after the insert, so an early "in sight" report can be
+    // a box still on its way. Until the row has settled, such a report does not end the watch; a badge already up does.
+    let settled = false;
+    let inSight = false;
+    const settle = window.setTimeout(() => {
+      timers.delete(settle);
+      settled = true;
+      if (inSight) watch.end();
+    }, SETTLE_MS);
+    timers.add(settle);
+    watching.signal.addEventListener("abort", () => { window.clearTimeout(settle); timers.delete(settle); });
     const seen = new IntersectionObserver((entries) => {
       const entry = entries.at(-1);
       if (!entry?.rootBounds) return;
       const side = offscreenSide(entry.boundingClientRect, entry.rootBounds);
+      inSight = !side;
       // Once the window has been seen, the nudge is done; a later scroll that hides it again is the person's own.
       if (side) show(side);
-      else remove();
-    }, { root: strip, threshold: [0, SEEN_SHARE, 1] });
+      else if (badge || settled) watch.end();
+    }, { root: strip, threshold: THRESHOLDS });
     seen.observe(tile);
     watching.signal.addEventListener("abort", () => { seen.disconnect(); });
     // A closed window never reports again; the layout says when it went.
-    const unsubscribe = layout.subscribe(() => { requestAnimationFrame(() => { if (!tile.isConnected) remove(); }); });
+    const unsubscribe = layout.subscribe(() => { requestAnimationFrame(() => { if (!tile.isConnected) watch.end(); }); });
     watching.signal.addEventListener("abort", unsubscribe);
-    nudge = { id, remove };
+    watches.add(watch);
   };
 
   /** Tell the server this device is the one the person uses now. */
@@ -196,6 +238,7 @@ export function startWindowRequests(host: WindowRequestHost): () => void {
   /** A short highlight on a window that arrived, its note, and a badge if it landed out of sight. Never moves the keys. */
   const arrived = (id: string, label: string, note: string | null | undefined): void => {
     requestAnimationFrame(() => {
+      if (stopped) return;
       point(id, label);
       const tile = host.tile(id);
       if (tile) {
@@ -298,7 +341,7 @@ export function startWindowRequests(host: WindowRequestHost): () => void {
     host.stage.removeEventListener("pointerdown", touch, options);
     host.stage.removeEventListener("keydown", touch, options);
     document.removeEventListener("visibilitychange", visible);
-    nudge?.remove(true);
+    for (const watch of [...watches]) watch.end(true);
     for (const timer of timers) window.clearTimeout(timer);
   };
 }
