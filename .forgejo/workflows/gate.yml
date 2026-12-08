@@ -50,12 +50,14 @@ jobs:
         # x86_64 binaries that ship, so they stay on x86_64. scripts (Python, Bun, Nix,
         # WebAssembly, TypeScript) is the same on any architecture. A label must be
         # carried by a runner that is online, or the job waits in the queue: Forgejo
-        # has no fallback between labels.
+        # has no fallback between labels. `gate-any` is on every runner of this repo
+        # (build-compute01, build-compute02 and the aarch64 build-std), so the scripts
+        # lane takes whichever slot frees first and never waits on one host.
         include:
           - {lane: tests, runner: x86_64}
           - {lane: host, runner: x86_64}
           - {lane: cross, runner: x86_64}
-          - {lane: scripts, runner: x86_64}
+          - {lane: scripts, runner: gate-any}
     runs-on: ${{ matrix.runner }}
     # The rows have their own timeouts; this is the backstop for a hung run, and
     # sits below the runner's own 3 h job limit. A cold lane takes under an hour.

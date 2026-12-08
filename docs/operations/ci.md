@@ -43,7 +43,9 @@ How it fits together:
   runner it takes an equal slice; split the memory then so the two caps plus
   the operating system fit in RAM.
 - One push starts four jobs, one per gate lane (`tests`, `host`, `cross`,
-  `scripts`), so it can take all four slots of the two hosts. Each job holds a
+  `scripts`). tests, host and cross run on `x86_64` runners; scripts runs on
+  `gate-any`, a label every runner carries (build-std too), so it takes any
+  free slot. Each job holds a
   warm slot of its lane with `flock`: a lasting checkout and target directory
   in `~/.cache/ci/warm/<lane>/<slot>/{src,target}`, kept between runs so only
   what changed rebuilds (#798). A slot's target that passes 90 GiB, or a disk
