@@ -83,7 +83,7 @@
 .sh-tree .bm-sec.sh-current > .bm-head .bm-line-mark { color: var(--fg); }
 .sh-tree .bm-leaf[aria-current] { background: color-mix(in oklab, var(--fg) 8%, transparent); }
 .sh-tree .bm-leaf[aria-current] .bm-line-mark { color: var(--accent); }
-.sh-tree :is(.bm-head, .bm-leaf):focus-visible { background: var(--hover); }
+.sh-tree :is(.bm-head, .bm-subhead[data-id], .bm-leaf):focus-visible { background: var(--hover); }
 .sh-tree .bm-label, .sh-tree .bm-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The person and search, on the same left edge. */
 .sh-sidebar > .ui-sidebar-foot { padding-inline: var(--sh-space-8); padding-bottom: env(safe-area-inset-bottom); box-shadow: none; }

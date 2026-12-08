@@ -768,6 +768,8 @@ li.bm-row, li.bm-subhead[data-id] { position: relative; }
 }
 li.bm-row:has(.ui-inline-rename, .ui-row-ask) .cl-ha, li.bm-row[data-asking] .cl-ha, li.bm-subhead:has(.ui-inline-rename, .ui-row-ask) .cl-ha, li.bm-subhead[data-asking] .cl-ha { display: none; }
 li.bm-subhead[data-id] { cursor: default; border-radius: var(--r-xs); }
+/* A host caption with sessions folds them on a press (D492), so it shows the pointer that a press does something. */
+li.bm-subhead[data-foldable] { cursor: pointer; }
 li.bm-subhead[data-id]:focus { outline: none; }
 :root[data-focus-ring="on"] li.bm-subhead[data-id]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* ---- the privileged-access consent (#215; windows/access-level.on-demand.ts) ---- */
