@@ -1518,6 +1518,18 @@
 .ui-setting[data-layout="inline"][data-stacked] { grid-template-columns: minmax(0, 1fr); row-gap: 0.25rem; padding-block: 0.375rem; }
 .ui-setting[data-layout="inline"][data-stacked] .ui-setting-control { grid-column: 1; grid-row: 2; justify-self: start; width: max-content; }
 .ui-setting[data-layout="inline"][data-stacked] .ui-setting-refusal { grid-row: 3; }
+/* Help inside the row (setting-row.ts, help: "inside"; every switch row): title and help on the left, the control on the right,
+   centred on both. From J1752c's shared row (6b0a8cf71). Narrow (data-stacked), the control stays on the title's line and the help
+   runs the whole width under both: never a control under its help (owner, 2026-12-08). */
+.ui-setting[data-layout="inline"][data-help="inside"] { padding-block: 0.5rem; row-gap: 0.125rem; }
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-title { min-height: 0; white-space: normal; }
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-explain { grid-column: 1; grid-row: 2; }
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-explain:empty { display: none; }
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-control { grid-row: 1 / span 2; align-self: center; }
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-refusal { grid-row: 3; }
+.ui-setting[data-layout="inline"][data-help="inside"][data-stacked] { grid-template-columns: minmax(0, 1fr) auto; padding-block: 0.5rem; row-gap: 0.125rem; }
+.ui-setting[data-layout="inline"][data-help="inside"][data-stacked] .ui-setting-control { grid-column: 2; grid-row: 1; justify-self: end; width: auto; }
+.ui-setting[data-layout="inline"][data-help="inside"][data-stacked] .ui-setting-explain { grid-column: 1 / -1; }
 .ui-setting-names { display: contents; }
 .ui-setting-title { grid-row: 1; display: flex; align-items: center; min-width: 0; min-height: var(--ui-control-h, 1.875rem); color: var(--fg); font: var(--ui-type-label); font-weight: var(--fw-label, 500); letter-spacing: var(--ui-tracking); line-height: normal; }
 .ui-setting-explain { grid-row: 2; color: var(--ui-text-secondary); font-size: var(--text-secondary); font-weight: var(--fw-secondary, 400); line-height: 1.4; letter-spacing: var(--ui-tracking); text-wrap: pretty; font-variant-ligatures: none; }
