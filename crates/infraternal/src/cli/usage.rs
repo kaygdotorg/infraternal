@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 use super::output::{CommandResult, CommandState};
 
 /// The deepest command path the typed words reach, e.g. `["server", "restart"]`.
-/// Options and their values are skipped; a word that is not a subcommand is skipped too.
+/// Options are skipped. The walk stops at the first word that is not a subcommand: matching
+/// later words would name the wrong command, e.g. `server mesh status` on a build without
+/// `server` would be reported as `mesh status` (#802).
 fn command_path(root: &Command, args: &[String]) -> Vec<String> {
     let mut path = Vec::new();
     let mut current = root;
@@ -22,12 +24,55 @@ fn command_path(root: &Command, args: &[String]) -> Vec<String> {
         if word.starts_with('-') {
             continue;
         }
-        if let Some(next) = current.find_subcommand(word) {
-            path.push(word.clone());
-            current = next;
-        }
+        let Some(next) = current.find_subcommand(word) else {
+            break;
+        };
+        path.push(word.clone());
+        current = next;
     }
     path
+}
+
+/// True when the typed words ask for the `server` command group and this build has none.
+///
+/// The server runs only on Linux (D20), so macOS builds leave the group out. A person who
+/// types `infraternal server init` on a Mac should learn why and what to do instead, not
+/// read a generic "unknown command" (#802, D311). Only the literal word `server` is
+/// compared; nothing typed is echoed.
+fn asks_for_missing_server(root: &Command, args: &[String], kind: ErrorKind) -> bool {
+    kind == ErrorKind::InvalidSubcommand
+        && root.find_subcommand("server").is_none()
+        && args
+            .iter()
+            .find(|word| !word.starts_with('-'))
+            .map(String::as_str)
+            == Some("server")
+}
+
+/// The refusal for `server …` typed on a Mac, whose builds have no server (see
+/// [`asks_for_missing_server`]); `None` for every other parse failure and on Linux.
+///
+/// The caller exits as not allowed rather than as a usage error: the words are right, this
+/// machine is the wrong place for them (D303).
+#[must_use]
+pub fn server_elsewhere(
+    root: &Command,
+    args: &[String],
+    error: &clap::Error,
+) -> Option<CommandResult<Value>> {
+    (cfg!(target_os = "macos") && asks_for_missing_server(root, args, error.kind()))
+        .then(server_elsewhere_result)
+}
+
+/// The refusal sentence and next step behind [`server_elsewhere`].
+fn server_elsewhere_result() -> CommandResult<Value> {
+    CommandResult::new(
+        "server",
+        CommandState::Refused,
+        "The infraternal server runs only on Linux. This machine can join a server with infraternal up <server>.",
+        json!({}),
+    )
+    .with_next_step("infraternal up <server>")
 }
 
 /// An option or placeholder name such as `--server` or `<HOST>`, with any value placeholder removed.
@@ -154,7 +199,7 @@ mod tests {
 
     use clap::{Arg, ArgAction, Command};
 
-    use super::result;
+    use super::{asks_for_missing_server, result};
 
     fn tree() -> Command {
         Command::new("infraternal").subcommand(
@@ -197,5 +242,27 @@ mod tests {
         let (args, error) = fail(&["https://user:pw@example.test/x"]);
         let json = serde_json::to_string(&result(&tree(), &args, &error)).expect("serialize");
         assert!(!json.contains("pw@"), "{json}");
+    }
+
+    #[test]
+    fn an_unknown_word_stops_the_command_path() {
+        // `bogus remove-host` must not be reported as a mistake inside `remove-host`.
+        let (args, error) = fail(&["bogus", "remove-host"]);
+        let result = result(&tree(), &args, &error);
+        assert_eq!(result.command, "infraternal");
+    }
+
+    #[test]
+    fn server_words_are_recognised_only_without_a_server_group() {
+        let (args, error) = fail(&["server", "init"]);
+        assert!(asks_for_missing_server(&tree(), &args, error.kind()));
+        let (args, error) = fail(&["bogus", "server"]);
+        assert!(!asks_for_missing_server(&tree(), &args, error.kind()));
+        let with_server = tree().subcommand(Command::new("server"));
+        assert!(!asks_for_missing_server(
+            &with_server,
+            &["server".to_owned()],
+            error.kind()
+        ));
     }
 }

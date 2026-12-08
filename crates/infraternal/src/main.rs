@@ -978,7 +978,10 @@ fn parse_failure(registry: &ActionRegistry, error: &clap::Error, json: bool) -> 
             }
             error.exit()
         }
-        _ => emit(cli::usage::result(&tree, &args, error), json, Exit::Usage),
+        _ => match cli::usage::server_elsewhere(&tree, &args, error) {
+            Some(refusal) => emit(refusal, json, Exit::NotAllowed),
+            None => emit(cli::usage::result(&tree, &args, error), json, Exit::Usage),
+        },
     }
 }
 
