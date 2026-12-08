@@ -172,15 +172,11 @@ fn identity_key_is_private_stable_and_refused_when_readable() {
 /// A browser that pinned this node's identity completes the post-quantum exchange, builds the
 /// tunnel with the derived key, and is greeted with `Hello` then `Welcome` on the control
 /// stream; an action other than the one session open is refused.
-#[tokio::test]
-async fn pinned_browser_completes_exchange_and_is_welcomed() {
-    let scratch = Scratch::new();
-    let mut peers = peers(&scratch);
-    let host = Uuid::from_bytes([9; 16]);
-    let browser = Browser::new(host);
-    let (link, node_wg) = open_link(&mut peers, &browser);
-    let verifier = pinned(&peers, host);
-    let psk = exchange(&mut peers, &browser, link, node_wg, &verifier)
+/// Run the exchange, the `WireGuard` handshake and Hello/Welcome for `browser`; return its link and tunnel.
+async fn welcomed(peers: &mut Peers, browser: &Browser) -> (u32, BrowserPeer) {
+    let (link, node_wg) = open_link(peers, browser);
+    let verifier = pinned(peers, browser.host);
+    let psk = exchange(peers, browser, link, node_wg, &verifier)
         .await
         .expect("the pinned node's proof verifies");
 
@@ -200,7 +196,7 @@ async fn pinned_browser_completes_exchange_and_is_welcomed() {
     }
 
     send_frame(
-        &mut peers,
+        peers,
         &mut tunnel,
         link,
         0,
@@ -210,7 +206,7 @@ async fn pinned_browser_completes_exchange_and_is_welcomed() {
             client_info: "test",
         },
     );
-    let greeting = frames(&mut peers, &mut tunnel, 2).await;
+    let greeting = frames(peers, &mut tunnel, 2).await;
     assert!(matches!(
         infraternal_protocol::decode_frame(&greeting[0].1).unwrap().frame,
         Frame::Hello { version: 1, .. }
@@ -219,6 +215,16 @@ async fn pinned_browser_completes_exchange_and_is_welcomed() {
         infraternal_protocol::decode_frame(&greeting[1].1).unwrap().frame,
         Frame::Welcome { .. }
     ));
+    (link, tunnel)
+}
+
+#[tokio::test]
+async fn pinned_browser_completes_exchange_and_is_welcomed() {
+    let scratch = Scratch::new();
+    let mut peers = peers(&scratch);
+    let host = Uuid::from_bytes([9; 16]);
+    let browser = Browser::new(host);
+    let (link, mut tunnel) = welcomed(&mut peers, &browser).await;
 
     for (call_id, action, input) in [
         (1, "canvas.layout.apply", br"{}".as_slice()),
@@ -244,6 +250,52 @@ async fn pinned_browser_completes_exchange_and_is_welcomed() {
         assert_eq!(got, call_id);
         assert!(!ok, "{action} must be refused on this path");
     }
+}
+
+/// A granted shell this node cannot open (here: no infraternal executable to start it) ends the
+/// link without an answer, so the browser falls back to the server path instead of showing a
+/// refusal (D422).
+#[tokio::test]
+async fn a_shell_the_node_cannot_open_ends_the_link_unanswered() {
+    let scratch = Scratch::new();
+    let mut peers = peers(&scratch);
+    let host = Uuid::from_bytes([9; 16]);
+    let browser = Browser::new(host);
+    let (link, mut tunnel) = welcomed(&mut peers, &browser).await;
+    let input = serde_json::to_vec(&serde_json::json!({ "host_id": host })).unwrap();
+    send_frame(
+        &mut peers,
+        &mut tunnel,
+        link,
+        0,
+        &Frame::Call {
+            call_id: 7,
+            action_id: "ssh.session.open",
+            input_json: &input,
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                outbound = peers.next_outbound() => {
+                    let (_, datagram) = outbound.unwrap();
+                    for event in tunnel.receive_datagram_events(&datagram).unwrap() {
+                        assert!(
+                            !matches!(event, PeerEvent::Message(_)),
+                            "a refused open must not be answered"
+                        );
+                    }
+                }
+                () = tokio::task::yield_now() => {
+                    if peers.links.get(&link).is_none_or(mpsc::Sender::is_closed) {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("the link ends");
 }
 
 /// A browser that pinned another key refuses the node's reply: the coordinator cannot swap

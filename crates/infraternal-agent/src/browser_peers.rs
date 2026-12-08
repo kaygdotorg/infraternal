@@ -645,7 +645,9 @@ impl Tunnel {
                 action_id,
                 input_json,
             } if self.welcomed => {
-                let (ok, json) = self.call(action_id, input_json).await;
+                // A shell this node cannot open ends the link without an answer, so the
+                // browser falls back to the server path and opens it there (D422).
+                let (ok, json) = self.call(action_id, input_json).await?;
                 self.send_control(&Frame::Result {
                     call_id,
                     ok,
@@ -689,14 +691,20 @@ impl Tunnel {
 
     /// Answer one action call: only `ssh.session.open` for this host, once, with the grant's
     /// session. The reply never says why a call was refused beyond "unavailable".
-    async fn call(&mut self, action: &str, input: &[u8]) -> (bool, Vec<u8>) {
+    ///
+    /// # Errors
+    /// When this node cannot open the granted shell (for example the account it must run as does
+    /// not exist here, and a direct open never falls back to another account), the link ends
+    /// instead of answering: the browser's connection then falls back to the server path, which
+    /// opens the shell its own way (D422). An answer would show the person a refusal instead.
+    async fn call(&mut self, action: &str, input: &[u8]) -> io::Result<(bool, Vec<u8>)> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Open {
             host_id: Uuid,
         }
         let unavailable =
-            || (false, br#"{"error":"unavailable","reason":"unavailable"}"#.to_vec());
+            || Ok((false, br#"{"error":"unavailable","reason":"unavailable"}"#.to_vec()));
         if action != "ssh.session.open" {
             return unavailable();
         }
@@ -722,7 +730,9 @@ impl Tunnel {
                 .await
                 .is_err()
             {
-                return unavailable();
+                return Err(io::Error::other(
+                    "this node cannot open the granted shell; the browser uses the server path",
+                ));
             }
             self.opened = true;
         }
@@ -730,7 +740,7 @@ impl Tunnel {
         if let Some(account) = &self.grant.account {
             reply["account"] = serde_json::Value::String(account.clone());
         }
-        (true, serde_json::to_vec(&reply).unwrap_or_default())
+        Ok((true, serde_json::to_vec(&reply).unwrap_or_default()))
     }
 
     /// Route one frame of a terminal stream: `AttachTerm` starts the relay for the grant's
