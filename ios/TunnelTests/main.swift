@@ -342,6 +342,29 @@ func theAppRecognisesTunnelReasons() async {
     report.expect(TunnelEnd(nil) == nil, "no error was taken for a reason")
 }
 
+/// The Simulator's `NEVPNErrorDomain Code=5 "IPC failed"` reads as an unsigned
+/// build, and no VPN or network error shows its domain or number (#804).
+func vpnErrorsReadAsWords() async {
+    let ipc = NSError(domain: JoinFailure.vpnDomain, code: 5, userInfo: [NSLocalizedDescriptionKey: "IPC failed"])
+    let simulator = JoinFailure.words(for: ipc, simulator: true)
+    report.expect(simulator?.hasPrefix("This build can’t create a VPN setup (unsigned build)") == true,
+                  "the Simulator's code 5 did not say unsigned build: \(simulator ?? "nil")")
+    let phone = JoinFailure.words(for: ipc, simulator: false)
+    report.expect(phone?.contains("Allow") == true, "an iPhone's code 5 did not say to tap Allow: \(phone ?? "nil")")
+    for code in 0...7 {
+        for simulator in [false, true] {
+            let words = JoinFailure.vpn(code: code, simulator: simulator)
+            report.expect(!words.contains("NEVPN") && !words.contains("Code") && !words.contains("IPC"),
+                          "code \(code) showed system terms: \(words)")
+            report.expect(words.hasSuffix("."), "code \(code) is not a sentence: \(words)")
+        }
+    }
+    let offline = JoinFailure.words(for: URLError(.notConnectedToInternet), simulator: false)
+    report.expect(offline?.contains("offline") == true, "offline was not named: \(offline ?? "nil")")
+    report.expect(JoinFailure.words(for: CocoaError(.fileNoSuchFile), simulator: false) == nil,
+                  "an unrelated error was given VPN words")
+}
+
 /// A fresh install, and an unsigned build that has no Keychain group, open on
 /// the first-run screen; only a real read failure is an error (#804).
 func aFreshInstallHasNoSavedSignInError() async {
@@ -1638,6 +1661,7 @@ let tests: [(String, () async -> Void)] = [
     ("a local failure leaves the tunnel up", aLocalFailureLeavesTheTunnelUp),
     ("a stale enrolment cannot cancel the tunnel", aStaleEnrolmentCannotCancelTheTunnel),
     ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
+    ("VPN errors read as words", vpnErrorsReadAsWords),
     ("a fresh install has no saved sign-in error", aFreshInstallHasNoSavedSignInError),
     ("a stale reason is not shown", aStaleReasonIsNotShown),
     ("a stop waits for a session that retired itself", aStopWaitsForASessionThatRetiredItself),
