@@ -102,16 +102,16 @@ The app is where you use sessions. The `infraternal` command is for automation: 
 
 | Command | What it does |
 |---|---|
-| `infraternal sessions [<machine>]` | List sessions |
-| `infraternal sessions new <machine> --name <n> [-- cmd]` | Start a session |
-| `infraternal sessions send <machine>:<session> '<text>'` | Type into a session |
-| `infraternal sessions read <machine>:<session> --last N` | Read recent output |
+| `infraternal sessions [<host>]` | List sessions |
+| `infraternal sessions new <host> --name <n> [-- cmd]` | Start a session |
+| `infraternal sessions send <host>:<session> '<text>'` | Type into a session |
+| `infraternal sessions read <host>:<session> --last N` | Read recent output |
 | `infraternal sessions wait … --until-idle <d>` or `--match <re>` | Wait for a quiet moment or for text |
 | `infraternal sessions watch …` | Follow output, read-only |
 | `infraternal sessions rename …` and `close …` | Rename or end a session |
 | `infraternal sessions mcp` | Offer sessions to AI agents as an MCP server. These tools will move into [`infraternal mcp`](/docs/reference/remote-actions/)[^mcp] |
 
-Every command takes `--json`. To put a session on your screen, use `infraternal canvas open <machine>:<session>`.
+Every command takes `--json`. To put a session on your screen, use `infraternal canvas open <host>:<session>`.
 
 ### The tmux commands it understands
 

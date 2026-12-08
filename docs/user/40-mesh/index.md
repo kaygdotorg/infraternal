@@ -8,7 +8,7 @@ The mesh is a private network that joins your hosts.
 
 Every host joins the mesh, and the traffic between two hosts is encrypted with WireGuard. The keys involved renew by themselves while a host is online.
 
-Every host runs the same mesh engine, GotaTun, inside the infraternal agent. There is no engine to choose. Linux no longer offers kernel WireGuard: a host that used it moves to GotaTun when it updates, keeps its mesh key, and stays connected to its peers. The `INFRATERNAL_MESH_ENGINE` setting has no effect. See [Between hosts](/docs/reference/keys/#between-machines) for each key and how long it lasts.
+Every host runs the same mesh engine, GotaTun, inside the infraternal agent. There is no engine to choose. Linux no longer offers kernel WireGuard: a host that used it moves to GotaTun when it updates, keeps its mesh key, and stays connected to its peers. The `INFRATERNAL_MESH_ENGINE` setting has no effect. See [Between hosts](/docs/reference/keys/#between-hosts) for each key and how long it lasts.
 
 - [Mesh networking](/docs/mesh/networking/) explains the UDP port, direct connections through firewalls, and host input rules.
 - [Outside reachability check](/docs/mesh/outside-check/) explains how infraternal checks from another host that its own ports are reachable, and how to read a failure in the Inbox.

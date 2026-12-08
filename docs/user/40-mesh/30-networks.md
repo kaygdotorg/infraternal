@@ -26,7 +26,7 @@ sudo infraternal mesh routes advertise 192.168.10.0/24
 
 You can pass more than one network, or run the command again later to add more. The advertised list is saved across restarts.
 
-To check what this host advertises, serves and reaches through other machines:
+To check what this host advertises, serves and reaches through other hosts:
 
 ```sh
 infraternal mesh routes

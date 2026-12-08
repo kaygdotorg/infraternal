@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Role: user guide for mesh DNS (machine names, suffixes, privacy/answer codes, Linux split DNS and /etc/hosts fallback, macOS /etc/resolver). Published at /docs/mesh/names/. -->
+<!-- Role: user guide for mesh DNS (host names, suffixes, privacy/answer codes, Linux split DNS and /etc/hosts fallback, macOS /etc/resolver). Published at /docs/mesh/names/. -->
 # Mesh DNS
 
 Every host on the mesh gets a DNS name so you can reach it by name from any program without remembering IP addresses.

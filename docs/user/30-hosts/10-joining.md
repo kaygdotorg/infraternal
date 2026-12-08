@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Role: user guide for joining a Linux machine or Mac with `infraternal up` (passkey approval, installed files and services, Linux firewall unit). Published at /docs/hosts/joining/. -->
+<!-- Role: user guide for joining a Linux host or Mac with `infraternal up` (passkey approval, installed files and services, Linux firewall unit). Published at /docs/hosts/joining/. -->
 # Joining a host
 
 Run `infraternal up` on a Linux host or Mac to add it to your server with a single passkey approval in your browser.

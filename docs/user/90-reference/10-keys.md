@@ -157,7 +157,7 @@ Adding a host by SSH gives the host a join token. It works once, for the time [A
 
 Adding the same host again replaces the token. If the time runs out, add the host again.
 
-![Adding a Raspberry Pi: pick it from the list, continue, choose a user install, and watch the steps finish.](figure:add-machine+clip "Adding a machine. The join token it uses works once and runs out.")
+![Adding a Raspberry Pi: pick it from the list, continue, choose a user install, and watch the steps finish.](figure:add-host+clip "Adding a host. The join token it uses works once and runs out.")
 
 ### Add link lasts
 
