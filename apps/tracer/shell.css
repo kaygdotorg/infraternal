@@ -73,7 +73,10 @@
 /* The tree: no outer trunk or margin, so top-level icons start on the sidebar's one left edge; 16 px per level. */
 .sh-tree.bm { margin-left: 0; padding-left: 0; }
 .sh-tree .bm-sec::before, .sh-tree > .bm-marker { left: calc(var(--sh-sidebar-pad) * -1 + var(--sh-space-2)); }
-.sh-tree .bm-list { --bm-x: calc(var(--sh-tree-indent) - var(--sh-space-4)); --bm-radius: var(--sh-space-4); --bm-stub: var(--sh-space-4); padding-left: var(--sh-tree-indent); }
+.sh-tree .bm-list { --bm-x: calc(var(--sh-tree-indent) - var(--sh-space-4)); --bm-radius: var(--sh-space-4); --bm-stub: var(--sh-space-4); --bm-step: calc(var(--sh-space-4) + var(--sh-space-8) + var(--sh-icon) / 2); padding-left: var(--sh-tree-indent); }
+/* A session sits one level under its host (owner, 2026-12-08: "shouldn't shell be indented under hd01?"): its branch hangs from
+   the host's mark, and its own mark keeps a top-level row's distance from that branch. */
+.sh-tree .bm-leaf[data-depth="1"] { padding-inline-start: calc(var(--sh-space-8) + var(--bm-step)); }
 .sh-tree .bm-head { color: var(--fg-2); }
 .sh-tree .bm-sec.sh-current > .bm-head { color: var(--fg); }
 .sh-tree :is(.bm-head, .bm-subhead, .bm-leaf) { gap: var(--sh-mark-gap); padding-inline: var(--sh-space-8); font: 500 var(--text-body)/var(--sh-lh-row) var(--font-ui); }

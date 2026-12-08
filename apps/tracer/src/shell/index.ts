@@ -255,8 +255,9 @@ export function mountShell(options: ShellOptions): Shell {
       navigationRows.set(hash, row);
       if (row.group && row.group.id !== group) leaves.push({ id: `group:${row.group.id}`, label: row.group.label, heading: true, line: ICON.host });
       group = row.group?.id ?? "";
+      // A row of a group (a session of a host) is that group's child in the tree: one level under its caption, with its own branch.
       leaves.push({
-        id: hash, label: row.name ?? row.label,
+        id: hash, label: row.name ?? row.label, ...(row.group ? { depth: 1 as const } : {}),
         line: row.icon && !row.icon.startsWith("<svg") ? row.icon : sectionIcon(section),
         ...(row.state ? { state: row.state } : {}), ...(row.mark ? { mark: row.mark } : {}),
       });
@@ -284,7 +285,9 @@ export function mountShell(options: ShellOptions): Shell {
     for (const { id, label, icon } of sectionsForNavigation()) {
       destinations.set(id, { section: id });
       const leaves = leavesOf(id, supplied);
-      const listed = supplied.filter((row) => row.target.section === id && row.group).length;
+      // The head's count is the things listed under the groups (Console: the sessions, never the hosts), counted from the rows
+      // actually drawn, so it always matches what is under the head.
+      const listed = leaves.filter((leaf) => leaf.depth).length;
       sections.push({
         id, label, line: icon ?? sectionIcon(id), leaves, goes: true,
         open: current === id ? !folded.has(id) : expanded.has(id),
