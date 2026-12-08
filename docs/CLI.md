@@ -365,7 +365,12 @@ infraternal sessions new local --name build
 infraternal sessions new local --name check -- /bin/sh -c 'make check'
 infraternal sessions send local:build 'make check'
 infraternal sessions read local:build --last 20
+infraternal sessions wait local:build --until-idle 2s --match 'passed|failed'
+infraternal sessions watch local:build
+infraternal sessions rename local:build release
 infraternal sessions close local:build
+infraternal windows open local:build --beside --note 'tests running'
+infraternal tmux send-keys -t build 'make check' Enter
 ```
 
 The host's exact hostname also works. A target accepts its saved name or
@@ -407,6 +412,50 @@ installations using a non-default path.
 The daemon checks kernel peer credentials and live saved-shell ancestry before
 running an operation. An environment marker or a matching UID alone grants no
 session automation authority. Requests across host or account boundaries
-are refused. Remote device credentials and approvals, wait/watch/rename/MCP,
-the compatible command subset, and canvas commands are later slices. There is
-no CLI attach operation; interactive use belongs in the app.
+are refused. Remote device credentials and approvals, and MCP, are later
+slices. There is no CLI attach operation; interactive use belongs in the app.
+
+### wait, watch and rename (#797)
+
+`wait` needs `--until-idle <duration>` (no output for that long), `--match
+<regex>` (the regex appears in the visible text, with escape sequences
+removed, within the last 64 KiB), or both; the first to happen ends it.
+`--timeout` (default 5m, at most 24h) ends it with exit 1. Durations take
+`ms`, `s`, `m` or `h`; a bare number is seconds. Regexes are at most 512 bytes
+and compiled with size and nesting limits. `send` returns `from`, the output
+cursor before the typed text; `wait --from <cursor>` looks only at output after
+it. Data: `reason` (`idle`, `match` or `exited`), `matched`, `from`. A session
+that exits counts as idle for `--until-idle` and fails a `--match` wait.
+
+`watch` follows output read-only until the session ends or the command is
+interrupted. Human output prints the visible text as it arrives; `--json`
+prints one envelope per chunk with `text`, `from`, `gap` (output was dropped
+before the agent could send it) and `ended`. Waits, watches and windows requests together are
+limited to 32 per infraternal agent; more are refused with exit 5.
+
+`rename <target> <name>` saves a new unique name; data is the session row.
+
+### windows (D491, #797)
+
+`infraternal windows [open|focus|close] <host>:<session>` reaches the person's
+last-used device through the server: the infraternal agent checks the caller as
+above and sends the request up its link; the server finds the account that
+owns the calling session and hands the request to that account's device that
+was touched most recently. That device changes its own (end-to-end encrypted)
+layout and answers. With no device open, or none answering within 6 s, the
+request is queued in the server's memory (16 per account, a later request for
+the same session replaces the earlier one) and the command prints "Queued,
+will show when you next open infraternal." with `queued: true`. A server
+restart forgets queued requests. `open --beside`/`--below` with no value means
+beside or below the caller's own window; `--note` (≤280 characters) is shown
+with the window's short highlight; `--workspace` names an existing workspace.
+A new window never takes the keys; only `focus` does. A target session made by
+`sessions new` is recorded for the caller's account on first use; a session
+owned by another account is refused with exit 3.
+
+### tmux subset
+
+`infraternal tmux <command> …` accepts `new-session`, `send-keys`,
+`capture-pane`, `list-sessions`, `kill-session` and `split-window`, runs each
+as the verbs above on `local`, and prints what tmux would. Other commands, and
+every attach, exit 2 with "not supported".
