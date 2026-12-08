@@ -20,7 +20,8 @@
  * The relay proof is a hash preimage, the lease signature is ML-DSA-65 + Ed25519 (checked by the
  * relay), and the tunnel always mixes in the KEM-derived preshared key. The node identity key must
  * come from the passkey-signed roster (D449), never from the lease response; without it this
- * module refuses before any network request, and the caller falls back to the server path.
+ * module refuses before any network request, and the caller falls back to the server path. Until
+ * the roster reaches the tab, {@link fetchNodePin} reads it apart from the lease (#580 U6).
  */
 import initWasm, {
   BrowserPeer,
@@ -119,6 +120,53 @@ export interface BrowserLeaseResponse {
   relay_path: string;
   /** Unix timestamp in seconds when the lease expires. */
   expires_at: number;
+  /** The terminal session the lease lets the node serve (a new shell, or the one asked to attach). */
+  session_id?: string;
+}
+
+/** Response shape returned by `GET /v1/mesh/browser-pin`. */
+export interface BrowserPinResponse {
+  /** Base64-encoded 16-byte host identifier the identity key belongs to. */
+  host_id: string;
+  /** Base64-encoded raw composite ML-DSA-65 + Ed25519 public key of the node (1,984 bytes). */
+  identity: string;
+}
+
+/** A node identity pin ready for {@link MeshPeerOptions}. */
+export interface NodePin {
+  /** The 16-byte host identifier. */
+  nodeHostId: Uint8Array;
+  /** The raw composite identity key. */
+  nodeIdentity: Uint8Array;
+}
+
+/**
+ * Read the node identity pin for `hostId` from `GET /v1/mesh/browser-pin` on the same origin.
+ *
+ * Interim source (#580 U6): the server relays the key the node reported over its authenticated
+ * connection, until the passkey-signed roster (D449) reaches the tab. It is fetched apart from the
+ * lease, so a lease response can never name a node key, and callers keep the first pin they get
+ * for the life of the tab. Rejects on any refusal or a malformed key.
+ */
+export async function fetchNodePin(
+  hostId: string,
+  options: { serverOrigin?: string; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+): Promise<NodePin> {
+  const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const origin = options.serverOrigin ?? (typeof location !== "undefined" ? location.origin : "");
+  const path = `/v1/mesh/browser-pin?host_id=${encodeURIComponent(hostId)}`;
+  const response = await fetchFn(origin ? new URL(path, origin).toString() : path, {
+    credentials: options.serverOrigin ? "include" : "same-origin",
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  if (!response.ok) throw new Error(`Browser mesh pin refused (${response.status})`);
+  const body = (await response.json()) as BrowserPinResponse;
+  const nodeHostId = fromBase64(body.host_id);
+  const nodeIdentity = fromBase64(body.identity);
+  if (nodeHostId.length !== NODE_HOST_ID_BYTES || nodeIdentity.length !== NODE_IDENTITY_BYTES) {
+    throw new Error("Browser mesh pin is malformed");
+  }
+  return { nodeHostId, nodeIdentity };
 }
 
 /** Non-secret performance and memory telemetry for an active browser mesh peer tunnel. */
@@ -165,6 +213,11 @@ export interface MeshPeerOptions {
   timeoutMs?: number;
   /** Host the terminal runs on; sent in the lease request (the server refuses a request without one). */
   targetHostId?: string;
+  /**
+   * An existing terminal session on that host to attach (a tab waking or reconnecting). Without
+   * it the lease grants one new shell.
+   */
+  sessionId?: string;
   /**
    * The target node's raw composite identity key (1,984 bytes), pinned from the D449 roster. The
    * node must prove this key over the post-quantum exchange. Without it the attempt refuses at once.
@@ -785,6 +838,7 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
         wg_public_key: toBase64(wgPubRaw),
         proof_commitment: toBase64(commitment),
         target_host_id: options.targetHostId,
+        ...(options.sessionId ? { session_id: options.sessionId } : {}),
       }),
       signal,
     });

@@ -9,6 +9,7 @@ import {
   MAX_MESSAGE_BYTES,
   MAX_RELAY_CONTROL_BYTES,
   MAX_RELAY_DATAGRAM_BYTES,
+  fetchNodePin,
   MeshPeerSocket,
   openMeshPeerSocket,
   parseRelayFrames,
@@ -79,6 +80,31 @@ describe("browser-peer hardening (#580)", () => {
     expect(Array.from(toUint8Array(src.buffer) ?? [])).toEqual([10, 20, 30, 40]);
     expect(Array.from(toUint8Array(src.subarray(1, 3)) ?? [])).toEqual([20, 30]);
     expect(toUint8Array("text-not-binary")).toBeUndefined();
+  });
+
+  test("fetchNodePin asks for one host and refuses a refusal or a malformed key", async () => {
+    const b64 = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes));
+    const host = "0b6f3a4e-2a43-4f61-9a3b-0c1d2e3f4a5b";
+    let asked = "";
+    const answer = (status: number, body: unknown): typeof fetch =>
+      ((url: string | URL | Request) => {
+        asked = String(url);
+        return Promise.resolve(new Response(JSON.stringify(body), { status }));
+      }) as typeof fetch;
+    const good = { host_id: b64(nodeHostId), identity: b64(nodeIdentity) };
+    const pin = await fetchNodePin(host, { serverOrigin: "https://test.example", fetchImpl: answer(200, good) });
+    expect(asked).toBe(`https://test.example/v1/mesh/browser-pin?host_id=${host}`);
+    expect(pin.nodeHostId.length).toBe(16);
+    expect(pin.nodeIdentity.length).toBe(1984);
+    await expect(
+      fetchNodePin(host, { serverOrigin: "https://test.example", fetchImpl: answer(403, {}) }),
+    ).rejects.toThrow(/refused \(403\)/);
+    await expect(
+      fetchNodePin(host, {
+        serverOrigin: "https://test.example",
+        fetchImpl: answer(200, { ...good, identity: b64(new Uint8Array(32)) }),
+      }),
+    ).rejects.toThrow(/malformed/);
   });
 
   test("openMeshPeerSocket refuses before any request without the node's roster identity pin", async () => {

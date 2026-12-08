@@ -329,12 +329,14 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       // Load the terminal module concurrently so a slow or failing mesh join never stalls module load.
       const terminalModulePromise = import("../../terminal");
       // Opt-in browser mesh peer path (Settings → Developer, off by default, D163, #580):
-      // attempts one WireGuard-encrypted terminal over the relay while visible and falls back to /v1/ws on any failure.
+      // a new terminal on an enrolled host (never the server's own) tries one WireGuard-encrypted
+      // tunnel to that node over the relay while visible, and falls back to /v1/ws on any failure.
+      const meshHost = this.model.hostId;
       if (
         isBrowserMeshPeerEnabled() &&
         !document.hidden &&
         !meshTerminalActive &&
-        !this.model.hostId &&
+        meshHost &&
         !this.model.sessionId &&
         !this.disposed
       ) {
@@ -345,6 +347,8 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
           const { connectBrowserMeshMux } = await import("../../browser-peer.on-demand");
           const mesh = await connectBrowserMeshMux({
             windowId: this.model.id,
+            hostId: meshHost,
+            sessionId: () => this.model.sessionId,
             signal: joinAbort.signal,
           });
           if (this.meshJoinAbort === joinAbort) this.meshJoinAbort = undefined;
