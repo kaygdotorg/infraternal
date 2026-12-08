@@ -89,3 +89,36 @@ test("a typed root login requires explicit consent before any installation", () 
   expect(pages).toEqual(["root"]);
   expect(batches).toEqual([]);
 });
+
+/** A wizard stub that records whether a stopped host was retried or sent to the sign-in page, and with which words. */
+function retryWizard(method: string | undefined) {
+  const observed: { pages: string[]; retried: number } = { pages: [], retried: 0 };
+  const job = { target: "one", entry: { label: "box" }, view: { state: "failed", authentication: method ? { method } : undefined } };
+  const wizard = Object.assign(Object.create(Wizard.prototype) as { chooseLede?: string; fixing?: unknown; retryOrSignInAgain(job: unknown, before?: string): void }, {
+    go(page: string) { observed.pages.push(page); },
+    retryJob() { observed.retried++; },
+  });
+  return { wizard, job, observed };
+}
+
+test("a retry after a one-off key asks for the key again and says why (#807)", () => {
+  const { wizard, job, observed } = retryWizard("user-key");
+  wizard.retryOrSignInAgain(job);
+  expect(observed).toEqual({ pages: ["choose"], retried: 0 });
+  expect(wizard.fixing).toBe(job);
+  expect(wizard.chooseLede).toBe("Your key was used once and isn't kept, so sign in to box again.");
+});
+
+test("a retry after a one-off password says password, after the unlock line (#807)", () => {
+  const { wizard, job } = retryWizard("password");
+  wizard.retryOrSignInAgain(job, "Host connections are unlocked. ");
+  expect(wizard.chooseLede).toBe("Host connections are unlocked. Your password was used once and isn't kept, so sign in to box again.");
+});
+
+test("a host the server signs in to by itself is simply retried (#807)", () => {
+  for (const method of ["server-key", "network", undefined]) {
+    const { wizard, job, observed } = retryWizard(method);
+    wizard.retryOrSignInAgain(job);
+    expect(observed).toEqual({ pages: [], retried: 1 });
+  }
+});
