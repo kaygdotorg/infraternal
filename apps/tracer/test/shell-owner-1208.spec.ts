@@ -59,6 +59,8 @@ for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900
   test(`the accent card has equal space above its first row and below its last, on the ${label}`, async ({ browser }) => {
     const page = await pageFor(browser, label);
     await open(page, width, height, "#/settings/themes");
+    // The accent card mounts after the page's first paint: wait for it before reading its box.
+    await expect(page.locator(".ui-accent").first()).toBeAttached({ timeout: 30_000 });
     const gaps = await page.evaluate(() => {
       const fieldset = document.querySelector<HTMLElement>(".ui-accent")!;
       const card = fieldset.parentElement!.getBoundingClientRect();
