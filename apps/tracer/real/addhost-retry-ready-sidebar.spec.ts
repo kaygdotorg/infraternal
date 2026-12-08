@@ -173,8 +173,12 @@ test(`a key used once, Start fresh, Ready and the sidebar after a server restart
     // Bug 3: once the card hands the host over, the sidebar lists it (its first session) without any Unlock, and no
     // toast offers an unlock that already happened. The row is named by the server's record of the host.
     if (phone) {
+      // The card closes itself 0.7 s after Ready; Done closes it if it is still up. On a phone the sidebar opens from
+      // the context bar's "Show hosts" button (the header toggle it drives is not tappable at this size).
+      const done = wizard.locator(".ah-foot [data-ah='finish']");
+      if (await done.isVisible().catch(() => false)) await done.click({ timeout: 5_000 }).catch(() => undefined);
       await expect(wizard).toBeHidden({ timeout: 15_000 });
-      await page.locator("#sidebar-toggle").click();
+      await page.locator("[data-context-action='hosts']").click({ timeout: 15_000 });
     }
     // The host's first session sits under Console, which counts it; opening Console lists the session by the host.
     const sidebar = page.locator(".sh-sidebar");
