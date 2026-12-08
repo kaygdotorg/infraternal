@@ -93,12 +93,17 @@ Definition of Done (it is in every job prompt):
    once for the whole workspace, lets Cargo record each test binary's exact
    command and environment, and then runs the binaries `VERIFY_TEST_JOBS` at a
    time (default half the cores, 2 to 8; 1 gives the old serial order) (#789,
-   D481). The gate runs its rows in three lanes side by side: host (the
-   workspace debug build and its tests), cross (other targets and the static
-   release builds, in the nested target `$CARGO_TARGET_DIR/lanes/cross`) and
-   scripts (Python, Bun, Nix and the TypeScript gate). Every row still runs in
-   every gate, and `scripts/test-verify-architecture.py` lists them all.
-   `VERIFY_LANES=0` runs the lanes one after another. Set
+   D481). The gate's rows sit in four lanes: tests (clippy and the `test`
+   row), host (the other host-target rows), cross (other targets and the
+   static release builds) and scripts (Python, Bun, Nix, release checks and
+   the TypeScript gate). On one machine `fast` runs tests then host, cross
+   (in the nested target `$CARGO_TARGET_DIR/lanes/cross`) and scripts side
+   by side; `VERIFY_LANES=0` runs them one after another. CI runs each lane
+   as its own job on its own runner slot, in a warm checkout and target kept
+   per lane and slot (`scripts/verify lane <name>`,
+   `.forgejo/workflows/gate.yml`, #798). Every row still runs in every gate,
+   and `scripts/test-verify-architecture.py` lists them all and checks that
+   the CI matrix covers every lane. Set
    `VERIFY_QUICK_BASE` to compare against another ref. Between commits,
    iterate with `scripts/verify iterate` (#204): the
    same fmt, VT fmt, clippy, tests, cargo-deny, plugin compile-out,

@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Every row of `scripts/verify iterate` (GATE_ROWS) and the rows only `fast` adds. A row moved,
 # renamed or dropped must change this list in the same commit, so a lost check is visible.
 GATE_ROWS = [
-    "Nix Cargo vendoring", "Nix release inputs", "fmt", "migration names", "migration tooling tests",
+    "artifact size gate", "release deployment checks", "Nix Cargo vendoring", "Nix release inputs", "fmt", "migration names", "migration tooling tests",
     "migration fixture", "VT native fmt", "CLI plugin compile-out", "clippy", "release feature sets",
     "macOS compile", "iOS compile", "iOS dependency guard", "Windows compile", "browser core",
     "SSH runtime test helper", "real-binary fixture paths", "latency report (D375)",
@@ -166,9 +166,50 @@ def main():
             assert "RUN Windows compile\n" in result.stdout, result.stdout
             print(f"{host} {mode}: native tests run; static dispatch PASS")
 
+    ci_lanes_cover_gate()
+
     # Exercise runtime selection without executing a foreign image. The real
     # key-memory dispatcher must call prlimit only for the host's shipping target.
     static_probes()
+
+
+def ci_lanes_cover_gate():
+    """CI's one-lane jobs together run exactly the rows of `scripts/verify fast` (#798).
+
+    CI runs `scripts/verify lane <name>` once per entry of the gate workflow's matrix. A
+    lane missing from the matrix, a matrix entry that is not a lane, or a row that no lane
+    (or two lanes) runs would quietly change what a green push means, so each one fails here.
+    """
+    lanes = subprocess.run(
+        ["bash", "-c", 'source "$1"; printf "%s\\n" "${RUST_LANES[@]}"', "verify-lanes",
+         str(ROOT / "scripts/verify.d/rust.sh")],
+        cwd=ROOT, capture_output=True, text=True, check=True,
+    ).stdout.split()
+    workflow = (ROOT / ".forgejo/workflows/gate.yml").read_text()
+    matrix = [line.split("lane:", 1)[1].strip() for line in workflow.splitlines()
+              if line.strip().startswith("lane: [")]
+    assert len(matrix) == 1, matrix
+    assert sorted(lanes) == sorted(name.strip() for name in matrix[0].strip("[]").split(",")), (lanes, matrix)
+    assert "scripts/verify lane \"$LANE\"" in workflow, "the gate workflow no longer runs one lane per job"
+    ran = []
+    for lane in lanes:
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; uname() { echo x86_64; }; '
+             'rust_run_gate() { printf "RUN %s\\n" "$1"; }; rust_verify_lane "$2"',
+             "verify-lane", str(ROOT / "scripts/verify.d/rust.sh"), lane],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        )
+        rows = [line[4:] for line in result.stdout.splitlines() if line.startswith("RUN ")]
+        assert rows, (lane, result.stdout)
+        ran += rows
+    expected = sorted(GATE_ROWS + FINAL_ONLY_ROWS)
+    assert sorted(ran) == expected, (sorted(set(ran) ^ set(expected)), sorted(ran))
+    unknown = subprocess.run(
+        ["bash", "-c", 'source "$1"; rust_verify_lane nonsense', "verify-lane",
+         str(ROOT / "scripts/verify.d/rust.sh")], cwd=ROOT, capture_output=True, text=True,
+    )
+    assert unknown.returncode == 2, unknown.stdout + unknown.stderr
+    print(f"CI lanes {' '.join(lanes)}: every fast row exactly once, matrix matches PASS")
 
 
 def openssl_output_selection():

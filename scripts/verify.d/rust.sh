@@ -61,6 +61,18 @@ verify_diff_docs() {
         python3 scripts/verify.d/diff-practices.py docs "${VERIFY_QUICK_BASE:-origin/dev}"
 }
 
+# The release and deployment scripts' own tests, plus the compression check of staged
+# release assets. They used to run before the lanes, outside the summary table; as a
+# row they are counted like every other check (#798).
+verify_release_deployment() {
+    python3 scripts/test-gate.py &&
+        python3 scripts/release/deploy_test.py &&
+        python3 scripts/release/staging_artifacts_test.py &&
+        bun test scripts/release/deploy-review.test.ts &&
+        (cd -- apps/tracer && bun test ./precompress.test.ts) &&
+        python3 scripts/latency_proxy.py self-test --samples 3 --forwarding-only
+}
+
 # The standalone mesh harnesses have their own workspaces and lockfiles (#748).
 verify_nightly_fuzz() {
     cargo check --locked --manifest-path crates/plugins/mesh/fuzz/Cargo.toml &&
@@ -666,23 +678,36 @@ test_nightly_browser_reporter() (
     python3 scripts/test-nightly-browser-suite.py
 )
 
-# Lane rows: each lane function runs its rows with rust_run_gate, in this order, and
-# rust_verify_fast runs the lanes side by side (D481, #789). The split follows what a
-# row builds, so lanes rarely wait for each other's Cargo lock:
-#   host    the workspace debug build in the gate's target: clippy, the test row and
-#           everything that reuses its artifacts (shim, privileged, mesh, fixtures);
+# Lane rows: each lane function runs its rows with rust_run_gate, in this order.
+# rust_verify_fast runs the lanes side by side on one host (D481, #789); CI runs each
+# lane as its own job, on its own runner slot (`scripts/verify lane <name>`, #798).
+# The split follows what a row builds, so lanes rarely wait for each other's Cargo lock:
+#   tests   the workspace debug build: clippy and the `test` row, the gate's longest
+#           chain, alone so nothing queues behind it;
+#   host    the other host-target rows with their own feature sets (shim, VNC,
+#           privileged, mesh, fixtures). On one host it runs after `tests` in the same
+#           target and reuses that build;
 #   cross   other targets and feature graphs, in a nested target of their own
 #           ($target/lanes/cross, deleted with the gate's target): compile-outs, macOS,
 #           iOS, Windows, WebAssembly and the two static release builds;
 #   scripts Python, Bun and Nix checks, then the TypeScript gate. They build little.
+# RUST_LANES lists them; a lane added here must be added there and to the CI matrix
+# (.forgejo/workflows/gate.yml); scripts/test-verify-architecture.py checks all three.
 # Mode "final" (scripts/verify fast) is the full gate. Mode "iterate" (scripts/verify
 # iterate) runs every check except the static release builds and what only they can
 # check (linkage, D244 key heap, D243 size) and the other final-only rows below.
-rust_lane_host() {
-    local mode="$1"
+RUST_LANES=(tests host cross scripts)
+
+# The tests lane; see above.
+rust_lane_tests() {
     rust_run_gate "clippy" cargo clippy --workspace --all-targets --locked -- -D warnings
     rust_run_gate "SSH runtime test helper" cargo build --locked -p infraternal-plugin-ssh --example recovery-helper
     rust_run_gate "test" rust_test_workspace
+}
+
+# The host lane; see above.
+rust_lane_host() {
+    local mode="$1"
     # This probe is opt-in and stays outside the release feature sets.
     rust_run_gate "VNC Apple account probe" cargo test --locked --package infraternal-plugin-vnc --features apple-login
     rust_run_gate "SSH inode reuse fixture" scripts/test-ssh-inode-reuse
@@ -719,6 +744,8 @@ rust_lane_cross() {
 # The scripts lane; see rust_lane_host.
 rust_lane_scripts() {
     local mode="$1"
+    rust_run_gate "artifact size gate" python3 scripts/verify.d/evidence-size.py
+    rust_run_gate "release deployment checks" verify_release_deployment
     rust_run_gate "Nix Cargo vendoring" scripts/check-nix-vendor
     # Pinned inputs of the shipped Nix package; cached unless a pin moved (#476).
     rust_run_gate "Nix release inputs" scripts/check-nix-release-inputs
@@ -757,20 +784,31 @@ rust_lane_scripts() {
     rust_run_gate "TypeScript gate" ts_verify_fast
 }
 
-# Runs one lane in the background: its output goes to <dir>/<lane>.log, a one-line
-# result per row goes to the gate's own output as it ends (fd 3), and its rows and
-# wall time to <dir>/<lane>.rows for rust_verify_fast. RUST_GATE_LANE is a plain
-# shell variable, never exported, so row commands never see it.
+# Runs one lane function, or several in order, in the background: output goes to
+# <dir>/<label>.log, a one-line result per row goes to the gate's own output as it ends
+# (fd 3), and its rows and wall time to <dir>/<label>.rows for rust_verify_fast.
+# RUST_GATE_LANE is a plain shell variable, never exported, so row commands never see it.
+# Usage: rust_lane_start <label> <mode> <dir> <target> <lane>...
 rust_lane_start() {
-    local lane="$1" mode="$2" dir="$3" target="$4"
+    local label="$1" mode="$2" dir="$3" target="$4"
+    shift 4
     {
-        RUST_GATE_LANE="$lane"
-        RUST_GATE_ROWS=()
-        RUST_GATE_FAILED=0
-        local started=$SECONDS
+        RUST_GATE_LANE="$label"
+        rust_lane_run "$label" "$mode" "$dir" "$target" "$@"
+    } 3>&1 >"$dir/$label.log" 2>&1 &
+}
+
+# Runs lane functions in order in this shell with a fresh row list, then saves the rows.
+# Usage: rust_lane_run <label> <mode> <dir> <target> <lane>...
+rust_lane_run() {
+    local label="$1" mode="$2" dir="$3" target="$4" lane started=$SECONDS
+    shift 4
+    RUST_GATE_ROWS=()
+    RUST_GATE_FAILED=0
+    for lane in "$@"; do
         CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$target" "rust_lane_$lane" "$mode"
-        rust_lane_save "$lane" "$dir" $((SECONDS - started))
-    } 3>&1 >"$dir/$lane.log" 2>&1 &
+    done
+    rust_lane_save "$label" "$dir" $((SECONDS - started))
 }
 
 # Writes the current lane's rows (name|result per line) and its wall time for the summary.
@@ -801,51 +839,48 @@ rust_lane_collect() {
     done <"$dir/$lane.rows"
 }
 
-# Runs the whole gate: the three lanes side by side, then the rows that need two lanes'
-# output, then one summary of every row. VERIFY_LANES=0 runs the same lanes one after
-# another (same rows, same targets), for a host short of memory or for reading a log.
-# The host lane prints live; the other two lanes' logs follow it in full, and each of
-# their rows prints one "[lane] row: result" line as it ends.
+# Runs the whole gate on one host: three groups side by side (tests then host in the
+# gate's target, cross in its nested target, scripts), then the row that needs two
+# groups' output, then one summary of every row. VERIFY_LANES=0 runs the same groups one
+# after another (same rows, same targets), for a host short of memory or for reading a
+# log. The tests+host group prints live; the other two logs follow it in full, and each
+# of their rows prints one "[lane] row: result" line as it ends.
 rust_verify_fast() {
     local mode="${1:-final}"
     local target="${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}"
     local cross_target="$target/lanes/cross"
-    local dir lane
+    local dir label
     dir="$(mktemp -d)" || return 1
 
     RUST_GATE_ROWS=()
     RUST_GATE_FAILED=0
     RUST_GATE_LANE_TIMES=()
     if [[ "${VERIFY_LANES:-1}" == 0 ]]; then
-        for lane in host cross scripts; do
-            local lane_target="$target"
-            [[ "$lane" != cross ]] || lane_target="$cross_target"
-            rust_lane_start "$lane" "$mode" "$dir" "$lane_target"
-            wait "$!" || :
-            printf '\n==> %s lane log\n' "$lane"
-            cat -- "$dir/$lane.log"
+        rust_lane_start tests+host "$mode" "$dir" "$target" tests host
+        wait "$!" || :
+        rust_lane_start cross "$mode" "$dir" "$cross_target" cross
+        wait "$!" || :
+        rust_lane_start scripts "$mode" "$dir" "$target" scripts
+        wait "$!" || :
+        for label in tests+host cross scripts; do
+            printf '\n==> %s lane log\n' "$label"
+            cat -- "$dir/$label.log"
         done
     else
-        rust_lane_start cross "$mode" "$dir" "$cross_target"
+        rust_lane_start cross "$mode" "$dir" "$cross_target" cross
         local cross_pid=$!
-        rust_lane_start scripts "$mode" "$dir" "$target"
+        rust_lane_start scripts "$mode" "$dir" "$target" scripts
         local scripts_pid=$!
-        (
-            RUST_GATE_ROWS=()
-            RUST_GATE_FAILED=0
-            local started=$SECONDS
-            CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$target" rust_lane_host "$mode"
-            rust_lane_save host "$dir" $((SECONDS - started))
-        ) || :
+        (rust_lane_run tests+host "$mode" "$dir" "$target" tests host) || :
         wait "$cross_pid" || :
         wait "$scripts_pid" || :
-        for lane in cross scripts; do
-            printf '\n==> %s lane log\n' "$lane"
-            cat -- "$dir/$lane.log"
+        for label in cross scripts; do
+            printf '\n==> %s lane log\n' "$label"
+            cat -- "$dir/$label.log"
         done
     fi
-    for lane in host cross scripts; do
-        rust_lane_collect "$lane" "$dir"
+    for label in tests+host cross scripts; do
+        rust_lane_collect "$label" "$dir"
     done
     # Needs the cross lane's static binary and the scripts lane's production web build.
     if [[ "$mode" == final ]]; then
@@ -857,4 +892,40 @@ rust_verify_fast() {
     printf 'lane wall times: %s\n' "${RUST_GATE_LANE_TIMES[*]}"
 
     return "$RUST_GATE_FAILED"
+}
+
+# Runs ONE lane of the full gate, in the foreground, with its own summary: how CI spreads
+# the gate over several runner slots (`scripts/verify lane <name>`, #798). Each lane gets
+# the whole target directory to itself, so nothing is nested. The cross lane also runs
+# the hidden browser row, building the production web app itself first, because no other
+# lane's output is on its host. Every lane together runs exactly the rows of
+# rust_verify_fast "final" (scripts/test-verify-architecture.py checks it).
+rust_verify_lane() {
+    local lane="$1"
+    local target="${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}"
+    local known
+    for known in "${RUST_LANES[@]}"; do
+        [[ "$known" != "$lane" ]] || break
+    done
+    if [[ "$known" != "$lane" ]]; then
+        printf 'unknown gate lane: %s (lanes: %s)\n' "$lane" "${RUST_LANES[*]}" >&2
+        return 2
+    fi
+    RUST_GATE_ROWS=()
+    RUST_GATE_FAILED=0
+    local started=$SECONDS
+    CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$target" "rust_lane_$lane" final
+    if [[ "$lane" == cross ]]; then
+        CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$target" \
+            rust_run_gate "hidden browser app work" verify_hidden_work_standalone
+    fi
+    rust_print_summary
+    printf 'lane %s wall time: %ss\n' "$lane" "$((SECONDS - started))"
+    return "$RUST_GATE_FAILED"
+}
+
+# The hidden browser row when the scripts lane's web build is not on this host: build the
+# production web app the same way the TypeScript gate does, then run the row.
+verify_hidden_work_standalone() {
+    (cd -- apps/tracer && bun install --frozen-lockfile && bun run build) && verify_hidden_work
 }
