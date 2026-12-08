@@ -250,17 +250,23 @@ fn trim_end(bytes: &[u8]) -> &[u8] {
 ///
 /// Arguments (all public): `$1` this infraternal agent's binary, `$2` the
 /// SHA-256 the server vouches for, `$3` the relay socket, `$4` the account's
-/// uid. It copies the binary into a fresh 0700 directory under `/run` that
-/// only root can write, hashes *the copy*, and runs it only on a match, so a
-/// file swapped after the check is never run. The relay removes that
-/// directory when it exits. The relay's stdin stays the terminal: it reads
-/// its one-time token from there (see [`elevate`]).
+/// uid. It copies the binary into a fresh 0700 directory that only root can
+/// write, hashes *the copy*, and runs it only on a match, so a file swapped
+/// after the check is never run. The relay removes that directory when it
+/// exits. The relay's stdin stays the terminal: it reads its one-time token
+/// from there (see [`elevate`]).
+///
+/// That directory is made in `/run` (cleared at boot), unless `/run` is
+/// mounted `noexec`, as Debian and Ubuntu mount it: then nothing could run
+/// from there, so it goes in `/var/lib` (#795). Both are root-owned and
+/// writable by root only; the choice reads `/proc/mounts` with shell
+/// builtins, the last `/run` mount (the one on top) deciding.
 ///
 /// Root first leaves the account's working directory (`cd /`, J465 P2-4),
 /// sweeps relay copies older than any live relay's lifetime that killed
-/// tries left in `/run`, and copies only a regular file that isn't a link,
-/// so a FIFO or a link to an endless device can't hang root or fill `/run`
-/// (P3-1); either refusal reads as a digest mismatch.
+/// tries left in either place, and copies only a regular file that isn't a
+/// link, so a FIFO or a link to an endless device can't hang root or fill
+/// the disk (P3-1); either refusal reads as a digest mismatch.
 #[must_use]
 pub fn snippet() -> String {
     format!(
@@ -269,11 +275,16 @@ cd /
 umask 077
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH LANG=C LC_ALL=C
-for old in /run/infraternal-privilege.*; do
+base=/run
+while read -r _ point _ options _; do
+    [ "$point" = /run ] || continue
+    case ",$options," in *,noexec,*) base=/var/lib ;; *) base=/run ;; esac
+done < /proc/mounts
+for old in /run/infraternal-privilege.* /var/lib/infraternal-privilege.*; do
     [ -d "$old" ] && [ ! -L "$old" ] && [ -n "$(find "$old" -maxdepth 0 -mmin +20)" ] && rm -rf -- "$old"
 done
 [ -f "$1" ] && [ ! -L "$1" ] || {{ echo INFRATERNAL_DIGEST_MISMATCH; exit {MISMATCH_CODE}; }}
-dir=$(mktemp -d /run/infraternal-privilege.XXXXXXXX)
+dir=$(mktemp -d "$base/infraternal-privilege.XXXXXXXX")
 cp -- "$1" "$dir/relay"
 if [ "$(sha256sum "$dir/relay" | cut -c1-64)" != "$2" ]; then
     rm -rf -- "$dir"
@@ -902,12 +913,69 @@ mod tests {
     /// `scratch`, and the relay's `exec` replaced by printing the working
     /// directory, so a matching digest shows where root would run.
     fn test_snippet(scratch: &Path) -> String {
+        relocated(scratch, "/dev/null").replace("exec \"$dir/relay\"", "pwd; : \"$dir/relay\"")
+    }
+
+    /// The snippet with its two root-only places moved under `scratch`
+    /// (`/run`'s to `scratch/p.*`, `/var/lib`'s to `scratch/q.*`) and its
+    /// mount table read from `mounts` (`/dev/null`: no `/run` mount, so `p`).
+    fn relocated(scratch: &Path, mounts: &str) -> String {
+        let s = scratch.display();
         snippet()
             .replace(
-                "/run/infraternal-privilege",
-                &format!("{}/p", scratch.display()),
+                "\"$base/infraternal-privilege.XXXXXXXX\"",
+                "\"$base.XXXXXXXX\"",
             )
-            .replace("exec \"$dir/relay\"", "pwd; : \"$dir/relay\"")
+            .replace("base=/var/lib ;;", &format!("base={s}/q ;;"))
+            .replace("base=/run", &format!("base={s}/p"))
+            .replace("/run/infraternal-privilege", &format!("{s}/p"))
+            .replace("/var/lib/infraternal-privilege", &format!("{s}/q"))
+            .replace("< /proc/mounts", &format!("< {mounts}"))
+    }
+
+    /// #795: with `/run` mounted `noexec` (Debian, Ubuntu) the relay's copy
+    /// goes where it can run; otherwise it stays in `/run`. The last `/run`
+    /// mount decides, as it is the one on top.
+    #[test]
+    fn the_snippet_avoids_a_noexec_run() {
+        let scratch = std::env::temp_dir().join(format!("j795-noexec-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let where_root_runs = |table: &str| {
+            let mounts = scratch.join("mounts");
+            std::fs::write(&mounts, table).unwrap();
+            // The relay's `exec` becomes printing the directory root would run it from.
+            let program = relocated(&scratch, &mounts.display().to_string())
+                .replace("exec \"$dir/relay\"", "echo \"$dir\"; : \"$dir/relay\"");
+            let output = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &program,
+                    "sh",
+                    "/bin/true",
+                    &digest_of("/bin/true"),
+                    "/nonexistent",
+                    "1",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let shown = String::from_utf8(output.stdout).unwrap();
+            let directory = shown.lines().last().unwrap().to_owned();
+            let _ = std::fs::remove_dir_all(&directory);
+            directory
+        };
+        let noexec = "tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime,mode=755 0 0\n";
+        let exec = "tmpfs /run tmpfs rw,nosuid,nodev,relatime,mode=755 0 0\n";
+        let under = |name: &str| format!("{}/{name}.", scratch.display());
+        assert!(where_root_runs(noexec).starts_with(&under("q")));
+        assert!(where_root_runs(exec).starts_with(&under("p")));
+        assert!(where_root_runs(&format!("{noexec}{exec}")).starts_with(&under("p")));
+        assert!(where_root_runs(&format!("{exec}{noexec}")).starts_with(&under("q")));
+        // A `noexec` mount elsewhere doesn't count.
+        assert!(
+            where_root_runs("tmpfs /run/user/1000 tmpfs rw,noexec 0 0\n").starts_with(&under("p"))
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// Hex SHA-256 of a file, as the server vouches for it.
@@ -1015,10 +1083,7 @@ mod tests {
     fn the_snippet_mismatch_case() {
         let scratch = std::env::temp_dir().join(format!("j410-snippet-{}", std::process::id()));
         std::fs::create_dir_all(&scratch).unwrap();
-        let program = snippet().replace(
-            "/run/infraternal-privilege",
-            &format!("{}/p", scratch.display()),
-        );
+        let program = relocated(&scratch, "/dev/null");
         let output = std::process::Command::new("/bin/sh")
             .args([
                 "-c",
