@@ -579,7 +579,13 @@ scan_holders() {
  # could land inside a half-written error line, read as an exited process,
  # and a process holding the install went unseen whenever enough processes
  # exited during the scan, as on a loaded host (#798).
- live=$( { scan_errors=$(LC_ALL=C find "$@" -maxdepth 1 \( -lname "$base/*" -o -lname "$base_real/*" \) -print 2>&1 >&4) || :; [ -z "$scan_errors" ] || printf '%s\n' "$scan_errors" | sed 's/^/unreadable: /'; } 4>&1 )
+ # find's exit status counts too: one that was killed or failed (above 1), or
+ # that failed without saying why, may have stopped before a holder, so it
+ # adds an unreadable line and refuses. Status 1 with errors is the ordinary
+ # case of processes exiting meanwhile, decided line by line below. find runs
+ # from /, since every path is absolute and an unreadable working directory
+ # would otherwise add an error of its own.
+ live=$( { scan_rc=0; scan_errors=$(cd / && LC_ALL=C find "$@" -maxdepth 1 \( -lname "$base/*" -o -lname "$base_real/*" \) -print 2>&1 >&4) || scan_rc=$?; [ -z "$scan_errors" ] || printf '%s\n' "$scan_errors" | sed 's/^/unreadable: /'; if [ "$scan_rc" -gt 1 ] || { [ "$scan_rc" -ne 0 ] && [ -z "$scan_errors" ]; }; then printf 'unreadable: find exited %s\n' "$scan_rc"; fi; } 4>&1 )
  # One line per entry; no here-document (compaction, see install.rs) and no
  # pipeline, whose subshell would swallow exit 73.
  scan_nl=$(printf '\n_'); scan_nl=${scan_nl%_}
