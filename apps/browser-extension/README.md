@@ -60,10 +60,30 @@ Use a stable update feed on the public site. Test install of version N
 and a browser-driven update to N+1 on each supported channel. Confirm
 that the profile identity, Pause, and site grant persist. Test a missing
 package and an invalid signature. Release fixes at a higher version so
-the automatic updater can deliver them. The preview compiles one node
-address into each build. For a shared release, let the person choose
-their node at setup and approve that exact origin. Browser update checks are
-periodic. Verify the installed version before switching the test node.
+the automatic updater can deliver them. Every build is one package for
+any server: the person chooses their server at setup and approves that
+exact origin. Browser update checks are periodic. Verify the installed
+version before switching the test node.
+
+**Manual check before each extension release (#580).** The browser's own
+"Allow" prompt is browser chrome that automation cannot press, so the E2E
+(`apps/tracer/real/extension-connect.spec.ts`) grants host access up front
+and the `permissions.onAdded` path is covered only by unit tests. Run this by
+hand in current Chrome (or another Chromium-based browser) and in Firefox:
+
+1. Load the new package. Open infraternal and go to Settings → You → Browser
+   Extension. It says **Not found**.
+2. Press the toolbar button, then **Allow and open**. The browser's real
+   prompt names exactly that one server. Allow it.
+3. Without reloading, the tab that was already open says **Connect this
+   browser**. Connect, then Disconnect.
+4. In the setup page, change to a second server and allow it. A page of the
+   second server finds the extension, and a page of the first one no longer
+   does.
+5. Repeat step 2 and refuse the prompt: setup says "Not allowed" and nothing
+   changes.
+
+Write the browser names and versions on the release issue.
 
 Later public listings can coexist with the website downloads. An
 installed Firefox XPI keeps using its configured feed. Keep that feed
