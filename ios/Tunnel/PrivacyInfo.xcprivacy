@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  SPDX-License-Identifier: AGPL-3.0-only
+  Privacy manifest of the PacketTunnel extension (#804). It lists only what the
+  extension's own code and its linked Rust library use, checked with `nm -u`
+  on the linked binary (evidence on #804). Re-check it whenever a new system
+  API is used.
+  - No tracking, no tracking domains, no collected data: the extension talks
+    only to the person's own server and their own mesh peers.
+  - System boot time (35F9.1): ProcessInfo.systemUptime measures how long a
+    join takes (Tunnel/PacketTunnelProvider.swift); the value stays on the
+    device, in the app's log.
+  - File metadata (C617.1): fstat, imported by the Rust standard library for
+    the extension's own mesh directory inside its container.
+  - Not listed: UserDefaults (the extension never uses it) and sysctlbyname,
+    which only reads hw.optional.floatingpoint (a CPU feature, not boot time).
+-->
+<plist version="1.0">
+<dict>
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array><string>35F9.1</string></array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array><string>C617.1</string></array>
+		</dict>
+	</array>
+</dict>
+</plist>
