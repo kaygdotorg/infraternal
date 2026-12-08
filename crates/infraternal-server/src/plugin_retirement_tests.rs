@@ -131,6 +131,8 @@ impl Plugin for NativeEcho {
         })
     }
 }
+/// A short burst of valid commands sent before the worker first polls is queued
+/// in full, not dropped by the bounded native ingress.
 #[cfg(feature = "desktop")]
 #[tokio::test]
 async fn native_ingress_preserves_a_valid_small_command_burst_before_worker_poll() {
@@ -223,6 +225,8 @@ async fn native_ingress_preserves_a_valid_small_command_burst_before_worker_poll
     ));
 }
 
+/// A declared native stream is refused until the peer negotiates its capability,
+/// then carries bulk bytes unchanged, and withdraws cleanly when the plugin is disabled.
 #[cfg(feature = "desktop")]
 #[tokio::test]
 async fn declared_native_streams_require_negotiation_preserve_bulk_bytes_and_withdraw() {
@@ -440,6 +444,8 @@ async fn queued_viewer_video_is_withdrawn_when_its_host_access_ends() {
     runtime.set_enabled("desktop", false).await.unwrap();
 }
 
+/// Subscription generations are a private routing namespace: a withdrawal whose
+/// number matches a public native lane header must not be routed to that lane.
 #[cfg(feature = "desktop")]
 #[tokio::test]
 async fn private_event_withdrawal_generation_cannot_collide_with_public_native_stream() {
@@ -606,6 +612,8 @@ async fn duplicate_native_opening_retires_only_that_viewer_and_keeps_its_sibling
     runtime.set_enabled("desktop", false).await.unwrap();
 }
 
+/// Builds a socket with the desktop capability negotiated and one native echo stream
+/// attached, echoing `payload` bytes per reply. Shared setup for the access-unit tests.
 #[cfg(feature = "desktop")]
 async fn echo_socket(payload: usize) -> SocketPlugins {
     let host: Arc<Host> = Arc::new_cyclic(|weak| {
