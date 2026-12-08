@@ -1908,7 +1908,10 @@ fn macos_default_agent_data_is_the_up_install_folder() {
     let expected = if nix::unistd::Uid::effective().is_root() {
         PathBuf::from("/var/lib/infraternal/agent")
     } else {
-        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let home = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+            .unwrap()
+            .expect("registered account")
+            .dir;
         infraternal_plugin_mesh::macos_user_mode::user_install_base(&home).join("agent")
     };
     assert_eq!(default_data().unwrap(), expected);

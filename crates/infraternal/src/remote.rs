@@ -259,15 +259,19 @@ fn unsafe_file(owned: bool, mode: u32) -> io::Error {
 /// the folder `infraternal up` installs into, so a plain `infraternal agent run` on a joined Mac
 /// finds the identity its launchd agent uses: `~/Library/Application Support/infraternal/agent`
 /// for a person, `/var/lib/infraternal/agent` for root (the `up --system` install). Before
-/// #802 a Mac used the Linux folder, which never holds an identity there.
+/// #802 a Mac used the Linux folder, which never holds an identity there. The person's folder
+/// sits under the account's registered home, not `$HOME`: `up` installs there and `status`
+/// looks there, so an unset or overridden `$HOME` cannot point `agent run` somewhere else.
 pub(crate) fn default_data() -> io::Result<PathBuf> {
     #[cfg(all(target_os = "macos", feature = "plugin-mesh"))]
     {
         if nix::unistd::Uid::effective().is_root() {
             return Ok(PathBuf::from("/var/lib/infraternal/agent"));
         }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
+        let home = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+            .ok()
+            .flatten()
+            .map(|account| account.dir)
             .filter(|path| path.is_absolute())
             .ok_or_else(refused)?;
         Ok(infraternal_plugin_mesh::macos_user_mode::user_install_base(&home).join("agent"))
