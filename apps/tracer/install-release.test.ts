@@ -463,6 +463,14 @@ const WIZARD_COMMANDS: readonly WizardCommandCase[] = [
     expectedShArgs: ["--join", "https://ssh.example.test"],
   },
   {
+    // A Mac joins under its computer name (D339): a name typed before switching to macOS is dropped, root stays (#799).
+    label: "Wizard join macOS (edge, name ignored, root)",
+    command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "edge", server: "https://ssh.example.test", hostName: "studio-mac", root: true }),
+    expectProtoRedir: true,
+    expectedUrl: "https://infraternal.com/install",
+    expectedShArgs: ["--channel", "edge", "--join", "https://ssh.example.test", "--root"],
+  },
+  {
     label: "Wizard join Linux (edge, custom name with space and apostrophe, root)",
     command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "linux", channel: "edge", server: "https://kay's.example.test", hostName: "kay's build box", root: true }),
     expectProtoRedir: true,

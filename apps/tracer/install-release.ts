@@ -36,7 +36,7 @@ export interface InstallWizardState {
   channel: ReleaseChannel;
   /** Public HTTPS origin of the user's infraternal server when `mode === "join"`. */
   server: string;
-  /** Optional custom host display name passed via `--name` when `mode === "join"`. */
+  /** Optional custom host display name passed via `--name` when `mode === "join"`; never for a Mac (D339). */
   hostName: string;
   /** When true, passes `--root` to install a system service instead of a rootless user agent. */
   root: boolean;
@@ -196,7 +196,9 @@ export function buildInstallCommand(siteOrigin: string, state: InstallWizardStat
   if (state.mode === "join") {
     const server = state.server.trim() || "https://your-server.example";
     args.push("--join", shellQuoteArg(server));
-    const hostName = state.hostName.trim();
+    // A Mac always joins under its computer name (D339, #716): `up` takes no other name, and the
+    // installer would refuse an unknown --name, so the Mac command never carries one (#799).
+    const hostName = state.platform === "macos" ? "" : state.hostName.trim();
     if (hostName) args.push("--name", shellQuoteArg(hostName));
     if (state.root) args.push("--root");
   }
