@@ -1,0 +1,228 @@
+# The fast gate on every branch push (#793; split into lanes with warm builds, #798).
+#
+# What it does: runs every row of `scripts/verify fast` for the pushed commit,
+# spread over four jobs, one per gate lane (`scripts/verify lane <name>`, see
+# scripts/verify.d/rust.sh). Each job takes one runner slot, so one push can use
+# all four slots of the two build hosts at once. Together the four lanes run
+# exactly the rows of `scripts/verify fast`; scripts/test-verify-architecture.py
+# fails when a lane is missing from the matrix below or a row from the lanes.
+# The push is green only when all four jobs are green.
+#
+# Warm builds: every job builds in a lasting checkout and target directory of
+# its own lane, `~/.cache/ci/warm/<lane>/<slot>/{src,target}`, kept between
+# runs. A lasting checkout matters as much as the lasting target: `git checkout`
+# rewrites only the files that changed, so Cargo's timestamps see only those, and
+# a fresh clone would make every workspace crate look changed. A slot is held
+# with `flock` for the whole job, so two jobs never share a target (#542); a
+# host runs at most two jobs, so slots 0 and 1 are the ones normally used.
+# Debug builds of the tests and host lanes are incremental (CARGO_INCREMENTAL=1:
+# a one-line change recompiles one function's worth, not the whole crate). The
+# cross lane, which makes the shipped static binaries, never is: those must stay
+# bit-for-bit the build that ships (D490), and scripts/static-cargo forces it off.
+#
+# Where it runs: `runs-on: x86_64` matches the runners on build-compute01 and
+# build-compute02. They have a `host` label (see nix/hosts/roles/build-host/home.nix),
+# so the steps run as the `infraternal` user directly on the machine, with no
+# container and no Node.js. That is why checkout is plain git and not a `uses:`
+# action.
+#
+# Secrets: none. The only credential is the per-run token Forgejo hands every
+# workflow automatically; it reads this repository and expires with the run.
+# Anyone who can push a branch here can run code as `infraternal` on the host,
+# so the repository's write access is the trust boundary (docs/operations/ci.md).
+# A warm target outlives the run, so a branch can leave build output for the next
+# run of its slot; that is the same trust boundary, not a new one.
+name: Gate
+
+on:
+  push:
+    branches: ['**']
+
+jobs:
+  lane:
+    name: verify ${{ matrix.lane }}
+    strategy:
+      # Every lane reports, even after another one failed.
+      fail-fast: false
+      matrix:
+        lane: [tests, host, cross, scripts]
+        # Which runners may take each lane. tests, host and cross build and test the
+        # x86_64 binaries that ship, so they stay on x86_64. scripts (Python, Bun, Nix,
+        # WebAssembly, TypeScript) is the same on any architecture. A label must be
+        # carried by a runner that is online, or the job waits in the queue: Forgejo
+        # has no fallback between labels. `gate-any` is on every runner of this repo
+        # (build-compute01, build-compute02 and the aarch64 build-std), so the scripts
+        # lane takes whichever slot frees first and never waits on one host.
+        include:
+          - {lane: tests, runner: x86_64}
+          - {lane: host, runner: x86_64}
+          - {lane: cross, runner: x86_64}
+          - {lane: scripts, runner: gate-any}
+    runs-on: ${{ matrix.runner }}
+    # The rows have their own timeouts; this is the backstop for a hung run, and
+    # sits below the runner's own 3 h job limit. A cold lane takes under an hour.
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: scripts/verify lane ${{ matrix.lane }}
+        env:
+          # The automatic per-run token. It goes to git through its environment
+          # (never argv), so it cannot show up in a process listing.
+          FORGEJO_TOKEN: ${{ forgejo.token }}
+          SERVER: ${{ forgejo.server_url }}
+          REPOSITORY: ${{ forgejo.repository }}
+          SHA: ${{ forgejo.sha }}
+          RUN_ID: ${{ forgejo.run_id }}
+          LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          # The same umask a person's shell has; the tests check file modes.
+          umask 022
+          # Determinate Nix first (it ships git too), then the runner's own PATH,
+          # which ends with the distribution's directories (see
+          # nix/hosts/roles/build-host/system.nix).
+          export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+
+          # Sweep what the old one-job gate (`~/.cache/ci/r<run id>`) and killed
+          # runs left behind (from S1b, #793). Only `r<digits>` names, and only
+          # when untouched for over 190 minutes: the runner ends every job
+          # within 3 hours, so a directory that old cannot belong to a live run.
+          find "$HOME/.cache/ci" "$HOME/.t" -mindepth 1 -maxdepth 1 -type d \
+            -name 'r[0-9]*' -mmin +190 -exec rm -rf -- {} + || :
+
+          # Take the first free warm slot of this lane and hold it until the job
+          # ends: the lock lives on fd 9 of this shell.
+          lane_root="$HOME/.cache/ci/warm/$LANE"
+          mkdir -p -m 0700 "$lane_root"
+          slot=""
+          for candidate in 0 1 2 3; do
+            exec 9>"$lane_root/$candidate.lock"
+            if flock -n 9; then slot="$candidate"; break; fi
+            exec 9>&-
+          done
+          if [[ -z "$slot" ]]; then
+            echo "no free warm slot for lane $LANE" >&2
+            exit 1
+          fi
+          src="$lane_root/$slot/src"
+          target="$lane_root/$slot/target"
+          mkdir -p "$src" "$target"
+          echo "warm slot: $LANE/$slot on $(hostname)"
+
+          # Check out the exact pushed commit in the lasting checkout. Safe after
+          # an earlier run was killed halfway: init is a no-op on an existing
+          # repository, the remote is set either way, and the forced checkout
+          # plus clean remove anything a run left behind.
+          cd -- "$src"
+          git init --quiet .
+          git remote set-url origin "${SERVER%/}/$REPOSITORY.git" 2>/dev/null ||
+            git remote add origin "${SERVER%/}/$REPOSITORY.git"
+          # The token goes through git's environment, never argv, and the
+          # header is scoped to this server, so it cannot follow a redirect
+          # or a submodule URL to another host. It is unset before the gate.
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.${SERVER%/}/.extraheader"
+          export GIT_CONFIG_VALUE_0="Authorization: token $FORGEJO_TOKEN"
+          # Fetch the exact pushed commit, not the branch tip: a force-push
+          # while this run waited in the queue would otherwise move the
+          # branch and the commit would be gone. Also fetch `dev` with its
+          # history: the gate compares the change against `origin/dev`
+          # (merge-base for the changed-scope, doc-comment and wait checks),
+          # so a shallow clone would break it.
+          git fetch --quiet --no-tags origin "$SHA" \
+            "+refs/heads/dev:refs/remotes/origin/dev"
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 FORGEJO_TOKEN
+          git checkout --quiet --force --detach "$SHA"
+          git clean -ffdxq
+          test "$(git rev-parse HEAD)" = "$SHA"
+          git log -1 --format='checked out %H %s'
+
+          # When a warm target starts over cold (guards from S1b, #793):
+          # - the toolchain inputs changed: Cargo notices a new rustc, but not
+          #   every new Nix store path a build script baked in (C compiler,
+          #   linker), so a changed pin wipes;
+          # - a week passed since the last wipe (`cleaned-at`): old dependency
+          #   versions and other branches' output pile up;
+          # - the target passed 90 GiB, or the disk has under 80 GiB free: a
+          #   full disk fails every job on the host.
+          slot_dir="$lane_root/$slot"
+          inputs="$(cat flake.nix flake.lock rust-toolchain.toml | sha256sum)"
+          target_gib="$(du -s --block-size=1G -- "$target" | cut -f1)"
+          free_gib="$(df --output=avail --block-size=1G -- "$HOME" | tail -1 | tr -d ' ')"
+          # A slot with no stamps yet (made before these guards) is stamped, not
+          # wiped: it was built from today's inputs.
+          [[ -e "$slot_dir/toolchain" ]] || printf '%s\n' "$inputs" > "$slot_dir/toolchain"
+          [[ -e "$slot_dir/cleaned-at" ]] || touch "$slot_dir/cleaned-at"
+          reason=""
+          [[ "$(cat "$slot_dir/toolchain")" == "$inputs" ]] || reason="toolchain inputs changed"
+          [[ -z "$(find "$slot_dir/cleaned-at" -mtime +6)" ]] || reason="weekly clean"
+          ((target_gib <= 90 && free_gib >= 80)) || reason="target ${target_gib} GiB, ${free_gib} GiB free"
+          if [[ -n "$reason" ]]; then
+            echo "starting $LANE/$slot cold: $reason"
+            rm -rf -- "$target"
+            mkdir -p "$target"
+            printf '%s\n' "$inputs" > "$slot_dir/toolchain"
+            touch "$slot_dir/cleaned-at"
+          fi
+
+          # A short, private TMPDIR. Unix socket paths are limited to about
+          # 107 bytes, and several tests put sockets under TMPDIR, so it must
+          # stay near the top of the home directory. /tmp is not usable: the
+          # tests refuse directories that other users can write to. It is set
+          # inside `nix develop`, because the dev shell sets its own TMPDIR
+          # (and nests a `nix-shell.*` directory under whatever it sees).
+          tmp="$HOME/.t/r${RUN_ID}${LANE:0:1}"
+          rm -rf -- "$tmp"
+          mkdir -p -m 0700 "$tmp"
+          trap 'rm -rf -- "$tmp"' EXIT
+
+          # The runner is a system service, so it starts without the
+          # XDG_RUNTIME_DIR a login session gets, although systemd keeps the
+          # user's /run/user/<uid> (lingering is on). The rootless infraternal
+          # agent requires it, and its tests fail without it (#798, gate #6132:
+          # restart::tests::same_uid_mesh_status_…). Give the gate the same
+          # directory a person's shell has, only when it is really ours.
+          if [[ -z "${XDG_RUNTIME_DIR:-}" && -O "/run/user/$(id -u)" ]]; then
+            export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          fi
+
+          incremental=0
+          case "$LANE" in tests|host) incremental=1 ;; esac
+
+          # Plain foreground exec. `nohup` would make the children ignore
+          # SIGHUP and break the hangup tests.
+          # `|| code=$?` keeps `set -e` from ending the step before the exit
+          # status is printed.
+          # A copy of the lane's output stays on the host for a week, so the
+          # job that pushed can read it over ssh (the Forgejo log needs a
+          # browser session). With pipefail the status is the gate's, not tee's.
+          logs="$HOME/.cache/ci/logs"
+          mkdir -p "$logs"
+          find "$logs" -name '*.log' -mtime +7 -delete || :
+          log="$logs/$(date -u +%Y%m%dT%H%M%SZ)-${SHA:0:10}-$LANE.log"
+          echo "lane log on $(hostname): $log"
+          code=0
+          started=$SECONDS
+          # The dev shell is kept as a profile in the slot (from S1b, #793): Nix
+          # registers it as a GC root in the same call, so the hosts' automatic
+          # garbage collection cannot delete the toolchain between gates. Only
+          # the newest version is kept, so old shells can still be collected.
+          mkdir -p "$slot_dir/devshell"
+          nix develop --profile "$slot_dir/devshell/profile" -c \
+            env TMPDIR="$tmp" CARGO_TARGET_DIR="$target" \
+            CARGO_INCREMENTAL="$incremental" scripts/verify lane "$LANE" 2>&1 |
+            tee "$log" || code=$?
+          nix profile wipe-history --profile "$slot_dir/devshell/profile" >/dev/null 2>&1 || :
+          echo "VERIFY_LANE=$LANE VERIFY_EXIT=$code VERIFY_SECONDS=$((SECONDS - started))"
+          exit "$code"
+
+      - name: Remove this run's scratch directory
+        # A cancelled or timed-out run kills the step above before its trap
+        # runs, so clean up here as well. The warm slot stays on purpose.
+        if: always()
+        env:
+          RUN_ID: ${{ forgejo.run_id }}
+          LANE: ${{ matrix.lane }}
+        run: rm -rf -- "$HOME/.t/r${RUN_ID}${LANE:0:1}"
