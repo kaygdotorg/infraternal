@@ -31,6 +31,8 @@
 		A10000000000000000000016 /* ForgetDevice.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000019 /* ForgetDevice.swift */; };
 		C10000000000000000000001 /* ServerRetirement.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000001 /* ServerRetirement.swift */; };
 		C10000000000000000000002 /* ServerRetirement.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000001 /* ServerRetirement.swift */; };
+		C10000000000000000000004 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000003 /* App PrivacyInfo.xcprivacy */; };
+		C10000000000000000000005 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000004 /* Tunnel PrivacyInfo.xcprivacy */; };
 		C10000000000000000000003 /* JoinFailure.swift in Sources */ = {isa = PBXBuildFile; fileRef = C20000000000000000000002 /* JoinFailure.swift */; };
 		A10000000000000000000017 /* StartPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001A /* StartPlan.swift */; };
 		A1000000000000000000000C /* EnrolmentVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000010 /* EnrolmentVault.swift */; };
@@ -78,6 +80,8 @@
 		A20000000000000000000018 /* MeshReport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeshReport.swift; sourceTree = "<group>"; };
 		A20000000000000000000019 /* ForgetDevice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForgetDevice.swift; sourceTree = "<group>"; };
 		C20000000000000000000001 /* ServerRetirement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerRetirement.swift; sourceTree = "<group>"; };
+		C20000000000000000000003 /* App PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		C20000000000000000000004 /* Tunnel PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		C20000000000000000000002 /* JoinFailure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JoinFailure.swift; sourceTree = "<group>"; };
 		A2000000000000000000001A /* StartPlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StartPlan.swift; sourceTree = "<group>"; };
 		A20000000000000000000010 /* EnrolmentVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnrolmentVault.swift; sourceTree = "<group>"; };
@@ -96,8 +100,8 @@
 
 /* Begin PBXGroup section */
 		A80000000000000000000001 = {isa = PBXGroup; children = (A80000000000000000000002 /* App */, A80000000000000000000003 /* Tunnel */, A80000000000000000000008 /* Shared */, A80000000000000000000004 /* Frameworks */, A80000000000000000000005 /* Products */, ); sourceTree = "<group>"; };
-		A80000000000000000000002 /* App */ = {isa = PBXGroup; children = (A20000000000000000000001 /* InfraternalApp.swift */, A2000000000000000000001E /* MapleMono-NF-OFL.txt */, A2000000000000000000001F /* MapleMono-NF-Glyphs.txt */, A2000000000000000000001D /* MapleMono-NF-SemiBold.ttf */, A2000000000000000000001C /* MapleMono-NF-Regular.ttf */, A2000000000000000000001B /* MeshScreenshot.swift */, A20000000000000000000008 /* App Info.plist */, A20000000000000000000009 /* App entitlements */, A80000000000000000000006 /* Generated client bindings */, ); path = App; sourceTree = "<group>"; };
-		A80000000000000000000003 /* Tunnel */ = {isa = PBXGroup; children = (A20000000000000000000003 /* PacketTunnelProvider.swift */, A2000000000000000000000D /* DeviceIdentity.swift */, A2000000000000000000000E /* TunnelRecovery.swift */, A2000000000000000000000A /* Tunnel Info.plist */, A2000000000000000000000B /* Tunnel entitlements */, A80000000000000000000007 /* Generated tunnel bindings */, A20000000000000000000016 /* JoinStop.swift */, A20000000000000000000010 /* EnrolmentVault.swift */, A20000000000000000000011 /* KeychainStore.swift */, A2000000000000000000001A /* StartPlan.swift */, ); path = Tunnel; sourceTree = "<group>"; };
+		A80000000000000000000002 /* App */ = {isa = PBXGroup; children = (A20000000000000000000001 /* InfraternalApp.swift */, A2000000000000000000001E /* MapleMono-NF-OFL.txt */, A2000000000000000000001F /* MapleMono-NF-Glyphs.txt */, A2000000000000000000001D /* MapleMono-NF-SemiBold.ttf */, A2000000000000000000001C /* MapleMono-NF-Regular.ttf */, A2000000000000000000001B /* MeshScreenshot.swift */, A20000000000000000000008 /* App Info.plist */, A20000000000000000000009 /* App entitlements */, A80000000000000000000006 /* Generated client bindings */, C20000000000000000000003 /* App PrivacyInfo.xcprivacy */, ); path = App; sourceTree = "<group>"; };
+		A80000000000000000000003 /* Tunnel */ = {isa = PBXGroup; children = (A20000000000000000000003 /* PacketTunnelProvider.swift */, A2000000000000000000000D /* DeviceIdentity.swift */, A2000000000000000000000E /* TunnelRecovery.swift */, A2000000000000000000000A /* Tunnel Info.plist */, A2000000000000000000000B /* Tunnel entitlements */, A80000000000000000000007 /* Generated tunnel bindings */, A20000000000000000000016 /* JoinStop.swift */, A20000000000000000000010 /* EnrolmentVault.swift */, A20000000000000000000011 /* KeychainStore.swift */, A2000000000000000000001A /* StartPlan.swift */, C20000000000000000000004 /* Tunnel PrivacyInfo.xcprivacy */, ); path = Tunnel; sourceTree = "<group>"; };
 		A80000000000000000000004 /* Frameworks */ = {isa = PBXGroup; children = (A20000000000000000000005 /* InfraternalClientFFI.xcframework */, A20000000000000000000006 /* InfraternalTunnelFFI.xcframework */, ); path = Frameworks; sourceTree = "<group>"; };
 		A80000000000000000000005 /* Products */ = {isa = PBXGroup; children = (A2000000000000000000000C /* Infraternal.app */, A20000000000000000000007 /* InfraternalTunnel.appex */, ); name = Products; sourceTree = "<group>"; };
 		A80000000000000000000006 /* Generated client bindings */ = {isa = PBXGroup; children = (A20000000000000000000002 /* ClientBindings.swift */, ); path = ../Generated/Client; sourceTree = "<group>"; };
@@ -115,8 +119,8 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		AB000000000000000000001 /* App Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A1000000000000000000001E /* MapleMono-NF-OFL.txt in Resources */, A1000000000000000000001F /* MapleMono-NF-Glyphs.txt in Resources */, A1000000000000000000001D /* MapleMono-NF-SemiBold.ttf in Resources */, A1000000000000000000001C /* MapleMono-NF-Regular.ttf in Resources */, ); runOnlyForDeploymentPostprocessing = 0; };
-		AB000000000000000000002 /* Tunnel Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		AB000000000000000000001 /* App Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A1000000000000000000001E /* MapleMono-NF-OFL.txt in Resources */, A1000000000000000000001F /* MapleMono-NF-Glyphs.txt in Resources */, A1000000000000000000001D /* MapleMono-NF-SemiBold.ttf in Resources */, A1000000000000000000001C /* MapleMono-NF-Regular.ttf in Resources */, C10000000000000000000004 /* PrivacyInfo.xcprivacy in Resources */, ); runOnlyForDeploymentPostprocessing = 0; };
+		AB000000000000000000002 /* Tunnel Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (C10000000000000000000005 /* PrivacyInfo.xcprivacy in Resources */, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
