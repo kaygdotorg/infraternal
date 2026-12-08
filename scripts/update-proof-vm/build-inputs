@@ -77,9 +77,12 @@ def release_file_set():
     import re
     build = re.search(r"sha256sum (VERSION .*?) > SHA256SUMS\)",
                       (REPOSITORY / "scripts/release/build").read_text())
-    licenses = re.search(r"release_license_files=\(([^)]*)\)",
-                         (REPOSITORY / "scripts/release/common").read_text())
-    if build is None or licenses is None:
+    common = (REPOSITORY / "scripts/release/common").read_text()
+    licenses = re.search(r"release_license_files=\(([^)]*)\)", common)
+    # Every bundle signs the macOS receipt and downloads too (#580, #638); the x86 proof
+    # writes placeholders for them like the other files it never reads.
+    macos = re.search(r"release_macos_files=\(([^)]*)\)", common)
+    if build is None or licenses is None or macos is None:
         raise ValueError("scripts/release/build or common no longer lists the bundle in the expected form")
     names, signed_licenses = [], False
     for token in build.group(1).split():
@@ -88,6 +91,8 @@ def release_file_set():
         if token == '"${release_license_files[@]}"':
             names += licenses.group(1).split()
             signed_licenses = True
+        elif token == '"${release_macos_files[@]}"':
+            names += macos.group(1).split()
         elif "$" in token or '"' in token:
             raise ValueError(f"scripts/release/build lists an unexpected word {token!r}")
         else:
