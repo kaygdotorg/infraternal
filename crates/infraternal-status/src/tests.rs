@@ -1267,3 +1267,44 @@ fn launchd_start_step_quotes_unsafe_paths() {
         r"'/Users/O'\''Neil/My Agents/x.plist'"
     );
 }
+
+/// `mesh up`/`mesh down` print the job detection found: its own label (current or older) and
+/// its plist under the registered home, quoted for an apostrophe in the account folder (#802).
+#[test]
+fn user_job_steps_name_the_detected_label_and_quoted_plist() {
+    let fixture = Fixture::new();
+    let agents = fixture.root.join("O'Neil/Library/LaunchAgents");
+    fs::create_dir_all(&agents).unwrap();
+    let system = fixture.root.join("LaunchDaemons");
+    fs::create_dir_all(&system).unwrap();
+    let plist = agents.join("org.infraternal.agent.plist");
+    fs::write(&plist, "").unwrap();
+    let units = super::macos::units(&system, Some(&agents), |_| {
+        Some(vec!["/usr/local/bin/infraternal".into(), "agent".into()])
+    });
+    let job = super::macos::MacosUserJob::from_unit(
+        &units[0],
+        Ok(super::macos::LaunchdStatus::default()),
+    )
+    .unwrap();
+    let uid = nix::unistd::Uid::effective();
+    assert_eq!(job.label, "org.infraternal.agent");
+    assert_eq!(job.status, Ok(super::macos::LaunchdStatus::default()));
+    assert_eq!(job.plist, plist);
+    assert_eq!(
+        job.start_step(),
+        format!(
+            "launchctl bootstrap gui/{uid} {}",
+            super::macos::shell_word(&plist)
+        )
+    );
+    assert!(
+        job.start_step().contains(r"O'\''Neil"),
+        "{}",
+        job.start_step()
+    );
+    assert_eq!(
+        job.stop_step(),
+        format!("launchctl bootout gui/{uid}/org.infraternal.agent")
+    );
+}

@@ -82,7 +82,7 @@ mod macos;
 
 /// The read-only launchd result used by both status commands on macOS.
 #[cfg(target_os = "macos")]
-pub use macos::{LaunchdStatus, macos_user_service};
+pub use macos::{LaunchdStatus, MacosUserJob, macos_user_job, macos_user_service};
 
 /// Mesh interface created by the mesh component.
 const MESH_INTERFACE: &str = "infraternal0";

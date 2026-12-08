@@ -619,28 +619,18 @@ fn run_mesh_service(
         // In user mode (the Mac default) the mesh runs inside the infraternal agent's LaunchAgent;
         // there is no system job for `mesh up`/`mesh down` to start or stop. Say so and give the
         // commands that do work, instead of "PermissionDenied" from the system job (#802, D311).
+        // The printed step names the job detection found (label and plist under the account's
+        // registered home), quoted for the shell, so it never disagrees with what was detected.
         if matches!(operation, "up" | "down")
             && !system_service
-            && matches!(
-                infraternal_status::macos_user_service(&infraternal_status::Roots::detect()),
-                Ok(Some(_))
-            )
+            && let Some(job) =
+                infraternal_status::macos_user_job(&infraternal_status::Roots::detect())
+            && job.status.is_ok()
         {
-            let plist = std::env::var_os("HOME")
-                .map_or_default(std::path::PathBuf::from)
-                .join("Library/LaunchAgents")
-                .join(format!(
-                    "{}.plist",
-                    infraternal_plugin_mesh::macos_user_mode::AGENT_LABEL
-                ));
-            let uid = nix::unistd::Uid::effective();
             let step = if operation == "down" {
-                format!(
-                    "launchctl bootout gui/{uid}/{}",
-                    infraternal_plugin_mesh::macos_user_mode::AGENT_LABEL
-                )
+                job.stop_step()
             } else {
-                format!("launchctl bootstrap gui/{uid} '{}'", plist.display())
+                job.start_step()
             };
             return emit(
                 CommandResult::new(
@@ -3512,8 +3502,8 @@ fn run_remote_agent(
     #[cfg(all(target_os = "macos", feature = "plugin-mesh"))]
     if matches!(action, AgentAction::Run)
         && data.is_none()
-        && let Ok(Some(service)) =
-            infraternal_status::macos_user_service(&infraternal_status::Roots::detect())
+        && let Some(job) = infraternal_status::macos_user_job(&infraternal_status::Roots::detect())
+        && let Ok(service) = job.status
         && service.running
     {
         return output::refuse(
@@ -3521,7 +3511,7 @@ fn run_remote_agent(
             operation,
             &format!(
                 "The infraternal agent already runs on this Mac as {}{}.",
-                infraternal_plugin_mesh::macos_user_mode::AGENT_LABEL,
+                job.label,
                 service
                     .pid
                     .map_or_else(String::new, |pid| format!(" (process {pid})"))

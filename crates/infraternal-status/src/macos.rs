@@ -1,7 +1,10 @@
 //! Finds installed launchd jobs and checks the dynamically assigned mesh tunnel.
 
 use crate::{Activity, Kind, Scope, Unit, option};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Read the two installer jobs independently. Older labels remain readable until `up` migrates them.
 pub(super) fn units(
@@ -135,11 +138,71 @@ impl LaunchdStatus {
 /// Returns a short reason when launchd cannot report the installed user job.
 #[cfg(target_os = "macos")]
 pub fn macos_user_service(roots: &crate::Roots) -> Result<Option<LaunchdStatus>, &'static str> {
+    macos_user_job(roots).map(|job| job.status).transpose()
+}
+
+/// The installed user-mode `LaunchAgent` exactly as the probe found it on disk (#802).
+///
+/// Commands that print a `launchctl` step take the label and property list from here rather
+/// than rebuilding them from `$HOME` or a fixed label, so the printed command always names
+/// the job that detection saw, under the account's registered home, quoted for the shell.
+#[derive(Clone, Debug)]
+pub struct MacosUserJob {
+    /// The launchd label of the job that was found, e.g. `kayg.infraternal.agent`.
+    pub label: String,
+    /// The job's property list, under the account's registered home.
+    pub plist: PathBuf,
+    /// What launchd reports about the job, or a short reason it could not answer.
+    pub status: Result<LaunchdStatus, &'static str>,
+}
+
+impl MacosUserJob {
+    /// Build the description from a probed user unit and launchd's answer for it.
+    ///
+    /// Returns `None` for a unit without a property list (a systemd unit), which is never
+    /// a `LaunchAgent`.
+    pub(super) fn from_unit(
+        unit: &Unit,
+        status: Result<LaunchdStatus, &'static str>,
+    ) -> Option<Self> {
+        Some(Self {
+            label: unit.name.clone(),
+            plist: unit.launchd.clone()?,
+            status,
+        })
+    }
+
+    /// The copy-pasteable command that loads (and so starts) this job again.
+    #[must_use]
+    pub fn start_step(&self) -> String {
+        format!(
+            "launchctl bootstrap gui/{} {}",
+            nix::unistd::Uid::effective(),
+            shell_word(&self.plist)
+        )
+    }
+
+    /// The copy-pasteable command that unloads (and so stops) this job.
+    #[must_use]
+    pub fn stop_step(&self) -> String {
+        format!(
+            "launchctl bootout gui/{}/{}",
+            nix::unistd::Uid::effective(),
+            shell_word(Path::new(&self.label))
+        )
+    }
+}
+
+/// Find the installed user-mode `LaunchAgent` and ask launchd about it (#802).
+///
+/// Returns `None` when no user-mode job is installed for this account.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn macos_user_job(roots: &crate::Roots) -> Option<MacosUserJob> {
     local_units(roots)
         .iter()
         .find(|unit| unit.scope == Scope::User)
-        .map(service_status)
-        .transpose()
+        .and_then(|unit| MacosUserJob::from_unit(unit, service_status(unit)))
 }
 
 /// Query the actual installed launchd job for the machine overview.
