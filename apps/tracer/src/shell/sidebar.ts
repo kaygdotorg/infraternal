@@ -227,9 +227,16 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
   let active = "";
   /** The hosts folded on this device. Kept across redraws and reloads; a host that left the list keeps its entry until it is unfolded. */
   const foldedGroups = readFolded();
+  /**
+   * Keeps a host's fold on this device and moves the sidebar's one tab stop if the fold hid it. Folding the host of the row on screen
+   * would otherwise leave the only `tabIndex = 0` on a hidden session, and Tab would skip the whole tree. A focused row that is still
+   * listed keeps the stop, so folding another host from the keys does not take it away.
+   */
   const keepFold = (id: string, open: boolean): void => {
     if (open) foldedGroups.delete(id); else foldedGroups.add(id);
     writeLocal(FOLDED_KEY, JSON.stringify([...foldedGroups]));
+    const focused = document.activeElement;
+    roving(focused instanceof HTMLElement && blocks.contains(focused) && focused.matches(ROWS) && !folded(focused) ? focused : undefined);
   };
   /** Whether a row is hidden by a fold: of a folded section, or of a folded host. */
   const folded = (row: HTMLElement): boolean => Boolean(row.closest(".bm-sec:not([data-open]) .bm-fold, .bm-row[data-folded]"));

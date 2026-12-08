@@ -146,6 +146,17 @@ test("from the keys a host folds with Left and Return and unfolds with Right, an
   await page.keyboard.press("Escape");
 });
 
+test("folding the host of the session on screen moves the sidebar's one tab stop to the host [J691s, D492]", async ({ page }) => {
+  await withTwoSessions(page, 1440, 900);
+  // The session on screen holds the tab stop; folding its host hides it, so the stop must move to the host or Tab skips the tree.
+  await page.locator(".sh-sidebar .bm-sec[data-id='console'] .bm-leaf[data-depth='1']").first().click();
+  await expect(page).toHaveURL(/#\/console\/terminal\//, { timeout: 30_000 });
+  await hostRow(page).click();
+  await expect(hostRow(page)).toHaveAttribute("aria-expanded", "false");
+  const stops = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".sh-sidebar .sh-tree [tabindex='0']")].map((row) => ({ host: row.matches(".bm-subhead"), shown: row.getClientRects().length > 0 && getComputedStyle(row).visibility !== "hidden" })));
+  expect(stops, "one tab stop, on the folded host").toEqual([{ host: true, shown: true }]);
+});
+
 test("a tap on the host only folds; its row menu opens the machine [J691s, D492]", async ({ page }) => {
   await withTwoSessions(page, 1440, 900, "build-01");
   const before = page.url();
