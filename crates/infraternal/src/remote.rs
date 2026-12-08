@@ -253,7 +253,32 @@ fn unsafe_file(owned: bool, mode: u32) -> io::Error {
     }
 }
 
+/// Where `agent join` and `agent run` keep the identity when no `--data` is given.
+///
+/// On Linux it is `$XDG_DATA_HOME/infraternal/agent` (`~/.local/share/...`). On macOS it is
+/// the folder `infraternal up` installs into, so a plain `infraternal agent run` on a joined Mac
+/// finds the identity its launchd agent uses: `~/Library/Application Support/infraternal/agent`
+/// for a person, `/var/lib/infraternal/agent` for root (the `up --system` install). Before
+/// #802 a Mac used the Linux folder, which never holds an identity there.
 pub(crate) fn default_data() -> io::Result<PathBuf> {
+    #[cfg(all(target_os = "macos", feature = "plugin-mesh"))]
+    {
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(PathBuf::from("/var/lib/infraternal/agent"));
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(refused)?;
+        Ok(infraternal_plugin_mesh::macos_user_mode::user_install_base(&home).join("agent"))
+    }
+    #[cfg(not(all(target_os = "macos", feature = "plugin-mesh")))]
+    default_xdg_data()
+}
+
+/// The Linux default for [`default_data`]: `$XDG_DATA_HOME/infraternal/agent`.
+#[cfg(not(all(target_os = "macos", feature = "plugin-mesh")))]
+fn default_xdg_data() -> io::Result<PathBuf> {
     let root = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

@@ -3435,6 +3435,31 @@ fn run_remote_agent(
             Exit::Usage,
         );
     }
+    // A plain `agent run` on a Mac uses the install's own identity (see `default_data`). While
+    // the LaunchAgent already runs that identity, a second copy would fight it for the server
+    // link, so refuse and point at `status` instead (#802). The LaunchAgent itself always passes
+    // --data, so it never meets this check.
+    #[cfg(all(target_os = "macos", feature = "plugin-mesh"))]
+    if matches!(action, AgentAction::Run)
+        && data.is_none()
+        && let Ok(Some(service)) =
+            infraternal_status::macos_user_service(&infraternal_status::Roots::detect())
+        && service.running
+    {
+        return output::refuse(
+            json,
+            operation,
+            &format!(
+                "The infraternal agent already runs on this Mac as {}{}.",
+                infraternal_plugin_mesh::macos_user_mode::AGENT_LABEL,
+                service
+                    .pid
+                    .map_or_else(String::new, |pid| format!(" (process {pid})"))
+            ),
+            "infraternal status",
+            Exit::NotAllowed,
+        );
+    }
     let Ok(data) = data.map_or_else(remote::default_data, Ok) else {
         return output::refuse(
             json,
@@ -3444,6 +3469,23 @@ fn run_remote_agent(
             Exit::Failed,
         );
     };
+    // `agent run` needs an enrolled identity. Without one, say so and name the folder that was
+    // checked, instead of starting and failing with a generic link error (#802, D311).
+    if matches!(action, AgentAction::Run)
+        && std::fs::symlink_metadata(data.join("identity.json"))
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        return output::refuse(
+            json,
+            operation,
+            &format!(
+                "This machine has not joined a server: there is no infraternal agent identity in {}.",
+                data.display()
+            ),
+            "infraternal up <server>",
+            Exit::NotFound,
+        );
+    }
     // D356: access records persist beside the identity, inside the install
     // (an installed root agent's data directory is under /var/lib/infraternal).
     infraternal_agent::access_files::keep_records_in(&data.join("access-records"));

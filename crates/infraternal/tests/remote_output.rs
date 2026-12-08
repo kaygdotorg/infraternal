@@ -29,6 +29,20 @@ fn remote_refusal_matches_its_declared_cli_output() {
     assert_eq!(value["command"], "agent run");
     assert_eq!(value["state"], "refused");
     assert_eq!(value["ok"], false);
+    // No identity: the refusal says the machine has not joined, names the folder it checked
+    // and how to join, and exits 4 (not found), before any connection is tried (#802, D311).
+    assert_eq!(output.status.code(), Some(4));
+    let message = value["message"].as_str().expect("message");
+    assert!(message.contains("has not joined a server"), "{message}");
+    assert!(message.contains(&data.display().to_string()), "{message}");
+    assert_eq!(value["next"][0], "infraternal up <server>");
+    assert_eq!(
+        serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter::<serde_json::Value>()
+            .count(),
+        1,
+        "no progress line before the refusal"
+    );
 
     let action = infraternal_plugin_remote::cli::agent_actions()
         .into_iter()

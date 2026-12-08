@@ -1899,3 +1899,31 @@ async fn a_failed_join_asks_the_server_to_drop_its_record() {
         assert!(request.contains("\"unfinished\":true"), "{request}");
     }
 }
+
+/// Without `--data`, `agent run` and `agent join` use the folder `infraternal up` installs into on
+/// a Mac, so a joined Mac's plain `infraternal agent run` finds its identity (#802).
+#[cfg(all(target_os = "macos", feature = "plugin-mesh"))]
+#[test]
+fn macos_default_agent_data_is_the_up_install_folder() {
+    let expected = if nix::unistd::Uid::effective().is_root() {
+        PathBuf::from("/var/lib/infraternal/agent")
+    } else {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        infraternal_plugin_mesh::macos_user_mode::user_install_base(&home).join("agent")
+    };
+    assert_eq!(default_data().unwrap(), expected);
+    assert!(!expected.to_string_lossy().contains(".local/share"));
+}
+
+/// Linux keeps the XDG data folder for a manual `agent join` / `agent run`.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn linux_default_agent_data_is_the_xdg_folder() {
+    let data = default_data().unwrap();
+    assert!(data.ends_with("infraternal/agent"), "{}", data.display());
+    assert!(
+        !data
+            .to_string_lossy()
+            .contains("Library/Application Support")
+    );
+}
