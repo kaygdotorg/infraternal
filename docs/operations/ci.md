@@ -50,6 +50,9 @@ How it fits together:
   with less than 80 GiB free, is deleted and the slot starts cold. The job's
   short private `TMPDIR` (`~/.t/r<run id><lane initial>`) is deleted when it
   ends.
+- Each lane's output is also kept on its host for 7 days in
+  `~/.cache/ci/logs/<UTC time>-<commit>-<lane>.log`; the job's first lines
+  name the host and file.
 
 Trust boundary: a host executor has no isolation. Anyone who can push a branch
 to `kayg/infraternal` can run any code as `infraternal` on the machine. Keep

@@ -148,10 +148,19 @@ jobs:
           # SIGHUP and break the hangup tests.
           # `|| code=$?` keeps `set -e` from ending the step before the exit
           # status is printed.
+          # A copy of the lane's output stays on the host for a week, so the
+          # job that pushed can read it over ssh (the Forgejo log needs a
+          # browser session). With pipefail the status is the gate's, not tee's.
+          logs="$HOME/.cache/ci/logs"
+          mkdir -p "$logs"
+          find "$logs" -name '*.log' -mtime +7 -delete || :
+          log="$logs/$(date -u +%Y%m%dT%H%M%SZ)-${SHA:0:10}-$LANE.log"
+          echo "lane log on $(hostname): $log"
           code=0
           started=$SECONDS
           nix develop -c env TMPDIR="$tmp" CARGO_TARGET_DIR="$target" \
-            CARGO_INCREMENTAL="$incremental" scripts/verify lane "$LANE" || code=$?
+            CARGO_INCREMENTAL="$incremental" scripts/verify lane "$LANE" 2>&1 |
+            tee "$log" || code=$?
           echo "VERIFY_LANE=$LANE VERIFY_EXIT=$code VERIFY_SECONDS=$((SECONDS - started))"
           exit "$code"
 
