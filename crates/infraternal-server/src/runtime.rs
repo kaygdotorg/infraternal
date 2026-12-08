@@ -2700,7 +2700,8 @@ mod tests {
     }
 
     /// A key scope is not a machine grant. A failing logs read does not take
-    /// the rest of the server's API down.
+    /// the rest of the server's API down. A key withdrawn mid-read stays ended
+    /// (#580), so the role checks run with a freshly issued key.
     #[cfg(all(feature = "remote", feature = "mesh"))]
     #[tokio::test]
     async fn logs_ownership_fences_reads_and_role_failure_leaves_server_ready() {
@@ -2761,11 +2762,29 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("UPDATE api_keys SET dead=0 WHERE token_hash=?")
-            .bind(crate::auth::hash(key))
-            .execute(&pool)
-            .await
-            .unwrap();
+        // The refusal ended the withdrawn key for good: its verifier row moved
+        // to the metadata-only history (#580), so no later write can revive it.
+        let withdrawn_verifiers: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM api_keys WHERE token_hash=?")
+                .bind(crate::auth::hash(key))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(withdrawn_verifiers, 0);
+        // The role half of the test needs a live bearer, so issue a fresh one
+        // with the same scopes instead of reviving the ended key.
+        let key = "fixture-logs-reader-after-withdrawal";
+        sqlx::query(
+            "INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead)
+             VALUES(?,?,'fixture','[\"logs:read\",\"status:read\"]',?,?,0)",
+        )
+        .bind(crate::auth::hash(key))
+        .bind(person.to_string())
+        .bind(now)
+        .bind(now + 3600)
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query("UPDATE users SET owner=0 WHERE id=?")
             .bind(person.to_string())
             .execute(&pool)
@@ -4391,6 +4410,15 @@ mod temporal_admission_tests {
     }
 }
 
+/// How long a test waits to open a SQLite pool on disk before calling it stuck.
+///
+/// A hang guard, not a speed check. Opening a pool creates the database and switches it to WAL,
+/// which waits on fsync. On a CI host busy linking release builds, that wait passed 30 s and 60 s
+/// and failed two tests with `PoolTimedOut` (#798). Only a disk that is really stuck runs out
+/// this bound. Product pools keep their own acquire timeouts.
+#[cfg(test)]
+pub(crate) const TEST_POOL_OPEN_HANG: Duration = Duration::from_secs(300);
+
 /// Share the live runtime pool with verification so connection replacement keeps authority.
 #[cfg(all(test, feature = "remote", feature = "ssh"))]
 pub(crate) async fn test_open_database(
@@ -4412,7 +4440,7 @@ pub(crate) async fn test_open_database(
         .busy_timeout(Duration::from_secs(5));
     let pool = SqlitePoolOptions::new()
         .max_connections(8)
-        .acquire_timeout(Duration::from_secs(60))
+        .acquire_timeout(TEST_POOL_OPEN_HANG)
         .idle_timeout(None)
         .max_lifetime(None)
         .connect_with(options)

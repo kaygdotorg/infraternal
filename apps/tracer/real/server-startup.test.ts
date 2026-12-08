@@ -17,7 +17,7 @@ async function probeFailedStartup(protocol: RealServerProtocol): Promise<{ reaso
 import { startRealServer } from ${JSON.stringify(resolve(import.meta.dirname, 'server.ts'))};
 import { createServer } from 'node:net';
 import { mkdir, mkdtemp, symlink, unlink, rm, readdir, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname } from 'node:path';
 const target=process.env.CARGO_TARGET_DIR;
 const parent=target?.startsWith(homedir()+'/.cache/codex-scratch/')?dirname(target):homedir()+'/.cache/codex-scratch/fixture-server-startup';
@@ -27,7 +27,9 @@ const root=await mkdtemp(parent+'/startup-test-');
 const dist=await mkdtemp(parent+'/startup-web-');
 await writeFile(dist+'/index.html','<!-- Role: inert web input for the failed-startup cleanup fixture. -->');
 process.env.TRACER_DIST=dist;
-const alias=homedir()+'/.cache/codex-scratch/u'+process.pid.toString(36);
+// A short alias: the session socket under it must fit a Unix socket path (about 107 bytes),
+// and ~/.cache/codex-scratch is too long for a longer user name such as the CI user's (#798).
+const alias=tmpdir()+'/u'+process.pid.toString(36);
 await symlink(root,alias);
 process.env.INFRATERNAL_BIN='/bin/false';
 process.env.INFRATERNAL_TEST_STATE_ROOT=alias;
