@@ -7,8 +7,11 @@ async fn cancelled_invitation_retires_after_sqlite_busy_timeout() {
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
     let root = std::env::temp_dir().join(format!("retire-{}", Uuid::new_v4().simple()));
     std::fs::create_dir(&root).unwrap();
+    // The acquire bound is only a hang guard for opening the pool on a busy CI disk (#798). The
+    // BUSY behaviour under test comes from the 20 ms busy timeout below, short on purpose.
     let pool = SqlitePoolOptions::new()
         .max_connections(2)
+        .acquire_timeout(crate::runtime::TEST_POOL_OPEN_HANG)
         .connect_with(
             SqliteConnectOptions::new()
                 .filename(root.join("ledger.sqlite"))
