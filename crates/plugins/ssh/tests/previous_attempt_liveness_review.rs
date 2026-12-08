@@ -87,6 +87,8 @@ fn check(home: &Path, path: Option<&OsString>) -> Output {
     command.output().unwrap()
 }
 
+/// An open descriptor on the unfinished setup keeps it live (73) whether the
+/// check is reached through the real home or a permitted alias of it (#195).
 #[test]
 fn home_alias_keeps_open_setup_descriptor_live() {
     let scratch = common::scratch();
