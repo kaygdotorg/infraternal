@@ -25,7 +25,7 @@ GATE_ROWS = [
     "Traefik component manifest", "release component publication", "release signer",
     "staged Mac signing", "test", "VNC Apple account probe", "tracer unit suite",
     "browser extension tests", "SSH inode reuse fixture", "shim process-per-user",
-    "shim feature sets", "cargo-deny", "gate architecture", "doc coverage ratchet",
+    "shim feature sets", "cargo-deny", "server feature-gated tests compile", "gate architecture", "doc coverage ratchet",
     "shape lints off (D351)", "doc comments on diff", "fixed test waits", "TypeScript gate",
 ]
 FINAL_ONLY_ROWS = [

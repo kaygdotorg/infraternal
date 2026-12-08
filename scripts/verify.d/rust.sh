@@ -466,6 +466,33 @@ rust_check_browser_core() {
     scripts/build-secrets-wasm --check
 }
 
+# The "server feature-gated tests compile" row (#798). Type-checks every server
+# target with the features no other row enables: native-streams, desktop,
+# mesh-transport-proof, staging-trust and parser-checks. Their tests were compiled
+# out of every gate build, so they rotted unseen: a desktop protocol field added
+# later broke two of them, and 23 fail when run (T798-pipe on #798). This row only
+# compiles them; running them waits for those fixes.
+#
+# staging-trust bakes a staging signer into the build and refuses to build without
+# INFRATERNAL_STAGING_PUBLIC_KEY. The row makes one Ed25519 key per target directory
+# and deletes its private half at once, so the key cannot sign anything and the
+# path and contents stay the same between runs (a new key per run would recompile
+# the server every time). Nothing built here ships.
+rust_check_server_features() {
+    local keys key
+    # The build script wants an absolute path.
+    keys="$(realpath -m -- "${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}/staging-check")" || return
+    key="$keys/staging.pub"
+    if [[ ! -s "$key" ]]; then
+        mkdir -p -m 0700 "$keys" || return
+        rm -f -- "$keys/staging" "$keys/staging.pub"
+        ssh-keygen -q -t ed25519 -N '' -C '' -f "$keys/staging" || return
+        rm -f -- "$keys/staging"
+    fi
+    INFRATERNAL_STAGING_PUBLIC_KEY="$key" cargo check --locked -p infraternal-server --all-targets \
+        --features native-streams,desktop,mesh-transport-proof,staging-trust,parser-checks
+}
+
 # The shim's library tests under each shim feature set the product ships (#555).
 # Feature-only tests are compiled out of other builds, so a feature set that no
 # row runs can ship broken tests, and its `cfg(not(...))` tests never run at all.
@@ -844,6 +871,8 @@ rust_lane_scripts_checks() {
     # The Mac signing script runs here against stand-ins for Apple's tools (D321, #580).
     rust_run_gate "staged Mac signing" python3 scripts/release/sign_staged_test.py
     rust_run_gate "cargo-deny" cargo deny check
+    # A Rust check, but arch-neutral and short when warm, so it sits in the lane with slack.
+    rust_run_gate "server feature-gated tests compile" rust_check_server_features
     rust_run_gate "gate architecture" python3 scripts/test-verify-architecture.py
     rust_run_gate "doc coverage ratchet" verify_doc_coverage
     rust_run_gate "shape lints off (D351)" python3 scripts/test-shape-lints.py
