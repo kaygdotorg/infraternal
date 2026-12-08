@@ -373,22 +373,42 @@ pub(crate) fn mesh_status(data: &Path, json: bool) -> std::process::ExitCode {
             json,
             Exit::Ok,
         ),
-        Err(error) => super::report_failure_as(
-            "server mesh status",
-            "The running server's Mesh identity could not be verified.",
-            format!(
-                "The private control or public state read failed ({:?}).",
-                error.kind()
-            ),
-            json,
-            if error.kind() == io::ErrorKind::PermissionDenied {
-                Exit::NotAllowed
-            } else if error.kind() == io::ErrorKind::NotFound {
-                Exit::NotFound
-            } else {
-                Exit::Failed
-            },
-        ),
+        Err(error) => {
+            // Say what was wrong in words and where it looked, not an error kind (#794).
+            let shown = data.display();
+            let (message, details, next, exit) = match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => (
+                    format!("No infraternal server is running with its data in {shown}."),
+                    "Its control socket is missing or nobody answers on it.".to_owned(),
+                    "Run this on the server machine, or pass --data with the running server's data folder.",
+                    Exit::NotFound,
+                ),
+                io::ErrorKind::PermissionDenied => (
+                    format!("This account may not read the server's data in {shown}."),
+                    "Only root or the account the server runs as may ask it.".to_owned(),
+                    "Run it as root on the server machine, for example with sudo.",
+                    Exit::NotAllowed,
+                ),
+                _ => (
+                    "The running server's Mesh identity could not be verified.".to_owned(),
+                    "Its saved Mesh key is unreadable or its copies disagree.".to_owned(),
+                    "Check the server's log, then run this again.",
+                    Exit::Failed,
+                ),
+            };
+            emit(
+                CommandResult::new(
+                    "server mesh status",
+                    CommandState::Failed,
+                    message,
+                    serde_json::json!({"running": false, "public_key_fingerprint": ""}),
+                )
+                .with_details(details)
+                .with_next_step(next),
+                json,
+                exit,
+            )
+        }
     }
 }
 
