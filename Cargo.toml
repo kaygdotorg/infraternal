@@ -172,6 +172,25 @@ opt-level = 3
 [profile.test.package.blake2]
 opt-level = 3
 
+# The mesh guard's flood tests (`handshake_admission::flood_fairness`, #483) push about 1.8 million
+# MAC1-valid initiations and up to 90,000 X25519 key agreements through the real guard per
+# simulation. Unoptimised, X25519 (curve25519-dalek) and the MAC1 hashing that GotaTun's handshake
+# crate instantiates from the generic BLAKE2s code took about 85% of their CPU: on build-std
+# (aarch64) the six tests fell from 404 to 69 CPU-seconds, and they took 1,300-2,400 s each on a
+# loaded gate host (#798). Release builds already optimise both crates. Only codegen changes:
+# debug assertions and overflow checks still follow the profile, and every test keeps its packets.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.test.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.gotatun-noise]
+opt-level = 3
+
+[profile.test.package.gotatun-noise]
+opt-level = 3
+
 # Debug and test builds keep only line tables for GotaTun, the mesh engine (#260). Its full
 # debug info pushed the debug `infraternal` test binary past the 512 MiB bound the restart
 # admission code allows for a running development image. Release builds carry no debug info.
