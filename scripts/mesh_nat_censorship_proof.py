@@ -75,6 +75,8 @@ the GotaTun engine (#260).
 Use `--direct-case` to exercise traffic from both ends, coordinator unavailability,
 or a healthy path with 1% loss and 200 ms jitter. The inherited control fixture can
 forward private wakes for the already admitted pair.
+When a case fails, the outer process prints the tail of each node's log, so the gate
+log shows the failure even though the gate deletes its scratch directory.
 
 NAT model
 ---------
@@ -103,6 +105,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -121,6 +124,8 @@ LOAD_SECONDS = 8.0
 DPI_LOAD_SECONDS = 24.0
 # Span the existing WireGuard keepalive interval when comparing idle costs.
 DIRECT_CUT_IDLE_SECONDS = 30
+# How many lines of each node's log a failed case prints.
+FAILURE_LOG_LINES = 40
 # The documentation prefix that plays the public internet.
 CORE_PREFIX = "198.51.100"
 # Where the server's own node sits on the public core in the product model.
@@ -2317,7 +2322,9 @@ def inner(args: argparse.Namespace) -> int:
                           args.cut_phase_ms, args.direct_cut_phase_ms, args.direct_case,
                           not args.skip_direct_idle)
     except Exception as error:
-        row = {"scenario": scenario.name, "harness_error": f"{type(error).__name__}: {error}"}
+        # The traceback names the step that failed, for example which node call hung.
+        row = {"scenario": scenario.name, "harness_error": f"{type(error).__name__}: {error}",
+               "harness_trace": traceback.format_exc()}
     print("ROW " + json.dumps(row, sort_keys=True), flush=True)
     return 0
 
@@ -2387,6 +2394,33 @@ def outer(args: argparse.Namespace) -> int:
             "wall_seconds")}), flush=True)
         if args.report:
             write_report(args, rows)
+    failed = verdict(args, rows)
+    if failed:
+        print_node_logs(rows)
+    return failed
+
+
+def print_node_logs(rows: list[dict[str, object]]) -> None:
+    """Print the end of every node log of a failed run to stderr.
+
+    The gate deletes the scratch directory when the row ends, so without this a failure
+    on a CI host leaves nothing to read but the one-line verdict (#798).
+    """
+    for row in rows:
+        for path in row.get("node_logs") or []:
+            try:
+                lines = Path(path).read_text(errors="replace").splitlines()
+            except OSError as error:
+                lines = [f"unreadable: {error}"]
+            print(f"--- {path} (last {FAILURE_LOG_LINES} of {len(lines)} lines)", file=sys.stderr)
+            for line in lines[-FAILURE_LOG_LINES:]:
+                print(line, file=sys.stderr)
+        if row.get("harness_trace"):
+            print(f"--- harness traceback\n{row['harness_trace']}", file=sys.stderr, end="")
+
+
+def verdict(args: argparse.Namespace, rows: list[dict[str, object]]) -> int:
+    """Judge the rows of a cut run and print its one-line summary; 0 means it passed."""
     if args.quic_cuts:
         cuts = [row.get("quic_cut") or {} for row in rows]
         recovered = [cut["first_reply_ms"] for cut in cuts
