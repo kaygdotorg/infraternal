@@ -146,7 +146,7 @@ fn saved_shell_automation_uses_an_owner_only_socket_directory() {
 
 /// The #797 verbs are registered, have skills, and refuse bad input before connecting.
 #[test]
-fn wait_watch_rename_and_windows_are_registered_with_skills() {
+fn wait_watch_rename_windows_and_tmux_are_registered_with_skills() {
     for args in [
         vec!["sessions", "wait", "--help"],
         vec!["sessions", "watch", "--help"],
@@ -155,8 +155,10 @@ fn wait_watch_rename_and_windows_are_registered_with_skills() {
         vec!["windows", "open", "--help"],
         vec!["windows", "focus", "--help"],
         vec!["windows", "close", "--help"],
+        vec!["tmux", "--help"],
         vec!["skill", "sessions", "wait"],
         vec!["skill", "windows", "open"],
+        vec!["skill", "tmux"],
     ] {
         let out = run(&args);
         assert!(
@@ -192,6 +194,9 @@ fn new_verbs_refuse_bad_input_with_the_fix() {
         ],
         vec!["sessions", "rename", "local:build", "../bad"],
         vec!["windows", "open", "local:build", "--note", "a\u{7}b"],
+        vec!["tmux", "attach", "-t", "build"],
+        vec!["tmux", "kill-server"],
+        vec!["tmux", "new-session", "-c", "/tmp"],
     ] {
         // `--state` belongs to the sessions and windows groups; tmux takes its words as they are.
         let mut args = vec!["--json", tail[0]];

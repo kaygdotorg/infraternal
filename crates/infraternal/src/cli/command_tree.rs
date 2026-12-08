@@ -267,6 +267,13 @@ fn build_node(node: &CommandNode<'_>, inherited: &[Arg]) -> Command {
             if action.command == ["sessions", "new"] && name == "command" {
                 argument = argument.num_args(1..).last(true);
             }
+            // tmux words keep their own options (`send-keys -t x`), so clap must not read them.
+            if action.command == ["tmux"] && name == "args" {
+                argument = argument
+                    .value_name("TMUX COMMAND")
+                    .allow_hyphen_values(true)
+                    .trailing_var_arg(true);
+            }
             // `windows open x --beside` alone means beside the window this runs in (D491).
             if action.command.first().is_some_and(|word| word == "windows")
                 && matches!(name.as_str(), "beside" | "below")

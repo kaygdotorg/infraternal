@@ -21,7 +21,57 @@ pub use visible::Visible;
 pub fn actions() -> Vec<infraternal_plugin_api::ActionDefinition> {
     let mut actions = metadata::actions();
     actions.extend(windows::actions());
+    actions.push(tmux_action());
     actions
+}
+
+/// `infraternal tmux <command> …`: the tmux-compatible subset (D311, D314, D491). The CLI
+/// reads the tmux words itself and runs each as the `sessions` or `windows` verb it means,
+/// so this definition only gives the command its help, skill and trailing words.
+fn tmux_action() -> infraternal_plugin_api::ActionDefinition {
+    use infraternal_plugin_api::{
+        ActionContract, ActionDefinition, ActionEffect, ActionTarget, CliDryRun, CliHandler,
+        JsonSchema,
+    };
+    ActionDefinition::new(
+        ["tmux"],
+        "Run a tmux command from the supported subset on your sessions.",
+        "Use the tmux commands you know on your own sessions on this host.",
+        [
+            "Supported: new-session, send-keys, capture-pane, list-sessions, kill-session, split-window.",
+            "split-window puts a new session beside (-h) or below (-v) the window this runs in.",
+            "Anything else answers \"not supported\"; nothing ever attaches.",
+        ],
+        JsonSchema::object(
+            [
+                (
+                    "state".to_owned(),
+                    JsonSchema::string("Private state folder of the local infraternal agent."),
+                ),
+                (
+                    "args".to_owned(),
+                    JsonSchema::array(
+                        JsonSchema::string("A tmux word."),
+                        "The tmux command and its options, such as send-keys -t build make Enter.",
+                    ),
+                ),
+            ],
+            ["args".to_owned()],
+        ),
+        JsonSchema::command_result_with(JsonSchema::empty_object()),
+        ActionContract::new(
+            ActionTarget::Session,
+            ActionEffect::Write,
+            "sessions.tmux",
+            CliDryRun::Unsupported,
+        ),
+    )
+    .with_cli_handler(CliHandler::Sessions)
+    .with_cli_positionals(["args"])
+    .with_example(
+        "infraternal tmux send-keys -t build 'make test' Enter",
+        "Type make test and press Enter in the session named build.",
+    )
 }
 
 /// Validate a request for one local action id (`sessions.read`, `windows.open`)
