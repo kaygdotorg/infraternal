@@ -17,7 +17,7 @@ import type { MeshSource } from "../canvas/mesh/source";
 import type { VaultSource } from "./sections/secrets-source";
 import type { PublishSource } from "./sections/publish.on-demand";
 import type { ContainerSource } from "./sections/containers.on-demand";
-import { mountShell, sectionLabel, type Shell } from "./index";
+import { mountShell, sectionLabel, type NavigationTarget, type Shell } from "./index";
 import { createShellLayout } from "./layout";
 import { createWindowRegistry } from "./registry";
 import type { AddHostServices } from "./sections/add-host.on-demand";
@@ -153,6 +153,22 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     canPersist: (target) => { const definition = registry.get(target); return Boolean(definition?.route) && definition?.persist !== false; },
     refuse: (message) => { core.toast.show({ message, tone: "error" }); },
   });
+  /**
+   * Gives each host caption of the Console rows its machine page, for the caption's "Open machine" menu row (a tap on the caption
+   * folds its sessions, owner 2026-12-08: "Tap folds"). The mesh knows a machine by its name, as the phone's machine pill does;
+   * a host the mesh does not know (or a mesh that is not ready) gets no such row.
+   */
+  const withMachines = (rows: NavigationTarget[]): NavigationTarget[] => {
+    if (mesh.status() !== "ready" || !mesh.canView()) return rows;
+    const nodes = [...mesh.data().nodes.values()];
+    const hosts = services.console.sessions.hosts();
+    return rows.map((row) => {
+      if (!row.group) return row;
+      const name = hosts.find((host) => host.id === row.group!.id)?.name;
+      const node = name === undefined ? undefined : nodes.find((candidate) => candidate.name === name);
+      return node ? { ...row, group: { ...row.group, machine: { section: "mesh", kind: "node", ref: String(node.id) } } } : row;
+    });
+  };
   const mounted = mountShell({
     core, registry, layout, ...(services.person ? { person: services.person } : {}),
     ...(restored ? { restored } : {}),
@@ -166,7 +182,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       commands, layout, stage: core.stage, canSave: () => canSave,
       say: (message) => { core.toast.show({ message, tone: "ok" }); },
     }),
-    navigation: () => [...consoleNavigation(services.console), ...meshNavigation(mesh), ...(services.secrets ? secretsNavigation(services.secrets) : []), ...(publishNavigation?.() ?? []), ...(containersNavigation?.() ?? [])],
+    navigation: () => [...withMachines(consoleNavigation(services.console)), ...meshNavigation(mesh), ...(services.secrets ? secretsNavigation(services.secrets) : []), ...(publishNavigation?.() ?? []), ...(containersNavigation?.() ?? [])],
     createStrip: (host) => mountShellStrip({
       ...host, layout, stage: core.stage,
       listWidth: () => cssPixels(core.stage, "--sh-min-list", 260),

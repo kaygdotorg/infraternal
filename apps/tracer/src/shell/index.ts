@@ -28,8 +28,11 @@ export interface NavigationTarget {
   readonly icon?: string;
   /** The row's own words in the sidebar, where its group already says the rest. */
   readonly name?: string;
-  /** The caption the row belongs under: a host above its sessions. Rows of one group follow each other. */
-  readonly group?: { readonly id: string; readonly label: string };
+  /**
+   * The caption the row belongs under: a host above its sessions. Rows of one group follow each other. A tap on the caption folds
+   * its rows (owner, 2026-12-08: "Tap folds"); `machine` is the page its row menu opens ("Open machine"), when there is one.
+   */
+  readonly group?: { readonly id: string; readonly label: string; readonly machine?: WindowTarget };
   /** A session's state and what happened in it since the person looked. */
   readonly state?: "open" | "detached" | "exited";
   readonly mark?: "output" | "ok" | "fail";
@@ -186,6 +189,8 @@ export function mountShell(options: ShellOptions): Shell {
   const destinations = new Map<string, ShellAddress>();
   /** The product's own data for each sidebar row, by the same id. */
   const navigationRows = new Map<string, NavigationTarget>();
+  /** The machine page of each host caption in the sidebar, by the caption's row id, for its "Open machine" menu row. */
+  const groupMachines = new Map<string, WindowTarget>();
 
   /** Writes on explicit change. History traversal updates the view without appending an entry. */
   const writeAddress = (replace = false): void => {
@@ -253,7 +258,10 @@ export function mountShell(options: ShellOptions): Shell {
       if (!hash || hash === `#/${section}` || destinations.has(hash)) continue;
       destinations.set(hash, { section, target: row.target });
       navigationRows.set(hash, row);
-      if (row.group && row.group.id !== group) leaves.push({ id: `group:${row.group.id}`, label: row.group.label, heading: true, line: ICON.host });
+      if (row.group && row.group.id !== group) {
+        leaves.push({ id: `group:${row.group.id}`, label: row.group.label, heading: true, line: ICON.host });
+        if (row.group.machine) groupMachines.set(`group:${row.group.id}`, row.group.machine);
+      }
       group = row.group?.id ?? "";
       // A row of a group (a session of a host) is that group's child in the tree: one level under its caption, with its own branch.
       leaves.push({
@@ -269,6 +277,7 @@ export function mountShell(options: ShellOptions): Shell {
   const refreshNavigation = (): void => {
     destinations.clear();
     navigationRows.clear();
+    groupMachines.clear();
     const place = layout.current().current;
     const focus = layout.active().focus;
     const target = focus ? slots.get(focus)?.item.target : undefined;
@@ -316,8 +325,16 @@ export function mountShell(options: ShellOptions): Shell {
     refreshNavigation();
   };
 
-  /** What a row's menu offers. A section's head offers nothing that a row below does not. */
+  /** What a row's menu offers. A section's head offers nothing that a row below does not. A host's caption opens its machine. */
   const rowActions = (id: string): RowAction[] => {
+    const machine = groupMachines.get(id);
+    // It goes to the machine's page as a row of the Mesh list does, and closes the phone's drawer as a row does.
+    if (machine) return [{ id: "open-machine", label: "Open machine", icon: ICON.host, run: () => {
+      layout.endPreview(false);
+      goAddress({ section: machine.section, target: machine });
+      if (narrow.matches) { sidebarOpen = false; syncSidebar(); }
+      writeAddress();
+    } }];
     const address = destinations.get(id);
     if (!address) return [];
     if ("workspace" in address) return options.workspaces?.menu(address.workspace) ?? [];
