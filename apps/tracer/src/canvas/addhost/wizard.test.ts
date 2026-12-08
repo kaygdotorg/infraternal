@@ -28,6 +28,10 @@ test("a saved-key prompt completing after close never starts an SSH attempt", as
 });
 
 
+/**
+ * A wizard on the authority page with `service` as its provisioning service, built without the DOM. `observed`
+ * records the page it moves to, the batches it starts and how often it tells the page that it unlocked (#807).
+ */
 function authorityWizard(service: object) {
   const observed: { page?: string; batches: boolean[]; unlocked: number } = { batches: [], unlocked: 0 };
   const wizard = Object.assign(Object.create(Wizard.prototype) as {

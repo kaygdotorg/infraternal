@@ -602,6 +602,10 @@ export class Wizard {
     this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back">Back</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="unlock-authority">${svg(ICON.shieldCheck)}<span>Confirm with passkey</span></button>`);
   }
 
+  /**
+   * Confirms the administrator passkey to unlock (or first create) host connections, then resumes the batch. A
+   * successful unlock also tells the page (`sink.unlocked`), so its shared lock view stops offering one (#807).
+   */
   private async unlockAuthority(): Promise<void> {
     if (this.busy || !this.deps.service.unlockAuthority) return;
     this.setBusy(true);

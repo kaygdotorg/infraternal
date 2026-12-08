@@ -31,8 +31,11 @@ import { startHost } from "./ssh-host";
 const enabled = process.env.USER_MODE_HOST_E2E === "1";
 /** `phone` runs the flow at iPhone size with touch; anything else is a desktop window. */
 const phone = process.env.ADDHOST_807_VIEWPORT === "phone";
+/** The account's real home: a user-mode install writes its launcher and unit here, as on a person's machine. */
 const home = homedir();
+/** The launcher a user-mode install leaves; `finally` runs its `uninstall --yes` so the next run starts clean. */
 const launcher = join(home, ".local/bin/infraternal");
+/** The user service a user-mode install creates; the spec refuses to start if one already exists. */
 const unitFile = join(home, ".config/systemd/user/infraternal-agent.service");
 
 /** Run `systemctl --user` and return its trimmed standard output, whatever its exit status. */

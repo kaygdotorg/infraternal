@@ -117,6 +117,10 @@ export interface EnrolledHost {
   mode: "rootless" | "root";
 }
 
+/**
+ * What the wizard tells the page around it: hosts that finished enrolling, hosts it wants opened, and lock changes it
+ * caused. The composition root implements it; every hook beyond `enrolled` is optional.
+ */
 export interface AddHostSink {
   /** Start optional local renderer preparation alongside sign-in. */
   prepareTerminal?(): void;
