@@ -535,12 +535,20 @@ pub(crate) fn local_daemon(binary: &Path, state: &Path) -> (Child, EmbeddedAgent
     )
 }
 
-// Match production's durable SQLite storage. Cancelling pool checkout can
-// discard its connection before ownership reaches the caller; the last
-// in-memory connection would then erase the schema, unrelated to transaction
-// cancellation. Each namespace lifecycle owns a fresh file outside the repo.
+/// Opens a durable file-backed SQLite pool for one namespace lifecycle.
+///
+/// It matches production's durable SQLite storage. Cancelling pool checkout can
+/// discard its connection before ownership reaches the caller; the last
+/// in-memory connection would then erase the schema, unrelated to transaction
+/// cancellation. Each lifecycle owns a fresh file outside the repo, under the
+/// private test state root (`INFRATERNAL_TEST_STATE_ROOT`, else the system temp
+/// directory). The file is scratch, not evidence, so it does not go to
+/// [`proof_scratch`]: that default is one person's home and refused the CI user
+/// with EACCES (#798).
 pub(crate) async fn namespace_pool(options: sqlx::sqlite::SqlitePoolOptions) -> sqlx::SqlitePool {
-    let scratch = proof_scratch();
+    let scratch = std::env::var_os("INFRATERNAL_TEST_STATE_ROOT")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("mesh-namespace-pools");
     std::fs::create_dir_all(&scratch).unwrap();
     let database = scratch.join(format!("namespace-{}.sqlite", Uuid::new_v4()));
     options
