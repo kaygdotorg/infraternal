@@ -80,6 +80,8 @@ def docs_only(path):
 # Train.gate_estimate): a cold `scripts/verify fast`, and one that reuses the run's build folder.
 FIRST_GATE_GUESS = 45 * 60
 WARM_GATE_GUESS = 30 * 60
+# The private ref a dry run moves instead of `dev`.
+DRY_DEV = "refs/merge-train/dry-dev"
 # Who the train's merge commits and green tags are from (the repository's one identity).
 IDENTITY = ["-c", "user.name=kayg", "-c", "user.email=mail@kayg.org"]
 # The commit status the branch gate leaves: "<workflow name> / <job name> (<event>)".
@@ -319,6 +321,9 @@ class Train:
         self.started = clock()
         self.landed, self.dropped, self.gates = [], [], 0
         self.spent = False  # the budget stopped this run with branches still waiting
+        # Tag objects this run already batched or dropped. A dry run leaves every ready tag in
+        # place, so without this a dropped branch would be dropped (and reported) on every pass.
+        self.seen = set()
 
     # dev ---------------------------------------------------------------------------------------
 
@@ -327,9 +332,9 @@ class Train:
         real = self.git.fetch()
         if not self.dry_run:
             return real
-        if not self.git.ok("rev-parse", "-q", "--verify", "refs/merge-train/dry-dev"):
-            self.git("update-ref", "refs/merge-train/dry-dev", real)
-        return self.git("rev-parse", "refs/merge-train/dry-dev")
+        if not self.git.ok("rev-parse", "-q", "--verify", DRY_DEV):
+            self.git("update-ref", DRY_DEV, real)
+        return self.git("rev-parse", DRY_DEV)
 
     def next_green(self):
         """The next free green number: one more than the highest `green/<n>` tag."""
@@ -349,7 +354,7 @@ class Train:
         """
         if self.dry_run:
             number = self.next_green()
-            self.git("update-ref", "refs/merge-train/dry-dev", candidate, base)
+            self.git("update-ref", DRY_DEV, candidate, base)
             return number
         for attempt in range(2):
             number = self.next_green()
@@ -414,6 +419,8 @@ class Train:
         base = self.dev()
         ready = []
         for entry in ready_entries(self.git):
+            if entry["tag_object"] in self.seen:
+                continue
             if self.git.ok("merge-base", "--is-ancestor", entry["sha"], base):
                 log("already_in_dev", name=entry["name"], sha=entry["sha"])
                 self.unmark(entry)
@@ -457,17 +464,20 @@ class Train:
         dropped anything while branches were waiting: the next run would start from the same
         queue, so the CLI exits non-zero and the run shows red instead of looping quietly.
         """
-        seen = set()
+        if self.dry_run:
+            # Every dry run starts from origin's dev, not from where an earlier dry run in this
+            # clone left its private ref, so two dry runs measure the same thing.
+            self.git("update-ref", DRY_DEV, self.git.fetch())
         while not self.spent:
             # A branch the train already handled in this run is not taken again: a dry run
             # leaves its ready tags in place, and a dropped one stays dropped until marked again.
-            entries = [e for e in self.collect() if e["tag_object"] not in seen][: self.batch]
+            entries = self.collect()[: self.batch]
             if not entries:
                 break
             if self.out_of_time():
                 self.out_of_budget(entries)
                 break
-            seen.update(e["tag_object"] for e in entries)
+            self.seen.update(e["tag_object"] for e in entries)
             log("batch_started", branches=[e["name"] for e in entries], dry_run=self.dry_run)
             stack = [entries]
             while stack:
@@ -528,6 +538,7 @@ class Train:
     def drop(self, entry, reason):
         """Take a branch out of the queue and tell its issue why. The job fixes the branch, gates
         the new head and marks it ready again."""
+        self.seen.add(entry["tag_object"])
         self.dropped.append({"name": entry["name"], "sha": entry["sha"], "reason": reason})
         log("dropped", name=entry["name"], sha=entry["sha"], reason=reason)
         self.unmark(entry)

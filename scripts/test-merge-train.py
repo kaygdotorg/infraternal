@@ -329,6 +329,27 @@ class TrainTests(unittest.TestCase):
         self.assertEqual(self.forge.comments, [])
         self.assertEqual(self.forge.statuses, [])
 
+    def test_dry_run_drops_a_branch_once(self):
+        """A dry run keeps the ready tags, so a dropped branch must not be dropped on every pass."""
+        failed = self.branch("j1-failed", {"a.rs": "a\n"})
+        self.branch("j2-ok", {"b.rs": "b\n"})
+        self.forge.states = {failed: "failure"}
+        summary = self.train(dry_run=True).run()
+        self.assertEqual([e["name"] for e in summary["dropped"]], ["j1-failed"])
+        self.assertEqual([e["name"] for e in summary["landed"]], ["j2-ok"])
+
+    def test_each_dry_run_starts_from_origin_dev(self):
+        """A second dry run in the same clone gates the same branch again on origin's dev, not
+        on the private ref the first one advanced (where the branch looks merged already)."""
+        self.branch("j1-a", {"a.rs": "a\n"})
+        first = self.train(dry_run=True).run()
+        second = self.train(dry_run=True).run()
+        self.assertEqual(len(self.gate.gated), 2)
+        self.assertEqual([e["name"] for e in second["landed"]], ["j1-a"])
+        origin_dev = self.remote("refs/heads/dev")
+        for summary in (first, second):
+            self.assertEqual(self.git("rev-parse", f"{summary['dev']}^1"), origin_dev)
+
     def test_lightweight_tag_is_ignored(self):
         """A plain `git tag ready/x` has no merge message, so the train leaves it alone."""
         sha = self.branch("j1-a", {"a.rs": "a\n"}, ready=False)
