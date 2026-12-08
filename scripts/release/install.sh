@@ -11,7 +11,8 @@
 #   curl -fsSL https://infraternal.com/install.sh | sh -s -- --channel edge
 #   sh install.sh [--channel stable|edge] [--output PATH]
 #   sh install.sh --join https://server.example [--channel stable|edge] [--root]
-# --root adds the Mac as a system service that runs before anyone signs in.
+# --root adds the Mac as a system service that runs before anyone signs in. It keeps the Mac on
+# the mesh but opens no shells there (D354); the web install wizard never passes it (#799).
 # Treat the whole stream as one command. The final closing parenthesis must be the last byte.
 (
 main() {
@@ -145,7 +146,7 @@ main() {
     printf 'Using release origin: %s\n' "$origin" >&2
   fi
 
-  # The web install wizard's "Install as root" switch; only a Mac join has a system mode.
+  # Only a Mac join has a system mode (`up --system`).
   [ "$root" -eq 0 ] || [ "$join" -eq 1 ] || usage
   os="$(uname -s)"
   arch="$(uname -m)"
@@ -442,6 +443,9 @@ EOF
       printf 'Release        %s (%s)\n' "$version" "$channel"
       printf 'Install path   /Library/Application Support/infraternal\n'
       printf 'Administrator  Needed to install the system service\n'
+      # Said before the consent prompt: a root agent opens person logins only where systemd can prove a
+      # revoked login is gone (D354), so this Mac gets the mesh and no shells (#799).
+      printf 'Shells         None. A Mac added as root stays on the mesh only\n'
     else
       printf 'Service        Runs while you are signed in\n'
       printf 'Release        %s (%s)\n' "$version" "$channel"

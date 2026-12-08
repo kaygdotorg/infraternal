@@ -36,7 +36,7 @@ export interface InstallWizardState {
   channel: ReleaseChannel;
   /** Public HTTPS origin of the user's infraternal server when `mode === "join"`. */
   server: string;
-  /** When true, passes `--root` to install a system service instead of a rootless user agent. */
+  /** When true, passes `--root` to install a system service instead of a rootless user agent; never for a Mac (D354). */
   root: boolean;
 }
 
@@ -196,7 +196,10 @@ export function buildInstallCommand(siteOrigin: string, state: InstallWizardStat
     args.push("--join", shellQuoteArg(server));
     // No --name: every host joins under the hostname it reports (D339, #716), and the installer
     // refuses options it does not know (#799).
-    if (state.root) args.push("--root");
+    // A Mac joined as root runs no person logins (D354: no systemd to prove a revoked login is gone), so the wizard,
+    // whose job is a host you can open shells on, never asks for root on a Mac (#799). `up --system` stays for a
+    // headless, mesh-only Mac (docs: Joining machines).
+    if (state.root && state.platform !== "macos") args.push("--root");
   }
   const base = `curl -qfsSL --proto-redir '=https' ${cleanOrigin}/install`;
   return args.length ? `${base} | sh -s -- ${args.join(" ")}` : `${base} | sh`;

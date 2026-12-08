@@ -374,20 +374,22 @@ test("the published installer adds a Mac only when its programs are signed by ou
   expect(other.stderr).not.toContain(TEAM);
 });
 
-test("--root adds the Mac as a system service, and only a Mac join takes it (#799)", async () => {
+test("--root adds the Mac as a mesh-only system service, and only a Mac join takes it (#799)", async () => {
   const script = await readFile(INSTALL_SCRIPT, "utf8");
   expect(script).toContain('"$cli" up --system -- "$server"');
   const published = publishedInstaller(script, TEAM);
 
-  // The web install wizard's "Install as root" reaches the summary before the terminal check.
+  // The summary, shown before the terminal check and the consent prompt, says a root Mac gets no shells (D354).
   const system = await runMacJoin(published, TEAM, ["--root"]);
   expect(system.stderr).toContain("Run this command in Terminal to continue.");
   expect(system.stdout).toContain("System service, runs before anyone signs in");
+  expect(system.stdout).toContain("Shells         None. A Mac added as root stays on the mesh only");
   expect(system.stdout).toContain("/Library/Application Support/infraternal");
   expect(system.stdout).not.toContain("~/Library");
 
   const user = await runMacJoin(published, TEAM);
   expect(user.stdout).toContain("Runs while you are signed in");
+  expect(user.stdout).not.toContain("Shells");
 
   // The server download has no system mode: --root without --join is a usage error, before any download.
   const server = await runInstall(INSTALL_SCRIPT, ["--root"], "http://127.0.0.1:9");

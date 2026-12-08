@@ -461,11 +461,12 @@ const WIZARD_COMMANDS: readonly WizardCommandCase[] = [
     expectedShArgs: ["--join", "https://ssh.example.test"],
   },
   {
-    label: "Wizard join macOS (edge, root)",
+    // A Mac joined as root opens no shells (D354), so the wizard never passes --root for one, even when set (#799).
+    label: "Wizard join macOS (edge, root ignored)",
     command: buildInstallCommand(DEFAULT_SITE_ORIGIN, { mode: "join", platform: "macos", channel: "edge", server: "https://ssh.example.test", root: true }),
     expectProtoRedir: true,
     expectedUrl: "https://infraternal.com/install",
-    expectedShArgs: ["--channel", "edge", "--join", "https://ssh.example.test", "--root"],
+    expectedShArgs: ["--channel", "edge", "--join", "https://ssh.example.test"],
   },
   {
     label: "Wizard join Linux (edge, server with an apostrophe, root)",

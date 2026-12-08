@@ -174,10 +174,14 @@ export async function enhanceInstallPage(
     joinCard.dataset.installJoinFields = "";
 
     const platformWrap = document.createElement("div");
+    // Filled in below. A Mac joined as root opens no shells (D354), so a Mac has no "Install as root" row (#799).
+    let rootRowEl: HTMLElement | undefined;
     const syncVisibility = (): void => {
       const joining = state.mode === "join";
       platformWrap.hidden = !joining;
       joinCard.hidden = !joining;
+      // `.ui-setting` sets its own display, so the `hidden` attribute alone would not hide the row.
+      if (rootRowEl) rootRowEl.style.display = state.platform === "macos" ? "none" : "";
     };
 
     const modeTabs = createCapsuleTabs(
@@ -201,6 +205,7 @@ export async function enhanceInstallPage(
       state.platform,
       (id) => {
         state.platform = id as InstallPlatform;
+        syncVisibility();
         updateCommand();
       },
       "Target platform",
@@ -246,6 +251,7 @@ export async function enhanceInstallPage(
     rootRow.root.classList.add("ui-list-tint");
 
     // No Host name row: every host joins under the hostname it reports (D339, #799).
+    rootRowEl = rootRow.root;
     joinCard.append(serverRow, rootRow.root);
     wizardEl.replaceChildren(tabRow, joinCard);
     syncVisibility();

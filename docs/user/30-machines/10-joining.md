@@ -73,6 +73,10 @@ infraternal up --system https://infra.example.org
 
 Root mode asks for `sudo` once and installs a system `LaunchDaemon` instead of a per-user `LaunchAgent`.
 
+A Mac in root mode stays on the mesh, but infraternal opens no shells on it: a root infraternal agent opens logins only where systemd can prove that a revoked login is gone, and macOS has no systemd. To open shells on a Mac, use user mode. The web install wizard always joins a Mac in user mode.
+
+Without `sudo`, `infraternal status` shows the root-mode service as running but can't read its details. Run `sudo infraternal status` to see them.
+
 ## Approving a phone or tablet
 
 > [!NOTE] What works today
