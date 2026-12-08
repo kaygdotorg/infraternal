@@ -1,4 +1,5 @@
-//! The browser extension's fixed-purpose adapter to the shared composite signer.
+//! Fixed-purpose adapters to the shared composite signer: the browser extension's profile
+//! key and, with the `release` feature, the release-signer Worker's manifest key (#823).
 #![cfg(target_arch = "wasm32")]
 
 use infraternal_sig::{BROWSER_EXTENSION_CONTEXT, SECRET_KEY_BYTES, SecretKey};
@@ -72,4 +73,41 @@ pub fn verify_profile(public: &[u8], message: &[u8], proof: &[u8]) -> bool {
             )
         })
         .is_ok()
+}
+
+/// The composite public key of a release signing key given as its 64 seed bytes.
+///
+/// The release-signer Worker compares this with its configured public key before it signs,
+/// so a mismatched pair never publishes a signature nobody can verify.
+///
+/// # Errors
+///
+/// Returns an error if the seed has the wrong size.
+#[cfg(feature = "release")]
+#[wasm_bindgen]
+pub fn release_public_key(seeds: &[u8]) -> Result<Vec<u8>, JsError> {
+    Ok(release_key(seeds)?.public_key().to_bytes().to_vec())
+}
+
+/// Sign a release `SHA256SUMS` with the release manifest context; returns the raw
+/// `SHA256SUMS.csig` bytes.
+///
+/// # Errors
+///
+/// Returns an error if the seed has the wrong size or the shared signer fails.
+#[cfg(feature = "release")]
+#[wasm_bindgen]
+pub fn sign_release(seeds: &[u8], manifest: &[u8]) -> Result<Vec<u8>, JsError> {
+    let signature = infraternal_sig::release::sign_manifest(&release_key(seeds)?, manifest)
+        .map_err(|error| JsError::new(&error.to_string()))?;
+    Ok(signature.as_bytes().to_vec())
+}
+
+/// Rebuild a release key from its seeds; the Rust copy is wiped when the key drops.
+#[cfg(feature = "release")]
+fn release_key(seeds: &[u8]) -> Result<SecretKey, JsError> {
+    let seeds: [u8; SECRET_KEY_BYTES] = seeds
+        .try_into()
+        .map_err(|_| JsError::new("Wrong release key seed size"))?;
+    Ok(SecretKey::from_seed_bytes(Zeroizing::new(seeds)))
 }
