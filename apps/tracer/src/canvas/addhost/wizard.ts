@@ -602,6 +602,7 @@ export class Wizard {
       if (!this.alive || this.closing) return;
       if (!result.ok) { this.showError(result.message); return; }
       this.authorityReady = true;
+      this.deps.sink.unlocked?.();
       this.beginBatch(this.authorityRoot);
     } finally { this.setBusy(false); }
   }
@@ -618,6 +619,7 @@ export class Wizard {
       if (!this.alive || this.closing) return;
       if (!result.ok) { this.showError(result.message); return; }
       this.authorityReady = true;
+      this.deps.sink.unlocked?.();
       // A password or key is sent once and is gone after the attempt that used it (D274), so trying the host again
       // would only fail to sign in. Ask for it again, saying why, instead of a retry that cannot work.
       const method = job.view.authentication?.method;

@@ -29,12 +29,12 @@ test("a saved-key prompt completing after close never starts an SSH attempt", as
 
 
 function authorityWizard(service: object) {
-  const observed: { page?: string; batches: boolean[] } = { batches: [] };
+  const observed: { page?: string; batches: boolean[]; unlocked: number } = { batches: [], unlocked: 0 };
   const wizard = Object.assign(Object.create(Wizard.prototype) as {
     alive: boolean; closing: boolean; authorityInitialized: boolean; authorityRoot: boolean;
     prepareAuthority(root: boolean): Promise<void>; unlockAuthority(): Promise<void>;
   }, {
-    alive: true, closing: false, busy: false, deps: { service },
+    alive: true, closing: false, busy: false, deps: { service, sink: { unlocked() { observed.unlocked++; } } },
     setBusy() {}, go(page: string) { observed.page = page; },
     beginBatch(root: boolean) { observed.batches.push(root); },
     showError() { throw new Error("unexpected authority refusal"); },
@@ -67,6 +67,14 @@ test("closing during CA confirmation never starts an SSH attempt", async () => {
   finish();
   await work;
   expect(observed.batches).toEqual([]);
+  expect(observed.unlocked).toBe(0);
+});
+
+test("the card's own unlock tells the page, so no later toast offers the same unlock again (#807)", async () => {
+  const { wizard, observed } = authorityWizard({ unlockAuthority: async () => undefined });
+  await wizard.unlockAuthority();
+  expect(observed.unlocked).toBe(1);
+  expect(observed.batches.length).toBe(1);
 });
 
 

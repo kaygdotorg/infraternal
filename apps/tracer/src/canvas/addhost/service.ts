@@ -132,4 +132,10 @@ export interface AddHostSink {
   openHost?(hostId: string): void;
   /** Whether this page lists the host. An id the page does not know would open a window titled with a raw UUID. */
   hasHost?(hostId: string): boolean;
+  /**
+   * Called after the wizard's own passkey step unlocked host connections. The page keeps one view of the lock for its
+   * toast, inbox, palette and host rows; without this it would still read "locked" from before the wizard, and offer
+   * "The server restarted…" with an Unlock as soon as the new host arrived (#807).
+   */
+  unlocked?(): void;
 }
