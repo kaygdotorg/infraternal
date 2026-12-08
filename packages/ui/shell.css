@@ -99,10 +99,18 @@
   display: inline-flex; align-items: center; justify-content: center; min-block-size: var(--ui-control-h); min-inline-size: var(--ui-control-h); gap: 0.375rem; padding-inline: 0.5rem;
   border: 1px solid transparent; border-radius: var(--r-pill); background: none; color: var(--fg); font: var(--ui-type-label); cursor: pointer;
 }
-.ui-accent-theme { border-color: var(--overlay-line) !important; padding-inline: 0.75rem !important; }
-.ui-accent-options button[aria-pressed="true"] { border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent); }
+/* "From theme" and "Custom" are the two pills with words; both have the same outline and height as each other and as the dots' hit
+   areas, so every row of the card has the same space above and below it (owner, 2026-12-08: "why is the vertical spacing inconsistent here?"). */
+.ui-accent-theme, .ui-accent-custom { border-color: var(--overlay-line) !important; padding-inline: 0.75rem !important; }
+.ui-accent-custom { padding-inline-end: 0.5rem !important; }
+/* One ring marks the choice, in the accent itself, so it shows the colour that was chosen (owner, 2026-12-08). */
+.ui-accent-options :is(button[aria-pressed="true"], .ui-accent-custom[data-pressed]) { border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent); }
 .ui-accent-swatch::before { content: ""; inline-size: 1.125rem; block-size: 1.125rem; border-radius: 50%; background: var(--swatch); }
-.ui-accent-custom input[type="color"] { inline-size: 1.75rem; block-size: 1.75rem; padding: 0; border: 0; background: transparent; cursor: pointer; }
+/* The custom colour is a dot of the same size as the swatches, inside its pill. */
+.ui-accent-custom input[type="color"] { inline-size: 1.125rem; block-size: 1.125rem; padding: 0; border: 0; border-radius: 50%; background: transparent; cursor: pointer; overflow: hidden; }
+.ui-accent-custom input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+.ui-accent-custom input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 50%; }
+.ui-accent-custom input[type="color"]::-moz-color-swatch { border: 0; border-radius: 50%; }
 .ui-accent-check { display: block; color: var(--ui-text-secondary); font: var(--sh-type-detail, var(--ui-type-label)); }
 .ui-accent-check:not(:empty) { margin-block-start: var(--sh-space-8, 0.5rem); }
 .ui-accent-check[data-low-contrast] { color: var(--warn); }
