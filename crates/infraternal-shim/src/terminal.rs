@@ -107,8 +107,9 @@ impl Terminal {
     pub(super) fn with_history_budget(cols: u16, rows: u16, history: usize) -> io::Result<Self> {
         Self::with_host_budget(cols, rows, history, None)
     }
-    /// A bounded terminal that also charges the host-wide native budget.
-    #[cfg(feature = "process-per-user")]
+    /// A bounded terminal that also charges the host-wide native budget. Only tests build one
+    /// this way; the host reserves the floor first ([`Self::with_host_floor`]).
+    #[cfg(all(test, feature = "process-per-user"))]
     pub(super) fn with_host_budget(
         cols: u16,
         rows: u16,
