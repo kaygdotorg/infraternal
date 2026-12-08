@@ -99,7 +99,7 @@ export function mountDeviceApprovalSuccess(host: HTMLElement, approved: Approved
   const join = approved.kind === "join_machine";
   const phone = approved.device !== undefined;
   const title = !join || phone ? "Device approved" : "Host approved";
-  host.innerHTML = `<section class="auth-screen" aria-label="${phone ? "Device approved" : join ? "Machine approved" : "Device sign-in approved"}">
+  host.innerHTML = `<section class="auth-screen" aria-label="${phone ? "Device approved" : join ? "Host approved" : "Device sign-in approved"}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <h1 id="device-approval-title">${title}</h1>
@@ -117,7 +117,7 @@ export function mountDeviceApprovalSuccess(host: HTMLElement, approved: Approved
 
 /** Show the pending request lookup and return the status text for a cooldown. */
 function renderChecking(host: HTMLElement, join: boolean): HTMLElement {
-  host.innerHTML = `<section class="auth-screen" aria-label="${join ? "Add machine approval" : "Device sign-in approval"}">
+  host.innerHTML = `<section class="auth-screen" aria-label="${join ? "Add host approval" : "Device sign-in approval"}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <h1 id="device-approval-title">${join ? "Add a host" : "Approve device sign-in"}</h1>
@@ -184,11 +184,11 @@ function renderJoinReview(host: HTMLElement, code: string, review: JoinApprovalR
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <h1 id="device-approval-title" class="device-approval-title"></h1>
-      <p class="auth-lede">A machine asked to join. Check it is yours, then approve it with your passkey.</p>
+      <p class="auth-lede">A host asked to join. Check it is yours, then approve it with your passkey.</p>
       ${CODE_BLOCK}
       <div class="device-approval-kv" id="device-approval-facts"></div>
       <label class="auth-check"><input id="device-approval-code-match" type="checkbox" /><span>I checked that the code and key match my terminal</span></label>
-      <p class="device-approval-note">Only approve a machine you started this on. Closing this page leaves it pending until it expires.</p>
+      <p class="device-approval-note">Only approve a host you started this on. Closing this page leaves it pending until it expires.</p>
       ${ACTION_BLOCK}
     </section>
   </section>`;

@@ -114,7 +114,7 @@ export const FIGURES: Figure[] = [
     crop: { around: (page) => page.locator(".sh-root [aria-current][data-window-id]"), air: 12 },
   },
   {
-    name: "add-machine",
+    name: "add-host",
     address: (scheme) => `/?mock=1&proto=product&fresh=1&theme=${scheme}#/mesh/add-host`,
     viewport: { desktop: { width: 900, height: 700 } },
     async prepare(page) {

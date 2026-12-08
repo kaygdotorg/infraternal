@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Role: the user-facing page "Updates and publish nodes from anywhere" (#686, D410). Published at /docs/reference/remote-actions/. It says what the code does today: the update actions and the publish node assignment on the server machine, from another machine, over the HTTP API and over MCP, with the scope and the grant each needs. -->
+<!-- Role: the user-facing page "Updates and publish nodes from anywhere" (#686, D410). Published at /docs/reference/remote-actions/. It says what the code does today: the update actions and the publish node assignment on the server host, from another host, over the HTTP API and over MCP, with the scope and the grant each needs. -->
 # Updates and publish nodes from anywhere
 
 Manage server updates and Publish nodes from another computer, a script or an AI tool.
@@ -25,7 +25,7 @@ A node with no tag needs a role that is not limited to a tag. A list shows only 
 
 - **In the app:** ordinary changes use the browser admin window. It is 60 minutes by default. The owner can set it to 5–1440 minutes. Some actions, such as removing a managed host, ask for their own tap each time.
 - **With a key:** ordinary changes use the scopes you approved. An action that needs its own tap returns an approval link for that exact action.
-- **On the server machine:** root, or the account the server runs as, needs no passkey.
+- **On the server host:** root, or the account the server runs as, needs no passkey.
 
 ## From the server host
 

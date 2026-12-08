@@ -473,7 +473,7 @@ signed list names it, verifies them with the same
 verifier as `restart --binary` (signed `SHA256SUMS`, `SHA256SUMS.sig` and
 `VERSION`) and keeps them in `<data>/updates/staged/`. The same version does
 nothing. A release whose signed list names no `infraternal` is refused before any
-image download ("the release does not publish a server image for this machine"):
+image download ("the release does not publish a server image for this host"):
 the `infraternal-<arch>-musl` files beside it are the add-host payloads, which have no
 `server` command and are never staged (J1134). Releases publish one server image,
 built for x86_64 (`scripts/release/build` pins it), so the check runs only on x86_64

@@ -1863,7 +1863,7 @@ fn hash_stream(input: &mut impl Read, mut output: Option<&mut fs::File>) -> io::
     }
 }
 
-/// Render the single system service installed by a fresh machine join.
+/// Render the single system service installed by a fresh host join.
 ///
 /// `ExecStartPre` relabels the binary `bin_t` before every start (#401).
 /// Install labels it once, but a later `restorecon` or full relabel puts it
@@ -1875,7 +1875,7 @@ fn hash_stream(input: &mut impl Read, mut output: Option<&mut fs::File>) -> io::
 #[cfg(target_os = "linux")]
 fn systemd_unit() -> String {
     format!(
-        "[Unit]\nDescription=Infraternal machine service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStartPre=-+/bin/sh -c \"[ ! -e /sys/fs/selinux/enforce ] || chcon -t bin_t {SERVICE_BINARY}\"\nExecStart={SERVICE_BINARY} agent run --data {SERVICE_DATA}\nRestart=on-failure\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n"
+        "[Unit]\nDescription=Infraternal host service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStartPre=-+/bin/sh -c \"[ ! -e /sys/fs/selinux/enforce ] || chcon -t bin_t {SERVICE_BINARY}\"\nExecStart={SERVICE_BINARY} agent run --data {SERVICE_DATA}\nRestart=on-failure\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 

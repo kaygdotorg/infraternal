@@ -134,7 +134,7 @@ Every command takes `--json`, and `infraternal skill sessions wait` (or any othe
 - **The device you used last.** Your other devices list the window too, but keep their own layout.
 - **Nothing steals the keys.** A new window shows a short highlight and its note, and the window you are typing in keeps the keyboard. Only `windows focus` moves it.
 - **No device open?** The command says "Queued, will show when you next open infraternal." A later command for the same session replaces the waiting one.
-- **On a phone too.** An iPhone shows the split like any other screen.
+- **On a phone too.** A phone places the window the same way. The page you are on stays; swipe or press › to see the new one.
 
 ### The tmux commands it understands
 
