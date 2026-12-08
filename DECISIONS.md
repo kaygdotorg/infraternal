@@ -7030,3 +7030,29 @@ access (#341 B19).
        deploys, so the test server runs the exact binary that ships.
      - **Rejected:** thin LTO for test deploys; changing production's
        optimisation level.
+491. **`infraternal windows` puts things on your screen (owner, 2026-12-08,
+     #797; amends D314's canvas bullet and its `split`/`close-window`
+     renames, keeps D288's boundaries):** asked with full context, kayg
+     answered "but we still do have a canvas? how do we grill this?" and
+     then, on the name: "the iphone can show splits and calling it canvas
+     right now sounds wrong because we did move from the infinite canvas to
+     the niri like canvas, what other name do you suggest? canvas is i guess
+     for any window, sessions for terminal windows right now right?"
+     - **Name: `windows`** (chosen over `workspace` and `screen`).
+       `sessions` are terminal sessions on a host and run with no screen;
+       `windows` are anything on your screen, the word the app uses for its
+       tiles (D418). Verbs: `infraternal windows` (list), `windows open
+       <host>:<session> [--beside|--below <window>] [--note '…'] [--workspace
+       <name>]`, `windows focus …`, `windows close …`. tmux `split-window`
+       maps to `windows open --beside/--below`. There is no `canvas` command
+       and no alias.
+     - **Which device acts: the last-used device**, the one touched most
+       recently. The others list the new window but keep their layout.
+     - **No device open: queue it and show it later.** The command succeeds
+       with "queued, will show when you next open infraternal". The window
+       and its note appear on the next open. A later command for the same
+       window replaces the queued one.
+     - **Never steal focus.** The window appears beside or below with a
+       short highlight and the note. Only `windows focus` moves the keyboard.
+     - **The iPhone shows splits**, so beside and below apply there too,
+       with no phone special case.
