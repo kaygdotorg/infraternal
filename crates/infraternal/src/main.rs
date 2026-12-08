@@ -616,6 +616,52 @@ fn run_mesh_service(
         let operation = action.command.last().map_or("", String::as_str);
         let system_service = system_service_requested(matches);
         let command = action.command.join(" ");
+        // In user mode (the Mac default) the mesh runs inside the infraternal agent's LaunchAgent;
+        // there is no system job for `mesh up`/`mesh down` to start or stop. Say so and give the
+        // commands that do work, instead of "PermissionDenied" from the system job (#802, D311).
+        if matches!(operation, "up" | "down")
+            && !system_service
+            && matches!(
+                infraternal_status::macos_user_service(&infraternal_status::Roots::detect()),
+                Ok(Some(_))
+            )
+        {
+            let plist = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default()
+                .join("Library/LaunchAgents")
+                .join(format!(
+                    "{}.plist",
+                    infraternal_plugin_mesh::macos_user_mode::AGENT_LABEL
+                ));
+            let uid = nix::unistd::Uid::effective();
+            let step = if operation == "down" {
+                format!(
+                    "launchctl bootout gui/{uid}/{}",
+                    infraternal_plugin_mesh::macos_user_mode::AGENT_LABEL
+                )
+            } else {
+                format!("launchctl bootstrap gui/{uid} '{}'", plist.display())
+            };
+            return emit(
+                CommandResult::new(
+                    command,
+                    CommandState::Refused,
+                    format!(
+                        "This Mac runs infraternal in user mode, where the mesh is part of the infraternal agent, so mesh {operation} does not apply."
+                    ),
+                    json!({"mode": "user"}),
+                )
+                .with_details(if operation == "down" {
+                    "Stopping the infraternal agent also stops remote access to this Mac until it starts again."
+                } else {
+                    "Starting the infraternal agent brings the mesh up with it."
+                })
+                .with_next_step(step),
+                json_output,
+                Exit::NotAllowed,
+            );
+        }
         if operation == "status" && !system_service {
             let roots = infraternal_status::Roots::detect();
             match infraternal_status::macos_user_service(&roots) {
@@ -631,6 +677,30 @@ fn run_mesh_service(
                         Ok(Some(status)),
                         infraternal_status::Scope::User,
                         json_output,
+                    );
+                }
+                // Neither a user-mode agent nor the root-mode Mesh job is installed: this Mac
+                // has not joined, so there is no service to call stopped (#802).
+                Ok(None)
+                    if std::fs::symlink_metadata(
+                        infraternal_plugin_mesh::macos_user_mode::DAEMON_PLIST,
+                    )
+                    .is_err() =>
+                {
+                    return emit(
+                        CommandResult::new(
+                            command,
+                            CommandState::Stopped,
+                            "Mesh is not set up on this Mac.",
+                            json!({"loaded": false, "running": false, "pid": null, "mode": "none"}),
+                        )
+                        .with_next_step("infraternal up <server>")
+                        .with_text_next(vec![
+                            "Join a server with infraternal up <server>; the mesh starts with it."
+                                .to_owned(),
+                        ]),
+                        json_output,
+                        Exit::Ok,
                     );
                 }
                 Ok(None) => {}
@@ -720,12 +790,13 @@ fn report_mesh_service_status_result(
         Ok(Some(status)) => {
             let (state, message, exit) =
                 mesh_status_result(operation, status.loaded, status.running, scope);
-            emit(
-                CommandResult::new(command, state, message, mesh_status_data(status, scope))
-                    .with_details(MESH_ENFORCEMENT_DETAILS),
-                json_output,
-                exit,
-            )
+            let mut result =
+                CommandResult::new(command, state, message, mesh_status_data(status, scope));
+            // Where access rules are enforced matters only while the mesh carries traffic.
+            if status.running {
+                result = result.with_details(MESH_ENFORCEMENT_DETAILS);
+            }
+            emit(result, json_output, exit)
         }
         Ok(None) => report_failure_as(
             &command,
