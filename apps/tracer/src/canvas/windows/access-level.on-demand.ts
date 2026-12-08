@@ -16,10 +16,17 @@
  * - Progress: the shared spinner with a warm tooltip that says what is happening (D139); with several machines one line each.
  * - Several machines (bulk): one consent and one password for every machine that allows sudo; the others are named and left out.
  *
+ * - Passwordless sudo (D139): consent, then one confirm with the passkey, no field.
+ * - Anything the machine or server refuses before or after a try (open terminals, the two-try wait, a dismissed passkey, a
+ *   rolled-back install) is one step with the service's sentence, Try again and Close.
+ *
+ * The same pane also fills a window of its own in the app shell (`shell/sections/host-access.on-demand.ts`, #824): `onClose`
+ * then closes that window.
+ *
  * Escape closes the pane first (it owns that key), and the popover after it. What the machine reports and what happens on a try come from the instance's `PrivilegeService` (sessions/privilege.ts);
  * this file only asks. Nothing is asked of the machine until the person presses ✓ on the consent.
  */
-import { ICON_ALERT, ICON_INFO, icon } from "../../../../../packages/ui/src/icons";
+import { ICON_ALERT, icon } from "../../../../../packages/ui/src/icons";
 import { PaneStepper } from "../../../../../packages/ui/src/pane-stepper";
 import { createSpinner } from "../../../../../packages/ui/src/spinner";
 import { mountStepStatus } from "../../../../../packages/ui/src/step-status";
@@ -29,7 +36,7 @@ import type { KeyValueRow } from "../../../../../packages/ui/src/kv-list";
 import { el } from "../dom";
 import { SESSION_ICON } from "../views/icons";
 import type { Ctx } from "../context";
-import type { Method, PrivilegeService, Probe } from "../sessions/privilege";
+import type { Method, Outcome, PrivilegeService, Probe, Stage } from "../sessions/privilege";
 
 /** Icon paths (a question mark in a circle) for the "what does this change" button. */
 const QUESTION = '<path d="M9.2 9.4a2.9 2.9 0 1 1 4.3 2.5c-.9.5-1.5 1.1-1.5 2.1M12 17.6v.01"/><circle cx="12" cy="12" r="9"/>';
@@ -38,8 +45,25 @@ const CROSS = '<path d="m7 7 10 10M17 7 7 17"/>';
 /** Icon paths (a tick) for the "continue" button. */
 const TICK = '<path d="m5.5 12.5 4 4 9-9"/>';
 
-/** What a consent pane needs: the canvas, the privilege service, the account name to show for a host, and a callback that repaints the row after a change. */
-export interface PrivilegeCardEnv { cx: Ctx; service: PrivilegeService; loginOf(host: string): string; /** Repaints the row (its mark and value) after a change. */ refresh(): void }
+/** The progress line for each stage of one machine's upgrade. */
+const STAGE_WORDS: Record<Stage, (host: string) => string> = {
+  checking: (host) => `Checking the password on ${host}…`,
+  installing: (host) => `Installing the system service on ${host}…`,
+  starting: (host) => `Starting the infraternal agent on ${host}…`,
+  handover: (host) => `Handing ${host} over…`,
+};
+
+/** What a consent pane needs: the privilege service, the account name to show for a host, and a callback that repaints the row after a change. */
+export interface PrivilegeCardEnv {
+  service: PrivilegeService;
+  loginOf(host: string): string;
+  /** Repaints the row (its mark and value) after a change. */
+  refresh(): void;
+  /** Opens the docs about full access. Absent where there are no docs: the ? button is then left out. */
+  docs?(): void;
+  /** Called after the pane closed (its window closes with it). */
+  onClose?(): void;
+}
 /** The consent pane for one machine. `toggle` opens or closes it, `close` closes it, `isOpen` says which, `dispose` removes it and its timers. */
 export interface PrivilegeCard { readonly el: HTMLElement; toggle(): void; close(): void; isOpen(): boolean; dispose(): void }
 
@@ -53,7 +77,10 @@ const listJoin = (names: string[]): string => names.length < 2 ? (names[0] ?? ""
  */
 export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): PrivilegeCard {
   installTooltipStyles();
-  const { cx, service } = env;
+  const { service } = env;
+  /** The name people read for a machine. */
+  const nm = (h: string): string => service.nameOf?.(h) ?? h;
+  let finished = false;
   const root = el("div", "ui-kv-panel cl-pv");
   const clip = el("div", "cl-pv-clip");
   const card = el("div", "cl-pv-card");
@@ -97,24 +124,25 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
 
   // ---- steps ----------------------------------------------------------------------------------------------------------
   const consent = (direction: 1 | -1 | 0 = 0): void => {
-    const who = listJoin(targets());
+    const who = listJoin(targets().map(nm));
     const many = bulk();
     const title = text("ui-confirm-tip-message", many ? `Allow full access on ${targets().length} computers?` : "Allow full access?");
     const lines = many
-      ? `The infraternal agent on ${who} runs without special privileges now. ${targets().length === 2 ? "Both" : "All"} let ${env.loginOf(host)} use sudo, so one password does it for all. ${left().length ? `${listJoin(left())} ${left().length > 1 ? "don't" : "doesn't"} allow sudo and ${left().length > 1 ? "are" : "is"} left out.` : ""}`
-      : `Right now the infraternal agent on ${host} runs without special privileges. With them it can manage a lot more. Do you consent to privileged access?`;
+      ? `The infraternal agent on ${who} runs without special privileges now. ${targets().length === 2 ? "Both" : "All"} let ${env.loginOf(host)} use sudo, so one password does it for all. ${left().length ? `${listJoin(left().map(nm))} ${left().length > 1 ? "don't" : "doesn't"} allow sudo and ${left().length > 1 ? "are" : "is"} left out.` : ""}`
+      : `Right now the infraternal agent on ${nm(host)} runs without special privileges. With them it can manage a lot more. Do you consent to privileged access?`;
     const body = text("ui-confirm-tip-detail", lines.trim());
-    const docs = iconButton("cl-pv-docs", "What changes? Read the docs", QUESTION, () => { if (cx.views.has("docs")) { close(); cx.nav.flyView("docs"); } else cx.toast.show({ message: "The documentation is not available on this instance.", icon: ICON_INFO }); });
+    const openDocs = env.docs;
+    const docs = openDocs ? iconButton("cl-pv-docs", "What changes? Read the docs", QUESTION, () => { close(); openDocs(); }) : undefined;
     const no = iconButton("ui-confirm-no", "Not now", CROSS, () => close());
     const yes = iconButton("ui-confirm-yes", many ? `Apply to all ${targets().length} hosts that allow sudo` : "Continue", TICK, () => { passwordStep(1); });
-    go(pane(title, body, bar(docs, no, yes)), direction, () => no.focus({ preventScroll: true }));
+    go(pane(title, body, bar(...(docs ? [docs] : []), no, yes)), direction, () => no.focus({ preventScroll: true }));
   };
 
   /** Which secret the machine wants, from what it reports. */
   const wording = (method: Method, denied: boolean): { title: string; field: string; note?: string } => {
     const login = env.loginOf(host);
     if (method === "sudo" || method === "doas") return { title: `Your ${method} password for ${login}`, field: `${method} password` };
-    return { title: `The root password for ${host}`, field: "root password", ...(denied ? { note: `${login} isn't allowed to use sudo on ${host}, so this needs the root password.` } : {}) };
+    return { title: `The root password for ${nm(host)}`, field: "root password", ...(denied ? { note: `${login} isn't allowed to use sudo on ${nm(host)}, so this needs the root password.` } : {}) };
   };
 
   const passwordStep = (direction: 1 | -1 | 0, error?: string): void => {
@@ -122,8 +150,20 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     void service.probe(host).then((probe) => {
       if (!open) return;
       if (!probe.reachable) { unreachable("offline", direction); return; }
-      drawPassword(probe, direction, error);
+      if (probe.refusal) { refusedStep(probe.refusal, direction); return; }
+      // The try is opened while the person types; a host that can't go on now says so before a password is typed.
+      void service.prepare?.(host).then((refusal) => { if (open && !busy && refusal && !refusal.ok) settle(refusal, 1); });
+      if (probe.passwordless) drawConfirm(probe, direction, error);
+      else drawPassword(probe, direction, error);
     });
+  };
+  /** Passwordless sudo (D139): nothing to type, one confirm (the passkey follows from this tap). */
+  const drawConfirm = (probe: Probe, direction: 1 | -1 | 0, error?: string): void => {
+    const title = text("ui-confirm-tip-message", `Confirm with your passkey`);
+    const detail = text("ui-confirm-tip-detail", [error, `${env.loginOf(host)} can use sudo on ${nm(host)} without a password, so your passkey is all it takes.`].filter(Boolean).join(" "));
+    const back = iconButton("ui-confirm-no", "Cancel", CROSS, () => close());
+    const yes = iconButton("ui-confirm-yes", "Give full access", TICK, () => { void run(probe.method, ""); });
+    go(pane(title, detail, bar(back, yes)), direction, () => yes.focus({ preventScroll: true }));
   };
   const drawPassword = (probe: Probe, direction: 1 | -1 | 0, error?: string): void => {
     const w = wording(probe.method, probe.denied);
@@ -164,32 +204,42 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
       const row = el("div", "cl-pv-run");
       const mark = el("span", "cl-pv-run-mark");
       const status = mountStepStatus(mark, "running");
-      mark.dataset.tip = `Giving the infraternal agent on ${h} full access`;
-      row.append(mark, el("span", "cl-pv-run-name", hosts.length > 1 ? h : `Giving ${h} full access…`));
-      return { h, row, status };
+      mark.dataset.tip = `Giving the infraternal agent on ${nm(h)} full access`;
+      const name = el("span", "cl-pv-run-name", hosts.length > 1 ? nm(h) : `Giving ${nm(h)} full access…`);
+      row.append(mark, name);
+      /** One machine: the line says where the upgrade is, so a minute of installing never looks stuck. */
+      const stage = (at: Stage): void => { if (hosts.length === 1) name.textContent = STAGE_WORDS[at](nm(h)); };
+      return { h, row, status, stage };
     });
     const list = el("div", "cl-pv-runs");
     list.setAttribute("role", "status");
     list.append(...rows.map((r) => r.row));
     go(pane(list), 1);
-    let failure: "wrong" | "timeout" | "offline" | undefined;
+    let failure: Exclude<Outcome, { ok: true }> | undefined;
     await Promise.all(rows.map(async (r, i) => {
       if (i) await new Promise((resolve) => window.setTimeout(resolve, 450 * i));
-      const out = await service.attempt(r.h, method, secret);
-      if (out.ok) r.status.set("done"); else { r.status.set("failed"); failure ??= out.reason; }
+      const out = await service.attempt(r.h, method, secret, r.stage);
+      if (out.ok) r.status.set("done"); else { r.status.set("failed"); failure ??= out; }
     }));
     busy = false;
     if (!open) return;
-    if (failure === "wrong") { passwordStep(-1, `That ${method === "root" ? "root " : ""}password didn't work. Try again.`); return; }
-    if (failure) { unreachable(failure, 1); return; }
+    if (failure) { settle(failure, 1, method); return; }
+    finished = true;
     window.setTimeout(() => { if (open) done(hosts); }, 700);
     env.refresh();
+  };
+
+  /** Shows what a failed try or a refused start means: the password step again, offline or no answer, or the service's sentence. */
+  const settle = (failure: Exclude<Outcome, { ok: true }>, direction: 1 | -1 | 0, method?: Method): void => {
+    if (failure.reason === "wrong") passwordStep(-1, `That ${method === "root" ? "root " : ""}password didn't work. Try again.`);
+    else if (failure.reason === "refused") refusedStep(failure.message, direction);
+    else unreachable(failure.reason, direction);
   };
 
   const done = (ran: string[]): void => {
     const mark = el("span", "cl-pv-done-tick");
     const t = tick(mark, false);
-    const message = text("ui-confirm-tip-message", ran.length > 1 ? `${listJoin(ran)} now have full access.` : `${host} now has full access.`);
+    const message = text("ui-confirm-tip-message", ran.length > 1 ? `${listJoin(ran.map(nm))} now have full access.` : `${nm(host)} now has full access.`);
     const p = pane(el("div", "cl-pv-run"));
     p.firstElementChild!.append(mark, message);
     go(p, 1);
@@ -201,10 +251,23 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     const head = el("div", "cl-pv-run");
     const sign = el("span", "cl-pv-alert");
     sign.innerHTML = icon(ICON_ALERT);
-    head.append(sign, text("ui-confirm-tip-message", why === "offline" ? `${host} can't be reached right now` : `${host} didn't answer in time`));
+    head.append(sign, text("ui-confirm-tip-message", why === "offline" ? `${nm(host)} can't be reached right now` : `${nm(host)} didn't answer in time`));
     const detail = text("ui-confirm-tip-detail", why === "offline"
       ? "Its infraternal agent isn't connected, so nothing was changed. Try again when it is back."
       : "Nothing was changed. The computer may be busy or the connection slow. Try again.");
+    const no = iconButton("ui-confirm-no", "Close", CROSS, () => close());
+    const again = iconButton("ui-confirm-yes", "Try again", SESSION_ICON.retry, () => passwordStep(1));
+    go(pane(head, detail, bar(no, again)), direction, () => again.focus({ preventScroll: true }));
+  };
+
+  /** A refusal in the service's own words (open terminals, the two-try wait, a dismissed passkey, a rolled-back install). */
+  const refusedStep = (message: string, direction: 1 | -1 | 0): void => {
+    const head = el("div", "cl-pv-run");
+    const sign = el("span", "cl-pv-alert");
+    sign.innerHTML = icon(ICON_ALERT);
+    head.append(sign, text("ui-confirm-tip-message", `${nm(host)} didn't get full access`));
+    const detail = text("ui-confirm-tip-detail", message);
+    detail.setAttribute("role", "alert");
     const no = iconButton("ui-confirm-no", "Close", CROSS, () => close());
     const again = iconButton("ui-confirm-yes", "Try again", SESSION_ICON.retry, () => passwordStep(1));
     go(pane(head, detail, bar(no, again)), direction, () => again.focus({ preventScroll: true }));
@@ -218,6 +281,10 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     window.clearTimeout(timer);
     if (!open) return;
     open = false;
+    // An attempt opened for this pane and never tried is given back, so the host is free again at once.
+    if (!busy && !finished) service.release?.(host);
+    finished = false;
+    if (env.onClose) queueMicrotask(env.onClose);
     root.removeAttribute("data-open");
     root.inert = true;
     if (focusRow) root.closest(".ui-kv-row")?.querySelector<HTMLElement>(".ui-kv-press")?.focus({ preventScroll: true });
@@ -264,7 +331,7 @@ export function createAccessLevel(cx: Ctx, service: PrivilegeService): AccessLev
     let held = cards.get(host);
     if (!held) {
       const box = { refresh: (): void => {}, login: "your user" };
-      held = { card: createPrivilegeCard(host, { cx, service, loginOf: () => box.login, refresh: () => box.refresh() }), box };
+      held = { card: createPrivilegeCard(host, { service, loginOf: () => box.login, refresh: () => box.refresh(), ...(cx.views.has("docs") ? { docs: () => cx.nav.flyView("docs") } : {}) }), box };
       cards.set(host, held);
     }
     return held;
