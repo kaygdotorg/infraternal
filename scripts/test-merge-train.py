@@ -344,6 +344,35 @@ class ForgeStatusTests(unittest.TestCase):
         self.assertEqual(self.state([{"context": "Gate / verify-fast (push)", "status": "error"}]), "failure")
 
 
+class GateEnvTests(unittest.TestCase):
+    """The gate runs branch code, so it must never see the run's credentials."""
+
+    def test_gate_sees_no_token_and_no_git_config(self):
+        """FORGEJO_TOKEN and every GIT_CONFIG_* variable (the token as an HTTP header) stay out."""
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            seen = scratch / "env"
+            secrets = {"FORGEJO_TOKEN": "t0ken", "GIT_CONFIG_COUNT": "1",
+                       "GIT_CONFIG_KEY_0": "http.https://forge.invalid/.extraheader",
+                       "GIT_CONFIG_VALUE_0": "Authorization: token t0ken",
+                       "GIT_CONFIG_PARAMETERS": "'http.extraheader=Authorization: token t0ken'",
+                       "MERGE_TRAIN_GATE": f"env -0 > {seen}", "KEEP_ME": "yes"}
+            previous = {key: os.environ.get(key) for key in secrets}
+            os.environ.update(secrets)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertTrue(mt.Gate(str(scratch), scratch / "t", scratch / "target")("0" * 40))
+            finally:
+                for key, value in previous.items():
+                    os.environ.pop(key) if value is None else os.environ.update({key: value})
+            env = dict(item.split("=", 1) for item in seen.read_text().split("\0") if "=" in item)
+        self.assertNotIn("FORGEJO_TOKEN", env)
+        self.assertEqual([key for key in env if key.startswith("GIT_CONFIG_")], [])
+        self.assertNotIn("t0ken", "".join(env.values()))
+        self.assertEqual(env["KEEP_ME"], "yes")
+        self.assertEqual(env["MERGE_TRAIN_TMP"], str(Path(scratch) / "t"))
+
+
 def sh(*args):
     """Run a command and fail the test on a non-zero exit."""
     subprocess.run(args, check=True, capture_output=True)

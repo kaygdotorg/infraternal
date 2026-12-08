@@ -232,6 +232,19 @@ class LocalForge:
         """Nothing to mark without a forge."""
 
 
+def gate_env(environ):
+    """The environment the gate runs with: the train's own, minus every credential.
+
+    The gate builds and runs the branches' code, so whatever is in its environment is readable by
+    any branch in the batch. The run token (`FORGEJO_TOKEN`) and git's environment-supplied config
+    (`GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`, which carry the token as an
+    `Authorization` header, and `GIT_CONFIG_PARAMETERS`) never reach it. The gate needs no forge
+    access: it reads only the work tree and the local `origin/dev` ref.
+    """
+    return {key: value for key, value in environ.items()
+            if key != "FORGEJO_TOKEN" and not key.startswith("GIT_CONFIG_")}
+
+
 class Gate:
     """The full gate on the work tree's current commit, the same command the `Gate` workflow
     runs: `scripts/verify fast` in the repository's dev shell, with a short private TMPDIR and a
@@ -259,7 +272,7 @@ class Gate:
             command = ["nix", "develop", "-c", "env", f"TMPDIR={tmp}", f"CARGO_TARGET_DIR={target}",
                        "scripts/verify", "fast"]
         started = time.monotonic()
-        env = dict(os.environ, MERGE_TRAIN_TMP=str(tmp), MERGE_TRAIN_TARGET=str(target))
+        env = dict(gate_env(os.environ), MERGE_TRAIN_TMP=str(tmp), MERGE_TRAIN_TARGET=str(target))
         code = subprocess.run(command, cwd=self.workdir, env=env).returncode
         seconds = time.monotonic() - started
         self.slowest = max(self.slowest, seconds)
