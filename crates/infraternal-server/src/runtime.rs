@@ -14,7 +14,6 @@ use axum::{
     routing::get,
     serve::ListenerExt,
 };
-use axum_server::tls_openssl::OpenSSLConfig;
 use infraternal_plugin_api::PluginDescriptor;
 use serde_json::json;
 use sqlx::{
@@ -355,13 +354,15 @@ async fn serve_inner(
     // listener exit. Never infer elapsed credit from wall time or downtime.
     let server = async {
         if let Some(tls) = config.tls {
-            let tls_config = OpenSSLConfig::from_pem_file(&tls.certificate, &tls.private_key)
-                .map_err(|_| {
-                    ServerError::TlsConfiguration(crate::tls_problem::explain_load(
-                        &tls.certificate,
-                        &tls.private_key,
-                    ))
-                })?;
+            let tls_config =
+                crate::server_tls::config_from_files(&tls.certificate, &tls.private_key).map_err(
+                    |_| {
+                        ServerError::TlsConfiguration(crate::tls_problem::explain_load(
+                            &tls.certificate,
+                            &tls.private_key,
+                        ))
+                    },
+                )?;
             let listener = bind_listener_with_retry(config.listen, std::net::TcpListener::bind)
                 .await
                 .map_err(ServerError::Listener)?;
