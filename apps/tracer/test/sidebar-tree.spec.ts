@@ -4,7 +4,7 @@
  * if it belongs to it?" and "please make the sidebar start from the top insead of being center aligned". A host's sessions are its
  * children in the tree (one step in, on a branch that hangs from the host), the head's count is the number of sessions, the arrow
  * keys still walk the rows, and the list starts at the top of its block on a desktop and in the phone drawer. Asked how a host
- * folds, the owner chose "Tap folds" (D491): a tap on the host folds its sessions, the fold is kept on the device, and the keys
+ * folds, the owner chose "Tap folds" (D492): a tap on the host folds its sessions, the fold is kept on the device, and the keys
  * fold too.
  *
  * It runs over the test double, which has one host; two sessions are opened on it so the host has more than one child.
@@ -91,7 +91,7 @@ test("the arrow keys walk from the Console head through the host and its session
   await page.keyboard.press("Escape");
 });
 
-test("a tap on the host folds its sessions, shows their count, and the fold is kept after a reload [J691s, D491]", async ({ page }) => {
+test("a tap on the host folds its sessions, shows their count, and the fold is kept after a reload [J691s, D492]", async ({ page }) => {
   await withTwoSessions(page, 1440, 900);
   await expect(shownSessions(page)).toHaveCount(2);
   await hostRow(page).click();
@@ -123,7 +123,7 @@ test("a tap on the host folds its sessions, shows their count, and the fold is k
   expect(await page.evaluate(() => localStorage.getItem("tracer.shell.folded-groups")), "unfolding forgets the fold").not.toContain(hostId!);
 });
 
-test("from the keys a host folds with Left and Return and unfolds with Right, and a session goes up to its host [J691s, D491]", async ({ page }) => {
+test("from the keys a host folds with Left and Return and unfolds with Right, and a session goes up to its host [J691s, D492]", async ({ page }) => {
   await withTwoSessions(page, 1440, 900);
   await hostRow(page).focus();
   await page.keyboard.press("ArrowLeft");
@@ -146,7 +146,7 @@ test("from the keys a host folds with Left and Return and unfolds with Right, an
   await page.keyboard.press("Escape");
 });
 
-test("a tap on the host only folds; its row menu opens the machine [J691s, D491]", async ({ page }) => {
+test("a tap on the host only folds; its row menu opens the machine [J691s, D492]", async ({ page }) => {
   await withTwoSessions(page, 1440, 900, "build-01");
   const before = page.url();
   await hostRow(page).click();

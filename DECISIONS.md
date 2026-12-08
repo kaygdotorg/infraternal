@@ -7030,7 +7030,7 @@ access (#341 B19).
        deploys, so the test server runs the exact binary that ships.
      - **Rejected:** thin LTO for test deploys; changing production's
        optimisation level.
-491. **Sidebar: a host's sessions are its children, and a tap on the host
+492. **Sidebar: a host's sessions are its children, and a tap on the host
      folds them (owner, 2026-12-08, #691):** on production, "shouldn't shell
      be indented under hd01? if it belongs to it?" and "please make the
      sidebar start from the top insead of being center aligned". Asked how a

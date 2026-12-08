@@ -29,7 +29,7 @@ export interface BranchLeaf {
   /**
    * A caption between groups of leaves inside one section (a host's name above its sessions). It is not selectable, but it
    * is a child of the section like a leaf, with its own branch, and the `depth: 1` leaves after it are its children. A press on a
-   * caption that has children folds or unfolds them (owner, 2026-12-08: "Tap folds", D491).
+   * caption that has children folds or unfolds them (owner, 2026-12-08: "Tap folds", D492).
    */
   heading?: boolean;
   /** A quiet note after the label: new output (a dot), or the result of a finished command. */

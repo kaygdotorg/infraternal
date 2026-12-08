@@ -1339,7 +1339,7 @@
 .bm-leaf .bm-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A caption between groups inside one section: the host above its sessions. It has no branch of its own. */
 .bm-subhead { display: flex; align-items: center; height: var(--row); padding: 0 0.5rem; color: var(--fg-2); font: var(--fw-label) var(--text-secondary)/1.2 var(--font-mono); letter-spacing: 0; }
-/* A caption with rows (a host above its sessions) folds them on a press (owner, 2026-12-08: "Tap folds", D491). Each row's leaf
+/* A caption with rows (a host above its sessions) folds them on a press (owner, 2026-12-08: "Tap folds", D492). Each row's leaf
    closes to no height with the section fold's ease-out, clipped by its row; a closed row is hidden, so it leaves the accessibility
    tree. The leaf's own height moves, not a grid track: a leaf has a fixed row height, which an `fr` track would size to. A folded
    caption shows how many rows it holds, in the trailing column the section counts use. Shared by every tree. */
