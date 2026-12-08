@@ -43,9 +43,11 @@ export interface AnchoredPopoverOptions {
   align?: "start" | "centre" | "end";
   /**
    * Which side of the anchor it opens on. Default `below`. `above` is for an anchor at the bottom of its screen (the
-   * sidebar's profile pill): the popover grows upward from the anchor and keeps the same gap.
+   * sidebar's profile pill): the popover grows upward from the anchor and keeps the same gap. `auto` (a list such as a select's)
+   * opens below and flips above the anchor when its content does not fit below and there is more room above; either way it is
+   * sized to the room between the bars ({@link KEEP_CLEAR}).
    */
-  side?: "below" | "above";
+  side?: "below" | "above" | "auto";
   /**
    * Size to the content (a short menu) instead of the full `maxWidth`; `maxWidth` still caps it. The popover is
    * measured after the caller has filled it, so call `place()` again once the rows are in.
@@ -106,6 +108,40 @@ const INSET = 8;
 const EDGE = 16;
 const reduced = (): boolean => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+/**
+ * The mark of a bar that floats over the windows (a phone's page bar and tab bar): `data-keep-clear` on it. A popover never runs
+ * under one: it ends above a bar in the lower half of the screen and starts below a bar in the upper half (owner via J1959,
+ * 2026-12-08: the open Terminal font list ran under the floating window bar and the dock).
+ */
+export const KEEP_CLEAR = "data-keep-clear";
+
+/**
+ * How tall a popover's content wants to be. A select's rows scroll in a child box with its own height cap, so the popover's own scroll
+ * height reads only what is shown: the tallest child, up to its own cap, plus the popover's padding and border, is what it wants.
+ */
+function contentHeight(root: HTMLElement): number {
+  let height = root.scrollHeight;
+  const frame = root.offsetHeight - root.clientHeight + (Number.parseFloat(getComputedStyle(root).paddingTop) || 0) + (Number.parseFloat(getComputedStyle(root).paddingBottom) || 0);
+  for (const child of root.children) {
+    const cap = Number.parseFloat(getComputedStyle(child).maxHeight);
+    height = Math.max(height, Math.min((child as HTMLElement).scrollHeight, Number.isFinite(cap) ? cap : Infinity) + frame);
+  }
+  return height;
+}
+
+/** The client y range left between the visible bars marked {@link KEEP_CLEAR}: read when a popover is placed, never at rest. */
+function clearOfBars(): { top: number; bottom: number } {
+  const height = window.visualViewport?.height ?? innerHeight;
+  let top = -Infinity, bottom = Infinity;
+  for (const bar of document.querySelectorAll<HTMLElement>(`[${KEEP_CLEAR}]`)) {
+    const box = bar.getBoundingClientRect();
+    if (!box.height || !box.width) continue;
+    if (box.top + box.height / 2 > height / 2) bottom = Math.min(bottom, box.top);
+    else top = Math.max(top, box.bottom);
+  }
+  return { top, bottom };
+}
+
 /** Opens the popover; `onClosed` runs once it has gone. The caller fills `root` before or after. */
 export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: () => void): AnchoredPopover {
   const { stage, anchor } = options;
@@ -153,6 +189,8 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
       const frame = getComputedStyle(inside);
       const bl = parseFloat(frame.borderLeftWidth) || 0, bt = parseFloat(frame.borderTopWidth) || 0;
       const aLeft = (box.left - hr.left) / zoom - bl, aRight = (box.right - hr.left) / zoom - bl, aBottom = (box.bottom - hr.top) / zoom - bt;
+      const aTop = (box.top - hr.top) / zoom - bt;
+      const bars = clearOfBars();
       const innerW = inside.clientWidth, innerH = inside.clientHeight;
       const room = Math.min((options.maxWidth ?? 400) * currentUiScale(), innerW - INSET * 2);
       // An absolutely placed box shrinks to the room right of its current `left`, so a hugging popover is measured from the left edge;
@@ -163,13 +201,26 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
         : options.align === "centre" ? (aLeft + aRight - width) / 2 : aLeft;
       const left = Math.round(Math.max(INSET, Math.min(wanted, innerW - INSET - width)));
       // The visible area only ever shrinks it (a window taller than the screen, a key tray).
-      const visible = Math.min(options.bottomLimit?.() ?? Infinity, (window.visualViewport?.height ?? innerHeight) - EDGE);
+      const visible = Math.min(options.bottomLimit?.() ?? Infinity, (window.visualViewport?.height ?? innerHeight) - EDGE, bars.bottom - INSET);
       const bottom = Math.min(innerH - EDGE, (visible - hr.top) / zoom - bt);
       root.style.left = `${left}px`;
       if (!options.hug) root.style.width = `${Math.round(room)}px`;
-      // Opens below its anchor and is capped to the room under it (it then scrolls). It stays inside its window, so it does not open above it. No height is
-      // read here, so placing costs no layout of its own (a flip that measured the menu added a long task when the version panel opened).
+      // Opens below its anchor and is capped to the room under it (it then scrolls). It stays inside its window. No height is read here, except
+      // for an `auto` list, so placing costs no layout of its own (a flip that measured the menu added a long task when the version panel opened).
       const top = Math.round(aBottom + INSET);
+      if (options.side === "auto") {
+        // A list that does not fit below flips above its anchor when there is more room there, from under the window's top or a top bar.
+        const ceiling = Math.max(INSET, (bars.top + INSET - hr.top) / zoom - bt);
+        const roomAbove = aTop - INSET - ceiling, roomBelow = bottom - top;
+        if (contentHeight(root) > roomBelow && roomAbove > roomBelow) {
+          root.style.top = "auto";
+          root.style.bottom = `${Math.round(innerH - (aTop - INSET))}px`;
+          root.style.maxHeight = `${Math.max(0, Math.floor(roomAbove))}px`;
+          root.style.transformOrigin = `${Math.round(aLeft + (aRight - aLeft) / 2 - left)}px 100%`;
+          return;
+        }
+        root.style.bottom = "";
+      }
       root.style.top = `${top}px`;
       root.style.maxHeight = `${Math.max(0, Math.floor(bottom - top))}px`;
       root.style.transformOrigin = `${Math.round(aLeft + (aRight - aLeft) / 2 - left)}px 0`;
@@ -190,17 +241,22 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
     root.style.left = `${left - screen.left}px`;
     if (!options.hug) root.style.width = `${Math.round(room)}px`;
     const x = Math.round(box.left + box.width / 2 - left);
-    if (above) {
+    const bars = clearOfBars();
+    const top = Math.round(box.bottom + INSET);
+    const bottom = Math.min(win.bottom - inset, options.bottomLimit?.() ?? screen.bottom, (window.visualViewport?.height ?? innerHeight) - INSET, bars.bottom - INSET);
+    const ceiling = Math.max(win.top + inset, screen.top + INSET, bars.top + INSET);
+    // An `auto` list flips above when it does not fit below and there is more room above (see the window path).
+    const up = above || options.side === "auto" && contentHeight(root) > bottom - top && box.top - INSET - ceiling > bottom - top;
+    if (up) {
       const bottom = Math.round(box.top - INSET);
-      const limit = Math.max(win.top + inset, screen.top + INSET);
+      const limit = ceiling;
       root.style.top = "auto";
       root.style.bottom = `${Math.round(screen.bottom - bottom)}px`;
       root.style.maxHeight = `${Math.max(0, Math.floor(bottom - limit))}px`;
       root.style.transformOrigin = `${x}px 100%`;
       return;
     }
-    const top = Math.round(box.bottom + INSET);
-    const bottom = Math.min(win.bottom - inset, options.bottomLimit?.() ?? screen.bottom, (window.visualViewport?.height ?? innerHeight) - INSET);
+    root.style.bottom = "";
     root.style.top = `${top - screen.top}px`;
     root.style.maxHeight = `${Math.max(0, Math.floor(bottom - top))}px`;
     root.style.transformOrigin = `${x}px 0`;
