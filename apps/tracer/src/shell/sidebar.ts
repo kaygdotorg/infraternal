@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * The sidebar: three neighbouring blocks, each with its own scroll. The person's workspaces are at the top, the app's
- * sections are centred in the middle and the Inbox sits above the account. In a short window, and on a phone, they are
+ * sections follow them from the top of the middle block (owner, 2026-12-08: never centred) and the Inbox sits above the account. In a short window, and on a phone, they are
  * one scroll and the Inbox is its heading and count until it is pressed (D427). The Inbox is outside that scroll, below it, so
  * it never covers a row (owner, 2026-12-06: the Inbox covered "notes").
  *
@@ -269,7 +269,6 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
     title.textContent = navigation.title;
     draw(own, navigation.workspaces ? [navigation.workspaces] : [], "Workspaces");
     draw(app, navigation.sections, "Sections");
-    root.style.setProperty("--sh-section-count", String(navigation.sections.length));
     for (const part of blocks.querySelectorAll<HTMLElement>(".bm-sec")) part.classList.toggle("sh-current", part.dataset.id === navigation.current);
     // Focus keeps the tab stop only while its row is on screen: a row of a section that was just folded stays in the DOM, clipped, and Tab
     // must not land on it.
