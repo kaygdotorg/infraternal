@@ -48,6 +48,8 @@ fn oracle_command() -> Command {
     }
 }
 
+/// Runs the Python ownership oracle (previous_attempt_shell.py) against the real setup shell: every
+/// recovery and refusal rule of a shared earlier attempt must hold, in a process list of its own.
 #[test]
 fn shared_ownership_shell_preserves_recovery_and_refusal_invariants() {
     let scratch = common::scratch();

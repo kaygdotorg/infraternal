@@ -87,6 +87,8 @@ fn check(home: &Path, path: Option<&OsString>) -> Output {
     command.output().unwrap()
 }
 
+/// A setup reached through a symlinked home stays live while a process holds its descriptor open,
+/// exactly as through the canonical home: the alias must not make it look stale.
 #[test]
 fn home_alias_keeps_open_setup_descriptor_live() {
     let scratch = common::scratch();
