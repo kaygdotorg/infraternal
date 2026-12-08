@@ -1079,6 +1079,41 @@ fn write_enrollment(fixture: &Fixture, directory: &str, identity: &str) {
     }
 }
 
+/// `joined_server` finds the user-scope infraternal agent's server, `enrolled_server` reads
+/// one data folder for one scope, and an empty machine names no server (#794).
+#[test]
+fn joined_server_reads_the_installed_agents_enrollment() {
+    let empty = Fixture::new();
+    assert_eq!(super::joined_server(&empty.roots()), None);
+
+    let fixture = Fixture::new();
+    let data = fixture.root.join("enrollment");
+    write_enrollment(
+        &fixture,
+        "enrollment",
+        r#"{"server_name":"legacy.example","public_origin":"https://mesh.example:8443","key_der":"private-fixture"}"#,
+    );
+    fixture.write(
+        "user/infraternal-agent.service",
+        &format!(
+            "[Service]\nExecStart=/home/u/.local/share/infraternal/bin/current agent run --data \"{}\"\n",
+            data.display()
+        ),
+    );
+    assert_eq!(
+        super::joined_server(&fixture.roots()).as_deref(),
+        Some("https://mesh.example:8443")
+    );
+    assert_eq!(
+        super::enrolled_server(&data, Scope::User).as_deref(),
+        Some("https://mesh.example:8443")
+    );
+    if !nix::unistd::Uid::effective().is_root() {
+        // A system install's enrollment must be root's; this account's copy does not count.
+        assert_eq!(super::enrolled_server(&data, Scope::System), None);
+    }
+}
+
 /// Linux discovers the system unit from `up` and the per-user unit from remote installation.
 #[test]
 fn linux_installs_report_scope_enrollment_and_mesh() {
