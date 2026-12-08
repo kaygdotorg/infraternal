@@ -3,7 +3,7 @@
  * The Ligatures switch and the terminal font list's note on the shell (#691, J1854, D472). The switch sits directly under the Terminal font
  * picker in Settings > Appearance (Fonts group), on by default; turning it off is remembered across a reload. It is no longer in Terminal > Display.
  * The switch is the only ligature UI: the Terminal font list carries no ligature tag, and the switch's note says when the chosen font has none
- * (owner, 2026-12-08). Runs on the production tracer build at a desktop and a phone viewport.
+ * (owner, 2026-12-08). A fresh account's terminal font is Cascadia Code. Runs on the production tracer build at a desktop and a phone viewport.
  */
 import { expect, test, type Page } from "playwright/test";
 import { mkdirSync } from "node:fs";
@@ -57,10 +57,12 @@ for (const viewport of VIEWPORTS) for (const theme of ["ink", "paper"]) {
       await expect(page.getByRole("switch", { name: "Ligatures" })).toHaveCount(0);
     });
 
-    test("the Terminal font list carries no ligature tag", async ({ page }) => {
+    test("a fresh account's Terminal font is Cascadia Code, and its list carries no ligature tag", async ({ page }) => {
       mkdirSync(OUT, { recursive: true });
       await open(page, "themes", theme);
-      await page.getByRole("button", { name: /^Terminal:/ }).click();
+      const picker = page.getByRole("button", { name: /^Terminal:/ });
+      await expect(picker).toHaveAccessibleName(/Cascadia Code/, { timeout: 15_000 });
+      await picker.click();
       const options = page.locator(".ui-select-option");
       await expect(options.first()).toBeVisible({ timeout: 15_000 });
       for (const option of await options.all()) {

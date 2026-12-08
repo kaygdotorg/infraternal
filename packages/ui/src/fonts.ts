@@ -121,7 +121,7 @@ const added = (id: string, label: string, body: number, faces: FontFaceSource[],
  * capped at 550 so label and title weights keep room below its heaviest face.
  */
 export const FONTS: readonly MonoFont[] = [
-  { id: "maple-mono-nf", ligatures: true, label: "Maple Mono NF", family: "Maple Mono NF", hint: "default",
+  { id: "maple-mono-nf", ligatures: true, label: "Maple Mono NF", family: "Maple Mono NF", hint: "",
     bodyWeight: 500, terminalWeight: 500, boldWeight: 700, range: [400, 700], declared: true,
     metricFallback: "Maple Mono NF Fallback", faces: variable("maple-mono-nf") },
   { id: "geist-mono", label: "Geist Mono", family: "Geist Mono", hint: "",
@@ -136,7 +136,7 @@ export const FONTS: readonly MonoFont[] = [
     bodyWeight: 450, terminalWeight: 500, boldWeight: 700, range: [400, 700], placeGlyphs: true, faces: variable("monaspace-neon") },
   { id: "ibm-plex-mono", label: "IBM Plex Mono", family: "IBM Plex Mono", hint: "",
     bodyWeight: 450, terminalWeight: 450, boldWeight: 700, range: [400, 700], faces: variable("ibm-plex-mono") },
-  { id: "cascadia-code", ligatures: true, label: "Cascadia Code", family: "Cascadia Code", hint: "",
+  { id: "cascadia-code", ligatures: true, label: "Cascadia Code", family: "Cascadia Code", hint: "default",
     bodyWeight: 400, terminalWeight: 400, boldWeight: 700, range: [400, 700], faces: variable("cascadia-code") },
   { id: "fira-code", ligatures: true, label: "Fira Code", family: "Fira Code", hint: "",
     bodyWeight: 450, terminalWeight: 450, boldWeight: 700, range: [400, 700],
@@ -169,8 +169,21 @@ export const FONTS: readonly MonoFont[] = [
   ...["argon", "xenon", "radon", "krypton"].map((name) => added(`monaspace-${name}`, `Monaspace ${name[0]!.toUpperCase()}${name.slice(1)}`, 450, variable(`monaspace-${name}`), { terminal: 500, placeGlyphs: true, ligatures: true })),
 ];
 
-/** The font used when nothing is saved. It is the one preloaded for the sign-in card. */
+/** The page's font when nothing is saved: the sign-in card and everything before an account look exists. It is the one the page preloads. */
 export const DEFAULT_FONT_ID = "maple-mono-nf";
+
+/**
+ * The terminal font of an account that never picked one: Cascadia Code (owner, 2026-12-04, #691). It is separate from
+ * {@link DEFAULT_FONT_ID} so the sign-in card keeps its preloaded face and no extra font is fetched before the first paint; the
+ * terminal face loads when the first terminal draws.
+ */
+export const DEFAULT_TERMINAL_FONT_ID = "cascadia-code";
+
+/**
+ * The terminal font that was the default before 2026-12-08. A saved look still on it, whose starting font is also this one, never chose a
+ * terminal font, so it moves to {@link DEFAULT_TERMINAL_FONT_ID} (see `restore` in the tracer's theme model).
+ */
+export const PREVIOUS_DEFAULT_TERMINAL_FONT_ID = "maple-mono-nf";
 
 /** The registered font with this `id`, or `undefined` for an unknown or missing id. */
 export function fontById(id: string | null | undefined): MonoFont | undefined {
