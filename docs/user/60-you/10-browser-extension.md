@@ -2,7 +2,9 @@
 <!-- Role: how to install and connect the browser extension, behind the "How to install it" link in Settings → You → Browser Extension (#580, J1879, JEXT2). Published at /docs/you/browser-extension/. -->
 # Install the browser extension
 
-The browser extension links one browser profile to your account. Until it is in a store you load it by hand. One package works with any infraternal server: you choose yours the first time you use it.
+The browser extension links one browser profile to your account, and until it is in a store you load it by hand.
+
+One package works with any infraternal server: you choose yours the first time you use it.
 
 ## What you need
 
