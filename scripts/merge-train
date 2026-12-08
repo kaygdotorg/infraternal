@@ -342,23 +342,39 @@ class Train:
         Returns the green number, or None when origin's `dev` was not `base` any more. The lease
         on `dev` makes the push a compare-and-swap; creating the tag fails if another train took
         the number, and then nothing moves.
+
+        Any other refusal (authentication, a server hook, a 5xx) raises TrainError with git's
+        message: treating it as "dev moved" would gate the batch again and again until the
+        budget ran out. Only a taken green number is retried, once, with the next number.
         """
-        number = self.next_green()
-        tag = f"green/{number}"
         if self.dry_run:
+            number = self.next_green()
             self.git("update-ref", "refs/merge-train/dry-dev", candidate, base)
             return number
-        body = f"{tag}: " + ", ".join(e["name"] for e in entries) + f"\n\nbase {base}\n"
-        if self.forge.run_url:
-            body += f"run {self.forge.run_url}\n"
-        self.git(*IDENTITY, "tag", "-a", "-f", "-F", "-", tag, candidate, input=body)
-        done = self.git("push", "-q", "--atomic", f"--force-with-lease=refs/heads/dev:{base}", self.git.remote,
-                        f"{candidate}:refs/heads/dev", f"refs/tags/{tag}:refs/tags/{tag}", check=False)
-        if done.returncode:
+        for attempt in range(2):
+            number = self.next_green()
+            tag = f"green/{number}"
+            body = f"{tag}: " + ", ".join(e["name"] for e in entries) + f"\n\nbase {base}\n"
+            if self.forge.run_url:
+                body += f"run {self.forge.run_url}\n"
+            self.git(*IDENTITY, "tag", "-a", "-f", "-F", "-", tag, candidate, input=body)
+            done = self.git("push", "-q", "--atomic", f"--force-with-lease=refs/heads/dev:{base}",
+                            self.git.remote, f"{candidate}:refs/heads/dev", f"refs/tags/{tag}:refs/tags/{tag}",
+                            check=False)
+            if not done.returncode:
+                return number
             self.git("tag", "-d", tag, check=False)
-            log("push_rejected", detail=done.stderr.strip()[-500:])
-            return None
-        return number
+            detail = done.stderr.strip()[-500:]
+            log("push_rejected", tag=tag, detail=detail)
+            if self.git.fetch() != base:
+                return None  # lost the race for dev: publish() decides whether to gate again
+            # dev did not move. The fetch brings the remote's green tags: if ours is there now,
+            # another train took the number between our read and our push.
+            if attempt == 0 and self.git.ok("rev-parse", "-q", "--verify", f"refs/tags/{tag}"):
+                log("green_number_taken", tag=tag)
+                continue
+            raise TrainError(f"pushing dev and {tag} failed while dev stayed at {base[:10]}: {detail}")
+        raise TrainError(f"pushing dev failed twice on a taken green number while dev stayed at {base[:10]}")
 
     def unmark(self, entry):
         """Delete one ready tag, but only if it still holds the mark the train read: a job that

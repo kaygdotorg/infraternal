@@ -397,6 +397,32 @@ class TrainTests(unittest.TestCase):
         self.assertEqual(self.remote("refs/heads/dev"), moved)
         self.assertIsNone(self.remote("refs/tags/green/1"))
 
+    def test_refused_push_with_dev_unchanged_stops_the_train(self):
+        """A push the server refuses (a hook, auth, a 5xx) while dev stayed put is an error with
+        git's message, not a dev move to merge again: one gate, then TrainError."""
+        self.branch("j1-a", {"a.rs": "a\n"})
+        hook = self.origin / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\necho 'refused by the test hook' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        before = self.remote("refs/heads/dev")
+        with self.assertRaisesRegex(mt.TrainError, "refused by the test hook"):
+            self.train().run()
+        self.assertEqual(len(self.gate.gated), 1)
+        self.assertEqual(self.remote("refs/heads/dev"), before)
+        self.assertIsNotNone(self.remote("refs/tags/ready/j1-a"))
+
+    def test_taken_green_number_is_retried_once(self):
+        """Another train took green/1 between our read and our push: retry with green/2."""
+        self.branch("j1-a", {"a.rs": "a\n"})
+        self.seed("tag", "-a", "-m", "other train", "green/1", "dev")
+        self.seed("push", "-q", "origin", "refs/tags/green/1")
+        train = self.train()
+        stale, fresh = iter([1]), train.next_green
+        train.next_green = lambda: next(stale, None) or fresh()
+        summary = train.run()
+        self.assertEqual([e["green"] for e in summary["landed"]], [2])
+        self.assertEqual(self.remote("refs/tags/green/2^{commit}"), self.remote("refs/heads/dev"))
+
 
 class ForgeStatusTests(unittest.TestCase):
     """How the branch gate's result is read from Forgejo's combined commit status."""
