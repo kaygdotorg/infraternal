@@ -56,7 +56,9 @@ async fn only_the_requesting_key_of_the_same_person_continues() {
         .finish("r", "k", "owner", Some("AA==".into()), 200)
         .await;
     assert!(
-        cli.lock()["r"].approval.is_none(),
+        cli.lock()
+            .get("r")
+            .is_none_or(|handoff| handoff.approval.is_none()),
         "the requesting key did not reach the promotion"
     );
 }
@@ -122,4 +124,34 @@ async fn the_hand_off_store_is_bounded() {
         .unwrap_err(),
         Refused::Busy
     );
+}
+
+/// A finish that does not start the promotion (here the fixture's attempt is unknown to the
+/// store, as after a wrong password or a lock) frees its slot at once: more failed finishes in a
+/// row than the cap never leave the store busy.
+#[tokio::test]
+async fn failed_finishes_free_their_slots() {
+    let (promotions, ..) = crate::host_promotion::tests::promotions().await;
+    let cli = CliPromotions::new(promotions);
+    for n in 0..=super::MAX_HANDOFFS {
+        let request = format!("r{n}");
+        cli.hold(
+            request.clone(),
+            "k".into(),
+            "owner".into(),
+            "s".into(),
+            PromotionApproval::fixture(Uuid::new_v4(), "owner"),
+            1_000,
+            100,
+        )
+        .unwrap_or_else(|refused| panic!("hold {n} refused: {refused:?}"));
+        let answer = cli
+            .finish(&request, "k", "owner", Some("AA==".into()), 200)
+            .await;
+        assert!(
+            !matches!(&answer, Ok(value) if value["outcome"] == "started"),
+            "{answer:?}"
+        );
+        assert!(cli.lock().is_empty(), "finish {n} kept its slot");
+    }
 }

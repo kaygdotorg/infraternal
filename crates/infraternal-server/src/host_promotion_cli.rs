@@ -108,7 +108,8 @@ impl CliPromotions {
     }
 
     /// Spend the held approval with the terminal's sealed password (none for passwordless
-    /// sudo) and run the promotion's `finish`.
+    /// sudo) and run the promotion's `finish`. Unless the promotion started, the hand-off is
+    /// dropped with its answer: nothing follows it, and a retry needs a new approval.
     ///
     /// # Errors
     /// [`Refused::Forbidden`] for an unknown, expired or already spent request, or another key
@@ -130,9 +131,17 @@ impl CliPromotions {
             let approval = handoff.approval.take().ok_or(Refused::Forbidden)?;
             (handoff.session_hash.clone(), handoff.attempt, approval)
         };
-        self.promotions
+        let answer = self
+            .promotions
             .finish(&session_hash, attempt, sealed, now, &approval)
-            .await
+            .await;
+        // Only a started promotion has anything left to follow. Any other answer (a wrong
+        // password, a lock, a refusal, an offline host) ends it, and its approval is spent, so
+        // the hand-off goes now instead of holding one of the bounded slots until it expires.
+        if !matches!(&answer, Ok(value) if value["outcome"] == "started") {
+            self.lock().remove(request_hash);
+        }
+        answer
     }
 
     /// Where the promotion is, for the same key and person. A finished or rolled back
