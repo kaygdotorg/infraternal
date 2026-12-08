@@ -1843,7 +1843,7 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                             if let Some(observer) = &control_observer { observer.replied(); }
                         },
                         #[cfg(feature = "remote")]
-                        Frame::Call {call_id, action_id, input_json} if stream == 0 && matches!(action_id, "transport.csr" | "transport.certificate" | "transport.csr.rotate" | "transport.identity.rotate.certificate" | "transport.identity.rotate.ack") && renewal.is_some() => {
+                        Frame::Call {call_id, action_id, input_json} if stream == 0 && matches!(action_id, "transport.csr" | "transport.certificate" | "transport.csr.rotate" | "transport.identity.rotate.certificate" | "transport.identity.rotate.ack" | "transport.server.origin") && renewal.is_some() => {
                             if !renewals.is_empty() || input_json.len() > infraternal_plugin_api::channel::MAX_CONTROL_JSON {
                                 reply(&control, Message::Result(0, call_id, false, b"{}".to_vec()))?;
                             } else {
