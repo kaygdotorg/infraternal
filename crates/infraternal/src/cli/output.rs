@@ -804,7 +804,12 @@ impl Drop for PrivateOutput {
     }
 }
 
-#[cfg(all(test, feature = "plugin-secrets", feature = "remote"))]
+#[cfg(all(
+    test,
+    feature = "plugin-secrets",
+    feature = "remote",
+    target_os = "linux"
+))]
 thread_local! {
     /// Check the erased buffer while it still belongs to the renderer.
     static PRIVATE_OUTPUT_ERASED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
