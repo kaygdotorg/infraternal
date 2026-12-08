@@ -39,7 +39,7 @@ pub(super) fn units(
                 kind: Kind::Agent,
                 data: option(&words, "--data").filter(|path| path.is_absolute()),
                 state: option(&words, "--state").filter(|path| path.is_absolute()),
-                launchd: true,
+                launchd: Some(plist),
                 masked: false,
                 query_error: None,
             })
@@ -68,8 +68,37 @@ pub(super) fn local_units(roots: &crate::Roots) -> Vec<Unit> {
     })
 }
 
+/// The command that starts a stopped launchd job again, for the `status` next step (#802).
+///
+/// A `KeepAlive` job that is loaded restarts by itself, so a job that stays down has almost
+/// always been unloaded (`launchctl bootout`, a failed load, a reboot with the job removed).
+/// Loading its property list again starts it. Root mode's job lives in the system domain,
+/// which needs `sudo`. `launchctl print` only describes the job, which does not help a person
+/// who wants it running again; the log file named in the plist says why it stopped.
+pub(super) fn start_step(unit: &Unit, plist: &Path) -> String {
+    let domain = match unit.scope {
+        Scope::System => "sudo launchctl bootstrap system".to_owned(),
+        Scope::User => format!("launchctl bootstrap gui/{}", nix::unistd::Uid::effective()),
+    };
+    format!("{domain} {}", shell_word(plist))
+}
+
+/// Quote a path for a copy-pasted shell command when it holds anything but safe characters.
+pub(super) fn shell_word(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+    {
+        text.into_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 /// launchd uses a GUI bootstrap domain for a per-user install and the system domain for root mode.
-pub(super) fn target(unit: &Unit) -> String {
+#[cfg(target_os = "macos")]
+fn target(unit: &Unit) -> String {
     match unit.scope {
         Scope::System => format!("system/{}", unit.name),
         Scope::User => format!("gui/{}/{}", nix::unistd::Uid::effective(), unit.name),

@@ -1219,10 +1219,18 @@ fn macos_installs_report_scope_service_and_their_own_tunnel() {
         let stopped = status(missing.activity());
         assert_eq!(stopped.confirmed_down_count(), 1);
         assert_eq!(state(&stopped, "mesh").0, "Stopped");
-        assert_eq!(
-            stopped.headline().2,
-            [format!("launchctl print {}", macos::target(&units[0]))]
-        );
+        // The next step starts the job again from its own plist, not `launchctl print` (#802).
+        let loaded_plist = fixture.root.join(&plist);
+        let start = if scope == Scope::User {
+            format!(
+                "launchctl bootstrap gui/{} {}",
+                nix::unistd::Uid::effective(),
+                loaded_plist.display()
+            )
+        } else {
+            format!("sudo launchctl bootstrap system {}", loaded_plist.display())
+        };
+        assert_eq!(stopped.headline().2, [start]);
         assert!(macos::observed(false, b"", b"Could not find domain").is_err());
     }
 }
@@ -1241,4 +1249,21 @@ fn enrollment_rejects_credentials_and_symlinks() {
     fs::rename(data.join("identity.json"), data.join("old-identity.json")).unwrap();
     std::os::unix::fs::symlink("old-identity.json", data.join("identity.json")).unwrap();
     assert!(super::enrollment::server(&data, Scope::User).is_err());
+}
+
+/// A copy-pasted start command keeps a path with spaces or quotes as one shell word (#802).
+#[test]
+fn launchd_start_step_quotes_unsafe_paths() {
+    use super::macos;
+    use std::path::Path;
+    assert_eq!(
+        macos::shell_word(Path::new(
+            "/Users/a/Library/LaunchAgents/kayg.infraternal.agent.plist"
+        )),
+        "/Users/a/Library/LaunchAgents/kayg.infraternal.agent.plist"
+    );
+    assert_eq!(
+        macos::shell_word(Path::new("/Users/O'Neil/My Agents/x.plist")),
+        r"'/Users/O'\''Neil/My Agents/x.plist'"
+    );
 }

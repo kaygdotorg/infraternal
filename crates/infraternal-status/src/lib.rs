@@ -168,8 +168,9 @@ pub struct Unit {
     pub data: Option<PathBuf>,
     /// `--state` argument, when given.
     pub state: Option<PathBuf>,
-    /// Whether the installer registered the infraternal agent with launchd.
-    launchd: bool,
+    /// The launchd property list, when the installer registered the infraternal agent
+    /// with launchd (macOS); `None` for a systemd unit.
+    launchd: Option<PathBuf>,
     /// A canonical installer unit masked on disk is unavailable by configuration.
     masked: bool,
     /// Plain local query failure, without manager output or sensitive arguments.
@@ -602,7 +603,7 @@ pub fn probe_local(roots: &Roots, ids: &[String]) -> NodeStatus {
 /// Query the manager that owns this service, without consulting the CLI binary's location.
 fn local_activity(unit: &Unit) -> Result<Activity, &'static str> {
     #[cfg(target_os = "macos")]
-    if unit.launchd {
+    if unit.launchd.is_some() {
         return macos::activity(unit);
     }
     manager_activity_result(unit.scope, &unit.name)
@@ -779,7 +780,7 @@ fn read_unit(scope: Scope, dir: &Path, name: &str, require_infraternal: bool) ->
             kind,
             data: None,
             state: None,
-            launchd: false,
+            launchd: None,
             masked: true,
             query_error: None,
         });
@@ -802,7 +803,7 @@ fn read_unit(scope: Scope, dir: &Path, name: &str, require_infraternal: bool) ->
         kind,
         data: option(&words, "--data"),
         state: option(&words, "--state"),
-        launchd: false,
+        launchd: None,
         masked: false,
         query_error: None,
     })
@@ -914,7 +915,7 @@ fn component(id: &str, role: Role, units: &[(Unit, Activity)], roots: &Roots) ->
 
     let of = |kind| units.iter().find(|(unit, _)| unit.kind == kind);
     let unit_detail = |unit: &Unit, activity: Activity| {
-        let mut detail = if unit.launchd {
+        let mut detail = if unit.launchd.is_some() {
             let mode = match unit.scope {
                 Scope::User => "user mode",
                 Scope::System => "root mode",
@@ -1107,9 +1108,9 @@ fn mesh(units: &[(Unit, Activity)], roots: &Roots) -> Component {
     #[cfg(any(target_os = "macos", test))]
     if let Some((unit, activity)) = units
         .iter()
-        .filter(|(unit, _)| unit.launchd)
+        .filter(|(unit, _)| unit.launchd.is_some())
         .find(|(_, activity)| *activity == Activity::Active)
-        .or_else(|| units.iter().find(|(unit, _)| unit.launchd))
+        .or_else(|| units.iter().find(|(unit, _)| unit.launchd.is_some()))
     {
         return macos::mesh(unit, *activity, &roots.net_class);
     }
@@ -1533,8 +1534,8 @@ impl NodeStatus {
             .take(3)
             .map(|unit| {
                 #[cfg(any(target_os = "macos", test))]
-                if unit.launchd {
-                    return format!("launchctl print {}", macos::target(unit));
+                if let Some(plist) = &unit.launchd {
+                    return macos::start_step(unit, plist);
                 }
                 let restarting = self.units.iter().any(|(u, a)| {
                     u.scope == unit.scope
