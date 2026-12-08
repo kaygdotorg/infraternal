@@ -14,7 +14,7 @@
  *
  * Loaded on demand, from the Themes window only.
  */
-import { FONTS, fontById, fontHint } from "../../../../../packages/ui/src/fonts";
+import { FONTS, fontById } from "../../../../../packages/ui/src/fonts";
 import { createThemeStrip, type ThemeCard, type ThemeHalf } from "../../../../../packages/ui/src/theme-strip";
 import { createCapsuleTabs } from "../../../../../packages/ui/src/capsule-tabs";
 import { createSlider, type Slider } from "../../../../../packages/ui/src/slider";
@@ -118,7 +118,7 @@ export function renderThemeEditor(pane: HTMLElement, showFonts = true, allowPict
   disposers.push(() => { for (const s of sliders) s.dispose(); });
 
   // Fonts: the product's option list.
-  const font = showFonts ? choiceBlock("Fonts", FONTS.map((f) => ({ id: f.id, label: f.label, hint: fontHint(f) })), "font", () => store.selected().font, (id) => store.edit({ font: id })) : undefined;
+  const font = showFonts ? choiceBlock("Fonts", FONTS.map((f) => ({ id: f.id, label: f.label, hint: f.hint })), "font", () => store.selected().font, (id) => store.edit({ font: id })) : undefined;
 
   // Interface font follows the account look through the same bridge as theme edits.
   const interfaceFont = showFonts ? choiceBlock("Interface font", [

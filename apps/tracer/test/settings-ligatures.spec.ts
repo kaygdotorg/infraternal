@@ -2,7 +2,8 @@
 /**
  * The Ligatures switch and the terminal font list's note on the shell (#691, J1854, D472). The switch sits directly under the Terminal font
  * picker in Settings > Appearance (Fonts group), on by default; turning it off is remembered across a reload. It is no longer in Terminal > Display.
- * The Terminal font choice names the fonts that have coding ligatures in its list, and no other. Runs on the production tracer build at a desktop and a phone viewport.
+ * The switch is the only ligature UI: the Terminal font list carries no ligature tag, and the switch's note says when the chosen font has none
+ * (owner, 2026-12-08). Runs on the production tracer build at a desktop and a phone viewport.
  */
 import { expect, test, type Page } from "playwright/test";
 import { mkdirSync } from "node:fs";
@@ -56,21 +57,35 @@ for (const viewport of VIEWPORTS) for (const theme of ["ink", "paper"]) {
       await expect(page.getByRole("switch", { name: "Ligatures" })).toHaveCount(0);
     });
 
-    test("the Terminal font list says which fonts have ligatures", async ({ page }) => {
+    test("the Terminal font list carries no ligature tag", async ({ page }) => {
       mkdirSync(OUT, { recursive: true });
       await open(page, "themes", theme);
       await page.getByRole("button", { name: /^Terminal:/ }).click();
       const options = page.locator(".ui-select-option");
       await expect(options.first()).toBeVisible({ timeout: 15_000 });
       for (const option of await options.all()) {
-        const name = await option.evaluate((el) => el.firstElementChild?.textContent ?? el.textContent ?? "");
-        const label = name.replace(/ligatures$/, "").trim();
-        const font = FONTS.find((f) => f.label === label);
-        expect(font, `a font named ${label}`).toBeDefined();
-        const noted = (await option.locator(".ui-select-note").count()) === 1;
-        expect(noted, font!.id).toBe(font!.ligatures === true);
+        const label = (await option.evaluate((el) => el.firstElementChild?.textContent ?? el.textContent ?? "")).trim();
+        expect(FONTS.find((f) => f.label === label), `a font named ${label}`).toBeDefined();
+        await expect(option.locator(".ui-select-note"), label).toHaveCount(0);
       }
-      await page.locator(".ui-select-list").screenshot({ path: `${OUT}/${viewport.name}-${theme}-font-list.png` });
+      const win = page.locator(".sh-root .ui-window[aria-current]").first();
+      await win.screenshot({ path: `${OUT}/${viewport.name}-${theme}-font-list-open.png` });
+    });
+
+    test("a terminal font without ligatures says so under the switch", async ({ page }) => {
+      mkdirSync(OUT, { recursive: true });
+      await open(page, "themes", theme);
+      const note = page.locator(".sh-no-ligatures");
+      await expect(page.getByRole("switch", { name: "Ligatures" })).toHaveCount(1, { timeout: 15_000 });
+      await expect(note).toBeHidden();
+      await page.getByRole("button", { name: /^Terminal:/ }).click();
+      await page.locator(".ui-select-option", { hasText: "Geist Mono" }).first().click();
+      await expect(note).toBeVisible();
+      await expect(note).toContainText("Geist Mono has none");
+      // The switch stays usable: it is the account's setting and still applies after a later font change.
+      await expect(page.getByRole("switch", { name: "Ligatures" })).toBeEnabled();
+      await note.evaluate((el) => el.scrollIntoView({ block: "center" }));
+      await page.locator(".sh-root .ui-window[aria-current]").first().screenshot({ path: `${OUT}/${viewport.name}-${theme}-no-ligatures-note.png` });
     });
   });
 }

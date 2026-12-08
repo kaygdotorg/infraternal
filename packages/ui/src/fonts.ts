@@ -75,7 +75,7 @@ export interface MonoFont {
   /**
    * True when the shipped subset forms coding ligatures (`->` `=>` `!=` `===`) from its `calt` or `liga` lookups. Measured per font by
    * `apps/tracer/test/font-ligatures.spec.ts`, which fails when this flag and the font disagree. A font with the flag shows them while
-   * the account's Ligatures switch is on (it is, by default), and the font picker says so in the row's note.
+   * the account's Ligatures switch is on (it is, by default). The font lists carry no tag for it; the switch's note says when the chosen terminal font has none (#691).
    */
   ligatures?: boolean;
 }
@@ -171,14 +171,6 @@ export const FONTS: readonly MonoFont[] = [
 
 /** The font used when nothing is saved. It is the one preloaded for the sign-in card. */
 export const DEFAULT_FONT_ID = "maple-mono-nf";
-
-/**
- * The note on a font's row in the font list and in the command palette: its own hint ("default", "wide") and "ligatures" when the font
- * forms coding ligatures, so a person can see which fonts the Ligatures switch changes. Empty when there is nothing to say.
- */
-export function fontHint(font: MonoFont): string {
-  return [font.hint, font.ligatures ? "ligatures" : ""].filter(Boolean).join(" · ");
-}
 
 /** The registered font with this `id`, or `undefined` for an unknown or missing id. */
 export function fontById(id: string | null | undefined): MonoFont | undefined {

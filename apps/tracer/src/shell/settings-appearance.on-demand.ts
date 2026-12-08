@@ -51,9 +51,8 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
     const select = createSelect({
       label, stage, value: current ?? standard, inline: true,
       choices: choices.map((font) => ({
+        // No ligature tag on a row: the Ligatures switch under the Terminal picker is the one place ligatures show up (owner, 2026-12-08, #691).
         id: font.id, label: font.label, fontFamily: id === "terminal" ? fontStack(font) : uiFontStack(font),
-        // Only the terminal's list says which fonts have coding ligatures: they matter there and nowhere else (#691).
-        ...(id === "terminal" && font.ligatures ? { note: "ligatures" } : {}),
       })),
       onOpen: () => { for (const font of choices) void (id === "terminal" ? loadFont : loadUiFont)(font).catch(() => undefined); },
       onChange: (value) => {
@@ -76,8 +75,24 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
     for (const { id, select } of selects) if (id !== "terminal") select.set(saved[id]);
   };
   const offAppearance = look.onShellAppearance(sync);
-  const offLigatures = store.onChange(() => ligatures.set(look.ligatures()));
-  if (ligatures.note) { const footer = document.createElement("div"); footer.className = "ui-row-card-note"; footer.append(ligatures.note); fonts.root.append(footer); }
+  // The switch stays usable for every font: it is the account's setting and still applies after a later font change. When the chosen
+  // terminal font has no ligatures the footer says so, so the switch never looks like it does something it cannot (#691).
+  const noLigatures = document.createElement("span");
+  noLigatures.className = "sh-no-ligatures";
+  const showNoLigatures = (): void => {
+    const font = fontById(store.selected().font);
+    noLigatures.hidden = !font || font.ligatures === true;
+    noLigatures.textContent = font ? ` ${font.label} has none, so this changes nothing until you pick a font that has them.` : "";
+  };
+  showNoLigatures();
+  const offLigatures = store.onChange(() => { ligatures.set(look.ligatures()); showNoLigatures(); });
+  if (ligatures.note) {
+    const footer = document.createElement("div");
+    footer.className = "ui-row-card-note";
+    ligatures.note.firstChild?.after(noLigatures);
+    footer.append(ligatures.note);
+    fonts.root.append(footer);
+  }
   pane.append(accent.root, fonts.root);
   return () => {
     off();
