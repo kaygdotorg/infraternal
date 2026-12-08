@@ -89,6 +89,17 @@ The approval page shows the device's name, its type, the account it joins and th
 
 After the approval the phone keeps its join, also across restarts. **Disconnect** and **Connect** turn the VPN off and on without a new approval. **Forget this device** erases the phone's key; joining again adds a new device, so remove the old one on the web. The phone says **Connected** only when another device has answered recently; otherwise it shows **Signed in · no peer path yet** and lists the address and last handshake of each device. The phone's certificate lasts 7 days. After that, join again.
 
+## Giving a machine full access
+
+A machine added without root runs its infraternal agent as your user. To move it to the system service, open **Console**, choose **Allow full access** under the machine (or search for "Allow full access on" and its name), and confirm.
+
+The machine decides what it asks for: your own password when you may use `sudo` or `doas` there, or the root password when you may not. With passwordless `sudo` you only confirm. Either way you also confirm with your passkey. The password is sealed in your browser to a one-use key of that machine's infraternal agent; the server only passes on bytes it can't read, and nothing stores or logs it.
+
+- Close the open terminals on the machine first; the upgrade refuses while any are open.
+- After two wrong passwords the machine waits before the next try, so its account is never locked.
+- If the install fails halfway, the machine is put back as it was.
+- A Mac keeps its user-mode infraternal agent; see [What gets installed on macOS](#what-gets-installed-on-macos).
+
 ## Uninstall from this machine
 
 ```sh

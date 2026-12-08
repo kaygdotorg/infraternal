@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * Production-build proof that a rootless host can be raised to full access from the app shell with a password (#824, D274,
+ * D376). Before #824 nothing in the shell offered it: the server endpoints existed, but no page called them.
+ *
+ * The routed server lists one rootless Linux host and answers `/remote/hosts/privilege/*` like the real one. Its seal key is
+ * a real X25519 key held by this spec, so `finish` opens the sealed password exactly as the host's infraternal agent would
+ * and checks it is the one typed, bound to that host, attempt and method, and that the request carries no readable password.
+ */
+import { createDecipheriv, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, type KeyObject } from "node:crypto";
+import { expect, test, type Page } from "playwright/test";
+import { decodeMuxedFrame, encodeMuxedFrame } from "../../../packages/protocol/src/codec";
+import { addHostApprovalPasskey } from "./host-approval-fixture";
+import { tracerEvidencePath } from "./evidence-path";
+
+/** The routed host: rootless until the upgrade hands it over. */
+const HOST = { id: "33333333-4444-5555-6666-777777777777", name: "build-07", user: "kayg", os: "Debian GNU/Linux 13" } as const;
+/** The attempt id the routed `begin` hands out. */
+const ATTEMPT = "0123456789abcdef0123456789abcdef";
+/** The password the person types. */
+const SECRET = "correct horse battery";
+
+/** Opens a v1 seal the way `privilege_seal.rs` does, with the host's private key. */
+function openSeal(sealed: Buffer, hostKey: KeyObject, sealPublic: Buffer, method: string): string {
+  expect(sealed[0]).toBe(1);
+  const ePub = sealed.subarray(1, 33);
+  const nonce = sealed.subarray(33, 45);
+  const body = sealed.subarray(45, sealed.length - 16);
+  const tag = sealed.subarray(sealed.length - 16);
+  const peer = createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b656e032100", "hex"), ePub]), format: "der", type: "spki" });
+  const dh = diffieHellman({ privateKey: hostKey, publicKey: peer });
+  const host = Buffer.from(HOST.id.replaceAll("-", ""), "hex");
+  const attempt = Buffer.from(ATTEMPT, "hex");
+  const key = Buffer.from(hkdfSync("sha256", dh, Buffer.concat([ePub, sealPublic]), Buffer.concat([Buffer.from("infraternal privilege seal v1"), host, attempt, Buffer.from(method)]), 32));
+  const decipher = createDecipheriv("aes-256-gcm", key, nonce);
+  decipher.setAAD(Buffer.concat([Buffer.from("ifpriv1"), host, attempt, Buffer.from(method)]));
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(body), decipher.final()]).toString();
+}
+
+/** What a case can read back from the routed server. */
+interface Fixture { calls: string[]; opened: string[] }
+
+/** Routes the host list, the host actions and the privilege endpoints, then opens the product shell. */
+async function open(page: Page, theme: string, options: { wrongFirst?: boolean } = {}): Promise<Fixture> {
+  await page.request.post("/__mock/reset");
+  await addHostApprovalPasskey(page);
+  const calls: string[] = [];
+  const opened: string[] = [];
+  let mode: "rootless" | "rootful" = "rootless";
+  let push: (() => void) | undefined;
+  let tries = 0;
+  let polls = 0;
+  const { privateKey, publicKey } = generateKeyPairSync("x25519");
+  const sealPublic = publicKey.export({ type: "spki", format: "der" }).subarray(-32);
+  await page.route("**/remote/hosts/actions", (route) => route.fulfill({ json: { id: "remote.host.remove", label: "Remove host" } }));
+  await page.route("**/remote/hosts/privilege/**", async (route) => {
+    const path = new URL(route.request().url()).pathname.split("/").pop()!;
+    const raw = route.request().postData() ?? "";
+    calls.push(path);
+    // The password never travels readable, whatever the step.
+    expect(raw).not.toContain(SECRET);
+    expect(route.request().headers()["content-type"]).toBe("application/json");
+    const body = JSON.parse(raw || "{}") as Record<string, unknown>;
+    if (path === "probe") return route.fulfill({ json: { full: false, method: "sudo", denied: false, retryAfter: null } });
+    if (path === "begin") {
+      expect(body).toEqual({ host: HOST.id });
+      return route.fulfill({ json: {
+        attempt: ATTEMPT, method: "sudo", sealKey: sealPublic.toString("base64"), expires: Math.floor(Date.now() / 1000) + 900,
+        approval: { ceremony: `promote-${calls.length}`, options: { publicKey: { challenge: "AQID", rpId: "localhost", allowCredentials: [] } } },
+      } });
+    }
+    if (path === "finish") {
+      expect(typeof body.ceremony).toBe("string");
+      expect(body.proof).toBeTruthy();
+      const password = openSeal(Buffer.from(String(body.sealed), "base64"), privateKey, sealPublic, "sudo");
+      opened.push(password);
+      tries += 1;
+      if (options.wrongFirst && tries === 1) return route.fulfill({ json: { outcome: "wrong", method: "sudo", retryAfter: null } });
+      return route.fulfill({ json: { outcome: "started", method: "sudo" } });
+    }
+    if (path === "status") {
+      polls += 1;
+      if (polls < 3) return route.fulfill({ json: { state: "rooted", step: polls === 1 ? "installing" : "handover" } });
+      mode = "rootful";
+      push?.();
+      return route.fulfill({ json: { state: "handed_over", step: "done" } });
+    }
+    if (path === "cancel") return route.fulfill({ status: 204 });
+    return route.fulfill({ status: 404 });
+  });
+  await page.routeWebSocket(/\/v1\/ws(?:\?|$)/, (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((message) => {
+      if (typeof message !== "string") {
+        const { frame } = decodeMuxedFrame(message);
+        if (frame.type === "Subscribe" && JSON.parse(new TextDecoder().decode(frame.filterJson)).topic === "remote.hosts") {
+          push = () => socket.send(Buffer.from(encodeMuxedFrame(0, { type: "Event", subId: frame.subId, eventJson: new TextEncoder().encode('{"type":"changed"}') })));
+          return;
+        }
+        if (frame.type === "Call" && frame.actionId === "remote.host.list") {
+          const hosts = [{ id: HOST.id, name: HOST.name, user: HOST.user, os: HOST.os, mode, online: true }];
+          socket.send(Buffer.from(encodeMuxedFrame(0, { type: "Result", callId: frame.callId, ok: true, json: new TextEncoder().encode(JSON.stringify({ hosts, next: null })) })));
+          return;
+        }
+      }
+      server.send(message);
+    });
+    server.onMessage((message) => socket.send(message));
+  });
+  const metadata = page.waitForResponse((response) => response.url().endsWith("/remote/hosts/actions"));
+  await page.goto(`/?mock=1&proto=product&fresh=1&bg=none&theme=${theme}`);
+  await (await metadata).finished();
+  await expect(page.locator(".sh-root")).toBeVisible({ timeout: 20_000 });
+  await expect.poll(() => Boolean(push)).toBe(true);
+  return { calls, opened };
+}
+
+/** Waits until a step transition has finished, so a screenshot shows one step and not the crossfade. */
+async function settled(page: Page): Promise<void> {
+  await expect(page.locator(".cl-pv-pane")).toHaveCount(1);
+  await page.waitForFunction(() => (document.querySelector(".sh-host-access")?.getAnimations({ subtree: true }) ?? []).every((animation) => animation.playState !== "running"));
+}
+
+/** Types the password and confirms, the way a person does. */
+async function sendPassword(page: Page, secret: string): Promise<void> {
+  const field = page.getByRole("textbox", { name: `Your sudo password for ${HOST.user}` });
+  // The step transition keeps the outgoing step for its slide; type into the one that stays.
+  await expect(field).toHaveCount(1);
+  await expect(field).toBeVisible();
+  await field.fill(secret);
+  await page.getByRole("button", { name: "Give full access" }).click();
+}
+
+for (const [width, theme] of [[1440, "dark"], [1440, "light"], [393, "dark"], [393, "light"]] as const) {
+  test.describe(`at ${width} ${theme}`, () => {
+  test.use({ viewport: { width, height: width < 500 ? 852 : 900 }, deviceScaleFactor: width < 500 ? 3 : 2, hasTouch: width < 500, isMobile: width < 500 });
+  test(`a rootless host gets full access from Console with a sudo password`, async ({ page }) => {
+    const fixture = await open(page, theme);
+    const row = page.locator(".sh-root").getByText("Allow full access", { exact: true });
+    await expect(row).toBeVisible({ timeout: 20_000 });
+    await row.click();
+    // Consent first: nothing is asked of the server until the person continues.
+    await expect(page.getByText(`Right now the infraternal agent on ${HOST.name} runs without special privileges.`, { exact: false })).toBeVisible();
+    await settled(page);
+    await page.screenshot({ path: tracerEvidencePath("shell-host-privilege", `consent-${width}-${theme}.png`) });
+    expect(fixture.calls.filter((c) => c === "begin")).toEqual([]);
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page.getByRole("textbox", { name: `Your sudo password for ${HOST.user}` })).toBeVisible();
+    await settled(page);
+    await page.screenshot({ path: tracerEvidencePath("shell-host-privilege", `password-${width}-${theme}.png`) });
+    await sendPassword(page, SECRET);
+    await expect(page.getByText(`${HOST.name} now has full access.`)).toBeVisible({ timeout: 20_000 });
+    await settled(page);
+    await page.screenshot({ path: tracerEvidencePath("shell-host-privilege", `done-${width}-${theme}.png`) });
+    expect(fixture.opened).toEqual([SECRET]);
+    // One probe when the pane opens (an offline host is said at once), one for the password step, then the try.
+    expect(fixture.calls.filter((c) => c !== "status")).toEqual(["probe", "probe", "begin", "finish"]);
+    expect(fixture.calls).toContain("status");
+    // The host list now says rootful, so the offer is gone.
+    await expect(page.locator(".sh-root").getByText("Allow full access", { exact: true })).toHaveCount(0, { timeout: 10_000 });
+  });
+  });
+}
+
+test("a wrong sudo password asks again on the same step, and the next try works", async ({ page }) => {
+  const fixture = await open(page, "dark", { wrongFirst: true });
+  await page.locator(".sh-root").getByText("Allow full access", { exact: true }).click();
+  await page.getByRole("button", { name: "Continue" }).click();
+  await sendPassword(page, "not it");
+  await expect(page.getByText("That password didn't work. Try again.")).toBeVisible({ timeout: 20_000 });
+  await sendPassword(page, SECRET);
+  await expect(page.getByText(`${HOST.name} now has full access.`)).toBeVisible({ timeout: 20_000 });
+  expect(fixture.opened).toEqual(["not it", SECRET]);
+  expect(fixture.calls.filter((c) => c === "begin").length).toBe(2);
+});
+
+test("the palette finds the upgrade by the host's name", async ({ page }) => {
+  await open(page, "dark");
+  await expect(page.locator(".sh-root").getByText("Allow full access", { exact: true })).toBeVisible({ timeout: 20_000 });
+  await page.keyboard.press("Control+Shift+K");
+  await expect(page.locator("#palette-input")).toBeVisible();
+  await page.locator("#palette-input").fill(`full access ${HOST.name}`);
+  await page.getByRole("option").filter({ hasText: `Allow full access on ${HOST.name}` }).click();
+  await expect(page.getByRole("button", { name: "Continue" })).toBeVisible();
+});

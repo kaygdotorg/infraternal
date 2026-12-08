@@ -28,6 +28,7 @@ import type { QuickTerminalController } from "./sections/quick-terminal.on-deman
 import { bindWorkspaceTransport, createWorkspaceCommands, createWorkspaceMenus, type EncryptedWorkspaceBinding } from "./workspaces";
 import { hostPaletteEntries } from "./host-palette";
 import { newTerminalTarget } from "./sections/console-targets";
+import { hostAccessTarget } from "./sections/host-access";
 
 /** Account-owned product dependencies. Both surfaces use one socket and session inventory. */
 export interface ProductShellServices {
@@ -128,6 +129,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const offHosts = core.addPaletteProvider(() => hostPaletteEntries({
     sessions: services.addHosts.sessions, removal: services.addHosts.removal,
     openShell: (hostId, where) => shell?.open(newTerminalTarget(hostId), where),
+    ...(services.console.canManageHosts ? { openAccess: { canManage: services.console.canManageHosts, open: (hostId: string) => shell?.open(hostAccessTarget(hostId), "beside") } } : {}),
   }));
   const stopSettings = registerSettings(registry, {
     core, toast: core.toast, adapters: services.settings, rows: services.rows, createSearchIndex,
