@@ -30,6 +30,20 @@ mod tests {
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
+    /// The device is named after the machine, not "CLI device", even when `$HOSTNAME` is unset (#802).
+    #[test]
+    fn the_device_name_is_the_machine_host_name() {
+        let kernel = nix::unistd::gethostname().expect("host name");
+        let expected = super::device_label(&kernel.to_string_lossy());
+        assert_ne!(expected, "CLI device", "this machine has a host name");
+        assert_eq!(super::local_device_name(), expected);
+        assert_eq!(
+            super::device_label("Kays-MacBook Air.local"),
+            "Kays-MacBook-Air.local"
+        );
+        assert_eq!(super::device_label("..--"), "CLI device");
+    }
+
     /// A changed list appears verbatim in the unsupported-scope hint.
     #[test]
     fn the_scope_hint_uses_the_supplied_scopes() {
@@ -636,8 +650,19 @@ async fn run_flow(
         .map_err(|error| storage_failure(error.kind(), true))
 }
 
+/// The name this device shows on the approval page and in `keys list`: the machine's host name.
+///
+/// It comes from the kernel (`gethostname`), the same source `infraternal up` uses. Shells do
+/// not export `$HOSTNAME` (zsh, the macOS default, never sets it), so reading the variable
+/// named almost every device "CLI device" (#802).
 fn local_device_name() -> String {
-    let name = env::var("HOSTNAME").unwrap_or_default();
+    let name =
+        nix::unistd::gethostname().map_or_default(|name| name.to_string_lossy().into_owned());
+    device_label(&name)
+}
+
+/// Keep at most 64 characters of `[A-Za-z0-9._-]` from `name`, with "CLI device" when nothing is left.
+fn device_label(name: &str) -> String {
     let name = name
         .chars()
         .take(64)
