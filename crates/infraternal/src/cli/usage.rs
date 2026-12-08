@@ -30,14 +30,34 @@ fn command_path(root: &Command, args: &[String]) -> Vec<String> {
     path
 }
 
-/// An option or placeholder name such as `--server` or `<HOST>`, with any value placeholder removed.
-/// Anything else (a typed value, a path, a URL) is dropped.
-fn argument_name(raw: &str) -> Option<String> {
+/// An option or placeholder name such as `--server` or `<HOST>`, with any value removed;
+/// `None` when the text must not be repeated.
+///
+/// `typed` says where clap took the text from. For an unknown argument it is what the
+/// person typed, which may be a pasted key, a URL with a password or a path: only `-x` (one
+/// letter) or `--` followed by a [`plain_word`] is repeated, never a `<…>` (#794). For other
+/// errors clap names its own definitions (`--server <SERVER>`, `<HOST>`), which are safe to
+/// show, still bounded to short names.
+fn argument_name(raw: &str, typed: bool) -> Option<String> {
     let first = raw.split_whitespace().next()?;
     let first = first.split('=').next()?;
-    let is_option = first.starts_with('-') && first.len() > 1;
-    let is_placeholder = first.starts_with('<') && first.ends_with('>');
-    (is_option || is_placeholder).then(|| first.to_owned())
+    let short =
+        first.len() == 2 && first.starts_with('-') && first.as_bytes()[1].is_ascii_alphabetic();
+    let long = first
+        .strip_prefix("--")
+        .is_some_and(|name| plain_word(name).is_some());
+    let placeholder = !typed
+        && first
+            .strip_prefix('<')
+            .and_then(|rest| rest.strip_suffix('>'))
+            .is_some_and(|name| {
+                !name.is_empty()
+                    && name.len() <= 40
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            });
+    (short || long || placeholder).then(|| first.to_owned())
 }
 
 /// Longest single word [`plain_word`] repeats back. The longest real command word is
@@ -131,11 +151,18 @@ pub fn result(root: &Command, args: &[String], error: &clap::Error) -> CommandRe
     } else {
         format!("infraternal {}", path.join(" "))
     };
-    let names: Vec<String> = context_strings(error, ContextKind::InvalidArg)
+    // For an unknown argument, clap's InvalidArg is what was typed; otherwise it is clap's
+    // own definition of the argument (see `argument_name`).
+    let typed = error.kind() == ErrorKind::UnknownArgument;
+    let raw_args = context_strings(error, ContextKind::InvalidArg);
+    let names: Vec<String> = raw_args
         .iter()
-        .filter_map(|raw| argument_name(raw))
+        .filter_map(|raw| argument_name(raw, typed))
         .collect();
     let argument = names.first().cloned();
+    // An unknown option that cannot be named safely (a pasted key after `--`, a URL).
+    let unnamed_option =
+        typed && argument.is_none() && raw_args.iter().any(|raw| raw.starts_with('-'));
     // The plain word that was not understood, when it is safe to repeat (#794).
     let word = context_strings(error, ContextKind::InvalidSubcommand)
         .into_iter()
@@ -145,6 +172,7 @@ pub fn result(root: &Command, args: &[String], error: &clap::Error) -> CommandRe
         .into_iter()
         .find_map(|raw| plain_word(&raw));
     let message = match error.kind() {
+        ErrorKind::UnknownArgument if unnamed_option => format!("{shown} has no such option."),
         ErrorKind::UnknownArgument => match (&argument, &word) {
             (Some(name), _) => format!("{shown} has no option {name}."),
             (None, Some(word)) => format!("{shown} does not take the argument {word}."),
@@ -172,6 +200,7 @@ pub fn result(root: &Command, args: &[String], error: &clap::Error) -> CommandRe
     };
     let text = match (error.kind(), &argument) {
         (ErrorKind::UnknownArgument, Some(name)) => format!("Unknown option {name}."),
+        (ErrorKind::UnknownArgument, None) if unnamed_option => "Unknown option.".to_owned(),
         (ErrorKind::InvalidValue | ErrorKind::ValueValidation, Some(name)) => {
             format!("{name} needs a different value.")
         }
@@ -205,6 +234,14 @@ mod tests {
     use clap::{Arg, ArgAction, Command};
 
     use super::result;
+
+    /// Plain text output for checking what a person would read.
+    const PLAIN: super::super::output::RenderOptions = super::super::output::RenderOptions {
+        terminal: false,
+        color: infraternal_plugin_api::present::ColorDepth::None,
+        hyperlinks: false,
+        width: 80,
+    };
 
     fn tree() -> Command {
         Command::new("infraternal").subcommand(
@@ -289,6 +326,49 @@ mod tests {
         assert_eq!(super::command_words(&["hosts", token]), None);
         assert_eq!(super::command_words(&["a", "b", "c", "d"]), None);
         assert_eq!(super::command_words(&[]), None);
+    }
+
+    /// Text that clap reports as an unknown argument is never repeated unless it is a short
+    /// option name: not a token after `--`, not a URL with a password, and not a `<…>`
+    /// typed as an argument. Checked in the JSON message, the JSON `argument` field and
+    /// the text (#794).
+    #[test]
+    fn unknown_arguments_that_look_like_secrets_are_never_echoed() {
+        let token = "q3Vt7x_9ZkLm2Pn8Rs4Tw6Yb1Cd5Ef0GhJiKlMnOpQr";
+        let dashed = format!("--{token}");
+        let bracketed = format!("<{token}>");
+        for (typed, secret) in [
+            (vec![dashed.as_str()], token),
+            (vec!["--https://user:pw@host/x"], "pw@host"),
+            (
+                vec!["remove-host", "x", bracketed.as_str(), "--server", "y"],
+                token,
+            ),
+        ] {
+            let (args, error) = fail(&typed);
+            let result = result(&tree(), &args, &error);
+            let json = serde_json::to_string(&result).expect("serialize");
+            assert!(!json.contains(secret), "{json}");
+            let text = super::super::output::render_pretty(&result, PLAIN).expect("text");
+            assert!(!text.contains(secret), "{text}");
+            assert!(!result.message.contains(secret), "{}", result.message);
+        }
+        let (args, error) = fail(&[dashed.as_str()]);
+        let result = result(&tree(), &args, &error);
+        assert_eq!(result.message, "infraternal has no such option.");
+        let text = super::super::output::render_pretty(&result, PLAIN).expect("text");
+        assert!(text.starts_with("Unknown option.\n"), "{text}");
+        // Real option names are still named.
+        let (args, error) = fail(&["remove-host", "--bogus", "x", "--server", "y"]);
+        assert_eq!(
+            result_message(&args, &error),
+            "infraternal remove-host has no option --bogus."
+        );
+    }
+
+    /// The headline for `args`.
+    fn result_message(args: &[String], error: &clap::Error) -> String {
+        result(&tree(), args, error).message
     }
 
     #[test]
