@@ -560,8 +560,15 @@ async fn write_message(
         Message::RelayWake(wake) => tx.send(socket, 0, &Frame::MeshRelayWake(wake)).await?,
         #[cfg(all(feature = "remote", target_os = "linux"))]
         Message::BrowserPeer(link, bytes) => {
-            tx.send(socket, 0, &Frame::BrowserPeer { link, bytes: &bytes })
-                .await?;
+            tx.send(
+                socket,
+                0,
+                &Frame::BrowserPeer {
+                    link,
+                    bytes: &bytes,
+                },
+            )
+            .await?;
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Message::Exited(stream, json, delivered) => {

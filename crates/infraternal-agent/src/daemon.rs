@@ -1650,11 +1650,9 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
     // the owner settles D427. Boxed so the loop's future does not grow by the table.
     #[cfg(all(feature = "remote", target_os = "linux"))]
     let mut browser_peers = (!SESSION_ONLY && execution_uid.is_some()).then(|| {
-        Box::new(crate::browser_peers::Peers::new(crate::browser_peers::Host::new(
-            state.clone(),
-            exe.clone(),
-            plugins.clone(),
-        )))
+        Box::new(crate::browser_peers::Peers::new(
+            crate::browser_peers::Host::new(state.clone(), exe.clone(), plugins.clone()),
+        ))
     });
     let mut registry = crate::lifecycle::Registry::default();
     let original_id = if SESSION_ONLY {

@@ -119,7 +119,8 @@ pub(super) async fn permit(
         .revision()
         .await
         .map_err(|_| unavailable())?;
-    let (login, shell_account, grant) = terminal_grant(state, user, token, host, request.session_id).await?;
+    let (login, shell_account, grant) =
+        terminal_grant(state, user, token, host, request.session_id).await?;
     let session = grant.terminal_session().ok_or_else(unavailable)?;
     let now = unix_seconds().map_err(|()| unavailable())?;
     // A permission never outlives the sign-in session that asked for it.
@@ -377,7 +378,8 @@ pub(crate) async fn browser_terminal(
     host: Uuid,
     session_id: Option<Uuid>,
 ) -> Result<BrowserTerminal, AgentError> {
-    let person = Uuid::parse_str(user).map_err(|_| AgentError::OpenRefused(OpenRefusal::Invalid))?;
+    let person =
+        Uuid::parse_str(user).map_err(|_| AgentError::OpenRefused(OpenRefusal::Invalid))?;
     owns_remote_host(state, user, host)
         .await
         .map_err(|()| unavailable())?;

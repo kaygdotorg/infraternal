@@ -251,7 +251,9 @@ impl Peers {
         let host = Arc::clone(&self.host);
         tokio::spawn(async move {
             let ended = outbound.clone();
-            if let Err(error) = run_link(link, grant, key, identity, inbound_rx, outbound, host).await {
+            if let Err(error) =
+                run_link(link, grant, key, identity, inbound_rx, outbound, host).await
+            {
                 // The kind only: nothing the browser sent and no key material is logged.
                 eprintln!("Browser mesh link ended: {:?}", error.kind());
             }
@@ -324,7 +326,9 @@ fn rand_u32() -> u32 {
 /// Fails when the file is not private, has the wrong size, or cannot be created.
 fn identity(state: &Path) -> io::Result<Arc<SecretKey>> {
     static KEY: std::sync::Mutex<Option<(PathBuf, Arc<SecretKey>)>> = std::sync::Mutex::new(None);
-    let mut cached = KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cached = KEY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((path, key)) = cached.as_ref()
         && path == state
     {
@@ -469,7 +473,12 @@ async fn run_link(
     }
     // Phase 2: the tunnel, built only with the post-quantum key.
     let peer = key
-        .connect(&grant.browser_wg, &grant.node_ipv4, &grant.browser_ipv4, &psk)
+        .connect(
+            &grant.browser_wg,
+            &grant.node_ipv4,
+            &grant.browser_ipv4,
+            &psk,
+        )
         .map_err(|_| refused("tunnel setup"))?;
     drop(psk);
     drop(key);
@@ -479,7 +488,11 @@ async fn run_link(
 }
 
 /// Queue one datagram for the coordinator.
-async fn send(outbound: &mpsc::Sender<(u32, Vec<u8>)>, link: u32, bytes: Vec<u8>) -> io::Result<()> {
+async fn send(
+    outbound: &mpsc::Sender<(u32, Vec<u8>)>,
+    link: u32,
+    bytes: Vec<u8>,
+) -> io::Result<()> {
     if bytes.is_empty() || bytes.len() > MAX_BROWSER_PEER_DATAGRAM {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -517,6 +530,7 @@ struct Tunnel {
 }
 
 impl Tunnel {
+    /// A tunnel for `link` under `grant`, before the browser's `Hello`.
     fn new(
         link: u32,
         grant: Grant,
@@ -579,7 +593,9 @@ impl Tunnel {
             match event {
                 PeerEvent::SendToRelay(bytes) => send(&self.outbound, self.link, bytes).await?,
                 PeerEvent::Message(message) => {
-                    if self.pending.len() + message.len() > infraternal_browser_peer::MAX_MESSAGE_BYTES {
+                    if self.pending.len() + message.len()
+                        > infraternal_browser_peer::MAX_MESSAGE_BYTES
+                    {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "leg-A backlog"));
                     }
                     self.pending.extend_from_slice(&message);
@@ -666,7 +682,8 @@ impl Tunnel {
             }
             // Subscriptions and page notices have no producer on this path; ignoring them is
             // the same answer a server gives a topic it does not publish.
-            Frame::Subscribe { .. } | Frame::Event { .. } | Frame::Pong { .. } if self.welcomed => {}
+            Frame::Subscribe { .. } | Frame::Event { .. } | Frame::Pong { .. } if self.welcomed => {
+            }
             Frame::Close { .. } => {
                 return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
             }
@@ -712,8 +729,12 @@ impl Tunnel {
         struct Open {
             host_id: Uuid,
         }
-        let unavailable =
-            || Ok((false, br#"{"error":"unavailable","reason":"unavailable"}"#.to_vec()));
+        let unavailable = || {
+            Ok((
+                false,
+                br#"{"error":"unavailable","reason":"unavailable"}"#.to_vec(),
+            ))
+        };
         if action != "ssh.session.open" {
             return unavailable();
         }
@@ -754,9 +775,17 @@ impl Tunnel {
 
     /// Route one frame of a terminal stream: `AttachTerm` starts the relay for the grant's
     /// session; later frames go to it; `Close` ends it.
-    async fn terminal_frame(&mut self, stream: u32, frame: Frame<'_>, raw: &[u8]) -> io::Result<()> {
+    async fn terminal_frame(
+        &mut self,
+        stream: u32,
+        frame: Frame<'_>,
+        raw: &[u8],
+    ) -> io::Result<()> {
         if stream & 1 == 0 || !self.welcomed {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "client stream id"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "client stream id",
+            ));
         }
         if let Some((current, frames)) = &self.terminal
             && *current == stream
@@ -780,7 +809,10 @@ impl Tunnel {
         };
         if *session_id != self.grant.session.into_bytes() || !self.opened && !self.attachable() {
             return self
-                .send_wrapped(stream, &close_frame(infraternal_protocol::CLOSE_SESSION_GONE, "session ended")?)
+                .send_wrapped(
+                    stream,
+                    &close_frame(infraternal_protocol::CLOSE_SESSION_GONE, "session ended")?,
+                )
                 .await;
         }
         // One terminal per link: a new attach replaces the previous stream.
@@ -919,6 +951,7 @@ impl Channel for TunnelChannel {
     }
 }
 
+/// Native browser-side runs of the exchange, the tunnel and the leg-A endpoint.
 #[cfg(test)]
 #[path = "browser_peers_tests.rs"]
 mod tests;

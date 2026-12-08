@@ -223,8 +223,15 @@ impl Terminals {
         // coordinator keeps it, so the longest permission lifetime bounds the entry.
         let expires_at = crate::node_service::now()
             .saturating_add(infraternal_plugin_remote::node_permission::MAX_LIFETIME);
-        self.open(expires_at, person, session, account, login, Size { cols, rows })
-            .await
+        self.open(
+            expires_at,
+            person,
+            session,
+            account,
+            login,
+            Size { cols, rows },
+        )
+        .await
     }
 
     /// Refuse unless the shell of `session` is running on this host and has not ended.

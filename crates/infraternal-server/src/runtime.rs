@@ -994,7 +994,9 @@ async fn build_router_core(
     // checked like a terminal open and carried to the node over its leg B.
     #[cfg(all(feature = "remote", feature = "mesh"))]
     let browser_mesh = crate::browser_mesh::BrowserMeshState::new(auth.clone(), None)
-        .map(|state| crate::browser_mesh::router_with_state(Arc::new(state.with_terminals(ws_state.clone()))))
+        .map(|state| {
+            crate::browser_mesh::router_with_state(Arc::new(state.with_terminals(ws_state.clone())))
+        })
         .map_err(|_| ServerError::InvalidConfiguration)?;
     let app = Router::new()
         .route("/healthz", get(health))

@@ -1408,10 +1408,10 @@ pub(crate) mod remote_host_access;
 /// The coordinator's permission to reach a node directly (D416, #580).
 #[cfg(all(feature = "remote", feature = "mesh"))]
 mod session_permit;
-#[cfg(all(feature = "remote", feature = "mesh"))]
-pub(crate) use session_permit::browser_terminal;
 #[cfg(feature = "remote")]
 use remote_host_access::owns_remote_host;
+#[cfg(all(feature = "remote", feature = "mesh"))]
+pub(crate) use session_permit::browser_terminal;
 
 #[cfg(feature = "ssh")]
 mod login_preparation;

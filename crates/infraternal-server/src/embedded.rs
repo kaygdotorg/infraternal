@@ -1455,7 +1455,10 @@ enum Incoming {
     RelayWake(infraternal_protocol::RelayWake),
     /// One browser mesh datagram from the node for one of its links (#580).
     #[cfg(feature = "remote")]
-    BrowserPeer { link: u32, bytes: Vec<u8> },
+    BrowserPeer {
+        link: u32,
+        bytes: Vec<u8>,
+    },
     #[cfg(feature = "remote")]
     Activate,
     Hello {
@@ -4263,8 +4266,11 @@ const BROWSER_LINK_QUEUE: usize = 512;
 
 #[cfg(feature = "remote")]
 impl BrowserLinks {
+    /// The link table, even after a panic elsewhere poisoned its lock (entries stay valid).
     fn table(&self) -> std::sync::MutexGuard<'_, HashMap<u32, mpsc::Sender<Vec<u8>>>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Start a queue for `link`.

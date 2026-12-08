@@ -19,6 +19,7 @@ use std::os::unix::fs::PermissionsExt as _;
 struct Scratch(PathBuf);
 
 impl Scratch {
+    /// A fresh 0700 directory under the temporary directory.
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!("bp-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
@@ -41,6 +42,7 @@ struct Browser {
 }
 
 impl Browser {
+    /// A browser with a fresh `WireGuard` key that asks for `host`.
     fn new(host: Uuid) -> Self {
         Self {
             key: LocalKey::generate_native().unwrap(),
@@ -68,7 +70,8 @@ impl Browser {
 
 /// Open one link and return its number and the node's `WireGuard` key.
 fn open_link(peers: &mut Peers, browser: &Browser) -> (u32, [u8; 32]) {
-    let reply: serde_json::Value = serde_json::from_slice(&peers.open(&browser.grant()).unwrap()).unwrap();
+    let reply: serde_json::Value =
+        serde_json::from_slice(&peers.open(&browser.grant()).unwrap()).unwrap();
     let link = u32::try_from(reply["link"].as_u64().unwrap()).unwrap();
     let node_wg = decode::<32>(reply["node_wg"].as_str().unwrap()).unwrap();
     (link, node_wg)
@@ -118,8 +121,13 @@ async fn exchange(
     pq::initiator_finish(&binding, &kem, &reply, verifier)
 }
 
+/// A node's browser links with its state in `scratch` and no infraternal executable.
 fn peers(scratch: &Scratch) -> Peers {
-    Peers::new(Host::new(scratch.0.clone(), PathBuf::from("/nonexistent"), None))
+    Peers::new(Host::new(
+        scratch.0.clone(),
+        PathBuf::from("/nonexistent"),
+        None,
+    ))
 }
 
 /// Collect leg-A frames the node sends until `want` frames arrived.
@@ -148,7 +156,13 @@ async fn frames(peers: &mut Peers, tunnel: &mut BrowserPeer, want: usize) -> Vec
 }
 
 /// Encrypt and deliver one leg-A frame from the browser.
-fn send_frame(peers: &mut Peers, tunnel: &mut BrowserPeer, link: u32, stream: u32, frame: &Frame<'_>) {
+fn send_frame(
+    peers: &mut Peers,
+    tunnel: &mut BrowserPeer,
+    link: u32,
+    stream: u32,
+    frame: &Frame<'_>,
+) {
     let mut bytes = Vec::new();
     encode_muxed_frame_into(stream, frame, &mut bytes).unwrap();
     for datagram in tunnel.send_message_frames(&bytes).unwrap() {
@@ -163,13 +177,19 @@ fn identity_key_is_private_stable_and_refused_when_readable() {
     let scratch = Scratch::new();
     let directory = scratch.0.join("browser-peer");
     let first = load_or_create_identity(&directory).unwrap();
-    let mode = std::fs::metadata(directory.join("identity")).unwrap().permissions().mode();
+    let mode = std::fs::metadata(directory.join("identity"))
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o777, 0o600);
     let again = load_or_create_identity(&directory).unwrap();
     assert_eq!(first.public_key().to_bytes(), again.public_key().to_bytes());
 
-    std::fs::set_permissions(directory.join("identity"), std::fs::Permissions::from_mode(0o640))
-        .unwrap();
+    std::fs::set_permissions(
+        directory.join("identity"),
+        std::fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
     assert!(load_or_create_identity(&directory).is_err());
 }
 
@@ -212,16 +232,22 @@ async fn welcomed(peers: &mut Peers, browser: &Browser) -> (u32, BrowserPeer) {
     );
     let greeting = frames(peers, &mut tunnel, 2).await;
     assert!(matches!(
-        infraternal_protocol::decode_frame(&greeting[0].1).unwrap().frame,
+        infraternal_protocol::decode_frame(&greeting[0].1)
+            .unwrap()
+            .frame,
         Frame::Hello { version: 1, .. }
     ));
     assert!(matches!(
-        infraternal_protocol::decode_frame(&greeting[1].1).unwrap().frame,
+        infraternal_protocol::decode_frame(&greeting[1].1)
+            .unwrap()
+            .frame,
         Frame::Welcome { .. }
     ));
     (link, tunnel)
 }
 
+/// A browser that pinned this node completes the exchange, the tunnel and Hello/Welcome, and
+/// every action other than this host's `ssh.session.open` is refused.
 #[tokio::test]
 async fn pinned_browser_completes_exchange_and_is_welcomed() {
     let scratch = Scratch::new();
@@ -232,7 +258,11 @@ async fn pinned_browser_completes_exchange_and_is_welcomed() {
 
     for (call_id, action, input) in [
         (1, "canvas.layout.apply", br"{}".as_slice()),
-        (2, "ssh.session.open", br#"{"host_id":"00000000-0000-0000-0000-000000000001"}"#.as_slice()),
+        (
+            2,
+            "ssh.session.open",
+            br#"{"host_id":"00000000-0000-0000-0000-000000000001"}"#.as_slice(),
+        ),
     ] {
         send_frame(
             &mut peers,
@@ -246,8 +276,11 @@ async fn pinned_browser_completes_exchange_and_is_welcomed() {
             },
         );
         let reply = frames(&mut peers, &mut tunnel, 1).await;
-        let Frame::Result { call_id: got, ok, .. } =
-            infraternal_protocol::decode_frame(&reply[0].1).unwrap().frame
+        let Frame::Result {
+            call_id: got, ok, ..
+        } = infraternal_protocol::decode_frame(&reply[0].1)
+            .unwrap()
+            .frame
         else {
             panic!("expected a Result");
         };
@@ -336,7 +369,9 @@ async fn traffic_before_the_hello_or_a_second_hello_ends_the_link() {
     let twice = Browser::new(host);
     let (link, node_wg) = open_link(&mut peers, &twice);
     let verifier = pinned(&peers, host);
-    exchange(&mut peers, &twice, link, node_wg, &verifier).await.unwrap();
+    exchange(&mut peers, &twice, link, node_wg, &verifier)
+        .await
+        .unwrap();
     let kem = MlKem1024Initiator::generate().unwrap();
     for fragment in pq::fragment(PQ_KIND_HELLO, &pq::initiator_hello(&kem).unwrap()).unwrap() {
         peers.deliver(link, &fragment);

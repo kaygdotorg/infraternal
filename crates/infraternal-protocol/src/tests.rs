@@ -587,7 +587,10 @@ fn browser_peer_datagram_is_bounded_and_round_trips() {
         .is_err()
     );
     // An empty body is the "link ended" notice and round-trips as one.
-    let ended = Frame::BrowserPeer { link: 9, bytes: &[] };
+    let ended = Frame::BrowserPeer {
+        link: 9,
+        bytes: &[],
+    };
     let mut encoded = Vec::new();
     encode_muxed_frame_into(0, &ended, &mut encoded).unwrap();
     assert_eq!(decode_muxed_frame(&encoded).unwrap().frame, ended);

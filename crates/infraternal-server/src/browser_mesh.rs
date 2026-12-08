@@ -391,15 +391,10 @@ async fn issue_for_node(
     lease: Lease<'_>,
 ) -> Result<serde_json::Value, StatusCode> {
     let host = lease.host;
-    let terminal = crate::websocket::browser_terminal(
-        terminals,
-        lease.user,
-        lease.token,
-        host,
-        lease.attach,
-    )
-    .await
-    .map_err(|_| StatusCode::FORBIDDEN)?;
+    let terminal =
+        crate::websocket::browser_terminal(terminals, lease.user, lease.token, host, lease.attach)
+            .await
+            .map_err(|_| StatusCode::FORBIDDEN)?;
     let agent = terminals
         .remote_hosts()
         .actor(host)
@@ -418,17 +413,24 @@ async fn issue_for_node(
         "node_ipv4": LINK_NODE_IPV4,
     }))
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let reply = tokio::time::timeout(NODE_CALL_TIME, agent.call("browser_peer.open".into(), grant))
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let reply = tokio::time::timeout(
+        NODE_CALL_TIME,
+        agent.call("browser_peer.open".into(), grant),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let opened: Opened =
         serde_json::from_slice(&reply).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let node_wg = decode_key32(&opened.node_wg).map_err(|()| StatusCode::SERVICE_UNAVAILABLE)?;
     let close_node = |agent: crate::embedded::EmbeddedAgent, link: u32| async move {
         let input = serde_json::to_vec(&json!({ "link": link })).unwrap_or_default();
         agent.forget_browser_link(link);
-        let _ = tokio::time::timeout(NODE_CALL_TIME, agent.call("browser_peer.close".into(), input)).await;
+        let _ = tokio::time::timeout(
+            NODE_CALL_TIME,
+            agent.call("browser_peer.close".into(), input),
+        )
+        .await;
     };
     let Some(bridge) = state.bridge(host.into_bytes()) else {
         close_node(agent, opened.link).await;
@@ -461,7 +463,11 @@ async fn issue_for_node(
         "Browser mesh lease issued: host {host}, link {}, session {}, {} (leases {})",
         opened.link,
         terminal.session,
-        if terminal.opens { "new shell" } else { "attach" },
+        if terminal.opens {
+            "new shell"
+        } else {
+            "attach"
+        },
         LEASES_ISSUED.load(Ordering::Relaxed),
     );
     Ok(json!({
@@ -532,9 +538,9 @@ async fn node_pin(
             .and_then(Result::ok)
             .and_then(|reply| serde_json::from_slice::<Identity>(&reply).ok())
             .filter(|identity| {
-                BASE64.decode(&identity.identity).is_ok_and(|key| {
-                    key.len() == infraternal_sig::PUBLIC_KEY_BYTES
-                })
+                BASE64
+                    .decode(&identity.identity)
+                    .is_ok_and(|key| key.len() == infraternal_sig::PUBLIC_KEY_BYTES)
             })
         else {
             return refused(StatusCode::SERVICE_UNAVAILABLE);
@@ -1430,20 +1436,22 @@ mod tests {
         // Wait until the lease is past its expiry, then carry a datagram both ways.
         let now = unix_seconds().unwrap();
         let wait = u64::try_from(payload.expires_at - now + 1).unwrap_or(0);
-        tokio::time::sleep(std::time::Duration::from_secs(wait) + std::time::Duration::from_millis(200)).await;
+        // sleep: the lease's expiry is wall-clock seconds the relay reads; nothing signals it
+        tokio::time::sleep(
+            std::time::Duration::from_secs(wait) + std::time::Duration::from_millis(200),
+        )
+        .await;
         let body = b"after-expiry";
         let mut frame = vec![1_u8];
         frame.extend_from_slice(&u16::try_from(4 + body.len()).unwrap().to_be_bytes());
         frame.extend_from_slice(&link_id.to_be_bytes());
         frame.extend_from_slice(body);
         ws.send(ClientMessage::Binary(frame.into())).await.unwrap();
-        let forwarded = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            node_peer.recv_datagram(),
-        )
-        .await
-        .expect("an admitted stream must still carry datagrams after its lease expired")
-        .unwrap();
+        let forwarded =
+            tokio::time::timeout(std::time::Duration::from_secs(2), node_peer.recv_datagram())
+                .await
+                .expect("an admitted stream must still carry datagrams after its lease expired")
+                .unwrap();
         assert_eq!(&forwarded[4..], body);
         assert!(
             node_peer
