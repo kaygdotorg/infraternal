@@ -135,8 +135,10 @@ async function pressToolbar(context: BrowserContext, profile: string, page: Page
 test("the extension end to end: setup, no-reload detection, connect, reload, pause, disconnect, passkey", async () => {
   test.setTimeout(900_000);
   const scratch = mkdtempSync(join(tmpdir(), "x"));
-  const port = await freePort();
-  const origin = `https://localhost:${port}`;
+  // INFRATERNAL_EXT_E2E_PORT=443 (in a private network namespace) checks the default port, where the address has no
+  // port but Chromium's grant names :443.
+  const port = Number(process.env.INFRATERNAL_EXT_E2E_PORT) || await freePort();
+  const origin = port === 443 ? "https://localhost" : `https://localhost:${port}`;
   const extension = buildExtension(origin, join(scratch, "build"));
   const server = await startRealServer({ port, hostname: "localhost" });
   expect(server.origin).toBe(origin);
