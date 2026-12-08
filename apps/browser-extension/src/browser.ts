@@ -56,7 +56,7 @@ interface ExtensionBrowser {
       set(items: Record<string, unknown>): Promise<void>;
       remove(key: string): Promise<void>;
     };
-    onChanged: BrowserEvent<(changes: Record<string, unknown>, area: string) => void>;
+    onChanged: BrowserEvent<(changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void>;
   };
 }
 

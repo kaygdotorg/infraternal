@@ -40,6 +40,12 @@ const limits = { terminal: 32, control: 8, stop: 8 };
 const active = { terminal: 0, control: 0, stop: 0 };
 /** Count only ports that have yet to name their first action. */
 let opening = 0;
+/**
+ * Ports that passed the browser checks but wait for the chosen server to be read. They count toward the same cap as
+ * `opening`: on a cold worker start every port waits on that first read, and without counting them a burst of
+ * connects would all see an empty count and pass the cap.
+ */
+let waiting = 0;
 
 /** Put every profile write behind the last one, even if the last write failed. */
 function changeProfile<T>(change: () => Promise<T>): Promise<T> {
@@ -183,9 +189,13 @@ async function prepareEnrollment(deployment: Deployment, ticket: string, signal:
  * that read is still a promise, and the page's first message can arrive before it settles. So the port's listeners
  * are attached at once and whatever arrives early is replayed to `admit` in order. A port from any other origin, or
  * before setup, is disconnected without being read.
+ *
+ * Invariants: a waiting port holds one place under the cap (`waiting`) and gives it back exactly once, however it
+ * ends. A port dropped here is marked gone before it is disconnected, because disconnecting from this side does not
+ * fire this side's onDisconnect: without the mark, admission would still run later and replay what was buffered.
  */
 function accept(port: Port): void {
-  if (opening >= 16 || port.name !== EXTENSION_CHANNEL || port.sender?.frameId !== 0 ||
+  if (opening + waiting >= 16 || port.name !== EXTENSION_CHANNEL || port.sender?.frameId !== 0 ||
     !port.sender.tab || port.sender.tab.incognito || !port.sender.url) {
     port.disconnect();
     return;
@@ -196,15 +206,24 @@ function accept(port: Port): void {
   let onMessage: ((message: unknown) => void) | undefined;
   let onDisconnect: (() => void) | undefined;
   let gone = false;
+  waiting++;
+  let released = false;
+  /** Gives this port's waiting place back, once. */
+  const release = (): void => { if (!released) { released = true; waiting--; } };
+  /** Drops the port before admission: nothing buffered is ever replayed. */
+  const drop = (): void => { gone = true; early.length = 0; release(); port.disconnect(); };
   port.onMessage.addListener((message) => {
     if (onMessage) onMessage(message);
+    else if (gone) return;
     else if (early.length < 4) early.push(message);
-    else port.disconnect();
+    else drop();
   });
-  port.onDisconnect.addListener(() => { gone = true; onDisconnect?.(); });
+  port.onDisconnect.addListener(() => { gone = true; release(); onDisconnect?.(); });
   void readDeployment().then((deployment) => {
     if (gone) return;
-    if (!deployment || sender !== deployment.origin) { port.disconnect(); return; }
+    if (!deployment || sender !== deployment.origin) { drop(); return; }
+    // `admit` takes over the count (`opening`) in the same turn, so the cap never sees a gap or a double count.
+    release();
     admit({
       name: port.name,
       postMessage: (message) => port.postMessage(message),
@@ -212,7 +231,7 @@ function accept(port: Port): void {
       onMessage: { addListener(listener) { onMessage = listener; for (const message of early.splice(0)) listener(message); } },
       onDisconnect: { addListener(listener) { onDisconnect = listener; } },
     }, deployment);
-  }, () => port.disconnect());
+  }, drop);
 }
 
 /** Bind an admitted port to one terminal or one profile operation and refuse untrusted binary input. */
@@ -396,6 +415,8 @@ extension.permissions.onRemoved.addListener(() => {
 // another, so it goes, and the bridge follows the new choice.
 extension.storage.onChanged.addListener((changes, area) => {
   if (area !== "local" || !("deployment" in changes)) return;
+  // Saving the same server again is not a change: the link stays.
+  if (changes.deployment?.oldValue === changes.deployment?.newValue) return;
   enrollment?.controller.abort();
   stopTerminals();
   void changeProfile(() => saveProfile()).catch(() => {});

@@ -63,7 +63,8 @@ form.addEventListener("submit", (event) => {
       if (before.grant.origins[0] === wanted.grant.origins[0]) await extension.storage.local.remove("deployment");
       else await forgetDeployment(before);
     }
-    await saveDeployment(origin);
+    // The same server again is not a change: saving it would tell the worker the choice changed and drop the link.
+    if (before?.origin !== origin) await saveDeployment(origin);
     // Register the page script before this tab navigates, so the first infraternal page already has the bridge. The
     // worker does the same on its own; if this attempt fails, the open page still finds the extension when it does.
     await ensureBridge().catch(() => undefined);

@@ -27,8 +27,12 @@ let finalWrite: { committed: ReturnType<typeof Promise.withResolvers<void>>; ack
 let bridgeRuns = 0;
 /** The browser's "access granted" listener the worker registered. */
 let accessGranted: ((details: { origins?: string[] }) => void) | undefined;
+/** Holds `readDeployment` until the test settles it, the way a cold worker's first storage read lags. */
+let deploymentRead: Promise<void> = Promise.resolve();
+/** The worker's listener for changes of the chosen server. */
+let choiceChanged: ((changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void) | undefined;
 mock.module("./deployment", () => ({
-  readDeployment: async () => ({ origin, grant: { origins: [origin + "/*"] } }),
+  readDeployment: async () => { await deploymentRead; return { origin, grant: { origins: [origin + "/*"] } }; },
   ensureBridge: async () => { bridgeRuns++; return undefined; },
 }));
 mock.module("./browser", () => ({
@@ -46,7 +50,7 @@ mock.module("./browser", () => ({
       onAdded: { addListener(fn: typeof accessGranted) { accessGranted = fn; } },
       onRemoved: { addListener() {} },
     },
-    storage: { onChanged: { addListener() {} } },
+    storage: { onChanged: { addListener(fn: typeof choiceChanged) { choiceChanged = fn; } } },
   },
 }));
 mock.module("./profile", () => ({
@@ -307,4 +311,73 @@ test("access granted from anywhere (the browser's own prompt or site menu) makes
   accessGranted!({ origins: [origin + "/*"] });
   await Promise.resolve();
   expect(bridgeRuns).toBe(before + 1);
+});
+
+/**
+ * A page port the way the browser gives one to the worker: disconnecting it from the worker's side does NOT fire the
+ * worker's own onDisconnect (only the page closing does, through `close`). Records what the worker sent.
+ */
+function browserPort() {
+  let message: ((data: unknown) => void) | undefined;
+  let closed: (() => void) | undefined;
+  const sent: unknown[] = [];
+  let disconnected = false;
+  accept({
+    name: "infraternal-browser-peer",
+    sender: { frameId: 0, url: origin, tab: {} },
+    onMessage: { addListener(callback) { message = callback; } },
+    onDisconnect: { addListener(callback) { closed = callback; } },
+    // Recorded even after a disconnect: a reply to a dropped page is exactly what must never happen.
+    postMessage(value) { sent.push(value); },
+    disconnect() { disconnected = true; },
+  });
+  return { send: (data: unknown) => message?.(data), sent, disconnected: () => disconnected, close: () => closed?.() };
+}
+
+test("a page that floods messages before admission is dropped and nothing it sent is replayed (security review #1)", async () => {
+  const held = Promise.withResolvers<void>();
+  deploymentRead = held.promise;
+  try {
+    const tab = browserPort();
+    for (let i = 0; i < 5; i++) tab.send({ type: "status" });
+    expect(tab.disconnected()).toBe(true);
+    held.resolve();
+    await drain();
+    // Before the fix, admission still ran later and answered the four buffered requests.
+    expect(tab.sent).toEqual([]);
+  } finally { deploymentRead = Promise.resolve(); }
+});
+
+test("ports still waiting for admission count toward the open-port cap (security review #2)", async () => {
+  const held = Promise.withResolvers<void>();
+  deploymentRead = held.promise;
+  const tabs: ReturnType<typeof browserPort>[] = [];
+  try {
+    // A cold worker: every port arrives before the first storage read settles.
+    for (let i = 0; i < 20; i++) tabs.push(browserPort());
+    expect(tabs.filter((tab) => tab.disconnected()).length).toBe(4);
+    held.resolve();
+    await drain();
+    expect(tabs.filter((tab) => !tab.disconnected()).length).toBe(16);
+  } finally {
+    deploymentRead = Promise.resolve();
+    for (const tab of tabs) tab.close();
+    await drain();
+  }
+  // Every place is given back once the pages close: a new port is admitted again.
+  const next = browserPort();
+  await drain();
+  expect(next.disconnected()).toBe(false);
+  next.close();
+});
+
+test("choosing the same server again keeps the link; only a real change forgets it (security review #3)", async () => {
+  expect(choiceChanged).toBeDefined();
+  stored = { ...key, id: profileId, paused: false };
+  choiceChanged!({ deployment: { oldValue: origin, newValue: origin } }, "local");
+  await drain();
+  expect(stored?.id).toBe(profileId);
+  choiceChanged!({ deployment: { oldValue: origin, newValue: "https://other.example.test" } }, "local");
+  await drain();
+  expect(stored).toBeUndefined();
 });
