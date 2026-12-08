@@ -286,23 +286,24 @@ export function mountShellStrip(host: StripHost): ShellStrip {
   }
 
   /**
-   * Fades the content of the columns that the row's edges cut, and marks the one column under the closed sidebar's "Show sidebar"
-   * button (`data-first`), whose top window's header makes room for it (shell.css). That is the column at the row's visible left edge,
-   * wherever the row is scrolled to: never simply the first column, which can be scrolled out of view (#691, owner 2026-12-08: the button
-   * was drawn over the title pill). A maximised window marks none: the button is hidden while one covers the row (`data-covered`).
-   * The positions come from the layout, so nothing is measured.
+   * Fades the content of the columns that the row's edges cut, and marks every column under the closed sidebar's "Show sidebar"
+   * button (`data-first`), whose top window's header makes room for it (shell.css). Those are the columns that reach into the button's
+   * span at the row's visible left edge, wherever the row is scrolled to: never simply the first column, which can be scrolled out of
+   * view (#691, owner 2026-12-08: the button was drawn over the title pill). When the row is scrolled so that one column shows only a
+   * sliver, the next one also starts under the button, so both are marked. A maximised window marks none: the button is hidden while one
+   * covers the row (`data-covered`). The positions come from the layout, so nothing is measured.
    */
   function fadeSides(): void {
     const scrolls = frame.overflow >= 1 && !frame.covering && !host.compact();
     const at = scrolls ? root.scrollLeft : 0;
-    let lead: string | undefined;
+    const under = new Set<string>();
     for (const box of frame.columns) {
       const element = columns.get(box.id);
       if (element) paintSideFade(element, scrolls ? at - box.rect.x : 0, scrolls ? box.rect.x + box.rect.width - at - frame.surface.width : 0);
       const left = box.rect.x - at;
-      if (lead === undefined && !frame.covering && left < reach && left + box.rect.width > 0) lead = box.id;
+      if (!frame.covering && left < reach && left + box.rect.width > 0) under.add(box.id);
     }
-    for (const [id, element] of columns) if (element.hasAttribute("data-first") !== (id === lead)) element.toggleAttribute("data-first", id === lead);
+    for (const [id, element] of columns) if (element.hasAttribute("data-first") !== under.has(id)) element.toggleAttribute("data-first", under.has(id));
   }
 
   /** Saving scroll once at a snap avoids a write or render for every native scroll event. */

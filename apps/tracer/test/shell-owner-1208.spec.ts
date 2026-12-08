@@ -127,6 +127,46 @@ for (const hash of ["#/console", "#/docs", "#/settings/you/browser-extension"]) 
   });
 }
 
+// REVIEW-TA2 on #691: scrolled so the first column shows only a sliver, the next column also starts under the button, so it makes room too.
+test("every column under the closed sidebar's button makes room for it, also when one shows only a sliver", async ({ browser }) => {
+  const page = await pageFor(browser, "desktop");
+  await open(page, 1000, 800, "#/secrets");
+  await page.locator(".sh-root .ui-window:visible").getByText("Personal", { exact: true }).first().click();
+  await page.locator(".sh-root .ui-window:visible").getByText("Mail", { exact: true }).first().click();
+  // Two more windows split off to the right, so the row scrolls far enough to leave a sliver of a column at its left edge.
+  // The header actions show on hover, so the button is pressed from the page. Each press adds a column after the first window.
+  for (let more = 0; more < 3; more += 1) {
+    const columns = await page.locator(".sh-window-track > .sh-column").count();
+    await page.evaluate(() => document.querySelector<HTMLElement>(".sh-window-track .ui-window [data-action='split-right']")!.click());
+    await expect(page.locator(".sh-window-track > .sh-column")).toHaveCount(columns + 1, { timeout: 10_000 });
+  }
+  await page.getByRole("button", { name: "Hide sidebar" }).first().click();
+  await expect.poll(() => page.evaluate(() => { const s = document.querySelector<HTMLElement>(".sh-window-strip")!; return s.scrollWidth > s.clientWidth + 1; }), { message: "the row scrolls" }).toBe(true);
+  // Leave 4 px of the first column on screen: the second starts a gap later, inside the button's reach. The row settles on a
+  // column's edge once a scroll ends, so a sliver is a passing state (a swipe, a wheel): the marks are read on the scroll's own
+  // frame, before it settles.
+  const seen = await page.evaluate(async () => {
+    const strip = document.querySelector<HTMLElement>(".sh-window-strip")!;
+    // The first column that the row can scroll to leave 4 px of, with a column after it: the row's end can stop a scroll short.
+    const all = [...strip.querySelectorAll<HTMLElement>(".sh-window-track > .sh-column")];
+    const room = strip.scrollWidth - strip.clientWidth;
+    const target = all.slice(0, -1).map((c) => c.getBoundingClientRect().right - strip.getBoundingClientRect().left + strip.scrollLeft - 4).find((left) => left > 0 && left <= room);
+    if (target === undefined) return { under: 0, unmarkedUnder: 0, sliver: -1, room };
+    // A scroll that changes nothing fires no event: wait at most a second for it.
+    const scrolled = new Promise((done) => { strip.addEventListener("scroll", done, { once: true }); setTimeout(done, 1000); });
+    strip.scrollLeft = target;
+    await scrolled;
+    await new Promise((done) => requestAnimationFrame(done));
+    const box = strip.getBoundingClientRect();
+    const button = document.querySelector<HTMLElement>(".sh-sidebar-open")!.getBoundingClientRect();
+    const columns = [...document.querySelectorAll<HTMLElement>(".sh-window-track > .sh-column")].map((c) => ({ box: c.getBoundingClientRect(), first: c.hasAttribute("data-first") }));
+    const under = columns.filter((c) => c.box.right > box.left && c.box.left < button.right);
+    return { under: under.length, unmarkedUnder: under.filter((c) => !c.first).length, sliver: Math.round((under[0]?.box.right ?? 0) - box.left), room };
+  });
+  expect(seen.under, `the sliver and the next column are both under the button (${JSON.stringify(seen)})`).toBeGreaterThanOrEqual(2);
+  expect(seen.unmarkedUnder, "every column under the button makes room for it").toBe(0);
+});
+
 // J1959 on #691, 2026-12-08: the open Terminal font list ran under the floating window bar and the dock.
 test("on a phone an open select list stays clear of the floating bars", async ({ browser }) => {
   const page = await pageFor(browser, "phone");
