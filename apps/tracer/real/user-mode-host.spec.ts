@@ -18,11 +18,12 @@
  * password typed at the prompt. The move must end with "wrong password" and leave the user service running. Here it
  * never types a real password, and it refuses to start when this account can become root without one.
  *
- * With `USER_MODE_VM` (a JSON file naming a throwaway VM: its forwarded SSH port, keys and the account's password;
- * the microVM runner is still being finished on #795) the host is that VM instead of
- * this account: every host command runs over SSH as the VM's `mover` account, and after the wrong password the move
- * runs again with the account's real password. Then root inside the VM checks the result: the system service runs
- * as the same host (same host id), and the user service is gone. Root never exists outside the VM.
+ * With `USER_MODE_VM` (a JSON file naming the VM's SSH port, keys and the account's password) the spec runs inside a
+ * throwaway VM that `scripts/move-to-system-vm/run` boots: the browser, the server and the server's infraternal agent
+ * all run in the VM, as a test account, and the host is the VM's `mover` account, reached over the VM's own SSH.
+ * After the wrong password the move runs again with the account's real password. Then root inside the VM checks the
+ * result: the system service runs as the same host (same host id), and the user service is gone. Nothing of the run,
+ * and no root, exists outside the VM.
  */
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -165,7 +166,8 @@ async function signIn(account: Account, page: Page, origin: string): Promise<voi
 
 /**
  * Run `agent move-to-system` on a pseudo-terminal: approve its link in `page`, then type `password` at its prompt.
- * Returns the exit status and the transcript with the approval links and codes redacted; `shot` names the screenshots.
+ * Returns the exit status and the transcript with the approval links, their QR codes and the codes redacted; `shot`
+ * names the screenshots.
  */
 async function move(account: Account, page: Page, password: string, evidence: string, shot: string): Promise<{ exit: number | null | "hung"; prompt: string; transcript: string }> {
   const child = account.start([account.launcher, "agent", "move-to-system"], true);
@@ -181,7 +183,9 @@ async function move(account: Account, page: Page, password: string, evidence: st
   const prompt = await waitForText(moving.output, (text) => /(Your password for sudo on this machine: |Root password: )/.exec(text)?.[1], "password prompt");
   child.stdin?.write(`${password}\n`);
   const exit = await Promise.race([moving.exit, new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 600_000))]);
-  const transcript = moving.output().replace(/#action-approval=[A-Za-z0-9_-]{43}/g, "#action-approval=<redacted>").replace(/Code [A-Za-z0-9_-]{8}/g, "Code <redacted>");
+  // The QR code below the link encodes the same link, so its block-character rows go too.
+  const transcript = moving.output().replace(/#action-approval=[A-Za-z0-9_-]{43}/g, "#action-approval=<redacted>").replace(/Code [A-Za-z0-9_-]{8}/g, "Code <redacted>")
+    .replace(/^.*[▀▄█].*(\r?\n|$)/gm, "");
   writeFileSync(join(evidence, `${shot}-terminal.txt`), transcript.replaceAll(password, "<password>"));
   expect(transcript.includes(password), "the typed password must never be echoed").toBe(false);
   return { exit, prompt, transcript };
@@ -217,20 +221,13 @@ test("a user-mode host installs, survives a restart, moves to the system service
   let stopHost = (): void => undefined;
   let privateKey: string;
   if (vm) {
-    // The VM reaches this machine as 10.0.2.2. Its loopback ports of the server point there, so the server's
-    // `https://localhost:<port>` origin and direct listener mean the same server inside the VM as here.
-    const originPort = new URL(server.origin).port;
-    const nat = [
-      "table ip movevm {",
-      `  chain out { type nat hook output priority -100; ip daddr 127.0.0.1 tcp dport { ${originPort}, ${remotePort} } dnat to 10.0.2.2; ip daddr 127.0.0.1 udp dport { ${originPort}, ${remotePort} } dnat to 10.0.2.2; }`,
-      "  chain post { type nat hook postrouting priority 100; ip daddr 10.0.2.2 masquerade; }",
-      "}",
-    ].join("\n");
-    expect(account.run(["nft", "-f", "-"], { root: true, input: nat }).status).toBe(0);
-    // The anchor at the same path in the VM, for the account's sessions, its user manager and, after the move,
-    // the system manager.
+    // The spec itself runs inside the VM, so the server's loopback origin is the VM's own. The anchor at the same
+    // path in the VM, for the account's sessions, its user manager and, after the move, the system manager.
     expect(account.run(["sh", "-c", `cat > ${quote(VM_ANCHOR)} && chmod 644 ${quote(VM_ANCHOR)}`], { root: true, input: readFileSync(localAnchor, "utf8") }).status).toBe(0);
     account.run(["systemctl", "set-environment", `INFRATERNAL_TEST_TRUST_ANCHOR=${account.anchor}`], { root: true });
+    // The move's root steps run with a cleared environment, so the variable can't reach them. In this throwaway VM
+    // the server's CA joins the system's trusted roots instead, the way a host trusts a private CA.
+    expect(account.run(["sh", "-c", `cp ${quote(VM_ANCHOR)} /usr/local/share/ca-certificates/infraternal-test-anchor.crt && /usr/sbin/update-ca-certificates`], { root: true }).status).toBe(0);
     account.target = `${vm.user}@127.0.0.1:${vm.port}`;
     privateKey = readFileSync(vm.key, "utf8");
   } else {
