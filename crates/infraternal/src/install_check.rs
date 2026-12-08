@@ -13,14 +13,10 @@
 //! A path that fails any check is re-staged and replaced by the existing update path. The checks
 //! only read metadata and bytes; they never follow a symlink in an installed path. Used by the
 //! user-mode and system refreshes on macOS; plain Unix code, so the tests run anywhere.
-use std::{
-    fs,
-    io::{self, Read},
-    os::unix::fs::MetadataExt,
-    path::Path,
-};
+use std::{fs, io::Read, os::unix::fs::MetadataExt, path::Path};
 
 /// The set-id bits and group/other write access an install never publishes.
+#[cfg(any(feature = "desktop", test))]
 const STRIPPED: u32 = 0o6022;
 
 /// Whether `path` is an installed executable with exactly the metadata the installer gives it: a
@@ -63,7 +59,9 @@ pub(crate) fn same_bytes(installed: &Path, release: &Path) -> bool {
 
 /// Whether the installed app bundle matches the release's: directory shape and file contents
 /// without following links, symlink targets equal, every other entry owned by `owner`, and every
-/// mode the release's without set-id bits or group/other write.
+/// mode the release's without set-id bits or group/other write. Only a build with app
+/// windows installs an app bundle to compare.
+#[cfg(any(feature = "desktop", test))]
 pub(crate) fn same_tree(installed: &Path, release: &Path, owner: u32) -> bool {
     let mut pending = vec![(installed.to_owned(), release.to_owned())];
     while let Some((left, right)) = pending.pop() {
@@ -110,7 +108,8 @@ pub(crate) fn same_tree(installed: &Path, release: &Path, owner: u32) -> bool {
 }
 
 /// The entry names of directory `path`.
-fn names(path: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+#[cfg(any(feature = "desktop", test))]
+fn names(path: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
     fs::read_dir(path)?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect()

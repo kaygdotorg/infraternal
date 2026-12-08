@@ -3252,7 +3252,7 @@ mod dispatch_tests {
     use super::mesh_status_result;
 
     #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
-    /// Mac mesh status reports that GotaTun enforces D164 rules in userspace.
+    /// Mac mesh status reports that `GotaTun` enforces D164 rules in userspace.
     #[test]
     fn mesh_status_reports_userspace_access_enforcement() {
         let data = super::mesh_status_data(

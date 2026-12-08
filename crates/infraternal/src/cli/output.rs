@@ -767,11 +767,12 @@ fn set_exit<T>(result: &mut CommandResult<T>, exit: Exit) {
     }
 }
 
-/// One output allocation that never grows after it contains sensitive text.
-#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+/// One output allocation that never grows after it contains sensitive text. Only the
+/// credential proxy's program commands use it, and those are Linux-only (`cli::proxy_program`).
+#[cfg(all(feature = "plugin-secrets", feature = "remote", target_os = "linux"))]
 struct PrivateOutput(Vec<u8>);
 
-#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+#[cfg(all(feature = "plugin-secrets", feature = "remote", target_os = "linux"))]
 impl Write for PrivateOutput {
     /// Refuse to reallocate once rendering has started.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -788,7 +789,7 @@ impl Write for PrivateOutput {
     }
 }
 
-#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+#[cfg(all(feature = "plugin-secrets", feature = "remote", target_os = "linux"))]
 impl Drop for PrivateOutput {
     /// Clear rendered and encoded reply text before releasing its allocation.
     fn drop(&mut self) {
@@ -810,7 +811,7 @@ thread_local! {
 }
 
 /// Write a bounded proxy reply without an ordinary JSON or terminal output copy.
-#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+#[cfg(all(feature = "plugin-secrets", feature = "remote", target_os = "linux"))]
 pub(super) fn emit_private<T: Serialize>(
     mut result: CommandResult<T>,
     json: bool,
@@ -857,7 +858,7 @@ pub(super) fn emit_private<T: Serialize>(
 }
 
 /// Render the stable envelope or a plain reply block inside one wiping allocation.
-#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+#[cfg(all(feature = "plugin-secrets", feature = "remote", target_os = "linux"))]
 fn render_private<T: Serialize>(
     result: &CommandResult<T>,
     json: bool,
@@ -1002,7 +1003,7 @@ mod tests {
     };
 
     /// Both output modes clear their final reply buffer on release.
-    #[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+    #[cfg(all(feature = "plugin-secrets", feature = "remote", target_os = "linux"))]
     #[test]
     fn private_proxy_output_is_erased_on_drop() {
         use super::{PRIVATE_OUTPUT_ERASED, render_private};

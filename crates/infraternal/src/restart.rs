@@ -1019,6 +1019,7 @@ fn record_request(
         outcome, origin, "server_restart_request");
 }
 
-#[cfg(test)]
+/// Same-PID restart recovery tests; every one needs Linux (sealed exec, `/proc`).
+#[cfg(all(test, target_os = "linux"))]
 #[path = "restart_recovery_tests.rs"]
 mod recovery_tests;
