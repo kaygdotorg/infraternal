@@ -1334,6 +1334,7 @@ fn run_group(registry: &ActionRegistry, path: &[&str], json_output: bool) -> Opt
     ))
 }
 
+/// List the commands, print one command's skill, or write every skill to a folder.
 fn run_skill(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool) -> ExitCode {
     // Preserve hosted dotted action IDs alongside generated command paths.
     let command = matches
@@ -1396,10 +1397,26 @@ fn run_skill(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool)
     }
     let path = command.join(" ");
     let Some(registered) = registry.find(&command).filter(|r| r.action.is_public()) else {
-        return report_failure_as(
-            "skill",
-            "The requested command has no generated skill in this build.",
-            "The command path supplied to skill is not a public action.".to_owned(),
+        // Name the command when it is made of plain words, so a typo is easy to spot;
+        // anything else could be a pasted value and is not repeated.
+        let plain = !path.is_empty()
+            && path.len() <= 64
+            && path
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b" -_".contains(&byte));
+        let message = if plain {
+            format!("There is no command `infraternal {path}`.")
+        } else {
+            "There is no such command.".to_owned()
+        };
+        return emit(
+            CommandResult::new(
+                "skill",
+                CommandState::Failed,
+                message,
+                json!({"commands": [], "skill": "", "files": []}),
+            )
+            .with_next_step("infraternal skill"),
             json_output,
             Exit::NotFound,
         );

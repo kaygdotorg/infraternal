@@ -40,6 +40,20 @@ fn argument_name(raw: &str) -> Option<String> {
     (is_option || is_placeholder).then(|| first.to_owned())
 }
 
+/// A typed word that is safe to repeat back: a short plain word such as `stauts` or `extra`.
+///
+/// Repeating it tells the person what was not understood. Anything else (a URL, a path,
+/// something with `@`, `:` or `=`, or a long string that could be a token) stays unnamed.
+fn plain_word(raw: &str) -> Option<String> {
+    let plain = !raw.is_empty()
+        && raw.len() <= 32
+        && !raw.starts_with('-')
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    plain.then(|| raw.to_owned())
+}
+
 /// Collects the strings clap attached to a parse error under `kind`, whatever shape it used
 /// (one string, several, or styled text). Returns an empty list when the error has none.
 fn context_strings(error: &clap::Error, kind: ContextKind) -> Vec<String> {
@@ -100,12 +114,27 @@ pub fn result(root: &Command, args: &[String], error: &clap::Error) -> CommandRe
         .filter_map(|raw| argument_name(raw))
         .collect();
     let argument = names.first().cloned();
+    // The plain word that was not understood, when it is safe to repeat (#794).
+    let word = context_strings(error, ContextKind::InvalidSubcommand)
+        .into_iter()
+        .chain(context_strings(error, ContextKind::InvalidArg))
+        .find_map(|raw| plain_word(&raw));
+    let suggestion = context_strings(error, ContextKind::SuggestedSubcommand)
+        .into_iter()
+        .find_map(|raw| plain_word(&raw));
     let message = match error.kind() {
-        ErrorKind::UnknownArgument => match &argument {
-            Some(name) => format!("{shown} has no option {name}."),
-            None => format!("{shown} was given an argument it does not accept."),
+        ErrorKind::UnknownArgument => match (&argument, &word) {
+            (Some(name), _) => format!("{shown} has no option {name}."),
+            (None, Some(word)) => format!("{shown} does not take the argument {word}."),
+            (None, None) => format!("{shown} was given an argument it does not accept."),
         },
-        ErrorKind::InvalidSubcommand => format!("{shown} has no command in this position."),
+        ErrorKind::InvalidSubcommand => match (&word, &suggestion) {
+            (Some(word), Some(suggestion)) => {
+                format!("{shown} has no command {word}. Did you mean {suggestion}?")
+            }
+            (Some(word), None) => format!("{shown} has no command {word}."),
+            (None, _) => format!("{shown} has no command in this position."),
+        },
         ErrorKind::MissingRequiredArgument => {
             format!("{shown} needs {}.", names.join(" and "))
         }
@@ -121,7 +150,6 @@ pub fn result(root: &Command, args: &[String], error: &clap::Error) -> CommandRe
     };
     let text = match (error.kind(), &argument) {
         (ErrorKind::UnknownArgument, Some(name)) => format!("Unknown option {name}."),
-        (ErrorKind::InvalidSubcommand, _) => format!("Unknown command for {shown}."),
         (ErrorKind::InvalidValue | ErrorKind::ValueValidation, Some(name)) => {
             format!("{name} needs a different value.")
         }
@@ -190,6 +218,28 @@ mod tests {
         let result = result(&tree(), &args, &error);
         assert!(result.message.contains("--server"), "{}", result.message);
         assert!(result.message.contains("<host>") || result.message.contains("<HOST>"));
+    }
+
+    /// A mistyped command is named, with the closest real one (#794).
+    #[test]
+    fn a_mistyped_plain_word_is_named_with_a_suggestion() {
+        let (args, error) = fail(&["remove-hots"]);
+        let result = result(&tree(), &args, &error);
+        assert_eq!(
+            result.message,
+            "infraternal has no command remove-hots. Did you mean remove-host?"
+        );
+    }
+
+    /// An extra plain argument is named instead of "an argument it does not accept" (#794).
+    #[test]
+    fn an_extra_plain_argument_is_named() {
+        let (args, error) = fail(&["remove-host", "x", "extra", "--server", "y"]);
+        let result = result(&tree(), &args, &error);
+        assert_eq!(
+            result.message,
+            "infraternal remove-host does not take the argument extra."
+        );
     }
 
     #[test]
