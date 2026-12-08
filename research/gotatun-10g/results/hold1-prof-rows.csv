@@ -1,0 +1,5 @@
+id,arm,bin,cpus_a,cpus_b,cpu_s,cpu_c,flows,cc,secs,env,gbps,retrans,cpu_ms_a,cpu_ms_b,load
+prof-ring-fp-p8,engine,gotatun-ring-fp,"1,2","3,4",5,0,8,cubic,20,"-",5.016,327,29370,32100,6.19
+prof-ring-fp-p1,engine,gotatun-ring-fp,"1,2","3,4",5,0,1,cubic,20,"-",4.895,12,27610,29880,6.11
+prof-awslc-p8,engine,gotatun-awslc,"1,2","3,4",5,0,8,cubic,20,"-",4.991,334,29060,32110,5.82
+queues-ring-p8,engine,gotatun-ring,"1,2","3,4",5,0,8,cubic,20,"GOTATUN_DIAG_QUEUES=1000",6.114,291,26230,29200,5.31

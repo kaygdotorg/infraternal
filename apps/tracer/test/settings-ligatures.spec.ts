@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * The Ligatures switch and the terminal font list's note on the shell (#691, J1854, D472). The switch sits directly under the Terminal font
- * picker in Settings > Appearance > Themes, on by default; turning it off is remembered across a reload. It is no longer in Terminal > Display.
+ * picker in Settings > Appearance (Fonts group), on by default; turning it off is remembered across a reload. It is no longer in Terminal > Display.
  * The Terminal font choice names the fonts that have coding ligatures in its list, and no other. Runs on the production tracer build at a desktop and a phone viewport.
  */
 import { expect, test, type Page } from "playwright/test";
@@ -17,7 +17,7 @@ const VIEWPORTS = [
 /** Where the screenshots go (outside the checkout). */
 const OUT = tracerEvidencePath("ligatures-settings");
 
-/** Opens the shell on one Settings page (`terminal/display`, `themes`) and waits until its window is drawn. */
+/** Opens the shell on one Settings page (`themes`, `terminal/scrollback`) and waits until its window is drawn. */
 async function open(page: Page, path: string, theme: string, reset = true): Promise<void> {
   if (reset) await page.request.post("/__mock/reset");
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));

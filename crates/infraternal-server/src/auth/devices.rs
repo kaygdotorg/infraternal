@@ -12,7 +12,9 @@
 use super::{
     Auth, B64, Engine, Error, Result, Row, Value,
     device_approval::{ApprovalTarget, Approved, can_approve_devices, join_mode, record_approval},
-    hash, json, random, require_live_session_tx,
+    hash, json,
+    keys::archive_terminal_keys,
+    random, require_live_session_tx,
 };
 use base64::engine::general_purpose::STANDARD_NO_PAD as FingerprintB64;
 use serde::{Deserialize, Serialize};
@@ -1047,7 +1049,7 @@ impl Auth {
     }
 
     /// Validate a previously hashed key for one action without recovering its bearer value.
-    /// Sliding expiry, policy clamping and dead-key tombstones still go through the J90 transaction.
+    /// Sliding expiry, policy clamping and ended-key archival still go through the J90 transaction.
     pub(crate) async fn api_authorize_key_hash(
         &self,
         token_hash: &str,
@@ -1082,7 +1084,7 @@ impl Auth {
     }
 
     /// Recheck a key by its one-way id inside an existing writer transaction.
-    /// The caller commits even when this returns `None`, preserving expiry tombstones.
+    /// The caller commits even when this returns `None`, preserving end metadata and the key clock.
     pub(crate) async fn api_authorize_key_hash_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -1090,8 +1092,8 @@ impl Auth {
         scope: &str,
         wall_time: Option<i64>,
     ) -> Result<Option<String>> {
-        // Serialize expiry, policy clamping, renewal and revocation. A dead row
-        // remains dead even if the owner subsequently lengthens the policy.
+        // Serialize expiry, policy clamping, renewal and revocation. An ended key
+        // cannot return to the verifier table after the owner changes policy.
         let row = sqlx::query(concat!(
             "SELECT k.user_id,k.scopes,k.renewed_at,k.expires_at,k.hard_expires_at,k.dead,
                  k.inactivity_seconds,s.api_key_lifetime_days,",
@@ -1122,14 +1124,16 @@ impl Auth {
         let deadline: i64 = row.get("deadline");
         let join_key: bool = row.get("join_key");
         if row.get::<bool, _>("dead") || deadline <= now {
-            // A lagging join projection cannot permanently close a signed policy.
+            // A lagging join projection cannot permanently close a signed policy: a join
+            // key keeps its row, and every other key loses its verifier in this transaction.
             if !join_key {
-                sqlx::query(
-                    "UPDATE api_keys SET dead=1,expires_at=? WHERE token_hash=? AND dead=0",
+                let user_id: String = row.get("user_id");
+                archive_terminal_keys(
+                    tx,
+                    &user_id,
+                    now,
+                    self.trusted_key_retention_time(wall_time),
                 )
-                .bind(deadline)
-                .bind(token_hash)
-                .execute(&mut **tx)
                 .await?;
             }
             return Ok(None);

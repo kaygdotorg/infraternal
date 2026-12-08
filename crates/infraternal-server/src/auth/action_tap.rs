@@ -118,7 +118,7 @@ impl TapAction {
             Self::PeopleCommand { request } => super::crypto::valid_secret(request),
             Self::CreateJoinKey { settings_digest } => super::crypto::valid_secret(settings_digest),
             Self::RevokeJoinKey { key_id, policy_id }
-                if !infraternal_plugin_api::is_api_key_id(key_id) || policy_id.is_nil() =>
+                if !infraternal_plugin_api::is_join_key_id(key_id) || policy_id.is_nil() =>
             {
                 Err(Error::Invalid)
             }

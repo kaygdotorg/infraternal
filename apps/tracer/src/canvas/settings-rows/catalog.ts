@@ -46,7 +46,7 @@ export interface GroupDef {
   admin?: boolean;
   /** The ids of the settings in this window; what each is (title, help, allowed values) is in `definitions.on-demand.ts`. */
   settings?: readonly string[];
-  /** Settings whose row is drawn by this window's own editor instead of the generic list (for example Ligatures, under the Terminal font in Themes, D472). They are defined and found by ⌘K like the rest. */
+  /** Settings whose row is drawn by this window's own editor instead of the generic list (for example Ligatures, under the Terminal font in Appearance, D472). They are defined and found by ⌘K like the rest. */
   embedded?: readonly string[];
   /** Existing Settings panels shown in this window, in order. */
   panel?: PanelId | readonly PanelId[];
@@ -60,6 +60,8 @@ export interface GroupDef {
   updates?: boolean;
   /** The Mesh Networks window (D197 M3, #580): the networks machines advertise and the owner's approvals (`mesh/networks-panel.on-demand.ts`), drawn only when a source is registered (`mesh/networks.ts`). */
   networks?: boolean;
+  /** The Browser Extension window (#580, J1879): link this browser's extension to the account (`browser-extension-row.ts`). */
+  browserExtension?: boolean;
   /** The window for owners and administrators with the live People API. */
   people?: boolean;
   docs?: DocsLink;
@@ -80,7 +82,7 @@ export interface ComponentDef {
 export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "appearance", title: "Appearance", icon: "appearance", groups: [
     // A theme holds Colour, backgrounds, tint, blur, grain, font and UI size, so one window edits all of them (D322, D338): the Font and Size windows are part of it.
-    { id: "themes", title: "Themes", themes: true, embedded: ["ligatures"] },
+    { id: "themes", title: "Presets", themes: true, embedded: ["ligatures"] },
     { id: "layout", title: "Layout", panel: "windows" },
   ] },
   { id: "terminal", title: "Terminal", icon: "terminal", groups: [
@@ -95,6 +97,7 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
     { id: "admin-window", title: "Admin Window", admin: true, docs: { page: "reference/keys", heading: "browser-admin-window" }, settings: ["admin-window"], rowCard: true },
     { id: "recovery", title: "Recovery", docs: { page: "reference/keys", heading: "recovery-words" }, panel: "account", only: ["Recovery key"] },
     { id: "apps", title: "Apps", docs: { page: "reference/keys", heading: "keys-last" }, settings: ["app-key"], rowCard: true },
+    { id: "browser-extension", title: "Browser Extension", browserExtension: true },
     { id: "devices", title: "Devices", docs: { page: "reference/keys", heading: "browser-session-length" }, panel: "devices", settings: ["browser-session"], rowCard: true },
   ] },
   { id: "people", title: "People", icon: "people", admin: true, groups: [

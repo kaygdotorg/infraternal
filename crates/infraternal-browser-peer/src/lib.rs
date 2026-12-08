@@ -140,8 +140,10 @@ impl LocalKey {
     pub fn generate_native() -> Result<Self, PeerError> {
         let mut seed = zeroize::Zeroizing::new([0_u8; 32]);
         getrandom::fill(seed.as_mut_slice()).map_err(|_| PeerError::RandomUnavailable)?;
+        // `mem::take` moves the bytes out and leaves zeros behind, so the `Zeroizing` buffer holds no
+        // second copy of the key; `*seed` would copy the array and leave the original until drop.
         Ok(Self {
-            secret: StaticSecret::from(*seed),
+            secret: StaticSecret::from(core::mem::take(&mut *seed)),
         })
     }
 

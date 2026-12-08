@@ -60,9 +60,11 @@ test("the sticky row is one box with the band under the words, and its words are
   expect(row.wordsOpacity).toBeCloseTo(1, 1);
   expect(row.wordsZ, "the words are above the band").toBeGreaterThan(row.bandZ);
   expect(row.bandTop).toBe(0);
-  expect(row.bandHeight, "the band is as tall as the row").toBeCloseTo(row.boxHeight, 0);
+  // The band reaches 1.25 rem (20 px) below the words, so the blur starts just under them and fades out (J1951, owner, 2026-12-06).
+  expect(row.bandHeight, "the band is the row and its 20 px of blur run").toBeGreaterThanOrEqual(row.boxHeight);
+  expect(row.bandHeight, "the band reaches at most 24 px below the row").toBeLessThanOrEqual(row.boxHeight + 24);
   expect(row.blur.trim(), "the top blur is soft").toBe("4px");
-  expect(row.wash.trim()).toBe("46%");
+  expect(row.wash.trim(), "nothing dims the content under the header (owner, 2026-12-06: no fade at the top)").toBe("0%");
 });
 
 test("the title row starts below Safari's own top edge", async ({ browser }) => {
@@ -222,17 +224,13 @@ test("the machine pill opens the one window menu, and the strip holds only ways 
   await expect(menu.getByRole("menuitem", { name: /Copy link|Maximise|Close window/ }).first()).toBeVisible();
 });
 
-test("the top fade comes in with the scroll: at 1 px it is still nearly clear, past 24 px it is whole", async ({ browser }) => {
+// Owner, 2026-12-04: "remove the fade, keep only the progressive blur"; 2026-12-06: "why is there a fade at the top again". No mask lies over the content at any scroll (J1954).
+test("no mask or fade lies over the content, at the top of the page and scrolled", async ({ browser }) => {
   const page = await phone(browser);
   await open(page, 390, "#/settings/themes");
-  const supported = await page.evaluate(() => CSS.supports("animation-timeline: scroll()"));
-  test.skip(!supported, "this engine has no CSS scroll timelines; the mask is on or off there");
-  const k = async (): Promise<number> => page.evaluate(() => {
-    const scroller = [...document.querySelectorAll<HTMLElement>(".sh-root .sh-body > .sh-content")].find((el) => el.getClientRects().length)!;
-    return Number(getComputedStyle(scroller).getPropertyValue("--sh-top-k"));
-  });
-  await scrollTo(page, 1);
-  expect(await k()).toBeLessThan(0.1);
-  await scrollTo(page, 100);
-  expect(await k()).toBeCloseTo(1, 2);
+  for (const top of [0, 1, 24, 100]) {
+    await scrollTo(page, top);
+    const masks = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".sh-root .sh-body, .sh-root .sh-content, .sh-root [data-edge-keep]")].filter((el) => el.getClientRects().length).map((el) => getComputedStyle(el).maskImage).filter((m) => m !== "none"));
+    expect(masks, `masks over the content at scroll ${top}`).toEqual([]);
+  }
 });

@@ -38,6 +38,7 @@ import type { EncryptedWorkspaceBinding } from "../shell/workspaces";
 import { watchPendingNotice } from "./pending-notice";
 import { mountStartupNotice, startupProblem, watchStartup } from "./startup-notice";
 import { TAKEOVER_COPY, watchTakeover } from "./takeover-notice";
+import { registerExtensionConfirm } from "../browser-extension-confirm";
 
 /** Startup options for {@link mountProductShell}: host identity, account scope, hooks and deferred-style guard. */
 export interface ProductShellOptions {
@@ -347,6 +348,8 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
       connection.forceDrop();
     });
   };
+  // The Browser Extension window asks for the same passkey sheet when linking a browser needs the admin window (#580, J1879).
+  const unregisterExtensionConfirm = registerExtensionConfirm(() => confirmAndReconnect());
   // App Windows is the server's `desktop` feature switch (#146): a refusal asks for the passkey once, then reconnects so
   // the socket carries the fresh sign-in the server wants for an owner switch.
   const productRows = createProductRows(() => options.peopleAdmin !== false, {
@@ -383,6 +386,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   /** The experimental frame uses the existing connection, with independent teardown. */
   const release = (): void => {
     disposed = true;
+    unregisterExtensionConfirm();
     offLookEdit?.();
     offLookRead();
     store.dispose?.();

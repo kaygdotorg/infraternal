@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/** The Themes editor and the app shell's approved accent and font controls. */
+/** The Presets section and the app shell's approved accent and font controls, on top of the shared theme editor. */
 import { createAccentPicker } from "../../../../packages/ui/src/accent-picker";
 import { fontById, fontStack, loadFont, type MonoFont } from "../../../../packages/ui/src/fonts";
 import { loadUiFont, uiFontStack } from "../../../../packages/ui/src/ui-fonts";
@@ -21,9 +21,13 @@ const FONT_IDS = [
 /** Reuses the full editor and adds one shared inset group with four font selectors. */
 export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): () => void {
   const stopEditor = renderThemeEditor(pane, false, true);
+  // The page, its tab and its window are named Appearance, so the strip of cards names its own section (owner, 2026-12-06).
+  const presets = heading("Presets");
+  presets.dataset.settingsAnchor = "presets";
+  pane.prepend(presets);
   const store = themeStore();
   const look = lookBridge();
-  if (!store || !look) return stopEditor;
+  if (!store || !look) return () => { presets.remove(); stopEditor(); };
   const accent = createInsetGroup();
   accent.root.dataset.settingsAnchor = "accent";
   accent.root.prepend(heading("Accent colour"));
@@ -83,6 +87,7 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
     for (const { select } of selects) select.dispose();
     accent.root.remove();
     fonts.root.remove();
+    presets.remove();
     stopEditor();
   };
 }

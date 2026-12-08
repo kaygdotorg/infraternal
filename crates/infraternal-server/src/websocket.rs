@@ -194,6 +194,9 @@ pub(crate) struct WebSocketState {
     pool: SqlitePool,
     pub(crate) plugins: PluginRuntime,
     agent: EmbeddedAgent,
+    /// The role and collection worker live as long as the initialized service.
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    pub(crate) logs_role: Option<Arc<crate::logs_role::Role>>,
     plugin_descriptors: &'static [&'static PluginDescriptor],
     #[cfg(feature = "remote")]
     remote_hosts: crate::remote_runtime::RemoteHosts,
@@ -380,6 +383,8 @@ impl WebSocketState {
             plugins,
             agent,
             plugin_descriptors: &[],
+            #[cfg(all(feature = "remote", feature = "mesh"))]
+            logs_role: None,
             #[cfg(feature = "remote")]
             remote_hosts: hosts,
             #[cfg(all(test, feature = "remote"))]
@@ -436,6 +441,13 @@ impl WebSocketState {
             token: token.to_owned(),
         });
         SocketPlugins::new(self.plugins.clone(), host)
+    }
+
+    /// Retain the deployed logs role for authenticated queries.
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    pub(crate) fn with_logs_role(mut self, role: Option<Arc<crate::logs_role::Role>>) -> Self {
+        self.logs_role = role;
+        self
     }
 
     /// Use only descriptors compiled into the matching infraternal agent binary.
@@ -1377,9 +1389,14 @@ pub(super) async fn while_authorized(
     .await
 }
 
+/// Own-machine checks shared with bearer actions.
+#[cfg(feature = "remote")]
+pub(crate) mod remote_host_access;
 /// The coordinator's permission to reach a node directly (D416, #580).
 #[cfg(all(feature = "remote", feature = "mesh"))]
 mod session_permit;
+#[cfg(feature = "remote")]
+use remote_host_access::owns_remote_host;
 
 #[cfg(feature = "ssh")]
 mod login_preparation;
@@ -4046,24 +4063,6 @@ async fn terminal_agent(
     };
     owns_remote_host(state, user, host).await?;
     state.remote_hosts.actor(host).await.ok_or(())
-}
-
-/// Read the owner's pending login restore for a live host that can run the infraternal agent.
-/// A `device` (#580) is never a place for terminals, so it answers like a host that does not exist.
-///
-/// Run this before telling a person anything about a host the browser named: a host ID from the
-/// browser is untrusted, and a non-owner must learn nothing about it, not even that it exists.
-///
-/// D421: the person who added a machine no longer decides who may use it. The access-rules slice
-/// replaces this check; do not add other checks on `remote_hosts.owner_id`.
-#[cfg(feature = "remote")]
-async fn owns_remote_host(
-    state: &WebSocketState,
-    user: &str,
-    host: uuid::Uuid,
-) -> Result<bool, ()> {
-    sqlx::query_scalar("SELECT login_restore_pending FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL AND mode IN ('rootless','rootful')")
-        .bind(host.as_bytes().as_slice()).bind(user).fetch_optional(&state.pool).await.map_err(|_|())?.ok_or(())
 }
 
 /// The session's host for this account: `None` when the account has no such session,

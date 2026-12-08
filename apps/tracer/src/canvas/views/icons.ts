@@ -29,6 +29,8 @@ export const ICON = {
   views: ICONS.views,
   /** A machine: the details popover's Host tab and the Hosts settings section. */
   host: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+  /** The device in the person's hand: Settings → This device. A phone, not a terminal or a host. */
+  device: '<rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M11 18h2"/>',
 } as const;
 /** The session manager's glyphs (windows/session-ui.ts), on the same grid. */
 export const SESSION_ICON = {

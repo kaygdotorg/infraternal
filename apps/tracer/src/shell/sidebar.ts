@@ -2,13 +2,15 @@
 /**
  * The sidebar: three neighbouring blocks, each with its own scroll. The person's workspaces are at the top, the app's
  * sections are centred in the middle and the Inbox sits above the account. In a short window, and on a phone, they are
- * one scroll and the Inbox is its heading and count until it is pressed (D427).
+ * one scroll and the Inbox is its heading and count until it is pressed (D427). The Inbox is outside that scroll, below it, so
+ * it never covers a row (owner, 2026-12-06: the Inbox covered "notes").
  *
  * The whole sidebar is one tab stop. The arrow keys move through it and only preview; Return or a click keeps, and
- * Escape or leaving drops the preview. On a phone the same element slides over and lists what is under the tab.
+ * Escape or leaving drops the preview. On a phone the same element slides over the page and lists every section like the desktop's
+ * sidebar, with the current one open (owner, 2026-12-06: "why did the sidebar layout completely change on mobile?").
  */
 import { branchedMenu, branchRowId, type BranchSection, type BranchedMenu } from "../../../../packages/ui/src/branched";
-import { attachEdge } from "../../../../packages/ui/src/edge";
+import { attachEdge, type Edge } from "../../../../packages/ui/src/edge";
 import { ICONS } from "../../../../packages/ui/src/icons";
 import { attachRowMenu, type RowAction } from "../../../../packages/ui/src/row-menu";
 import { createSidebarFoot } from "../../../../packages/ui/src/sidebar-foot";
@@ -28,7 +30,7 @@ export interface ShellNavigation {
   active: string;
   /** The section on screen: its head is in the stronger colour. */
   current: string;
-  /** On a phone the sidebar lists only what is under this title. */
+  /** The words of the current section, kept for the sidebar's heading on a wide screen. */
   title: string;
 }
 
@@ -135,7 +137,11 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
   const app = createTree("app");
   const inbox = document.createElement("div");
   inbox.className = "sh-block sh-block-inbox";
-  blocks.append(own.block, app.block, inbox);
+  // The two lists share one scroller on a phone and in a short window; the Inbox stays outside it, so it never covers a row.
+  const scroller = document.createElement("div");
+  scroller.className = "sh-scroll";
+  scroller.append(own.block, app.block);
+  blocks.append(scroller, inbox);
   const inboxMount = options.core.inboxMount;
   const previousInbox = { ...inboxMount };
   inboxMount.parent = inbox;
@@ -192,10 +198,21 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
 
   // Rows pass under the wordmark and over the Inbox and the foot through the shared edge, in whichever box scrolls.
   const run = (): number => token("--sh-edge-run-side");
-  const edges = [blocks, own.block, app.block].flatMap((box) => (["top", "bottom"] as const).map((side) => {
+  const edgesOf = (boxes: HTMLElement[]): Edge[] => boxes.flatMap((box) => (["top", "bottom"] as const).map((side) => {
     const length = (): number => side === "bottom" ? run() * 1.5 : run();
     return attachEdge(box, { side, size: length, run: length });
   }));
+  const edges = edgesOf([blocks, own.block, app.block]);
+  /**
+   * The shared scroller's edges exist only while it scrolls (a phone, a short window): a tall sidebar leaves the scrolling to the
+   * two lists, which have their own edges.
+   */
+  let scrollEdges: Edge[] = [];
+  const syncScrollEdges = (): void => {
+    const wanted = root.hasAttribute("data-one-scroll");
+    if (wanted && !scrollEdges.length) scrollEdges = edgesOf([scroller]);
+    else if (!wanted && scrollEdges.length) { for (const edge of scrollEdges) edge.dispose(); scrollEdges = []; }
+  };
 
   let active = "";
   /** Whether a row is on screen: not inside a folded section, and laid out. The layout read is the expensive part, so ask it last. */
@@ -248,6 +265,7 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
     shown = navigation;
     active = navigation.active;
     root.toggleAttribute("data-one-scroll", options.phone() || short.matches);
+    syncScrollEdges();
     title.textContent = navigation.title;
     draw(own, navigation.workspaces ? [navigation.workspaces] : [], "Workspaces");
     draw(app, navigation.sections, "Sections");
@@ -279,7 +297,8 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
     if (row.classList.contains("bm-leaf")) { options.select(id, source); return; }
     if (id === "workspaces") { setOpen(id, !isOpen(row)); return; }
     if (id !== shown?.current) { options.fold(id, true); options.select(id, source); return; }
-    if (options.phone()) return;
+    // On a phone the drawer is a list to choose from: the current section's title goes to that section's page.
+    if (options.phone()) { options.select(id, source); return; }
     const open = !isOpen(row);
     options.select(id, source);
     setOpen(id, open);
@@ -373,7 +392,7 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
       rowMenu.dispose();
       own.menu?.dispose();
       app.menu?.dispose();
-      for (const edge of edges) edge.dispose();
+      for (const edge of [...edges, ...scrollEdges]) edge.dispose();
       split.dispose();
       foot.dispose();
     },

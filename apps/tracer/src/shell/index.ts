@@ -274,7 +274,7 @@ export function mountShell(options: ShellOptions): Shell {
     const current = "section" in place ? place.section : "workspaces";
     const named = Object.entries(layout.current().workspaces);
     for (const [workspace] of named) destinations.set(`workspace:${workspace}`, { workspace });
-    const workspaces: BranchSection | undefined = named.length && (!narrow.matches || current === "workspaces") ? {
+    const workspaces: BranchSection | undefined = named.length ? {
       id: "workspaces", label: "Workspaces", line: ICONS.views, open: !folded.has("workspaces"), meta: String(named.length),
       leaves: named.map(([workspace, value]) => ({ id: `workspace:${workspace}`, label: value.name, line: ICONS.views })),
     } : undefined;
@@ -283,12 +283,11 @@ export function mountShell(options: ShellOptions): Shell {
     const sections: BranchSection[] = [];
     for (const { id, label, icon } of sectionsForNavigation()) {
       destinations.set(id, { section: id });
-      if (narrow.matches && current !== id) continue;
       const leaves = leavesOf(id, supplied);
       const listed = supplied.filter((row) => row.target.section === id && row.group).length;
       sections.push({
         id, label, line: icon ?? sectionIcon(id), leaves, goes: true,
-        open: narrow.matches || (current === id ? !folded.has(id) : expanded.has(id)),
+        open: current === id ? !folded.has(id) : expanded.has(id),
         ...(listed ? { meta: String(listed) } : {}),
       });
       if ("section" in place && place.section === id && target) {
@@ -589,8 +588,12 @@ export function mountShell(options: ShellOptions): Shell {
       // What is already previewed keeps its window; anything else starts from where the preview began.
       layout.endPreview(layout.previewing() && previewed === id);
       previewed = undefined;
+      const before = layout.current().current;
       goAddress(address);
-      if (narrow.matches) { sidebarOpen = false; syncSidebar(); }
+      // On a phone a tap on another section's title goes to it and opens its list in the drawer, so the person sees what is in it before choosing
+      // a row; a row, or the current section's own title, closes the drawer (owner, 2026-12-06: the drawer lists every section).
+      const switched = "section" in address && !address.target && !("section" in before && before.section === address.section);
+      if (narrow.matches && !switched) { sidebarOpen = false; syncSidebar(); }
       writeAddress();
       // A section's head keeps the keys in the tree, so the arrows can go on from there.
       const id2 = layout.active().focus;
