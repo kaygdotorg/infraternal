@@ -389,6 +389,29 @@ def test_row_pool():
         assert set(saved) == {"a-quick", "b-slow", "c-new"}, saved
     print("test row: unknown and slowest binaries start first; times kept for the next run PASS")
 
+    # Each binary runs in a process group of its own, but never as a session leader: a session
+    # leader that opens a pty takes it as its controlling terminal and dies of its hangup (#798).
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        binaries = root / "target/debug"
+        binaries.mkdir(parents=True)
+        (binaries / "a-session").write_text(
+            "#!/bin/sh\nexec python3 -c 'import os; leader = os.getsid(0) == os.getpid(); "
+            "grouped = os.getpgid(0) == os.getpid(); "
+            "print(\"test a::own_group_no_session ... \" + (\"ok\" if grouped and not leader else \"FAILED\")); "
+            "raise SystemExit(0 if grouped and not leader else 101)'\n"
+        )
+        (binaries / "a-session").chmod(0o700)
+        env = with_fake_cargo(root, dict(os.environ, CARGO_TARGET_DIR=str(root / "target"), VERIFY_TEST_JOBS="1"))
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; rust_test_workspace',
+             "verify-test-session", str(ROOT / "scripts/verify.d/rust.sh")],
+            cwd=ROOT, capture_output=True, text=True, env=env,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "test a::own_group_no_session ... ok" in result.stdout, result.stdout
+    print("test row: each binary leads its own process group, never a session PASS")
+
     # Several selections (the shim feature sets) build first, then run as one pool (#798).
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)

@@ -146,13 +146,20 @@ class Pool:
         self.stopping = False
 
     def start(self, index: int, entry: dict) -> None:
-        """Launch one binary in its own process group with its output going to a private file."""
+        """Launch one binary in its own process group with its output going to a private file.
+
+        A process group, not a session (#798): the pool needs the group to stop a binary and
+        everything it started, but a session leader gains a controlling terminal when it opens
+        a terminal without O_NOCTTY. The shim's library tests open ptys, so as session leaders
+        they took one, and its hangup killed the test binary itself with SIGHUP (exit -1,
+        gate #6132 and #6180). Under Cargo a test binary is never a session leader either.
+        """
         output = self.scratch / f"{index:04d}.out"
         handle = open(output, "wb")
         try:
             process = subprocess.Popen(
                 entry["argv"], cwd=entry["cwd"], env=entry["env"], stdin=subprocess.DEVNULL,
-                stdout=handle, stderr=subprocess.STDOUT, start_new_session=True,
+                stdout=handle, stderr=subprocess.STDOUT, process_group=0,
             )
         except OSError as error:
             handle.write(f"test pool: could not start {entry['argv'][0]}: {error}\n".encode())
