@@ -508,7 +508,8 @@ class Train:
                 stack[0] = merged  # dev moved under the gate: merge again on the new dev, gate again
                 return
             number, dev = landed
-            self.forge.set_status(dev, f"green/{number}")
+            if not self.dry_run:  # a dry run posts nothing; its `dev` is a private ref
+                self.forge.set_status(dev, f"green/{number}")
             for entry in merged:
                 self.unmark(entry)
                 self.landed.append({"name": entry["name"], "sha": entry["sha"], "green": number, "dev": dev})

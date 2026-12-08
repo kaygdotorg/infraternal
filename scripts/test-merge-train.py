@@ -327,6 +327,7 @@ class TrainTests(unittest.TestCase):
         self.assertIsNotNone(self.remote("refs/tags/ready/j1-a"))
         self.assertIsNone(self.remote("refs/tags/green/1"))
         self.assertEqual(self.forge.comments, [])
+        self.assertEqual(self.forge.statuses, [])
 
     def test_lightweight_tag_is_ignored(self):
         """A plain `git tag ready/x` has no merge message, so the train leaves it alone."""
