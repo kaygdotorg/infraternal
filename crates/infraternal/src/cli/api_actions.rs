@@ -372,20 +372,25 @@ fn command_input(
             "after": matches.get_one::<String>("after").cloned(),
         })),
         "remote.host.remove" | "remote.host.forget" => {
-            let host = matches
+            let raw = matches
                 .get_one::<String>("host_id")
-                .and_then(|value| uuid::Uuid::parse_str(value).ok())
-                .ok_or_else(|| {
-                    ActionFailure::new(
-                        Exit::Usage,
-                        "The host ID is invalid. Choose an ID from `infraternal hosts list`.",
-                    )
-                })?;
-            Ok(json!({
-                "host_id": host,
-                "dry_run": matches.get_flag("dry_run"),
-                "yes": matches.get_flag("yes"),
-            }))
+                .map_or("", String::as_str);
+            // An ID goes to the server as is; a name is looked up in `hosts list` by
+            // `dispatch` first, because the server's removal takes only IDs (#794).
+            let host = if let Ok(id) = uuid::Uuid::parse_str(raw) {
+                json!({"host_id": id})
+            } else if is_host_name(raw) {
+                json!({"host_name": raw})
+            } else {
+                return Err(ActionFailure::new(
+                    Exit::Usage,
+                    "Name the host by its name or ID from `infraternal hosts list`.",
+                ));
+            };
+            let mut input = host;
+            input["dry_run"] = json!(matches.get_flag("dry_run"));
+            input["yes"] = json!(matches.get_flag("yes"));
+            Ok(input)
         }
         "ssh.start" => {
             #[cfg(feature = "ssh")]
@@ -498,9 +503,11 @@ async fn dispatch(
         #[cfg(feature = "ssh")]
         "ssh.start" => client_host_setup::run(server, api_key, &input, json_output).await,
         "remote.host.list" => list_hosts(server, api_key, input).await,
-        "remote.host.remove" | "remote.host.forget" | "keys.revoke" => {
+        "remote.host.remove" | "remote.host.forget" => {
+            let input = resolve_host_name(server, api_key, input).await?;
             review_change(server, api_key, action.id, input, json_output).await
         }
+        "keys.revoke" => review_change(server, api_key, action.id, input, json_output).await,
         "people.invite.request"
         | "people.role.request"
         | "people.cancel.request"
@@ -554,6 +561,72 @@ async fn dispatch(
             .await
         }
         _ => post_action(server, api_key, action.id, &input).await,
+    }
+}
+
+/// Whether `raw` can be a host name: what `hosts list` shows in its Name column.
+/// Anything else (spaces, slashes, escape characters) is refused before any lookup.
+fn is_host_name(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 253
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+/// Turn `{"host_name": …}` into the `{"host_id": …}` the server's removal takes, by reading
+/// the host list. Input that already names an ID passes through unchanged.
+async fn resolve_host_name(
+    server: &Url,
+    api_key: &str,
+    mut input: Value,
+) -> Result<Value, ActionFailure> {
+    let Some(name) = input
+        .as_object_mut()
+        .and_then(|input| input.remove("host_name"))
+    else {
+        return Ok(input);
+    };
+    let name = name.as_str().unwrap_or_default().to_owned();
+    let list = list_hosts(server, api_key, json!({"after": null})).await?;
+    input["host_id"] = json!(host_id_by_name(&list, &name)?);
+    Ok(input)
+}
+
+/// Find the one host called `name` in a `hosts list` reply. Names compare without case, as
+/// host names do. No match is not-found; several matches refuse and list their IDs, so the
+/// person picks one instead of the CLI guessing. The name itself is never echoed (D299).
+fn host_id_by_name(list: &Value, name: &str) -> Result<String, ActionFailure> {
+    let matches: Vec<&str> = list["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|host| {
+            host["name"]
+                .as_str()
+                .is_some_and(|host_name| host_name.eq_ignore_ascii_case(name))
+        })
+        .filter_map(|host| host["id"].as_str())
+        .collect();
+    match matches.as_slice() {
+        [id] => Ok((*id).to_owned()),
+        [] => {
+            let mut failure =
+                ActionFailure::new(Exit::NotFound, "No host on this server has that name.");
+            failure.next = Some("infraternal hosts list".to_owned());
+            Err(failure)
+        }
+        ids => {
+            let ids: Vec<String> = ids.iter().map(|id| terminal_safe(id)).collect();
+            Err(ActionFailure::new(
+                Exit::Usage,
+                format!(
+                    "{} hosts have that name. Run the command again with one of their IDs.",
+                    ids.len()
+                ),
+            )
+            .with_details(ids.join("\n"), json!({"host_ids": ids})))
+        }
     }
 }
 
@@ -1893,6 +1966,47 @@ mod tests {
         for hidden in ["acct-1", "acct-2", "inv-1"] {
             assert!(!text.contains(hidden), "{hidden}: {text}");
         }
+    }
+
+    /// `hosts remove <name>` finds the one host with that name, says not found for none,
+    /// and refuses several, listing their IDs, without echoing the name (#794).
+    #[test]
+    fn host_names_resolve_to_exactly_one_id() {
+        let list = json!({"hosts": [
+            {"id": "11111111-1111-4111-8111-111111111111", "name": "hd01"},
+            {"id": "22222222-2222-4222-8222-222222222222", "name": "nas"},
+            {"id": "33333333-3333-4333-8333-333333333333", "name": "NAS"},
+        ]});
+        assert_eq!(
+            super::host_id_by_name(&list, "HD01").ok().as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        let Err(none) = super::host_id_by_name(&list, "ghost") else {
+            panic!("an unknown name must not resolve");
+        };
+        assert_eq!(none.exit, super::Exit::NotFound);
+        assert!(!none.message.contains("ghost"), "{}", none.message);
+        assert_eq!(none.next.as_deref(), Some("infraternal hosts list"));
+        let Err(several) = super::host_id_by_name(&list, "nas") else {
+            panic!("an ambiguous name must not resolve");
+        };
+        assert_eq!(several.exit, super::Exit::Usage);
+        assert_eq!(
+            several.message,
+            "2 hosts have that name. Run the command again with one of their IDs."
+        );
+        let details = several.details.unwrap_or_default();
+        assert!(
+            details.contains("22222222-2222-4222-8222-222222222222"),
+            "{details}"
+        );
+        assert!(
+            details.contains("33333333-3333-4333-8333-333333333333"),
+            "{details}"
+        );
+        assert!(super::is_host_name("build-std.vpn"));
+        assert!(!super::is_host_name("rm -rf"));
+        assert!(!super::is_host_name(""));
     }
 
     /// An invite whose time is up reads "invite expired", never "expires in 0 min" (#794).
