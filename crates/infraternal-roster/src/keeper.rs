@@ -370,6 +370,9 @@ pub struct Keeper {
     /// When each blocking member in `peers` closed its last link. Its report
     /// expires [`PEER_BLOCK_GRACE`] later.
     departed: HashMap<InstallationId, Instant>,
+    /// When a member last reported a head while the keeper waited. A
+    /// confirmation never counts from before it arrived.
+    last_report: Option<Instant>,
     /// When the current unbroken quorum of confirmations began.
     confirmed_since: Option<Instant>,
 }
@@ -426,6 +429,7 @@ impl Keeper {
             offline: HashMap::new(),
             peers: HashMap::new(),
             departed: HashMap::new(),
+            last_report: None,
             confirmed_since: None,
         };
         keeper.write_continuity()?;
@@ -484,6 +488,7 @@ impl Keeper {
             offline: HashMap::new(),
             peers: HashMap::new(),
             departed: HashMap::new(),
+            last_report: None,
             confirmed_since: None,
         };
         keeper.continuity = keeper.check_continuity()?;
@@ -537,9 +542,11 @@ impl Keeper {
             && next != crate::gossip::Next::ForeignDeployment
             && self.view().machine(&peer).is_some()
         {
+            let now = clock.monotonic_now();
             self.peers.insert(peer, head);
             self.departed.remove(&peer);
-            self.settle(clock.monotonic_now());
+            self.last_report = Some(now);
+            self.settle(now);
         }
         next
     }
@@ -569,23 +576,25 @@ impl Keeper {
             }
             None => {}
         }
-        self.expire_departed(now);
-        if !self.quorum_holds() {
-            self.confirmed_since = None;
-        }
+        self.settle(now);
     }
 
     /// Drop the reports of blocking members that left more than
-    /// [`PEER_BLOCK_GRACE`] before `now`.
-    fn expire_departed(&mut self, now: Instant) {
+    /// [`PEER_BLOCK_GRACE`] before `now`, and return when the last of them
+    /// expired: the earliest the remaining reports could make a quorum.
+    fn expire_departed(&mut self, now: Instant) -> Option<Instant> {
         let peers = &mut self.peers;
+        let mut expired = None;
         self.departed.retain(|id, gone| {
-            let keep = now.saturating_duration_since(*gone) < PEER_BLOCK_GRACE;
-            if !keep {
-                peers.remove(id);
+            let until = *gone + PEER_BLOCK_GRACE;
+            if now < until {
+                return true;
             }
-            keep
+            peers.remove(id);
+            expired = expired.max(Some(until));
+            false
         });
+        expired
     }
 
     /// True when enough member reports confirm the head and none is ahead or
@@ -614,12 +623,17 @@ impl Keeper {
         if self.continuity != Continuity::AwaitingPeers {
             return;
         }
-        self.expire_departed(now);
+        let expired = self.expire_departed(now);
         if !self.quorum_holds() {
             self.confirmed_since = None;
             return;
         }
-        let since = *self.confirmed_since.get_or_insert(now);
+        // A blocker that expired between calls stopped blocking when its
+        // grace ended, not when this call noticed: the settle window counts
+        // from then (or from the newest report, if later), so an expiry
+        // costs no extra PEER_SETTLE (#763 REVIEW-K).
+        let start = expired.map_or(now, |until| until.max(self.last_report.unwrap_or(until)));
+        let since = *self.confirmed_since.get_or_insert(start);
         if now.saturating_duration_since(since) >= PEER_SETTLE {
             self.continuity = Continuity::Proven;
             self.peers.clear();

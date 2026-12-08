@@ -891,6 +891,8 @@ fn forged_keeper_signature_does_not_raise_the_halt_floor() {
 /// without sending changes blocks confirmation only for
 /// [`PEER_BLOCK_GRACE`]. Before the fix its report stayed for good and the
 /// keeper waited until an admin recovered it or the process restarted.
+/// Round 3: the expiry is noticed lazily, but the settle window counts from
+/// when the grace ended, so it costs no extra `PEER_SETTLE`.
 #[test]
 fn a_hit_and_run_blocker_expires_after_the_grace() {
     let clock = Clock::new();
@@ -917,10 +919,10 @@ fn a_hit_and_run_blocker_expires_after_the_grace() {
         Err(KeeperError::AwaitingPeers)
     ));
 
-    // After it, the honest members confirm and writes resume.
+    // Once the grace has passed, the confirmations already held count
+    // from the moment it ended: the next write goes through with no new
+    // report and no extra settle window.
     clock.advance(PEER_BLOCK_GRACE);
-    keeper.peer_head(a, head, &clock);
-    clock.advance(PEER_SETTLE);
     keeper.order(&write, &clock).unwrap();
     assert_eq!(keeper.continuity(), &Continuity::Proven);
 }
@@ -970,4 +972,71 @@ fn multi_step_fork_is_proven_from_the_conflict_answer() {
         }
     }
     assert!(halted, "the change after the fork point proves the fork");
+}
+
+/// REVIEW-K round 3 HIGH: branches that split at G and stand at unequal
+/// generations (G + 2 against G + 1). The side behind asks for a suffix; the
+/// answer must be the whole retained history, because the change at G + 1
+/// on the other branch is the fork proof. Before the fix the answer was the
+/// G + 2 change alone, a wrong-parent refusal, and neither side halted. A
+/// peer behind on the same branch still gets only its suffix, and a peer
+/// ahead gets nothing (it answers instead).
+#[test]
+fn fork_at_unequal_generations_is_proven_from_the_suffix_answer() {
+    let clock = Clock::new();
+    let (s, mut keeper) = Setup::new();
+    let (a, _) = add_member(&s.fx, &mut keeper);
+    drop(keeper);
+    s.take_snapshot();
+
+    let mut keeper = s.open();
+    confirm(&mut keeper, &[a], &clock);
+    add_member(&s.fx, &mut keeper);
+    let same_branch_behind = keeper.head();
+    add_member(&s.fx, &mut keeper);
+    let ahead = peer_of(&s.fx, &keeper);
+    drop(keeper);
+
+    s.restore_snapshot();
+    let mut clone = s.open();
+    confirm(&mut clone, &[a], &clock);
+    add_member(&s.fx, &mut clone);
+    let mut behind = peer_of(&s.fx, &clone);
+    assert!(matches!(
+        infraternal_roster::compare(&behind.head(), &ahead.head()),
+        Next::RequestSuffix { .. }
+    ));
+    assert_eq!(ahead.changes_for_peer(&same_branch_behind).len(), 1);
+    assert_eq!(behind.changes_for_peer(&ahead.head()).len(), 0);
+
+    let mut halted = false;
+    for change in ahead.changes_for_peer(&behind.head()) {
+        match behind.offer(&change) {
+            Ok(_) => {}
+            Err(RosterError::Halted) => {
+                halted = true;
+                break;
+            }
+            Err(other) => panic!("expected fork evidence, got {other:?}"),
+        }
+    }
+    assert!(halted, "the change after the fork point proves the fork");
+}
+
+/// REVIEW-K round 3 MEDIUM: a head from another deployment gets no changes.
+/// Before the fix a foreign head at generation 0 got the whole retained
+/// history.
+#[test]
+fn a_foreign_deployment_gets_no_changes() {
+    let (s, mut keeper) = Setup::new();
+    add_member(&s.fx, &mut keeper);
+    add_member(&s.fx, &mut keeper);
+    let peer = peer_of(&s.fx, &keeper);
+    let mut foreign = peer.head();
+    foreign.deployment.0[0] ^= 1;
+    foreign.generation = 0;
+    assert_eq!(peer.changes_for_peer(&foreign).len(), 0);
+    let mut ours = foreign;
+    ours.deployment = peer.head().deployment;
+    assert_eq!(peer.changes_for_peer(&ours).len(), 2);
 }

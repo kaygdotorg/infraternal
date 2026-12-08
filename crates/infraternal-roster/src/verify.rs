@@ -264,25 +264,47 @@ impl Verifier {
 
     /// The changes to send a peer whose head is `peer`: the suffix when the
     /// retained history reaches back that far, otherwise every retained
-    /// change, newest last (#763 J1828f).
+    /// change, oldest first (#763 J1828f).
     ///
     /// A peer far behind cannot apply the retained changes, but a keeper
     /// restored from an old snapshot can still recognize changes it signed
-    /// and halt (the keeper's `observe`), however deep the
-    /// rollback.
+    /// and halt (the keeper's `observe`), however deep the rollback.
     ///
-    /// A peer at this generation with another digest (a suspected fork,
-    /// [`crate::Next::Conflict`]) gets every retained change, oldest first.
-    /// The branches may have split several generations back; only the
-    /// change right after the fork point shares a parent with the peer's own
-    /// history and proves the fork, so sending just the tip would answer
-    /// with a wrong-parent refusal instead (#763 REVIEW-K re-review). The
-    /// history is bounded ([`limits::RETAINED_DELTAS`]), like the deep
-    /// rollback answer. A peer in sync gets nothing.
+    /// A peer on another branch also gets every retained change. That is
+    /// the case when its head is at this generation with another digest
+    /// ([`crate::Next::Conflict`]), or below it with a digest other than
+    /// the retained change at that generation. The branches may have split
+    /// several generations back, and only the change right after the fork
+    /// point shares a parent with the peer's own history and proves the
+    /// fork; a suffix or the tip alone would reach it as a wrong-parent
+    /// refusal and neither side would halt (#763 REVIEW-K). Sending only
+    /// the history back to the peer's generation is not enough for the same
+    /// reason. (When the oldest retained change is right after the peer's
+    /// generation, the suffix already is the whole retained history.)
+    ///
+    /// A peer ahead of this generation gets nothing: it is the one that
+    /// answers, and its answer carries the same check. A peer of another
+    /// deployment gets nothing.
+    ///
+    /// The answer is bounded by the retained history:
+    /// [`limits::RETAINED_DELTAS`] (512) changes of at most
+    /// [`limits::MAX_DELTA_BYTES`] (64 KiB) each, so up to 32 MiB. A peer
+    /// restored from a compacted checkpoint keeps fewer. Callers send it
+    /// only to authenticated members.
     #[must_use]
     pub fn changes_for_peer(&self, peer: &HeadTuple) -> Vec<Arc<[u8]>> {
-        let forked = peer.generation == self.state.generation && peer.digest != self.state.head;
+        if peer.deployment != self.head().deployment {
+            return Vec::new();
+        }
         let all = || self.history.iter().map(|r| Arc::clone(&r.bytes)).collect();
+        let forked = if peer.generation == self.state.generation {
+            peer.digest != self.state.head
+        } else {
+            self.history
+                .iter()
+                .find(|r| r.generation == peer.generation)
+                .is_some_and(|r| r.digest != peer.digest)
+        };
         if forked {
             return all();
         }
