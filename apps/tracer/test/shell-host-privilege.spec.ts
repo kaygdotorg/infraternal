@@ -39,7 +39,7 @@ function openSeal(sealed: Buffer, hostKey: KeyObject, sealPublic: Buffer, method
 }
 
 /** What a case can read back from the routed server. */
-interface Fixture { calls: string[]; opened: string[] }
+interface Fixture { calls: string[]; opened: string[]; rename(name: string): void }
 
 /** Routes the host list, the host actions and the privilege endpoints, then opens the product shell. */
 async function open(page: Page, theme: string, options: { wrongFirst?: boolean } = {}): Promise<Fixture> {
@@ -48,6 +48,7 @@ async function open(page: Page, theme: string, options: { wrongFirst?: boolean }
   const calls: string[] = [];
   const opened: string[] = [];
   let mode: "rootless" | "rootful" = "rootless";
+  let name: string = HOST.name;
   let push: (() => void) | undefined;
   let tries = 0;
   let polls = 0;
@@ -99,7 +100,7 @@ async function open(page: Page, theme: string, options: { wrongFirst?: boolean }
           return;
         }
         if (frame.type === "Call" && frame.actionId === "remote.host.list") {
-          const hosts = [{ id: HOST.id, name: HOST.name, user: HOST.user, os: HOST.os, mode, online: true }];
+          const hosts = [{ id: HOST.id, name, user: HOST.user, os: HOST.os, mode, online: true }];
           socket.send(Buffer.from(encodeMuxedFrame(0, { type: "Result", callId: frame.callId, ok: true, json: new TextEncoder().encode(JSON.stringify({ hosts, next: null })) })));
           return;
         }
@@ -113,7 +114,7 @@ async function open(page: Page, theme: string, options: { wrongFirst?: boolean }
   await (await metadata).finished();
   await expect(page.locator(".sh-root")).toBeVisible({ timeout: 20_000 });
   await expect.poll(() => Boolean(push)).toBe(true);
-  return { calls, opened };
+  return { calls, opened, rename: (next) => { name = next; push?.(); } };
 }
 
 /** Waits until a step transition has finished, so a screenshot shows one step and not the crossfade. */
@@ -173,6 +174,14 @@ test("a wrong sudo password asks again on the same step, and the next try works"
   await expect(page.getByText(`${HOST.name} now has full access.`)).toBeVisible({ timeout: 20_000 });
   expect(fixture.opened).toEqual(["not it", SECRET]);
   expect(fixture.calls.filter((c) => c === "begin").length).toBe(2);
+});
+
+test("the window's heading follows the name the host reports after it was added by address", async ({ page }) => {
+  const fixture = await open(page, "dark");
+  await page.locator(".sh-root").getByText("Allow full access", { exact: true }).click();
+  await expect(page.getByRole("heading", { name: `Full access on ${HOST.name}` })).toBeVisible();
+  fixture.rename("build-07.lan");
+  await expect(page.getByRole("heading", { name: "Full access on build-07.lan" })).toBeVisible({ timeout: 10_000 });
 });
 
 test("the palette finds the upgrade by the host's name", async ({ page }) => {

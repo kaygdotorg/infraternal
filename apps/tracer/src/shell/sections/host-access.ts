@@ -37,15 +37,26 @@ export function registerHostAccess(registry: WindowRegistry, services: HostAcces
 /** Builds the service and the pane for the window's host and opens the pane at its consent step. */
 async function mountHostAccess(context: ViewContext, services: HostAccessServices): Promise<MountedView> {
   const hostId = context.target.ref;
-  const host = services.sessions.hosts().find((entry) => entry.id === hostId);
-  context.setTitle("Full access", host?.name);
-  // The page's own H1, as on the Mesh and Access pages: it names the host and gives the pane the content's top edge on a phone.
-  context.setPageHeading(host ? `Full access on ${host.name}` : "Full access");
+  let named: string | undefined;
+  /**
+   * Names the host in the title and the page's own H1 (as on the Mesh and Access pages; the H1 also gives the pane the
+   * content's top edge on a phone). It runs again when the host list changes, because a just-added host is first known by
+   * its address and then by the name its infraternal agent reports, and the pane already uses the newer name.
+   */
+  const name = (): void => {
+    const host = services.sessions.hosts().find((entry) => entry.id === hostId);
+    if (host?.name === named && named !== undefined) return;
+    named = host?.name;
+    context.setTitle("Full access", named);
+    context.setPageHeading(named ? `Full access on ${named}` : "Full access");
+  };
+  name();
+  const offNames = services.sessions.onChange(name);
   const [{ createPrivilegeCard }, { createLivePrivilege }] = await Promise.all([
     onDemand(() => import("../../canvas/windows/access-level.on-demand")),
     onDemand(() => import("../../canvas/sessions/privilege-live.on-demand")),
   ]);
-  if (context.signal.aborted) return { dispose() {} };
+  if (context.signal.aborted) { offNames(); return { dispose() {} }; }
   const service = createLivePrivilege({ hosts: () => services.sessions.hosts(), onHostsChange: (listener) => services.sessions.onChange(listener), canManage: services.canManageHosts });
   const frame = document.createElement("div");
   frame.className = "sh-host-access";
@@ -61,6 +72,6 @@ async function mountHostAccess(context: ViewContext, services: HostAccessService
   card.toggle();
   return {
     focus: () => card.el.querySelector<HTMLElement>("input, .ui-confirm-no")?.focus({ preventScroll: true }),
-    dispose: () => { card.close(); card.dispose(); },
+    dispose: () => { offNames(); card.close(); card.dispose(); },
   };
 }
