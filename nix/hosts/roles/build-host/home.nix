@@ -45,7 +45,7 @@ in
 
   # Tools a job may call outside `nix develop`: checkout and log handling.
   # The build toolchain comes from the repository's own dev shell, not here.
-  home.packages = with pkgs; [ git curl jq ];
+  home.packages = with pkgs; [ curl jq ];
 
   programs.git = {
     enable = true;
