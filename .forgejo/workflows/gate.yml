@@ -1,0 +1,98 @@
+# The fast gate on every branch push (#793, slice 1 of the CI plan).
+#
+# What it does: checks out the pushed commit on the build host and runs
+# `scripts/verify fast` inside `nix develop`, the same way a person runs the
+# gate by hand. Nothing else: no caches, no tiers, no merge train yet.
+#
+# Where it runs: `runs-on: x86_64` matches the one runner on build-compute01.
+# That runner has a `host` label (see nix/hosts/build/home.nix), so the steps
+# run as the `infraternal` user directly on the machine, with no container and
+# no Node.js. That is why checkout is plain git and not a `uses:` action.
+#
+# Secrets: none. The only credential is the per-run token Forgejo hands every
+# workflow automatically; it reads this repository and expires with the run.
+# Anyone who can push a branch here can run code as `infraternal` on the host,
+# so the repository's write access is the trust boundary (docs/operations/ci.md).
+name: Gate
+
+on:
+  push:
+    branches: ['**']
+
+jobs:
+  verify-fast:
+    runs-on: x86_64
+    # `scripts/verify fast` has its own per-row timeouts; this is the backstop
+    # for a hung run, and sits below the runner's own 3 h job limit.
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the pushed commit
+        env:
+          # The automatic per-run token. It goes to git through its environment
+          # (never argv), so it cannot show up in a process listing.
+          FORGEJO_TOKEN: ${{ forgejo.token }}
+          SERVER: ${{ forgejo.server_url }}
+          REPOSITORY: ${{ forgejo.repository }}
+          SHA: ${{ forgejo.sha }}
+          REF: ${{ forgejo.ref }}
+        run: |
+          set -euo pipefail
+          umask 022
+          git init --quiet .
+          git remote add origin "$SERVER/$REPOSITORY.git"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.extraheader
+          export GIT_CONFIG_VALUE_0="Authorization: token $FORGEJO_TOKEN"
+          # Full history of the pushed branch and of `dev`: the gate compares
+          # the change against `origin/dev` (merge-base for the changed-scope,
+          # doc-comment and wait checks), so a shallow clone would break it.
+          git fetch --quiet --no-tags origin \
+            "+$REF:refs/remotes/origin/pushed" \
+            "+refs/heads/dev:refs/remotes/origin/dev"
+          git checkout --quiet --detach "$SHA"
+          test "$(git rev-parse HEAD)" = "$SHA"
+          git log -1 --format='checked out %H %s'
+
+      - name: scripts/verify fast
+        env:
+          RUN_ID: ${{ forgejo.run_id }}
+        run: |
+          set -uo pipefail
+          # The same umask a person's shell has; the tests check file modes.
+          umask 022
+          # Determinate Nix lives outside the runner's PATH.
+          export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+
+          # A short, private TMPDIR. Unix socket paths are limited to about
+          # 107 bytes, and several tests put sockets under TMPDIR, so it must
+          # stay near the top of the home directory. /tmp is not usable: the
+          # tests refuse directories that other users can write to. It is set
+          # inside `nix develop`, because the dev shell sets its own TMPDIR
+          # (and nests a `nix-shell.*` directory under whatever it sees).
+          run="r${RUN_ID}"
+          tmp="$HOME/.t/$run"
+          # Each run gets its own build directory, never shared with another
+          # checkout (#542). It is deleted at the end, pass or fail.
+          target="$HOME/.cache/ci/$run"
+          rm -rf -- "$tmp" "$target"
+          mkdir -p -m 0700 "$tmp" "$target"
+          trap 'rm -rf -- "$tmp" "$target"' EXIT
+
+          # Plain foreground exec. `nohup` would make the children ignore
+          # SIGHUP and break the hangup tests.
+          nix develop -c env TMPDIR="$tmp" CARGO_TARGET_DIR="$target" \
+            scripts/verify fast
+          code=$?
+          echo "VERIFY_EXIT=$code"
+          exit "$code"
+
+      - name: Remove this run's scratch directories
+        # A cancelled or timed-out run kills the step above before its trap
+        # runs, so clean up here as well.
+        if: always()
+        env:
+          RUN_ID: ${{ forgejo.run_id }}
+        run: rm -rf -- "$HOME/.t/r${RUN_ID}" "$HOME/.cache/ci/r${RUN_ID}"
