@@ -321,6 +321,8 @@ pub(crate) struct EmbeddedAgent {
     relay_wakes: tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>,
     next_attachment_id: Arc<AtomicU64>,
     session_inventory: watch::Sender<SessionInventoryState>,
+    /// `infraternal windows` requests from the host's sessions (D491), for [`crate::windows`].
+    window_requests: tokio::sync::broadcast::Sender<Bytes>,
     /// What the host's infraternal agent said about itself in its latest Hello:
     /// its OS ("macOS" or "Linux") and whether its enrollment has the server's
     /// direct address. `None` before a Hello, for the server itself and for
@@ -357,6 +359,30 @@ pub(crate) struct Revoked {
 }
 #[cfg(feature = "remote")]
 impl WeakEmbeddedAgent {
+    /// Call an action on the host's infraternal agent while its actor still runs.
+    /// Holding the weak handle never keeps the actor alive.
+    pub(crate) async fn call(
+        &self,
+        action_id: &str,
+        input_json: Vec<u8>,
+    ) -> Result<Vec<u8>, AgentError> {
+        let commands = self.commands.upgrade().ok_or(AgentError::Unavailable)?;
+        let (reply, result) = oneshot::channel();
+        commands
+            .send(Command::Call {
+                action_id: action_id.to_owned(),
+                input_json,
+                reply: ActionReply {
+                    reply,
+                    publication: None,
+                },
+            })
+            .await
+            .map_err(|_| AgentError::Unavailable)?;
+        drop(commands);
+        result.await.map_err(|_| AgentError::Unavailable)?
+    }
+
     /// Revoke `person`'s login on this host through the cleanup lane, and
     /// return the host's confirmation with its D356 report when `report` asks
     /// for one. A host removal passes `false` (D398): the agent then scans
@@ -445,6 +471,7 @@ impl EmbeddedAgent {
         let (changes, notice) = tokio::sync::watch::channel(());
         let (restarts, restart_notice) = tokio::sync::watch::channel(());
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
+        let window_requests = tokio::sync::broadcast::channel(8).0;
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         tokio::spawn(run_actor(
@@ -463,6 +490,7 @@ impl EmbeddedAgent {
             session_inventory.clone(),
             #[cfg(feature = "mesh")]
             relay_wakes.clone(),
+            window_requests.clone(),
         ));
         Self {
             commands,
@@ -472,6 +500,7 @@ impl EmbeddedAgent {
             restarts: restart_notice,
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             session_inventory,
+            window_requests,
             #[cfg(feature = "mesh")]
             relay_wakes,
             reported_os: watch::channel(None).0,
@@ -490,6 +519,7 @@ impl EmbeddedAgent {
         #[cfg(feature = "remote")]
         drop(cleanup_rx);
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
+        let window_requests = tokio::sync::broadcast::channel(8).0;
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         Self {
@@ -500,6 +530,7 @@ impl EmbeddedAgent {
             restarts: restart_notice,
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             session_inventory,
+            window_requests,
             #[cfg(feature = "mesh")]
             relay_wakes,
             reported_os: watch::channel(None).0,
@@ -516,6 +547,7 @@ impl EmbeddedAgent {
         let (restarts, restart_notice) = tokio::sync::watch::channel(());
         let (accepts, incoming) = mpsc::channel(1);
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
+        let window_requests = tokio::sync::broadcast::channel(8).0;
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         let (reported_os, _) = watch::channel(None);
@@ -534,6 +566,7 @@ impl EmbeddedAgent {
             session_inventory.clone(),
             #[cfg(feature = "mesh")]
             relay_wakes.clone(),
+            window_requests.clone(),
         ));
         (
             Self {
@@ -544,6 +577,7 @@ impl EmbeddedAgent {
                 restarts: restart_notice,
                 next_attachment_id: Arc::new(AtomicU64::new(1)),
                 session_inventory,
+                window_requests,
                 #[cfg(feature = "mesh")]
                 relay_wakes,
                 reported_os,
@@ -864,6 +898,12 @@ impl EmbeddedAgent {
         self.session_inventory.subscribe()
     }
 
+    /// Future `infraternal windows` requests sent by this host's infraternal agent.
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    pub(crate) fn window_requests(&self) -> tokio::sync::broadcast::Receiver<Bytes> {
+        self.window_requests.subscribe()
+    }
+
     /// The OS the host's infraternal agent named in its latest Hello, if it named one.
     pub(crate) fn reported_os(&self) -> Option<&'static str> {
         self.reported_os.borrow().map(|reported| reported.os)
@@ -980,6 +1020,7 @@ impl EmbeddedAgent {
         let (changes, notice) = tokio::sync::watch::channel(());
         let (restarts, restart_notice) = tokio::sync::watch::channel(());
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
+        let window_requests = tokio::sync::broadcast::channel(8).0;
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         tokio::spawn(run_actor(
@@ -998,6 +1039,7 @@ impl EmbeddedAgent {
             session_inventory.clone(),
             #[cfg(feature = "mesh")]
             relay_wakes.clone(),
+            window_requests.clone(),
         ));
         Self {
             commands,
@@ -1007,6 +1049,7 @@ impl EmbeddedAgent {
             restarts: restart_notice,
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             session_inventory,
+            window_requests,
             #[cfg(feature = "mesh")]
             relay_wakes,
             reported_os: watch::channel(None).0,
@@ -1421,6 +1464,8 @@ enum Incoming {
     },
     ControlEvent,
     SessionInventory(Vec<[u8; 16]>),
+    /// An `infraternal windows` request from one of the host's sessions (D491).
+    WindowRequest(Bytes),
     Ack {
         stream_id: u32,
         in_seq_acked: u64,
@@ -1645,6 +1690,7 @@ async fn run_actor(
     #[cfg(feature = "mesh")] relay_wakes: tokio::sync::broadcast::Sender<
         infraternal_protocol::RelayWake,
     >,
+    window_requests: tokio::sync::broadcast::Sender<Bytes>,
 ) {
     let mut attachments = HashMap::<u64, AttachmentState>::new();
     let mut routes = HashMap::<u32, u64>::new();
@@ -1924,6 +1970,11 @@ async fn run_actor(
                     if liveness.pong(nonce, sent_us) && doubtful {
                         notify_doubt(true, &mut doubted, &attachments);
                     }
+                    continue;
+                }
+                if let Incoming::WindowRequest(event) = incoming {
+                    // No receiver just means nobody serves windows here; the command times out.
+                    let _ = window_requests.send(event);
                     continue;
                 }
                 if let Incoming::SessionInventory(ids) = incoming {
@@ -3558,7 +3609,7 @@ async fn process_incoming(
         }
         #[cfg(feature = "mesh")]
         Incoming::RelayWake(_) => true,
-        Incoming::ControlEvent | Incoming::SessionInventory(_) => true,
+        Incoming::ControlEvent | Incoming::SessionInventory(_) | Incoming::WindowRequest(_) => true,
         Incoming::Disconnected | Incoming::Hello { .. } => false,
     }
 }
@@ -3616,6 +3667,13 @@ fn decode_event(stream_id: u32, sub_id: u32, event_json: &[u8], wire: &Bytes) ->
     if stream_id == CONTROL_STREAM {
         if is_session_inventory_event(event_json) {
             return decode_session_inventory(event_json).map(Incoming::SessionInventory);
+        }
+        // An `infraternal windows` request has its own, larger bound for its note (D491).
+        if event_json.len() <= crate::WINDOW_REQUEST_BYTES
+            && serde_json::from_slice::<serde_json::Value>(event_json)
+                .is_ok_and(|value| value["type"] == "windows.request")
+        {
+            return Some(Incoming::WindowRequest(share_payload(wire, event_json)?));
         }
         if event_json.len() > 1024 {
             return None;

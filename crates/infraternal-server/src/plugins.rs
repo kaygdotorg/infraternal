@@ -1521,6 +1521,13 @@ pub(crate) async fn compiled_with_hosts(
             crate::mesh_ssh::MeshSshPlugin::new(pool.clone(), hosts.ca_source(), public_origin)
                 .with_ends(hosts.grant_keys().ends().clone()),
         ),
+        // Devices receive `infraternal windows` requests here (D491).
+        #[cfg(feature = "remote")]
+        {
+            let broker = Arc::new(crate::windows::Broker::new(pool.clone()));
+            crate::windows::install(Arc::clone(&broker));
+            Arc::new(crate::windows::WindowsPlugin(broker))
+        },
     ];
     #[cfg(feature = "secrets")]
     let plugins = if let Some(database) = database {

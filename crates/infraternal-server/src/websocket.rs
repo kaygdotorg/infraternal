@@ -301,6 +301,9 @@ impl WebSocketState {
         #[cfg(not(feature = "remote"))]
         let queries: Arc<std::sync::Mutex<crate::terminal_queries::Registry>> = Arc::default();
         let inventory_queries = queries.clone();
+        // The server's own machine sends its `infraternal windows` requests here (D491).
+        #[cfg(feature = "remote")]
+        crate::windows::serve_host(&agent, None);
         let mut inventory = agent.session_inventory();
         // Update switches record the live sessions, and trials require them (#211 S4).
         #[cfg(feature = "release")]

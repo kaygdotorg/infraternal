@@ -1926,6 +1926,7 @@ async fn greeted_links_that_die_young_escalate_the_actor_retry_delay() {
         inventory,
         #[cfg(feature = "mesh")]
         tokio::sync::broadcast::channel(8).0,
+        tokio::sync::broadcast::channel(8).0,
     ));
     let first = observed.recv().await.unwrap();
     let second = observed.recv().await.unwrap();
@@ -1959,6 +1960,7 @@ async fn embedded_actor_notifies_when_the_infraternal_agent_reconnects() {
         restarts,
         inventory,
         #[cfg(feature = "mesh")]
+        tokio::sync::broadcast::channel(8).0,
         tokio::sync::broadcast::channel(8).0,
     ));
 
