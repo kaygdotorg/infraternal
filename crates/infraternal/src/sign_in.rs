@@ -30,6 +30,25 @@ mod tests {
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
+    /// A network failure names the server that failed; other failures keep their sentence (#802).
+    #[test]
+    fn network_failures_name_the_server() {
+        let origin = "https://infra.example.org";
+        assert_eq!(
+            super::named_failure(Failure::Connect, origin).as_deref(),
+            Some("Could not connect to https://infra.example.org.")
+        );
+        assert!(
+            super::named_failure(Failure::Dns, origin)
+                .is_some_and(|message| message.contains(origin))
+        );
+        assert!(
+            super::named_failure(Failure::Tls, origin)
+                .is_some_and(|message| message.contains(origin))
+        );
+        assert_eq!(super::named_failure(Failure::Expired, origin), None);
+    }
+
     /// The device is named after the machine, not "CLI device", even when `$HOSTNAME` is unset (#802).
     #[test]
     fn the_device_name_is_the_machine_host_name() {
@@ -597,7 +616,7 @@ pub(crate) fn run(server_input: &str, requested: &[&str], json_output: bool) -> 
             json_output,
             Exit::Ok,
         ),
-        Err(failure) => fail(json_output, failure),
+        Err(failure) => fail_at(json_output, failure, Some(&origin)),
     }
 }
 
@@ -1113,6 +1132,11 @@ fn scope_hint(scopes: &[&str]) -> String {
 
 /// Give sign-in failures a recovery step and preserve the machine result.
 fn fail(json_output: bool, failure: Failure) -> ExitCode {
+    fail_at(json_output, failure, None)
+}
+
+/// [`fail`], naming the server at `origin` when the failure is about reaching it.
+fn fail_at(json_output: bool, failure: Failure, origin: Option<&str>) -> ExitCode {
     let hint: String;
     let (state, message, next) = match failure {
         Failure::InvalidServer => (
@@ -1204,6 +1228,8 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
             "Check the server's device keys and revoke a matching key before retrying sign-in.",
         ),
     };
+    let named = origin.and_then(|origin| named_failure(failure, origin));
+    let message = named.as_deref().unwrap_or(message);
     let mut result = CommandResult::new("sign-in", state, message, json!({})).with_next_step(next);
     if failure == Failure::InvalidServer {
         result = result
@@ -1214,6 +1240,20 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
             ]);
     }
     emit(result, json_output, exit_for_failure(failure))
+}
+
+/// The failure sentence with the server's origin in place of "this server" (#802, D311), so a
+/// person with more than one server knows which one could not be reached. `None` keeps the
+/// generic sentence.
+fn named_failure(failure: Failure, origin: &str) -> Option<String> {
+    match failure {
+        Failure::Dns => Some(format!("Could not find the address of {origin}.")),
+        Failure::Connect => Some(format!("Could not connect to {origin}.")),
+        Failure::Tls => Some(format!(
+            "Could not verify the HTTPS certificate of {origin}."
+        )),
+        _ => None,
+    }
 }
 
 /// Pack two QR rows into each terminal line, with a four-module quiet zone.

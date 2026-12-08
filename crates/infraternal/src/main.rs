@@ -885,6 +885,7 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
     )))]
     let host_firewall_allow = Vec::new();
     up::with_cancellation(
+        Some(server.as_str()),
         |cancelled| async move {
             // User mode is the Mac default (#146, owner 2026-11-20); --system keeps root mode.
             #[cfg(target_os = "macos")]

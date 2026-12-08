@@ -230,6 +230,7 @@ mod tests {
     #[ignore = "run only as a child process that the parent signals"]
     fn interrupted_join_child() {
         let _ = super::super::with_cancellation(
+            None,
             |cancelled| async move {
                 let _rollback = Rollback;
                 println!("READY");

@@ -541,7 +541,9 @@ impl Drop for ApprovedInvitation {
 }
 
 /// Run a top-level join with cleanup before its final interrupt envelope and exit signal.
+/// A join to `server` names that server when it cannot be reached (#802, D311).
 pub(crate) fn with_cancellation<F: std::future::Future<Output = Result<ExitCode, Failure>>>(
+    server: Option<&str>,
     command: impl FnOnce(Cancellation) -> F,
     json_output: bool,
 ) -> ExitCode {
@@ -561,7 +563,7 @@ pub(crate) fn with_cancellation<F: std::future::Future<Output = Result<ExitCode,
             }
             infraternal_shim::exit_by_signal(signal);
         }
-        Ok((Err(failure), None)) => fail(json_output, failure),
+        Ok((Err(failure), None)) => fail_for(json_output, failure, server),
         Err(_) => fail(json_output, Failure::Runtime),
     }
 }
@@ -1946,18 +1948,41 @@ fn map_remote_failure(error: &io::Error) -> Failure {
 
 /// Report the join failure with the original script message and a human recovery step.
 fn fail(json_output: bool, failure: Failure) -> ExitCode {
+    fail_for(json_output, failure, None)
+}
+
+/// [`fail`] for a join to `server`: an unreachable server is named in both the text and the
+/// JSON message, so the person sees which address to check (#802, D311).
+fn fail_for(json_output: bool, failure: Failure, server: Option<&str>) -> ExitCode {
     let (message, next) = failure.text();
+    let named = server.and_then(|server| named_failure(failure, server));
     let data = match failure {
         Failure::Refused(reason) => json!({ "reason": reason.as_str() }),
         _ => json!({}),
     };
     emit(
-        CommandResult::new("up", failure.state(), failure.message(), data)
-            .with_text_message(message)
-            .with_text_next(vec![next.to_owned()]),
+        CommandResult::new(
+            "up",
+            failure.state(),
+            named.as_deref().unwrap_or(failure.message()),
+            data,
+        )
+        .with_text_message(named.as_deref().unwrap_or(message))
+        .with_text_next(vec![next.to_owned()]),
         json_output,
         failure.exit(),
     )
+}
+
+/// The sentence for `failure` with the server named, when naming it helps (only an unreachable
+/// server today); `None` keeps the generic sentence.
+fn named_failure(failure: Failure, server: &str) -> Option<String> {
+    (failure == Failure::Unreachable).then(|| {
+        format!(
+            "Couldn't reach {} over HTTPS.",
+            server.trim_end_matches('/')
+        )
+    })
 }
 
 /// The two `up` entry points over a private machine (#713, #714).
@@ -1971,8 +1996,21 @@ mod tests {
     use super::{
         Failure, JoinInvitation, MACOS_USER_REFRESH_MESSAGE, Mode, SUDO_CANDIDATES, ToolError,
         approval_qr, encode_handoff, install_system_service, invoke_sudo, machine_key_short,
-        map_remote_failure, read_handoff, sudo_command, trusted_program,
+        map_remote_failure, named_failure, read_handoff, sudo_command, trusted_program,
     };
+
+    /// An unreachable server is named in the failure; other failures keep their sentence (#802).
+    #[test]
+    fn unreachable_join_names_the_server() {
+        assert_eq!(
+            named_failure(Failure::Unreachable, "https://infra.example.org/").as_deref(),
+            Some("Couldn't reach https://infra.example.org over HTTPS.")
+        );
+        assert_eq!(
+            named_failure(Failure::Expired, "https://infra.example.org"),
+            None
+        );
+    }
     use crate::cli::output::Exit;
     use std::{
         fs,
@@ -2658,6 +2696,7 @@ mod tests {
         // End libtest's status line before the CLI emits its JSON envelope.
         println!();
         let _ = super::with_cancellation(
+            None,
             |cancelled| async move {
                 invoke_sudo(sudo, b"", true, &cancelled).await?;
                 Ok(std::process::ExitCode::SUCCESS)
