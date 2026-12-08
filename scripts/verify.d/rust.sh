@@ -474,8 +474,9 @@ rust_check_ring_dependency_guard() {
         x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-pc-windows-gnu; do
         rust_require_no_ring "$target" --target "$target" --workspace || failed=1
     done
-    # The two packages the web app loads as WebAssembly: the Secrets core and the mesh browser peer.
-    for package in infraternal-secrets-wasm infraternal-browser-peer; do
+    # Every package we ship as WebAssembly: the web app's Secrets core and mesh browser peer, and
+    # the browser extension's signer (scripts/build-extension-signature-wasm).
+    for package in infraternal-secrets-wasm infraternal-browser-peer infraternal-sig-wasm; do
         rust_require_no_ring "$package (wasm32)" --target wasm32-unknown-unknown --package "$package" || failed=1
     done
     for manifest in fuzz/Cargo.toml crates/infraternal-mesh/fuzz/Cargo.toml crates/plugins/mesh/fuzz/Cargo.toml; do
