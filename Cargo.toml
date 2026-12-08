@@ -191,6 +191,110 @@ opt-level = 3
 [profile.test.package.gotatun-noise]
 opt-level = 3
 
+# The secrets plugin's vault file (KDBX) path: key derivation (rust-argon2, blake2b_simd),
+# compression (flate2 and its backends), XML (quick-xml), the vault ciphers and keepass itself.
+# The vault-history tests save MiB-scale vaults through all of them, and unoptimised they took
+# 15.7–18.3 s (item_history_kdbx) and 14.9 s (history_limits) on one thread; with these crates
+# at opt-level 3, 2.9 s and 3.6 s (build-std, #798). No subset gets there: key derivation alone
+# gave 10.6 / 13.2 s, key derivation plus compression 8.7 / 9.0 s, XML plus ciphers 9.6 s. The cost
+# is about 25 s more on a cold build of these tests (94–96 s to 121 s), paid once per warm target.
+# Only the build changes: the vault parameters are the production ones.
+[profile.dev.package.rust-argon2]
+opt-level = 3
+
+[profile.test.package.rust-argon2]
+opt-level = 3
+
+[profile.dev.package.blake2b_simd]
+opt-level = 3
+
+[profile.test.package.blake2b_simd]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.test.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.test.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+[profile.test.package.zlib-rs]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.test.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.adler2]
+opt-level = 3
+
+[profile.test.package.adler2]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
+[profile.test.package.simd-adler32]
+opt-level = 3
+
+[profile.dev.package.quick-xml]
+opt-level = 3
+
+[profile.test.package.quick-xml]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.test.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
+[profile.test.package.salsa20]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.test.package.aes]
+opt-level = 3
+
+[profile.dev.package.cbc]
+opt-level = 3
+
+[profile.test.package.cbc]
+opt-level = 3
+
+[profile.dev.package.twofish]
+opt-level = 3
+
+[profile.test.package.twofish]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.test.package.hmac]
+opt-level = 3
+
+[profile.dev.package.keepass]
+opt-level = 3
+
+[profile.test.package.keepass]
+opt-level = 3
+
 # Debug and test builds keep only line tables for GotaTun, the mesh engine (#260). Its full
 # debug info pushed the debug `infraternal` test binary past the 512 MiB bound the restart
 # admission code allows for a running development image. Release builds carry no debug info.
