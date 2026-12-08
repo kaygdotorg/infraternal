@@ -34,8 +34,9 @@ export const MOVE_STATES = ["address", "checking", "checks-failed", "ready", "ta
 /** One state of the flow. */
 export type MoveState = typeof MOVE_STATES[number];
 
-/** The five steps in the bar, and which of them each state belongs to. */
+/** The five steps in the bar. */
 const STEPS = ["Address", "Checks", "Start", "Moving", "Done"] as const;
+/** Which step of the bar each state belongs to. */
 const STEP_OF: Readonly<Record<MoveState, number>> = {
   address: 0, checking: 1, "checks-failed": 1, ready: 2, tap: 2, moving: 3, end: 3, back: 3, "tap-end": 3, ended: 4,
 };

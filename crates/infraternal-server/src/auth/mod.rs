@@ -248,6 +248,8 @@ impl From<serde_json::Error> for Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
+/// One passkey registration ceremony between its start and finish: who it is for, under which
+/// authority, and the verifier it must finish with.
 struct Registration {
     state: PasskeyRegistration,
     user: String,
@@ -274,6 +276,8 @@ enum LoginState {
     Identified(PasskeyAuthentication, String),
     Discoverable(DiscoverableAuthentication),
 }
+/// One passkey sign-in ceremony between its start and finish, bound to its browser and, for a
+/// per-action tap, to that one action.
 struct Login {
     state: LoginState,
     expires: i64,

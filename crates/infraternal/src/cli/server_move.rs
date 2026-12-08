@@ -85,24 +85,30 @@ pub(crate) fn take(old: &str) -> Option<Moved> {
     noted.take_if(|moved| moved.old == old)
 }
 
+/// Unit tests: the CLI follows only a notice signed with its own key, once, for its own server.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The address the CLI has saved.
     const OLD: &str = "https://old.example.test";
+    /// The address the notice names.
     const NEW: &str = "https://new.example.test";
 
+    /// The notice a server would send to the holder of `key` about a move from `old` to `new`.
     fn header(key: &str, old: &str, new: &str) -> String {
         let mac = statement(key, old, new).unwrap();
         let hex: String = mac.iter().map(|byte| format!("{byte:02x}")).collect();
         format!("{new}; mac={hex}")
     }
 
+    /// A notice signed with our key is followed.
     #[test]
     fn a_notice_signed_with_our_key_is_followed() {
         assert_eq!(check(&header("key-1", OLD, NEW), OLD, "key-1").as_deref(), Some(NEW));
     }
 
+    /// A notice signed with another key, or about another pair of addresses, is ignored.
     #[test]
     fn a_notice_signed_with_another_key_or_for_another_address_is_ignored() {
         assert_eq!(check(&header("other", OLD, NEW), OLD, "key-1"), None);
@@ -111,6 +117,7 @@ mod tests {
         assert_eq!(check(&tampered, OLD, "key-1"), None);
     }
 
+    /// Malformed notices are ignored.
     #[test]
     fn malformed_notices_are_ignored() {
         let good = header("key-1", OLD, NEW);
@@ -121,6 +128,7 @@ mod tests {
         assert_eq!(check(&header("key-1", OLD, OLD), OLD, "key-1"), None);
     }
 
+    /// A noted move is taken once, and only for the server it came from.
     #[test]
     fn a_notice_is_taken_once_and_only_for_its_server() {
         let mut headers = hyper::HeaderMap::new();

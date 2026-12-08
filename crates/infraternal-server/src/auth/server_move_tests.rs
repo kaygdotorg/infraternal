@@ -13,7 +13,9 @@
 use super::*;
 use axum::{body::Body, http::Request, http::StatusCode};
 
+/// The new address every test moves to.
 const NEW: &str = "https://new.example.test";
+/// The RP ID of [`NEW`].
 const NEW_RP: &str = "new.example.test";
 
 /// Start the move to `NEW` with a real start tap bound to the session.
@@ -61,6 +63,7 @@ async fn make_new_passkey(f: &mut Fixture, now: i64) -> (String, Software) {
     (session, fresh)
 }
 
+/// Starting needs the owner's tap bound to the exact new address, and opens one move only.
 #[tokio::test]
 async fn the_start_needs_the_owners_exact_tap_and_opens_one_move() {
     let _guard = SERIAL.lock().await;
@@ -115,6 +118,7 @@ async fn the_start_needs_the_owners_exact_tap_and_opens_one_move() {
     );
 }
 
+/// An old passkey signs in on the new address (related origins), and that tap adds the new passkey (M2).
 #[tokio::test]
 async fn an_old_passkey_signs_in_on_the_new_origin_and_its_tap_adds_the_new_passkey() {
     let _guard = SERIAL.lock().await;
@@ -170,6 +174,7 @@ async fn an_old_passkey_signs_in_on_the_new_origin_and_its_tap_adds_the_new_pass
     );
 }
 
+/// A handoff code moves one live old session once, keeping its last tap and deadline (M4).
 #[tokio::test]
 async fn a_handoff_code_moves_one_live_old_session_once() {
     let _guard = SERIAL.lock().await;
@@ -231,6 +236,7 @@ async fn a_handoff_code_moves_one_live_old_session_once() {
     assert!(f.auth.session(&old, NOW + 6).await.is_ok());
 }
 
+/// Ending the move on the new address ends old passkeys and old sessions (M1, M5).
 #[tokio::test]
 async fn keeping_the_new_address_ends_old_passkeys_and_old_sessions() {
     let _guard = SERIAL.lock().await;
@@ -283,6 +289,7 @@ async fn keeping_the_new_address_ends_old_passkeys_and_old_sessions() {
     );
 }
 
+/// Moving back restores the old address and drops passkeys made for the new one.
 #[tokio::test]
 async fn moving_back_restores_the_old_address_and_drops_the_new_passkeys() {
     let _guard = SERIAL.lock().await;
@@ -321,6 +328,7 @@ async fn moving_back_restores_the_old_address_and_drops_the_new_passkeys() {
         .unwrap();
 }
 
+/// `INFRATERNAL_SERVER_MOVE_BACK=1` cancels an open move at startup, audited.
 #[tokio::test]
 async fn the_service_can_cancel_an_open_move_at_startup() {
     let _guard = SERIAL.lock().await;
@@ -378,6 +386,7 @@ async fn get(auth: &Auth, path: &str) -> axum::response::Response {
         .unwrap()
 }
 
+/// Over HTTP the old origin may only read the move and start a handoff; the probe answers only the primary.
 #[tokio::test]
 async fn over_http_the_old_origin_may_only_read_the_move_and_start_a_handoff() {
     let _guard = SERIAL.lock().await;

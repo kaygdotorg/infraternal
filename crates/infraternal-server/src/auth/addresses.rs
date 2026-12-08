@@ -139,10 +139,12 @@ impl Addresses {
     }
 }
 
+/// Unit tests: which origins each address set accepts, and what a move changes.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// With no move, only the configured origin is accepted.
     #[test]
     fn single_address_accepts_only_its_origin() {
         let addresses = Addresses::single("old.example.test", "https://old.example.test").unwrap();
@@ -151,6 +153,7 @@ mod tests {
         assert!(!addresses.is_previous(Some("https://old.example.test")));
     }
 
+    /// During a move the new origin is primary and the old one is kept only for its few uses.
     #[test]
     fn a_move_makes_the_new_origin_primary_and_keeps_the_old_one_aside() {
         let addresses =
@@ -171,6 +174,7 @@ mod tests {
         assert_eq!(allowed, ["https://old.example.test", "https://new.example.test"]);
     }
 
+    /// Only a call to the address the server left gets a moved-to notice; the new one gets none.
     #[test]
     fn api_clients_are_told_only_about_the_address_the_server_left() {
         let moving =
@@ -186,6 +190,7 @@ mod tests {
         assert_eq!(never.moved_from("https://old.example.test"), None);
     }
 
+    /// A move to a malformed address, or to the same address, is refused.
     #[test]
     fn malformed_or_identical_addresses_are_refused() {
         assert!(Addresses::moving("https://a.example.test", "https://a.example.test").is_err());

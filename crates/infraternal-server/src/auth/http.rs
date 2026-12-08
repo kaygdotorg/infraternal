@@ -128,6 +128,7 @@ struct Setup {
     username: Option<String>,
     display_name: Option<String>,
 }
+/// The body of `login-start`: whose passkey to ask for, and what the tap is for.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct User {
@@ -392,6 +393,8 @@ fn body<T: serde::de::DeserializeOwned>(value: Value) -> super::Result<T> {
     serde_json::from_value(value).map_err(|_| Error::Invalid)
 }
 
+/// A signed-in session read as the page sees it: the session, the server's system name, and any
+/// passkey the page must make first.
 #[derive(Serialize)]
 struct AuthenticatedSession {
     #[serde(flatten)]

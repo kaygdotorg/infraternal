@@ -584,6 +584,7 @@ fn now() -> Result<i64, StatusCode> {
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 
+/// Create a one-use join invitation for a machine, for a signed-in browser on the primary address.
 async fn invite(
     State(api): State<Api>,
     headers: HeaderMap,

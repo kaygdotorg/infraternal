@@ -20,6 +20,8 @@ struct VerifiedLogin {
 
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
+/// Start a passkey registration for `user` under `authority`, with the verifier of the current
+/// address, and return the options the browser passes to the authenticator.
     pub(super) async fn registration(
         &self,
         user: String,
@@ -519,9 +521,9 @@ impl Auth {
         Ok(token)
     }
 
-    // Reuse exactly the signed-proof, registered-credential and monotone-counter
-    // checks for operations that must not create a browser session. The caller
-    // keeps this writer transaction until committing its own resulting authority.
+    /// Reuse exactly the signed-proof, registered-credential and monotone-counter
+    /// checks for operations that must not create a browser session. The caller
+    /// keeps this writer transaction until committing its own resulting authority.
     async fn verified_login(
         &self,
         id: &str,

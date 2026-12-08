@@ -37,7 +37,9 @@ import { enrolOwner } from "./addhost-flow";
 import { startRealServer } from "./server";
 import { tracerEvidencePath } from "../test/evidence-path";
 
+/** The address the server starts on. */
 const OLD = "old.move.test";
+/** The address it moves to. */
 const NEW = "new.move.test";
 
 /** Runs the CLI with a private home and the fixture certificate as its only trust root; resolves with its output. */
