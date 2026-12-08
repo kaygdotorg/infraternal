@@ -41,7 +41,6 @@ async fn device_call(app: &axum::Router, action: &str, body: &Value) -> (StatusC
 /// redeem reply is exactly `api_key`; nothing else is added.
 #[tokio::test]
 async fn sign_in_start_and_redeem_replies_have_their_golden_bytes() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);

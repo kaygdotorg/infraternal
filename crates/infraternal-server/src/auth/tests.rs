@@ -45,8 +45,18 @@ use tower::ServiceExt;
 /// The lock type behind [`SERIAL`] and the watch on its holder.
 #[path = "serial_lock.rs"]
 mod serial_lock;
-/// Auth tests that share process-wide budgets take turns here; a test that keeps its turn too long stops the run (#596).
+/// The owner-run auth measurements (`#[ignore]`d latency and memory probes) take turns here, so one probe's load never
+/// lands in another's numbers.
+///
+/// Ordinary auth tests do not use it. They used to take turns here because they shared the process-wide Argon2
+/// budget; that budget now lives in each `Auth` (`crypto::KdfBudget`), so each test owns its own slots and runs in
+/// parallel with the rest (#798).
 pub(crate) static SERIAL: serial_lock::SerialLock = serial_lock::SerialLock::new();
+/// Tests that hold a whole server's worth of real sockets (256 browser sockets, two descriptors each) take turns
+/// here. File descriptors are a per-process budget: a test binary usually starts with a soft limit of 1024, so two
+/// such fleets at once would leave the other tests running beside them unable to open a socket or a database (#798).
+/// Only the descriptor budget is shared; everything else in these tests belongs to their own `Auth` and listener.
+pub(crate) static SOCKET_FLEET: serial_lock::SerialLock = serial_lock::SerialLock::new();
 
 /// Model a committed account revocation without disclosing authority data.
 pub(crate) fn publish_revocation(auth: &Auth, user: &str) {
@@ -376,9 +386,9 @@ async fn finish_replacement(f: &Fixture, start: &Value, software: &Software, now
         .unwrap()
 }
 
+/// Ceremony PRF wraps and optional second passkey.
 #[tokio::test]
 async fn ceremony_prf_wraps_and_optional_second_passkey() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let start = f.auth.login_start(&f.user, NOW + 1).await.unwrap();
     let prf = f.software.prf(&start);
@@ -449,9 +459,9 @@ async fn ceremony_prf_wraps_and_optional_second_passkey() {
     );
 }
 
+/// Registrations with a wrong origin, no user verification, a wrong challenge or signature, a bad PRF, or an expired ceremony are refused.
 #[tokio::test]
 async fn rejected_origin_uv_challenge_signature_prf_and_expired_ceremonies() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     for (origin, uv) in [("https://evil.example.test", true), (ORIGIN, false)] {
         let start = f.auth.login_start(&f.user, NOW).await.unwrap();
@@ -524,7 +534,6 @@ async fn rejected_origin_uv_challenge_signature_prf_and_expired_ceremonies() {
 /// Reissue during enrollment, then verify exactly one of two concurrent claims commits.
 #[tokio::test]
 async fn setup_reissue_expiry_and_concurrent_redemption() {
-    let _guard = SERIAL.lock().await;
     let (auth, old_token) = empty().await;
     let stale = auth.legacy_setup(&old_token, "owner", NOW).await.unwrap();
     let token = auth.issue_setup_token(NOW).await.unwrap();
@@ -572,7 +581,6 @@ async fn setup_reissue_expiry_and_concurrent_redemption() {
 #[tokio::test]
 /// Verify recovery delay, cancellation and replacement revoke all obsolete capabilities.
 async fn recovery_delay_cancel_and_replacement_revokes_every_capability() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let events = f.auth.revocation_events(&f.user);
     let other_revocations = f.auth.revocation_events("other-account");
@@ -658,9 +666,9 @@ async fn recovery_delay_cancel_and_replacement_revokes_every_capability() {
     assert!(f.auth.session(&session, NOW + 2 * DAY).await.is_ok());
 }
 
+/// Recovery HTTP live same account is immediate.
 #[tokio::test]
 async fn recovery_http_live_same_account_is_immediate() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     let app = router(f.auth.clone());
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -678,9 +686,9 @@ async fn recovery_http_live_same_account_is_immediate() {
     assert_eq!(status, axum::http::StatusCode::OK);
 }
 
+/// Recovery HTTP other expired pending and missing sessions wait.
 #[tokio::test]
 async fn recovery_http_other_expired_pending_and_missing_sessions_wait() {
-    let _guard = SERIAL.lock().await;
     for mode in ["other", "expired", "pending", "missing"] {
         let f = fixture_v2().await;
         if mode == "other" {
@@ -722,9 +730,9 @@ async fn recovery_http_other_expired_pending_and_missing_sessions_wait() {
     }
 }
 
+/// Recovery live session revoked during verification cannot waive delay.
 #[tokio::test]
 async fn recovery_live_session_revoked_during_verification_cannot_waive_delay() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let pause = Arc::new(RecoveryPause::default());
     *f.auth.recovery_pause.lock().await = Some(pause.clone());
@@ -744,9 +752,9 @@ async fn recovery_live_session_revoked_during_verification_cannot_waive_delay() 
     assert!(f.auth.legacy_ready(&token, NOW).await.is_err());
 }
 
+/// Recovery live session cannot accelerate an active delayed request.
 #[tokio::test]
 async fn recovery_live_session_cannot_accelerate_an_active_delayed_request() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let token = f
         .auth
@@ -763,9 +771,9 @@ async fn recovery_live_session_cannot_accelerate_an_active_delayed_request() {
     assert!(f.auth.legacy_ready(&token, NOW + DAY).await.is_ok());
 }
 
+/// Recovery username identity is additive and ambiguous forms fail.
 #[tokio::test]
 async fn recovery_username_identity_is_additive_and_ambiguous_forms_fail() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     let app = router(f.auth.clone());
     for value in [
@@ -846,7 +854,6 @@ async fn recovery_session_delay_latency_at_capacity() {
 /// A sliding session keeps its original tap time and its key gets only approved scopes.
 #[tokio::test]
 async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     assert!(f.auth.session(&random(), NOW).await.is_err());
     f.auth.session(&f.session, NOW + SESSION - 1).await.unwrap();
@@ -952,7 +959,6 @@ async fn sessions_slide_but_fresh_tap_does_not_and_device_keys_are_scoped() {
 /// Every scope a client can request is accepted and shown for review exactly; nothing broader is.
 #[tokio::test]
 async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown_scopes() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let scopes = [
         "hosts:read",
@@ -1008,9 +1014,9 @@ async fn device_keys_accept_declared_action_scopes_without_broadening_to_unknown
     }
 }
 
+/// Sign in device inspection keeps its existing unbounded retry behavior.
 #[tokio::test]
 async fn sign_in_device_inspection_keeps_its_existing_unbounded_retry_behavior() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let approval = f
         .auth
@@ -1038,9 +1044,9 @@ async fn sign_in_device_inspection_keeps_its_existing_unbounded_retry_behavior()
     );
 }
 
+/// Device join request inspects as a key and mode bound machine join.
 #[tokio::test]
 async fn device_join_request_inspects_as_a_key_and_mode_bound_machine_join() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     let host_id = Uuid::new_v4();
@@ -1106,7 +1112,6 @@ async fn device_join_request_inspects_as_a_key_and_mode_bound_machine_join() {
 /// A Member cannot inspect or approve the device request after losing approval rights.
 #[tokio::test]
 async fn device_join_approval_refuses_a_member_session() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     let start = json!({
@@ -1196,9 +1201,9 @@ async fn device_join_approval_refuses_a_member_session() {
     assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
 }
 
+/// A device join code can be inspected at most five times.
 #[tokio::test]
 async fn device_join_code_allows_only_five_inspection_attempts() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     let start = json!({
@@ -1259,7 +1264,6 @@ async fn device_join_code_allows_only_five_inspection_attempts() {
 /// The HTTP adapter's CSRF, cookie flags, body limit and latency hold together.
 #[tokio::test]
 async fn http_csrf_cookie_flags_body_limit_and_latency_evidence() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let router = router(f.auth.clone());
     let request = |origin: &str, cookie: &str| {
@@ -1436,9 +1440,9 @@ async fn http_csrf_cookie_flags_body_limit_and_latency_evidence() {
     );
 }
 
+/// Concurrent owner and optional passkey enrollment fail closed.
 #[tokio::test]
 async fn concurrent_owner_and_optional_passkey_enrollment_fail_closed() {
-    let _guard = SERIAL.lock().await;
     let (auth, token) = empty().await;
     let (a, b) = tokio::join!(
         auth.legacy_setup(&token, "owner", NOW),
@@ -1508,9 +1512,9 @@ async fn concurrent_owner_and_optional_passkey_enrollment_fail_closed() {
     assert_eq!(f.auth.passkeys(&f.user).await.unwrap().len(), 2);
 }
 
+/// Recovery expiry revocation and cross user isolation.
 #[tokio::test]
 async fn recovery_expiry_revocation_and_cross_user_isolation() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let approval = f
         .auth
@@ -1570,9 +1574,9 @@ async fn recovery_expiry_revocation_and_cross_user_isolation() {
     assert_eq!(f.auth.api_list(&other_token, NOW).await.unwrap(), json!([]));
 }
 
+/// Stale passkey counters, recovery cancellation and tampered key wraps are all refused.
 #[tokio::test]
 async fn stale_counters_recovery_cancellation_and_wrap_tampering() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let a = f.auth.login_start(&f.user, NOW).await.unwrap();
     let b = f.auth.login_start(&f.user, NOW).await.unwrap();
@@ -1624,9 +1628,9 @@ async fn stale_counters_recovery_cancellation_and_wrap_tampering() {
     wrap.ciphertext = B64.encode(ciphertext);
     assert!(unwrap_browser(&material, &wrap, &f.user, "passkey").is_err());
 }
+/// A recovery with the old words, paused after its Argon2 check while a rotation commits, is denied.
 #[tokio::test]
 async fn review_old_words_race_rotation() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let first = f
         .auth
@@ -1679,9 +1683,9 @@ async fn review_old_words_race_rotation() {
     );
 }
 
+/// Review invalid device polling exhausts browser budget.
 #[tokio::test]
 async fn review_invalid_device_polling_exhausts_browser_budget() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = router(f.auth.clone());
     for index in 0..120 {
@@ -1719,7 +1723,6 @@ async fn review_invalid_device_polling_exhausts_browser_budget() {
 /// Drives setup, passkey registration, both wire legs, and a dropped/resumed browser connection.
 #[tokio::test]
 async fn server_setup_terminal_echo_and_resume_preserve_offsets_once() {
-    let _guard = SERIAL.lock().await;
     let data_dir = std::env::temp_dir().join(format!("infraternal-ws-{}", rand::random::<u64>()));
     let (server_agent_socket, agent_socket) = UnixStream::pair().expect("agent socketpair");
     let input_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2550,7 +2553,6 @@ async fn leg_b_send(socket: &mut UnixStream, stream_id: u32, frame: &Frame<'_>) 
 /// New enrollments share a public input; credential PRF and UUID AAD retain key isolation.
 #[tokio::test]
 async fn enrollment_prf_input_matches_discoverable_login() {
-    let _guard = SERIAL.lock().await;
     let (auth, token) = empty().await;
     let a = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
     let b = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
@@ -2570,7 +2572,6 @@ async fn enrollment_prf_input_matches_discoverable_login() {
 /// Resident assertions bind the discovered handle to a live credential and latest counter.
 #[tokio::test]
 async fn discoverable_login_handle_credential_counter_and_replay() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let start = f.auth.discoverable_login_start(NOW).await.unwrap();
     assert_eq!(start["options"]["publicKey"]["allowCredentials"], json!([]));
@@ -2641,7 +2642,6 @@ async fn discoverable_login_handle_credential_counter_and_replay() {
 /// Legacy ciphertext retains v1 while new credentials expose their exact constant input.
 #[tokio::test]
 async fn authenticated_prf_metadata_preserves_legacy_envelopes() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let wraps = f.auth.wraps(&f.session, NOW).await.unwrap();
     let entries = wraps.as_array().unwrap();
@@ -2696,7 +2696,6 @@ async fn authenticated_prf_metadata_preserves_legacy_envelopes() {
 /// Public status reveals the first-run state and scope-correct local command.
 #[tokio::test]
 async fn public_status_and_discoverable_http_login() {
-    let _guard = SERIAL.lock().await;
     let (auth, _) = empty().await;
     let app = router(auth.clone());
     let (status, headers, body) = http_post_json(&app, "status", json!({})).await;
@@ -3179,7 +3178,6 @@ fn resident_kib() -> usize {
 /// Known UUIDs must not turn the public front door into a credential directory.
 #[tokio::test]
 async fn audit_no_public_credential_listing() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = router(f.auth.clone());
     let known = http_post_json(&app, "login-start", json!({"user_id":f.user})).await;
@@ -3201,7 +3199,6 @@ async fn audit_no_public_credential_listing() {
 /// Independent audit: revocation of an incomplete unlock cannot be denied by admission.
 #[tokio::test]
 async fn audit_logout_survives_admission_exhaustion() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = router(f.auth.clone());
     for _ in 0..120 {
@@ -3236,7 +3233,6 @@ async fn audit_logout_survives_admission_exhaustion() {
 /// Abandoned unlocks cannot slide, authorize a device, or revive after their deadline.
 #[tokio::test]
 async fn pending_unlock_expires_without_terminal_authority() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let start = f.auth.discoverable_login_start(NOW).await.unwrap();
     let mut proof = f.software.login(&start, ORIGIN, true);
@@ -3273,7 +3269,6 @@ async fn pending_unlock_expires_without_terminal_authority() {
 #[tokio::test]
 async fn native_passkey_code_cannot_act_as_a_cookie_or_cross_verifiers() {
     use super::native_sign_in::{Authorize, Redeem};
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let verifier = random();
     let challenge = hash(&verifier);
@@ -3389,7 +3384,6 @@ async fn assert_native_console_revocation(f: &Fixture, token: &str) {
 #[tokio::test]
 async fn native_sign_in_security_invariants() {
     use super::native_sign_in::{Authorize, Redeem};
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
@@ -3505,7 +3499,6 @@ async fn native_sign_in_security_invariants() {
 /// return early in `refresh_session_cookie` without retiring an observed browser cookie.
 #[tokio::test]
 async fn native_authorize_preserves_observed_browser_cookie() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());
@@ -3572,7 +3565,6 @@ async fn native_authorize_preserves_observed_browser_cookie() {
 /// Independent audit: browser-bound ceremonies cannot be redeemed in another cookie context.
 #[tokio::test]
 async fn audit_ceremony_browser_binding() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let app = router(f.auth.clone());
     let (_, start_headers, start) = http_post_json(&app, "login-start", json!({})).await;
@@ -3623,9 +3615,9 @@ mod socket_tests;
 #[path = "review3_tests.rs"]
 mod review3_tests;
 
+/// Registration AAGUID survives none attestation and binds session provider.
 #[tokio::test]
 async fn registration_aaguid_survives_none_attestation_and_binds_session_provider() {
-    let _guard = SERIAL.lock().await;
     let (auth, token) = empty().await;
     let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
     let user = str_field(&start, "user_id");
@@ -3702,9 +3694,9 @@ async fn registration_aaguid_survives_none_attestation_and_binds_session_provide
     assert!(serde_json::to_value(auth.session(&session, NOW + 3).await.unwrap()).unwrap()["passkey_provider"].is_null());
 }
 
+/// Redacted unknown and failed registrations do not claim a provider.
 #[tokio::test]
 async fn redacted_unknown_and_failed_registrations_do_not_claim_a_provider() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let aaguid: Option<String> = sqlx::query_scalar("SELECT aaguid FROM passkeys WHERE user_id=?")
         .bind(&f.user)
@@ -3872,10 +3864,10 @@ fn provider_labels_cover_the_cited_registry_without_guessing() {
     );
     assert_eq!(sessions::provider_name(Some("unknown")), None);
 }
+/// Audit recovery session expiring during verification keeps delay.
 // Defensive recovery probes; fixture secrets remain in memory and diagnostics contain only outcomes.
 #[tokio::test]
 async fn audit_recovery_session_expiring_during_verification_keeps_delay() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     let now = i64::try_from(
         std::time::SystemTime::now()
@@ -3908,9 +3900,9 @@ async fn audit_recovery_session_expiring_during_verification_keeps_delay() {
     );
 }
 
+/// Audit recovery after page discard can resume at original deadline.
 #[tokio::test]
 async fn audit_recovery_after_page_discard_can_resume_at_original_deadline() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let original = f
         .auth
@@ -3940,9 +3932,9 @@ async fn audit_recovery_after_page_discard_can_resume_at_original_deadline() {
     );
 }
 
+/// Audit recovery pending is visible to signed in device.
 #[tokio::test]
 async fn audit_recovery_pending_is_visible_to_signed_in_device() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let _capability = f
         .auth
@@ -3964,9 +3956,9 @@ async fn audit_recovery_pending_is_visible_to_signed_in_device() {
     );
 }
 
+/// Recovery audit commits once with start cancel and complete.
 #[tokio::test]
 async fn recovery_audit_commits_once_with_start_cancel_and_complete() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (token, ready) = f
         .auth
@@ -4042,6 +4034,7 @@ fn recovery_material(words: &str, kind: &str) -> [u8; 32] {
 fn recovery_verifier(words: &str) -> String {
     B64.encode(recovery_material(words, "auth"))
 }
+/// The standard fixture, with its recovery verifier upgraded to the v2 browser secret.
 async fn fixture_v2() -> Fixture {
     let f = fixture().await;
     sqlx::query("UPDATE users SET recovery_hash=?,recovery_version=2 WHERE id=?")
@@ -4136,10 +4129,10 @@ async fn recovery_verifier_latency_at_capacity() {
     }
 }
 
+/// Recovery unknown identity pays the same database and verifier work.
 #[tokio::test]
 async fn recovery_unknown_identity_pays_the_same_database_and_verifier_work() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let _guard = SERIAL.lock().await;
     let reads = Arc::new(AtomicUsize::new(0));
     let counter = reads.clone();
     let pool = SqlitePoolOptions::new()
@@ -4223,7 +4216,6 @@ mod upgrade_refusal_tests;
 /// Keep the canonical public-status result documentation aligned with the HTTP boundary.
 #[tokio::test]
 async fn public_status_result_fields_are_listed_in_the_auth_contract() {
-    let _guard = SERIAL.lock().await;
     let (auth, _) = empty().await;
     let app = router(auth);
     let (status, _, body) = http_post_json(&app, "status", json!({})).await;
@@ -4247,7 +4239,6 @@ async fn public_status_result_fields_are_listed_in_the_auth_contract() {
 /// One logout must not make unrelated accounts contend for socket authority reads.
 #[tokio::test]
 async fn account_logout_does_not_notify_another_account() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let mut own = f.auth.revocation_events(&f.user);
     let other = f.auth.revocation_events("other-account");
@@ -4344,7 +4335,6 @@ async fn disk_pool(label: &str) -> (SqlitePool, PathBuf) {
 /// indexed reads see the pool's writes.
 #[tokio::test]
 async fn sessions_on_the_pool_keep_the_slide_rules() {
-    let _guard = SERIAL.lock().await;
     let (pool, path) = disk_pool("sessions-pool").await;
     let (auth, token) = empty_with_pool(pool.clone()).await;
     assert!(auth.sessions_on_pool(), "an on-disk Auth must use the pool");
@@ -4457,7 +4447,6 @@ async fn sessions_on_the_pool_keep_the_slide_rules() {
 /// in this closed loop, where a background pass rarely finds the writer idle.
 #[tokio::test]
 async fn session_slides_keep_the_wal_bounded() {
-    let _guard = SERIAL.lock().await;
     let (pool, path) = disk_pool("sessions-wal").await;
     let (auth, token) = empty_with_pool(pool).await;
     let f = fixture_with_bootstrap(auth, token).await;
@@ -4573,7 +4562,6 @@ fn relative_to_current_dir(path: &std::path::Path) -> PathBuf {
 /// instead (`runtime::open_database`).
 #[tokio::test]
 async fn a_relative_database_path_is_refused_not_downgraded() {
-    let _guard = SERIAL.lock().await;
     let (absolute_pool, path) = disk_pool("sessions-relative").await;
     absolute_pool.close().await;
     let relative = relative_to_current_dir(&path);
@@ -4620,7 +4608,6 @@ async fn session_rows(pool: &SqlitePool, token: &str) -> i64 {
 /// is `Denied`, and a slide that committed first doesn't bring the row back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sqlx_revoke_and_a_pool_slide_leave_the_session_revoked_in_either_order() {
-    let _guard = SERIAL.lock().await;
     let (pool, path) = disk_pool("sessions-revoke").await;
     let (auth, token) = empty_with_pool(pool.clone()).await;
     assert!(auth.sessions_on_pool(), "an on-disk Auth must use the pool");
@@ -4689,7 +4676,6 @@ async fn a_sqlx_revoke_and_a_pool_slide_leave_the_session_revoked_in_either_orde
 #[tokio::test]
 async fn a_session_slide_and_a_socket_renewal_tell_the_extension_observer() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();

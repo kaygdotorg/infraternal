@@ -105,11 +105,11 @@ async fn fill_from_32_networks(f: &Fixture, app: &axum::Router) -> Vec<Vec<Strin
     started
 }
 
+/// A fresh network signs in while 32 networks fill the anonymous pool.
 #[tokio::test]
 async fn a_fresh_network_signs_in_while_32_networks_fill_the_anonymous_pool() {
     // J161 P3-1: 32 /24s (or /48s) at their share filled the pool, and every
     // sign-in without a session got 401.
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let app = super::http::router(f.auth.clone());
     let started = fill_from_32_networks(&f, &app).await;
@@ -138,11 +138,11 @@ async fn a_fresh_network_signs_in_while_32_networks_fill_the_anonymous_pool() {
     assert_eq!(left.values().map(Vec::len).sum::<usize>(), 1023);
 }
 
+/// A burst in one second still evicts the oldest.
 #[tokio::test]
 async fn a_burst_in_one_second_still_evicts_the_oldest() {
     // Expiry has one-second resolution, so "oldest" must not depend on it:
     // the whole pool fills inside one second here.
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -167,11 +167,11 @@ async fn a_burst_in_one_second_still_evicts_the_oldest() {
     assert_eq!(gone, 1, "the evicted ceremony was not a network's first");
 }
 
+/// A full pool answers its heaviest network with 429.
 #[tokio::test]
 async fn a_full_pool_answers_its_heaviest_network_with_429() {
     // When the caller's network already holds as many as any other, nothing
     // is evictable for it: it is told to come back, not that its passkey failed.
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -187,9 +187,9 @@ async fn a_full_pool_answers_its_heaviest_network_with_429() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// Each network keeps its share of 32.
 #[tokio::test]
 async fn each_network_keeps_its_share_of_32() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -212,9 +212,9 @@ async fn each_network_keeps_its_share_of_32() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// The anonymous pool never holds more than 1024.
 #[tokio::test]
 async fn the_anonymous_pool_never_holds_more_than_1024() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     fill_from_32_networks(&f, &app).await;
@@ -308,11 +308,11 @@ async fn held(f: &Fixture, user: &str) -> (usize, usize) {
     (approvals, identified)
 }
 
+/// One person cannot fill the approval or identified pools.
 #[tokio::test]
 async fn one_person_cannot_fill_the_approval_or_identified_pools() {
     // J161 P3-2: one session repeating approval starts on its own sign-in
     // code refused every approval and fresh tap on the server.
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let code = sign_in_code(&f).await;
     let (other, token) = person(&f, 1).await;
@@ -347,9 +347,9 @@ async fn one_person_cannot_fill_the_approval_or_identified_pools() {
     assert!(f.auth.login_start(&f.user, NOW).await.is_ok());
 }
 
+/// A person's newest approval ceremony survives their cap.
 #[tokio::test]
 async fn a_persons_newest_approval_ceremony_survives_their_cap() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -395,10 +395,10 @@ async fn a_persons_newest_approval_ceremony_survives_their_cap() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// The approval and identified pools keep their server caps.
 #[tokio::test]
 async fn the_approval_and_identified_pools_keep_their_server_caps() {
     // 205 people at five ceremonies each still fill each 1024 pool.
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let code = sign_in_code(&f).await;
     let mut started = 0;

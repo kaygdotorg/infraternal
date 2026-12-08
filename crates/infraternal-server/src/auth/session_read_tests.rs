@@ -98,7 +98,6 @@ fn the_first_read_decides_exactly_what_the_slide_would_have() {
 /// and the deadline still slides when the slide is due.
 #[tokio::test]
 async fn a_session_read_writes_only_when_the_slide_is_due() {
-    let _guard = SERIAL.lock().await;
     for on_pool in [true, false] {
         let (f, path) = driver_fixture(on_pool).await;
         let created = deadline(&f.auth, &f.session).await.unwrap();
@@ -133,7 +132,6 @@ async fn a_session_read_writes_only_when_the_slide_is_due() {
 /// request needs no slide (so no writer step would have noticed it).
 #[tokio::test]
 async fn a_revoked_session_is_refused_at_once_without_a_due_slide() {
-    let _guard = SERIAL.lock().await;
     for on_pool in [true, false] {
         let (f, path) = driver_fixture(on_pool).await;
         f.auth.session(&f.session, NOW + 1).await.unwrap();
@@ -167,7 +165,6 @@ async fn a_revoked_session_is_refused_at_once_without_a_due_slide() {
 /// pending login is still deleted by the refused read.
 #[tokio::test]
 async fn unknown_and_pending_cookies_write_only_to_clean_up() {
-    let _guard = SERIAL.lock().await;
     for on_pool in [true, false] {
         let (f, path) = driver_fixture(on_pool).await;
         let writes = f.auth.session_writes();
@@ -212,7 +209,6 @@ async fn unknown_and_pending_cookies_write_only_to_clean_up() {
 /// never outlives a full session from its latest use.
 #[tokio::test]
 async fn a_deadline_ahead_of_a_full_session_is_pulled_back() {
-    let _guard = SERIAL.lock().await;
     for on_pool in [true, false] {
         let (f, path) = driver_fixture(on_pool).await;
         sqlx::query("UPDATE sessions SET expires=? WHERE token_hash=?")
@@ -234,7 +230,6 @@ async fn a_deadline_ahead_of_a_full_session_is_pulled_back() {
 /// SQLite picks, the session ends revoked and every later read refuses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn due_slides_racing_a_revocation_never_revive_the_session() {
-    let _guard = SERIAL.lock().await;
     let (f, path) = driver_fixture(true).await;
     let token = plant(&f.auth, &f.user, NOW, false).await;
     // Each read is a minute and more after the last, so every one is due.

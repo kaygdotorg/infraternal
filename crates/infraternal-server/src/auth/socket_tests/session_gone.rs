@@ -141,7 +141,6 @@ where
 /// the infraternal agent.
 #[tokio::test]
 async fn an_ended_or_unknown_session_gets_the_final_close_without_losing_the_socket() {
-    let _guard = SERIAL.lock().await;
     let (f, address, server) = socket_fixture().await;
     // A shell whose exit the server recorded, and an id this account never had.
     let ended = [0x51_u8; 16];
@@ -174,7 +173,6 @@ async fn an_ended_or_unknown_session_gets_the_final_close_without_losing_the_soc
 /// Nothing tells a person whether an id they guessed is somebody else's.
 #[tokio::test]
 async fn another_persons_live_session_looks_like_a_missing_one() {
-    let _guard = SERIAL.lock().await;
     let (f, address, server) = socket_fixture().await;
     let other = uuid::Uuid::new_v4().to_string();
     sqlx::query(
@@ -224,7 +222,6 @@ async fn transient_host_close_absorbs_inflight_credit_resize_and_input() {
 
 /// Exercise the real socket with one deterministic host-side close before late browser frames.
 async fn host_close_preserves_socket(code: u16, reason: &'static str) {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (socket, mut agent) = UnixStream::pair().unwrap();
     let state = crate::websocket::WebSocketState::new(
@@ -400,7 +397,6 @@ async fn remote_session_reported_gone_closes_row_once_and_prunes() {
         transport::{Receive, Transmit},
     };
 
-    let _guard = SERIAL.lock().await;
     let dir =
         std::env::temp_dir().join(format!("infraternal-remote-gone-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();

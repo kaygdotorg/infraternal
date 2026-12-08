@@ -1,9 +1,9 @@
 //! Public open refusal reasons survive the authenticated local control channel and browser routing [D214], #151.
 use super::*;
 
+/// Memory refusal preserves reason and counters to browser.
 #[tokio::test(start_paused = true)]
 async fn memory_refusal_preserves_reason_and_counters_to_browser() {
-    let _guard = SERIAL.lock().await;
     let clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let (socket, mut peer) = UnixStream::pair().unwrap();
