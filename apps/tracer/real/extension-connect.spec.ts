@@ -6,8 +6,10 @@
  *   1. Signed in, with the extension installed but no server chosen: Settings → You → Browser Extension says Not found.
  *   2. The toolbar button opens the extension's setup page with this server's address filled in; Allow and open.
  *   3. The tab that was already open turns to "Connect this browser" by itself: no reload (the bug kayg hit on
- *      2026-12-08 was a page that only found the extension after a hard refresh).
- *   4. Connect inside the admin window → Connected, with this browser's own name.
+ *      2026-12-08 was a page that only found the extension after a hard refresh). It was in the background while setup
+ *      ran, so this is the "visible again" path; 3b then proves the "extension arrived" signal on a tab that stays in
+ *      front, with no visibility change at all.
+ *   4. Connect inside the admin window → Connected, with this browser's own name, and no passkey tap.
  *   5. A normal reload and a fresh navigation (both served by the offline worker) still say Connected.
  *   6. Paused shows Resume next to Disconnect; Resume works.
  *   7. Disconnect → Connect; after the admin window closed, the passkey is asked in place; a refused passkey says so and
@@ -66,6 +68,17 @@ function buildExtension(origin: string, into: string): string {
 function closeAdminWindow(dataDir: string): void {
   const run = spawnSync("python3", ["-c", "import sqlite3,sys;c=sqlite3.connect(sys.argv[1],timeout=10);c.execute('UPDATE sessions SET fresh=1');c.commit()", join(dataDir, "infraternal.sqlite")]);
   if (run.status !== 0) throw new Error("could not close the admin window");
+}
+
+/** The newest passkey tap on any session, as a Unix time. */
+function newestTap(dataDir: string): number {
+  const run = spawnSync("python3", ["-c", "import sqlite3,sys;print(sqlite3.connect(sys.argv[1],timeout=10).execute('SELECT MAX(fresh) FROM sessions').fetchone()[0])", join(dataDir, "infraternal.sqlite")], { encoding: "utf8" });
+  return Number(run.stdout.trim());
+}
+
+/** The extension's service worker now (it may have been restarted since the last look). */
+async function extensionWorker(context: BrowserContext) {
+  return context.serviceWorkers()[0] ?? await context.waitForEvent("serviceworker");
 }
 
 /** The extension's own answer to `status`, asked through the page bridge the product uses: the linked profile id. */
@@ -196,13 +209,52 @@ test("the extension end to end: setup, no-reload detection, connect, reload, pau
     await page.screenshot({ path: join(evidence, "3-found-without-reload.png") });
     await setup.close();
 
+    // 3b. The "extension arrived" signal on a tab that stays in front. Take the page script away and reload, so this
+    // visible page has no bridge ("Not found"); then the worker puts the bridge into the open tab, exactly as
+    // `ensureBridge` does when access is granted. The row must turn into Connect with no reload and no visibility
+    // change: only the bridge's "present" message can have caused it.
+    await extensionStatus(page); // wakes the worker through the bridge while it still exists
+    let worker3 = await extensionWorker(context);
+    const registered = await worker3.evaluate(async (id) => {
+      const scripting = (globalThis as unknown as { chrome: { scripting: { getRegisteredContentScripts(f: object): Promise<{ id: string; matches: string[] }[]>; unregisterContentScripts(f: object): Promise<void> } } }).chrome.scripting;
+      const [entry] = await scripting.getRegisteredContentScripts({ ids: [id] });
+      await scripting.unregisterContentScripts({ ids: [id] });
+      return entry!.matches;
+    }, EXTENSION_CHANNEL);
+    await page.reload();
+    await page.locator(".sh-root").waitFor({ timeout: SHELL_MS });
+    const front = await openWindow(page);
+    await expect(front.getByText("Not found", { exact: true })).toBeVisible({ timeout: 45_000 });
+    expect(await page.evaluate(() => {
+      (window as unknown as { visibilityChanges: number }).visibilityChanges = 0;
+      document.addEventListener("visibilitychange", () => { (window as unknown as { visibilityChanges: number }).visibilityChanges++; });
+      return document.visibilityState;
+    })).toBe("visible");
+    worker3 = await extensionWorker(context);
+    await worker3.evaluate(async ([id, matches]) => {
+      const chrome = (globalThis as unknown as { chrome: {
+        tabs: { query(q: object): Promise<{ id?: number }[]> };
+        scripting: { executeScript(d: object): Promise<unknown>; registerContentScripts(s: object[]): Promise<void> };
+      } }).chrome;
+      for (const tab of await chrome.tabs.query({ url: matches })) {
+        if (tab.id !== undefined) await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
+      }
+      await chrome.scripting.registerContentScripts([{ id, matches, js: ["content.js"], runAt: "document_start" }]);
+    }, [EXTENSION_CHANNEL, registered] as const);
+    await expect(front.getByRole("button", { name: /Connect this browser/ })).toBeVisible({ timeout: 45_000 });
+    expect(await page.evaluate(() => (window as unknown as { visibilityChanges: number }).visibilityChanges)).toBe(0);
+
     // 4. Connect inside the admin window: no tap, Connected with this browser's name.
+    const window4 = front;
+    const tapBefore4 = newestTap(server.dataDir);
     const started = Date.now();
-    await connect.click();
-    await expect(window.getByText("Connecting", { exact: true })).toBeHidden({ timeout: 60_000 });
+    await window4.getByRole("button", { name: /Connect this browser/ }).click();
+    await expect(window4.getByText("Connecting", { exact: true })).toBeHidden({ timeout: 60_000 });
     console.log(`connect settled in ${Date.now() - started} ms`);
-    await expect(window.getByText("Connected", { exact: true })).toBeVisible({ timeout: 20_000 });
-    await expect(window.getByText(/^(Chromium|Chrome), connected/)).toBeVisible();
+    await expect(window4.getByText("Connected", { exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(window4.getByText(/^(Chromium|Chrome), connected/)).toBeVisible();
+    // Inside the admin window the server asked for no passkey: no session's newest tap moved.
+    expect(newestTap(server.dataDir)).toBe(tapBefore4);
     await page.screenshot({ path: join(evidence, "4-connected.png") });
     const linked = (await extensionStatus(page)).id;
     expect(linked).toBeTruthy();
@@ -240,8 +292,11 @@ test("the extension end to end: setup, no-reload detection, connect, reload, pau
 
     // After the admin window closed, the passkey is asked in place, then it connects.
     closeAdminWindow(server.dataDir);
+    const tapBefore7 = newestTap(server.dataDir);
     await connectAgain.click();
     await expect(again.getByText("Connected", { exact: true })).toBeVisible({ timeout: 40_000 });
+    // This time the passkey was asked in place, and the tap was recorded.
+    expect(newestTap(server.dataDir)).toBeGreaterThan(tapBefore7);
     await again.getByRole("button", { name: /Disconnect this browser/ }).click();
     await expect(connectAgain).toBeVisible({ timeout: 45_000 });
 
