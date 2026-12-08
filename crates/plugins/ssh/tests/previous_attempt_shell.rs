@@ -96,9 +96,8 @@ fn foreign_install_processes() -> Vec<u32> {
         .collect()
 }
 
-/// Runs the 126 Python cases of `previous_attempt_shell.py` against the
-/// shipped scripts and runtime helper: recovery, Start fresh, Replace, Take
-/// over and their refusals on real files, processes and sockets.
+/// Runs the Python ownership oracle (`previous_attempt_shell.py`) against the real setup shell: every
+/// recovery and refusal rule of a shared earlier attempt must hold, in a process list of its own.
 #[test]
 fn shared_ownership_shell_preserves_recovery_and_refusal_invariants() {
     let scratch = common::scratch();

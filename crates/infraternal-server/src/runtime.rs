@@ -4409,6 +4409,15 @@ mod temporal_admission_tests {
     }
 }
 
+/// How long a test waits to open a SQLite pool on disk before calling it stuck.
+///
+/// A hang guard, not a speed check. Opening a pool creates the database and switches it to WAL,
+/// which waits on fsync. On a CI host busy linking release builds, that wait passed 30 s and 60 s
+/// and failed two tests with `PoolTimedOut` (#798). Only a disk that is really stuck runs out
+/// this bound. Product pools keep their own acquire timeouts.
+#[cfg(test)]
+pub(crate) const TEST_POOL_OPEN_HANG: Duration = Duration::from_secs(300);
+
 /// Share the live runtime pool with verification so connection replacement keeps authority.
 #[cfg(all(test, feature = "remote", feature = "ssh"))]
 pub(crate) async fn test_open_database(
@@ -4430,7 +4439,7 @@ pub(crate) async fn test_open_database(
         .busy_timeout(Duration::from_secs(5));
     let pool = SqlitePoolOptions::new()
         .max_connections(8)
-        .acquire_timeout(Duration::from_secs(60))
+        .acquire_timeout(TEST_POOL_OPEN_HANG)
         .idle_timeout(None)
         .max_lifetime(None)
         .connect_with(options)

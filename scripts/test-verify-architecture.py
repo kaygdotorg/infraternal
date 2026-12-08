@@ -4,6 +4,7 @@
 from pathlib import Path
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -11,6 +12,27 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+# Every row of `scripts/verify iterate` (GATE_ROWS) and the rows only `fast` adds. A row moved,
+# renamed or dropped must change this list in the same commit, so a lost check is visible.
+GATE_ROWS = [
+    "artifact size gate", "release deployment checks", "Nix Cargo vendoring", "Nix release inputs", "fmt", "migration names", "migration tooling tests",
+    "migration fixture", "VT native fmt", "CLI plugin compile-out", "clippy", "release feature sets",
+    "macOS compile", "iOS compile", "iOS dependency guard", "Windows compile", "browser core",
+    "SSH runtime test helper", "real-binary fixture paths", "latency report (D375)",
+    "latency fixture (D375)", "nightly latency run", "head-to-head kit tests",
+    "Traefik component manifest", "release component publication", "release signer",
+    "staged Mac signing", "test", "VNC Apple account probe", "tracer unit suite",
+    "browser extension tests", "SSH inode reuse fixture", "shim process-per-user",
+    "shim feature sets", "cargo-deny", "server feature-gated tests compile", "gate architecture", "doc coverage ratchet",
+    "shape lints off (D351)", "doc comments on diff", "fixed test waits", "TypeScript gate",
+]
+FINAL_ONLY_ROWS = [
+    "privileged integration", "mesh carrier recovery", "probe release exclusion",
+    "nightly fuzz reporter", "strict umask fixtures", "nightly browser suite reporter",
+    "nightly up-approval run", "static builds", "hidden browser app work",
+]
 
 
 def verify_resolves_cargo():
@@ -117,6 +139,7 @@ def main():
     verify_resolves_cargo()
     cargo_target_dispatch()
     cargo_preserves_runner()
+    test_row_pool()
     for host in ("x86_64", "aarch64"):
         for mode in ("final", "iterate"):
             result = subprocess.run(
@@ -130,6 +153,12 @@ def main():
                 ],
                 cwd=ROOT, capture_output=True, text=True, check=True,
             )
+            # No row may be lost when rows move between lanes (#789): every row of the serial
+            # gate it replaced runs exactly once, plus the TypeScript gate and the hidden browser
+            # row, which used to run outside the table.
+            ran = sorted(line[4:] for line in result.stdout.splitlines() if line.startswith("RUN "))
+            expected = sorted(GATE_ROWS + (FINAL_ONLY_ROWS if mode == "final" else []))
+            assert ran == expected, (sorted(set(ran) ^ set(expected)), result.stdout)
             runs_static = "RUN static builds\n" in result.stdout
             assert runs_static == (mode == "final"), result.stdout
             assert "RUN test\n" in result.stdout, result.stdout
@@ -138,9 +167,56 @@ def main():
             assert "RUN Windows compile\n" in result.stdout, result.stdout
             print(f"{host} {mode}: native tests run; static dispatch PASS")
 
+    ci_lanes_cover_gate()
+
     # Exercise runtime selection without executing a foreign image. The real
     # key-memory dispatcher must call prlimit only for the host's shipping target.
     static_probes()
+
+
+def ci_lanes_cover_gate():
+    """CI's one-lane jobs together run exactly the rows of `scripts/verify fast` (#798).
+
+    CI runs `scripts/verify lane <name>` once per entry of the gate workflow's matrix. A
+    lane missing from the matrix, a matrix entry that is not a lane, or a row that no lane
+    (or two lanes) runs would quietly change what a green push means, so each one fails here.
+    """
+    lanes = subprocess.run(
+        ["bash", "-c", 'source "$1"; printf "%s\\n" "${RUST_LANES[@]}"', "verify-lanes",
+         str(ROOT / "scripts/verify.d/rust.sh")],
+        cwd=ROOT, capture_output=True, text=True, check=True,
+    ).stdout.split()
+    workflow = (ROOT / ".forgejo/workflows/gate.yml").read_text()
+    matrix = [line.split("lane:", 1)[1].strip() for line in workflow.splitlines()
+              if line.strip().startswith("lane: [")]
+    assert len(matrix) == 1, matrix
+    assert sorted(lanes) == sorted(name.strip() for name in matrix[0].strip("[]").split(",")), (lanes, matrix)
+    assert "scripts/verify lane \"$LANE\"" in workflow, "the gate workflow no longer runs one lane per job"
+    # Each lane names its runner, and the lanes that build or test shipped x86_64 binaries
+    # never leave x86_64: on another host the static build row skips its x86-only probes.
+    runners = dict(re.findall(r"-\s*\{lane:\s*([a-z]+),\s*runner:\s*([A-Za-z0-9_-]+)\}", workflow))
+    assert sorted(runners) == sorted(lanes), runners
+    for lane in ("tests", "host", "cross"):
+        assert runners[lane] == "x86_64", runners
+    ran = []
+    for lane in lanes:
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; uname() { echo x86_64; }; '
+             'rust_run_gate() { printf "RUN %s\\n" "$1"; }; rust_verify_lane "$2"',
+             "verify-lane", str(ROOT / "scripts/verify.d/rust.sh"), lane],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        )
+        rows = [line[4:] for line in result.stdout.splitlines() if line.startswith("RUN ")]
+        assert rows, (lane, result.stdout)
+        ran += rows
+    expected = sorted(GATE_ROWS + FINAL_ONLY_ROWS)
+    assert sorted(ran) == expected, (sorted(set(ran) ^ set(expected)), sorted(ran))
+    unknown = subprocess.run(
+        ["bash", "-c", 'source "$1"; rust_verify_lane nonsense', "verify-lane",
+         str(ROOT / "scripts/verify.d/rust.sh")], cwd=ROOT, capture_output=True, text=True,
+    )
+    assert unknown.returncode == 2, unknown.stdout + unknown.stderr
+    print(f"CI lanes {' '.join(lanes)}: every fast row exactly once, matrix matches PASS")
 
 
 def openssl_output_selection():
@@ -236,42 +312,176 @@ def static_probes():
     assert "UNEXPECTED_ARTIFACT_CHECK" not in result.stdout, result.stdout
     print("static build failure: rejected before artifact reporting PASS")
 
-    # The `test` row must not stop at the first failing test binary (#509): it has to pass
-    # --no-fail-fast, keep cargo's exit code, and list the failing tests at the end.
-    result = subprocess.run(
-        ["bash", "-c",
-         'source "$1"; timeout() { shift 2; "$@"; }; cargo() { printf "ARGS %s\\n" "$*"; '
-         '[[ " $* " != *" --no-run "* ]] || return 0; '
-         'printf "test a::b ... FAILED\\nerror: test failed, to rerun pass `-p x`\\n"; return 101; }; '
-         'rust_test_workspace',
-         "verify-test-row", str(ROOT / "scripts/verify.d/rust.sh")],
-        cwd=ROOT, capture_output=True, text=True,
-    )
-    assert "--no-fail-fast" in result.stdout, result.stdout
-    assert result.returncode == 101, result.stdout + result.stderr
-    summary = result.stdout.split("--- failing tests", 1)[-1]
-    assert "test a::b ... FAILED" in summary, result.stdout
-    print("test row: --no-fail-fast, exit code kept, failures summarised PASS")
 
-    # A test run that never ends must fail the row and name what was still running (#596).
-    # The build stays outside the bound; only the run is given to `timeout`.
-    result = subprocess.run(
-        ["bash", "-c",
-         'source "$1"; cargo() { printf "ARGS %s\\n" "$*"; }; '
-         'timeout() { printf "BOUND %s\\n" "$*"; '
-         'printf "test s::done has been running for over 60 seconds\\ntest s::done ... ok\\n'
-         'test s::stuck has been running for over 60 seconds\\n"; return 124; }; '
-         'VERIFY_TEST_TIMEOUT=7 rust_test_workspace',
-         "verify-test-timeout", str(ROOT / "scripts/verify.d/rust.sh")],
-        cwd=ROOT, capture_output=True, text=True,
+def test_row_pool():
+    """The `test` row runs every binary Cargo recorded, side by side, and keeps its failure reports (#509, #596, #789).
+
+    A shell stand-in for Cargo answers `-vV`, accepts the untimed `--no-run` build, and in the
+    recording pass calls the runner it was given once per fake binary under CARGO_TARGET_DIR,
+    the way Cargo starts test binaries. The fake binaries print libtest-style lines.
+    """
+    fake_cargo = (
+        '#!/bin/bash\nprintf "ARGS %s\\n" "$*"\ncase " $* " in\n'
+        '  *" -vV "*) echo "host: x86_64-unknown-linux-gnu" ;;\n  *" --no-run "*) ;;\n'
+        '  *) for b in "$CARGO_TARGET_DIR"/debug/*; do\n'
+        '       "$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER" "$b" || exit; done ;;\nesac\n'
     )
-    assert result.returncode == 124, result.stdout + result.stderr
-    build, run = result.stdout.split("BOUND ", 1)
-    assert "--no-run" in build, result.stdout
-    assert run.startswith("--kill-after=30 7 cargo test --workspace"), result.stdout
-    unfinished = result.stdout.split("Slow tests with no result:", 1)[1]
-    assert "s::stuck" in unfinished and "s::done" not in unfinished, result.stdout
-    print("test row: hang bound on the run only, stuck test named PASS")
+
+    def with_fake_cargo(root, env):
+        """Put the Cargo stand-in first on PATH: `timeout` starts programs, not shell functions."""
+        tools = root / "tools"
+        tools.mkdir()
+        (tools / "cargo").write_text(fake_cargo)
+        (tools / "cargo").chmod(0o700)
+        env["PATH"] = f"{tools}:{env['PATH']}"
+        env.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER", None)
+        return env
+
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        binaries = root / "target/debug"
+        binaries.mkdir(parents=True)
+        for name, body in (
+            ("a-pass", 'echo "test a::fine ... ok"; [ "$PWD" = "$EXPECTED_CWD" ] || echo "test a::cwd ... FAILED"'),
+            ("b-fail", 'echo "test b::broken ... FAILED"; exit 101'),
+            ("c-pass", '[ -z "${VERIFY_TEST_RECORD_DIR:-}${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER:-}" ] '
+                       '&& echo "test c::clean_env ... ok" || echo "test c::clean_env ... FAILED"'),
+        ):
+            (binaries / name).write_text(f"#!/bin/sh\n{body}\n")
+            (binaries / name).chmod(0o700)
+        env = with_fake_cargo(root, dict(os.environ, CARGO_TARGET_DIR=str(root / "target"),
+                                         EXPECTED_CWD=str(ROOT), VERIFY_TEST_JOBS="2"))
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; rust_test_workspace',
+             "verify-test-row", str(ROOT / "scripts/verify.d/rust.sh")],
+            cwd=ROOT, capture_output=True, text=True, env=env,
+        )
+        assert result.returncode == 101, result.stdout + result.stderr
+        assert result.stdout.count("--no-fail-fast") == 2, result.stdout
+        for line in ("test a::fine ... ok", "test c::clean_env ... ok"):
+            assert line in result.stdout, result.stdout
+        assert "a::cwd" not in result.stdout, result.stdout
+        summary = result.stdout.split("--- failing tests", 1)[-1]
+        assert "test b::broken ... FAILED" in summary and "b-fail exited with 101" in summary, result.stdout
+        assert "test pool: 3 binaries, 1 failed, 2 at a time" in result.stdout, result.stdout
+    print("test row: every recorded binary runs in the pool, failures kept and summarised PASS")
+
+    # The pool starts the binaries that took longest last time first, and records this run's
+    # times in the target for the next one (#798). One at a time, start order is output order.
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        binaries = root / "target/debug"
+        binaries.mkdir(parents=True)
+        for name in ("a-quick", "b-slow", "c-new"):
+            (binaries / name).write_text(f'#!/bin/sh\necho "test {name}::t ... ok"\n')
+            (binaries / name).chmod(0o700)
+        (root / "target/verify-test-times.json").write_text(json.dumps({"a-quick": 1.0, "b-slow": 90.0}))
+        env = with_fake_cargo(root, dict(os.environ, CARGO_TARGET_DIR=str(root / "target"), VERIFY_TEST_JOBS="1"))
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; rust_test_workspace',
+             "verify-test-order", str(ROOT / "scripts/verify.d/rust.sh")],
+            cwd=ROOT, capture_output=True, text=True, env=env,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        order = [line.split("::")[0].split()[-1] for line in result.stdout.splitlines() if line.startswith("test ") and "::" in line]
+        assert order == ["c-new", "b-slow", "a-quick"], result.stdout
+        saved = json.loads((root / "target/verify-test-times.json").read_text())
+        assert set(saved) == {"a-quick", "b-slow", "c-new"}, saved
+    print("test row: unknown and slowest binaries start first; times kept for the next run PASS")
+
+    # Each binary runs in a process group of its own, but never as a session leader: a session
+    # leader that opens a pty takes it as its controlling terminal and dies of its hangup (#798).
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        binaries = root / "target/debug"
+        binaries.mkdir(parents=True)
+        (binaries / "a-session").write_text(
+            "#!/bin/sh\nexec python3 -c 'import os; leader = os.getsid(0) == os.getpid(); "
+            "grouped = os.getpgid(0) == os.getpid(); "
+            "print(\"test a::own_group_no_session ... \" + (\"ok\" if grouped and not leader else \"FAILED\")); "
+            "raise SystemExit(0 if grouped and not leader else 101)'\n"
+        )
+        (binaries / "a-session").chmod(0o700)
+        env = with_fake_cargo(root, dict(os.environ, CARGO_TARGET_DIR=str(root / "target"), VERIFY_TEST_JOBS="1"))
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; rust_test_workspace',
+             "verify-test-session", str(ROOT / "scripts/verify.d/rust.sh")],
+            cwd=ROOT, capture_output=True, text=True, env=env,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "test a::own_group_no_session ... ok" in result.stdout, result.stdout
+    print("test row: each binary leads its own process group, never a session PASS")
+
+    # Several selections (the shim feature sets) build first, then run as one pool (#798).
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        binaries = root / "target/debug"
+        binaries.mkdir(parents=True)
+        for name, body in (("p-pass", 'echo "test p::ok ... ok"'), ("q-fail", 'echo "test q::bad ... FAILED"; exit 101')):
+            (binaries / name).write_text(f"#!/bin/sh\n{body}\n")
+            (binaries / name).chmod(0o700)
+        env = with_fake_cargo(root, dict(os.environ, CARGO_TARGET_DIR=str(root / "target"), VERIFY_TEST_JOBS="4"))
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; rust_test_pooled "--lib -p one" "--lib -p one --features x"',
+             "verify-test-sets", str(ROOT / "scripts/verify.d/rust.sh")],
+            cwd=ROOT, capture_output=True, text=True, env=env,
+        )
+        assert result.returncode == 101, result.stdout + result.stderr
+        calls = [line for line in result.stdout.splitlines() if line.startswith("ARGS test")]
+        assert calls == ["ARGS test --lib -p one --no-run", "ARGS test --lib -p one --features x --no-run",
+                         "ARGS test --lib -p one", "ARGS test --lib -p one --features x"], calls
+        assert "test pool: 4 binaries, 2 failed" in result.stdout, result.stdout
+    print("test row: several selections build first, then share one pool PASS")
+
+    # A binary that never ends must fail the row and be named (#596). The bound covers the
+    # recording pass and the pool, never the `--no-run` build.
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        binaries = root / "target/debug"
+        binaries.mkdir(parents=True)
+        (binaries / "stuck").write_text(
+            '#!/bin/sh\necho "test s::done has been running for over 60 seconds"\necho "test s::done ... ok"\n'
+            'echo "test s::stuck has been running for over 60 seconds"\nexec sleep 600\n'
+        )
+        (binaries / "stuck").chmod(0o700)
+        env = with_fake_cargo(root, dict(os.environ, CARGO_TARGET_DIR=str(root / "target"), VERIFY_TEST_TIMEOUT="3"))
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; rust_test_workspace',
+             "verify-test-timeout", str(ROOT / "scripts/verify.d/rust.sh")],
+            cwd=ROOT, capture_output=True, text=True, env=env, timeout=120,
+        )
+        assert result.returncode == 124, result.stdout + result.stderr
+        unfinished = result.stdout.split("Slow tests with no result:", 1)[1]
+        assert "s::stuck" in unfinished and "s::done" not in unfinished, result.stdout
+        assert "stopped by the test row's hang bound" in result.stdout, result.stdout
+    print("test row: hang bound stops the pool, stuck test named PASS")
+
+    # Recording keeps a caller's own runner and never leaks the recording into the binary's
+    # environment; a program outside the target (rustdoc's doc tests) runs at once.
+    pool = ROOT / "scripts/verify.d/test-pool.py"
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        records = root / "records"
+        records.mkdir()
+        target = root / "target"
+        target.mkdir()
+        variable = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
+        env = dict(os.environ, CARGO_TARGET_DIR=str(target), VERIFY_TEST_RECORD_DIR=str(records),
+                   VERIFY_TEST_RUNNER_VARIABLE=variable, VERIFY_TEST_PRIOR_RUNNER="/usr/bin/env", **{variable: str(pool)})
+        subprocess.run([str(pool), str(target / "t-1"), "--flag"], cwd=root, env=env, check=True)
+        [entry] = [json.loads(path.read_text()) for path in records.glob("*.json")]
+        assert entry["argv"] == ["/usr/bin/env", str(target / "t-1"), "--flag"], entry["argv"]
+        assert entry["env"][variable] == "/usr/bin/env", entry["env"].get(variable)
+        assert "VERIFY_TEST_RECORD_DIR" not in entry["env"] and "VERIFY_TEST_PRIOR_RUNNER" not in entry["env"]
+        assert entry["cwd"] == str(root), entry["cwd"]
+        doc_test = root / "rustdoctest"
+        doc_test.write_text("#!/bin/sh\necho doc-test-ran\n")
+        doc_test.chmod(0o700)
+        env.pop("VERIFY_TEST_PRIOR_RUNNER")
+        ran = subprocess.run([str(pool), str(doc_test)], cwd=root, env=env, capture_output=True, text=True, check=True)
+        assert ran.stdout == "doc-test-ran\n", ran.stdout
+        assert len(list(records.glob("*.json"))) == 1
+    print("test pool: recording keeps the caller's runner and runs doc tests at once PASS")
 
 
 if __name__ == "__main__":
