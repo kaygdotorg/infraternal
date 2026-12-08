@@ -92,7 +92,7 @@ export function renderPeople(pane: HTMLElement, core: CoreScreen, model: PeopleM
         <p class="pp-effect" aria-live="polite"></p>
         <div class="pp-facts"></div>
         <div class="pp-danger-line" hidden>
-          <button type="button" class="pp-danger"><span class="pp-danger-name"></span><span class="pp-danger-hint">Signs them out, closes their terminals and takes their machines off the mesh.</span></button>
+          <button type="button" class="pp-danger"><span class="pp-danger-name"></span><span class="pp-danger-hint">Signs them out, closes their terminals and takes their hosts off the mesh.</span></button>
         </div>
       </div></div></div>`;
     const line = li.querySelector<HTMLButtonElement>(".pp-line")!;

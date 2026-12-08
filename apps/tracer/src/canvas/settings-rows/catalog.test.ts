@@ -29,7 +29,7 @@ test("the numbers the owner gave are in the table", () => {
   const get = (id: string) => SETTING_DEFS[id]!.spec;
   const text = (id: string) => formatValue(get(id), defaultValue(get(id)));
   expect(text("connection-keys")).toBe("7 d");
-  expect(text("machine-identity")).toBe("7 d");
+  expect(text("host-identity")).toBe("7 d");
   expect(text("name-suffix")).toBe(".internal");
   expect(text("renewal-window")).toBe("90 d");
   expect(text("add-link")).toBe("15 min");
@@ -52,7 +52,7 @@ test("an administrator sees every row; others only the personal ones, and no row
 
 test("a window's docs link points at a page, and only the windows the owner named have one", () => {
   const linked = spots(SETTINGS_MAP).filter((s) => s.group.docs).map((s) => `${s.comp.id}.${s.group.id}`);
-  expect(linked).toEqual(["terminal.multiplexer", "you.passkeys", "you.admin-window", "you.recovery", "you.apps", "you.devices", "machines.new-machines", "mesh.keys"]);
+  expect(linked).toEqual(["terminal.multiplexer", "you.passkeys", "you.admin-window", "you.recovery", "you.apps", "you.devices", "hosts.new-hosts", "mesh.keys"]);
   for (const { group } of spots(SETTINGS_MAP)) if (group.docs) expect(["reference/keys", "terminal/multiplexer"]).toContain(group.docs.page);
 });
 
@@ -149,9 +149,9 @@ test("a window with nothing to show is hidden, and shows again once its source h
   expect(bare).toContain("appearance.themes");
   expect(bare).toContain("terminal.hosts");
   expect(bare).not.toContain("mesh.keys");
-  expect(bare).not.toContain("machines.updates");
-  expect(ids(showing({ updates: true }))).toContain("machines.updates");
-  expect(ids(showing({ updates: true }), false)).not.toContain("machines.updates");
+  expect(bare).not.toContain("hosts.updates");
+  expect(ids(showing({ updates: true }))).toContain("hosts.updates");
+  expect(ids(showing({ updates: true }), false)).not.toContain("hosts.updates");
   expect(bare).not.toContain("you.devices");
   expect(bare).not.toContain("people.everyone");
   expect(ids(showing({ people: true }))).toContain("people.everyone");

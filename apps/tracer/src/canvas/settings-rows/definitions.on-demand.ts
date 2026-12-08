@@ -36,7 +36,7 @@ export const SETTING_DEFS: Readonly<Record<string, SettingDef>> = Object.fromEnt
       { id: "app-windows", title: "Screen sharing", explain: "Show the screens and apps of connected Macs in this browser.", spec: { kind: "switch", default: true }, keywords: "desktop remote screen share mac app window stream" },
       { id: "join-mesh", title: "Join the mesh", explain: "A new host joins the mesh as soon as it is added.", spec: { kind: "switch", default: true }, keywords: "mesh automatically" },
 { id: "connection-keys", title: "Connection keys", explain: "How often every host swaps the keys that encrypt mesh traffic (WireGuard).", spec: days(7, 1, 30), keywords: "wireguard rotation rotate encryption" },
-      { id: "machine-identity", title: "Host identity", explain: "How often each host replaces the key that proves who it is.", spec: days(7, 1, 90), keywords: "identity rotation rotate key" },
+      { id: "host-identity", title: "Host identity", explain: "How often each host replaces the key that proves who it is.", spec: days(7, 1, 90), keywords: "identity rotation rotate key" },
       { id: "renewal-window", title: "Renewal grace period", explain: "A host whose certificate ran out can still renew itself for this long, then it must be added again.", spec: days(90, 1, 365), keywords: "certificate renew expiry self-renewal" },
 { id: "name-suffix", title: "Host names end in", explain: "Hosts answer to name.internal inside the mesh; change it only to avoid a clash.", keywords: "dns suffix domain internal",
         spec: { kind: "text", default: ".internal", pattern: /^\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/, rule: "Start with a dot, then lowercase letters, digits and hyphens." } },

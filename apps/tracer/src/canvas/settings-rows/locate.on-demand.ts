@@ -9,7 +9,7 @@ import { spots, winId } from "./model";
 /** Where each of the old Settings sections went (⌘K, the person's card and the core screen still ask for them by name). */
 export const LEGACY: Readonly<Record<string, string>> = {
   appearance: "appearance.themes", windows: "appearance.layout", hosts: "terminal.hosts", toolbar: "terminal.typing", shortcuts: "terminal.typing",
-  about: "about.version", account: "you.profile", devices: "you.devices", grants: "mesh.access", users: "you.profile", discovery: "machines.new-machines",
+  about: "about.version", account: "you.profile", devices: "you.devices", grants: "mesh.access", users: "you.profile", discovery: "hosts.new-hosts",
 };
 
 /** Resolves an action target (`mesh.keys`, `mesh.keys.connection-keys`, or an old section id) to a window and a setting. */

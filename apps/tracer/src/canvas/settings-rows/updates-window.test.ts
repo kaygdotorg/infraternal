@@ -12,7 +12,7 @@ import { createProductRows } from "./product-source";
 test("Settings › Hosts › Updates appears with the live update source and goes with it", () => {
   const owner = createProductRows(() => true);
   const member = createProductRows(() => false);
-  const shown = (rows: typeof owner): boolean => spotBySection(rows.map(), "machines-updates") !== undefined;
+  const shown = (rows: typeof owner): boolean => spotBySection(rows.map(), "hosts-updates") !== undefined;
   expect(shown(owner)).toBe(false);
   // The map only asks whether a source is there; the window's body is what calls it.
   setUpdatesSource({} as UpdatesSource);
