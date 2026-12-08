@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Admit only approved product tabs and stop all peer traffic on pause, revoke, or tab departure. */
-import { extension, hostGrant, origin, type Port } from "./browser";
+import { extension, type Port } from "./browser";
+import { ensureBridge, readDeployment, type Deployment } from "./deployment";
 import { EXTENSION_CHANNEL, MAX_REVOKED_PROFILES, isMuxBuffer, isProfileId, readRequest, record, requestLane, type Request } from "./channel";
 import { openExtensionPeer } from "./engine";
 import { ExtensionPeer } from "./peer";
@@ -29,6 +30,9 @@ interface Enrollment {
 
 /** Keep the enrollment generation through its serialized storage commit. */
 let enrollment: Enrollment | undefined;
+
+/** How long one enrollment may take from the page's ticket to the server's answer. */
+const REDEEM_MS = 10_000;
 
 /** Bound admitted work across all product tabs. The isolated script validates before opening a port. */
 const limits = { terminal: 32, control: 8, stop: 8 };
@@ -63,24 +67,21 @@ function rememberScopedStops(pending: Enrollment, ids: readonly string[]): void 
   }
 }
 
-/** Invoke only from the toolbar gesture so the browser can grant the optional host access. */
-async function openProduct(request: boolean): Promise<void> {
-  if (!origin || !hostGrant) return;
-  const allowed = request
-    ? await extension.permissions.request(hostGrant)
-    : await extension.permissions.contains(hostGrant);
-  if (!allowed) return;
-  const scripts = await extension.scripting.getRegisteredContentScripts({ ids: [EXTENSION_CHANNEL] });
-  if (!scripts.length) {
-    try {
-      await extension.scripting.registerContentScripts([{
-        id: EXTENSION_CHANNEL, matches: hostGrant.origins, js: ["content.js"], runAt: "document_start",
-      }]);
-    } catch (error) {
-      if (!(await extension.scripting.getRegisteredContentScripts({ ids: [EXTENSION_CHANNEL] })).length) throw error;
-    }
+/**
+ * The toolbar button and its shortcut. With a server chosen and allowed, open it. Otherwise open the setup page, which
+ * asks for the address (suggesting the tab the person was on) and asks the browser for access on a real button press:
+ * a permission prompt needs a user gesture, and a page button is the one gesture every Chromium-based browser and
+ * Firefox pass through reliably.
+ */
+async function openProduct(from?: string): Promise<void> {
+  const deployment = await ensureBridge();
+  if (deployment) {
+    await extension.tabs.create({ url: new URL("/?browser-extension", deployment.origin).href });
+    return;
   }
-  await extension.tabs.create({ url: new URL("/?browser-extension", origin).href });
+  const chosen = await readDeployment();
+  const suggestion = chosen?.origin ?? from;
+  await extension.tabs.create({ url: extension.runtime.getURL("setup.html") + (suggestion ? `#${encodeURIComponent(suggestion)}` : "") });
 }
 
 /** Close peers synchronously before saving a new profile state. */
@@ -157,11 +158,11 @@ async function readApproval(response: Response, signal: AbortSignal): Promise<st
 }
 
 /** Obtain a receipt without writing local authority before the initiating tab sees it. */
-async function prepareEnrollment(ticket: string, signal: AbortSignal): Promise<Profile & { id: string }> {
-  if (!origin || !hostGrant) throw new Error("Deployment access unavailable");
+async function prepareEnrollment(deployment: Deployment, ticket: string, signal: AbortSignal): Promise<Profile & { id: string }> {
+  const { origin } = deployment;
   await profileChange;
   const profile = await readProfile();
-  if (!profile || profile.id || !(await extension.permissions.contains(hostGrant))) throw new Error("Invalid approval");
+  if (!profile || profile.id || !(await extension.permissions.contains(deployment.grant))) throw new Error("Invalid approval");
   const body = JSON.stringify({ public_key: profile.publicKey });
   const proof = await sign(profile, origin, "redeem", ticket, body);
   signal.throwIfAborted();
@@ -175,16 +176,49 @@ async function prepareEnrollment(ticket: string, signal: AbortSignal): Promise<P
   return { ...profile, id, paused: false };
 }
 
-/** Bind a port to one terminal or one profile operation and refuse untrusted binary input. */
+/**
+ * Check a new page port against the chosen server, then hand it to `admit`.
+ *
+ * The browser checks come first and are synchronous. The chosen server is read from memory after the first port, but
+ * that read is still a promise, and the page's first message can arrive before it settles. So the port's listeners
+ * are attached at once and whatever arrives early is replayed to `admit` in order. A port from any other origin, or
+ * before setup, is disconnected without being read.
+ */
 function accept(port: Port): void {
-  if (!origin || !hostGrant || opening >= 16 || port.name !== EXTENSION_CHANNEL || port.sender?.frameId !== 0 ||
-    !port.sender.tab || port.sender.tab.incognito || !port.sender.url ||
-    new URL(port.sender.url).origin !== origin) {
+  if (opening >= 16 || port.name !== EXTENSION_CHANNEL || port.sender?.frameId !== 0 ||
+    !port.sender.tab || port.sender.tab.incognito || !port.sender.url) {
     port.disconnect();
     return;
   }
-  const approvedOrigin = origin;
-  const approvedGrant = hostGrant;
+  const sender = new URL(port.sender.url).origin;
+  /** At most a request and its confirm can arrive before admission; more is a misbehaving page. */
+  const early: unknown[] = [];
+  let onMessage: ((message: unknown) => void) | undefined;
+  let onDisconnect: (() => void) | undefined;
+  let gone = false;
+  port.onMessage.addListener((message) => {
+    if (onMessage) onMessage(message);
+    else if (early.length < 4) early.push(message);
+    else port.disconnect();
+  });
+  port.onDisconnect.addListener(() => { gone = true; onDisconnect?.(); });
+  void readDeployment().then((deployment) => {
+    if (gone) return;
+    if (!deployment || sender !== deployment.origin) { port.disconnect(); return; }
+    admit({
+      name: port.name,
+      postMessage: (message) => port.postMessage(message),
+      disconnect: () => port.disconnect(),
+      onMessage: { addListener(listener) { onMessage = listener; for (const message of early.splice(0)) listener(message); } },
+      onDisconnect: { addListener(listener) { onDisconnect = listener; } },
+    }, deployment);
+  }, () => port.disconnect());
+}
+
+/** Bind an admitted port to one terminal or one profile operation and refuse untrusted binary input. */
+function admit(port: Port, deployment: Deployment): void {
+  const approvedOrigin = deployment.origin;
+  const approvedGrant = deployment.grant;
 
   let current: ExtensionPeer | undefined;
   let confirm: ((id: string) => void) | undefined;
@@ -261,14 +295,16 @@ function accept(port: Port): void {
       const operation: Enrollment = { controller: new AbortController(), committing: false };
       enrollment = operation;
       const signal = operation.controller.signal;
-      const deadline = setTimeout(stop, 2000);
+      // Signing (ML-DSA in WebAssembly) plus one server round trip. 1.3 s was measured on a loaded build host, so a
+      // 2 s bound failed real links there; 10 s still ends well inside the ticket's 60 s life on the server.
+      const deadline = setTimeout(stop, REDEEM_MS);
       cancel = () => {
         clearTimeout(deadline);
         operation.controller.abort();
         if (!operation.committing && enrollment === operation) enrollment = undefined;
       };
       signal.addEventListener("abort", stop, { once: true });
-      void prepareEnrollment(request.ticket, signal).then((profile) => {
+      void prepareEnrollment(deployment, request.ticket, signal).then((profile) => {
         signal.throwIfAborted();
         const receipt = { id: profile.id, publicKey: profile.publicKey };
         operation.receipt = receipt;
@@ -335,13 +371,33 @@ function accept(port: Port): void {
 }
 
 extension.runtime.onConnect.addListener(accept);
-extension.action.onClicked.addListener(() => { void openProduct(true).catch(() => {}); });
+/** A toolbar click may come from any tab: an HTTPS address there is only a suggestion for the setup page. */
+const suggestFrom = (url?: string): string | undefined => {
+  try { return url && new URL(url).protocol === "https:" ? new URL(url).origin : undefined; } catch { return undefined; }
+};
+extension.action.onClicked.addListener((tab) => { void openProduct(suggestFrom(tab?.url)).catch(() => {}); });
 extension.commands.onCommand.addListener((command) => {
-  if (command === "open-product") void openProduct(false).catch(() => {});
+  if (command === "open-product") void openProduct().catch(() => {});
 });
-extension.permissions.onRemoved.addListener(({ origins }) => {
-  if (hostGrant && origins?.includes(hostGrant.origins[0]!)) {
+// Access granted from the browser's site-access menu instead of the setup page still installs the bridge.
+extension.permissions.onAdded.addListener(() => { void ensureBridge().catch(() => {}); });
+// After an install, an update or a reload of the unpacked folder, put the bridge back into tabs already open.
+extension.runtime.onInstalled.addListener(() => { void ensureBridge().catch(() => {}); });
+extension.runtime.onStartup.addListener(() => { void ensureBridge().catch(() => {}); });
+extension.permissions.onRemoved.addListener(() => {
+  // Any removal may be the chosen server's: stop first, then let ensureBridge find out what is still allowed.
+  void readDeployment().then(async (deployment) => {
+    if (deployment && await extension.permissions.contains(deployment.grant)) return;
     enrollment?.controller.abort();
     stopTerminals();
-  }
+  });
+});
+// The setup page chose another server (or forgot this one): a link key made for one server is never offered to
+// another, so it goes, and the bridge follows the new choice.
+extension.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !("deployment" in changes)) return;
+  enrollment?.controller.abort();
+  stopTerminals();
+  void changeProfile(() => saveProfile()).catch(() => {});
+  void ensureBridge().catch(() => {});
 });

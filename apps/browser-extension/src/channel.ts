@@ -99,3 +99,18 @@ export function hostPattern(origin: string, exactPort = false): string {
   const url = new URL(origin);
   return `https://${url.hostname}${exactPort ? ":" + (url.port || "443") : ""}/*`;
 }
+
+/**
+ * Reads an address the way a person types it: "ssh.example.org", "https://ssh.example.org/", or a full page address
+ * such as a Settings link. Returns the exact HTTPS origin, or undefined for anything that is not an HTTPS server.
+ */
+export function parseServerAddress(input: string): string | undefined {
+  const text = input.trim();
+  if (!text) return undefined;
+  try {
+    const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+    return url.protocol === "https:" && !url.username && !url.password ? deploymentOrigin(url.origin + "/") : undefined;
+  } catch {
+    return undefined;
+  }
+}

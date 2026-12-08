@@ -23,14 +23,22 @@ let fetchStarted: ReturnType<typeof Promise.withResolvers<AbortSignal | null | u
 /** Separate the storage commit from its acknowledgment to the caller. */
 let finalWrite: { committed: ReturnType<typeof Promise.withResolvers<void>>; acknowledge: ReturnType<typeof Promise.withResolvers<void>> } | undefined;
 
+mock.module("./deployment", () => ({
+  readDeployment: async () => ({ origin, grant: { origins: [origin + "/*"] } }),
+  ensureBridge: async () => undefined,
+}));
 mock.module("./browser", () => ({
-  origin,
-  hostGrant: { origins: [origin + "/*"] },
+  exactPortGrants: false,
   extension: {
-    runtime: { onConnect: { addListener(fn: typeof accept) { accept = fn; } } },
+    runtime: {
+      onConnect: { addListener(fn: typeof accept) { accept = fn; } },
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+    },
     action: { onClicked: { addListener() {} } },
     commands: { onCommand: { addListener() {} } },
-    permissions: { contains: async () => true, onRemoved: { addListener() {} } },
+    permissions: { contains: async () => true, onAdded: { addListener() {} }, onRemoved: { addListener() {} } },
+    storage: { onChanged: { addListener() {} } },
   },
 }));
 mock.module("./profile", () => ({
@@ -199,7 +207,7 @@ test("a pending approval times out and leaves the saved identity paused", async 
   fetchReply.resolve(reply());
   await drain();
   expect(stored).toEqual(key);
-}, 3500);
+}, 12_000);
 
 test("Pause stops pending enrollment without queuing behind its fetch", async () => {
   const tab = port();

@@ -7,17 +7,26 @@ admission until the shared engine and terminal caller connect to the extension.
 ## Build
 
 Run `bun test` from this directory. For an unsigned developer preview, run
-`bun run build.ts https://your-deployment.example`. It builds
-`dist/chromium` and `dist/firefox`. In Chromium, load the first directory
-unpacked. In Firefox, load the second directory's manifest through
-`about:debugging`.
+`bun run build.ts`. It builds `dist/chromium` and `dist/firefox`. In
+Chromium, load the first directory unpacked. In Firefox, load the second
+directory's manifest through `about:debugging`.
 
-A preview selects one HTTPS deployment for the toolbar. The toolbar asks
-for optional host permission on a user gesture. Chromium asks for the
-selected HTTPS host and port. Firefox asks for HTTPS across ports on that
-host. Both browsers check the exact origin including port in the worker
-and the top-frame content script. Both refuse private windows. Chromium
-148 or later supplies structured clone for the binary port.
+One package works with any server (#580, owner 2026-12-08). It installs
+with no host access. The first toolbar press opens the setup page
+(`src/setup.ts`), which fills in the address of the tab the person was on
+and asks the browser for access to exactly that HTTPS origin on the press
+of its button. The choice is saved in extension storage
+(`src/deployment.ts`), and every origin check compares against it: the
+worker's sender check, the content script's page check and the signed
+enrollment transcript. Chromium asks for the host and port, Firefox for
+the host across ports. Both refuse private windows. Chromium 148 or later
+supplies structured clone for the binary port.
+
+Once access is granted, by setup or by the browser's own site-access menu,
+the extension registers the page bridge and also runs it once in the
+server's tabs that are already open, so an open infraternal page finds the
+extension without a reload. The bridge posts one `present` message, and
+the Settings row looks again when it hears it.
 
 ## Website releases and updates (D426, D427)
 
@@ -65,9 +74,9 @@ Check the next update from AMO before retiring the old feed.
 [Firefox channel transition](https://extensionworkshop.com/documentation/publish/distribute-manifest-versions/)
 
 Run `bun run build.ts --release dist 0.1.1` to create reproducible, unsigned ZIP inputs.
-This build embeds no test or live deployment address. It installs with no
-host permission and leaves the toolbar flow off until setup can record the
-selected deployment. Both release channels remain off.
+Like every build, it embeds no deployment address and installs with no
+host permission; setup records the chosen server. Both release channels
+remain off.
 
 Firefox uses `browser-peer@infraternal.com` and the stable HTTPS feed at
 `https://infraternal.com/releases/browser-extension/firefox/updates.json`.
@@ -87,13 +96,12 @@ in its release disclosure. This build transmits none of that terminal data.
 
 ## First use and link destination (D429)
 
-The first extension action is the toolbar button. Approve one deployment,
-close all infraternal tabs, and click the toolbar while on another site.
-The button opens that deployment. The product restores the account's
-workspace and lets the person resume an existing shell. The same action
-is available through the optional browser shortcut. The extension already
-opens the chosen deployment. Resuming through the encrypted extension
-route needs the product terminal caller and profile admission described below.
+The first extension action is the toolbar button. Before a server is
+chosen it opens the setup page; after, it opens that server. The product
+restores the account's workspace and lets the person resume an existing
+shell. The same action is available through the optional browser
+shortcut. Resuming through the encrypted extension route needs the
+product terminal caller and profile admission described below.
 
 When a machine supports Browser through Screen sharing, offer an
 explicit **Open in Browser** action for a link. On its first use for a site, ask which
