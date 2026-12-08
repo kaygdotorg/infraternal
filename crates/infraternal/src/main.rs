@@ -1040,9 +1040,20 @@ fn status_result(
     let mut components: Vec<_> = node
         .components
         .iter()
-        .filter(|c| c.state != "Not available yet")
+        .filter(|c| status_row_shown(c))
         .map(|c| {
-            let mut component = json!({"name": c.name, "state": c.state, "state_detail": c.detail});
+            // JSON keeps the stable state word; only the people's table puts the version there.
+            let detail = match status_row_text(c) {
+                (version, channel) if c.name == "release" && c.state == "Ready" => {
+                    if channel.is_empty() {
+                        format!("version {version}")
+                    } else {
+                        format!("version {version}, {channel}")
+                    }
+                }
+                (_, detail) => detail,
+            };
+            let mut component = json!({"name": c.name, "state": c.state, "state_detail": detail});
             if c.publish_assigned {
                 component["publish_assigned"] = json!(true);
             }
@@ -1058,8 +1069,11 @@ fn status_result(
     let mut rows: Vec<Vec<String>> = node
         .components
         .iter()
-        .filter(|c| c.state != "Not available yet")
-        .map(|c| vec![c.name.clone(), c.state.clone(), c.detail.clone()])
+        .filter(|c| status_row_shown(c))
+        .map(|c| {
+            let (state, detail) = status_row_text(c);
+            vec![c.name.clone(), state, detail]
+        })
         .collect();
     #[cfg(all(feature = "remote", feature = "plugin-server"))]
     if let Some(status) = ca_status {
@@ -1113,6 +1127,30 @@ fn status_result(
     }
     let down = node.confirmed_down_count();
     (result, down)
+}
+
+/// Whether `status` lists this component row (#794).
+///
+/// Left out: components with no runtime yet; `host`, the machine facts the infraternal agent
+/// serves, whose row only repeated the `agent` row word for word; and `ssh` on a machine
+/// without a server, where "Server only" told a host nothing it could act on.
+fn status_row_shown(component: &infraternal_status::Component) -> bool {
+    !matches!(
+        (component.name.as_str(), component.state.as_str()),
+        (_, "Not available yet") | ("host", _) | ("ssh", "Server only")
+    )
+}
+
+/// The state and detail `status` shows for a row. The release row answers with the version
+/// and its channel instead of a bare "Ready" (#794).
+fn status_row_text(component: &infraternal_status::Component) -> (String, String) {
+    if component.name == "release" && component.state == "Ready" {
+        let version = infraternal_plugin_api::VERSION;
+        let channel = infraternal_plugin_api::release_version::channel(version)
+            .map_or_else(String::new, |channel| format!("{channel} channel"));
+        return (version.to_owned(), channel);
+    }
+    (component.state.clone(), component.detail.clone())
 }
 
 /// The CA line `infraternal status` prints: lock state, root generation and expiry warning, or why it is unknown.
@@ -1192,6 +1230,50 @@ fn ca_status_display(status: &infraternal_server::ca_status::CaStatus) -> (Strin
             root.generation
         ),
     )
+}
+
+/// Pins which component rows `infraternal status` shows and how (#794).
+#[cfg(test)]
+mod status_row_tests {
+    use super::{status_row_shown, status_row_text};
+    use infraternal_status::Component;
+
+    /// One component row for the fixtures below.
+    fn row(name: &str, state: &str, detail: &str) -> Component {
+        Component {
+            name: name.to_owned(),
+            state: state.to_owned(),
+            detail: detail.to_owned(),
+            publish_assigned: false,
+        }
+    }
+
+    /// The host facts row repeated the agent row, and "Server only" told a host nothing.
+    #[test]
+    fn duplicate_and_empty_rows_are_left_out() {
+        let detail = "user service, joined to https://infra.example.org";
+        assert!(status_row_shown(&row("agent", "Running", detail)));
+        assert!(!status_row_shown(&row("host", "Running", detail)));
+        assert!(!status_row_shown(&row("ssh", "Server only", "")));
+        assert!(status_row_shown(&row(
+            "ssh",
+            "Ready",
+            "adds hosts over SSH"
+        )));
+        assert!(!status_row_shown(&row("relay", "Not available yet", "")));
+    }
+
+    /// The release row shows the version where the state word was.
+    #[test]
+    fn the_release_row_shows_the_version() {
+        let (state, _) = status_row_text(&row("release", "Ready", "version x"));
+        assert_eq!(state, infraternal_plugin_api::VERSION);
+        let (state, detail) = status_row_text(&row("mesh", "Stopped", "interface is down"));
+        assert_eq!(
+            (state.as_str(), detail.as_str()),
+            ("Stopped", "interface is down")
+        );
+    }
 }
 
 /// How `infraternal status` renders CA lock and expiry.
