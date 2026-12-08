@@ -665,28 +665,45 @@ pub(crate) mod revocation;
 #[path = "remote_review_tests.rs"]
 mod independent_review;
 
+/// An ephemeral pair whose first UDP bind collides moves to a new port and
+/// releases the TCP reservation it gave up.
+///
+/// The fixture makes the collision by holding UDP on the first reserved port.
+/// Another socket on the host may already hold it (#798); that is the same
+/// collision, so the fixture keeps going without its own socket. For the
+/// same reason a later candidate may collide too, so the pair may need more
+/// than two attempts.
 #[tokio::test]
 async fn ephemeral_listener_pair_retries_real_udp_collision_without_leaking_tcp() {
     let (server, _, root, _) = identities();
     let config = remote_quic::server_config(&server, &[root]).unwrap();
     let mut collision = None;
+    let mut failed = None;
     let mut attempts = 0;
     let (endpoint, tcp, _bindings) =
         reserve_transports("127.0.0.1:0".parse().unwrap(), &config, |address| {
             attempts += 1;
             if attempts == 1 {
-                collision = Some(std::net::UdpSocket::bind(address)?);
+                failed = Some(address);
+                match std::net::UdpSocket::bind(address) {
+                    Ok(socket) => collision = Some(socket),
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+                    Err(error) => return Err(error),
+                }
             }
             Ok(())
         })
         .await
         .unwrap();
-    assert_eq!(attempts, 2);
+    assert!(
+        attempts >= 2,
+        "the first candidate's UDP collision was not retried"
+    );
     assert_eq!(endpoint.local_addr().unwrap(), tcp.local_addr().unwrap());
-    let failed = collision.as_ref().unwrap().local_addr().unwrap();
+    let failed = failed.unwrap();
     assert_ne!(failed, endpoint.local_addr().unwrap());
     let released = std::net::TcpListener::bind(failed).unwrap();
-    drop(released);
+    drop((released, collision));
 }
 
 #[tokio::test]
