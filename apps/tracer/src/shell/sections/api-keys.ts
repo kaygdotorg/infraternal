@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-/** Same-account key inventory and name-bound revocation in the signed-in shell. */
+/** Same-account key inventory, and revocation reviewed by the server before it is committed, in the signed-in shell. */
 import { createImpactReview, type ImpactReview } from "../../../../../packages/ui/src/impact-review";
 import { ICONS, ICON_KEY } from "../../../../../packages/ui/src/icons";
 import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source";
@@ -29,8 +29,32 @@ interface KeyPage {
   next_cursor: number | null;
 }
 
-/** The write route always carries the exact key ID and the label shown for confirmation. */
-type KeyRequest = [action: "api-list", page: { after?: number }] | [action: "api-revoke", confirmation: { id: string; confirm_name: string }];
+/**
+ * The two key routes and their bodies, exactly as the server takes them (it refuses unknown fields). A revoke is two
+ * calls: a dry run that names the key and returns a one-use review token, then the commit that spends that token on
+ * the same key ID (contracts/keywrap.md, `api-revoke`).
+ */
+type KeyRequest =
+  | [action: "api-list", page: { after?: number }]
+  | [action: "api-revoke", body: { id: string; dry_run: true } | { id: string; dry_run: false; review_token: string }];
+
+/**
+ * The server's answer to a revoke dry run, reduced to what the confirm step shows and the commit needs. The name is the
+ * server's, not the list's, so the question names exactly the key the token was issued for.
+ *
+ * Invariant: `token` lives only in this object, in memory. It is never logged, stored or put in an address, and
+ * {@link commitRevoke} clears it before it sends, so a review is spent once whatever the outcome.
+ */
+interface RevokeReview {
+  id: string;
+  name: string;
+  /** What revoking takes away, in the server's words. */
+  effect: string;
+  token: string;
+}
+
+/** Said when the server refuses a review token: it expired (120 s), was spent, or belongs to another key or session. */
+const STALE_REVIEW = "This review has expired or no longer matches the key. Review it again before revoking it.";
 
 /** Stable resource target. The revoke confirmation has its own URL. */
 function keyTarget(kind: "api-keys" | "api-key" | "api-key-revoke", ref = ""): WindowTarget {
@@ -59,7 +83,7 @@ async function keyRequest<T>(signal: AbortSignal, ...[action, input]: KeyRequest
   try {
     response = await fetch(`/auth/${action}`, {
       method: "POST", credentials: "same-origin", cache: "no-store", signal,
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify(input ?? {}),
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
     });
   } catch {
     throw new Error("Couldn’t reach the server. Check your connection and try again.");
@@ -68,8 +92,40 @@ async function keyRequest<T>(signal: AbortSignal, ...[action, input]: KeyRequest
   if (response.status === 401 || response.status === 403) throw new Error("Sign in again to manage your API keys.");
   if (action === "api-list") throw new Error("Couldn’t load API keys.");
   if (response.status === 404) throw new Error("This key is unavailable.");
-  if (response.status === 400 && action === "api-revoke") throw new Error("The key details changed. Review it again before revoking it.");
+  // A commit refused as invalid means its review token did not hold; a dry run refused so means the key ID is malformed.
+  if (response.status === 400) throw new Error(input.dry_run ? "This key is unavailable." : STALE_REVIEW);
+  if (response.status === 428) throw new Error(TAP_REQUIRED);
+  if (response.status === 429) throw new Error("Too many key reviews are open. Wait a minute and try again.");
   throw new Error("The server couldn’t complete this key request. Try again.");
+}
+
+/** Said for a key that adds machines: revoking it needs a passkey check, which this page does not ask for (D371). */
+const TAP_REQUIRED = "This key adds machines, so revoking it needs a passkey check this page can’t ask for.";
+
+/**
+ * Asks the server to review revoking `id` and returns what it will revoke. Nothing changes on the server. Any reply
+ * that does not name this same key as live and revocable, with a well-formed token, throws, so the confirm step is
+ * never shown for a key the server did not review.
+ */
+async function reviewRevoke(signal: AbortSignal, id: string): Promise<RevokeReview> {
+  const reply = await keyRequest<Record<string, unknown> | null>(signal, "api-revoke", { id, dry_run: true });
+  if (!reply || reply.id !== id || typeof reply.name !== "string" || typeof reply.review_token !== "string"
+    || !/^[A-Za-z0-9_-]{43}$/.test(reply.review_token)) throw new Error("The server couldn’t review this key. Try again.");
+  if (reply.tap_required === true) throw new Error(TAP_REQUIRED);
+  if (reply.revocable !== true) throw new Error("This key is no longer active.");
+  const effect = typeof reply.effect === "string" && reply.effect ? reply.effect : REVOKE_EFFECT;
+  return { id, name: reply.name, effect, token: reply.review_token };
+}
+
+/**
+ * Revokes the reviewed key by spending its review token. The token is taken out of `review` before the request goes, so
+ * neither a retry nor a later read can reuse it; a refused token says {@link STALE_REVIEW}.
+ */
+async function commitRevoke(signal: AbortSignal, review: RevokeReview): Promise<void> {
+  const token = review.token;
+  review.token = "";
+  if (!token) throw new Error(STALE_REVIEW);
+  await keyRequest(signal, "api-revoke", { id: review.id, dry_run: false, review_token: token });
 }
 
 /** The most pages one read follows. Ended keys share the cursor, so an account with many of them needs more than one. */
@@ -176,9 +232,32 @@ export function mountKeyGroup(context: ViewContext, root: HTMLElement): { dispos
     void readKeys(signal).then((next) => { if (!signal.aborted) { keys = next; paint(); } },
       (error: Error) => { if (!signal.aborted) say(error.message, load); });
   };
-  /** Revokes the reviewed key by its ID and shown name. */
-  const revoke = (key: ApiKey): void => {
-    void keyRequest(signal, "api-revoke", { id: key.id, confirm_name: key.device }).then(load,
+  /** The one review this group holds open, if any. Dropping it clears its token, so an unused review is not kept. */
+  let pending: RevokeReview | undefined;
+  const drop = (): void => {
+    if (pending) pending.token = "";
+    pending = undefined;
+  };
+  /**
+   * Asks the server to review revoking `key`, then hands the review to `ask` so the question can name what the server
+   * will revoke. `from` stays disabled while the dry run is in flight; a refusal replaces the rows with its reason.
+   */
+  const review = (key: ApiKey, from: HTMLButtonElement, ask: (next: RevokeReview) => void): void => {
+    drop();
+    from.disabled = true;
+    void reviewRevoke(signal, key.id).then((next) => {
+      from.disabled = false;
+      if (signal.aborted) { next.token = ""; return; }
+      pending = next;
+      ask(next);
+    }, (error: Error) => { if (!signal.aborted) say(error.message, load); });
+  };
+  /** Revokes the key the open review names, spending its token, then reads the list again. */
+  const revoke = (): void => {
+    const reviewed = pending;
+    pending = undefined;
+    if (!reviewed) return;
+    void commitRevoke(signal, reviewed).then(load,
       (error: Error) => { if (!signal.aborted) say(error.message, load); });
   };
   /** The facts under an open row, and the same question in full words. */
@@ -196,11 +275,18 @@ export function mountKeyGroup(context: ViewContext, root: HTMLElement): { dispos
     for (const button of [start, cancel, confirm]) button.type = "button";
     question.hidden = true;
     pair.append(cancel, confirm);
-    question.append(el("p", "sh-key-revoke-text", `Revoke ${key.device}? ${REVOKE_EFFECT}`), pair);
-    const close = (): void => { question.hidden = true; start.hidden = false; start.focus({ preventScroll: true }); };
-    start.addEventListener("click", () => { start.hidden = true; question.hidden = false; cancel.focus({ preventScroll: true }); });
+    const text = el("p", "sh-key-revoke-text");
+    question.append(text, pair);
+    const close = (): void => { drop(); question.hidden = true; start.hidden = false; start.focus({ preventScroll: true }); };
+    // The question is written from the server's review, so it names the key the token was issued for.
+    start.addEventListener("click", () => review(key, start, (reviewed) => {
+      text.textContent = `Revoke ${reviewed.name}? ${reviewed.effect}`;
+      start.hidden = true;
+      question.hidden = false;
+      cancel.focus({ preventScroll: true });
+    }));
     cancel.addEventListener("click", close);
-    confirm.addEventListener("click", () => { confirm.disabled = true; revoke(key); });
+    confirm.addEventListener("click", () => { confirm.disabled = true; revoke(); });
     question.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
@@ -244,11 +330,15 @@ export function mountKeyGroup(context: ViewContext, root: HTMLElement): { dispos
     quick.setAttribute("aria-label", `Revoke ${key.device}`);
     quick.addEventListener("click", () => {
       ask?.close(false);
-      const done = (): void => { ask = undefined; };
-      ask = mountRowAsk(line, leaf, {
-        label: `Revoke ${key.device}?`, question: `Revoke ${key.device}?`, shortQuestion: "Revoke?", effect: REVOKE_EFFECT,
-        alignTo: name, confirmLabel: "Revoke", cancelLabel: "Cancel", keyboard: triggeredByKeyboard(),
-        onConfirm: () => { done(); revoke(key); }, onCancel: done,
+      const keyboard = triggeredByKeyboard();
+      // The row asks only once the server has reviewed the key, in the server's name for it.
+      review(key, quick, (reviewed) => {
+        const done = (): void => { ask = undefined; };
+        ask = mountRowAsk(line, leaf, {
+          label: `Revoke ${reviewed.name}?`, question: `Revoke ${reviewed.name}?`, shortQuestion: "Revoke?", effect: reviewed.effect,
+          alignTo: name, confirmLabel: "Revoke", cancelLabel: "Cancel", keyboard,
+          onConfirm: () => { done(); revoke(); }, onCancel: () => { done(); drop(); },
+        });
       });
     });
     line.append(leaf, quick);
@@ -260,6 +350,7 @@ export function mountKeyGroup(context: ViewContext, root: HTMLElement): { dispos
   function paint(): void {
     ask?.close(false);
     ask = undefined;
+    drop();
     facts?.dispose();
     facts = undefined;
     if (!keys.length) { say("No API keys"); return; }
@@ -267,7 +358,7 @@ export function mountKeyGroup(context: ViewContext, root: HTMLElement): { dispos
   }
   say("Loading API keys…");
   load();
-  return { dispose() { ask?.close(false); facts?.dispose(); } };
+  return { dispose() { ask?.close(false); drop(); facts?.dispose(); } };
 }
 
 /** A phone shows a key on its own page, because a row has no room for its facts. */
@@ -305,30 +396,34 @@ function mountKey(context: ViewContext): MountedView {
   return { dispose: facts.dispose };
 }
 
-/** Preview the effect and use the reviewed label to confirm only this key. */
+/**
+ * The review page of one key. Opening it runs the server's dry run, which changes nothing, and the page shows what the
+ * server says it will revoke: its name and ID. Revoke key spends that review's token on the same key; Keep key, leaving
+ * the page or a failure drops it.
+ */
 function mountRevoke(context: ViewContext): MountedView {
   const { body, signal, target } = context;
   const heading = sectionHeading(context, "Revoke key");
   const status = loading(body, "Checking this key…");
   let review: ImpactReview | undefined;
-  // Older servers treat every api-revoke request as a write. Review uses only the active inventory.
-  void readKeys(signal).then((keys) => {
-    if (signal.aborted) return;
-    const key = keys.find(({ id }) => id === target.ref);
-    if (!key) {
-      status.textContent = "This key is no longer active.";
-      return;
-    }
+  let reviewed: RevokeReview | undefined;
+  void reviewRevoke(signal, target.ref).then((next) => {
+    if (signal.aborted) { next.token = ""; return; }
+    reviewed = next;
+    const key = next;
     status.textContent = "";
-    heading(`Revoke ${key.device}?`);
+    heading(`Revoke ${key.name}?`);
     review = createImpactReview({
-      sections: [{ title: "What changes", points: [{ text: REVOKE_EFFECT }] }],
+      sections: [
+        { title: "What changes", points: [{ text: key.effect }] },
+        { title: "Key ID", points: [{ text: key.id }] },
+      ],
       actions: [
         { label: "Keep key", tone: "secondary", run: () => context.open(keyTarget("api-key", target.ref)) },
         { label: "Revoke key", tone: "danger", run() {
           review?.dispose();
           status.textContent = "Revoking this key…";
-          void keyRequest(signal, "api-revoke", { id: key.id, confirm_name: key.device }).then(() => {
+          void commitRevoke(signal, key).then(() => {
             if (!signal.aborted) context.replaceTarget(keyTarget("api-keys"));
           }, (error: Error) => {
             if (signal.aborted) return;
@@ -343,5 +438,5 @@ function mountRevoke(context: ViewContext): MountedView {
     });
     body.append(review.root);
   }, (error: Error) => { if (!signal.aborted) status.textContent = error.message; });
-  return { dispose: () => review?.dispose() };
+  return { dispose: () => { if (reviewed) reviewed.token = ""; review?.dispose(); } };
 }
