@@ -810,6 +810,301 @@ async fn removing_a_device_closes_its_link_at_once() {
     assert!(open_link(&endpoint, address, &floor).await.is_err());
 }
 
+/// POST a device's signed retirement request as the iPhone's Forget does (#726)
+/// and return the status.
+async fn ask_to_retire(
+    server: &DeviceServer,
+    request: &infraternal_link::join::RetirementRequest,
+) -> StatusCode {
+    let [_, _, high, low] = SOURCES
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .to_be_bytes();
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert!(
+        request
+            .url
+            .ends_with(infraternal_link::local_retirement::PATH),
+        "{}",
+        request.url
+    );
+    request_from(
+        &server.app,
+        infraternal_link::local_retirement::PATH,
+        body,
+        None,
+        "",
+        std::net::IpAddr::from([127, high, low, 2]),
+    )
+    .await
+    .status()
+}
+
+/// #726: two devices with the same name both survive a join; Forget on one, signed
+/// by that device's own key, retires only its record and closes only its link. A
+/// key cannot retire another device, and asking again after success still succeeds.
+#[tokio::test]
+async fn forgetting_a_device_retires_only_its_own_record() {
+    use infraternal_link::join::retirement_request;
+    let server = device_server().await;
+    let (first, _) = server.joined_device().await;
+    let (second, _) = server.joined_device().await;
+    assert_ne!(first.host_id, second.host_id);
+    let named: Vec<String> = sqlx::query_scalar(
+        "SELECT hostname FROM remote_hosts WHERE mode='device' AND revoked_at IS NULL ORDER BY hostname",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(named.len(), 2, "both devices are listed: {named:?}");
+    let floor = ServerLeafFloor::default();
+    let first_endpoint = device_endpoint(&first);
+    let second_endpoint = device_endpoint(&second);
+    let first_link = open_link(&first_endpoint, first.quic_address().await.unwrap(), &floor)
+        .await
+        .unwrap();
+    let mut second_link = open_link(
+        &second_endpoint,
+        second.quic_address().await.unwrap(),
+        &floor,
+    )
+    .await
+    .unwrap();
+
+    // The record cannot be signed for with another device's key.
+    assert!(
+        retirement_request(
+            &first.to_stored().unwrap(),
+            Arc::clone(&second.identity.signer),
+            unix_now()
+        )
+        .is_err()
+    );
+    // The second device's key, naming the first device, is refused.
+    let mut foreign: Value = serde_json::from_slice(&second.to_stored().unwrap()).unwrap();
+    foreign["host_id"] = first.host_id.to_string().into();
+    let forged = retirement_request(
+        &serde_json::to_vec(&foreign).unwrap(),
+        Arc::clone(&second.identity.signer),
+        unix_now(),
+    )
+    .unwrap();
+    assert_eq!(ask_to_retire(&server, &forged).await, StatusCode::FORBIDDEN);
+    // A stale signature (older than the two-minute window) is refused too.
+    let stale = retirement_request(
+        &first.to_stored().unwrap(),
+        Arc::clone(&first.identity.signer),
+        unix_now() - 600,
+    )
+    .unwrap();
+    assert_eq!(ask_to_retire(&server, &stale).await, StatusCode::FORBIDDEN);
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM remote_hosts WHERE mode='device' AND revoked_at IS NULL",
+    )
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(live, 2, "a refused request retired something");
+
+    // The first device forgets itself.
+    let own = retirement_request(
+        &first.to_stored().unwrap(),
+        Arc::clone(&first.identity.signer),
+        unix_now(),
+    )
+    .unwrap();
+    assert_eq!(ask_to_retire(&server, &own).await, StatusCode::NO_CONTENT);
+    assert_eq!(close_code(&first_link).await, Some(REVOKED.into()));
+    let revoked = |host: Uuid| {
+        let pool = server.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT revoked_at IS NOT NULL FROM remote_hosts WHERE id=?",
+            )
+            .bind(host.as_bytes().as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert!(revoked(first.host_id).await);
+    assert!(
+        !revoked(second.host_id).await,
+        "the other device was retired"
+    );
+    second_link.ping().await.unwrap();
+    assert!(
+        open_link(&first_endpoint, first.quic_address().await.unwrap(), &floor)
+            .await
+            .is_err()
+    );
+    let audit: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mesh_audit WHERE action='remote.device.forget'")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit, 1);
+
+    // A Forget whose reply was lost asks again and still finishes.
+    let again = retirement_request(
+        &first.to_stored().unwrap(),
+        Arc::clone(&first.identity.signer),
+        unix_now(),
+    )
+    .unwrap();
+    assert_eq!(ask_to_retire(&server, &again).await, StatusCode::NO_CONTENT);
+    assert!(!revoked(second.host_id).await);
+    server.https_task.abort();
+}
+
+/// Whether `host`'s `remote_hosts` row is revoked.
+async fn host_revoked(server: &DeviceServer, host: Uuid) -> bool {
+    sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM remote_hosts WHERE id=?")
+        .bind(host.as_bytes().as_slice())
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// The SHA-256 fingerprint the ledger keys a joined device's certificate by.
+fn leaf_fingerprint(joined: &Joined) -> Vec<u8> {
+    aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        joined.identity.chain[0].as_ref(),
+    )
+    .as_ref()
+    .to_vec()
+}
+
+/// #726 review: a phone left alone longer than its seven-day certificate lives
+/// must still be able to forget itself, because the request can only take access
+/// away. An expired certificate retires its device (204).
+#[tokio::test]
+async fn an_expired_certificate_still_retires_its_device() {
+    use infraternal_link::join::retirement_request;
+    let server = device_server().await;
+    let (joined, _) = server.joined_device().await;
+    let now = unix_now();
+    // The ledger's window is what the server reads: move it a week into the past.
+    sqlx::query("UPDATE remote_certificates SET not_before=?, not_after=? WHERE fingerprint=?")
+        .bind(now - 2 * 604_800)
+        .bind(now - 604_800)
+        .bind(leaf_fingerprint(&joined))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let request = retirement_request(
+        &joined.to_stored().unwrap(),
+        Arc::clone(&joined.identity.signer),
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        ask_to_retire(&server, &request).await,
+        StatusCode::NO_CONTENT
+    );
+    assert!(host_revoked(&server, joined.host_id).await);
+    server.https_task.abort();
+}
+
+/// #726 review: a device cannot retire itself with a certificate the server would
+/// not admit for other reasons, nor with the host-only "unfinished" form (#713).
+/// Each is refused (403) and retires nothing; the device still retires itself
+/// once the certificate is usable again.
+#[tokio::test]
+async fn a_device_cannot_retire_itself_with_an_unusable_certificate() {
+    use infraternal_link::join::retirement_request;
+    use infraternal_link::local_retirement::{Request, transcript};
+    let server = device_server().await;
+    let (joined, _) = server.joined_device().await;
+    let fingerprint = leaf_fingerprint(&joined);
+    let stored = joined.to_stored().unwrap();
+    let signer = || Arc::clone(&joined.identity.signer);
+    let (not_before, not_after): (i64, i64) =
+        sqlx::query_as("SELECT not_before, not_after FROM remote_certificates WHERE fingerprint=?")
+            .bind(fingerprint.as_slice())
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+
+    // Not yet valid: the window starts an hour from now.
+    let now = unix_now();
+    sqlx::query("UPDATE remote_certificates SET not_before=?, not_after=? WHERE fingerprint=?")
+        .bind(now + 3_600)
+        .bind(now + 3_600 + 604_800)
+        .bind(fingerprint.as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let early = retirement_request(&stored, signer(), now).unwrap();
+    assert_eq!(ask_to_retire(&server, &early).await, StatusCode::FORBIDDEN);
+    assert!(
+        !host_revoked(&server, joined.host_id).await,
+        "a not-yet-valid certificate retired it"
+    );
+    sqlx::query("UPDATE remote_certificates SET not_before=?, not_after=? WHERE fingerprint=?")
+        .bind(not_before)
+        .bind(not_after)
+        .bind(fingerprint.as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    // Revoked on its own (an old certificate after a rotation) while the device stays.
+    sqlx::query("UPDATE remote_certificates SET revoked_at=? WHERE fingerprint=?")
+        .bind(unix_now())
+        .bind(fingerprint.as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let revoked = retirement_request(&stored, signer(), unix_now()).unwrap();
+    assert_eq!(
+        ask_to_retire(&server, &revoked).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        !host_revoked(&server, joined.host_id).await,
+        "a revoked certificate retired it"
+    );
+    sqlx::query("UPDATE remote_certificates SET revoked_at=NULL WHERE fingerprint=?")
+        .bind(fingerprint.as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    // The host-only unfinished form, correctly signed under its own label.
+    let valid = retirement_request(&stored, signer(), unix_now()).unwrap();
+    let mut unfinished: Request = serde_json::from_slice(&valid.body).unwrap();
+    unfinished.unfinished = true;
+    unfinished.signature = joined
+        .identity
+        .signer
+        .sign(&transcript(&unfinished))
+        .unwrap();
+    let unfinished = infraternal_link::join::RetirementRequest {
+        url: valid.url.clone(),
+        body: serde_json::to_vec(&unfinished).unwrap(),
+    };
+    assert_eq!(
+        ask_to_retire(&server, &unfinished).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        !host_revoked(&server, joined.host_id).await,
+        "an unfinished request retired a device"
+    );
+    let audit: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mesh_audit WHERE action='remote.device.forget'")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit, 0, "a refused request was audited as a forget");
+
+    // The same device, with its certificate usable again, retires itself.
+    assert_eq!(ask_to_retire(&server, &valid).await, StatusCode::NO_CONTENT);
+    assert!(host_revoked(&server, joined.host_id).await);
+    server.https_task.abort();
+}
+
 /// A certificate revoked on its own (an old one after a rotation) closes its
 /// link within the recheck period.
 #[tokio::test]

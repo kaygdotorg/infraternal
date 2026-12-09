@@ -215,10 +215,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
-        if message.command == "forget" {
+        if message.command == ForgetMessage.everywhere || message.command == ForgetMessage.hereOnly {
+            let everywhere = message.command == ForgetMessage.everywhere
             Task { [weak self] in
-                let erased = await self?.eraseEverything() ?? false
-                completionHandler(try? JSONEncoder().encode(["erased": erased]))
+                let reply = await self?.forget(everywhere: everywhere)
+                    ?? ForgetMessage.Reply(erased: false, server: .unreachable)
+                completionHandler(try? JSONEncoder().encode(reply))
             }
             return
         }
@@ -416,11 +418,55 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return previous
     }
 
-    /// End any session, wait until its node has released its files, then erase the
-    /// saved join and the node's directory. Reports whether both are gone.
-    private func eraseEverything() async -> Bool {
+    /// Forget this phone's join (#726). With `everywhere`, first ask the server to
+    /// retire this device with a request signed by its own key, and erase only once
+    /// the server has; without it, erase here only, as the person chose.
+    private func forget(everywhere: Bool) async -> ForgetMessage.Reply {
         sessionLock.withLock { endSession() }?.close()
         await teardowns.finished()
+        let server = everywhere ? await retireOnServer() : .skipped
+        guard server.allowsErase else {
+            logger.notice("J726_FORGET_KEPT server=\(server.rawValue, privacy: .public)")
+            return ForgetMessage.Reply(erased: false, server: server)
+        }
+        let erased = eraseEverything()
+        logger.notice("J726_FORGET server=\(server.rawValue, privacy: .public) erased=\(erased, privacy: .public)")
+        return ForgetMessage.Reply(erased: erased, server: server)
+    }
+
+    /// Ask the server to retire the saved join with its own key. The request carries
+    /// no token or secret: a signature the server checks against this device's
+    /// certificate. No redirect is followed, so it reaches only the enrolled origin.
+    private func retireOnServer() async -> ServerRetirement {
+        let profile = sessionLock.withLock { self.profile }
+        // `peek`, not `load`: `load` erases a record it cannot use, which would
+        // turn an unreadable join into "nothing saved" and let the phone erase
+        // itself while the server still lists it.
+        let found = vault.peek(profile: profile)
+        if let outcome = found.outcomeWithoutRequest { return outcome }
+        guard case .matched(let saved) = found else { return .unreadable }
+        let request: JoinHttpRequest
+        do {
+            request = try deviceRetirementRequest(
+                signer: DeviceIdentity(handle: saved.keyHandle),
+                record: saved.enrolment
+            )
+        } catch {
+            return .unreadable
+        }
+        guard let url = URL(string: request.url) else { return .unreadable }
+        var urlRequest = URLRequest(url: url, timeoutInterval: 15)
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue(request.contentType, forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = request.body
+        urlRequest.httpShouldHandleCookies = false
+        let status = try? await (httpSession.data(for: urlRequest).1 as? HTTPURLResponse)?.statusCode
+        return ServerRetirement.of(status: status)
+    }
+
+    /// Erase the saved join and the node's directory, once every session has ended
+    /// and released its files. Reports whether both are gone.
+    private func eraseEverything() -> Bool {
         do {
             try eraseSavedJoin()
             return true
