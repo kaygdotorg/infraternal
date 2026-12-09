@@ -15,6 +15,13 @@ export const TOTP_PERIOD_MS = 30_000;
 /** Milliseconds left in the current period of a code. */
 export const totpRemaining = (now: number): number => TOTP_PERIOD_MS - (now % TOTP_PERIOD_MS);
 
+/**
+ * A setup key in the form the standard writes it: upper case, with no spaces or dashes (the groups a setup page prints)
+ * and no `=` padding at the end (an authenticator address leaves it out). Characters outside Base32 are kept, so a reader
+ * still refuses them.
+ */
+export const setupKeyText = (text: string): string => text.toUpperCase().replace(/[\s-]/gu, "").replace(/=+$/u, "");
+
 /** The Base32 alphabet of RFC 4648. */
 const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 

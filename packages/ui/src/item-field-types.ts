@@ -10,6 +10,7 @@
  *
  * A one-time code is made from its setup key by `totp.ts` (RFC 6238); this module only says how a code reads once made.
  */
+import { setupKeyText } from "./totp";
 
 /** The nine field types. */
 export type FieldType = "text" | "hidden" | "url" | "email" | "phone" | "otp" | "date" | "note" | "file";
@@ -70,10 +71,11 @@ export const copyText = (field: ItemField, code = ""): string => (field.type ===
 
 /**
  * What "Show as QR" encodes. A one-time code's setup key goes out as the address an authenticator app reads, so another
- * device can start making the same codes; every other field encodes its text as it is.
+ * device can start making the same codes; the key is written the standard way first (`setupKeyText`), because many apps
+ * refuse spaces, dashes or padding in it. Every other field encodes its text as it is.
  */
 export function qrText(field: ItemField, account: string): string {
-  return field.type === "otp" ? `otpauth://totp/${encodeURIComponent(account)}?secret=${encodeURIComponent(field.value)}&period=30&digits=6` : field.value;
+  return field.type === "otp" ? `otpauth://totp/${encodeURIComponent(account)}?secret=${encodeURIComponent(setupKeyText(field.value))}&period=30&digits=6` : field.value;
 }
 
 /** What kind of character one cell of "Show large" holds; the colours follow this. */
