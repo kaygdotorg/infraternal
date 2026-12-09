@@ -510,12 +510,24 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     editors.get(field.id)?.name.focus({ preventScroll: false });
   };
 
+  /** The open "Add field" menu or sheet; like the row menu it floats over the stage, outside this list. */
+  let adder: { close(how: "pointer" | "keyboard"): void } | undefined;
+  /**
+   * Counts "Add field" requests. The menu's code arrives a promise turn after it is asked for: a close in that gap moves
+   * the count on, so the late answer draws nothing over an item that has gone.
+   */
+  let adderTurn = 0;
+  /** Closes the "Add field" menu or sheet, including one whose code is still on its way. */
+  const closeAdder = (): void => { adderTurn += 1; adder?.close("keyboard"); adder = undefined; };
+
   function addField(anchor: HTMLElement, source: "pointer" | "keyboard"): void {
+    closeAdder();
+    const turn = adderTurn;
+    const current = (): boolean => turn === adderTurn && root.isConnected;
     // A phone gets the sheet from the bottom edge (nine rows are too long for a floating menu above a tab bar); a desktop gets the menu.
     if (matchMedia("(max-width: 40rem)").matches) {
       const content = el("div", "ui-field-types");
       content.setAttribute("role", "menu");
-      let sheet: { close(how: "pointer" | "keyboard"): void } | undefined;
       for (const entry of addable()) {
         const button = el("button", "ui-window-menu-item has-detail");
         button.type = "button";
@@ -524,17 +536,24 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
         const text = button.querySelector("span")!;
         text.textContent = entry.label;
         text.append(el("small", "ui-window-menu-detail", entry.hint));
-        button.addEventListener("click", () => { sheet?.close("keyboard"); append(entry.type); });
+        button.addEventListener("click", () => { closeAdder(); append(entry.type); });
         content.append(button);
       }
       void import("./bottom-sheet").then(({ openBottomSheet }) => {
-        sheet = openBottomSheet({ stage, label: "Add field", content, opener: anchor, focus: content.querySelector("button") ?? undefined, source, onClosed: () => undefined });
+        if (!current()) return;
+        const sheet = openBottomSheet({ stage, label: "Add field", content, opener: anchor, focus: content.querySelector("button") ?? undefined, source, onClosed: () => { if (adder === sheet) adder = undefined; } });
+        adder = sheet;
       });
       return;
     }
     const items: WindowMenuItem[] = addable().map((entry) => ({ id: entry.type, label: entry.label, detail: entry.hint, icon: entry.icon, run: () => append(entry.type) }));
     void import("./window-menu.on-demand").then(({ openWindowMenu }) => {
-      openWindowMenu(stage, anchor, items, source, () => anchor.focus({ preventScroll: true }), { label: "Add field", align: "start", side: "below" });
+      if (!current()) return;
+      const popover = openWindowMenu(stage, anchor, items, source, () => {
+        if (adder === popover) adder = undefined;
+        if (anchor.isConnected) anchor.focus({ preventScroll: true });
+      }, { label: "Add field", align: "start", side: "below" });
+      adder = popover;
     });
   }
 
@@ -548,7 +567,7 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       // Another item (or none, when the vaults lock): nothing revealed, no half-made edit, and no view or field menu of the
       // last item left on the screen. The menu floats over the stage, outside this list, and its actions hold the old field.
       item = meta.item;
-      if (meta.key !== itemKey) { itemKey = meta.key; revealed.clear(); editing = false; delete root.dataset.editing; view?.close(true); menu?.close(); }
+      if (meta.key !== itemKey) { itemKey = meta.key; revealed.clear(); editing = false; delete root.dataset.editing; view?.close(true); menu?.close(); closeAdder(); }
       else if (editing) return;
       fields = next.map((field) => ({ ...field }));
       drawRead();
@@ -568,6 +587,7 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       copyGesture();
       menu?.dispose();
       menu = undefined;
+      closeAdder();
       root.remove();
     },
   };

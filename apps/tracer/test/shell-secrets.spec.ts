@@ -278,6 +278,49 @@ test("an item menu asked for in the same moment the vaults lock never opens (#83
   await expect(page.getByRole("menuitem")).toHaveCount(0);
 });
 
+test("the Add field menu closes when the vaults stop being ready (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.locator(".ui-field-add").click();
+  await expect(page.getByRole("menuitem").first()).toBeVisible();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("error"));
+  await expect(page.locator(".ui-fields .ui-field")).toHaveCount(0);
+  // The menu floats over the stage, outside the item: its rows would add a field to an item that is gone.
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
+test("an Add field menu asked for in the same moment the vaults lock never opens (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  // Open and close the menu once, so its code is loaded and the race below is only its promise turn.
+  await page.locator(".ui-field-add").click();
+  await expect(page.getByRole("menuitem").first()).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+  await page.locator(".ui-field-add").evaluate(async (add) => {
+    (add as HTMLElement).click();
+    window.__tracerSecretsPreviewDouble!.setStatus("error");
+    for (let frame = 0; frame < 3; frame += 1) await new Promise((done) => requestAnimationFrame(done));
+  });
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
+test("on a phone, the Add field sheet closes when the vaults stop being ready (#830)", async ({ browser }) => {
+  const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 393, height: 852 } });
+  const page = await context.newPage();
+  await open(page, "#/secrets/vault/personal/bank");
+  await fieldRow(page, "Username").getByRole("button", { name: "Actions for Username" }).tap();
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).tap();
+  await page.locator(".ui-field-add").tap();
+  await expect(page.locator(".ui-field-types").getByRole("menuitem").first()).toBeVisible();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("error"));
+  await expect(page.locator(".ui-fields .ui-field")).toHaveCount(0);
+  await expect(page.locator(".ui-field-types")).toHaveCount(0);
+  await context.close();
+});
+
 /** Deletes a field from its row menu and answers the row's question. */
 async function deleteField(page: Page, name: string): Promise<void> {
   await fieldAction(page, name, "Delete field…");
