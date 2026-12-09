@@ -142,7 +142,14 @@ say() { printf '%s\n' "$*" | tee -a "$log"; }
 wants() { local p; for p in "${parts[@]}"; do [ "$p" = "$1" ] && return 0; done; return 1; }
 kept() { local k; for k in "${keeps[@]+"${keeps[@]}"}"; do [ "$k" = "$1" ] && return 0; done; return 1; }
 protected_branch() { [[ $1 =~ ^(dev|main|HEAD)$ || $1 == train/* || $1 == infraternal/upstream-* ]]; }
-ssh_host() { local h="$1"; shift; timeout 600 netbird ssh "$h" "$@"; }
+# ssh_host HOST CMD: run CMD on HOST. HOUSEKEEPING_SSH replaces `netbird ssh` (word-split, e.g.
+# a fake for scripts/test-housekeeping-sweep); production runs leave it unset.
+ssh_host() {
+  local h="$1"; shift
+  local -a via
+  read -r -a via <<< "${HOUSEKEEPING_SSH:-netbird ssh}"
+  timeout 600 "${via[@]}" "$h" "$@"
+}
 
 # held_paths: every cwd, root, executable and open file of this user's processes, one per line.
 # Reading another user's /proc entries fails quietly, so only our own processes count; that is
