@@ -12,6 +12,7 @@ import {
   fetchNodePin,
   MeshPeerSocket,
   openMeshPeerSocket,
+  relaySocketUrl,
   OUTBOX_FLUSH_BYTES,
   parseRelayFrames,
   PROOF_DOMAIN_LABEL,
@@ -455,5 +456,16 @@ describe("relay proof commitment (#580, D434)", () => {
 
   test("refuses a secret that is not 32 bytes", async () => {
     await expect(proofCommitment(new Uint8Array(31))).rejects.toThrow("32 bytes");
+  });
+});
+
+describe("relay address (#784 U7a)", () => {
+  test("the relay is always on the server that issued the lease", () => {
+    expect(relaySocketUrl("/v1/mesh/browser-relay", "https://ssh.example.org")).toBe("wss://ssh.example.org/v1/mesh/browser-relay");
+    expect(relaySocketUrl("/v1/mesh/browser-relay", "http://localhost:8080")).toBe("ws://localhost:8080/v1/mesh/browser-relay");
+    // A lease reply cannot move the socket to another host, port or scheme.
+    for (const path of ["https://elsewhere.example/v1/mesh/browser-relay", "//elsewhere.example/relay", "https://ssh.example.org:8443/relay", "ftp://ssh.example.org/relay"]) {
+      expect(() => relaySocketUrl(path, "https://ssh.example.org")).toThrow();
+    }
   });
 });
