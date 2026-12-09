@@ -6,15 +6,18 @@ Modes (the response body arrives on stdin, at most 1 MiB):
 * ``signed``: the Worker's JSON reply; objects may not repeat a field at any depth.
 * ``uploaded``: the answer to an S3 PutObject. Success is the HTTP status that
   curl already checked; the body is only bounded and discarded.
-* ``s3-empty-prefix BUCKET PREFIX``: one ListObjectsV2 page (XML) that must
-  prove the prefix holds no object. Exit 0 and print nothing when the listing
-  is complete and empty. Exit 0 and print a continuation token when the page is
-  empty but truncated (the caller asks for the next page, a bounded number of
-  times). Anything else, an object included, exits 1.
+* ``s3-list BUCKET PREFIX``: one ListObjectsV2 page (XML) of the release
+  prefix. Each object becomes a line ``object ETAG SIZE NAME`` (NAME is the key
+  without PREFIX; ETAG is the lowercase MD5 hex of a single-part upload, or
+  ``-`` when the ETag is not one). The last line is ``next TOKEN`` when the page
+  is truncated, else ``end``. Names outside the plain release alphabet are
+  percent-encoded, so they can be printed but never match a bundle name.
+  Anything ambiguous exits 1 and prints nothing.
 """
 import json
 import re
 import sys
+import urllib.parse
 import xml.etree.ElementTree as ET
 
 LIMIT = 1_048_576
@@ -47,49 +50,79 @@ def local_name(tag):
     return tag.rsplit("}", 1)[-1]
 
 
-def empty_prefix(body, bucket, prefix):
-    """Strictly decode one ListObjectsV2 page; return a continuation token or None.
+# Elements of one ListObjectsV2 ``Contents`` entry. Only ``Owner`` has children.
+CONTENT_FIELDS = ("Key", "LastModified", "ETag", "Size", "StorageClass", "Owner",
+                  "ChecksumAlgorithm", "ChecksumType")
+# Bundle names use only these bytes; anything else is shown percent-encoded.
+NAME_BYTES = "-._/+"
+
+
+def leaf_fields(element, allowed, nested=()):
+    """Return the text of each child once; refuse unknown, repeated or nested fields."""
+    fields = {}
+    for child in element:
+        name = local_name(child.tag)
+        if name not in allowed or name in fields or (len(child) and name not in nested):
+            raise ValueError()
+        fields[name] = child.text or ""
+    return fields
+
+
+def listed_object(entry, prefix):
+    """Decode one ``Contents`` entry into (etag, size, name) for the line format."""
+    fields = leaf_fields(entry, CONTENT_FIELDS, nested=("Owner",))
+    key, size = fields.get("Key", ""), fields.get("Size", "")
+    if not key.startswith(prefix) or len(key) == len(prefix) or not re.fullmatch(r"[0-9]{1,15}", size):
+        raise ValueError()
+    # A single-part upload's ETag is the MD5 of its bytes. A multipart ETag ends
+    # in "-<parts>" and says nothing usable about the content, so it becomes "-".
+    match = re.fullmatch(r'"?([0-9a-fA-F]{32})"?', fields.get("ETag", ""))
+    etag = match.group(1).lower() if match else "-"
+    return etag, int(size), urllib.parse.quote(key[len(prefix):], safe=NAME_BYTES)
+
+
+def list_page(body, bucket, prefix):
+    """Strictly decode one ListObjectsV2 page; return (objects, continuation token or None).
 
     The parser refuses DTDs and entities (no expansion tricks), a wrong root, a
-    repeated singleton field, an unknown top-level element, any object entry and
-    any inconsistency between KeyCount, IsTruncated and the token.
+    repeated singleton field, an unknown element, a folder entry (no delimiter is
+    sent, so one is never expected), a key outside the prefix and any
+    inconsistency between KeyCount, the entries, IsTruncated and the token.
     """
     if b"<!" in body:
         raise ValueError()
     root = ET.fromstring(body)
     if local_name(root.tag) != "ListBucketResult":
         raise ValueError()
-    fields = {}
-    for child in root:
-        name = local_name(child.tag)
-        if name in ("Contents", "CommonPrefixes", "Versions"):
-            raise ValueError()  # an object (or a folder of objects) exists
-        if name not in ("Name", "Prefix", "KeyCount", "MaxKeys", "IsTruncated",
-                        "NextContinuationToken", "ContinuationToken", "Delimiter",
-                        "EncodingType", "StartAfter") or name in fields or len(child):
-            raise ValueError()
-        fields[name] = child.text or ""
-    if fields.get("Name") != bucket or fields.get("Prefix") != prefix:
+    entries = [child for child in root if local_name(child.tag) == "Contents"]
+    rest = ET.Element("rest")
+    rest.extend(child for child in root if local_name(child.tag) != "Contents")
+    fields = leaf_fields(rest, ("Name", "Prefix", "KeyCount", "MaxKeys", "IsTruncated",
+                                "NextContinuationToken", "ContinuationToken",
+                                "EncodingType", "StartAfter"))
+    if fields.get("Name") != bucket or fields.get("Prefix") != prefix or "EncodingType" in fields:
         raise ValueError()
-    if fields.get("KeyCount") != "0" or fields.get("IsTruncated") not in ("true", "false"):
+    if fields.get("KeyCount") != str(len(entries)) or fields.get("IsTruncated") not in ("true", "false"):
         raise ValueError()
+    objects = [listed_object(entry, prefix) for entry in entries]
     if fields["IsTruncated"] == "false":
         if "NextContinuationToken" in fields:
             raise ValueError()
-        return None
+        return objects, None
     token = fields.get("NextContinuationToken", "")
     if not re.fullmatch(r"[A-Za-z0-9_.~+/=-]{1,2048}", token):
         raise ValueError()
-    return token
+    return objects, token
 
 
 try:
     mode = sys.argv[1]
     body = read_body()
-    if mode == "s3-empty-prefix":
-        token = empty_prefix(body, sys.argv[2], sys.argv[3])
-        if token is not None:
-            print(token)
+    if mode == "s3-list":
+        objects, token = list_page(body, sys.argv[2], sys.argv[3])
+        lines = [f"object {etag} {size} {name}" for etag, size, name in objects]
+        lines.append("end" if token is None else f"next {token}")
+        print("\n".join(lines))
     elif mode == "uploaded":
         pass
     elif mode == "signed":
@@ -102,5 +135,5 @@ except DuplicateField:
     print("duplicate JSON fields in the release response", file=sys.stderr)
     sys.exit(1)
 except (ValueError, KeyError, AttributeError, IndexError, RecursionError, ET.ParseError):
-    print("release exists or the release response cannot be verified", file=sys.stderr)
+    print("the release response cannot be verified", file=sys.stderr)
     sys.exit(1)

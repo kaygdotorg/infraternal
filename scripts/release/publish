@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Uploads an immutable bundle through the bucket-scoped R2 S3 API (SigV4), requests Worker signing, then verifies public bytes [184,224] (#211).
+# A run cut short by a provider error can be repeated: objects already stored are
+# kept when they provably equal the bundle, and anything else refuses (#820).
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/common"
 [[ $# == 1 ]] || { printf 'usage: scripts/release/publish VERSION\n' >&2; exit 2; }
@@ -33,25 +35,73 @@ flock -n 9 || { printf 'a publisher for this version is already running\n' >&2; 
 staging=""
 trap '[[ -z "$staging" ]] || rm -rf -- "$staging"' EXIT
 staging="$(mktemp -d "$release_scratch/publish.XXXXXX")"
-# List the authoritative object prefix (ListObjectsV2), including unrelated or
-# partial objects. The page must be empty; a truncated-but-empty page is followed
-# for at most 5 pages. A provider error or ambiguous page never becomes
-# permission to overwrite.
-token=""
-for page in 1 2 3 4 5 6; do
-    [[ "$page" != 6 ]] || { printf 'release exists or the release response cannot be verified\n' >&2; exit 1; }
-    query=(--data-urlencode 'list-type=2' --data-urlencode "prefix=releases/$1/" --data-urlencode 'max-keys=10')
-    [[ -z "$token" ]] || query+=(--data-urlencode "continuation-token=$token")
-    token="$(s3_request --get "${query[@]}" "$s3" | python3 "$release_root/scripts/release/response.py" s3-empty-prefix infraternal-builds "releases/$1/")"
-    [[ -n "$token" ]] || break
-done
+version="$1"
+state="$release_root/scripts/release/publication_state.py"
+printf '%s\n' "${uploads[@]}" > "$staging/names"
+# Write the whole prefix as `object ETAG SIZE NAME` lines to $1 (ListObjectsV2,
+# strict XML in response.py). The listing covers partial and unrelated objects.
+# It follows at most 10 pages of 100 keys: a full bundle is far smaller, so a
+# longer listing is itself a conflict. A provider error or an ambiguous page
+# stops here and never becomes permission to write.
+list_prefix() {
+    local out="$1" token="" page code
+    : > "$out"
+    for page in 1 2 3 4 5 6 7 8 9 10 11; do
+        [[ "$page" != 11 ]] || { printf 'release %s cannot be verified: its object listing has too many pages\n' "$version" >&2; return 1; }
+        local query=(--get --data-urlencode 'list-type=2' --data-urlencode "prefix=releases/$version/" --data-urlencode 'max-keys=100')
+        [[ -z "$token" ]] || query+=(--data-urlencode "continuation-token=$token")
+        code="$(s3_call "$staging/page" "${query[@]}" "$s3")" || code=000
+        [[ "$code" == 200 ]] || { printf 'release %s cannot be verified: listing its objects failed (HTTP %s)\n' "$version" "$code" >&2; return 1; }
+        python3 "$release_root/scripts/release/response.py" s3-list infraternal-builds "releases/$version/" \
+            < "$staging/page" > "$staging/page.lines" || return 1
+        grep '^object ' "$staging/page.lines" >> "$out" || true
+        token="$(sed -n 's/^next //p' "$staging/page.lines")"
+        [[ -n "$token" ]] || return 0
+    done
+}
+# Download one stored object (signed S3 GET, at most 1 MiB) and require the same
+# bytes as the bundle file. Used only where the listing cannot prove the content.
+same_bytes() {
+    local name="$1" code
+    code="$(s3_call "$staging/fetched" --max-filesize 1048576 "$s3/releases/$version/$name")" || code=000
+    [[ "$code" == 200 ]] || { printf 'release %s cannot be verified: downloading %s failed (HTTP %s)\n' "$version" "$name" "$code" >&2; return 1; }
+    cmp -s -- "$staging/fetched" "$bundle/$name" || {
+        printf 'release %s is in conflict and cannot be resumed: %s: the stored object differs from the bundle file\n' "$version" "$name" >&2
+        return 1
+    }
+}
+list_prefix "$staging/listing" || exit 1
+# Classify the prefix (publication_state.py): exit 0 with the remaining steps,
+# 3 when the release is already signed, 1 on any conflict (the object is named).
+plan_status=0
+python3 "$state" plan "$version" "$bundle" "$staging/names" "$staging/listing" > "$staging/plan" || plan_status=$?
+[[ "$plan_status" != 3 ]] || { printf 'nothing to publish\n' >&2; exit 1; }
+[[ "$plan_status" == 0 ]] || exit 1
+while read -r step name; do
+    [[ "$step" != fetch ]] || same_bytes "$name" || exit 1
+done < "$staging/plan"
 # R2 honours If-None-Match: * on PutObject atomically (a second writer gets 412):
 # https://developers.cloudflare.com/r2/api/s3/conditional-operations/
-for name in "${uploads[@]}"; do
-    s3_request --request PUT --header 'If-None-Match: *' \
-        --header 'Content-Type: application/octet-stream' --data-binary "@$bundle/$name" "$s3/releases/$1/$name" | \
-        python3 "$release_root/scripts/release/response.py" uploaded
-done
+# A 412 only says some object holds the key, so it is checked like a resumed one.
+while read -r step name; do
+    [[ "$step" == upload ]] || continue
+    code="$(s3_call "$staging/put" --request PUT --header 'If-None-Match: *' \
+        --header 'Content-Type: application/octet-stream' --data-binary "@$bundle/$name" "$s3/releases/$version/$name")" || code=000
+    if [[ "$code" == 412 ]]; then
+        list_prefix "$staging/listing" || exit 1
+        verdict="$(python3 "$state" check "$version" "$bundle" "$name" "$staging/listing")" || exit 1
+        [[ "$verdict" == match ]] || same_bytes "$name" || exit 1
+        printf '%s already stored with the same bytes\n' "$name" >&2
+        continue
+    fi
+    [[ "$code" == 2?? ]] || {
+        printf 'release %s is partial: uploading %s failed (HTTP %s); run publish again to resume\n' "$version" "$name" "$code" >&2
+        exit 1
+    }
+    python3 "$release_root/scripts/release/response.py" uploaded < "$staging/put"
+done < "$staging/plan"
+# Signing comes last: the Worker refuses an already signed release and hashes
+# what the bucket holds, which is now exactly this bundle.
 request "$RELEASE_CALLER_TOKEN" --request POST --header 'Content-Type: application/json' \
     --data "{\"version\":\"$1\"}" "$release_signer/sign" | python3 "$release_root/scripts/release/response.py" signed
 verify_download "$1" "$staging"
