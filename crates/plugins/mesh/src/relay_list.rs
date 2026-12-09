@@ -188,10 +188,25 @@ pub struct ServeIdentity {
 #[cfg(feature = "server")]
 static SERVE_SOURCE: std::sync::OnceLock<ServeSource> = std::sync::OnceLock::new();
 
+/// Flips to `true` when [`set_serve_source`] runs. A server whose CA is bootstrapped on its
+/// first run sets the source after its own node's worker started; the worker waits on this
+/// to pick the source up instead of missing the relay until a restart.
+#[cfg(feature = "server")]
+static SERVE_SOURCE_SET: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+
 /// Tell the coordinator how its own node runs the relay role. Without it no node relays.
 #[cfg(feature = "server")]
 pub fn set_serve_source(source: ServeSource) {
-    let _ = SERVE_SOURCE.set(source);
+    if SERVE_SOURCE.set(source).is_ok() {
+        SERVE_SOURCE_SET.send_replace(true);
+    }
+}
+
+/// Wakes once the serve source exists; see [`SERVE_SOURCE_SET`].
+#[cfg(feature = "server")]
+pub(crate) fn serve_source_set() -> tokio::sync::watch::Receiver<bool> {
+    SERVE_SOURCE_SET.subscribe()
 }
 
 /// The source set by [`set_serve_source`], if any.

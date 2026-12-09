@@ -100,6 +100,18 @@ impl BootstrapRuntime {
             name: self.config.name.clone(),
             kind: crate::server_leaf::Kind::LegB,
         };
+        // The relay on the server's machine is on by default (D416, 2026-12-09); on a first
+        // run it can only start now, with the CA it needs. No HTTPS relay route exists yet.
+        #[cfg(feature = "mesh")]
+        if let Some(task) = crate::relay_role::start_in(
+            self.source.clone(),
+            rotation.directory.clone(),
+            rotation.name.clone(),
+            std::slice::from_ref(&issuer),
+            false,
+        ) {
+            started.keep_task(task);
+        }
         if let Some(task) = self
             .hosts
             .grant_keys()

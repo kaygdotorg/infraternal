@@ -30,6 +30,9 @@ pub fn enable(port: u16) {
     let _ = PORT.set(port);
 }
 
+/// Set once the relay role started, so start-up and first-run activation never both run it.
+static SERVE_STARTED: OnceLock<()> = OnceLock::new();
+
 /// Whether this server expects the embedded agent to run the relay.
 #[cfg(target_os = "linux")]
 pub(crate) fn enabled() -> bool {
@@ -51,8 +54,33 @@ pub(crate) fn start(
     roots: &[X509],
     websocket: bool,
 ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
-    let port = *PORT.get()?;
     let (directory, name) = administration.server_leaf()?;
+    start_in(
+        administration.memory_source(),
+        directory,
+        name,
+        roots,
+        websocket,
+    )
+}
+
+/// [`start`] for a CA that was bootstrapped while the server ran (first run): the remote
+/// listeners start only then (`ca_bootstrap::BootstrapRuntime::activate`), and the relay
+/// must start with them, or a freshly deployed server would have no relay until its first
+/// restart. That server has no HTTPS relay route (it is mounted only at start), so callers
+/// pass `websocket = false` and nodes use the UDP relay.
+pub(crate) fn start_in(
+    source: Arc<crate::ca_memory::MemoryCaSource>,
+    directory: std::path::PathBuf,
+    name: String,
+    roots: &[X509],
+    websocket: bool,
+) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+    let port = *PORT.get()?;
+    if SERVE_STARTED.set(()).is_err() {
+        // One relay role per process: the coordinator's serve source is set once.
+        return None;
+    }
     let retained = server_leaf::load_relay(&directory).unwrap_or_else(|_| {
         tracing::warn!("relay: the retained relay leaf is unreadable; issuing a new one");
         None
@@ -92,7 +120,7 @@ pub(crate) fn start(
         port,
     });
     let rotation = server_leaf::Rotation {
-        source: administration.memory_source(),
+        source,
         directory,
         name,
         kind: server_leaf::Kind::Relay(relay),
