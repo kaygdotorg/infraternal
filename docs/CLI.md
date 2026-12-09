@@ -55,7 +55,8 @@ flags and wording. This is the map:
 | `uninstall` | review and remove the local install, with `--system` for system installs in scripts |
 | `agent join`, `agent run` | enrol this host and keep the infraternal agent connected |
 | `agent move-to-system` | move this account's Linux user service to the system service, keeping the host: approve the printed link with your passkey, then type the password for sudo, doas or su (sealed in the terminal, never sent readable). Needs a `hosts:write` sign-in and closed terminals; the session directory is kept, not moved. `--dry-run` only checks and shows the steps (#795) |
-| `mesh status`, `mesh peers`, `mesh up`, `mesh down` | this host's Mesh node |
+| `mesh status`, `mesh up`, `mesh down` | this host's Mesh node |
+| `mesh peers`, `mesh routes` | this host's mesh peers and routes (Linux only for now; a Mac has `mesh status`, `mesh up` and `mesh down`) |
 | `publish`, `unpublish` | expose a local service through the node proxy |
 | `server` and `server init`, `setup-token`, `channel`, `release`, `restart`, `mesh` | run and manage the server |
 
@@ -262,8 +263,9 @@ envelope. Hidden internal actions are not listed or written.
 
 The production Mesh and host-facts descriptors register in the same action
 registry as node lifecycle commands. A plugin action that has a CLI command
-uses the plugin's own description and instructions: `infraternal mesh peers
---help` and `infraternal skill mesh peers` print them. Mesh node management
+uses the plugin's own description and instructions: on Linux, `infraternal mesh peers
+--help` and `infraternal skill mesh peers` print them. A Mac's CLI has only the
+Mesh service's `mesh status`, `mesh up` and `mesh down` for now (#580). Mesh node management
 actions such as `mesh.node.rename`, and host-facts reads, have no API scope
 yet, so they are not CLI commands and `infraternal skill` does not list them. Skills include the original wire schema references and exact
 permission alternatives; destructive actions retain required dry-run guidance.
