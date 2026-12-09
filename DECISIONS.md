@@ -7086,6 +7086,23 @@ access (#341 B19).
        authority (a forged permit reads the shell over the "end-to-end"
        path); keeping D8 with D427 as a goal; a separate web origin for the
        app; a plain-tab notice; any exemption or opt-in server-visible mode.
+492. **Sidebar: a host's sessions are its children, and a tap on the host
+     folds them (owner, 2026-12-08, #691):** on production, "shouldn't shell
+     be indented under hd01? if it belongs to it?" and "please make the
+     sidebar start from the top insead of being center aligned". Asked how a
+     host folds, the owner chose "Tap folds" (J691s option c).
+     - In the sidebar a session sits one level under its host, on a branch
+       that hangs from the host. The list starts at the top of its block at
+       every height, never centred.
+     - Tapping a host row folds or unfolds its sessions. The fold is kept
+       per host on each device. Return and Space fold too; Left folds, Right
+       unfolds. The motion is the shared ease-out (at most 300 ms), and
+       instant from the keys.
+     - Opening the machine moves to the host row's menu ("Open machine"; a
+       long press or right click opens the menu). This amends, for the
+       sidebar only, the 2026-12-06 answer that a tap on a host's name opens
+       that machine.
+     - **Rejected:** no per-host fold; a separate chevron beside the name.
 493. **`infraternal windows` puts things on your screen (owner, 2026-12-08,
      #797; amends D314's canvas bullet and its `split`/`close-window`
      renames, keeps D288's boundaries):** asked with full context, kayg

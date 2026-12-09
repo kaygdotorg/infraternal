@@ -1,6 +1,6 @@
 /**
  * The session list of the sidebar's Console section (D178, D188; on demand: it loads the first time the sidebar
- * shows the list). Each host is a caption and under it every session of the host, whether or not it has a window,
+ * shows the list). Each host is a caption and one level under it (`depth: 1`, its own branch) every session of the host, whether or not it has a window,
  * in frecency order: open (filled dot), detached (hollow dot and the detached icon, whose tooltip says "Detached") or
  * exited (hollow square and its exit code), with the activity mark of a detached one or the ✓ or ✗ of an exited one.
  * The marking itself is the shared `.ui-state-dot` and `.ui-mark` (packages/ui); this only says which leaf gets which.
@@ -24,7 +24,7 @@ const leaf = (host: string, s: SessionRecord, renamable: boolean): BranchSection
   // The tick or cross on an exited row is the exit code in a picture; its tooltip says so in words.
   const markTip = s.state === "exited" ? (code !== 0 ? `Failed, exit code ${code}` : "Finished, exit code 0") : undefined;
   const meta = s.state === "exited" ? (WORDS ? (code !== 0 ? `failed · ${code}` : "finished") : String(code)) : undefined;
-  return { id: `s:${host}/${s.id}`, label: s.name, state: s.state, ...(mark ? { mark } : {}), ...(markTip ? { markTip } : {}), ...(meta ? { meta } : {}), ...(renamable ? { renamable: true, renameLabel: "Session name" } : {}) };
+  return { id: `s:${host}/${s.id}`, label: s.name, depth: 1, state: s.state, ...(mark ? { mark } : {}), ...(markTip ? { markTip } : {}), ...(meta ? { meta } : {}), ...(renamable ? { renamable: true, renameLabel: "Session name" } : {}) };
 };
 
 /** The id prefix of the row that unlocks host connections; the tree's selection handler runs the unlock for it. */
@@ -53,7 +53,7 @@ export const consoleLeaves = (cx: Ctx): BranchSection["leaves"] => {
     return [
       // A host is renamed through the Mesh (its node name), so only a host the Mesh knows can be.
       { id: shared ? `h:${entry.id}` : `h:${host}`, label, heading: true, ...(note ? { meta: note } : {}), ...(!shared && meshHosts?.has(host) && cx.mesh ? { renamable: true, renameLabel: "Host name" } : {}) },
-      ...(note === "locked" ? [{ id: `${UNLOCK_ROW_PREFIX}${entry.id}`, label: "Unlock to connect", glyph: "◇" }] : []),
+      ...(note === "locked" ? [{ id: `${UNLOCK_ROW_PREFIX}${entry.id}`, label: "Unlock to connect", glyph: "◇", depth: 1 as const }] : []),
     ];
   };
   return names.flatMap((host) => {
