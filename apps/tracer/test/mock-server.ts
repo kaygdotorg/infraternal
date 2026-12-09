@@ -1521,8 +1521,14 @@ function sendJson(response: ServerResponse, status: number, value: unknown): voi
   response.end(DOCS_DATASET ? renameDataset(text) : text);
 }
 
+/**
+ * Whether a request comes from the page's own origin. Over the HTTPS front (test/tls-front.ts) the page's origin is
+ * `https:`, and the front says so with `X-Forwarded-Proto`. Only the front and the plain link reach this loopback port, so
+ * the header is trusted here, as the hosted server trusts its configured proxy.
+ */
 function sameOrigin(request: IncomingMessage): boolean {
-  return request.headers.origin === `http://${request.headers.host ?? `${HOST}:${PORT}`}`;
+  const scheme = request.headers["x-forwarded-proto"] === "https" ? "https" : "http";
+  return request.headers.origin === `${scheme}://${request.headers.host ?? `${HOST}:${PORT}`}`;
 }
 
 /**

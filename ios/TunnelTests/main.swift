@@ -342,6 +342,41 @@ func theAppRecognisesTunnelReasons() async {
     report.expect(TunnelEnd(nil) == nil, "no error was taken for a reason")
 }
 
+/// The Simulator's `NEVPNErrorDomain Code=5 "IPC failed"` reads as an unsigned
+/// build, and no VPN or network error shows its domain or number (#804).
+func vpnErrorsReadAsWords() async {
+    let ipc = NSError(domain: JoinFailure.vpnDomain, code: 5, userInfo: [NSLocalizedDescriptionKey: "IPC failed"])
+    let simulator = JoinFailure.words(for: ipc, simulator: true)
+    report.expect(simulator?.hasPrefix("This build can’t create a VPN setup (unsigned build)") == true,
+                  "the Simulator's code 5 did not say unsigned build: \(simulator ?? "nil")")
+    let phone = JoinFailure.words(for: ipc, simulator: false)
+    report.expect(phone?.contains("Allow") == true, "an iPhone's code 5 did not say to tap Allow: \(phone ?? "nil")")
+    for code in 0...7 {
+        for simulator in [false, true] {
+            let words = JoinFailure.vpn(code: code, simulator: simulator)
+            report.expect(!words.contains("NEVPN") && !words.contains("Code") && !words.contains("IPC"),
+                          "code \(code) showed system terms: \(words)")
+            report.expect(words.hasSuffix("."), "code \(code) is not a sentence: \(words)")
+        }
+    }
+    let offline = JoinFailure.words(for: URLError(.notConnectedToInternet), simulator: false)
+    report.expect(offline?.contains("offline") == true, "offline was not named: \(offline ?? "nil")")
+    report.expect(JoinFailure.words(for: CocoaError(.fileNoSuchFile), simulator: false) == nil,
+                  "an unrelated error was given VPN words")
+}
+
+/// A fresh install, and an unsigned build that has no Keychain group, open on
+/// the first-run screen; only a real read failure is an error (#804).
+func aFreshInstallHasNoSavedSignInError() async {
+    report.expect(SavedSignInRead(status: errSecItemNotFound) == .nothingSaved, "not found was an error")
+    report.expect(SavedSignInRead(status: errSecMissingEntitlement) == .nothingSaved,
+                  "an unsigned build's missing entitlement was an error")
+    report.expect(SavedSignInRead(status: errSecInteractionNotAllowed) == .failed,
+                  "a locked Keychain was taken for nothing saved")
+    report.expect(SavedSignInRead.saveFailure(status: errSecMissingEntitlement).contains("unsigned build"),
+                  "an unsigned build's save failure did not say why")
+}
+
 /// A reason that arrives during a new join, for another profile, or after the tunnel
 /// came back must not replace the screen (J1400 P1-3).
 func aStaleReasonIsNotShown() async {
@@ -1027,6 +1062,44 @@ func anUnreadableStoreKeepsItsRecord() async {
     report.expect(store.record.value != nil, "a locked store lost its record")
 }
 
+/// Forget reads a corrupt record without erasing it, and sends nothing (#726 P2).
+func forgetKeepsACorruptRecord() async {
+    let store = MemoryStore()
+    let vault = EnrolmentVault(store: store)
+    store.record.update { $0 = Data("not json".utf8) }
+    let found = vault.peek(profile: "a")
+    report.expect(found == .unreadable, "a corrupt record was not unreadable: \(found)")
+    report.expect(store.record.value == Data("not json".utf8), "peek erased a corrupt record")
+    let outcome = found.outcomeWithoutRequest
+    report.expect(outcome == .unreadable, "a corrupt record reported \(String(describing: outcome))")
+    report.expect(outcome.map { !$0.allowsErase && $0.problem != nil } == true, "a corrupt record allowed the erase")
+}
+
+/// A record saved for another profile, or any record with no profile, is kept
+/// and blocks the erase; only an empty store counts as nothing saved (#726 P2).
+func forgetKeepsAnotherProfilesRecord() async {
+    let store = MemoryStore()
+    let vault = EnrolmentVault(store: store)
+    try? vault.save(savedA)
+    for profile in ["b", ""] {
+        let found = vault.peek(profile: profile)
+        report.expect(found == .unreadable, "profile '\(profile)' saw \(found)")
+        report.expect(found.outcomeWithoutRequest?.allowsErase == false, "profile '\(profile)' allowed the erase")
+    }
+    report.expect(store.record.value != nil, "peek erased another profile's record")
+    report.expect(vault.peek(profile: "a") == .matched(savedA), "the matching profile did not find its record")
+    report.expect(vault.peek(profile: "a").outcomeWithoutRequest == nil, "a usable record skipped the server")
+    store.locked.update { $0 = true }
+    report.expect(vault.peek(profile: "a") == .unreadable, "a locked store was not unreadable")
+    store.locked.update { $0 = false }
+    try? vault.forgetAll()
+    for profile in ["a", ""] {
+        let found = vault.peek(profile: profile)
+        report.expect(found == .empty && found.outcomeWithoutRequest == .nothingSaved,
+                      "an empty store with profile '\(profile)' saw \(found)")
+    }
+}
+
 /// Only the enrollment that owns the record can erase or raise it.
 func onlyTheSavedKeyChangesItsRecord() async {
     let store = MemoryStore()
@@ -1236,14 +1309,22 @@ final class FakeForgettable: ForgettableTunnel {
     let canErase: Bool
     /// Whether a start for forgetting ever comes up.
     let starts: Bool
+    /// What the server answers to the retirement request.
+    let server: ServerRetirement
     /// Each action, in order.
     var actions: [String] = []
 
     /// A tunnel in `status`.
-    init(_ status: TunnelStart.Status, canErase: Bool = true, starts: Bool = true) {
+    init(
+        _ status: TunnelStart.Status,
+        canErase: Bool = true,
+        starts: Bool = true,
+        server: ServerRetirement = .retired
+    ) {
         self.status = status
         self.canErase = canErase
         self.starts = starts
+        self.server = server
     }
 
     /// Records the stop; the tunnel is down at once.
@@ -1258,12 +1339,17 @@ final class FakeForgettable: ForgettableTunnel {
         status = starts ? .connected : .connecting
     }
 
-    /// Erases while running.
-    func erase() async -> Bool {
+    /// Asks the server first when `everywhere`, as the extension does, and erases
+    /// while running only when that allows it.
+    func erase(everywhere: Bool) async -> ForgetMessage.Reply? {
         actions.append("erase while \(status)")
-        guard status == .connected, canErase else { return false }
+        let server = everywhere ? self.server : .skipped
+        if everywhere { actions.append("server \(server.rawValue)") }
+        guard status == .connected, canErase, server.allowsErase else {
+            return ForgetMessage.Reply(erased: false, server: server)
+        }
         holdsJoin = false
-        return true
+        return ForgetMessage.Reply(erased: true, server: server)
     }
 
     /// Records the removal.
@@ -1283,10 +1369,64 @@ func forgettingErasesInEveryState() async {
         }
         report.expect(!tunnel.holdsJoin, "\(status): the join stayed")
         report.expect(
-            tunnel.actions == ["stop", "start to forget", "erase while connected", "stop", "remove profile"],
+            tunnel.actions == ["stop", "start to forget", "erase while connected", "server retired", "stop", "remove profile"],
             "\(status): \(tunnel.actions)"
         )
     }
+}
+
+/// #726: when the server does not retire this iPhone, nothing is erased and the
+/// profile stays, and the person learns what stays on the server. Forgetting here
+/// only then erases without asking the server.
+@MainActor
+func aServerThatKeepsTheDeviceKeepsTheJoin() async {
+    for server in [ServerRetirement.unknown, .unreachable, .unreadable] {
+        let tunnel = FakeForgettable(.connected, server: server)
+        var kept: ServerRetirement?
+        do {
+            try await ForgetDevice.run(tunnel, pause: { _ in })
+        } catch let error as ForgetDevice.NotRetired {
+            kept = error.server
+            report.expect(error.description == server.problem, "\(server): \(error.description)")
+        } catch {
+            report.expect(false, "\(server): \(error)")
+        }
+        report.expect(kept == server, "\(server) was not reported")
+        report.expect(tunnel.holdsJoin, "\(server): the key was erased")
+        report.expect(!tunnel.actions.contains("remove profile"), "\(server): \(tunnel.actions)")
+
+        let here = try? await ForgetDevice.run(tunnel, everywhere: false, pause: { _ in })
+        report.expect(here == .skipped, "\(server): here only gave \(String(describing: here))")
+        report.expect(!tunnel.holdsJoin, "\(server): here only kept the key")
+        report.expect(!tunnel.actions.contains("server skipped"), "here only asked the server")
+        report.expect(tunnel.actions.last == "remove profile", "\(server): \(tunnel.actions)")
+    }
+}
+
+/// #726: only the server's own answers allow an erase, and the HTTP status maps
+/// to them: 204 retired, 403 unknown, anything else or no answer unreachable.
+func serverAnswersDecideTheErase() {
+    report.expect(ServerRetirement.of(status: 204) == .retired, "204")
+    report.expect(ServerRetirement.of(status: 403) == .unknown, "403")
+    for status in [nil, 200, 202, 408, 500, 503] {
+        report.expect(ServerRetirement.of(status: status) == .unreachable, "\(String(describing: status))")
+    }
+    // Only a server answer may say the server removed this iPhone (#726 P3).
+    report.expect(ServerRetirement.retired.doneDetail?.contains("removed from the server") == true, "retired wording")
+    for server in [ServerRetirement.nothingSaved, .skipped] {
+        report.expect(server.doneDetail?.contains("is removed from the server") == false, "\(server) claims the server removed it")
+    }
+    for server in [ServerRetirement.retired, .nothingSaved, .skipped] {
+        report.expect(server.allowsErase && server.problem == nil, "\(server)")
+        report.expect(server.doneDetail != nil, "\(server) has no done wording")
+    }
+    for server in [ServerRetirement.unknown, .unreachable, .unreadable] {
+        report.expect(!server.allowsErase && server.problem != nil, "\(server)")
+        report.expect(server.doneDetail == nil, "\(server) claims an erase")
+    }
+    let reply = ForgetMessage.Reply(erased: true, server: .retired)
+    let decoded = try? JSONDecoder().decode(ForgetMessage.Reply.self, from: JSONEncoder().encode(reply))
+    report.expect(decoded == reply, "the reply does not round-trip")
 }
 
 /// An extension that cannot erase, or never starts, keeps the profile, and the
@@ -1521,6 +1661,8 @@ let tests: [(String, () async -> Void)] = [
     ("a local failure leaves the tunnel up", aLocalFailureLeavesTheTunnelUp),
     ("a stale enrolment cannot cancel the tunnel", aStaleEnrolmentCannotCancelTheTunnel),
     ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
+    ("VPN errors read as words", vpnErrorsReadAsWords),
+    ("a fresh install has no saved sign-in error", aFreshInstallHasNoSavedSignInError),
     ("a stale reason is not shown", aStaleReasonIsNotShown),
     ("a stop waits for a session that retired itself", aStopWaitsForASessionThatRetiredItself),
     ("a stop answers waiting clears", aStopAnswersWaitingClears),
@@ -1549,6 +1691,8 @@ let tests: [(String, () async -> Void)] = [
     ("a missing provider reply ends", aMissingProviderReplyEnds),
     ("a cancelled provider wait ends", aCancelledProviderWaitEnds),
     ("a failed erase keeps the profile", aFailedEraseKeepsTheProfile),
+    ("a server that keeps the device keeps the join", aServerThatKeepsTheDeviceKeepsTheJoin),
+    ("server answers decide the erase", serverAnswersDecideTheErase),
     ("erasing removes the record and the mesh files", erasingRemovesTheRecordAndTheMeshFiles),
     ("a start reuses a saved join", aStartReusesASavedJoin),
     ("a kept join keeps its profile", aKeptJoinKeepsItsProfile),
@@ -1563,6 +1707,8 @@ let tests: [(String, () async -> Void)] = [
     ("a saved enrollment comes back", aSavedEnrolmentComesBack),
     ("an enrollment of another profile is erased", anEnrolmentOfAnotherProfileIsErased),
     ("an unreadable store keeps its record", anUnreadableStoreKeepsItsRecord),
+    ("forget keeps a corrupt record", forgetKeepsACorruptRecord),
+    ("forget keeps another profile's record", forgetKeepsAnotherProfilesRecord),
     ("only the saved key changes its record", onlyTheSavedKeyChangesItsRecord),
     ("the keychain item is private to this device", theKeychainItemIsPrivateToThisDevice),
     ("a restored enrollment makes its first connection", aRestoredEnrolmentMakesItsFirstConnection),

@@ -138,11 +138,12 @@ pub enum LinkStatus {
 /// A JSON POST prepared by Rust for Swift's public-root `URLSession` request.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct JoinHttpRequest {
-    /// The invitation's HTTPS origin followed by `/remote/join`.
+    /// The server's HTTPS origin followed by the route: `/remote/join` for a join,
+    /// `/remote/local-retirement` for a Forget.
     pub url: String,
     /// JSON content type for the request.
     pub content_type: String,
-    /// Bounded join body containing the one-time invitation token.
+    /// The bounded JSON body. A join's carries the one-time invitation token.
     pub body: Vec<u8>,
 }
 
@@ -165,6 +166,46 @@ pub enum TunnelError {
 #[must_use]
 pub fn tunnel_ffi_version() -> String {
     "1".to_owned()
+}
+
+/// Prepare the request that asks the server to retire this device's saved
+/// enrollment (#726), signed now by the enrollment's own key.
+///
+/// "Forget this device" sends it with `URLSession` before it erases anything, so
+/// starting over never leaves the old device listed on the server. `record` is what
+/// [`DeviceJoin::stored_enrolment`] returned. An expired certificate still works, so
+/// a phone left alone for a while can still remove itself. The server answers `204`
+/// once the device is retired (also when asked again afterwards) and `403` when it
+/// does not know this device and key.
+///
+/// # Errors
+/// `Join` when the record is malformed or belongs to another key, `Runtime` when the
+/// clock is unusable.
+#[uniffi::export]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "UniFFI exports take owned values from Swift at this boundary"
+)]
+pub fn device_retirement_request(
+    signer: Arc<dyn DeviceSigner>,
+    record: Vec<u8>,
+) -> Result<JoinHttpRequest, TunnelError> {
+    let signed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|time| i64::try_from(time.as_secs()).ok())
+        .ok_or(TunnelError::Runtime)?;
+    let request = infraternal_link::join::retirement_request(
+        &record,
+        Arc::new(ForeignSigner(signer)),
+        signed_at,
+    )
+    .map_err(|_| TunnelError::Join)?;
+    Ok(JoinHttpRequest {
+        url: request.url,
+        content_type: "application/json".to_owned(),
+        body: request.body,
+    })
 }
 
 /// Facts the app asks the owner to approve for this device.

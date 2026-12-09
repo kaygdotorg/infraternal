@@ -186,22 +186,35 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
     action: { label: "Search", icon: ICONS.search, run: () => options.core.showPalette() },
   });
 
-  /** A size token in pixels at the current UI size. */
+  /**
+   * A size token in pixels at the current UI size. It reads the sidebar's computed style, so it is only meaningful while the
+   * sidebar is in the document: detached, every token reads 0. The drag handle asks only during a drag, which needs a laid-out
+   * sidebar.
+   */
   const token = (name: string): number => Number.parseFloat(getComputedStyle(root).getPropertyValue(name)) * Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 0;
   const most = (): number => Math.min(token("--sh-sidebar-max"), window.innerWidth / 2);
+  /** The person's chosen width in pixels at 100% UI size, or 0 for the standard width. */
   let chosen = Number(readLocal(WIDTH_KEY)) || 0;
-  /** The docked width now: the person's choice within the token limits. */
+  /** The docked width now: the person's choice within the token limits (the same clamp `.sh-root` applies in shell.css). */
   const width = (): number => Math.min(Math.max(chosen ? chosen * currentUiScale() : token("--sh-sidebar-standard"), token("--sh-sidebar-min")), most());
-  const applyWidth = (): void => {
-    if (chosen) options.shell.style.setProperty("--sh-sidebar", `${width()}px`);
+  /**
+   * Writes the person's choice, unclamped, for the shell's grid. The grid clamps it to the min and max tokens and half the
+   * window (shell.css), so the column is right at every width, UI size and moment without a resize listener.
+   *
+   * The clamp used to be computed here, in pixels from the tokens. It first ran while the sidebar was still detached, read every
+   * token as 0, and wrote a 0 px column that lasted until the next window resize: a 24 px strip of sidebar padding over the page
+   * (#691, owner 2026-12-09). In rem, the choice follows the UI size as the rest of the sidebar does.
+   */
+  const paintWidth = (): void => {
+    if (chosen) options.shell.style.setProperty("--sh-sidebar", `${chosen / 16}rem`);
     else options.shell.style.removeProperty("--sh-sidebar");
   };
   const split = createSplitHandle({
     axis: "x", label: "Sidebar width", variant: "faded",
     value: width, min: () => token("--sh-sidebar-min"), max: most,
-    change(value) { chosen = Math.round(value / currentUiScale()); options.shell.style.setProperty("--sh-sidebar", `${value}px`); },
+    change(value) { chosen = Math.round(value / currentUiScale()); paintWidth(); },
     end: () => writeLocal(WIDTH_KEY, String(chosen)),
-    reset() { chosen = 0; writeLocal(WIDTH_KEY, "0"); applyWidth(); },
+    reset() { chosen = 0; writeLocal(WIDTH_KEY, "0"); paintWidth(); },
   });
   split.root.classList.add("sh-sidebar-edge");
   root.append(brand, title, blocks, foot.root, split.root);
@@ -434,8 +447,7 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
     anchorOf: (row) => row.matches(".bm-head, .bm-subhead") ? row : row.firstElementChild as HTMLElement,
     labelOf: (row) => row.querySelector(".bm-label, .bm-name"),
   });
-  applyWidth();
-  window.addEventListener("resize", applyWidth, { signal });
+  paintWidth();
 
   return {
     root, toggle, render,

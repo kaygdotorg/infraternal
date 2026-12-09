@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  SPDX-License-Identifier: AGPL-3.0-only
+  Privacy manifest of the iPhone app (#804). It lists only what the app's own
+  code and its linked Rust library use, checked with `nm -u` on the linked
+  binary (evidence on #804). Re-check it whenever a new system API is used.
+  - No tracking, no tracking domains.
+  - No collected data: the app talks only to the server the person types in,
+    which they run themselves; nothing reaches the developer or a third party.
+  - UserDefaults (CA92.1): the kept join's record (Shared/DeviceStanding.swift)
+    and the last selected terminal session (Shared/NativeConsole.swift), read
+    and written by this app only.
+  - File metadata (C617.1): fstat/fstatat, imported by the Rust standard
+    library in the Console core for files inside the app's own container.
+-->
+<plist version="1.0">
+<dict>
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array><string>CA92.1</string></array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array><string>C617.1</string></array>
+		</dict>
+	</array>
+</dict>
+</plist>
