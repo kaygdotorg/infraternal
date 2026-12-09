@@ -1086,7 +1086,11 @@ mod tests {
             "{output:?}"
         );
         assert!(output.contains("\u{1b}[94mserver\u{1b}[0m"), "{output:?}");
-        assert!(output.contains("\u{1b}[92mrunning\u{1b}[0m"), "{output:?}");
+        // A state cell carries its mark before the word (#833).
+        assert!(
+            output.contains("\u{1b}[92m● running\u{1b}[0m"),
+            "{output:?}"
+        );
         // NO_COLOR uses the approved ASCII fallback and keeps the state word.
         let unstyled = render_pretty(
             &result,
@@ -1347,7 +1351,7 @@ mod tests {
         )
         .expect("render role-colored peer table");
         assert!(table.contains("\u{1b}[94mmesh0\u{1b}[0m"), "{table:?}");
-        assert!(table.contains("\u{1b}[92mrunning\u{1b}[0m"), "{table:?}");
+        assert!(table.contains("\u{1b}[92m● running\u{1b}[0m"), "{table:?}");
         assert!(table.contains("\u{1b}[96m100.64.0.2\u{1b}[0m"), "{table:?}");
     }
 
@@ -1378,10 +1382,11 @@ mod tests {
             },
         )
         .expect("render linked server address");
-        assert!(output.contains("\u{1b}[38;2;33;132;108mhttps://mesh.example/\u{1b}[0m"));
+        // A URL field value takes the shared link style (underlined, name color) and keeps
+        // its OSC 8 target around the whole styled URL (#833).
         assert!(output.contains(
-            "\u{1b}]8;;https://mesh.example/\u{1b}\\\u{1b}[38;2;33;132;108mhttps://mesh.example/\u{1b}[0m\u{1b}]8;;\u{1b}\\"
-        ));
+            "\u{1b}]8;;https://mesh.example/\u{1b}\\\u{1b}[4;38;2;52;117;207mhttps://mesh.example/\u{1b}[0m\u{1b}]8;;\u{1b}\\"
+        ), "{output:?}");
     }
 
     /// Truecolor accents keep readable contrast on both light and dark terminals.
