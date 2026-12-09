@@ -721,7 +721,7 @@ const REAP_BOUND: Duration = Duration::from_secs(5);
 /// `kill_on_drop` and tokio's reaper of orphaned children.
 ///
 /// A cancelled try (the caller drops the `elevate` future) gets the same
-/// hangup: `master` is declared after `child` in `elevate`, so it is
+/// hangup: `master` is declared after `child` in `run`, so it is
 /// dropped, and the terminal hung up, before the child's `kill_on_drop`.
 async fn end_session(
     mut child: tokio::process::Child,

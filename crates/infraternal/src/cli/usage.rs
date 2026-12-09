@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 use super::output::{CommandResult, CommandState};
 
 /// The deepest command path the typed words reach, e.g. `["server", "restart"]`.
-/// Options and their values are skipped; a word that is not a subcommand is skipped too.
+/// Options are skipped. The walk stops at the first word that is not a subcommand: matching
+/// later words would name the wrong command, e.g. `server mesh status` on a build without
+/// `server` would be reported as `mesh status` (#802).
 fn command_path(root: &Command, args: &[String]) -> Vec<String> {
     let mut path = Vec::new();
     let mut current = root;
@@ -22,22 +24,121 @@ fn command_path(root: &Command, args: &[String]) -> Vec<String> {
         if word.starts_with('-') {
             continue;
         }
-        if let Some(next) = current.find_subcommand(word) {
-            path.push(word.clone());
-            current = next;
-        }
+        let Some(next) = current.find_subcommand(word) else {
+            break;
+        };
+        path.push(word.clone());
+        current = next;
     }
     path
 }
 
-/// An option or placeholder name such as `--server` or `<HOST>`, with any value placeholder removed.
-/// Anything else (a typed value, a path, a URL) is dropped.
-fn argument_name(raw: &str) -> Option<String> {
+/// True when the typed words ask for the `server` command group and this build has none.
+///
+/// The server runs only on Linux (D20), so macOS builds leave the group out. A person who
+/// types `infraternal server init` on a Mac should learn why and what to do instead, not
+/// read a generic "unknown command" (#802, D311). Only the literal word `server` is
+/// compared; nothing typed is echoed.
+fn asks_for_missing_server(root: &Command, args: &[String], kind: ErrorKind) -> bool {
+    kind == ErrorKind::InvalidSubcommand
+        && root.find_subcommand("server").is_none()
+        && args
+            .iter()
+            .find(|word| !word.starts_with('-'))
+            .map(String::as_str)
+            == Some("server")
+}
+
+/// The refusal for `server …` typed on a Mac, whose builds have no server (see
+/// [`asks_for_missing_server`]); `None` for every other parse failure and on Linux.
+///
+/// The caller exits as not allowed rather than as a usage error: the words are right, this
+/// machine is the wrong place for them (D303).
+#[must_use]
+pub fn server_elsewhere(
+    root: &Command,
+    args: &[String],
+    error: &clap::Error,
+) -> Option<CommandResult<Value>> {
+    (cfg!(target_os = "macos") && asks_for_missing_server(root, args, error.kind()))
+        .then(server_elsewhere_result)
+}
+
+/// The refusal sentence and next step behind [`server_elsewhere`].
+fn server_elsewhere_result() -> CommandResult<Value> {
+    CommandResult::new(
+        "server",
+        CommandState::Refused,
+        "The infraternal server runs only on Linux. This machine can join a server with infraternal up <server>.",
+        json!({}),
+    )
+    .with_next_step("infraternal up <server>")
+}
+
+/// An option or placeholder name such as `--server` or `<HOST>`, with any value removed;
+/// `None` when the text must not be repeated.
+///
+/// `typed` says where clap took the text from. For an unknown argument it is what the
+/// person typed, which may be a pasted key, a URL with a password or a path: only `-x` (one
+/// letter) or `--` followed by a [`plain_word`] is repeated, never a `<…>` (#794). For other
+/// errors clap names its own definitions (`--server <SERVER>`, `<HOST>`), which are safe to
+/// show, still bounded to short names.
+fn argument_name(raw: &str, typed: bool) -> Option<String> {
     let first = raw.split_whitespace().next()?;
     let first = first.split('=').next()?;
-    let is_option = first.starts_with('-') && first.len() > 1;
-    let is_placeholder = first.starts_with('<') && first.ends_with('>');
-    (is_option || is_placeholder).then(|| first.to_owned())
+    let short =
+        first.len() == 2 && first.starts_with('-') && first.as_bytes()[1].is_ascii_alphabetic();
+    let long = first
+        .strip_prefix("--")
+        .is_some_and(|name| plain_word(name).is_some());
+    let placeholder = !typed
+        && first
+            .strip_prefix('<')
+            .and_then(|rest| rest.strip_suffix('>'))
+            .is_some_and(|name| {
+                !name.is_empty()
+                    && name.len() <= 40
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            });
+    (short || long || placeholder).then(|| first.to_owned())
+}
+
+/// Longest single word [`plain_word`] repeats back. The longest real command word is
+/// about a dozen letters; a pasted token is far longer.
+const MAX_ECHOED_WORD: usize = 20;
+/// Most words [`command_words`] repeats back; no command path is deeper.
+const MAX_ECHOED_WORDS: usize = 3;
+
+/// A typed word that is safe to repeat back: one that looks like a command word, such as
+/// `stauts` or `extra`.
+///
+/// Repeating it tells the person what was not understood. Only lowercase letters and `-`
+/// qualify, up to [`MAX_ECHOED_WORD`] bytes: API keys and poll tokens are long base64url
+/// strings with capitals, digits or `_`, so a pasted secret is never echoed to the terminal
+/// or into `--json`, and neither is a URL, a path or anything with `@`, `:` or `=` (#794).
+pub(crate) fn plain_word(raw: &str) -> Option<String> {
+    let plain = !raw.is_empty()
+        && raw.len() <= MAX_ECHOED_WORD
+        && !raw.starts_with('-')
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-');
+    plain.then(|| raw.to_owned())
+}
+
+/// The typed command path joined by spaces, when every word is a [`plain_word`] and there
+/// are at most [`MAX_ECHOED_WORDS`]; `None` means it must not be repeated.
+pub(crate) fn command_words(words: &[&str]) -> Option<String> {
+    if words.is_empty() || words.len() > MAX_ECHOED_WORDS {
+        return None;
+    }
+    words
+        .iter()
+        .map(|word| plain_word(word))
+        .collect::<Option<Vec<_>>>()
+        .map(|words| words.join(" "))
 }
 
 /// Collects the strings clap attached to a parse error under `kind`, whatever shape it used
@@ -95,17 +196,40 @@ pub fn result(root: &Command, args: &[String], error: &clap::Error) -> CommandRe
     } else {
         format!("infraternal {}", path.join(" "))
     };
-    let names: Vec<String> = context_strings(error, ContextKind::InvalidArg)
+    // For an unknown argument, clap's InvalidArg is what was typed; otherwise it is clap's
+    // own definition of the argument (see `argument_name`).
+    let typed = error.kind() == ErrorKind::UnknownArgument;
+    let raw_args = context_strings(error, ContextKind::InvalidArg);
+    let names: Vec<String> = raw_args
         .iter()
-        .filter_map(|raw| argument_name(raw))
+        .filter_map(|raw| argument_name(raw, typed))
         .collect();
     let argument = names.first().cloned();
+    // An unknown option that cannot be named safely (a pasted key after `--`, a URL).
+    let unnamed_option =
+        typed && argument.is_none() && raw_args.iter().any(|raw| raw.starts_with('-'));
+    // The plain word that was not understood, when it is safe to repeat (#794).
+    let word = context_strings(error, ContextKind::InvalidSubcommand)
+        .into_iter()
+        .chain(context_strings(error, ContextKind::InvalidArg))
+        .find_map(|raw| plain_word(&raw));
+    let suggestion = context_strings(error, ContextKind::SuggestedSubcommand)
+        .into_iter()
+        .find_map(|raw| plain_word(&raw));
     let message = match error.kind() {
-        ErrorKind::UnknownArgument => match &argument {
-            Some(name) => format!("{shown} has no option {name}."),
-            None => format!("{shown} was given an argument it does not accept."),
+        ErrorKind::UnknownArgument if unnamed_option => format!("{shown} has no such option."),
+        ErrorKind::UnknownArgument => match (&argument, &word) {
+            (Some(name), _) => format!("{shown} has no option {name}."),
+            (None, Some(word)) => format!("{shown} does not take the argument {word}."),
+            (None, None) => format!("{shown} was given an argument it does not accept."),
         },
-        ErrorKind::InvalidSubcommand => format!("{shown} has no command in this position."),
+        ErrorKind::InvalidSubcommand => match (&word, &suggestion) {
+            (Some(word), Some(suggestion)) => {
+                format!("{shown} has no command {word}. Did you mean {suggestion}?")
+            }
+            (Some(word), None) => format!("{shown} has no command {word}."),
+            (None, _) => format!("{shown} has no command in this position."),
+        },
         ErrorKind::MissingRequiredArgument => {
             format!("{shown} needs {}.", names.join(" and "))
         }
@@ -121,7 +245,7 @@ pub fn result(root: &Command, args: &[String], error: &clap::Error) -> CommandRe
     };
     let text = match (error.kind(), &argument) {
         (ErrorKind::UnknownArgument, Some(name)) => format!("Unknown option {name}."),
-        (ErrorKind::InvalidSubcommand, _) => format!("Unknown command for {shown}."),
+        (ErrorKind::UnknownArgument, None) if unnamed_option => "Unknown option.".to_owned(),
         (ErrorKind::InvalidValue | ErrorKind::ValueValidation, Some(name)) => {
             format!("{name} needs a different value.")
         }
@@ -154,7 +278,15 @@ mod tests {
 
     use clap::{Arg, ArgAction, Command};
 
-    use super::result;
+    use super::{asks_for_missing_server, result};
+
+    /// Plain text output for checking what a person would read.
+    const PLAIN: super::super::output::RenderOptions = super::super::output::RenderOptions {
+        terminal: false,
+        color: infraternal_plugin_api::present::ColorDepth::None,
+        hyperlinks: false,
+        width: 80,
+    };
 
     fn tree() -> Command {
         Command::new("infraternal").subcommand(
@@ -192,10 +324,128 @@ mod tests {
         assert!(result.message.contains("<host>") || result.message.contains("<HOST>"));
     }
 
+    /// A mistyped command is named, with the closest real one (#794).
+    #[test]
+    fn a_mistyped_plain_word_is_named_with_a_suggestion() {
+        let (args, error) = fail(&["remove-hots"]);
+        let result = result(&tree(), &args, &error);
+        assert_eq!(
+            result.message,
+            "infraternal has no command remove-hots. Did you mean remove-host?"
+        );
+    }
+
+    /// An extra plain argument is named instead of "an argument it does not accept" (#794).
+    #[test]
+    fn an_extra_plain_argument_is_named() {
+        let (args, error) = fail(&["remove-host", "x", "extra", "--server", "y"]);
+        let result = result(&tree(), &args, &error);
+        assert_eq!(
+            result.message,
+            "infraternal remove-host does not take the argument extra."
+        );
+    }
+
+    /// Pasted secrets are never repeated: a 43-character base64url token, a mixed-case
+    /// secret, or a long path of words is left unnamed (#794).
+    #[test]
+    fn tokens_and_mixed_case_words_are_never_echoed() {
+        let token = "q3Vt7x_9ZkLm2Pn8Rs4Tw6Yb1Cd5Ef0GhJiKlMnOpQr";
+        assert_eq!(token.len(), 43);
+        for secret in [
+            token,
+            "Hunter2",
+            "hunter2",
+            "abc_def",
+            "aaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert_eq!(super::plain_word(secret), None, "{secret}");
+            let (args, error) = fail(&[secret]);
+            let json = serde_json::to_string(&result(&tree(), &args, &error)).expect("serialize");
+            assert!(!json.contains(secret), "{json}");
+        }
+        assert_eq!(
+            super::command_words(&["hosts", "list"]).as_deref(),
+            Some("hosts list")
+        );
+        assert_eq!(super::command_words(&["hosts", token]), None);
+        assert_eq!(super::command_words(&["a", "b", "c", "d"]), None);
+        assert_eq!(super::command_words(&[]), None);
+    }
+
+    /// Text that clap reports as an unknown argument is never repeated unless it is a short
+    /// option name: not a token after `--`, not a URL with a password, and not a `<…>`
+    /// typed as an argument. Checked in the JSON message, the JSON `argument` field and
+    /// the text (#794).
+    #[test]
+    fn unknown_arguments_that_look_like_secrets_are_never_echoed() {
+        let token = "q3Vt7x_9ZkLm2Pn8Rs4Tw6Yb1Cd5Ef0GhJiKlMnOpQr";
+        let dashed = format!("--{token}");
+        let bracketed = format!("<{token}>");
+        for (typed, secret) in [
+            (vec![dashed.as_str()], token),
+            (vec!["--https://user:pw@host/x"], "pw@host"),
+            (
+                vec!["remove-host", "x", bracketed.as_str(), "--server", "y"],
+                token,
+            ),
+        ] {
+            let (args, error) = fail(&typed);
+            let result = result(&tree(), &args, &error);
+            let json = serde_json::to_string(&result).expect("serialize");
+            assert!(!json.contains(secret), "{json}");
+            let text = super::super::output::render_pretty(&result, PLAIN).expect("text");
+            assert!(!text.contains(secret), "{text}");
+            assert!(!result.message.contains(secret), "{}", result.message);
+        }
+        let (args, error) = fail(&[dashed.as_str()]);
+        let result = result(&tree(), &args, &error);
+        assert_eq!(result.message, "infraternal has no such option.");
+        let text = super::super::output::render_pretty(&result, PLAIN).expect("text");
+        assert!(text.starts_with("Unknown option.\n"), "{text}");
+        // Real option names are still named.
+        let (args, error) = fail(&["remove-host", "--bogus", "x", "--server", "y"]);
+        assert_eq!(
+            result_message(&args, &error),
+            "infraternal remove-host has no option --bogus."
+        );
+    }
+
+    /// The headline for `args`.
+    fn result_message(args: &[String], error: &clap::Error) -> String {
+        result(&tree(), args, error).message
+    }
+
     #[test]
     fn a_wrong_command_names_only_a_plain_word() {
         let (args, error) = fail(&["https://user:pw@example.test/x"]);
         let json = serde_json::to_string(&result(&tree(), &args, &error)).expect("serialize");
         assert!(!json.contains("pw@"), "{json}");
+    }
+
+    /// The command path ends at the first word that is not a subcommand, so a later word that
+    /// happens to be a command name is not blamed for the mistake (#802).
+    #[test]
+    fn an_unknown_word_stops_the_command_path() {
+        // `bogus remove-host` must not be reported as a mistake inside `remove-host`.
+        let (args, error) = fail(&["bogus", "remove-host"]);
+        let result = result(&tree(), &args, &error);
+        assert_eq!(result.command, "infraternal");
+    }
+
+    /// `server …` is recognised as asking for the missing server group only when the build has
+    /// none and the first plain word is literally `server` (#802).
+    #[test]
+    fn server_words_are_recognised_only_without_a_server_group() {
+        let (args, error) = fail(&["server", "init"]);
+        assert!(asks_for_missing_server(&tree(), &args, error.kind()));
+        let (args, error) = fail(&["bogus", "server"]);
+        assert!(!asks_for_missing_server(&tree(), &args, error.kind()));
+        let with_server = tree().subcommand(Command::new("server"));
+        assert!(!asks_for_missing_server(
+            &with_server,
+            &["server".to_owned()],
+            error.kind()
+        ));
     }
 }

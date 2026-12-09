@@ -225,6 +225,18 @@ pub fn remove_action() -> ActionDefinition {
         CliHandler::RemoveHost,
     )
     .with_cli_positionals(["host"]);
+    // This entry point is driven by a signed-in browser session on standard input. The
+    // shared steps name API fields (`dry_run`); say what the terminal actually does (#794).
+    "Use this from a script that holds a browser sign-in. From a terminal, use `infraternal hosts remove`, which takes a host name."
+        .clone_into(&mut action.when_to_use);
+    action.instructions = [
+        "Pass the host's ID from `infraternal hosts list` and pipe the session JSON on standard input.",
+        "The first run is the dry run: it shows what will be removed and returns a review.",
+        "Run it again with --finish and the review on standard input, then approve the removal with your passkey.",
+        "The infraternal agent, its service and its data are removed from the host. An unreachable host still loses its access.",
+    ]
+    .map(str::to_owned)
+    .to_vec();
     action.contract.effect = ActionEffect::Destructive;
     action.contract.dry_run = DryRun::Required;
     action
