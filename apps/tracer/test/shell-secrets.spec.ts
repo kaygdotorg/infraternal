@@ -653,3 +653,57 @@ test("the Add field menu near the bottom of its window shows every row inside th
   expect(box.top).toBeGreaterThanOrEqual(box.frameTop);
   expect(box.bottom).toBeLessThanOrEqual(Math.min(box.frameBottom, box.view));
 });
+
+/** Records every scroll the window strip is asked for, with its behaviour, from now on. */
+async function watchStripScrolls(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const strip = document.querySelector<HTMLElement>(".sh-window-strip")!;
+    const calls: string[] = [];
+    (window as unknown as { __stripScrolls: string[] }).__stripScrolls = calls;
+    const own = strip.scrollTo.bind(strip);
+    strip.scrollTo = ((options?: ScrollToOptions | number, y?: number) => {
+      calls.push(typeof options === "object" ? String(options.behavior ?? "auto") : "auto");
+      return typeof options === "object" ? own(options) : own(options ?? 0, y ?? 0);
+    }) as typeof strip.scrollTo;
+  });
+}
+/** The strip scrolls recorded since `watchStripScrolls`, each as its behaviour ("smooth", "instant" or "auto"). */
+const stripScrolls = (page: Page) => page.evaluate(() => (window as unknown as { __stripScrolls: string[] }).__stripScrolls);
+/** How far the window strip is scrolled sideways, in CSS pixels. */
+const stripLeft = (page: Page) => page.locator(".sh-window-strip").evaluate((strip) => strip.scrollLeft);
+
+test("a row chosen while its window is already in view does not move the strip (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await open(page, "#/secrets");
+  await shown(page).getByText("Personal", { exact: true }).first().click();
+  await shown(page).getByText("Mail", { exact: true }).first().click();
+  const item = page.locator(".sh-root .ui-window:visible", { hasText: "Recovery phone" });
+  await expect.poll(() => item.evaluate((element) => element.getBoundingClientRect().right <= innerWidth + 0.5)).toBe(true);
+  const before = await stripLeft(page);
+  await watchStripScrolls(page);
+  // The item window is whole on screen: choosing another row shows it in that same window, and the strip stays put.
+  await shown(page).getByText("Bank", { exact: true }).first().click();
+  await expect(shown(page).getByText("kayg@example.com", { exact: true }).last()).toBeVisible();
+  expect(await stripScrolls(page)).toEqual([]);
+  expect(await stripLeft(page)).toBe(before);
+});
+
+test("arrowing through a list reveals its choice without a smooth scroll (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await open(page, "#/secrets");
+  await shown(page).getByText("Personal", { exact: true }).first().click();
+  await shown(page).getByText("Mail", { exact: true }).first().click();
+  const item = page.locator(".sh-root .ui-window:visible", { hasText: "Recovery phone" });
+  await expect.poll(() => item.evaluate((element) => element.getBoundingClientRect().right <= innerWidth + 0.5)).toBe(true);
+  // Back to the start of the row, so the item window is partly off screen and the next choice must be revealed.
+  await page.locator(".sh-window-strip").evaluate((strip) => strip.scrollTo({ left: 0, behavior: "instant" }));
+  await expect.poll(() => stripLeft(page)).toBe(0);
+  await expect.poll(() => item.evaluate((element) => element.getBoundingClientRect().right > innerWidth + 0.5)).toBe(true);
+  await watchStripScrolls(page);
+  await page.keyboard.press("ArrowDown");
+  const bank = page.locator(".sh-root .ui-window:visible", { has: page.locator(".ui-window-title", { hasText: "Bank" }) });
+  await expect(bank).toBeVisible();
+  // A key's result is shown at once (TASTE "Work is instant"): revealed, never with a smooth scroll.
+  await expect.poll(() => bank.evaluate((element) => element.getBoundingClientRect().right <= innerWidth + 0.5)).toBe(true);
+  expect(await stripScrolls(page)).not.toContain("smooth");
+});

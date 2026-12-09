@@ -445,8 +445,10 @@ export function mountShell(options: ShellOptions): Shell {
     if (from) edit({ type: "focus", id: from });
     // The choice is what the person asked to see: bring its window fully on screen, even where the row is wider than the screen
     // (a third column at 1000 px opened 150 px past the edge, with its actions out of reach, #830). The list keeps the keys.
+    // A window already whole on screen does not move the row, and a choice made with the keys is shown at once, without a
+    // smooth scroll (TASTE: keyboard actions never animate).
     const chosen = layout.active().columns.flatMap((column) => column.windows).find((item) => sameTarget(item.target, target));
-    if (chosen) strip.reveal(chosen.id, true);
+    if (chosen) strip.reveal(chosen.id, !triggeredByKeyboard());
     writeAddress(true);
   };
 
