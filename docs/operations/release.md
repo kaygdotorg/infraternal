@@ -309,8 +309,12 @@ Admission and uploads work like this:
   object ([R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/conditional-operations/),
   [S3 compatibility](https://developers.cloudflare.com/r2/api/s3/api/)).
   A 412 only says that some object holds the key, maybe our own earlier write
-  whose reply was lost: publish lists the prefix again and accepts the object
-  only under the resume rules.
+  whose reply was lost: publish lists the whole prefix again and continues only
+  if all of it still passes the resume rules and the key is listed.
+- **Before signing.** publish lists and validates the whole prefix once more: it
+  must hold exactly the upload list, each object proven. A writer could still
+  add an object between that listing and the Worker's own; the bucket has no
+  lock. The Worker refuses to sign twice, and `verify` accepts only fixed names.
   The old REST upload had no such promise. Even so, serialize publishers across
   machines: the listing is not a distributed lock.
 - **Lock.** A nonblocking `flock` is held for the entire publication, including

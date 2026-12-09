@@ -21,8 +21,17 @@ Modes:
   - Exit 3 (signed): SHA256SUMS, SHA256SUMS.csig and SHA256SUMS.sig exist and every
     upload is stored; "complete" only when each one is proven to match. A signed
     release missing any of these is a conflict.
-* ``check VERSION BUNDLE NAME LISTING``: after a PutObject answered 412, prove the
-  object that now exists is ours. stdout ``match`` or ``fetch``; exit 1 otherwise.
+* ``check VERSION BUNDLE NAMES NAME LISTING``: after a PutObject answered 412,
+  re-validate the whole fresh listing (the same rules as ``plan``, and a release
+  signed meanwhile is a conflict) and require NAME to be listed. stdout one
+  ``fetch NAME`` line per stored object whose bytes still need a download.
+* ``ready VERSION BUNDLE NAMES LISTING``: right before signing, the fresh listing
+  must hold exactly the upload list (plus at most a leftover SHA256SUMS), each
+  object proven like in ``plan``. stdout ``fetch NAME`` lines as for ``check``.
+
+A writer can still add an object between ``ready`` and the signer Worker's own
+listing; the bucket offers no lock. The Worker refuses to sign twice, and
+``scripts/release/verify`` checks the signed list against fixed names.
 
 Why these rules: publication must never overwrite an object (every PUT sends
 If-None-Match: *) and must never treat an unexplained object as its own. A
@@ -92,59 +101,88 @@ def compare(bundle, name, listed):
     return "fetch"
 
 
+def survey(bundle, names, objects):
+    """Validate a whole listing that is not signed; return (name, "match"|"fetch") per stored upload.
+
+    Raises Conflict for an object outside the upload list, any size or content
+    mismatch, or an interrupted signature. Shared by every mode so that a 412 and
+    the last check before signing apply exactly the rules of the first listing.
+    """
+    extra = sorted(set(objects) - set(names) - set(SIGNER_FILES))
+    if extra:
+        raise Conflict(f"{extra[0]}: this object is not part of the bundle")
+    if "SHA256SUMS.csig" in objects:
+        raise Conflict("SHA256SUMS.csig: an interrupted signature is left without SHA256SUMS.sig, "
+                       "and the signer would include it in a new manifest")
+    return [(name, compare(bundle, name, objects[name])) for name in names if name in objects]
+
+
 def plan(version, bundle, names_file, listing_file):
     """Print the remaining steps; return the exit status described in the module doc."""
     names = Path(names_file).read_text().splitlines()
     objects = read_listing(listing_file)
-    extra = sorted(set(objects) - set(names) - set(SIGNER_FILES))
-    if extra:
-        raise Conflict(f"{extra[0]}: this object is not part of the bundle")
-    present = [name for name in names if name in objects]
-    steps = [(name, compare(bundle, name, objects[name])) for name in present]
-    signed = SIGNED_MARK in objects
-    if signed:
+    if SIGNED_MARK in objects:
+        extra = sorted(set(objects) - set(names) - set(SIGNER_FILES))
+        if extra:
+            raise Conflict(f"{extra[0]}: this object is not part of the bundle")
         # The signer writes SHA256SUMS, SHA256SUMS.csig, then SHA256SUMS.sig; a signed
         # release lacking one of them, or a bundle object, is broken, never complete.
         missing = next((name for name in (*SIGNER_FILES, *names) if name not in objects), None)
         if missing:
             raise Conflict(f"the release is signed but {missing} is missing")
-    if signed:
-        if any(step == "fetch" for _, step in steps):
+        steps = [compare(bundle, name, objects[name]) for name in names]
+        if "fetch" in steps:
             # Report "complete" only for what was proven; fetching is left to verify.
             print(f"release {version} exists and is signed; run scripts/release/verify {version}", file=sys.stderr)
         else:
             print(f"release {version} exists and is complete (signed, every object matches the bundle); "
                   f"check it with scripts/release/verify {version}", file=sys.stderr)
         return 3
-    if "SHA256SUMS.csig" in objects:
-        raise Conflict("SHA256SUMS.csig: an interrupted signature is left without SHA256SUMS.sig, "
-                       "and the signer would include it in a new manifest")
+    steps = survey(bundle, names, objects)
     for name, step in steps:
         if step == "fetch":
             print(f"fetch {name}")
     for name in names:
         if name not in objects:
             print(f"upload {name}")
-    if present:
+    if steps:
         # Not a claim yet: publish reports it only after every "fetch" step proved its bytes.
-        print(f"stored {len(present)} {len(names)}")
+        print(f"stored {len(steps)} {len(names)}")
     return 0
 
 
-def check(bundle, name, listing_file):
-    """After a 412, the exact key must be listed and must equal the local file."""
+def recheck(bundle, names_file, listing_file, required):
+    """Validate a fresh unsigned listing in which every name in `required` must be stored."""
+    names = Path(names_file).read_text().splitlines()
     objects = read_listing(listing_file)
-    if name not in objects:
-        raise Conflict(f"{name}: the upload was refused as existing, but the object is not listed")
-    print(compare(bundle, name, objects[name]))
-    return 0
+    if SIGNED_MARK in objects:
+        raise Conflict("SHA256SUMS.sig: the release was signed by another run while this one was publishing")
+    steps = survey(bundle, names, objects)
+    for name in required:
+        if name not in objects:
+            return name
+    for name, step in steps:
+        if step == "fetch":
+            print(f"fetch {name}")
+    return None
 
 
 try:
-    if sys.argv[1] == "plan" and len(sys.argv) == 6:
-        status = plan(*sys.argv[2:6])
-    elif sys.argv[1] == "check" and len(sys.argv) == 6:
-        status = check(sys.argv[3], sys.argv[4], sys.argv[5])
+    mode, arguments = sys.argv[1], sys.argv[2:]
+    if mode == "plan" and len(arguments) == 4:
+        status = plan(*arguments)
+    elif mode == "check" and len(arguments) == 5:
+        _, bundle, names_file, name, listing_file = arguments
+        if recheck(bundle, names_file, listing_file, [name]):
+            raise Conflict(f"{name}: the upload was refused as existing, but the object is not listed")
+        status = 0
+    elif mode == "ready" and len(arguments) == 4:
+        _, bundle, names_file, listing_file = arguments
+        names = Path(names_file).read_text().splitlines()
+        missing = recheck(bundle, names_file, listing_file, names)
+        if missing:
+            raise Conflict(f"{missing}: uploaded, but no longer listed before signing")
+        status = 0
     else:
         raise ValueError()
 except Conflict as conflict:

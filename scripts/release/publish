@@ -95,9 +95,13 @@ while read -r step name; do
     code="$(s3_call "$staging/put" --request PUT --header 'If-None-Match: *' \
         --header 'Content-Type: application/octet-stream' --data-binary "@$bundle/$name" "$s3/releases/$version/$name")" || code=000
     if [[ "$code" == 412 ]]; then
+        # Re-validate the whole fresh listing, not only this key: whoever wrote it
+        # may have left other objects too.
         list_prefix "$staging/listing" || exit 1
-        verdict="$(python3 "$state" check "$version" "$bundle" "$name" "$staging/listing")" || exit 1
-        [[ "$verdict" == match ]] || same_bytes "$name" || exit 1
+        python3 "$state" check "$version" "$bundle" "$staging/names" "$name" "$staging/listing" > "$staging/recheck" || exit 1
+        while read -r step fetched; do
+            [[ "$step" != fetch ]] || same_bytes "$fetched" || exit 1
+        done < "$staging/recheck"
         printf '%s already stored with the same bytes\n' "$name" >&2
         stored=1
         continue
@@ -117,8 +121,15 @@ while read -r step name; do
     stored=1
     python3 "$release_root/scripts/release/response.py" uploaded < "$staging/put"
 done < "$staging/plan"
-# Signing comes last: the Worker refuses an already signed release and hashes
-# what the bucket holds, which is now exactly this bundle.
+# Signing comes last. Right before it, list and validate the whole prefix once
+# more: it must hold exactly this bundle, each object proven. A writer could still
+# add an object between this listing and the Worker's own; nothing can lock the
+# bucket, the Worker refuses to sign twice, and verify checks fixed names.
+list_prefix "$staging/listing" || exit 1
+python3 "$state" ready "$version" "$bundle" "$staging/names" "$staging/listing" > "$staging/recheck" || exit 1
+while read -r step fetched; do
+    [[ "$step" != fetch ]] || same_bytes "$fetched" || exit 1
+done < "$staging/recheck"
 # Not retried here: the Worker refuses to sign twice, and a re-run of publish finds
 # every object stored and resumes at this step (or reports a signed release).
 request "$RELEASE_CALLER_TOKEN" --request POST --header 'Content-Type: application/json' \

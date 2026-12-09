@@ -374,6 +374,9 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
     def test_unknown_first_upload_outcome_is_not_called_unwritten(self):
         self.local_publication('edge-20261209T101610Z', scenario='first-upload-unknown')
 
+    def test_whole_prefix_is_revalidated_after_412_and_before_signing(self):
+        self.local_publication('edge-20261209T101610Z', scenario='relist')
+
     def test_conditional_upload_race_is_verified(self):
         self.local_publication('edge-20261209T101610Z', scenario='race')
 
@@ -530,6 +533,22 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                         faults.remove(fault)
                         if fault[2] == 'error':
                             self.respond(500, b'<Error><Code>InternalError</Code></Error>')
+                            return
+                        if fault[2] == 'phantom-412':
+                            # Claims the key exists, but nothing is stored under it.
+                            self.respond(412)
+                            return
+                        if fault[2] == 'stray-then-store':
+                            # Another writer drops an unrelated object; this PUT still succeeds.
+                            store[version + '/intruder'] = b'stray'
+                            store[name] = body
+                            self.respond(200)
+                            return
+                        if fault[2] == 'stray-then-412':
+                            # Another writer stores this very file and an unrelated object.
+                            store[version + '/intruder'] = b'stray'
+                            store[name] = body
+                            self.respond(412)
                             return
                         if fault[2] == 'drop':
                             # Close without any reply: curl sees an empty response (exit 52).
@@ -823,13 +842,14 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             self.assertIn(f'{len(bundle)} of {len(bundle)} objects already stored', third.stderr)
             self.assertEqual(puts(before), [])
         elif scenario == 'pages':
-            # Five stored objects over pages of 2: every page is read and the run resumes.
-            listing['page_size'] = 2
-            kept = sorted(bundle)[:5]
+            # Nine stored objects over pages of 4: every page is read and the run resumes.
+            # The complete bundle still fits in 10 pages, as the relist before signing needs.
+            listing['page_size'] = 4
+            kept = sorted(bundle)[:9]
             keep(*kept)
             result = run('publish')
             published(result)
-            self.assertIn('is partial but resumable: 5 of', result.stderr)
+            self.assertIn('is partial but resumable: 9 of', result.stderr)
             self.assertEqual(sorted(puts()), sorted(set(bundle) - set(kept)))
             self.assertGreaterEqual(sum(1 for m, p in requests if m == 'GET' and p.startswith('/s3/infraternal-builds?')), 3)
         elif scenario == 'page-cap':
@@ -872,6 +892,32 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             self.assertEqual(result.returncode, 1)
             self.assertIn(f'release {version} was not written: uploading VERSION failed (HTTP 403)', result.stderr)
             self.assertNotIn('transient', result.stderr, 'a 403 is final, not retried')
+        elif scenario == 'relist':
+            last = [n for n in bundle if n.startswith('components/')][-1]
+            # A 412 relist validates the whole prefix, not only the refused key (#820 review P2-a).
+            faults.append(('PUT', 'infraternal', 'stray-then-412'))
+            refused_sign = run('publish')
+            self.assertEqual(refused_sign.returncode, 1)
+            self.assertIn('intruder: this object is not part of the bundle', refused_sign.stderr)
+            self.assertFalse(any(m == 'POST' for m, _ in requests), 'never signed with a stray object')
+            for key in [k for k in store if k.startswith(version + '/')]:
+                del store[key]
+            requests.clear()
+            # An object that appears after the last upload is caught by the relist before signing.
+            faults.append(('PUT', last, 'stray-then-store'))
+            result = run('publish')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('intruder: this object is not part of the bundle', result.stderr)
+            self.assertFalse(any(m == 'POST' for m, _ in requests), 'never signed with a stray object')
+            for key in [k for k in store if k.startswith(version + '/')]:
+                del store[key]
+            requests.clear()
+            # A 412 for a key the relist does not show refuses.
+            faults.append(('PUT', 'VERSION', 'phantom-412'))
+            result = run('publish')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('VERSION: the upload was refused as existing, but the object is not listed', result.stderr)
+            self.assertFalse(any(m == 'POST' for m, _ in requests))
         elif scenario == 'first-upload-unknown':
             # A 5xx or a lost connection on the first PUT says nothing about whether it
             # committed: never "was not written" (#820 review P2-d).
