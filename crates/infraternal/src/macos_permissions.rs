@@ -18,6 +18,8 @@
 //! Nothing here prompts, opens a pane or waits unless [`Terminal::may_guide`] says a person is at
 //! a terminal and asked for human-readable output: [`guide`] is for that case only, and
 //! [`report`] reads the state without side effects for everything else (`--json`, pipes, CI).
+//! A person can cancel at any point; the guide then stops before its next step and says nothing
+//! more ([`Probe::stopped`]).
 //!
 //! macOS also asks, the first time a window is shared, whether the capture app may bypass its
 //! private window picker. That answer has no preflight API and no Settings pane, so it cannot be
@@ -150,6 +152,8 @@ pub(crate) trait Probe {
     /// Waits one polling interval. False once the wait is over: the time allowed ran out or the
     /// person cancelled.
     fn wait(&mut self) -> bool;
+    /// True once the person cancelled: nothing more may be asked, opened or shown.
+    fn stopped(&mut self) -> bool;
 }
 
 /// One thing [`guide`] tells the person, in order. The renderer maps these to the shared CLI
@@ -175,6 +179,8 @@ pub(crate) enum Outcome {
     Granted,
     /// It is still off (or unconfirmed) when the wait ended.
     StillOff,
+    /// The person cancelled; nothing more was asked, opened or shown.
+    Cancelled,
 }
 
 /// Guides one permission on a terminal: the reason first, then macOS's prompt where there is
@@ -191,13 +197,22 @@ pub(crate) fn guide(
     if probe.state(permission) == State::Allowed {
         return Outcome::AlreadyAllowed;
     }
+    if probe.stopped() {
+        return Outcome::Cancelled;
+    }
     out(Line::Next(copy::why(permission).to_owned()));
     if permission.has_prompt() {
+        if probe.stopped() {
+            return Outcome::Cancelled;
+        }
         probe.request(permission);
         if probe.state(permission) == State::Allowed {
             out(Line::Done(copy::granted(permission)));
             return Outcome::Granted;
         }
+    }
+    if probe.stopped() {
+        return Outcome::Cancelled;
     }
     if probe.open_pane(permission) {
         out(Line::Next(copy::opened(permission, major)));
@@ -216,8 +231,35 @@ pub(crate) fn guide(
         }
     }
     out(Line::WaitEnd);
+    if probe.stopped() {
+        return Outcome::Cancelled;
+    }
     out(Line::Next(copy::still_off(permission, major)));
     Outcome::StillOff
+}
+
+/// Guides each permission in `permissions` in turn, then, when one of the capture-app
+/// permissions was guided, says what macOS asks the first time a window is shared. Stops at once
+/// when the person cancels, before the next permission and before the note.
+pub(crate) fn guide_all(
+    permissions: &[Permission],
+    major: Option<u32>,
+    probe: &mut dyn Probe,
+    out: &mut dyn FnMut(Line),
+) {
+    let mut guided_capture = false;
+    for permission in permissions {
+        if probe.stopped() {
+            return;
+        }
+        if guide(*permission, major, probe, out) == Outcome::Cancelled {
+            return;
+        }
+        guided_capture |= *permission != Permission::LocalNetwork;
+    }
+    if guided_capture && !probe.stopped() {
+        out(Line::Next(copy::picker_note().to_owned()));
+    }
 }
 
 /// Reads every permission's state without prompting, opening or waiting: the `--json` and
@@ -435,7 +477,7 @@ mod tests {
     //! The guide's order of steps, its promises (reason first, confirm only on a real grant),
     //! and the words, with scripted macOS answers.
     use super::{
-        Line, Outcome, Permission, Probe, State, Terminal, command_result, copy, guide,
+        Line, Outcome, Permission, Probe, State, Terminal, command_result, copy, guide, guide_all,
         not_installed_result, product_major, report,
     };
     use serde_json::json;
@@ -452,6 +494,8 @@ mod tests {
         opens: bool,
         /// How many `wait` calls succeed before the wait is over.
         waits: usize,
+        /// The person cancels once this many calls were made; `None` never.
+        cancel_after: Option<usize>,
     }
 
     impl Script {
@@ -462,6 +506,7 @@ mod tests {
                 calls: Vec::new(),
                 opens: true,
                 waits,
+                cancel_after: None,
             }
         }
 
@@ -497,7 +542,11 @@ mod tests {
                 return false;
             }
             self.waits -= 1;
-            true
+            !self.stopped()
+        }
+        fn stopped(&mut self) -> bool {
+            self.cancel_after
+                .is_some_and(|calls| self.calls.len() >= calls)
         }
     }
 
@@ -696,6 +745,62 @@ mod tests {
         ] {
             assert!(!other.may_guide(), "{other:?}");
         }
+    }
+
+    /// A cancel before the prompt asks and opens nothing more; a cancel during the wait clears
+    /// the progress line and prints no "still off" step.
+    #[test]
+    fn a_cancel_stops_the_guide_before_its_next_step() {
+        let mut script = Script::new(&[State::Off], 5);
+        script.cancel_after = Some(1);
+        let (outcome, lines) = run(Permission::ScreenRecording, Some(26), &mut script);
+        assert_eq!(outcome, Outcome::Cancelled);
+        assert_eq!(lines, Vec::<Line>::new());
+        assert_eq!(script.calls, ["state screen_recording"]);
+
+        let mut script = Script::new(&[State::Off], 5);
+        // state, request, state, open, state, then the wait sees the cancel.
+        script.cancel_after = Some(5);
+        let (outcome, lines) = run(Permission::ScreenRecording, Some(26), &mut script);
+        assert_eq!(outcome, Outcome::Cancelled);
+        assert_eq!(lines.last(), Some(&Line::WaitEnd));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| matches!(line, Line::Next(text) if text.contains("still off")))
+        );
+    }
+
+    /// Guiding several permissions stops at a cancel: the next permission is neither requested
+    /// nor opened, and the window-picker note is not shown.
+    #[test]
+    fn a_cancel_stops_before_the_next_permission_and_the_note() {
+        let mut script = Script::new(&[State::Off], 0);
+        // The first permission runs to its wait (state, request, state, open, state, wait).
+        script.cancel_after = Some(6);
+        let mut lines = Vec::new();
+        guide_all(&Permission::CAPTURE, Some(26), &mut script, &mut |line| {
+            lines.push(line);
+        });
+        assert!(
+            !script
+                .calls
+                .iter()
+                .any(|call| call.contains("accessibility")),
+            "{:?}",
+            script.calls
+        );
+        assert!(!lines.contains(&Line::Next(copy::picker_note().to_owned())));
+
+        let mut script = Script::new(&[State::Off, State::Allowed], 0);
+        let mut lines = Vec::new();
+        guide_all(&Permission::CAPTURE, Some(26), &mut script, &mut |line| {
+            lines.push(line);
+        });
+        assert_eq!(
+            lines.last(),
+            Some(&Line::Next(copy::picker_note().to_owned()))
+        );
     }
 
     /// The `permissions` exit status and JSON (D303): 0 only when everything that applies is

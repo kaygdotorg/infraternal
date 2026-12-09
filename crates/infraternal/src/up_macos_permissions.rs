@@ -9,7 +9,7 @@
 
 use super::{Cancellation, Paths};
 use crate::cli::output::{Progress, emit};
-use crate::macos_permissions::{self, Line, Outcome, Permission, Probe, State, Terminal, copy};
+use crate::macos_permissions::{self, Line, Permission, Probe, State, Terminal, copy};
 use infraternal_plugin_api::present::{self, Glyph, OutputStyle, Tone};
 use infraternal_plugin_mesh::macos_local_network::{self, LocalNetwork};
 use std::{
@@ -61,7 +61,7 @@ struct MacProbe {
     local_network: PathBuf,
     /// The installed capture app's program, when this install has app windows.
     capture: Option<PathBuf>,
-    /// When the current wait gives up; set by [`MacProbe::start`].
+    /// When the current wait gives up; set by [`MacProbe::start`] as each pane opens.
     deadline: Instant,
     /// Set when the person cancels; the next [`Probe::wait`] ends the wait.
     stop: Arc<AtomicBool>,
@@ -152,6 +152,8 @@ impl Probe for MacProbe {
     }
 
     fn open_pane(&mut self, permission: Permission) -> bool {
+        // The pane opens once per permission, right before its wait: each wait gets full patience.
+        self.start();
         Command::new(OPEN)
             .arg(permission.pane_url())
             .stdin(Stdio::null())
@@ -168,6 +170,10 @@ impl Probe for MacProbe {
         // sleep: macOS announces no grant to another process, so the guide asks again.
         std::thread::sleep(POLL);
         !self.stop.load(Ordering::Acquire)
+    }
+
+    fn stopped(&mut self) -> bool {
+        self.stop.load(Ordering::Acquire)
     }
 }
 
@@ -224,12 +230,13 @@ impl Render {
     }
 }
 
-/// Guides `permission` on this terminal and returns how it ended. Blocks while it waits.
-fn guide_one(permission: Permission, probe: &mut MacProbe, render: &mut Render) -> Outcome {
-    probe.start();
-    macos_permissions::guide(permission, macos_major(), probe, &mut |line| {
+/// Guides `permissions` on this terminal, in order, then the window-picker note when a
+/// capture-app permission was guided. Blocks while it waits; stops at a cancel.
+fn guide_on_terminal(permissions: &[Permission], probe: &mut MacProbe) {
+    let mut render = Render::new();
+    macos_permissions::guide_all(permissions, macos_major(), probe, &mut |line| {
         render.show(line);
-    })
+    });
 }
 
 /// `up`'s Local Network step on a terminal, after the agent's first answer was not "allowed":
@@ -249,8 +256,7 @@ pub(super) async fn guide_local_network(
         stop: Arc::clone(&stop),
     };
     let task = tokio::task::spawn_blocking(move || {
-        let mut render = Render::new();
-        guide_one(Permission::LocalNetwork, &mut probe, &mut render)
+        guide_on_terminal(&[Permission::LocalNetwork], &mut probe);
     });
     if let Err(error) = cancelled.during(task).await {
         stop.store(true, Ordering::Release);
@@ -321,13 +327,10 @@ pub(super) async fn offer_capture(paths: &Paths, json_output: bool, cancelled: &
     }
     let mut probe = probe;
     let task = tokio::task::spawn_blocking(move || {
-        let mut render = Render::new();
-        for permission in missing {
-            guide_one(permission, &mut probe, &mut render);
-        }
-        render.show(Line::Next(copy::picker_note().to_owned()));
+        guide_on_terminal(&missing, &mut probe);
     });
     if cancelled.during(task).await.is_err() {
+        // The blocking thread sees this before its next step and stops there.
         stop.store(true, Ordering::Release);
     }
 }
@@ -348,22 +351,16 @@ pub(crate) fn run_command(json_output: bool) -> ExitCode {
     let mut probe = MacProbe::new(&paths, Arc::new(AtomicBool::new(false)));
     let capture = probe.capture.is_some();
     if guided(json_output) {
-        let mut render = Render::new();
-        let mut guided_capture = false;
-        for (permission, state) in macos_permissions::report(&mut probe, capture) {
-            let wanted = match permission {
+        let wanted: Vec<Permission> = macos_permissions::report(&mut probe, capture)
+            .into_iter()
+            .filter(|(permission, state)| match permission {
                 // Only a refusal can be fixed in the pane; an unknown answer is reported below.
-                Permission::LocalNetwork => state == State::Off,
-                _ => capture && state != State::Allowed,
-            };
-            if wanted {
-                guided_capture |= permission != Permission::LocalNetwork;
-                guide_one(permission, &mut probe, &mut render);
-            }
-        }
-        if guided_capture {
-            render.show(Line::Next(copy::picker_note().to_owned()));
-        }
+                Permission::LocalNetwork => *state == State::Off,
+                _ => capture && *state != State::Allowed,
+            })
+            .map(|(permission, _)| permission)
+            .collect();
+        guide_on_terminal(&wanted, &mut probe);
     }
     let states = macos_permissions::report(&mut probe, capture);
     let (result, exit) = macos_permissions::command_result(&states, capture);
