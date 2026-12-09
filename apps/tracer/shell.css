@@ -620,18 +620,27 @@
    the tap-to-top). Opacity is animated on the blur layers themselves and never on the element that holds them: an ancestor with an opacity below 1 is a backdrop
    root, which would leave the blur nothing to blur. */
 .sh-compact-title { display: none; }
-.sh-root[data-phone] { --sh-row-top: 1.125rem; --sh-row-h: calc(env(safe-area-inset-top) + var(--sh-row-top) + 2.75rem); }
-/* Why the row starts 1.125rem (18 px) below the safe area. Safari draws its own soft edge over the top of the page, and in a tab that edge reaches about 30 pt
-   below the viewport's top (measured on the iPhone 17 Pro simulator: with our band removed the words at the top of the row still read grey; moved down 8 pt they
-   were grey, 14 pt nearly white, 18 pt white). The words must sit below it. In the home-screen app the page already starts below the status bar and has no such
-   edge, so the row needs only a small gap there. */
+/* The row's size is measured from what it holds, so the blur band under it stays thin (owner, 2026-12-09, a narrow desktop window: "i feel like at this width the
+   progressive blur is too vertically long? can we reduce its length?"; it was 82 px, about two list rows, everywhere):
+   - `--sh-row-top`, the gap above the words: 6 px, and 18 px only in an iPhone Safari tab (below).
+   - `--sh-row-line`, the words' line: a 44 px touch target with a finger, a 36 px desktop control with a mouse (TASTE "Platform-sized controls").
+   - `--sh-band-tail`, how far the blur reaches below the words: 1.5 % of the viewport's height, between 6 and 20 px.
+   On a 900 px tall desktop window that is 6 + 36 + 13.5 = 55.5 px; on an iPhone 15 in Safari 59 + 18 + 44 + 12.8 = 134 px, of which the status bar is 59. */
+.sh-root[data-phone] { --sh-row-top: 0.375rem; --sh-row-line: 2.75rem; --sh-band-tail: clamp(0.375rem, 1.5svh, 1.25rem); --sh-row-h: calc(env(safe-area-inset-top) + var(--sh-row-top) + var(--sh-row-line)); }
+@media (pointer: fine) { .sh-root[data-phone] { --sh-row-line: 2.25rem; } }
+/* Why an iPhone Safari tab starts the row 1.125rem (18 px) below the safe area. Safari draws its own soft edge over the top of the page, and in a tab that edge
+   reaches about 30 pt below the viewport's top (measured on the iPhone 17 Pro simulator: with our band removed the words at the top of the row still read grey; moved
+   down 8 pt they were grey, 14 pt nearly white, 18 pt white). The words must sit below it. Only iOS has that edge and only iOS knows `-webkit-touch-callout`; in the
+   home-screen app the page already starts below the status bar and has no such edge, so the row keeps the small gap there. A desktop browser never had the edge, so
+   a narrow desktop window no longer pays 12 px of blur for it. */
+@supports (-webkit-touch-callout: none) { .sh-root[data-phone] { --sh-row-top: 1.125rem; } }
 @media (display-mode: standalone) { .sh-root[data-phone] { --sh-row-top: 0.375rem; } }
 .sh-root[data-phone] .sh-compact-title { position: absolute; top: 0; left: 0; z-index: calc(var(--z-content) + 2); display: block; box-sizing: border-box; width: 100%; height: var(--sh-row-h); margin: 0; padding: 0; border: 0; background: none; color: var(--fg); pointer-events: none; }
-.sh-root .sh-compact-title .sh-compact-band { inset: 0; z-index: 0; visibility: visible; --ui-edge-run: calc((var(--sh-row-h) + 1.25rem) / 1.15); --ui-edge-blur: 4px; --ui-edge-wash: 0%; bottom: -1.25rem; } /* 4 px at the strongest and no wash of the page colour: nothing dims the content under the header (owner, 2026-12-06). The band reaches 1.25 rem below the words so the blur starts just under them and fades out. */
+.sh-root .sh-compact-title .sh-compact-band { inset: 0; z-index: 0; visibility: visible; --ui-edge-run: calc((var(--sh-row-h) + var(--sh-band-tail)) / 1.15); --ui-edge-blur: 4px; --ui-edge-wash: 0%; bottom: calc(-1 * var(--sh-band-tail)); } /* 4 px at the strongest and no wash of the page colour: nothing dims the content under the header (owner, 2026-12-06). The band reaches `--sh-band-tail` below the words so the blur starts just under them and fades out. */
 .sh-root .sh-compact-band::after { content: ""; }
 .sh-compact-band > i, .sh-compact-band::after { opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
 .sh-compact-title[data-on] .sh-compact-band > i, .sh-compact-title[data-on] .sh-compact-band::after { opacity: 1; }
-.sh-compact-text { position: relative; z-index: 1; display: block; box-sizing: border-box; height: 100%; padding: calc(env(safe-area-inset-top) + var(--sh-row-top)) var(--sh-inset) 0; font: 600 var(--text-body)/2.75rem var(--sh-heading-font, var(--font-ui)); letter-spacing: var(--ui-tracking); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
+.sh-compact-text { position: relative; z-index: 1; display: block; box-sizing: border-box; height: 100%; padding: calc(env(safe-area-inset-top) + var(--sh-row-top)) var(--sh-inset) 0; font: 600 var(--text-body)/var(--sh-row-line) var(--sh-heading-font, var(--font-ui)); letter-spacing: var(--ui-tracking); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
 .sh-compact-title[data-on] .sh-compact-text { opacity: 1; }
 /* The page's own top edge is the sticky row's: its blur is the band's, so only the scroller's mask (the rows' fade) stays. */
 .sh-root[data-phone] .sh-body > .ui-edge[data-side="top"] { display: none; }
