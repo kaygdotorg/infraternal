@@ -565,6 +565,27 @@ impl RecoveryState {
 /// The system manager's unit directory.
 const SYSTEMD_UNIT_ROOT: &str = "/etc/systemd/system";
 
+/// The fixed boot-time undo unit that the infraternal NixOS module declares
+/// (`install_scope::NIXOS_MODULE`, #795).
+const NIXOS_UNDO_UNIT: &str = "/etc/systemd/system/infraternal-agent-undo.service";
+
+/// How a transaction's guard survives a reboot that cuts the move off.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum BootLayer {
+    /// Write a boot unit for this transaction into the unit directory, enable
+    /// it, and remove it when the guard is disarmed. This is every distribution
+    /// except NixOS.
+    TransactionUnit,
+    /// NixOS builds the unit directory from the person's configuration,
+    /// read-only, so nothing can be written there, and even removing a missing
+    /// file from it fails (EROFS). There the infraternal NixOS module's fixed
+    /// undo unit at this path runs every undo script left in the guard folder at
+    /// boot, so the guard only writes its scripts. The unit must exist before
+    /// the guard is armed: without it a reboot mid-move would leave the move
+    /// half done.
+    Module(PathBuf),
+}
+
 /// Paths used by the production guard and its filesystem tests.
 struct GuardConfig {
     /// Parent directory for per-transaction undo scripts.
@@ -573,18 +594,26 @@ struct GuardConfig {
     unit_root: PathBuf,
     /// Root install base whose journal binds this guard's undo script.
     install_base: PathBuf,
+    /// How the guard reaches the next boot.
+    boot: BootLayer,
     #[cfg(test)]
     /// Scratch parent removed after a guard lifecycle test.
     scratch_root: PathBuf,
 }
 
 impl GuardConfig {
-    /// Use the fixed root-owned host paths for a real promotion.
+    /// Use the fixed root-owned host paths for a real promotion. NixOS marks
+    /// itself with `/etc/NIXOS`; there the boot layer is the module's unit.
     fn system() -> Self {
         Self {
             guard_root: PathBuf::from(GUARD_ROOT),
             unit_root: PathBuf::from(SYSTEMD_UNIT_ROOT),
             install_base: PathBuf::from(INSTALL_BASE),
+            boot: if Path::new("/etc/NIXOS").exists() {
+                BootLayer::Module(PathBuf::from(NIXOS_UNDO_UNIT))
+            } else {
+                BootLayer::TransactionUnit
+            },
             #[cfg(test)]
             scratch_root: PathBuf::new(),
         }
@@ -609,8 +638,12 @@ struct GuardFiles {
     undo: PathBuf,
     /// The watcher script path in the private directory.
     watcher_script: PathBuf,
-    /// Boot unit file for this transaction.
+    /// Boot unit file for this transaction. It is only a name when
+    /// `boot_unit` is false: nothing is written there and nothing removed.
     unit: PathBuf,
+    /// Whether this guard writes and enables its own boot unit
+    /// ([`BootLayer::TransactionUnit`]).
+    boot_unit: bool,
     /// Independent watcher unit name for this transaction.
     watcher: String,
     /// Durable install marker checked by delayed cleanup.
@@ -852,6 +885,7 @@ fn guard_paths(config: &GuardConfig, transaction: uuid::Uuid, _pid: u32) -> Guar
         undo: config.guard_root.join(&suffix).join("undo"),
         watcher_script: config.guard_root.join(&suffix).join("watcher"),
         unit: config.unit_root.join(unit_name),
+        boot_unit: config.boot == BootLayer::TransactionUnit,
         watcher: format!("infraternal-promotion-watch-{suffix}.service"),
         committed: config.install_base.join(COMMITTED_TRANSACTION),
     }
@@ -875,16 +909,24 @@ fn transaction_undo_script(
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
             .to_string_lossy(),
     );
-    let unit = shell_quote(&files.unit.to_string_lossy());
-    let wants = shell_quote(
-        &files
-            .unit
-            .parent()
-            .unwrap_or_else(|| Path::new(SYSTEMD_UNIT_ROOT))
-            .join("multi-user.target.wants")
-            .join(files.unit.file_name().unwrap_or_default())
-            .to_string_lossy(),
-    );
+    // Without its own boot unit (NixOS), both names stay empty and the cleanup
+    // touches nothing in the read-only unit directory.
+    let (unit, wants) = if files.boot_unit {
+        (
+            shell_quote(&files.unit.to_string_lossy()),
+            shell_quote(
+                &files
+                    .unit
+                    .parent()
+                    .unwrap_or_else(|| Path::new(SYSTEMD_UNIT_ROOT))
+                    .join("multi-user.target.wants")
+                    .join(files.unit.file_name().unwrap_or_default())
+                    .to_string_lossy(),
+            ),
+        )
+    } else {
+        ("''".to_owned(), "''".to_owned())
+    };
     let directory = shell_quote(&files.directory.to_string_lossy());
     let transaction = shell_quote(&transaction.simple().to_string());
     let cat = shell_quote(&fixed_root_binary("cat")?.to_string_lossy());
@@ -897,7 +939,7 @@ fn transaction_undo_script(
         "''".to_owned()
     };
     Ok(format!(
-        "#!/bin/sh\nset -eu\nactive={active}\ncommitted={committed}\nguard_root={guard_root}\nunit={unit}\nwants={wants}\ndirectory={directory}\ntransaction={transaction}\ncat={cat}\nrm={rm}\nrmdir={rmdir}\nsystemctl={systemctl}\nown={own}\n# Remove only this transaction's guard after a safe terminal state.\ncleanup_guard() {{\n  \"$rm\" -f -- \"$wants\" \"$unit\"\n  if [ -e \"$wants\" ] || [ -L \"$wants\" ]; then exit 1; fi\n  if [ -e \"$unit\" ] || [ -L \"$unit\" ]; then exit 1; fi\n  \"$systemctl\" --system daemon-reload\n  if [ -n \"$own\" ]; then\n    \"$rm\" -rf -- \"$own\"\n    if [ -e \"$own\" ] || [ -L \"$own\" ]; then exit 1; fi\n  fi\n  \"$rm\" -rf -- \"$directory\"\n  if [ -e \"$directory\" ] || [ -L \"$directory\" ]; then exit 1; fi\n  if [ -d \"$guard_root\" ] && [ ! -L \"$guard_root\" ]; then\n    \"$rmdir\" --ignore-fail-on-non-empty -- \"$guard_root\"\n  elif [ -e \"$guard_root\" ] || [ -L \"$guard_root\" ]; then\n    exit 1\n  fi\n}}\nif [ -e \"$committed\" ] || [ -L \"$committed\" ]; then\n  if [ ! -f \"$committed\" ] || [ -L \"$committed\" ]; then exit 1; fi\n  committed_transaction=$(\"$cat\" \"$committed\")\n  if [ \"$committed_transaction\" = \"$transaction\" ]; then cleanup_guard; exit 0; fi\nfi\nif [ ! -e \"$active\" ] && [ ! -L \"$active\" ]; then cleanup_guard; exit 0; fi\nif [ ! -f \"$active\" ] || [ -L \"$active\" ]; then exit 1; fi\nactive_transaction=$(\"$cat\" \"$active\")\nif [ \"$active_transaction\" != \"$transaction\" ]; then cleanup_guard; exit 0; fi\n( {rollback} )\ncleanup_guard\n"
+        "#!/bin/sh\nset -eu\nactive={active}\ncommitted={committed}\nguard_root={guard_root}\nunit={unit}\nwants={wants}\ndirectory={directory}\ntransaction={transaction}\ncat={cat}\nrm={rm}\nrmdir={rmdir}\nsystemctl={systemctl}\nown={own}\n# Remove only this transaction's guard after a safe terminal state.\ncleanup_guard() {{\n  if [ -n \"$unit\" ]; then\n  \"$rm\" -f -- \"$wants\" \"$unit\"\n  if [ -e \"$wants\" ] || [ -L \"$wants\" ]; then exit 1; fi\n  if [ -e \"$unit\" ] || [ -L \"$unit\" ]; then exit 1; fi\n  \"$systemctl\" --system daemon-reload\n  fi\n  if [ -n \"$own\" ]; then\n    \"$rm\" -rf -- \"$own\"\n    if [ -e \"$own\" ] || [ -L \"$own\" ]; then exit 1; fi\n  fi\n  \"$rm\" -rf -- \"$directory\"\n  if [ -e \"$directory\" ] || [ -L \"$directory\" ]; then exit 1; fi\n  if [ -d \"$guard_root\" ] && [ ! -L \"$guard_root\" ]; then\n    \"$rmdir\" --ignore-fail-on-non-empty -- \"$guard_root\"\n  elif [ -e \"$guard_root\" ] || [ -L \"$guard_root\" ]; then\n    exit 1\n  fi\n}}\nif [ -e \"$committed\" ] || [ -L \"$committed\" ]; then\n  if [ ! -f \"$committed\" ] || [ -L \"$committed\" ]; then exit 1; fi\n  committed_transaction=$(\"$cat\" \"$committed\")\n  if [ \"$committed_transaction\" = \"$transaction\" ]; then cleanup_guard; exit 0; fi\nfi\nif [ ! -e \"$active\" ] && [ ! -L \"$active\" ]; then cleanup_guard; exit 0; fi\nif [ ! -f \"$active\" ] || [ -L \"$active\" ]; then exit 1; fi\nactive_transaction=$(\"$cat\" \"$active\")\nif [ \"$active_transaction\" != \"$transaction\" ]; then cleanup_guard; exit 0; fi\n( {rollback} )\ncleanup_guard\n"
     ))
 }
 
@@ -1084,8 +1126,20 @@ async fn arm_guard_for_relay<R: GuardCommandRunner>(
         io::Error::other("a working systemd system manager is required for root promotion")
     })?;
     let prepared = (|| {
+        match &config.boot {
+            BootLayer::TransactionUnit => {
+                ensure_guard_directory(&config.unit_root, false, 0o755)?;
+            }
+            BootLayer::Module(unit) => {
+                if std::fs::metadata(unit).is_err() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "a root upgrade on NixOS needs the infraternal NixOS module",
+                    ));
+                }
+            }
+        }
         ensure_guard_directory(&config.guard_root, true, 0o700)?;
-        ensure_guard_directory(&config.unit_root, false, 0o755)?;
         ensure_guard_directory(&files.directory, false, 0o700).or_else(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 ensure_guard_directory(&files.directory, true, 0o700)
@@ -1093,7 +1147,7 @@ async fn arm_guard_for_relay<R: GuardCommandRunner>(
                 Err(error)
             }
         })?;
-        if std::fs::symlink_metadata(&files.unit).is_ok() {
+        if files.boot_unit && std::fs::symlink_metadata(&files.unit).is_ok() {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
         let systemctl_binary = runner.systemctl_binary()?;
@@ -1108,19 +1162,26 @@ async fn arm_guard_for_relay<R: GuardCommandRunner>(
         let watcher = watcher_script(&files, std::process::id())?;
         write_guard_file(&files.undo, undo.as_bytes(), 0o600)?;
         write_guard_file(&files.watcher_script, watcher.as_bytes(), 0o700)?;
-        write_guard_file(&files.unit, guard_unit(&files).as_bytes(), 0o644)?;
+        if files.boot_unit {
+            write_guard_file(&files.unit, guard_unit(&files).as_bytes(), 0o644)?;
+        }
         Ok(())
     })();
     if let Err(error) = prepared {
         return Err(fail_guard_setup(config, &files, runner, error).await);
     }
-    for operation in [
-        "daemon-reload",
-        "enable",
-        "is-enabled",
-        "start",
-        "is-active",
-    ] {
+    let operations: &[&str] = if files.boot_unit {
+        &[
+            "daemon-reload",
+            "enable",
+            "is-enabled",
+            "start",
+            "is-active",
+        ]
+    } else {
+        &["start", "is-active"]
+    };
+    for &operation in operations {
         if let Err(error) = runner.run(operation, &files).await {
             return Err(fail_guard_setup(
                 config,
@@ -1161,7 +1222,12 @@ async fn disarm_guard_with<R: GuardCommandRunner>(
     runner: &R,
 ) -> io::Result<()> {
     let mut failures = Vec::new();
-    for operation in ["stop", "disable"] {
+    let operations: &[&str] = if files.boot_unit {
+        &["stop", "disable"]
+    } else {
+        &["stop"]
+    };
+    for &operation in operations {
         if let Err(error) = runner.run(operation, files).await {
             failures.push(format!("{operation}: {error}"));
         }
@@ -1172,7 +1238,12 @@ async fn disarm_guard_with<R: GuardCommandRunner>(
         .unwrap_or_else(|| Path::new(SYSTEMD_UNIT_ROOT))
         .join("multi-user.target.wants")
         .join(files.unit.file_name().unwrap_or_default());
-    for path in [&wants, &files.unit] {
+    let unit_files = if files.boot_unit {
+        vec![&wants, &files.unit]
+    } else {
+        Vec::new()
+    };
+    for path in unit_files {
         if let Err(error) = remove_guard_path(path, false) {
             failures.push(format!("remove {}: {error}", path.display()));
         }
@@ -1183,7 +1254,9 @@ async fn disarm_guard_with<R: GuardCommandRunner>(
     if let Err(error) = remove_empty_guard_root(&config.guard_root) {
         failures.push(format!("remove {}: {error}", config.guard_root.display()));
     }
-    if let Err(error) = runner.run("daemon-reload", files).await {
+    if files.boot_unit
+        && let Err(error) = runner.run("daemon-reload", files).await
+    {
         failures.push(format!("daemon-reload: {error}"));
     }
     if failures.is_empty() {
@@ -1520,6 +1593,7 @@ mod tests {
             guard_root: scratch_root.join("promotion"),
             unit_root: scratch_root.join("systemd"),
             install_base: scratch_root.join("install"),
+            boot: BootLayer::TransactionUnit,
             scratch_root,
         };
         std::fs::create_dir_all(&config.unit_root).unwrap();
@@ -2578,6 +2652,83 @@ mod tests {
         assert!(status.success());
         assert!(!rolled_back.exists());
         assert_guard_fixture_removed(&files);
+    }
+
+    /// The NixOS module's undo unit, as a scratch file, for a config whose boot
+    /// layer is the module (#795). The unit directory stays empty and
+    /// read-only, as on NixOS.
+    fn module_guard_config() -> GuardConfig {
+        use std::os::unix::fs::PermissionsExt;
+        let mut config = test_guard_config();
+        let unit = config.scratch_root.join("module-undo.service");
+        std::fs::write(&unit, b"# infraternal nixos module\n").unwrap();
+        config.boot = BootLayer::Module(unit);
+        std::fs::set_permissions(&config.unit_root, std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        config
+    }
+
+    /// On NixOS the guard writes only its scripts: no boot unit, no enable, and a
+    /// disarm that never touches the read-only unit directory (#795).
+    #[tokio::test]
+    async fn a_module_boot_layer_writes_no_unit_and_still_arms_the_watcher() {
+        use std::os::unix::fs::PermissionsExt;
+        let config = module_guard_config();
+        let runner = TestGuardCommands::successful();
+        let files = arm_guard_with(&config, uuid::Uuid::from_u128(0xd), "true", &runner)
+            .await
+            .unwrap();
+        assert!(!files.boot_unit);
+        assert!(files.undo.is_file() && files.watcher_script.is_file());
+        assert!(!files.unit.exists(), "a boot unit was written");
+        assert_eq!(
+            *runner.calls.lock().unwrap(),
+            ["show", "start", "is-active"]
+        );
+        disarm_guard_with(&config, &files, &runner).await.unwrap();
+        assert!(!files.directory.exists());
+        assert!(!runner.called("disable") && !runner.called("daemon-reload"));
+        std::fs::set_permissions(&config.unit_root, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+
+    /// The undo of a guard without its own boot unit retires only the guard
+    /// folder and never calls the manager: on NixOS there is no unit to reload.
+    #[test]
+    fn a_module_boot_layer_undo_touches_no_unit() {
+        use std::os::unix::fs::PermissionsExt;
+        let config = module_guard_config();
+        let transaction = uuid::Uuid::from_u128(0xd1);
+        let files = guard_paths(&config, transaction, 100);
+        std::fs::create_dir_all(&files.directory).unwrap();
+        std::fs::write(&files.undo, b"#!/bin/sh\nexit 0\n").unwrap();
+        let status = run_transaction_undo(
+            &config,
+            &files,
+            transaction,
+            "true",
+            Path::new("/bin/false"),
+        );
+        assert!(status.success());
+        assert!(!files.directory.exists(), "guard directory remains");
+        std::fs::set_permissions(&config.unit_root, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+
+    /// Without the module's undo unit, arming refuses before it writes anything:
+    /// a reboot mid-move must never leave the move half done (#795).
+    #[tokio::test]
+    async fn a_module_boot_layer_without_the_module_refuses() {
+        let mut config = test_guard_config();
+        config.boot = BootLayer::Module(config.scratch_root.join("missing.service"));
+        let runner = TestGuardCommands::successful();
+        let error = arm_guard_with(&config, uuid::Uuid::from_u128(0xe), "true", &runner)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("NixOS module"), "{error}");
+        assert!(!config.guard_root.exists());
+        assert!(!runner.called("start"));
     }
 
     /// A failed systemd reload is visible and does not erase the transaction's undo script.
