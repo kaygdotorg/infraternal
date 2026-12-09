@@ -71,6 +71,11 @@ export const SECTION_ICON: Record<string, string> = {
    */
   palette: '<path d="M12 3.5a8.5 8.5 0 0 0 0 17c1.1 0 1.8-.8 1.8-1.8 0-.5-.2-.9-.5-1.2-.3-.3-.5-.8-.5-1.2 0-1 .8-1.8 1.8-1.8h2.1a3.8 3.8 0 0 0 3.8-3.8c0-4-3.8-7.2-8.5-7.2z"/><path d="M7.5 11.5h.01M9.5 7.5h.01M14.5 7.5h.01"/>',
   /**
+   * A plug on its cord: Settings → Connection, this app's own link to the server. Not the mesh's node graph, which is the
+   * top-level Mesh row's mark, and not the chain, which is Mesh → Connections.
+   */
+  plug: '<path d="M9 3.5v4M15 3.5v4"/><path d="M6.5 7.5h11v3a5.5 5.5 0 0 1-11 0z"/><path d="M12 16v4.5"/>',
+  /**
    * A puzzle piece, the usual picture of something a browser adds on: Settings → Browser Extension. Round tabs on narrow necks
    * in the middle of the top and right edges, so it still reads as a piece at 16 px. The body and tabs span 3.7 to 20.3 both ways.
    */
