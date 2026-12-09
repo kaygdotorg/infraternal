@@ -600,6 +600,8 @@ pub(super) struct SetListOutcome {
     pub serving: Option<u16>,
     /// Whether the local WebSocket stream entrance is listening.
     pub websocket: bool,
+    /// Why the relay role could not bind its port, when it could not.
+    pub bind_refused: Option<crate::relay_list::BindRefused>,
 }
 
 impl SetListOutcome {
@@ -609,6 +611,7 @@ impl SetListOutcome {
             accepted: true,
             serving: None,
             websocket: false,
+            bind_refused: None,
         }
     }
 }
@@ -787,21 +790,16 @@ impl RelayManager {
         refresh_dns: impl FnOnce() -> R,
     ) -> SetListOutcome {
         lock(&self.state).relay_directory = directory.map(std::path::Path::to_owned);
-        let (accepted, serving, websocket) = self.set_role(list, directory);
+        let role = self.set_role(list, directory);
         let ready = self.install_relays(&list.relays, refresh_dns);
         if let Err(error) = ready {
             tracing::warn!(%error, "relay: host DNS could not be updated");
             return SetListOutcome {
                 accepted: false,
-                serving,
-                websocket,
+                ..role
             };
         }
-        SetListOutcome {
-            accepted,
-            serving,
-            websocket,
-        }
+        role
     }
 
     /// Retries saved or deferred intent on activation. Returns true when a path can start.
@@ -1171,17 +1169,14 @@ impl RelayManager {
         });
     }
 
-    /// Run the relay role `list.serve` asks for, if any, and return its bound port.
-    fn set_role(
-        &self,
-        list: &RelayList,
-        directory: Option<&std::path::Path>,
-    ) -> (bool, Option<u16>, bool) {
+    /// Run the relay role `list.serve` asks for, if any, and say how it went: its
+    /// bound port, its stream entrance, or why its port could not be bound.
+    fn set_role(&self, list: &RelayList, directory: Option<&std::path::Path>) -> SetListOutcome {
         let Some(serve) = &list.serve else {
             if let Some(role) = lock(&self.state).role.take() {
                 self.spawn(role.relay.close());
             }
-            return (true, None, false);
+            return SetListOutcome::unchanged();
         };
         let revoked: HashSet<HostId> = serve
             .revoked
@@ -1216,18 +1211,22 @@ impl RelayManager {
             } else if role.bridge.is_none() {
                 role.bridge = self.open_bridge(&role.relay, directory);
             }
-            return (
+            return SetListOutcome {
                 accepted,
-                role.relay.local_addr().ok().map(|address| address.port()),
-                role.bridge.is_some(),
-            );
+                serving: role.relay.local_addr().ok().map(|address| address.port()),
+                websocket: role.bridge.is_some(),
+                bind_refused: None,
+            };
         }
         if let Some(old) = state.role.take() {
             self.spawn(old.relay.close());
         }
         let Ok(credentials) = Credentials::from_pem(&serve.leaf, &serve.roots) else {
             tracing::warn!("relay: the relay leaf was refused; not serving");
-            return (false, None, false);
+            return SetListOutcome {
+                accepted: false,
+                ..SetListOutcome::unchanged()
+            };
         };
         let revoked = Arc::new(RwLock::new(revoked));
         let admission: Admission = {
@@ -1241,7 +1240,10 @@ impl RelayManager {
         };
         let Some(runtime) = self.handle() else {
             tracing::warn!("relay: no runtime; not serving");
-            return (false, None, false);
+            return SetListOutcome {
+                accepted: false,
+                ..SetListOutcome::unchanged()
+            };
         };
         let _entered = runtime.enter();
         let listen = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), serve.port);
@@ -1264,25 +1266,31 @@ impl RelayManager {
                     leaf: serve.leaf.clone(),
                     roots: serve.roots.clone(),
                 });
-                (true, port, websocket)
+                SetListOutcome {
+                    accepted: true,
+                    serving: port,
+                    websocket,
+                    bind_refused: None,
+                }
             }
             Err(error) => {
                 // The relay is on by default, so a taken port is the likeliest way for it to be
-                // missing; say what happened and both ways out, not only the OS error.
-                let reason = match error.kind() {
-                    std::io::ErrorKind::AddrInUse => "another program already uses it",
-                    std::io::ErrorKind::PermissionDenied => "this account may not bind it",
-                    _ => "the system refused it",
-                };
+                // missing; say what happened and both ways out, not only the OS error. The
+                // cause also goes back in the reply, for the server's own journal.
+                let refused = crate::relay_list::BindRefused::from_kind(error.kind());
                 tracing::error!(
                     port = serve.port,
                     %error,
-                    "relay: not serving: UDP port {} could not be bound ({reason}); start the \
+                    "relay: not serving: UDP port {} could not be bound ({}); start the \
                      server with --relay-port <port> to use another port, or --no-relay to turn \
                      the relay off",
-                    serve.port
+                    serve.port,
+                    refused.reason()
                 );
-                (true, None, false)
+                SetListOutcome {
+                    bind_refused: Some(refused),
+                    ..SetListOutcome::unchanged()
+                }
             }
         }
     }
@@ -2788,6 +2796,46 @@ mod tests {
         assert_eq!(specs.len(), relay_path::MAX_CONNECTED_RELAYS);
         assert_eq!(specs[0].name, "relay-1.example.org");
         assert_eq!(specs[3].name, "relay-4.example.org");
+    }
+
+    /// A relay role whose UDP port is taken says why in its outcome, so the coordinator can
+    /// put the cause in the server's journal (#580).
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn a_taken_relay_port_reports_why() {
+        use infraternal_plugin_relay::testing::{Authority, Purpose};
+
+        const NAME: &str = "relay.example.org";
+        let mut ca = Authority::new();
+        let (leaf, key) = ca.issue_pem(Purpose::Relay(NAME));
+        // Hold the port the role will ask for, on the address it binds.
+        let holder = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let taken = holder.local_addr().unwrap().port();
+        let owner = Arc::new(SharedOwner::new(Owner {
+            node: None,
+            path: None,
+            restore_failed: false,
+            applying: None,
+        }));
+        let manager = RelayManager::new(owner, &RelayList::default());
+        let list = RelayList {
+            relays: Vec::new(),
+            serve: Some(crate::relay_list::ServeRelay {
+                websocket: false,
+                name: NAME.into(),
+                port: taken,
+                leaf: format!("{leaf}{key}"),
+                roots: vec![ca.pem()],
+                revoked: Vec::new(),
+            }),
+        };
+        let outcome = manager.set_role(&list, None);
+        assert_eq!(outcome.serving, None);
+        assert_eq!(
+            outcome.bind_refused,
+            Some(crate::relay_list::BindRefused::InUse)
+        );
+        assert!(lock(&manager.state).role.is_none());
     }
 
     /// Updating only the CA roots changes which host leaves the live relay accepts.

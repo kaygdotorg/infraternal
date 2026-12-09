@@ -1581,8 +1581,12 @@ impl AgentPlugin for MeshNodePlugin {
                         },
                     );
                     #[cfg(all(feature = "relay", any(target_os = "linux", target_os = "macos")))]
-                    let (accepted, serving, websocket) =
-                        (outcome.accepted, outcome.serving, outcome.websocket);
+                    let (accepted, serving, websocket, bind_refused) = (
+                        outcome.accepted,
+                        outcome.serving,
+                        outcome.websocket,
+                        outcome.bind_refused,
+                    );
                     #[cfg(not(all(
                         feature = "relay",
                         any(target_os = "linux", target_os = "macos")
@@ -1598,6 +1602,11 @@ impl AgentPlugin for MeshNodePlugin {
                         any(target_os = "linux", target_os = "macos")
                     )))]
                     let websocket = false;
+                    #[cfg(not(all(
+                        feature = "relay",
+                        any(target_os = "linux", target_os = "macos")
+                    )))]
+                    let bind_refused = None;
                     #[cfg(all(feature = "relay", feature = "mesh-dns", target_os = "linux"))]
                     let dns_pending = node.active()
                         && self
@@ -1610,7 +1619,8 @@ impl AgentPlugin for MeshNodePlugin {
                         accepted,
                         dns_pending,
                         serving,
-                        websocket
+                        websocket,
+                        bind_refused,
                     })
                 }
                 Request::Peers(page) => {

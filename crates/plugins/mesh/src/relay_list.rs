@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The wire contract and bounds that the coordinator and portable node share.
 pub use infraternal_mesh_node::relay_list::{
-    ACTION, MAX_ADDRESSES, MAX_RELAYS, MAX_REVOKED, RelayEntry, RelayList, RelaysReply,
-    STREAM_BRIDGE_ADMITTED, STREAM_BRIDGE_CHUNK_MAX, STREAM_BRIDGE_DATA, STREAM_PATH,
+    ACTION, BindRefused, MAX_ADDRESSES, MAX_RELAYS, MAX_REVOKED, RelayEntry, RelayList,
+    RelaysReply, STREAM_BRIDGE_ADMITTED, STREAM_BRIDGE_CHUNK_MAX, STREAM_BRIDGE_DATA, STREAM_PATH,
     STREAM_SOCKET, ServeRelay, valid_name,
 };
 
@@ -368,12 +368,17 @@ pub(crate) async fn push(
             if let Some(serve) = &list.serve {
                 if reply.serving.is_none() {
                     // The relay is on by default (D416, 2026-12-09); nodes get no relay until
-                    // the operator frees the port or picks another. The node logged the cause.
+                    // the operator frees the port or picks another. The cause comes from the
+                    // node: its own log goes to the infraternal agent, not this journal.
+                    let cause = reply
+                        .bind_refused
+                        .map_or("the relay did not start", BindRefused::reason);
                     tracing::error!(
                         port = serve.port,
-                        "relay: the relay on this server's host is not running on UDP {}; \
-                         other nodes get no relay. Start the server with --relay-port <port> \
-                         or --no-relay",
+                        bind_refused = ?reply.bind_refused,
+                        "relay: the relay on this server's host is not running: UDP {} could \
+                         not be bound ({cause}); other nodes get no relay. Start the server \
+                         with --relay-port <port> or --no-relay",
                         serve.port
                     );
                 }
@@ -656,6 +661,34 @@ mod tests {
     fn unknown_fields_are_refused() {
         assert!(serde_json::from_str::<RelayList>(r#"{"relays":[],"extra":1}"#).is_err());
         assert!(serde_json::from_str::<RelayEntry>(r#"{"name":"a","port":1,"via":"b"}"#).is_err());
+    }
+
+    /// A node says why its relay role could not bind, in a fixed set of words; anything else
+    /// is refused, and a reply without the field still parses.
+    #[test]
+    fn a_bind_refusal_travels_in_the_reply() {
+        let reply: RelaysReply =
+            serde_json::from_str(r#"{"accepted":true,"bind_refused":"in_use"}"#).unwrap();
+        assert_eq!(reply.bind_refused, Some(BindRefused::InUse));
+        assert_eq!(
+            serde_json::to_value(RelaysReply {
+                accepted: true,
+                bind_refused: Some(BindRefused::NotAllowed),
+                ..RelaysReply::default()
+            })
+            .unwrap(),
+            serde_json::json!({"accepted": true, "bind_refused": "not_allowed"})
+        );
+        assert!(
+            serde_json::from_str::<RelaysReply>(r#"{"accepted":true,"bind_refused":"EADDRINUSE"}"#)
+                .is_err()
+        );
+        let quiet: RelaysReply = serde_json::from_str(r#"{"accepted":true}"#).unwrap();
+        assert_eq!(quiet.bind_refused, None);
+        assert_eq!(
+            BindRefused::from_kind(std::io::ErrorKind::AddrInUse).reason(),
+            "another program already uses it"
+        );
     }
 }
 

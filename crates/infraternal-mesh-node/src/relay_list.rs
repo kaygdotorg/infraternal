@@ -125,6 +125,46 @@ pub struct RelaysReply {
     /// The local stream entrance is listening.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub websocket: bool,
+    /// Why the relay role asked for could not bind its UDP port, so the server can log the
+    /// cause in its own journal: the role runs in the infraternal agent, whose log lines do
+    /// not reach the operator reading the server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_refused: Option<BindRefused>,
+}
+
+/// Why a relay role's UDP port could not be bound. A fixed set, not the OS text, so the reply
+/// stays small and strictly parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindRefused {
+    /// Another program already holds the port (`EADDRINUSE`).
+    InUse,
+    /// The account may not bind it, for example a port below 1024 without root (`EACCES`).
+    NotAllowed,
+    /// Any other refusal.
+    Other,
+}
+
+impl BindRefused {
+    /// The refusal for an OS error kind from binding the port.
+    #[must_use]
+    pub fn from_kind(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::AddrInUse => Self::InUse,
+            std::io::ErrorKind::PermissionDenied => Self::NotAllowed,
+            _ => Self::Other,
+        }
+    }
+
+    /// The cause in plain words, for log lines.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::InUse => "another program already uses it",
+            Self::NotAllowed => "this account may not bind it",
+            Self::Other => "the system refused it",
+        }
+    }
 }
 
 /// Whether `name` is a plain DNS host name: 1–253 bytes of lowercase letters, digits, dots

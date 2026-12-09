@@ -109,7 +109,10 @@ identity again. The body is one object:
   tombstones). The role's key is held in memory only and never written by the
   node. The node answers `{"accepted":true,"serving":<port>}` with the UDP port
   it bound, and the coordinator then lists that relay for every other node. A
-  role whose port cannot be bound answers without `serving` and lists nothing.
+  role whose port cannot be bound answers without `serving`, with
+  `"bind_refused"` set to `"in_use"`, `"not_allowed"` or `"other"`, and lists
+  nothing; the server logs that cause in its own journal, since the node's log
+  goes to the infraternal agent.
 
 The relay role admits a host whose verified leaf chains to `roots` and is not
 in `revoked`. Every new list updates `revoked` and re-checks live connections,
