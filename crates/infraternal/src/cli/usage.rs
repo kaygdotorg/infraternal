@@ -31,10 +31,12 @@ fn command_path(root: &Command, args: &[String]) -> Vec<String> {
 }
 
 /// An option or placeholder name such as `--server` or `<HOST>`, with any value placeholder removed.
+/// A list placeholder keeps its name without clap's `...` (`<TMUX-COMMAND>...` → `<TMUX-COMMAND>`).
 /// Anything else (a typed value, a path, a URL) is dropped.
 fn argument_name(raw: &str) -> Option<String> {
     let first = raw.split_whitespace().next()?;
     let first = first.split('=').next()?;
+    let first = first.strip_suffix("...").unwrap_or(first);
     let is_option = first.starts_with('-') && first.len() > 1;
     let is_placeholder = first.starts_with('<') && first.ends_with('>');
     (is_option || is_placeholder).then(|| first.to_owned())
@@ -190,6 +192,17 @@ mod tests {
         let result = result(&tree(), &args, &error);
         assert!(result.message.contains("--server"), "{}", result.message);
         assert!(result.message.contains("<host>") || result.message.contains("<HOST>"));
+    }
+
+    /// A list placeholder loses clap's `...`; a name with a space is not a placeholder at all.
+    #[test]
+    fn a_missing_list_argument_is_named_without_its_dots() {
+        assert_eq!(
+            super::argument_name("<TMUX-COMMAND>..."),
+            Some("<TMUX-COMMAND>".to_owned())
+        );
+        assert_eq!(super::argument_name("<HOST>"), Some("<HOST>".to_owned()));
+        assert_eq!(super::argument_name("TMUX COMMAND"), None);
     }
 
     #[test]
