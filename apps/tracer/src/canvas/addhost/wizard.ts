@@ -339,7 +339,7 @@ export class Wizard {
     const status = statusOf(host);
     const sources = host.sources.map((source) => `<span class="ah-src" role="img" title="${SOURCE_LABELS[source]}" aria-label="${SOURCE_LABELS[source]}">${hostSourceIconMarkup(source)}</span>`).join("");
     const checked = this.selected.some((item) => item.id === entry.id);
-    const facts = [host.operatingSystem, host.architecture].filter(Boolean).map((item, index) => `<span>${index ? "· " : ""}${escapeHtml(item!)}</span>`).join("") || `<span>${escapeHtml(entry.address)}</span>`;
+    const facts = `<span>${escapeHtml([host.operatingSystem, host.architecture].filter(Boolean).join(", ") || entry.address)}</span>`;
     return `<label class="ah-row ui-list-tint${added ? " is-added" : ""}" data-host="${escapeHtml(entry.id)}" data-selected="${checked}">
       <span class="ah-check check"><input type="checkbox" value="${escapeHtml(entry.id)}" ${added ? "disabled" : ""} ${checked ? "checked" : ""}
         aria-label="${escapeHtml(entry.label)}${status.label ? `, ${escapeHtml(status.label)}` : ""}" /></span>
@@ -1025,7 +1025,8 @@ export class Wizard {
       <div class="ah-keyblock" data-kv></div>
       <p class="ah-text">${key.command ? `On the host, run <span class="ah-code">${escapeHtml(key.command)}</span> and compare.` : "Ask the host's owner to verify this fingerprint through a trusted connection."}</p>${this.detailsBlock(job)}`;
     const list = createKeyValueList("Host key fingerprint");
-    list.set(print ? [{ key: "Host key", value: `${key.label} · ${print}` }] : []);
+    // The fingerprint and the key's type are two rows; the type row shows only when the type is known (no middle dots: TASTE).
+    list.set(print ? [{ key: "Host key", value: print }, ...(key.command ? [{ key: "Key type", value: key.label }] : [])] : []);
     page.querySelector<HTMLElement>("[data-kv]")!.append(list.root);
     this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="${changed ? "back-progress" : "back"}">${changed ? "Back" : "Cancel"}</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="trust-key">${svg(ICON.shieldCheck)}<span>${changed ? "Replace trusted key" : "Trust and continue"}</span></button>`);
   }

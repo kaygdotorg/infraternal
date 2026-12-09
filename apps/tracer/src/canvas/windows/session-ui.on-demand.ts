@@ -449,7 +449,7 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
       const meta = el("span", "cl-sx-meta");
       const top = el("span", "cl-sx-meta-top");
       if (s.viewers > 0) top.insertAdjacentHTML("beforeend", `<span class="cl-sx-viewers" aria-label="${s.viewers} viewing">${icon(SESSION_ICON.users)}${s.viewers}</span>`);
-      const age = el("span", failed ? "is-fail" : "", s.gone ? "ended" : s.state === "exited" ? `exit ${s.exit?.code ?? 0} · ${s.age}` : s.age);
+      const age = el("span", failed ? "is-fail" : "", s.gone ? "ended" : s.state === "exited" ? `exit ${s.exit?.code ?? 0}, ${s.age}` : s.age);
       top.append(age);
       meta.append(top, el("span", "cl-sx-meta-sub", s.size));
       main.append(dot, text, meta);

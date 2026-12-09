@@ -34,9 +34,7 @@ function renderVerifiedLinks(container: HTMLElement, binaryUrl: string, sumsUrl:
   };
   container.replaceChildren(
     link(binaryUrl, "Download"),
-    document.createTextNode(" · "),
     link(sumsUrl, "Checksums"),
-    document.createTextNode(" · "),
     link(signatureUrl, "Signature"),
   );
 }
@@ -119,13 +117,13 @@ export async function enhanceInstallPage(
     if (token !== checkSerial) return;
 
     if (result.state === "verified") {
-      if (versionEl) versionEl.textContent = `${SERVER_IMAGE_NAME} · ${result.version}`;
+      if (versionEl) versionEl.textContent = `${SERVER_IMAGE_NAME} ${result.version}`;
       if (linksEl) renderVerifiedLinks(linksEl, result.binaryUrl, result.sumsUrl, result.signatureUrl);
       if (statusEl) {
         delete statusEl.dataset.state;
         const prefix = channel === "edge"
-          ? `Signed edge release ${result.version} verified · sha256 `
-          : `Signed release ${result.version} verified · sha256 `;
+          ? `Signed edge release ${result.version} verified. SHA-256: `
+          : `Signed release ${result.version} verified. SHA-256: `;
         const code = document.createElement("code");
         code.textContent = result.binarySha256;
         statusEl.replaceChildren(document.createTextNode(prefix), code);

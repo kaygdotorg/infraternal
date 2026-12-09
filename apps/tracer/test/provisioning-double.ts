@@ -296,7 +296,7 @@ export function serveProvisioning(socket: WebSocket, _request: IncomingMessage, 
           const host = docsShellHosts.find(({ name }) => name === target.name);
           if (host) target.publication = { host_id: host.id };
         }
-        emit(target, "done", target.mode === "root" ? "Ready · root" : "Ready");
+        emit(target, "done", target.mode === "root" ? "Ready as root" : "Ready");
         target.state = "done";
         release();
         return;

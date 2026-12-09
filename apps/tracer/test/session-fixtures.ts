@@ -44,7 +44,7 @@ const plainSessionHosts: Array<{ id: string; sessions: SessionRecord[] }> = [
   {
     id: "nix-cache",
     sessions: [
-      { id: "flake-dev", name: "flake-dev", pinned: true, state: "open", running: "nix develop", lastOutput: "devShell ready · nix develop", age: "now", viewers: 1, size: "100×32", frecency: 6, screen: [] },
+      { id: "flake-dev", name: "flake-dev", pinned: true, state: "open", running: "nix develop", lastOutput: "devShell ready, nix develop", age: "now", viewers: 1, size: "100×32", frecency: 6, screen: [] },
     ],
   },
   {

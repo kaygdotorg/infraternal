@@ -166,10 +166,10 @@ checks.test("the app's verbs run under the command's app entry") {
 checks.test("only a recent handshake counts as connected") {
     checks.equal(
         Standing(joined(mesh: mesh(signedIn: true, peers: 2, answering: 0))).headline,
-        "Signed in · no peer path yet"
+        "Signed in, no peer path yet"
     )
     let connected = Standing(joined(mesh: mesh(signedIn: true, peers: 3, answering: 1, relayed: 1)))
-    checks.equal(connected.headline, "Connected · 1 of 3 peers")
+    checks.equal(connected.headline, "Connected to 1 of 3 peers")
     checks.equal(connected.tone, .good)
     checks.expect(connected.explanation.contains("1 through a relay"))
     checks.equal(
@@ -212,12 +212,12 @@ checks.test("a pending update or a newer install is never shown as simply connec
     let update = pending("update")
     checks.equal(update.headline, "Update pending")
     checks.equal(update.tone, .attention)
-    checks.expect(update.explanation.contains("Connected · 2 of 3 peers"), update.explanation)
+    checks.expect(update.explanation.contains("Connected to 2 of 3 peers"), update.explanation)
     let newer = pending("newer_installed")
     checks.equal(newer.headline, "This app is older")
     checks.equal(newer.tone, .attention)
     checks.expect(newer.explanation.contains("Download the newest app"), newer.explanation)
-    checks.equal(pending("none").headline, "Connected · 2 of 3 peers")
+    checks.equal(pending("none").headline, "Connected to 2 of 3 peers")
 }
 
 checks.test("installs without a user-mode receipt never look connected") {

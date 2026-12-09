@@ -51,5 +51,5 @@ test("an open result overtaking an earlier census keeps the new shell usable", a
   const win = page.locator(".ui-window").first();
   await expect(win.locator(".cl-sx-strip")).toHaveCount(0);
   await expect(win).toHaveAttribute("data-status", "live");
-  await expect(page.locator(".capsule-session")).toHaveText("· 1 session");
+  await expect(page.locator(".capsule-session")).toHaveText("1 session");
 });

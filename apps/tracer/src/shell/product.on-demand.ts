@@ -208,7 +208,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
         : undefined;
     if (!node) return undefined;
     return {
-      id: "machine", label: node.name, detail: [node.state === "offline" ? "Offline" : "Online", node.address].filter(Boolean).join(" · "), icon: ICON.host,
+      id: "machine", label: node.name, detail: [node.state === "offline" ? "Offline" : "Online", node.address].filter(Boolean).join(", "), icon: ICON.host,
       run: () => mounted.open({ section: "mesh", kind: "node", ref: String(node.id) }, "follow"),
     };
   };

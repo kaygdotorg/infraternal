@@ -90,7 +90,7 @@ const command = (text: string): string => `<div class="doc"><div class="doc-code
 /** The landing page. Everything it says is built today (D45): terminals on every device, hosts and the mesh, access and sharing. */
 function landing(figureHtml: string): string {
   return `<section class="hero">
-<p class="eyebrow">Open source · AGPL-3.0-only</p>
+<p class="eyebrow">Open source, AGPL-3.0-only</p>
 <h1>Infrastructure you fully own</h1>
 <p class="lede">One server you run, on hardware you choose. Open a terminal on any of your hosts from any of your devices, join the hosts into a private mesh, and decide who gets in.</p>
 <div class="hero-actions"><a class="button primary" href="/install/">Install</a><a class="button" href="/docs/">Read the docs</a></div>
@@ -120,7 +120,7 @@ ${command(installCommandFor(DEFAULT_SITE_ORIGIN, "stable"))}
  * only when `?channel=edge` is explicitly requested) and verifying `SHA256SUMS.sig` and `VERSION` against `release/allowed_signers`.
  */
 function downloads(): string {
-  return `<ul class="downloads" data-install-downloads><li><span><strong>Server, Linux x86-64</strong><br><span data-install-version>${SERVER_IMAGE_NAME}</span></span><span data-install-links>Checking signed release\u2026</span></li></ul>`;
+  return `<ul class="downloads" data-install-downloads><li><span><strong>Server, Linux x86-64</strong><br><span data-install-version>${SERVER_IMAGE_NAME}</span></span><span class="link-row" data-install-links>Checking signed release\u2026</span></li></ul>`;
 }
 
 /**
@@ -147,14 +147,14 @@ ${command("ssh-keygen -Y verify -f allowed_signers -I release@infraternal.com -n
 ${command("chmod +x infraternal\n./infraternal server init --dry-run")}
 <h2>3. Open the app</h2>
 <p>There is nothing to install on your devices: open your server's address in a browser. On an iPhone, choose Share, then Add to Home Screen.</p>
-<p>Then add your first host. <a href="/docs/user/start/">Get started</a> · <a href="/docs/admin/">Admin guide</a></p>
+<p>Then add your first host.</p><p class="link-row"><a href="/docs/user/start/">Get started</a><a href="/docs/admin/">Admin guide</a></p>
 </div>
 `;
 }
 
 /** An empty list page (releases, changelog) until the first release exists. */
 function emptyPage(title: string, lede: string, more: string): string {
-  return `<div class="plain"><h1>${title}</h1><p class="lede">${lede}</p><div class="empty"><p>${more}</p><p><a href="/install/">Install</a> · <a href="/docs/">Docs</a></p></div></div>\n`;
+  return `<div class="plain"><h1>${title}</h1><p class="lede">${lede}</p><div class="empty"><p>${more}</p><p class="link-row"><a href="/install/">Install</a><a href="/docs/">Docs</a></p></div></div>\n`;
 }
 
 /** The page at `/docs/`: the three audiences, with how many pages each holds. */
@@ -165,7 +165,7 @@ function hub(counts: Record<Audience, number>): string {
 
 /** The 404 page of the site, and the one inside `/docs/`, which also points at the guides. */
 function notFound(inDocs: boolean): string {
-  const links = inDocs ? `<p><a href="/docs/user/">User guide</a> · <a href="/docs/admin/">Admin guide</a> · <a href="/docs/dev/">Developer docs</a></p>` : `<p><a href="/">Home</a> · <a href="/docs/">Docs</a> · <a href="/install/">Install</a></p>`;
+  const links = inDocs ? `<p class="link-row"><a href="/docs/user/">User guide</a><a href="/docs/admin/">Admin guide</a><a href="/docs/dev/">Developer docs</a></p>` : `<p class="link-row"><a href="/">Home</a><a href="/docs/">Docs</a><a href="/install/">Install</a></p>`;
   return `<div class="plain"><p class="code404">404</p><h1>${inDocs ? "That page is not in the docs" : "That page does not exist"}</h1><p class="lede">${inDocs ? "It may have moved, or the address has a typo. The guides below list every page." : "The address may have a typo, or the page may have moved."}</p>${links}</div>\n`;
 }
 

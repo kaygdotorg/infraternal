@@ -138,7 +138,7 @@ fn present_publications(value: Value) -> Result<Presented, PluginError> {
                 .get("access")
                 .and_then(Value::as_str)
                 .unwrap_or("Mesh access unavailable");
-            format!("{url} · {access}")
+            format!("{url}, {access}")
         })
         .chain(
             value["containment"]["detail"]

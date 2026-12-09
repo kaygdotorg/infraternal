@@ -25,7 +25,7 @@ export function exitStatusText(status: number): string {
 export function endedStripText(status: number | undefined): string {
   if (status === undefined) return "Session ended";
   if (status < 0) return `Stopped by signal ${-status}`;
-  return `Session ended · Exit ${status}`;
+  return `Session ended with exit ${status}`;
 }
 
 /** Creates a detached status element for one terminal and relays its text to the toast. Returns both. */

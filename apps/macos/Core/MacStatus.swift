@@ -189,14 +189,14 @@ struct Standing: Equatable {
             )
         } else if mesh.answering == 0 {
             self.init(
-                "Signed in · no peer path yet",
+                "Signed in, no peer path yet",
                 "The server accepted this Mac. No other host has answered yet.",
                 .waiting
             )
         } else {
             let relayed = mesh.relayed == 0 ? "" : " \(mesh.relayed) through a relay."
             self.init(
-                "Connected · \(mesh.answering) of \(mesh.peers) peers",
+                "Connected to \(mesh.answering) of \(mesh.peers) peers",
                 "Mesh packets reach these peers." + relayed,
                 .good
             )

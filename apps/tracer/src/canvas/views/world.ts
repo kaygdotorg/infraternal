@@ -242,7 +242,7 @@ export function createViews(cx: Ctx): ViewsModule {
     put(c.region, { left: `${MARGIN.l - 16}px`, top: `${MARGIN.t - 16}px`, width: `${size.w + 32}px`, height: `${size.h + 32}px` });
     put(c.label, { left: `${MARGIN.l - 16}px`, top: `${MARGIN.t - 16}px` });
     const count = c.view.layout === "graph" ? (cx.mesh?.countText(c) ?? `${c.view.nodes.filter((v) => v.kind === "host").length} hosts`) : `${c.wins.size} window${c.wins.size === 1 ? "" : "s"}`;
-    const meta = c.wins.size || c.view.layout === "graph" ? `· ${count}` : "· empty";
+    const meta = c.wins.size || c.view.layout === "graph" ? count : "empty";
     if (c.labelMeta.textContent !== meta) c.labelMeta.textContent = meta;
     const aria = `${c.view.name}, ${count}. Fly to this view`;
     if (c.label.getAttribute("aria-label") !== aria) c.label.setAttribute("aria-label", aria);

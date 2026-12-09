@@ -310,7 +310,7 @@ function pageList(heading: string, pages: readonly { slug: string; title: string
  * a link to the docs home for a reader without scripts.
  */
 export function notFoundBody(): string {
-  return `<div class="plain"><p class="code404">404</p><h1>That page is not in the docs</h1><p class="lede">It may have moved, or the address has a typo. Start from the docs home, or search for what you were looking for.</p><p><a href="/docs/">Docs home</a> · <a href="/docs/" data-open-search>Search the docs</a></p></div>\n`;
+  return `<div class="plain"><p class="code404">404</p><h1>That page is not in the docs</h1><p class="lede">It may have moved, or the address has a typo. Start from the docs home, or search for what you were looking for.</p><p class="link-row"><a href="/docs/">Docs home</a><a href="/docs/" data-open-search>Search the docs</a></p></div>\n`;
 }
 
 /** The page that stands at a former address: it sends the reader on, keeping the `#heading` the old link had (a refresh alone would drop it). */
@@ -318,7 +318,7 @@ export function redirectPage(to: string, title: string, base = "/docs"): string 
   const target = `${base}/${to}/`;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<title>${escapeHtml(title)} · Infraternal</title>
+<title>${escapeHtml(title)}, Infraternal</title>
 <meta name="robots" content="noindex">
 <link rel="canonical" href="${target}">
 <meta http-equiv="refresh" content="0; url=${target}">
@@ -417,7 +417,7 @@ export async function buildDocs(out: string, source: string = USER_DOCS_DIR, sca
   });
   const area = audience ? AUDIENCES[audience].label : "Docs";
   const write = (doc: RenderedDoc, slug: string): Promise<void> => writeFile(resolve(tree, slug === INDEX_SLUG ? "" : slug, "index.html"), sitePage({
-    title: doc === front ? area : `${doc.title} · ${area}`,
+    title: doc === front ? area : `${doc.title}, ${area}`,
     here: doc === front ? area : `${area} / ${doc.title}`,
     area: "docs", main: "docs",
     body: own(doc.html),
