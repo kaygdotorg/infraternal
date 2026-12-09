@@ -94,9 +94,12 @@ while [ $# -gt 0 ]; do
     --keep) keeps+=("${2:?--keep needs a name}"); shift ;;
     --keep-file)
       [ -r "${2:?--keep-file needs a file}" ] || die "cannot read $2"
-      while IFS= read -r line; do
-        line="${line%%#*}"; line="${line//[[:space:]]/}"
-        [ -n "$line" ] && keeps+=("$line")
+      # `|| [ -n "$line" ]` keeps a last line that has no newline; only the ends are trimmed,
+      # so a path with spaces inside stays intact.
+      while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+        if [ -n "$line" ]; then keeps+=("$line"); fi
       done < "$2"; shift ;;
     --worktree-idle-hours) wt_idle="${2:?}"; shift ;;
     --target-idle-hours) tg_idle="${2:?}"; shift ;;
