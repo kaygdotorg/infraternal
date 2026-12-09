@@ -263,17 +263,17 @@ fn in_admin_group() -> bool {
 async fn probe() -> String {
     let mut facts = Facts {
         admin_group: in_admin_group(),
-        su: first(&["/bin/su", "/usr/bin/su"]).is_some(),
+        su: first(&crate::privilege_elevate::SU_PATHS).is_some(),
         ..Facts::default()
     };
-    if let Some(sudo) = first(&["/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo"]) {
+    if let Some(sudo) = first(&crate::privilege_elevate::SUDO_PATHS) {
         facts.sudo = if matches!(quiet(sudo, &["-n", "true"]).await, Some((true, _))) {
             Sudo::NoPassword
         } else {
             Sudo::Password
         };
     }
-    if let Some(doas) = first(&["/usr/bin/doas", "/bin/doas", "/usr/local/bin/doas"]) {
+    if let Some(doas) = first(&crate::privilege_elevate::DOAS_PATHS) {
         // doas checks its rules before asking, so "Authorization required"
         // means a rule exists; "Operation not permitted" means none does.
         facts.doas = quiet(doas, &["-n", "true"])

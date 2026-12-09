@@ -260,18 +260,31 @@ pub fn status_with(
             ServerLinkReason::MeshInterrupted => "the mesh path was interrupted",
             ServerLinkReason::MeshDisabled => "the mesh path was withdrawn",
         };
-        rows.push(("Server", format!("{kind} ({reason})")));
+        // One row: how the server is reached and at which address (#794: a separate
+        // "Link" row with a bare address did not say what it was).
+        rows.push((
+            "Server",
+            match link.endpoint {
+                Some(endpoint) => format!("{kind}, {endpoint} ({reason})"),
+                None => format!("{kind} ({reason})"),
+            },
+        ));
+        // A verified public HTTPS link that fell back to a classical key exchange says so (D434).
         if let Some(note) = link.https_notice {
             rows.push(("HTTPS", note));
-        }
-        if let Some(endpoint) = link.endpoint {
-            rows.push(("Link", endpoint.to_string()));
         }
     }
     if let Some(version) = value["version"].as_u64() {
         rows.push(("Rules", format!("version {version}")));
     }
-    if let Some(enforcement) = value.get("enforcement").and_then(Value::as_str) {
+    // While the mesh is off, how it would filter traffic, contain the proxy and guard the
+    // kernel does not apply; those rows only made a stopped mesh look broken (#794).
+    let off = state == "Off";
+    if let Some(enforcement) = value
+        .get("enforcement")
+        .and_then(Value::as_str)
+        .filter(|_| !off)
+    {
         rows.push((
             "Enforcement",
             match enforcement {
@@ -281,14 +294,21 @@ pub fn status_with(
             .to_owned(),
         ));
     }
-    if let Some(detail) = value["proxy_containment"]["detail"].as_str() {
+    if let Some(detail) = value["proxy_containment"]["detail"]
+        .as_str()
+        .filter(|_| !off)
+    {
         rows.push(("Proxy", detail.to_owned()));
     }
     if value["publish_assigned"] == true {
         rows.push(("Publish node", "assigned".to_owned()));
     }
     render_relays(&value["relay"], &mut rows);
-    let guard_missing = render_kernel_guard(&value, &mut rows)?;
+    let guard_missing = if off {
+        false
+    } else {
+        render_kernel_guard(&value, &mut rows)?
+    };
     let (mut tone, mut message) = engine_health(&value, &mut rows)?.unwrap_or((tone, message));
     if state == "On" && guard_missing {
         tone = Tone::Attention;
@@ -606,18 +626,28 @@ mod tests {
         status_with(value, width, |_, _| Ok(None))
     }
 
-    /// The agent's observed classical HTTPS note is visible in human status.
+    /// The agent's observed classical HTTPS note is visible in human status, on its own
+    /// "HTTPS" row right after the one "Server" row that carries the address (#794, D434).
     #[test]
     fn shows_the_classical_public_https_notice() {
         let note = infraternal_plugin_api::server_path::NOT_POST_QUANTUM;
         let link = ServerLink {
             kind: ServerLinkKind::Fallback,
+            endpoint: Some("10.254.0.1:7443".parse().expect("fixture address")),
             https_notice: Some(note.to_owned()),
             ..ServerLink::default()
         };
         let value = serde_json::json!({"state":"On","peer_count":1,"server_link":link});
         let presented = status(value, 100).expect("agent HTTPS status");
-        assert!(presented.body.contains(note));
+        let body = &presented.body;
+        let server = body
+            .find("over the port used to join, 10.254.0.1:7443")
+            .expect("one Server row with the address");
+        let https = body.find(note).expect("the HTTPS note");
+        assert!(server < https, "{body}");
+        // The row label and the note itself both say HTTPS.
+        assert_eq!(body.matches("HTTPS").count(), 2, "{body}");
+        assert!(!body.contains("Link"), "{body}");
     }
 
     /// Human mesh status distinguishes a publish node assignment from an ordinary node.
@@ -677,7 +707,11 @@ mod tests {
             let text = status(value, 100).expect("human status").body;
             assert!(text.contains(label), "{text}");
             assert!(text.contains(explanation), "{text}");
-            assert!(text.contains("Link    10.254.0.1:7443"), "{text}");
+            assert!(
+                text.contains(&format!("{label}, 10.254.0.1:7443")),
+                "{text}"
+            );
+            assert!(!text.contains("Link"), "{text}");
         }
     }
     /// An IPv6-off node says so instead of listing an IPv6 address it never installed (#578, J1142).
@@ -775,6 +809,24 @@ mod tests {
                 "missing {protection}: {}",
                 shown.body
             );
+        }
+    }
+
+    /// A stopped mesh shows only what is true while it is off: no filtering, proxy or
+    /// kernel guard rows, even when a user install cannot read the kernel tables (#794).
+    #[test]
+    fn a_stopped_mesh_omits_rows_that_only_apply_while_it_runs() {
+        let value = serde_json::json!({
+            "state":"Off",
+            "peer_count":0,
+            "enforcement":"userspace",
+            "proxy_containment":{"kind":"cgroup-rootless","detail":"each proxy process runs in its own cgroup"},
+            "kernel_guard":{"state":"failed","missing":["forwarding drops"],"detail":"nft could not inspect tables"}
+        });
+        let shown = status(value, 120).expect("stopped status");
+        assert_eq!(shown.message, "Mesh is off on this host.");
+        for row in ["Enforcement", "Proxy", "Kernel guard", "nft"] {
+            assert!(!shown.body.contains(row), "{row}: {}", shown.body);
         }
     }
 

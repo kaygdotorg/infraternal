@@ -124,6 +124,8 @@ fn server_flags_accept_host_firewall_interfaces_and_admin_rules() {
 }
 
 /// Recreate every current production input allowance from server flags alone.
+// The host firewall is nftables and exists only on Linux, so its policy builder does too.
+#[cfg(target_os = "linux")]
 #[test]
 fn server_flags_render_the_prod_host_policy() {
     let args = parsed(&[
@@ -193,6 +195,8 @@ fn server_flags_render_the_prod_host_policy() {
 }
 
 /// Build the remote listener's interface and peer restrictions from its own flags.
+// The host firewall is nftables and exists only on Linux, so its policy builder does too.
+#[cfg(target_os = "linux")]
 #[test]
 fn remote_listener_flags_become_host_input_rules() {
     let args = parsed(&[
@@ -216,6 +220,8 @@ fn remote_listener_flags_become_host_input_rules() {
 }
 
 /// The persistent firewall entry follows the IPv4 relay socket even with an IPv6 TLS listener.
+// The host firewall is nftables and exists only on Linux, so its policy builder does too.
+#[cfg(target_os = "linux")]
 #[test]
 fn relay_firewall_rule_matches_its_ipv4_listener() {
     let args = parsed(&[
