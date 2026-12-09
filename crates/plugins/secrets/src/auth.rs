@@ -7,8 +7,9 @@
 //! or actions.
 
 use crate::envelope::{VaultId, validate_request_id};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use aws_lc_rs::hmac;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use ring::hmac;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -128,8 +129,7 @@ impl TransferAuthority {
             request_id,
             expires_at,
         );
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.0);
-        let tag = hmac::sign(&key, message.as_bytes());
+        let tag = sign_message(&self.0, message.as_bytes())?;
         Ok(TransferGrant {
             node_id: node_id.to_owned(),
             vault_id: vault_id.clone(),
@@ -138,7 +138,7 @@ impl TransferAuthority {
             actor_id: actor_id.to_owned(),
             request_id: request_id.to_owned(),
             expires_at,
-            signature: B64.encode(tag.as_ref()),
+            signature: B64.encode(tag),
         })
     }
 
@@ -195,10 +195,41 @@ impl TransferAuthority {
             &grant.request_id,
             grant.expires_at,
         );
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.0);
-        hmac::verify(&key, message.as_bytes(), &tag_bytes)
-            .map_err(|_| TransferAuthError::InvalidSignature)
+        if verify_message(&self.0, message.as_bytes(), &tag_bytes) {
+            Ok(())
+        } else {
+            Err(TransferAuthError::InvalidSignature)
+        }
     }
+}
+
+/// The HMAC-SHA256 tag of a canonical grant message, from AWS-LC on native hosts.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn sign_message(key: &[u8], message: &[u8]) -> Result<[u8; 32], TransferAuthError> {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::sign(&key, message)
+        .as_ref()
+        .try_into()
+        .map_err(|_| TransferAuthError::InvalidSignature)
+}
+
+/// The HMAC-SHA256 tag of a canonical grant message, from the browser backend.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn sign_message(key: &[u8], message: &[u8]) -> Result<[u8; 32], TransferAuthError> {
+    crate::browser_crypto::hmac_sha256(key, message)
+        .map_err(|_| TransferAuthError::InvalidSignature)
+}
+
+/// Checks a grant tag in constant time, with AWS-LC on native hosts.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn verify_message(key: &[u8], message: &[u8], tag: &[u8]) -> bool {
+    hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256, key), message, tag).is_ok()
+}
+
+/// Checks a grant tag in constant time, with the browser backend.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn verify_message(key: &[u8], message: &[u8], tag: &[u8]) -> bool {
+    crate::browser_crypto::hmac_sha256_verify(key, message, tag)
 }
 
 impl std::fmt::Debug for TransferAuthority {

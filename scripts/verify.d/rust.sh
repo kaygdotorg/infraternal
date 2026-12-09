@@ -400,9 +400,8 @@ rust_ios_client_crates() {
 
 # The "iOS compile" row (#580, T4). Type-checks the iOS client crates for the
 # device and the Simulator from Linux, with the same Zig C toolchain as the
-# macOS row (ring, the one C dependency of the proposed extension set, compiles
-# through it), so a break for iOS shows up without kayg@std. Nothing is linked
-# and no Apple SDK is needed. The shipped static libraries are still built on
+# macOS row, so a break in the Rust or C build shows up without kayg@std.
+# The check needs no Apple SDK or link step. We build the shipped static libraries on
 # std (scripts/ios, plan step F2). SKIP off Linux.
 rust_check_ios_compile() {
     local failed=0 target
@@ -445,7 +444,7 @@ rust_check_windows_compile() {
 # The "iOS dependency guard" row (#580, T3). `cargo tree` for aarch64-apple-ios
 # resolves the iOS dependency graph without building anything, so it needs no
 # SDK and no linker. scripts/verify.d/ios-dependency-guard.py fails the row when
-# openssl, sqlx, libsqlite3-sys, aws-lc or tokio's rt-multi-thread are in it.
+# openssl, sqlx, libsqlite3-sys, ring or tokio's rt-multi-thread are in it.
 # Its own tests run first, so a broken checker cannot pass the row.
 rust_check_ios_dependency_guard() {
     local failed=0 crate tree
@@ -460,6 +459,47 @@ rust_check_ios_dependency_guard() {
     tree="$(cargo tree --locked --target aarch64-apple-ios -e normal,features --prefix none --package infraternal-mesh-node --features "$IOS_MESH_NODE_FEATURES")" || return 1
     printf '%s\n' "$tree" | python3 scripts/verify.d/ios-dependency-guard.py || failed=1
     return "$failed"
+}
+
+# Require AWS-LC on native builds (D434) and keep ring out of the browser
+# builds too (#755): AWS-LC does not build for wasm32-unknown-unknown, so the
+# browser packages use pure-Rust crypto, and ring must not come back through a
+# dependency. Resolve the actual Cargo graph: Cargo.lock also lists optional
+# dependencies used only by other targets.
+rust_check_ring_dependency_guard() {
+    local target manifest package failed=0
+    for target in \
+        x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+        x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+        aarch64-apple-darwin x86_64-apple-darwin \
+        aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios \
+        aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android \
+        x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-pc-windows-gnu; do
+        rust_require_no_ring "$target" --target "$target" --workspace || failed=1
+    done
+    # Every package we ship as WebAssembly: the web app's Secrets core and mesh browser peer, and
+    # the browser extension's signer (scripts/build-extension-signature-wasm).
+    for package in infraternal-secrets-wasm infraternal-browser-peer infraternal-sig-wasm; do
+        rust_require_no_ring "$package (wasm32)" --target wasm32-unknown-unknown --package "$package" || failed=1
+    done
+    for manifest in fuzz/Cargo.toml crates/infraternal-mesh/fuzz/Cargo.toml crates/plugins/mesh/fuzz/Cargo.toml; do
+        rust_require_no_ring "$manifest" --manifest-path "$manifest" || failed=1
+    done
+    return "$failed"
+}
+
+# Check packages with build and dev edges too. Cargo tree must resolve
+# successfully even when its inverse lookup would have nothing to print.
+rust_require_no_ring() {
+    local graph="$1" tree
+    shift
+    tree="$(cargo tree --locked --all-features --prefix none --format '{p}' "$@")" || return 1
+    if grep -q '^ring v' <<<"$tree"; then
+        printf 'ring is forbidden in %s (D434)\n' "$graph" >&2
+        cargo tree --locked --all-features -i ring "$@" >&2
+        return 1
+    fi
+    printf 'ring absent: %s\n' "$graph"
 }
 
 # The "browser core" row (#609). Lints and builds the Secrets unlock core for
@@ -877,6 +917,8 @@ rust_lane_scripts_checks() {
     rust_run_gate "VT native fmt" zig fmt --check crates/infraternal-shim/native/*.zig
     # What must stay out of the iPhone dependency graph (#580).
     rust_run_gate "iOS dependency guard" rust_check_ios_dependency_guard
+    # Native and fuzz builds use AWS-LC only, never ring (D434, #755). A cargo tree check like the one above.
+    rust_run_gate "native and fuzz crypto providers" rust_check_ring_dependency_guard
     # The head-to-head kit is versioned here, so its own tests gate every change (#260).
     rust_run_gate "head-to-head kit tests" python3 -m unittest discover -s research/head-to-head/kit -p "test_*.py"
     # The Mac signing script runs here against stand-ins for Apple's tools (D321, #580).

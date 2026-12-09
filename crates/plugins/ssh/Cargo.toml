@@ -16,7 +16,8 @@ infraternal-plugin-api.workspace = true
 infraternal-mesh = { version = "0.1.0", path = "../../infraternal-mesh" }
 infraternal-shim = { workspace = true, features = ["async-fd"] }
 nix = { workspace = true, features = ["uio"] }
-russh = { version = "=0.65.4", default-features = false, features = ["ring"] }
+# Use the native AWS-LC backend while preserving the vendored SSH engine (D434).
+russh = { version = "=0.65.4", default-features = false, features = ["aws-lc-rs"] }
 russh-sftp = "=3.0.1"
 serde.workspace = true
 serde_json.workspace = true

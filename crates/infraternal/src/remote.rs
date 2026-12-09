@@ -6,13 +6,13 @@ use infraternal_agent::{
     remote_client::{self, RemoteIdentity},
     remote_tls::Identity,
 };
+use infraternal_link::public_https;
 use infraternal_plugin_remote::enrollment::{
     JOIN_REASON_HEADER, JoinInvitation, JoinRefusalReason, JoinRequest, JoinResponse, Mode,
 };
 use openssl::{
     hash::MessageDigest,
     pkey::PKey,
-    ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion},
     x509::{X509, X509NameBuilder, X509Req, X509StoreContext, store::X509StoreBuilder},
 };
 use serde::{Deserialize, Serialize};
@@ -926,15 +926,7 @@ async fn send_json(
     socket
         .set_nodelay(true)
         .map_err(|error| ClientFailure::SocketOption(error.kind()))?;
-    let ssl = tls
-        .configure()
-        .map_err(|_| ClientFailure::TlsConfiguration)?
-        .into_ssl(name)
-        .map_err(|_| ClientFailure::TlsConfiguration)?;
-    let mut stream =
-        tokio_openssl::SslStream::new(ssl, socket).map_err(|_| ClientFailure::TlsConfiguration)?;
-    std::pin::Pin::new(&mut stream)
-        .connect()
+    let stream = connect_public_https(&tls, name, socket)
         .await
         .map_err(|_| ClientFailure::TlsHandshake)?;
 
@@ -1012,39 +1004,31 @@ async fn send_json(
     })
 }
 
-/// Builds the shared TLS connector before a request opens its socket.
-///
-/// Sign-in and the hosted CLI actions use platform trust; join may supply its existing pinned
-/// root. All retain TLS 1.3, peer verification, and hostname checks so the shared transport
-/// cannot weaken any flow.
-pub(crate) fn outbound_tls_connector(root: Option<&X509>) -> Result<SslConnector, ClientFailure> {
-    let mut tls = SslConnector::builder(SslMethod::tls_client())
-        .map_err(|_| ClientFailure::TlsConfiguration)?;
-    tls.set_min_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|_| ClientFailure::TlsConfiguration)?;
-    // The enrollment and other requests on this connector use Hyper's HTTP/1 client.
-    tls.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|_| ClientFailure::TlsConfiguration)?;
-    tls.set_verify(SslVerifyMode::PEER);
+/// Build verified HTTPS with the invitation pin or the fixed public CA bundle.
+pub(crate) fn outbound_tls_connector(
+    root: Option<&X509>,
+) -> Result<public_https::Connector, ClientFailure> {
+    let error = |_| ClientFailure::TlsConfiguration;
     if let Some(root) = root {
-        let mut trust = X509StoreBuilder::new().map_err(|_| ClientFailure::TlsConfiguration)?;
-        trust
-            .add_cert(root.clone())
-            .map_err(|_| ClientFailure::TlsConfiguration)?;
-        // A pinned root may issue the HTTPS leaf, but does not bypass hostname or validity checks.
-        trust
-            .set_flags(openssl::x509::verify::X509VerifyFlags::PARTIAL_CHAIN)
-            .map_err(|_| ClientFailure::TlsConfiguration)?;
-        tls.set_cert_store(trust.build());
-    } else {
-        // Replace OpenSSL's initial environment-derived store with only the approved bundle.
-        // A `test-trust-anchor` build adds its named test CA inside that shared store (#795).
-        tls.set_cert_store(
-            infraternal_plugin_api::tls_roots::public_root_store()
-                .map_err(|_| ClientFailure::TlsConfiguration)?,
-        );
+        return public_https::pinned(root.to_der().map_err(error)?.into(), false)
+            .map_err(|_| ClientFailure::TlsConfiguration);
     }
-    Ok(tls.build())
+    // A `test-trust-anchor` build adds its named test CA inside the shared public store (#795).
+    public_https::public([], false).map_err(|_| ClientFailure::TlsConfiguration)
+}
+
+/// Open verified public TLS and tell a CLI operator once if a server falls back.
+pub(crate) async fn connect_public_https(
+    connector: &public_https::Connector,
+    host: &str,
+    socket: tokio::net::TcpStream,
+) -> io::Result<public_https::Stream> {
+    static NOTICE: std::sync::Once = std::sync::Once::new();
+    let stream = public_https::connect(connector, host, socket).await?;
+    if let Some(note) = public_https::notice(stream.get_ref().1) {
+        NOTICE.call_once(|| eprintln!("{note}"));
+    }
+    Ok(stream)
 }
 
 /// Recognize authored Linux and macOS Mesh restore messages without exposing raw local errors.

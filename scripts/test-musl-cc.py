@@ -45,6 +45,12 @@ with tempfile.TemporaryDirectory(prefix='wrapper test-', dir=SCRATCH) as directo
             env=environment, check=True, capture_output=True, text=True,
         )
         assert cached.stdout.splitlines() == ['cc', '-target', zig_target, *supplied_maps, *retained], target
+        source = 'aws-lc/third_party/jitterentropy/jitterentropy-library/src/jitterentropy-base.c'
+        jitter = subprocess.run(
+            [str(ROOT / '.cargo/musl-cc.sh'), f'--target={target}', '-O0', '-c', source],
+            env=environment, check=True, capture_output=True, text=True,
+        )
+        assert jitter.stdout.splitlines()[-4:] == ['-O0', '-c', '-fno-sanitize=undefined', source], target
         build_directories = [
             f'-DENGINESDIR="{target_root}/native/install/lib/engines-3"',
             f'-DMODULESDIR="{target_root}/native/install/lib/ossl-modules"',

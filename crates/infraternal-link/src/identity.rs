@@ -172,7 +172,7 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
 /// in their identity file. Signing is deterministic, so it gives the same
 /// signatures as rustls's own Ed25519 key over the same document.
 pub struct Ed25519Pkcs8 {
-    pair: ring::signature::Ed25519KeyPair,
+    pair: aws_lc_rs::signature::Ed25519KeyPair,
 }
 
 impl Ed25519Pkcs8 {
@@ -181,8 +181,8 @@ impl Ed25519Pkcs8 {
     /// # Errors
     /// The document is not an Ed25519 PKCS#8 key.
     pub fn from_pkcs8(document: &[u8]) -> Result<Self, SignError> {
-        // The same loader rustls's ring provider uses for Ed25519 PKCS#8 keys.
-        ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(document)
+        // Accept the PKCS#8 v1 shape written by OpenSSL and verify any v2 public key.
+        aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(document)
             .map(|pair| Self { pair })
             .map_err(|_| SignError)
     }
@@ -191,7 +191,7 @@ impl Ed25519Pkcs8 {
 impl fmt::Debug for Ed25519Pkcs8 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Never print key material; the public half is enough to tell keys apart.
-        use ring::signature::KeyPair;
+        use aws_lc_rs::signature::KeyPair;
         formatter
             .debug_struct("Ed25519Pkcs8")
             .field("public_key", &self.pair.public_key())
@@ -205,7 +205,7 @@ impl IdentitySigner for Ed25519Pkcs8 {
     }
 
     fn public_key_spki(&self) -> Vec<u8> {
-        use ring::signature::KeyPair;
+        use aws_lc_rs::signature::KeyPair;
         let mut spki = Vec::with_capacity(ED25519_SPKI_PREFIX.len() + 32);
         spki.extend_from_slice(&ED25519_SPKI_PREFIX);
         spki.extend_from_slice(self.pair.public_key().as_ref());
@@ -223,8 +223,8 @@ impl IdentitySigner for Ed25519Pkcs8 {
 /// (it exists only under `cfg(test)` and the `test-support` feature).
 #[cfg(any(test, feature = "test-support"))]
 pub struct SoftwareP256 {
-    pair: ring::signature::EcdsaKeyPair,
-    random: ring::rand::SystemRandom,
+    pair: aws_lc_rs::signature::EcdsaKeyPair,
+    random: aws_lc_rs::rand::SystemRandom,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -233,13 +233,12 @@ impl SoftwareP256 {
     /// # Errors
     /// The system random source failed.
     pub fn generate() -> Result<Self, SignError> {
-        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
-        let random = ring::rand::SystemRandom::new();
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+        let random = aws_lc_rs::rand::SystemRandom::new();
         let document = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random)
             .map_err(|_| SignError)?;
-        let pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, document.as_ref(), &random)
-                .map_err(|_| SignError)?;
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, document.as_ref())
+            .map_err(|_| SignError)?;
         Ok(Self { pair, random })
     }
 }
@@ -247,7 +246,7 @@ impl SoftwareP256 {
 #[cfg(any(test, feature = "test-support"))]
 impl fmt::Debug for SoftwareP256 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use ring::signature::KeyPair;
+        use aws_lc_rs::signature::KeyPair;
         formatter
             .debug_struct("SoftwareP256")
             .field("public_key", &self.pair.public_key())
@@ -262,7 +261,7 @@ impl IdentitySigner for SoftwareP256 {
     }
 
     fn public_key_spki(&self) -> Vec<u8> {
-        use ring::signature::KeyPair;
+        use aws_lc_rs::signature::KeyPair;
         let mut spki = crate::csr::P256_SPKI_PREFIX.to_vec();
         spki.extend_from_slice(self.pair.public_key().as_ref());
         spki
@@ -276,16 +275,16 @@ impl IdentitySigner for SoftwareP256 {
     }
 }
 
-/// Tests for the Ed25519 signer and the rustls adapter, with keys made by ring.
+/// Tests for the Ed25519 signer and the rustls adapter, with keys made by AWS-LC.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::signature::{ED25519, UnparsedPublicKey};
+    use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 
     /// A fresh Ed25519 PKCS#8 v2 document.
     fn document() -> Vec<u8> {
-        let random = ring::rand::SystemRandom::new();
-        ring::signature::Ed25519KeyPair::generate_pkcs8(&random)
+        let random = aws_lc_rs::rand::SystemRandom::new();
+        aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&random)
             .unwrap()
             .as_ref()
             .to_vec()
@@ -308,9 +307,9 @@ mod tests {
     #[test]
     fn non_ed25519_documents_are_refused() {
         assert_eq!(Ed25519Pkcs8::from_pkcs8(b"").unwrap_err(), SignError);
-        let random = ring::rand::SystemRandom::new();
-        let p256 = ring::signature::EcdsaKeyPair::generate_pkcs8(
-            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+        let random = aws_lc_rs::rand::SystemRandom::new();
+        let p256 = aws_lc_rs::signature::EcdsaKeyPair::generate_pkcs8(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
             &random,
         )
         .unwrap();

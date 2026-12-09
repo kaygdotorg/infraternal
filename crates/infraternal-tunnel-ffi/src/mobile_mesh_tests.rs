@@ -154,7 +154,7 @@ impl FixtureAuthority {
         let server_key = PKey::generate_ed25519().unwrap();
         let server = certificate(&server_key, issuer, true, None);
         let root = CertificateDer::from(self.certificate.to_der().unwrap());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(root_store(std::slice::from_ref(&root)).unwrap()),
             Arc::clone(&provider),
@@ -182,6 +182,7 @@ impl FixtureAuthority {
             server_name: "localhost".to_owned(),
             public_origin: "https://localhost".to_owned(),
             endpoint: None,
+            https_notice: None,
         };
         (Arc::new(joined), TlsAcceptor::from(Arc::new(config)))
     }

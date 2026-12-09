@@ -1,7 +1,7 @@
 //! Dependency boundary: this crate has no source of random bytes of its own but the operating system (#609).
 //!
 //! Keys, salts, nonces and identifiers are all drawn through `src/os_random.rs`
-//! (`ring`'s `SystemRandom`). The seeded generator of the `rand` crate keeps what
+//! (`getrandom` on native hosts). The seeded generator of the `rand` crate keeps what
 //! it draws, and the state that can draw it again, in memory, so it must not be a
 //! direct dependency here. This test asks cargo for the crate's own dependency
 //! list (what the resolver decided, so a renamed or aliased dependency still
@@ -14,7 +14,7 @@
 
 use std::process::Command;
 
-/// Crates that are seeded or user-space generators (the operating-system source is `ring`).
+/// Crates that are seeded or user-space generators (the native operating-system source is `getrandom`).
 const GENERATOR_CRATES: &[&str] = &[
     "rand",
     "rand_core",
@@ -73,8 +73,8 @@ fn no_user_space_generator_is_a_direct_dependency() {
     );
     let names = direct_dependency_names(&String::from_utf8(output.stdout).unwrap());
     assert!(
-        names.iter().any(|n| n == "ring"),
-        "cargo tree did not list ring: {names:?}"
+        names.iter().any(|n| n == "getrandom"),
+        "cargo tree did not list getrandom: {names:?}"
     );
     assert_eq!(generators_among(&names), Vec::<String>::new());
 }
