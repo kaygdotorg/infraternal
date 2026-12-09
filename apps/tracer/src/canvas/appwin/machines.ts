@@ -4,7 +4,10 @@
  * A machine is a host the person can reach whose system is a Mac running the infraternal agent (macOS first, A6). Its
  * inventory is asked with `desktop.windows` and kept here with the time it was asked, so the picker, the palette and
  * the window states all read one copy. Nothing is asked unless someone is looking:
- * - the picker polls while it is open (the wire has no push for the list yet, so the list is live to within a poll);
+ * - the picker and the Screen sharing page poll while they are on screen (the wire has no push for the list yet, so the list is live
+ *   to within a poll); a machine that keeps failing is asked less and less often (`retryAfter`), at once when it comes back online, and
+ *   again as soon as the page is visible. Nobody ever has to press a button to see the current list (TASTE, owner 2026-12-09:
+ *   "refresh is anti-UX");
  * - the palette asks again when it opens and the copy is stale;
  * - a stream that failed asks once, to explain itself.
  * Rows name app icons by hash; `icons` fetches each one once and fires `onChange` when it arrives, so an open picker swaps the
@@ -24,6 +27,8 @@ export interface MachineState {
   status: "loading" | "ready" | "error";
   /** `performance.now()` of the last answer. */
   at: number;
+  /** How many asks in a row have failed; zero after an answer. It sets the wait before the next ask (`retryAfter`). */
+  failures: number;
 }
 
 /** The major version of macOS in a machine's facts, or `undefined` for another system or shape. */
@@ -41,6 +46,17 @@ export const STALE_MS = 3000;
 export const POLL_MS = 2000;
 /** An ask that gets no answer in this long is an error, so the next one can go. */
 const ASK_TIMEOUT_MS = 8000;
+/** The longest wait between two asks of a machine that keeps failing. */
+export const RETRY_MAX_MS = 30_000;
+
+/**
+ * How long to wait before asking a machine again after `failures` failed asks in a row: nothing after an answer, then one poll,
+ * doubling with each failure up to `RETRY_MAX_MS` (2, 4, 8, 16, 30 s). A Mac that is asleep is not asked every two seconds, and one
+ * that wakes is seen within half a minute, or at once when the host list says it came back online.
+ */
+export function retryAfter(failures: number): number {
+  return failures <= 0 ? 0 : Math.min(RETRY_MAX_MS, POLL_MS * 2 ** (failures - 1));
+}
 
 /** Whether a host can stream: a Mac the person reaches through an agent (the embedded host is the server itself). */
 export const canStream = (host: HostEntry): boolean => host.id !== "embedded" && host.os === "apple" && host.online !== false;
@@ -75,6 +91,10 @@ export class Machines {
   private readonly inflight = new Map<string, Promise<void>>();
   private timer = 0;
   private pollers = 0;
+  /** The streamable machines at the last `refreshAll`: one missing there has just appeared or come back online, and is asked at once. */
+  private present = new Set<string>();
+  /** Asks again as soon as a hidden page is shown, while something polls. */
+  private readonly onVisible = (): void => { if (!document.hidden) this.refreshAll(POLL_MS - 100); };
   /** Each Mac's major macOS version, once its facts have said it. */
   private readonly majors = new Map<string, number>();
   /** When each machine was last asked for its version. */
@@ -156,20 +176,20 @@ export class Machines {
     const running = this.inflight.get(machine.id);
     if (running) return running;
     const before = this.states.get(machine.id);
-    if (!before) { this.states.set(machine.id, { machine, status: "loading", at: 0 }); this.emit(); }
+    if (!before) { this.states.set(machine.id, { machine, status: "loading", at: 0, failures: 0 }); this.emit(); }
     const job = this.ask(machine).then(
       (reply) => {
         if (this.lifetime.signal.aborted) return;
         const inventory = parseInventory(reply);
         const prev = this.states.get(machine.id);
         const unchanged = prev?.status === "ready" && prev.inventory && sameInventory(prev.inventory, inventory);
-        this.states.set(machine.id, { machine, inventory, status: "ready", at: performance.now() });
+        this.states.set(machine.id, { machine, inventory, status: "ready", at: performance.now(), failures: 0 });
         if (!unchanged) this.emit();
       },
       () => {
         if (this.lifetime.signal.aborted) return;
         const prev = this.states.get(machine.id);
-        this.states.set(machine.id, { machine, ...(prev?.inventory ? { inventory: prev.inventory } : {}), status: "error", at: performance.now() });
+        this.states.set(machine.id, { machine, ...(prev?.inventory ? { inventory: prev.inventory } : {}), status: "error", at: performance.now(), failures: (prev?.failures ?? 0) + 1 });
         this.emit();
       },
     ).finally(() => { this.inflight.delete(machine.id); });
@@ -177,13 +197,20 @@ export class Machines {
     return job;
   }
 
-  /** Asks every streamable machine whose copy is older than `maxAge`. */
+  /**
+   * Asks every streamable machine whose copy is older than `maxAge`. A machine whose last asks failed waits at least `retryAfter` its
+   * failures, and a machine that was not streamable at the previous call (new, or back online) is asked at once.
+   */
   refreshAll(maxAge = 0): void {
     const now = performance.now();
+    const present = new Set<string>();
     for (const m of this.streamable()) {
+      present.add(m.id);
       const s = this.states.get(m.id);
-      if (!s || now - s.at >= maxAge) void this.refresh(m);
+      const wait = s?.status === "error" ? Math.max(maxAge, retryAfter(s.failures)) : maxAge;
+      if (!s || !this.present.has(m.id) || now - s.at >= wait) void this.refresh(m);
     }
+    this.present = present;
   }
 
   /** Starts polling while something is looking (reference counted); `stop` ends it. Hidden pages ask nothing. */
@@ -192,15 +219,16 @@ export class Machines {
     this.refreshAll();
     if (!this.timer) {
       this.timer = window.setInterval(() => { if (!document.hidden) this.refreshAll(POLL_MS - 100); }, POLL_MS);
+      document.addEventListener("visibilitychange", this.onVisible);
     }
     let stopped = false;
     return () => {
       if (stopped) return;
       stopped = true;
-      if (--this.pollers <= 0) { window.clearInterval(this.timer); this.timer = 0; this.pollers = 0; }
+      if (--this.pollers <= 0) { window.clearInterval(this.timer); this.timer = 0; this.pollers = 0; document.removeEventListener("visibilitychange", this.onVisible); }
     };
   }
 
   /** Stops polling and clears machine state, listeners, and cached app icons. */
-  dispose(): void { this.lifetime.abort(); window.clearInterval(this.timer); this.timer = 0; this.listeners.clear(); this.states.clear(); this.majors.clear(); this.majorAsked.clear(); this.offIcons(); this.icons.dispose(); }
+  dispose(): void { this.lifetime.abort(); window.clearInterval(this.timer); this.timer = 0; document.removeEventListener("visibilitychange", this.onVisible); this.listeners.clear(); this.states.clear(); this.majors.clear(); this.majorAsked.clear(); this.offIcons(); this.icons.dispose(); }
 }

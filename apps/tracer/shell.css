@@ -93,7 +93,8 @@
 /* The person and search, on the same left edge. */
 .sh-sidebar > .ui-sidebar-foot { padding-inline: var(--sh-space-8); padding-bottom: env(safe-area-inset-bottom); box-shadow: none; }
 .sh-sidebar-title { display: none; }
-/* The drag handle: faded and always there, on the sidebar's right edge, level with the items (the owner's sketch). */
+/* The drag handle, on the sidebar's right edge, level with the items (the owner's sketch): invisible at rest, shown on hover, focus and drag
+   (owner, 2026-12-09, #691: the always-there grip was agreed away; ui/shell.css draws the mark). */
 /* The handle floats in the middle of the gap between the rows and the sidebar's border, never on the border (owner, 2026-12-01). */
 .sh-sidebar > .sh-sidebar-edge { position: absolute; z-index: var(--z-chrome); top: 0; bottom: 0; right: calc((var(--sh-sidebar-pad) - var(--ui-split-hit)) / 2); }
 .sh-root[data-sidebar-closed] .sh-sidebar-edge { display: none; }
@@ -138,6 +139,17 @@
 /* The first group of any page stands right under the H1 (or its tools), at one distance on every page. */
 .sh-root .sh-content > :is(.ui-kv, .ui-grouped-list):not(:is(.ui-kv, .ui-grouped-list) ~ *) > :first-child > .ui-kv-group:first-child,
 .sh-root .sh-content > :is(.sh-group, .ui-grouped-section):not(:is(.sh-group, .ui-grouped-section, .ui-sp) ~ *) > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
+/* One section rhythm (owner, 2026-12-09, #691, on the phone's Secrets list: "can we not reduce this space? generally i mean"). From
+   the end of one group to the next section's heading is `--sh-section-gap` on every page. Where the sections stand in a list with
+   a gap (the grouped list, a settings pane, the shortcut list) or each section after the first has a margin (a key-value
+   card's sections), that space is the section gap and the heading adds no margin of its own. Before, both added up: 48 px in a
+   grouped list (Settings, Console, Secrets) and in a detail card (a published service, a container), 38 px in a settings pane
+   (Appearance) and 36 px in the shortcut list, against 24 px elsewhere. shell-page-rules.spec measures it on every page. */
+.sh-root .ui-grouped-list { gap: var(--sh-section-gap); }
+.sh-root :is(.ui-sp, .ui-shortcuts-settings) { row-gap: var(--sh-section-gap); }
+.sh-root .ui-kv > .ui-kv-section + .ui-kv-section { margin-top: var(--sh-section-gap); }
+.sh-root :is(.ui-grouped-list, .ui-sp, .ui-shortcuts-settings) > :is(.ui-grouped-section, section) > :is(.ui-kv-group, .ui-ts-title):first-child,
+.sh-root .ui-kv > .ui-kv-section > .ui-kv-group:first-child { margin-top: 0; }
 /* D427 for pages that wrap their groups: a Settings page puts its groups one to four wrappers deep (a nest, its pane, a panel and its section), or sets a heading straight in the content (Appearance).
    Whatever the depth, a heading that is the first thing on the page stands on the content edge, like the heading of any other page (#803). Every wrapper on the way must itself be a first child, so a
    heading under another group, a toolbar or a note keeps its usual room above. One rule for all pages: a new Settings page needs no line here. */
@@ -176,6 +188,15 @@
   --accent: var(--gradient-window-accent);
   --ok: var(--gradient-window-ok);
 }
+/* The sidebar is filled with the same solved tint as the windows, so its text takes the same solved colours (D365, #323). With the scheme's own colours,
+   light schemes over a gradient measured 3.74 to 4.10:1 there while the window beside it was 6.45:1. */
+:root[data-look-gradient] .terminal-screen[data-shell][data-shader-bg] .sh-sidebar {
+  --fg: var(--gradient-window-fg); --fg-2: var(--gradient-window-fg2); --fg-3: var(--gradient-window-fg3);
+  --ui-text-secondary: var(--gradient-window-secondary);
+  --accent: var(--gradient-window-accent); --ok: var(--gradient-window-ok);
+  --danger: var(--gradient-window-danger); --warn: var(--gradient-window-warn);
+  color: var(--gradient-window-fg);
+}
 
 /* Scroll bars are drawn only while scrolling, in every browser and whatever it reports for hover and pointer: an
    unconditional version of the shared rule (packages/ui/styles.css), because a Linux browser that says no hover drew a
@@ -209,9 +230,6 @@
 .sh-body:not([data-kind="live"]) > .sh-h1 { z-index: var(--z-content); pointer-events: none; }
 .sh-body > .sh-h1[hidden] { display: none; }
 .sh-body:has(> .sh-h1[hidden]) { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
-/* A page that is worked in has no heading: the pill names it, and the page starts under the header (D432). */
-.sh-body[data-quiet] { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
-.sh-body[data-quiet] > .sh-h1 { width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
 /* The heading that replaces the pill (title-pill.ts): the pill's shell and words step back and the heading stands in its place,
    with opacity only, so that it can be interrupted. It leaves room for the header's actions. */
 .sh-root .ui-window-pill { position: relative; }
@@ -275,9 +293,10 @@
    screen less a strip of the page (--sh-panel-peek), never wider than --sh-panel-max, over a dimmed scrim that closes it on a tap.
    The page stays where it is; nothing is pushed aside. */
 .sh-root[data-phone] .sh-sidebar { position: absolute; z-index: var(--z-sidebar); inset: 0 auto 0 0; width: min(calc(100% - var(--sh-panel-peek)), var(--sh-panel-max)); border-right: 1px solid var(--sh-line); background: color-mix(in oklab, var(--bg) 88%, transparent); -webkit-backdrop-filter: blur(var(--sh-bar-blur)); backdrop-filter: blur(var(--sh-bar-blur)); visibility: hidden; transform: translateX(-100%); padding-top: max(var(--sh-sidebar-pad), env(safe-area-inset-top)); transition: transform var(--t-panel) var(--ease-drawer), visibility 0s linear var(--t-panel); }
-/* On a solid background the drawer is the sidebar's second tone (J1960), nearly opaque so the page behind never fights the rows; the
-   gradient and shader looks keep the glass above. */
-.terminal-screen[data-shell]:not([data-shader-bg]) .sh-root[data-phone] .sh-sidebar { background: color-mix(in oklab, var(--sh-sidebar-bg) 94%, transparent); }
+/* On a solid background the drawer is the sidebar's second tone (J1960), fully opaque and with no blur: a solid look has no glass, so
+   nothing of the page shows through it (D488; #580 comment 132910 measured 6 % showing at 94 %). The gradient, shader and picture
+   looks (`data-shader-bg`) keep the glass above. */
+.terminal-screen[data-shell]:not([data-shader-bg]) .sh-root[data-phone] .sh-sidebar { background: var(--sh-sidebar-bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
 .sh-root[data-phone-sidebar] .sh-sidebar { visibility: visible; transform: none; transition: transform var(--t-panel) var(--ease-drawer); }
 .sh-root[data-phone]::after { content: ""; position: absolute; z-index: calc(var(--z-sidebar) - 1); inset: 0; background: color-mix(in oklab, #000 38%, transparent); opacity: 0; pointer-events: none; transition: opacity var(--t-panel) var(--ease-out); }
 .sh-root[data-phone-sidebar]::after { opacity: 1; pointer-events: auto; }
@@ -383,7 +402,10 @@
 @media (pointer: coarse) { .sh-root .ui-row-card > .ui-setting { min-height: var(--sh-row-two); } }
 /* The size of a touch label is the body size, whatever the control. */
 .sh-root[data-phone] :is(.ui-kv-key, .cl-colour-label, .ui-setting-title, .ui-select-label) { font-size: var(--text-body); }
-.sh-root[data-phone] :is(.ui-kv-value, .sh-dock-name, .sh-column .ui-tab, .ui-select) { font-size: var(--text-secondary); }
+/* A row's trailing value is the label's size on a touch screen and recedes by colour alone (owner, 2026-12-09, #691: "17 px, like
+   iOS"). The 15 px value beside a 17 px label read as small print. Sub-lines under a row's name keep the secondary size. */
+.sh-root[data-phone] :is(.ui-kv-value, .ui-grouped-trailing) { font-size: var(--text-body); line-height: var(--sh-lh-row); }
+.sh-root[data-phone] :is(.sh-dock-name, .sh-column .ui-tab, .ui-select) { font-size: var(--text-secondary); }
 .sh-root[data-phone] .sh-content:not(:has(.ui-theme-strip)) { touch-action: pan-y; }
 /* A phone's page only pans up and down (J1751, owner: a thin strip of the background at the right edge, and a two-finger sideways drag showing the background). The shared guard
    gives every element `pan-x pan-y`, which lets a two-finger sideways drag pan the page itself on iOS. The shell's boxes say `pan-y`; a box that scrolls sideways on its own
@@ -437,8 +459,12 @@
 .sh-access-search:focus { border-color: var(--accent); background: color-mix(in oklab, var(--fg) 6%, transparent); }
 /* A note under a card is read with the card (design-foundations 3.2: card to its note, 6). */
 .sh-root .ui-row-card + .ui-setting-note { margin-top: var(--sh-space-6); }
-/* A rule is a two-line row: its chips need the room, and a wrapped sentence keeps space above and below them. */
-.ui-grouped-leaf:has(.sh-rule-sentence) { min-height: var(--sh-row-two); padding-block: var(--sh-space-8); }
+/* A rule is a two-line row: its chips need the room. One line of the sentence sits centred in the row; a sentence that wraps keeps that
+   same space above and below (#580 comment 132910: a wrapped row kept 8 px against 17.25 px for one line on a phone). The padding is the
+   row's one-line gap, (row height - one line) / 2, so the one-line row is unchanged and a wrapped row grows by its extra lines only.
+   `--sh-rule-lh` is the sentence's line height, shared so the two cannot drift; the leaf and the sentence share a font size, so 1em
+   here is the sentence's em. */
+.ui-grouped-leaf:has(.sh-rule-sentence) { --sh-rule-lh: 1.5; min-height: var(--sh-row-two); padding-block: max(var(--sh-space-8), calc((var(--sh-row-two) - var(--sh-rule-lh) * 1em) / 2)); }
 .ui-grouped-title:has(> .sh-rule-sentence) { overflow: visible; white-space: normal; }
 .sh-rule-sentence {
   display: inline-flex;
@@ -446,7 +472,7 @@
   align-items: center;
   gap: var(--sh-space-4);
   min-width: 0;
-  line-height: 1.5;
+  line-height: var(--sh-rule-lh, 1.5);
   overflow-wrap: anywhere;
 }
 .sh-rule-verb { color: var(--ui-text-secondary); font-weight: 450; }
@@ -455,8 +481,12 @@
 .sh-back { padding-left: var(--sh-space-4); }
 .sh-back svg { width: var(--sh-icon); height: var(--sh-icon); }
 .sh-access-toolbar > [hidden] { display: none; }
+/* A toolbar whose tools are all hidden (Settings, Access offers none) takes no room: its margin made the gap under the page
+   title 24 px there and 12 px on every other page (owner, 2026-12-09, #691: "why is test host and connection headings differ in
+   spacing?"; shell-page-rules.spec measures that gap on every page). */
+.sh-access-toolbar:not(:has(> :not([hidden]))) { display: none; }
 /* Under the tools the first group is a group like the others: it keeps the gap above its heading. */
-.sh-root .sh-content > .sh-access-toolbar ~ .ui-grouped-list > :first-child > .ui-kv-group:first-child { margin-top: calc(var(--sh-h2-above) - var(--sh-space-12)); } /* the toolbar adds the rest */
+.sh-root .sh-content > .sh-access-toolbar:has(> :not([hidden])) ~ .ui-grouped-list > :first-child > .ui-kv-group:first-child { margin-top: calc(var(--sh-h2-above) - var(--sh-space-12)); } /* the toolbar adds the rest */
 
 /* API keys on Access: a row opens its facts below itself and asks before it revokes (api-keys.ts). */
 .sh-key-leaf {
@@ -627,18 +657,27 @@
    the tap-to-top). Opacity is animated on the blur layers themselves and never on the element that holds them: an ancestor with an opacity below 1 is a backdrop
    root, which would leave the blur nothing to blur. */
 .sh-compact-title { display: none; }
-.sh-root[data-phone] { --sh-row-top: 1.125rem; --sh-row-h: calc(env(safe-area-inset-top) + var(--sh-row-top) + 2.75rem); }
-/* Why the row starts 1.125rem (18 px) below the safe area. Safari draws its own soft edge over the top of the page, and in a tab that edge reaches about 30 pt
-   below the viewport's top (measured on the iPhone 17 Pro simulator: with our band removed the words at the top of the row still read grey; moved down 8 pt they
-   were grey, 14 pt nearly white, 18 pt white). The words must sit below it. In the home-screen app the page already starts below the status bar and has no such
-   edge, so the row needs only a small gap there. */
+/* The row's size is measured from what it holds, so the blur band under it stays thin (owner, 2026-12-09, a narrow desktop window: "i feel like at this width the
+   progressive blur is too vertically long? can we reduce its length?"; it was 82 px, about two list rows, everywhere):
+   - `--sh-row-top`, the gap above the words: 6 px, and 18 px only in an iPhone Safari tab (below).
+   - `--sh-row-line`, the words' line: a 44 px touch target with a finger, a 36 px desktop control with a mouse (TASTE "Platform-sized controls").
+   - `--sh-band-tail`, how far the blur reaches below the words: 1.5 % of the viewport's height, between 6 and 20 px.
+   On a 900 px tall desktop window that is 6 + 36 + 13.5 = 55.5 px; on an iPhone 15 in Safari 59 + 18 + 44 + 12.8 = 134 px, of which the status bar is 59. */
+.sh-root[data-phone] { --sh-row-top: 0.375rem; --sh-row-line: 2.75rem; --sh-band-tail: clamp(0.375rem, 1.5svh, 1.25rem); --sh-row-h: calc(env(safe-area-inset-top) + var(--sh-row-top) + var(--sh-row-line)); }
+@media (pointer: fine) { .sh-root[data-phone] { --sh-row-line: 2.25rem; } }
+/* Why an iPhone Safari tab starts the row 1.125rem (18 px) below the safe area. Safari draws its own soft edge over the top of the page, and in a tab that edge
+   reaches about 30 pt below the viewport's top (measured on the iPhone 17 Pro simulator: with our band removed the words at the top of the row still read grey; moved
+   down 8 pt they were grey, 14 pt nearly white, 18 pt white). The words must sit below it. Only iOS has that edge and only iOS knows `-webkit-touch-callout`; in the
+   home-screen app the page already starts below the status bar and has no such edge, so the row keeps the small gap there. A desktop browser never had the edge, so
+   a narrow desktop window no longer pays 12 px of blur for it. */
+@supports (-webkit-touch-callout: none) { .sh-root[data-phone] { --sh-row-top: 1.125rem; } }
 @media (display-mode: standalone) { .sh-root[data-phone] { --sh-row-top: 0.375rem; } }
 .sh-root[data-phone] .sh-compact-title { position: absolute; top: 0; left: 0; z-index: calc(var(--z-content) + 2); display: block; box-sizing: border-box; width: 100%; height: var(--sh-row-h); margin: 0; padding: 0; border: 0; background: none; color: var(--fg); pointer-events: none; }
-.sh-root .sh-compact-title .sh-compact-band { inset: 0; z-index: 0; visibility: visible; --ui-edge-run: calc((var(--sh-row-h) + 1.25rem) / 1.15); --ui-edge-blur: 4px; --ui-edge-wash: 0%; bottom: -1.25rem; } /* 4 px at the strongest and no wash of the page colour: nothing dims the content under the header (owner, 2026-12-06). The band reaches 1.25 rem below the words so the blur starts just under them and fades out. */
+.sh-root .sh-compact-title .sh-compact-band { inset: 0; z-index: 0; visibility: visible; --ui-edge-run: calc((var(--sh-row-h) + var(--sh-band-tail)) / 1.15); --ui-edge-blur: 4px; --ui-edge-wash: 0%; bottom: calc(-1 * var(--sh-band-tail)); } /* 4 px at the strongest and no wash of the page colour: nothing dims the content under the header (owner, 2026-12-06). The band reaches `--sh-band-tail` below the words so the blur starts just under them and fades out. */
 .sh-root .sh-compact-band::after { content: ""; }
 .sh-compact-band > i, .sh-compact-band::after { opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
 .sh-compact-title[data-on] .sh-compact-band > i, .sh-compact-title[data-on] .sh-compact-band::after { opacity: 1; }
-.sh-compact-text { position: relative; z-index: 1; display: block; box-sizing: border-box; height: 100%; padding: calc(env(safe-area-inset-top) + var(--sh-row-top)) var(--sh-inset) 0; font: 600 var(--text-body)/2.75rem var(--sh-heading-font, var(--font-ui)); letter-spacing: var(--ui-tracking); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
+.sh-compact-text { position: relative; z-index: 1; display: block; box-sizing: border-box; height: 100%; padding: calc(env(safe-area-inset-top) + var(--sh-row-top)) var(--sh-inset) 0; font: 600 var(--text-body)/var(--sh-row-line) var(--sh-heading-font, var(--font-ui)); letter-spacing: var(--ui-tracking); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
 .sh-compact-title[data-on] .sh-compact-text { opacity: 1; }
 /* The page's own top edge is the sticky row's: its blur is the band's, so only the scroller's mask (the rows' fade) stays. */
 .sh-root[data-phone] .sh-body > .ui-edge[data-side="top"] { display: none; }
@@ -648,7 +687,7 @@
    the header it fades and shrinks a little; the sticky words rise into place and the band blurs in, all from the scroll position itself. The work is on the
    compositor (opacity and transform) and zero at rest; nothing is timed, so it is reversible at every offset. The page's scroller declares one named scroll
    timeline; `--sh-travel` (written by frame.ts when the heading's height changes) is how far the heading goes before it is gone. A page with no heading of its
-   own (a terminal, a quiet page) has nothing to hand off. Where CSS scroll timelines are missing, frame.ts writes the same fraction as --handoff and the second
+   own (a terminal, a shared screen) has nothing to hand off. Where CSS scroll timelines are missing, frame.ts writes the same fraction as --handoff and the second
    block reads it. */
 @keyframes sh-h1-out { to { opacity: 0; transform: translateY(var(--sh-h1-shift, 0px)) scale(0.94); } }
 @keyframes sh-words-in { from { opacity: 0; transform: translateY(0.4rem); } to { opacity: 1; transform: none; } }
@@ -656,14 +695,14 @@
 @supports (animation-timeline: scroll()) {
   .sh-root[data-phone] .sh-body { timeline-scope: --sh-scroll; --sh-h1-shift: calc(-0.45 * var(--sh-travel, 0px)); }
   .sh-root[data-phone] .sh-body > .sh-content { scroll-timeline: --sh-scroll block; }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) > .sh-h1 { animation: sh-h1-out linear both; animation-timeline: --sh-scroll; animation-range: 0px calc(var(--sh-travel, 1px) * 0.45); }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; animation-timeline: --sh-scroll; animation-fill-mode: both; animation-timing-function: linear; }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) .sh-compact-text { animation-name: sh-words-in; animation-range: calc(var(--sh-travel, 1px) * 0.05) calc(var(--sh-travel, 1px) * 0.4); }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-band > i, .sh-compact-band::after) { animation-name: sh-band-in; animation-range: 0px calc(var(--sh-travel, 1px) * 0.45); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"]) > .sh-h1 { animation: sh-h1-out linear both; animation-timeline: --sh-scroll; animation-range: 0px calc(var(--sh-travel, 1px) * 0.45); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; animation-timeline: --sh-scroll; animation-fill-mode: both; animation-timing-function: linear; }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"]) .sh-compact-text { animation-name: sh-words-in; animation-range: calc(var(--sh-travel, 1px) * 0.05) calc(var(--sh-travel, 1px) * 0.4); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"]) :is(.sh-compact-band > i, .sh-compact-band::after) { animation-name: sh-band-in; animation-range: 0px calc(var(--sh-travel, 1px) * 0.45); }
 }
 @supports not (animation-timeline: scroll()) {
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) > .sh-h1 { opacity: max(0, calc(1 - var(--handoff, 0) * 2.2)); }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; opacity: clamp(0, calc((var(--handoff, 0) - 0.05) * 2.86), 1); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"]) > .sh-h1 { opacity: max(0, calc(1 - var(--handoff, 0) * 2.2)); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; opacity: clamp(0, calc((var(--handoff, 0) - 0.05) * 2.86), 1); }
 }
 
 /* "Move to a new address" page (D478, #784). Cards, rows and buttons are the shared ones; these set the page rhythm. */
@@ -685,3 +724,9 @@
 .sh-host-access { display: grid; justify-items: start; }
 .sh-host-access > .cl-pv { width: min(100%, 28rem); }
 .sh-host-access .cl-pv-card { margin: 0; }
+
+/* Cancel and Save of an edited secret, on the page: two 44 px buttons after the fields (J1911). On a wide window the window's own
+   actions say the same, so the bar shows on a phone only. */
+.sh-edit-bar { display: flex; justify-content: flex-end; gap: var(--sh-space-8); margin-top: var(--sh-space-12); }
+.sh-edit-bar[hidden], .sh-root:not([data-phone]) .sh-edit-bar { display: none; }
+.sh-edit-bar .ui-btn { min-height: 2.75rem; min-width: 5.5rem; }

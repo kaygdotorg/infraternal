@@ -310,8 +310,8 @@ export function paletteRows(machines: Machines, query?: string): Array<{ machine
   for (const machine of machines.streamable()) {
     const inv = machines.state(machine.id)?.inventory;
     if (!inv) continue;
-    for (const s of inv.screens) out.push({ machine, entry: s, label: `Open ${s.name.toLowerCase()} on ${machine.name}`, hint: "screen · display · desktop" });
-    for (const w of inv.windows) if (!query || matches(w, query)) out.push({ machine, entry: w, label: `Open ${w.appName} on ${machine.name}`, hint: `${w.title || "window"}${w.onScreen ? "" : " · minimised"} · app window` });
+    for (const s of inv.screens) out.push({ machine, entry: s, label: `Open ${s.name.toLowerCase()} on ${machine.name}`, hint: "screen, display, desktop" });
+    for (const w of inv.windows) if (!query || matches(w, query)) out.push({ machine, entry: w, label: `Open ${w.appName} on ${machine.name}`, hint: `${w.title || "window"}${w.onScreen ? "" : ", minimised"}, app window` });
   }
   return out;
 }

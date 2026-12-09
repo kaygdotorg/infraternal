@@ -117,7 +117,7 @@ export function createMesh(cx: Ctx, source: MeshSource): MeshModule {
     graph: () => gv,
     buildGraph, redraw, updateOverlay, refreshLayout: (c) => gv?.refresh(c),
     summaryRows: () => [["Hosts", String(hostCount())], ["Allowed access", String(source.grants().length)], ["Through another host", String(source.grants().filter((g) => g.via).length)]],
-    countText: () => `${hostCount()} host${hostCount() === 1 ? "" : "s"} · ${source.grants().length} allowed`,
+    countText: () => `${hostCount()} host${hostCount() === 1 ? "" : "s"}, ${source.grants().length} allowed`,
     grants: () => source.grants().map((g) => ({ ...g })),
     graphStats: () => gv?.stats(),
     dispose() { disposed = true; offChange(); offFailure(); for (const box of quiet.values()) box.remove(); },

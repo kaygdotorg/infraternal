@@ -3,7 +3,7 @@
  * A page that cannot get a connection must say so, never sit on a blank pane (#523).
  *
  * The server allows each account a fixed number of live connections. On QA1 an iPhone kept every old tab open, the
- * account reached that limit, and every fresh load stayed on the core screen's placeholder ("<host> / SSH shell ··"):
+ * account reached that limit, and every fresh load stayed on the core screen's placeholder ("<host> / SSH shell –"):
  * no toolbar, no host list, no words. These specs hold the account's connections from raw protocol sockets (the same
  * Hello a tab sends), open one more page, and check that it explains itself, offers Try again, and recovers once a
  * connection is free. A second spec covers what J752 first suspected: a cold restart (host CA locked) with a saved

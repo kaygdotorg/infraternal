@@ -206,7 +206,7 @@ const SCREEN = `
         <span class="capsule-os" id="capsule-os" aria-hidden="true"></span>
         <span class="dot" id="connection-dot" aria-hidden="true"></span>
         <span class="capsule-host" id="capsule-host"></span><span class="capsule-sep" aria-hidden="true">/</span>
-        <span class="capsule-session">SSH shell</span><span class="capsule-rtt" id="rtt" aria-label="Connection delay">··</span>
+        <span class="capsule-session">SSH shell</span><span class="capsule-rtt" id="rtt" aria-label="Connection delay">–</span>
         <span class="capsule-keys" id="capsule-keys" aria-hidden="true"></span>
       </button>
       <nav class="tabs" aria-label="Other sessions">
@@ -598,9 +598,9 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     })),
     // Where the Themes exist (the product's screens) a theme owns the background, tint and blur, so these rows would fight it; the plain screen keeps them.
     ...(options.settingsView ? [] : [
-      { group: "Background", glyph: "□", label: "Background: Plain", hint: "one solid colour · subtle dots", action: "bg:none" },
-      { group: "Background", glyph: "▦", label: "Background: Soft", hint: "a gentle gradient · dots", action: "bg:soft" },
-      { group: "Background", glyph: "▦", label: "Background: Mesh", hint: "the theme's mesh · dots", action: "bg:mesh" },
+      { group: "Background", glyph: "□", label: "Background: Plain", hint: "one solid colour, subtle dots", action: "bg:none" },
+      { group: "Background", glyph: "▦", label: "Background: Soft", hint: "a gentle gradient, dots", action: "bg:soft" },
+      { group: "Background", glyph: "▦", label: "Background: Mesh", hint: "the theme's mesh, dots", action: "bg:mesh" },
       ...LEVEL_NAMES.map((name, i) => ({ group: "Transparency", glyph: "◫", label: `Card transparency: ${name}`, hint: "popovers, palette, sidebar", action: `card:${i + 1}` })),
       ...LEVEL_NAMES.map((name, i) => ({ group: "Transparency", glyph: "◫", label: `Window transparency: ${name}`, hint: "terminals and window cards", action: `windows:${i + 1}` })),
     ]),
@@ -610,9 +610,9 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
     ...(options.canvas ? [
       { group: "Help", glyph: "?", label: "Show keyboard shortcuts", hint: keyboardLikely() ? bindingLabel("shortcuts") || "?" : "", action: "shortcuts:open" },
       // The hint carries the aliases, so "version", "build" and "commit" find it.
-      { group: "Help", glyph: "⌨", label: "Settings: Shortcuts", hint: "keys · rebind · reset", action: "settings:shortcuts" },
-      ...(canvasItems.size ? [{ group: "Help", glyph: "▭", label: "Settings: Toolbar", hint: "rows · order · show · hide", action: "settings:toolbar" }] : []),
-      { group: "Help", glyph: "i", label: "About infraternal", hint: "version · build · commit", action: "settings:about" },
+      { group: "Help", glyph: "⌨", label: "Settings: Shortcuts", hint: "keys, rebind, reset", action: "settings:shortcuts" },
+      ...(canvasItems.size ? [{ group: "Help", glyph: "▭", label: "Settings: Toolbar", hint: "rows, order, show, hide", action: "settings:toolbar" }] : []),
+      { group: "Help", glyph: "i", label: "About infraternal", hint: "version, build, commit", action: "settings:about" },
     ] : []),
     ...(recoveryUiEnabled() && options.onRecovery ? [{ group: "Account", glyph: "◇", label: "Use recovery key", hint: "replace passkey", action: "account:recovery" }] : []),
     ...(options.canvas ? [{ group: "Account", glyph: "⎋", icon: ICONS.signOut, label: "Sign out", hint: "this device", action: "account:signout" }] : []),
@@ -1883,7 +1883,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       return branch;
     },
     setRoundTrip(milliseconds) {
-      rtt.textContent = milliseconds === undefined ? "··" : `${Math.round(milliseconds)} ms`;
+      rtt.textContent = milliseconds === undefined ? "–" : `${Math.round(milliseconds)} ms`;
       rtt.setAttribute("aria-label", milliseconds === undefined ? "Connection delay unavailable" : `Connection delay ${Math.round(milliseconds)} milliseconds`);
     },
     setConnection(connected) {
@@ -1896,7 +1896,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       if (!recoveryUiEnabled()) return;
       recoveryNotice.hidden = readyAt === undefined;
       if (readyAt !== undefined) {
-        stage.querySelector<HTMLElement>("#recovery-notice-time")!.textContent = `Account recovery requested · Available ${new Date(readyAt * 1000).toLocaleString()}`;
+        stage.querySelector<HTMLElement>("#recovery-notice-time")!.textContent = `Account recovery requested. Available ${new Date(readyAt * 1000).toLocaleString()}`;
         if (recoveryReady !== readyAt) {
           recoveryToastId = toast.show({ message: "Recovery requested. You can cancel it from this device.", duration: 5000 });
         }

@@ -31,4 +31,4 @@ export const placesLine = (taken: number): string => `${taken} of ${PLACES}`;
 export const FULL_LINE = `All ${PLACES} places are taken. Remove someone or cancel an invite to free one.`;
 
 /** The quiet line under an open invite's name. */
-export const inviteLine = (role: GivenRole, expiresIn: string): string => `${ROLE_NAME[role]} · ${expiresIn} left`;
+export const inviteLine = (role: GivenRole, expiresIn: string): string => `${ROLE_NAME[role]}, ${expiresIn} left`;

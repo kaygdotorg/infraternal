@@ -13,9 +13,7 @@ use std::{
     time::Duration,
 };
 
-/// Shared socket ownership fixture for parallel DNS tests.
-#[path = "support/dns.rs"]
-mod dns_support;
+use crate::dns_support;
 
 use dns_support::TestResolver;
 

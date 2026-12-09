@@ -207,7 +207,7 @@ export function createGraph(cx: Ctx, c: ViewRec, source: MeshSource, layoutOf: (
     if (name.textContent !== cl.label) name.textContent = cl.label;
     const hostsText = total === 0 ? "no hosts" : `${total} host${total === 1 ? "" : "s"}`;
     const onlineText = total === 0 ? "" : `${online} online`;
-    const text = onlineText ? `${hostsText} · ${onlineText}` : hostsText;
+    const text = onlineText ? `${hostsText}, ${onlineText}` : hostsText;
     // Two parts the label wraps between (never inside one, never an ellipsis): see `.cl-chip-meta` in mesh.css.
     if (meta.dataset.text !== text) {
       meta.dataset.text = text;

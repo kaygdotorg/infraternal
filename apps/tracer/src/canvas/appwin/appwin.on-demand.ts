@@ -54,7 +54,7 @@ const WINDOW_ICON = '<rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path 
  */
 export function streamLabel(entry: Entry): string {
   if (entry.kind === "screen") return entry.name;
-  return entry.title ? `${entry.title} · ${entry.appName}` : entry.appName;
+  return entry.title ? `${entry.appName}: ${entry.title}` : entry.appName;
 }
 
 /**

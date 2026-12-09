@@ -2,12 +2,9 @@
 #![cfg(all(feature = "agent", feature = "server", target_os = "linux"))]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use crate::member_approval;
 #[cfg(all(feature = "mesh-dns", feature = "test-support"))]
 use infraternal_plugin_api::AgentPlugin as _;
-use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
-/// Shared proof for exact removal in this fixture.
-#[path = "../fixtures/member_approval.rs"]
-mod member_approval;
 
 use infraternal_plugin_mesh::{
     api::MeshService, configuration, firewall::Firewall, node::Node, policy::model::PublicKey,
@@ -564,7 +561,11 @@ fn dns_handoff_restart_cannot_ack_a_failed_update() {
         .create(state)
         .unwrap();
     let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "dns_handoff_restart_child", "--nocapture"])
+        .args([
+            "--exact",
+            crate::own_test(module_path!(), "dns_handoff_restart_child").as_str(),
+            "--nocapture",
+        ])
         .env("J1743_DNS_RESTART_STATE", state)
         .status()
         .unwrap();
@@ -689,7 +690,11 @@ fn lazy_restore_does_not_join_dns_before_policy() {
         .create(state)
         .unwrap();
     let stopped = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "dns_handoff_restart_child", "--nocapture"])
+        .args([
+            "--exact",
+            crate::own_test(module_path!(), "dns_handoff_restart_child").as_str(),
+            "--nocapture",
+        ])
         .env("J1743_DNS_RESTART_STATE", state)
         .env("J1802_LAZY_PEER", "1")
         .status()
@@ -734,7 +739,6 @@ fn lazy_restore_does_not_join_dns_before_policy() {
 
 /// Drives the actual local stub while a private resolver process uses the mesh listeners.
 #[cfg(all(feature = "mesh-dns", feature = "test-support"))]
-#[path = "reenrollment/host_resolver.rs"]
 mod host_resolver;
 
 /// A running and unconfirmed DNS call must not postpone the next policy reply.

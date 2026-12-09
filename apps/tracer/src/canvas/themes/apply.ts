@@ -56,6 +56,18 @@ export function applyLook(core: CoreScreen, theme: AppearanceTheme): void {
   paint(core, theme);
 }
 
+/**
+ * Removes the solved window and card colours (`--gradient-window-*`, `--gradient-overlay*`) from the root. They belong to one look's answer: left behind after
+ * a switch to Solid they keep every shell window at the old tint (#323). Walks the inline style so it needs no list of roles.
+ */
+export function clearGlassVars(root: HTMLElement): void {
+  const style = root.style;
+  for (let i = style.length - 1; i >= 0; i--) {
+    const name = style.item(i);
+    if (name.startsWith("--gradient-window-") || name.startsWith("--gradient-overlay")) style.removeProperty(name);
+  }
+}
+
 /** The painter once it has loaded; after that a look is painted in the same call. */
 let painter: typeof import("./paint.on-demand") | undefined;
 /** Which look asked last while the painter was loading: an older request that arrives late is dropped. */
@@ -67,6 +79,7 @@ function paint(core: CoreScreen, theme: AppearanceTheme): void {
   if (theme.background === "solid" && theme.grain === 0) {
     // Nothing to draw: no image behind the windows and no grain, so the properties are cleared without loading anything.
     document.documentElement.removeAttribute("data-look-gradient");
+    clearGlassVars(document.documentElement);
     core.setBackdrop("");
     document.documentElement.style.setProperty("--look-grain-url", "none");
     return;

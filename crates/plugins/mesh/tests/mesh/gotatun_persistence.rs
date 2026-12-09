@@ -1323,7 +1323,11 @@ fn peers_without_network_access_get_no_reply_while_registered_peers_keep_cookie_
             .args([
                 "--exact",
                 "--ignored",
-                "peers_without_network_access_get_no_reply_while_registered_peers_keep_cookie_behavior",
+                crate::own_test(
+                    module_path!(),
+                    "peers_without_network_access_get_no_reply_while_registered_peers_keep_cookie_behavior",
+                )
+                .as_str(),
                 "--nocapture",
             ])
             .env(J534_UNDER_LOAD_VARIABLE, J534_UNDER_LOAD_MARK)
@@ -2275,7 +2279,11 @@ fn explicit_override_binds_exact_port_and_fails_when_occupied() {
             .args([
                 "--exact",
                 "--ignored",
-                "explicit_override_binds_exact_port_and_fails_when_occupied",
+                crate::own_test(
+                    module_path!(),
+                    "explicit_override_binds_exact_port_and_fails_when_occupied",
+                )
+                .as_str(),
                 "--nocapture",
             ])
             .env(CHILD, case)
