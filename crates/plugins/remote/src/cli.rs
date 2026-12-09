@@ -110,6 +110,36 @@ pub fn agent_actions() -> Vec<ActionDefinition> {
             JsonSchema::empty_object(),
             CliHandler::RemoteAgent,
         ),
+        // The command word comes from one constant, so renaming the command is one line (#795).
+        ActionDefinition::new(
+            [
+                "agent",
+                infraternal_plugin_api::install_scope::move_to_system_word(),
+            ],
+            "Move this account's infraternal agent user service to the system service.",
+            "Use this when a user service needs what only root can do, such as the mesh.",
+            [
+                "Run it as the account whose user service should move, on Linux.",
+                "Use --dry-run to check the host and see each step.",
+                "The host keeps its identity and enrolment; saved sessions stay in the user service's directory.",
+            ],
+            // `dry_run` is declared so the parser has the `--dry-run` flag the command reads.
+            JsonSchema::object(
+                [(
+                    "dry_run".to_owned(),
+                    JsonSchema::boolean("Only check this host and show each step."),
+                )],
+                [],
+            ),
+            JsonSchema::command_result(),
+            ActionContract::new(
+                ActionTarget::Global,
+                ActionEffect::Write,
+                "agent.move-to-system",
+                DryRun::Supported,
+            ),
+        )
+        .with_cli_handler(CliHandler::RemoteAgent),
         ActionDefinition::new(
             ["agent", "prepare-join-key"],
             "Prepare a private host key for authenticated setup.",

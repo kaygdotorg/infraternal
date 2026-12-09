@@ -34,6 +34,9 @@ mod user_host_cli;
 /// Whether an installed release set is the one `up` would install now: bytes, type, owner, modes.
 #[cfg(any(test, all(machine_up, target_os = "macos")))]
 mod install_check;
+/// Checks and plans moving a user service to the system service (#795).
+#[cfg(feature = "remote")]
+mod move_to_system;
 #[cfg(any(
     feature = "remote",
     feature = "session-payload",
@@ -3863,6 +3866,11 @@ fn run_operator_action(action: &ActionDefinition, matches: &ArgMatches, json: bo
                 .ok()
                 .flatten()
                 .map(PathBuf::from);
+            if action.command.last().map(String::as_str)
+                == Some(infraternal_plugin_api::install_scope::move_to_system_word())
+            {
+                return move_to_system::run(matches.get_flag("dry_run"), json);
+            }
             let mode = match action.command.last().map(String::as_str) {
                 Some("join") => AgentAction::Join {
                     url: matches

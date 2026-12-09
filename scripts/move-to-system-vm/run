@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# Prove `infraternal agent move-to-system` with a real root install, in a throwaway Debian VM (#795).
+#
+#   nix develop -c scripts/move-to-system-vm/run <evidence folder>
+#
+# Run it from the repository, inside `nix develop` (the VM uses that shell's bun from the host's /nix/store), after
+# `bun install`, `bun x playwright install chromium` and `bun run build` in apps/tracer, with INFRATERNAL_BIN set to
+# a debug `infraternal` built with `--features test-trust-anchor`.
+#
+# Why Debian and not a NixOS VM: the move installs the system service the conventional way (/etc/systemd/system,
+# /usr/local/bin, the system's own tools on a fixed PATH), which NixOS doesn't offer (#795, owner question there).
+#
+# What it does:
+# 1. fetches the pinned Debian 13 cloud image once into the cache and checks its SHA-512 on every run, then makes a
+#    private scratch folder: a copy-on-write disk over that image, the cloud-init seed, and the share (fresh SSH keys
+#    for `tester`, `mover` and root, a fresh random password for `mover`, the spec's settings);
+# 2. boots the VM unprivileged under KVM (2 vCPUs, 3 GiB), with only one loopback port forwarded to its sshd. The
+#    host's /nix/store, the share, the checkout, the folder of INFRATERNAL_BIN and the test runner's browsers are
+#    mounted read-only in it. cloud-init installs the browser's libraries, gives `mover` its password and linger,
+#    and marks the VM ready;
+# 3. runs apps/tracer/real/user-mode-host.spec.ts INSIDE the VM as `tester`: the browser, the spec's server and the
+#    server's infraternal agent all run there. The spec adds mover@127.0.0.1 (the VM's own sshd) through Add host
+#    with "Install as user", signs the CLI in with hosts:write, and runs `infraternal agent move-to-system` as
+#    `mover` (sudo with a password): first with a wrong password (nothing may change), then with the right one (the
+#    system service must take the host over with the same host id, and the user service must be gone);
+# 4. copies the spec's evidence and the VM's journal out, stops the VM and deletes the scratch folder, on any exit.
+#
+# On the build host it only builds the tools and runs qemu as the calling account: no infraternal agent or server,
+# no network, route or system change, and never root. Root exists only inside the VM. The password and keys never
+# leave the scratch folder, and the spec never prints the password.
+#
+# Run as an unprivileged account in the `kvm` group on build-compute01/02, one run at a time, at low priority
+# (JOB-RULES: root proofs only in your own microVM). MOVE_VM_TCG=1 allows emulation without /dev/kvm;
+# MOVE_VM_SPEC=0 skips the spec and MOVE_VM_HOLD keeps the VM up for a look by hand (see below).
+set -euo pipefail
+[[ $# == 1 ]] || { printf 'usage: %s <evidence folder>\n' "$0" >&2; exit 2; }
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repository=$(cd -- "$here/../.." && pwd)
+mkdir -p -- "$1"
+evidence=$(cd -- "$1" && pwd)
+[[ -x "${INFRATERNAL_BIN:-}" ]] || { printf 'INFRATERNAL_BIN must be a test-trust-anchor debug build\n' >&2; exit 2; }
+[[ -d "$repository/apps/tracer/node_modules" && -d "$repository/apps/tracer/dist" ]] \
+    || { printf 'run bun install and bun run build in apps/tracer first\n' >&2; exit 2; }
+command -v bun > /dev/null || { printf 'run this inside nix develop\n' >&2; exit 2; }
+browsers=${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}
+[[ -d "$browsers" ]] || { printf 'no Playwright browsers in %s (bun x playwright install chromium)\n' "$browsers" >&2; exit 2; }
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    acceleration=(-machine q35,accel=kvm -cpu host)
+elif [[ "${MOVE_VM_TCG:-}" == 1 ]]; then
+    acceleration=(-machine q35,accel=tcg -cpu max)
+else
+    printf 'no access to /dev/kvm (the account must be in the kvm group), or set MOVE_VM_TCG=1\n' >&2
+    exit 2
+fi
+
+# The pinned Debian 13 ("trixie") generic cloud image: the full kernel (9p for the shared folders) and cloud-init.
+image_name=debian-13-generic-amd64-20261208-2686.qcow2
+image_url=https://cloud.debian.org/images/cloud/trixie/20261208-2686/$image_name
+image_sha512=2f6149e776a8d64b7d3d4625786ac51e0ce39804d1f8bfe4b6a38ad08b67d670d5812a2b1707294878312afad6dcce587b47d40b90954a467ad919204e9b2d78
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/move-to-system-vm
+mkdir -p "$cache"
+image=$cache/$image_name
+if [[ ! -f "$image" ]]; then
+    curl -fsSL --retry 3 -o "$image.part" "$image_url"
+    mv -- "$image.part" "$image"
+fi
+[[ "$(sha512sum "$image" | cut -d' ' -f1)" == "$image_sha512" ]] \
+    || { printf 'MOVE_VM the cached image %s does not match its pinned SHA-512\n' "$image" >&2; exit 1; }
+
+started=$(date +%s)
+tools=$(nix build --no-link --print-out-paths -f "$here/tools.nix")
+printf 'MOVE_VM tools=%s seconds=%s\n' "$tools" "$(( $(date +%s) - started ))"
+
+scratch=$(mktemp -d "$cache/run.XXXXXX")
+chmod 700 "$scratch"
+vm_pgid=""
+cleanup() {
+    if [[ -n "$vm_pgid" ]] && kill -0 -- "-$vm_pgid" 2>/dev/null; then
+        kill -TERM -- "-$vm_pgid" 2>/dev/null || true
+        for _ in $(seq 1 20); do kill -0 -- "-$vm_pgid" 2>/dev/null || break; sleep 0.5; done
+        kill -KILL -- "-$vm_pgid" 2>/dev/null || true
+    fi
+    rm -rf -- "$scratch"
+    printf 'MOVE_VM teardown scratch_removed=%s\n' "$([[ -e $scratch ]] && echo false || echo true)"
+}
+trap cleanup EXIT HUP INT TERM
+
+# The share appears in the VM as `tester`'s (the same uid as this account, see the seed). sshd reads each account's
+# keys from its own home, so nothing outside `tester` needs the share except root.
+share=$scratch/share
+mkdir -m 711 "$share"
+mkdir -m 700 "$share/ssh"
+for account in tester mover root; do
+    ssh-keygen -q -t ed25519 -N '' -C "move-vm-$account" -f "$share/ssh/$account"
+done
+# A fresh password per run, for the throwaway account only; the VM is deleted afterwards.
+(umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=' > "$share/password")
+# Inside the VM the spec reaches `mover` and root through the VM's own sshd, with the keys above.
+cat > "$share/vm.json" <<'EOF'
+{"port": 22, "user": "mover", "key": "/share/ssh/mover", "rootKey": "/share/ssh/root", "passwordFile": "/share/password"}
+EOF
+# The development shell's tools, by their /nix/store paths, which the VM mounts; then the VM's own.
+{
+    printf 'export PATH=%q:/usr/local/bin:/usr/bin:/bin\n' "$PATH"
+    printf 'export PLAYWRIGHT_BROWSERS_PATH=/browsers\n'
+    printf 'export INFRATERNAL_BIN=%q\n' "/infraternal/$(basename -- "$INFRATERNAL_BIN")"
+} > "$share/env.sh"
+chmod 644 "$share/vm.json" "$share/env.sh"
+
+# The cloud-init seed. Public keys only; the password comes from the share at first boot.
+seed=$scratch/seed
+mkdir -m 700 "$seed"
+printf 'instance-id: movevm-%s\nlocal-hostname: movevm\n' "$(basename -- "$scratch")" > "$seed/meta-data"
+cat > "$seed/user-data" <<EOF
+#cloud-config
+disable_root: false
+ssh_pwauth: false
+users:
+  - name: tester
+    uid: $(id -u)
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys: ["$(cat "$share/ssh/tester.pub")"]
+  - name: mover
+    shell: /bin/bash
+    groups: [sudo]
+    lock_passwd: false
+    ssh_authorized_keys: ["$(cat "$share/ssh/mover.pub")"]
+write_files:
+  # Root's key, for the spec's checks of the result (cloud-init's user list can't hold root).
+  - path: /root/.ssh/authorized_keys
+    permissions: "0600"
+    content: "$(cat "$share/ssh/root.pub")\n"
+  # The spec writes the fixture server's certificate there; a test-trust-anchor build in every session (setup's
+  # included) trusts it. Nothing else reads the variable.
+  - path: /etc/ssh/sshd_config.d/10-infraternal-test.conf
+    content: "SetEnv INFRATERNAL_TEST_TRUST_ANCHOR=/etc/infraternal-test-anchor.pem\n"
+bootcmd:
+  - [sh, -c, 'for pair in store:/nix/store share:/share repo:/repo infraternal:/infraternal browsers:/browsers; do mkdir -p "\${pair#*:}"; mountpoint -q "\${pair#*:}" || mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=524288 "\${pair%%:*}" "\${pair#*:}"; done']
+runcmd:
+  - [sh, -c, 'printf "mover:%s\n" "\$(cat /share/password)" | chpasswd']
+  - [loginctl, enable-linger, mover]
+  - [systemctl, restart, ssh]
+  # The test runner's headless browser and its libraries' names on Debian 13.
+  - [sh, -c, 'DEBIAN_FRONTEND=noninteractive apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends sudo libnss3 libnspr4 libdbus-1-3 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 libpango-1.0-0 libcairo2 libx11-6 libxcb1 libxext6 fonts-dejavu-core > /var/log/movevm-packages.log 2>&1; echo \$? > /var/lib/movevm-packages']
+  - [touch, /var/lib/movevm-ready]
+EOF
+"$tools/bin/xorriso" -as mkisofs -quiet -V cidata -J -R -o "$scratch/seed.iso" "$seed" 2>/dev/null
+"$tools/bin/qemu-img" create -q -f qcow2 -b "$image" -F qcow2 "$scratch/disk.qcow2" 10G
+
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+share_folder() { printf 'local,path=%s,mount_tag=%s,security_model=none,readonly=on' "$1" "$2"; }
+# The VM gets its own process group, so the trap stops qemu and nothing else.
+setsid "$tools/bin/qemu-system-x86_64" "${acceleration[@]}" -smp 2 -m 3072 \
+    -display none -serial "file:$evidence/console.log" -monitor none \
+    -drive "file=$scratch/disk.qcow2,if=virtio,format=qcow2" \
+    -drive "file=$scratch/seed.iso,media=cdrom,readonly=on" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=net0 \
+    -virtfs "$(share_folder /nix/store store)" \
+    -virtfs "$(share_folder "$share" share)" \
+    -virtfs "$(share_folder "$repository" repo)" \
+    -virtfs "$(share_folder "$(dirname -- "$INFRATERNAL_BIN")" infraternal)" \
+    -virtfs "$(share_folder "$browsers" browsers)" \
+    < /dev/null > "$evidence/qemu.log" 2>&1 &
+vm_pid=$!
+vm_pgid=$vm_pid
+printf 'MOVE_VM booted pid=%s port=%s\n' "$vm_pid" "$port"
+
+ssh_options=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 -p "$port")
+deadline=$(( $(date +%s) + ${MOVE_VM_BOOT_SECONDS:-900} ))
+until ssh "${ssh_options[@]}" -i "$share/ssh/root" root@127.0.0.1 test -e /var/lib/movevm-ready 2>/dev/null; do
+    kill -0 "$vm_pid" 2>/dev/null || { printf 'MOVE_VM the VM exited while booting\n' >&2; exit 1; }
+    (( $(date +%s) < deadline )) || { printf 'MOVE_VM the VM did not get ready\n' >&2; exit 1; }
+    sleep 5
+done
+printf 'MOVE_VM ready seconds=%s packages_exit=%s\n' "$(( $(date +%s) - started ))" \
+    "$(ssh "${ssh_options[@]}" -i "$share/ssh/root" root@127.0.0.1 cat /var/lib/movevm-packages)"
+
+# Every shared folder must be there before the spec starts; a missing one fails here by name.
+ssh "${ssh_options[@]}" -i "$share/ssh/tester" tester@127.0.0.1 \
+    'for d in /share/vm.json /share/env.sh /repo/apps/tracer/dist /repo/apps/tracer/node_modules /infraternal /browsers /nix/store; do [ -e "$d" ] || { echo "MOVE_VM missing $d"; exit 1; }; done; echo "MOVE_VM shares ok"' \
+    2>&1 | tee "$evidence/mounts.log"
+[[ ${PIPESTATUS[0]} == 0 ]] || exit 1
+status=0
+if [[ "${MOVE_VM_SPEC:-1}" != 0 ]]; then
+    set +e
+    ssh "${ssh_options[@]}" -i "$share/ssh/tester" tester@127.0.0.1 \
+        '. /share/env.sh && cd /repo/apps/tracer && REAL_SERVER_LOG=1 USER_MODE_HOST_E2E=1 USER_MODE_VM=/share/vm.json INFRATERNAL_EVIDENCE_DIR=$HOME/evidence bun x playwright test -c playwright.real.config.ts real/user-mode-host.spec.ts' \
+        2>&1 | tee "$evidence/spec.log"
+    status=${PIPESTATUS[0]}
+    set -e
+fi
+# The spec's screenshots and records, from the VM's disk (the shared folders are read-only).
+ssh "${ssh_options[@]}" -i "$share/ssh/tester" tester@127.0.0.1 'tar cf - -C "$HOME/evidence" .' \
+    | tar xf - -C "$evidence" 2>> "$evidence/spec.log" || printf 'MOVE_VM evidence copy failed\n' >&2
+ssh "${ssh_options[@]}" -i "$share/ssh/root" root@127.0.0.1 \
+    'journalctl -b --no-pager -u infraternal-agent.service; journalctl -b --no-pager _UID="$(id -u mover)"; journalctl -b --no-pager -t sudo' \
+    > "$evidence/vm-journal.log" 2>&1 || true
+# For a look by hand: MOVE_VM_HOLD names a file; the VM stays up while it exists (at most an hour), reachable with
+# `ssh -p <port> -i <scratch>/share/ssh/<account> <account>@127.0.0.1`.
+if [[ -n "${MOVE_VM_HOLD:-}" ]]; then
+    printf 'MOVE_VM holding port=%s scratch=%s until %s is removed\n' "$port" "$scratch" "$MOVE_VM_HOLD"
+    hold_until=$(( $(date +%s) + 3600 ))
+    while [[ -e "$MOVE_VM_HOLD" ]] && (( $(date +%s) < hold_until )) && kill -0 "$vm_pid" 2>/dev/null; do sleep 5; done
+fi
+printf 'MOVE_VM finished status=%s seconds=%s\n' "$status" "$(( $(date +%s) - started ))"
+exit "$status"
