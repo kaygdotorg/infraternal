@@ -229,6 +229,15 @@ because the original file and its checksum are already in deployment history.
   for each active burst and reuses that sample across TCP chunks, because TCP
   read boundaries can split one HTTP request or WebSocket frame. The relay
   preserves stream bytes and order; it needs neither root nor `tc`.
+- The tracer test link serves HTTP/2 over TLS by default, as production does
+  (#580). The relay's upstream is `apps/tracer/test/tls-front.ts`, which
+  answers ALPN `h2` as HTTP/2, other TLS as HTTP/1.1 (WebSockets) and plain
+  HTTP unchanged on the same port. Each run gets a fresh `localhost`
+  certificate that Chromium trusts by its key hash. Over HTTP/1.1 a page's
+  chunks queue on six connections, so load times measured on that link were
+  seconds longer than a person sees. `TRACER_TEST_HTTP=1` keeps the plain
+  HTTP/1.1 link for comparison. Load-time checks still belong in the perf
+  harness, not in spec assertions.
 - Native fixtures keep session sockets in a short per-run scratch directory
   (`INFRATERNAL_TEST_STATE_ROOT`, defaulting to
   `$HOME/.cache/codex-scratch/infraternal`). `fixture_state` checks that the
