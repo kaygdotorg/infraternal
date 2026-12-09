@@ -8,6 +8,10 @@
  * there" then keeps A's patterns forever and B's pages never get the bridge. So the registration is compared by its
  * patterns, and replaced when they differ.
  *
+ * Forgetting a server (`forgetChoice`) lives here for the same reason: it must not undo a newer choice that another
+ * context saved while it ran (Neon review of jext-perm2, P2-1). Saving, forgetting and installing the bridge all run in
+ * one exclusive turn (`exclusive`), across the worker and the setup page.
+ *
  * This file has no browser globals: it takes the scripting API as an argument, so the tests drive it with a stand-in.
  */
 
@@ -67,14 +71,54 @@ export async function syncBridgeScript(
   throw lastError;
 }
 
+/** The parts of the browser `forgetChoice` uses. */
+export interface ForgetApi {
+  readonly scripting: ScriptRegistry;
+  readonly permissions: { remove(permissions: { origins: string[] }): Promise<boolean> };
+  readonly storage: { get(key: string): Promise<Record<string, unknown>>; remove(key: string): Promise<void> };
+}
+
+/** A server as `forgetChoice` sees it: its origin and the host grant that covers it. */
+export interface Chosen {
+  readonly origin: string;
+  readonly grant: { readonly origins: string[] };
+}
+
 /**
- * Wraps an async job so calls run one after another in this context, each starting only when the previous one ended.
- * A later call therefore always sees the state the earlier calls left, and its result is the one that stays.
+ * Forgets the server `forget`: its saved choice under `key`, its page script `id` and its host grant. Run it inside the
+ * exclusive turn. It reads the stored choice again first (`read` turns the stored value into a server, or undefined),
+ * because a newer choice may have been saved since the caller decided:
+ *
+ * - The choice is still `forget` or none: the key goes first, so every context sees "no server" before the access
+ *   goes; then the script and the grant.
+ * - Another server is chosen now: its key stays. The script goes only while it is still registered for `forget`, and
+ *   the grant goes only when the newer server does not need the very same grant (Firefox grants one host for every
+ *   port, so `https://a:1` and `https://a:2` share it).
  */
-export function serialized<T>(job: () => Promise<T>): () => Promise<T> {
+export async function forgetChoice(api: ForgetApi, id: string, key: string, forget: Chosen, read: (stored: unknown) => Chosen | undefined): Promise<void> {
+  const now = read((await api.storage.get(key).catch(() => ({} as Record<string, unknown>)))[key]);
+  const replaced = now !== undefined && now.origin !== forget.origin;
+  if (!replaced) await api.storage.remove(key);
+  if (replaced && samePatterns(now.grant.origins, forget.grant.origins)) return;
+  const script = replaced ? await registeredAs(api.scripting, id, forget.grant.origins).catch(() => "other" as const) : "same";
+  if (script === "same") await api.scripting.unregisterContentScripts({ ids: [id] }).catch(() => {});
+  await api.permissions.remove({ origins: [...forget.grant.origins] }).catch(() => false);
+}
+
+/** The Web Locks API, where the context has it (extension pages and workers in current browsers do). */
+interface LockManager { request<T>(name: string, callback: () => Promise<T>): Promise<T> }
+
+/**
+ * Returns a runner that gives each job an exclusive turn: one after another in this context, and, where the browser
+ * has Web Locks, also against every other context of this extension holding the lock `name` (the setup page and the
+ * worker are separate contexts that both change the choice). Without Web Locks it still orders this context's jobs.
+ * A job must not wait for another job of the same runner: that would wait forever.
+ */
+export function exclusive(name: string, locks: LockManager | undefined = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks): <T>(job: () => Promise<T>) => Promise<T> {
   let tail: Promise<unknown> = Promise.resolve();
-  return () => {
-    const run = tail.then(job, job);
+  return <T>(job: () => Promise<T>): Promise<T> => {
+    const held = (): Promise<T> => locks ? locks.request(name, job) : job();
+    const run = tail.then(held, held);
     tail = run.catch(() => undefined);
     return run;
   };

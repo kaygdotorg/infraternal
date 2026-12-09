@@ -142,8 +142,8 @@ fn refuse(command: &str, json_output: bool, message: &str, next: &str, exit: Exi
 fn from_call(error: CallError) -> (String, &'static str, Exit) {
     match error {
         CallError::NotRunning => (
-            "No running server answered in that data directory.".into(),
-            "Start the server, or pass --data with the data directory of the running server.",
+            "No infraternal server is running here: this machine runs none, or its data is in another folder.".into(),
+            "Run this on the server machine, or pass --data with the server's data folder.",
             Exit::Unreachable,
         ),
         CallError::NotAllowed => (

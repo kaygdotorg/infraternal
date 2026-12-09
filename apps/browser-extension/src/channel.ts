@@ -43,6 +43,8 @@ export type Request =
   | { type: "pause" | "signed-out"; id?: string; ids?: never }
   | { type: "signed-out"; ids: readonly string[]; id?: never }
   | { type: "resume"; id: string }
+  /** Disconnect this browser: forget the link key and give back the server's host access (#784). */
+  | { type: "disconnect"; id: string }
   | { type: "redeem"; ticket: string }
   | { type: "open"; id: string; ticket: string };
 
@@ -69,6 +71,7 @@ export function readRequest(value: unknown): Request | undefined {
       if (isProfileId(input.id)) return { type: input.type, id: input.id };
       return;
     case "resume":
+    case "disconnect":
       if (isProfileId(input.id)) return { type: input.type, id: input.id };
       return;
     case "redeem":
@@ -81,7 +84,7 @@ export function readRequest(value: unknown): Request | undefined {
 
 /** Stop work has its own capacity so a burst of ordinary requests cannot hold it back. */
 export function requestLane(request: Request): "stop" | "terminal" | "control" {
-  if (request.type === "pause" || request.type === "signed-out") return "stop";
+  if (request.type === "pause" || request.type === "signed-out" || request.type === "disconnect") return "stop";
   return request.type === "open" ? "terminal" : "control";
 }
 

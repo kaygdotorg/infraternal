@@ -235,7 +235,7 @@ async fn cross_account_proxy_changes_are_refused() {
 }
 
 /// Create a caller and a proxy tied to the same person’s approved machines.
-async fn enroll_proxy_test_nodes(pool: &sqlx::SqlitePool, owner: &str) {
+pub(super) async fn enroll_proxy_test_nodes(pool: &sqlx::SqlitePool, owner: &str) {
     for (node, name) in [(101, "account"), (102, "proxy")] {
         let host = Uuid::new_v4();
         sqlx::query(

@@ -302,6 +302,9 @@ export async function approveDeviceApproval(code: string, kind: ApprovalReview["
   }
 }
 
+/** What the approver reads when a machine join is refused because host connections are locked (#799). */
+export const JOIN_CA_LOCKED = "Not approved: host connections are locked, so the server can't add this host yet. Unlock host connections, then approve again. This link still works.";
+
 /** The sentence for a link whose code or entry is not whole, which never reaches the server. */
 function invalidDeviceApprovalLink(kind: ApprovalReview["kind"]): AuthError {
   return new AuthError(kind === "join_machine"
@@ -316,6 +319,11 @@ function deviceApprovalError(error: unknown, kind: ApprovalReview["kind"]): unkn
     return new AuthError(join
       ? "This request expired or was already used. Run infraternal up again on the host, or tap Join device again on the phone."
       : "This sign-in request expired or was already used. Ask the person who started it to run infraternal sign-in again.", 401);
+  }
+  // 423: host connections are locked, so the server could not sign the machine's certificate. The join was not
+  // approved, and the link stays open: unlocking and approving again is enough (#799).
+  if (join && error instanceof AuthError && error.status === 423) {
+    return new AuthError(JOIN_CA_LOCKED, 423);
   }
   if (error instanceof AuthError && error.status === 404) {
     return new AuthError(join
@@ -596,7 +604,7 @@ export interface ActionApprovalReview {
   user_code: string;
   expires: number;
   action: {
-    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "mesh.node.delete" | "security.admin-window.update";
+    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "remote.host.promote" | "mesh.node.delete" | "security.admin-window.update";
     username?: string;
     role?: "admin" | "member";
     host?: string;
@@ -606,6 +614,38 @@ export interface ActionApprovalReview {
     target?: string | { kind: "manual"; value: string };
     effect?: string;
   };
+}
+
+/** The account's push notification kinds (#770): approvals default on, finished commands default off. */
+export interface PushPreferences { approvals: boolean; commands: boolean }
+/** What a Settings row needs: the server's VAPID public key, whether this browser is subscribed, and the kinds. */
+export interface PushStatus { public_key: string; subscribed: boolean; preferences: PushPreferences }
+/** Where a tapped notification leads; answered only to the account it was sent to. */
+export type PushTarget = { open: "approval"; fragment: string } | { open: "inbox" } | { open: "window"; session: string };
+
+/** Read the push status for this browser and account. */
+export function pushStatus(): Promise<PushStatus> {
+  return post("push-status", {});
+}
+
+/** Register this browser's push subscription for this sign-in. */
+export function pushSubscribe(subscription: { endpoint: string; p256dh: string; auth: string }): Promise<{ subscribed: boolean }> {
+  return post("push-subscribe", subscription);
+}
+
+/** Forget this browser's push subscription. */
+export function pushUnsubscribe(): Promise<{ subscribed: boolean }> {
+  return post("push-unsubscribe", {});
+}
+
+/** Change which kinds the account gets; omitted kinds keep their value. */
+export function pushPreferences(change: Partial<PushPreferences>): Promise<{ preferences: PushPreferences }> {
+  return post("push-preferences", change);
+}
+
+/** Resolve a notification's tap id. */
+export function pushOpen(id: string): Promise<PushTarget> {
+  return post("push-open", { id });
 }
 
 /** Read the exact server review using the signed-in browser identity. */

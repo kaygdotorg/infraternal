@@ -1594,6 +1594,7 @@ fn assert_shared_queue_pressure(writer: u32, replacements: usize, probe: QueuePr
 }
 
 /// A fresh lifeline: the pipe's read end stays with the test, the write end goes to the shim.
+#[cfg(target_os = "linux")]
 fn lifeline() -> (std::fs::File, std::os::fd::OwnedFd) {
     let (read, write) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap();
     (std::fs::File::from(read), write)
@@ -1601,6 +1602,7 @@ fn lifeline() -> (std::fs::File, std::os::fd::OwnedFd) {
 
 /// Whether the lifeline's read end has hit end-of-file, waiting at most `limit` (a hang bound, not a
 /// speed claim): true only when every holder of the write end is gone.
+#[cfg(target_os = "linux")]
 fn lifeline_eof_within(read: &std::fs::File, limit: Duration) -> bool {
     use std::os::fd::AsFd as _;
     let deadline = Instant::now() + limit;
@@ -1627,6 +1629,7 @@ fn lifeline_eof_within(read: &std::fs::File, limit: Duration) -> bool {
 
 /// The launcher forks, the original exits, the shim lives on holding the lifeline: no EOF while it
 /// runs, and EOF as soon as it is killed (whatever its shell is doing).
+#[cfg(target_os = "linux")]
 #[test]
 fn lifeline_reaches_eof_when_the_shim_is_killed_and_not_before() {
     let (read, write) = lifeline();
@@ -1648,6 +1651,7 @@ fn lifeline_reaches_eof_when_the_shim_is_killed_and_not_before() {
 }
 
 /// A shim that exits by itself, when its shell exits, releases the lifeline too.
+#[cfg(target_os = "linux")]
 #[test]
 fn lifeline_reaches_eof_when_the_shim_exits_normally() {
     let (read, write) = lifeline();
@@ -1668,6 +1672,7 @@ fn lifeline_reaches_eof_when_the_shim_exits_normally() {
 }
 
 /// The shell, and anything it starts, never holds the lifeline: only the shim does.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_shell_and_its_children_never_hold_the_lifeline() {
     let (read, write) = lifeline();
@@ -1764,6 +1769,7 @@ fn an_out_of_range_lifeline_descriptor_stops_the_shim_before_it_runs() {
 }
 
 /// One frame, or `None` at end of stream or on a read timeout.
+#[cfg(target_os = "linux")]
 fn try_read(peer: &mut UnixStream) -> Option<Frame> {
     let mut prefix = [0; 4];
     peer.read_exact(&mut prefix).ok()?;

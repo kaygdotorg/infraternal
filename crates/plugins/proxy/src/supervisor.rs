@@ -1687,7 +1687,10 @@ pub(crate) fn verify_health_listener(child: u32, address: SocketAddr) -> io::Res
     Ok(())
 }
 
+/// Off Linux there is no per-process socket table to check, so the listener is trusted;
+/// the `Result` keeps the Linux signature for callers.
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
 pub(crate) fn verify_health_listener(_child: u32, _address: SocketAddr) -> io::Result<()> {
     Ok(())
 }
@@ -1920,7 +1923,10 @@ fn runs_only_as(pid: u32, uid: u32) -> bool {
     })
 }
 
+/// Off Linux there is no `/proc` to find lock holders in, so there is nothing to stop;
+/// the `Result` keeps the Linux signature for callers.
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
 fn stop_lock_holders(_lock: &File, _orphan: &OrphanIdentity) -> io::Result<()> {
     Ok(())
 }

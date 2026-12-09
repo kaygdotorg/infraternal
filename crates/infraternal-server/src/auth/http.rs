@@ -43,6 +43,8 @@ pub(crate) fn router_with_invitation_issuer(
         invitation_issuer,
         people_removal: None,
         host_removal: None,
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        host_promotion: None,
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -57,6 +59,9 @@ pub(crate) fn runtime_router(
     agent: crate::embedded::EmbeddedAgent,
     hosts: crate::remote_runtime::RemoteHosts,
     host_removal: Option<crate::remote_removal::Removal>,
+    #[cfg(all(feature = "ssh", feature = "remote"))] host_promotion: Option<
+        crate::host_promotion_cli::CliPromotions,
+    >,
 ) -> Router {
     router_with_state(HttpState {
         auth,
@@ -65,6 +70,8 @@ pub(crate) fn runtime_router(
             store, agent, hosts,
         )),
         host_removal,
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        host_promotion,
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -81,6 +88,9 @@ struct HttpState {
     /// Executes the exact host removal claimed during the shared approval finish.
     #[cfg(feature = "remote")]
     host_removal: Option<crate::remote_removal::Removal>,
+    /// Begins and finishes the promotions a host's terminal asked for (#795).
+    #[cfg(all(feature = "ssh", feature = "remote"))]
+    host_promotion: Option<crate::host_promotion_cli::CliPromotions>,
     /// Open QR unlock requests (#609).
     #[cfg(feature = "secrets")]
     unlock: SecretsUnlock,
@@ -97,6 +107,8 @@ impl HttpState {
             people_removal: None,
             #[cfg(feature = "remote")]
             host_removal: None,
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            host_promotion: None,
             #[cfg(feature = "secrets")]
             unlock: SecretsUnlock::default(),
         }
@@ -212,6 +224,26 @@ struct ApprovalPoll {
     token: String,
     #[serde(default)]
     wait: bool,
+}
+
+/// The host a terminal asks to move to the system service (#795).
+#[cfg(all(feature = "ssh", feature = "remote"))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostPromoteStart {
+    host_id: uuid::Uuid,
+}
+
+/// The terminal's next step of an approved move: the request and, for `finish`, the password
+/// sealed to the attempt's one-use key (absent for passwordless sudo). Deliberately without
+/// Debug, so the sealed bytes cannot be logged by accident (#795).
+#[cfg(all(feature = "ssh", feature = "remote"))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostPromoteStep {
+    token: String,
+    #[serde(default)]
+    sealed: Option<String>,
 }
 
 /// Passkey proof for the shared ceremony started for one action request.
@@ -620,6 +652,12 @@ async fn dispatch(
             Json(json!({"error":"sign out before accepting the invite","code":"invite_signed_in"})),
         )
             .into_response(),
+        // 423 Locked: the page tells the approver the join was not approved, and why (#799).
+        Err(Error::JoinCaLocked) => (
+            StatusCode::LOCKED,
+            Json(json!({"error":"host connections are locked","code":"join_ca_locked"})),
+        )
+            .into_response(),
         Err(Error::RemoteUnavailable) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":"enrollment unavailable"})),
@@ -632,6 +670,23 @@ async fn dispatch(
             .into_response(),
     };
     refresh_session_cookie(&state.auth, &action, &headers, response).await
+}
+
+/// Whether this server can sign a machine certificate now: locked only when
+/// host connections are configured and their CA is locked (#799). Without the
+/// remote component no join is ever approved, so there is nothing to refuse.
+fn join_signing(state: &HttpState) -> super::devices::JoinSigning {
+    #[cfg(feature = "remote")]
+    if state
+        .invitation_issuer
+        .as_ref()
+        .is_some_and(crate::remote_http::InvitationIssuer::ca_locked)
+    {
+        return super::devices::JoinSigning::Locked;
+    }
+    #[cfg(not(feature = "remote"))]
+    let _ = state;
+    super::devices::JoinSigning::Available
 }
 
 // Recovery authority needs a new sample after expensive verification and writer-lock waits.
@@ -713,6 +768,41 @@ async fn execute(
                 )
                 .await?;
             return Ok((StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response());
+        }
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        "host-promote-start" => {
+            let b: HostPromoteStart = body(value)?;
+            let key = command_bearer(headers)?;
+            let challenge = auth
+                .action_approvals
+                .start_host_promote(auth, key, b.host_id, approval_source(headers, source), now)
+                .await?;
+            return Ok((StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response());
+        }
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        "host-promote-finish" | "host-promote-status" => {
+            let cli = state
+                .host_promotion
+                .as_ref()
+                .ok_or(Error::RemoteUnavailable)?;
+            let key = super::hash(command_bearer(headers)?);
+            let (person, _) = auth.api_authorize_context(&key, "hosts:write").await?;
+            let b: HostPromoteStep = body(value)?;
+            // The same bound as the browser's finish: a seal is far smaller.
+            if b.sealed.as_ref().is_some_and(|sealed| sealed.len() > 4096) {
+                return Err(Error::Invalid);
+            }
+            let request = super::hash(&b.token);
+            let step = if action == "host-promote-finish" {
+                cli.finish(&request, &key, &person, b.sealed, now).await
+            } else {
+                cli.status(&request, &key, &person, now).await
+            };
+            step.map_err(|refused| match refused {
+                crate::host_promotion::Refused::Forbidden => Error::Denied,
+                crate::host_promotion::Refused::Busy => Error::Conflict,
+                crate::host_promotion::Refused::Unavailable => Error::RemoteUnavailable,
+            })?
         }
         #[cfg(feature = "remote")]
         "people-command-result" => {
@@ -800,6 +890,8 @@ async fn execute(
                     auth,
                     removal,
                     state.host_removal.as_ref(),
+                    #[cfg(all(feature = "ssh", feature = "remote"))]
+                    state.host_promotion.as_ref(),
                     cookie(headers)?,
                     &b.token,
                     &b.ceremony,
@@ -1150,14 +1242,21 @@ async fn execute(
         "device-approve-start" => {
             let b: Target = body(value)?;
             let target = approval_target(b.code.as_deref(), b.request.as_deref())?;
-            auth.device_approve_start(cookie(headers)?, target, now)
+            auth.device_approve_start_with(cookie(headers)?, target, join_signing(state), now)
                 .await?
         }
         "device-approve-finish" => {
             let b: ApproveJoin = body(value)?;
             let target = approval_target(b.code.as_deref(), b.request.as_deref())?;
-            auth.device_approve_finish(cookie(headers)?, target, &b.ceremony, b.proof, now)
-                .await?;
+            auth.device_approve_finish_with(
+                cookie(headers)?,
+                target,
+                &b.ceremony,
+                b.proof,
+                join_signing(state),
+                now,
+            )
+            .await?;
             json!({"ok":true})
         }
         "device-redeem" => {
@@ -1213,6 +1312,27 @@ async fn execute(
                 )
                 .await?;
             return Ok((StatusCode::PRECONDITION_REQUIRED, Json(event)).into_response());
+        }
+        "push-status" => {
+            let _: Empty = body(value)?;
+            auth.push_status(cookie(headers)?, now).await?
+        }
+        "push-subscribe" => {
+            let b: crate::push::NewSubscription = body(value)?;
+            auth.push_subscribe(cookie(headers)?, b, now).await?
+        }
+        "push-unsubscribe" => {
+            let _: Empty = body(value)?;
+            auth.push_unsubscribe(cookie(headers)?, now).await?
+        }
+        "push-preferences" => {
+            let b: crate::push::PreferencesUpdate = body(value)?;
+            auth.push_preferences_update(cookie(headers)?, b, now)
+                .await?
+        }
+        "push-open" => {
+            let b: super::push_settings::PushOpen = body(value)?;
+            auth.push_open(cookie(headers)?, &b, now).await?
         }
         "security-settings" => {
             let _: Empty = body(value)?;
@@ -1600,6 +1720,9 @@ async fn ingress(
                 | "admin-window-cli-read"
                 | "admin-window-cli-update"
                 | "admin-window-cli-result"
+                | "host-promote-start"
+                | "host-promote-finish"
+                | "host-promote-status"
         )
         && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
     {

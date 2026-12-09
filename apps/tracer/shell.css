@@ -667,3 +667,8 @@
   .sh-root[data-phone] .sh-body:not([data-kind="live"]) > .sh-h1 { opacity: max(0, calc(1 - var(--handoff, 0) * 2.2)); }
   .sh-root[data-phone] .sh-body:not([data-kind="live"]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; opacity: clamp(0, calc((var(--handoff, 0) - 0.05) * 2.86), 1); }
 }
+
+/* The "Full access" window (#824): the machine popover's consent pane, one readable column on the heading's left edge. */
+.sh-host-access { display: grid; justify-items: start; }
+.sh-host-access > .cl-pv { width: min(100%, 28rem); }
+.sh-host-access .cl-pv-card { margin: 0; }

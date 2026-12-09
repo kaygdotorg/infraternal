@@ -253,7 +253,36 @@ fn unsafe_file(owned: bool, mode: u32) -> io::Error {
     }
 }
 
+/// Where `agent join` and `agent run` keep the identity when no `--data` is given.
+///
+/// On Linux it is `$XDG_DATA_HOME/infraternal/agent` (`~/.local/share/...`). On macOS it is
+/// the folder `infraternal up` installs into, so a plain `infraternal agent run` on a joined Mac
+/// finds the identity its launchd agent uses: `~/Library/Application Support/infraternal/agent`
+/// for a person, `/var/lib/infraternal/agent` for root (the `up --system` install). Before
+/// #802 a Mac used the Linux folder, which never holds an identity there. The person's folder
+/// sits under the account's registered home, not `$HOME`: `up` installs there and `status`
+/// looks there, so an unset or overridden `$HOME` cannot point `agent run` somewhere else.
 pub(crate) fn default_data() -> io::Result<PathBuf> {
+    #[cfg(all(target_os = "macos", feature = "plugin-mesh"))]
+    {
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(PathBuf::from("/var/lib/infraternal/agent"));
+        }
+        let home = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+            .ok()
+            .flatten()
+            .map(|account| account.dir)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(refused)?;
+        Ok(infraternal_plugin_mesh::macos_user_mode::user_install_base(&home).join("agent"))
+    }
+    #[cfg(not(all(target_os = "macos", feature = "plugin-mesh")))]
+    default_xdg_data()
+}
+
+/// The Linux default for [`default_data`]: `$XDG_DATA_HOME/infraternal/agent`.
+#[cfg(not(all(target_os = "macos", feature = "plugin-mesh")))]
+fn default_xdg_data() -> io::Result<PathBuf> {
     let root = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -849,9 +878,9 @@ pub(crate) async fn post_json(
 }
 
 /// Reads a server's public health answer over the same TLS and HTTP path, with the
-/// platform CA store. The Mac app checks an address this way before it asks for
-/// administrator approval, so a mistyped server costs nothing (#580).
-#[cfg(all(target_os = "macos", machine_up))]
+/// platform CA store. `infraternal up` and the Mac app check an address this way before
+/// they ask for administrator approval, so a mistyped server costs nothing (#580, #802).
+#[cfg(machine_up)]
 pub(crate) async fn get_health(
     url: &url::Url,
     max_response_bytes: usize,
@@ -1227,6 +1256,17 @@ struct Snapshot {
     bytes: Zeroizing<Vec<u8>>,
 }
 
+/// The host this account's enrolled infraternal agent is, and its server's public origin, read
+/// from the identity in `data` through the same checked, no-follow read as the link (#795).
+///
+/// # Errors
+/// The identity is missing, unsafe or unreadable.
+#[cfg(all(feature = "release", feature = "ssh"))]
+pub(crate) fn enrolled_host(data: &Path) -> io::Result<(uuid::Uuid, Option<String>)> {
+    let (stored, _) = load_snapshot(data)?;
+    Ok((stored.host_id, stored.public_origin))
+}
+
 /// Read the stored identity and its snapshot through checked, no-follow files.
 fn load_snapshot(data: &Path) -> io::Result<(StoredIdentity, Snapshot)> {
     use std::{
@@ -1284,6 +1324,20 @@ pub(crate) fn local_enrollment_matches(
     Ok(identity.execution_uid == uid
         && identity.host_id == host
         && identity.public_origin.as_deref() == Some(origin))
+}
+
+/// The server origin this machine's infraternal agent is enrolled to, read from the private
+/// identity in `data`; `None` when no identity is stored there.
+///
+/// `up` compares it with the server typed on the command line, so a second `up` to another
+/// server is refused by name instead of silently refreshing the old enrollment (#802).
+#[cfg(all(machine_up, target_os = "macos"))]
+pub(crate) fn local_enrollment_origin(data: &Path) -> io::Result<Option<String>> {
+    match load_snapshot(data) {
+        Ok((identity, _)) => Ok(identity.public_origin),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Read and migrate the private fixture identity.

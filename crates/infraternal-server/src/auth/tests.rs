@@ -4282,6 +4282,9 @@ mod keys_tests;
 /// Community account and invitation regression tests.
 #[path = "people_tests.rs"]
 mod people_tests;
+/// Push notifications: subscriptions, kinds, payload and retries (#770).
+#[path = "push_tests.rs"]
+mod push_tests;
 
 #[path = "device_pending_tests.rs"]
 mod device_pending;

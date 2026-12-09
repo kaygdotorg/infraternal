@@ -84,6 +84,17 @@ export function installContentBridge(
     pageWindow.addEventListener("pagehide", exitPage);
     port.postMessage(initial);
   });
+  announcePresent(pageWindow, origin);
+  return true;
+}
+
+/**
+ * Tells a page of the chosen server that the bridge is there, so an open page looks again with no reload. Says
+ * nothing to any other page: a frame, another origin, or a server that is no longer the chosen one (`origin` is the
+ * saved choice, undefined when none). Returns whether it told the page.
+ */
+export function announcePresent(pageWindow: Pick<Window, "location" | "top" | "postMessage">, origin: string | undefined): boolean {
+  if (!origin || pageWindow.location.origin !== origin || pageWindow !== pageWindow.top) return false;
   pageWindow.postMessage({ channel: EXTENSION_CHANNEL, present: true }, origin);
   return true;
 }
@@ -95,9 +106,13 @@ export function installContentBridge(
  * The marker on `world` (the extension's isolated world, which the page cannot touch) is claimed before the attempt so
  * two quick runs cannot both attach, and given back if the attempt did not attach (no server chosen yet, another
  * origin, a failed read), so a later run in the same document can still attach once the server is chosen.
+ *
+ * A later run in a document that already has its bridge calls `again` instead. The bridge outlives a Disconnect or a
+ * change of server in an open tab (it is refused by the worker, not removed), so when the same server is chosen and
+ * allowed again, `again` is the only way that tab hears the extension is back (#784).
  */
-export function installOnce(world: Record<symbol, unknown>, marker: symbol, attach: () => Promise<boolean>): void {
-  if (world[marker]) return;
+export function installOnce(world: Record<symbol, unknown>, marker: symbol, attach: () => Promise<boolean>, again?: () => Promise<unknown>): void {
+  if (world[marker]) { void again?.().catch(() => {}); return; }
   world[marker] = true;
   void attach().then((attached) => attached, () => false).then((attached) => { if (!attached) delete world[marker]; });
 }

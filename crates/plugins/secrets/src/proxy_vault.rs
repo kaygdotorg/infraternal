@@ -262,6 +262,10 @@ impl ProxyKeys {
     }
 
     /// Create a short-lived wiping copy for the existing KDBX open and commit APIs.
+    ///
+    /// Only the Linux build can fail here (its key sits behind a lock); elsewhere the key is
+    /// held directly, so the `Result` is always `Ok` there but keeps one signature for callers.
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::unnecessary_wraps))]
     fn vault(&self) -> Result<VaultKey, VaultFailure> {
         #[cfg(target_os = "linux")]
         {

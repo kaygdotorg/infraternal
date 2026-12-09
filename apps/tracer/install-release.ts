@@ -36,9 +36,7 @@ export interface InstallWizardState {
   channel: ReleaseChannel;
   /** Public HTTPS origin of the user's infraternal server when `mode === "join"`. */
   server: string;
-  /** Optional custom host display name passed via `--name` when `mode === "join"`. */
-  hostName: string;
-  /** When true, passes `--root` to install a system service instead of a rootless user agent. */
+  /** When true, passes `--root` to install a system service instead of a rootless user agent; never for a Mac (D354). */
   root: boolean;
 }
 
@@ -157,7 +155,8 @@ export function normalizeServerOrigin(raw: string): string | undefined {
 /**
  * Parses initial `/install/` web wizard state from a URL query string.
  * Supports `?mode=join|server`, `?platform=linux|macos`, `?channel=stable|edge`,
- * `?server=https://...`, `?name=...`, and `?root=1`.
+ * `?server=https://...`, and `?root=1`. There is no name parameter: a host always joins under the
+ * hostname it reports (D339), so the wizard offers no override.
  */
 export function parseInstallWizardQuery(search: string): InstallWizardState {
   const params = new URLSearchParams(search);
@@ -166,9 +165,8 @@ export function parseInstallWizardQuery(search: string): InstallWizardState {
   const rawMode = params.get("mode");
   const mode: InstallMode = rawMode === "join" || (rawMode !== "server" && server !== "") ? "join" : "server";
   const platform: InstallPlatform = params.get("platform") === "macos" ? "macos" : "linux";
-  const hostName = (params.get("name") ?? "").trim();
   const root = params.get("root") === "1" || params.get("root") === "true";
-  return { mode, platform, channel, server, hostName, root };
+  return { mode, platform, channel, server, root };
 }
 
 /**
@@ -187,7 +185,7 @@ export function installCommandFor(origin: string, channel: ReleaseChannel): stri
  *
  * Quotes `'=https'` because zsh (the default macOS shell) expands an unquoted leading `=` word
  * as command-path substitution (`EQUALS`), which fails with `zsh: https not found`.
- * Every user-supplied argument (`--join`, `--name`) is single-quoted via {@link shellQuoteArg}.
+ * The user-supplied `--join` argument is single-quoted via {@link shellQuoteArg}.
  */
 export function buildInstallCommand(siteOrigin: string, state: InstallWizardState): string {
   const cleanOrigin = siteOrigin.replace(/\/+$/, "");
@@ -196,9 +194,12 @@ export function buildInstallCommand(siteOrigin: string, state: InstallWizardStat
   if (state.mode === "join") {
     const server = state.server.trim() || "https://your-server.example";
     args.push("--join", shellQuoteArg(server));
-    const hostName = state.hostName.trim();
-    if (hostName) args.push("--name", shellQuoteArg(hostName));
-    if (state.root) args.push("--root");
+    // No --name: every host joins under the hostname it reports (D339, #716), and the installer
+    // refuses options it does not know (#799).
+    // A Mac joined as root runs no person logins (D354: no systemd to prove a revoked login is gone), so the wizard,
+    // whose job is a host you can open shells on, never asks for root on a Mac (#799). `up --system` stays for a
+    // headless, mesh-only Mac (docs: Joining a host).
+    if (state.root && state.platform !== "macos") args.push("--root");
   }
   const base = `curl -qfsSL --proto-redir '=https' ${cleanOrigin}/install`;
   return args.length ? `${base} | sh -s -- ${args.join(" ")}` : `${base} | sh`;
