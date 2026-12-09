@@ -93,6 +93,11 @@ struct PhoneConsole: View {
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    // A UIKit text field sizes Maple Mono to its full line height, which made
+                    // this row 54.3 pt against Settings.app's 52. Measured on the iOS 27
+                    // simulator (snapshot rects, rows snap to the 1/3 pt grid): 0.8 pt off each
+                    // side gives 53.0, 1.0 gives 52.3, 1.2 gives 52.0, the system's row.
+                    .padding(.vertical, -1.2)
                     .appRow()
             } header: {
                 Text("Server")
