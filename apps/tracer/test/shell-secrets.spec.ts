@@ -235,6 +235,19 @@ test("when the vaults stop being ready the item page empties and closes its view
   expect(await pageMarkup(page)).not.toContain("example-mail-9f2c");
 });
 
+test("an open field menu closes when the vaults stop being ready, so it cannot copy or show a locked secret (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  const row = fieldRow(page, "Password");
+  await row.hover();
+  await row.getByRole("button", { name: "Actions for Password" }).click();
+  await expect(page.getByRole("menuitem", { name: "Copy", exact: true })).toBeVisible();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("error"));
+  await expect(page.locator(".ui-fields .ui-field")).toHaveCount(0);
+  // The menu floats over the stage, outside the list: it must go with the item, not keep the locked field's actions.
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
 /** Deletes a field from its row menu and answers the row's question. */
 async function deleteField(page: Page, name: string): Promise<void> {
   await fieldAction(page, name, "Delete field…");

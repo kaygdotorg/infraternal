@@ -545,9 +545,10 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     get allRevealed() { const hidden = hiddenOnes(); return hidden.length > 0 && hidden.every((field) => revealed.has(field.id)); },
     set(next, meta) {
       heading.textContent = meta.heading;
-      // Another item: nothing revealed, no half-made edit, and no view of the last item's field left on the screen.
+      // Another item (or none, when the vaults lock): nothing revealed, no half-made edit, and no view or field menu of the
+      // last item left on the screen. The menu floats over the stage, outside this list, and its actions hold the old field.
       item = meta.item;
-      if (meta.key !== itemKey) { itemKey = meta.key; revealed.clear(); editing = false; delete root.dataset.editing; view?.close(true); }
+      if (meta.key !== itemKey) { itemKey = meta.key; revealed.clear(); editing = false; delete root.dataset.editing; view?.close(true); menu?.close(); }
       else if (editing) return;
       fields = next.map((field) => ({ ...field }));
       drawRead();
