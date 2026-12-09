@@ -873,7 +873,7 @@ impl Keeper {
             .is_none_or(|admission| admission.policy_id != policy_id)
         {
             return Err(RosterError::Refused(
-                "machine has no offline removal permission under this policy",
+                "host has no offline removal permission under this policy",
             )
             .into());
         }

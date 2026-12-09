@@ -143,3 +143,94 @@ fn saved_shell_automation_uses_an_owner_only_socket_directory() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// The #797 verbs are registered, have skills, and refuse bad input before connecting.
+#[test]
+fn wait_watch_rename_windows_and_tmux_are_registered_with_skills() {
+    for args in [
+        vec!["sessions", "wait", "--help"],
+        vec!["sessions", "watch", "--help"],
+        vec!["sessions", "rename", "--help"],
+        vec!["windows", "--help"],
+        vec!["windows", "open", "--help"],
+        vec!["windows", "focus", "--help"],
+        vec!["windows", "close", "--help"],
+        vec!["tmux", "--help"],
+        vec!["skill", "sessions", "wait"],
+        vec!["skill", "windows", "open"],
+        vec!["skill", "tmux"],
+    ] {
+        let out = run(&args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_ne!(out.stdout, [] as [u8; 0], "{args:?}");
+    }
+    let help = String::from_utf8_lossy(&run(&["--help"]).stdout).into_owned();
+    assert!(
+        !help.contains("canvas"),
+        "there is no canvas command or alias (D493):\n{help}"
+    );
+}
+
+/// Every usage refusal is a version-1 envelope with exit 2 and a next step, before any socket.
+#[test]
+fn new_verbs_refuse_bad_input_with_the_fix() {
+    let state = ["--state", "/tmp/infraternal-review-missing-state"];
+    for tail in [
+        vec!["sessions", "wait", "local:build"],
+        vec!["sessions", "wait", "local:build", "--until-idle", "soon"],
+        vec!["sessions", "wait", "local:build", "--match", "("],
+        vec![
+            "sessions",
+            "wait",
+            "local:build",
+            "--until-idle",
+            "2s",
+            "--timeout",
+            "25h",
+        ],
+        vec!["sessions", "rename", "local:build", "../bad"],
+        vec!["windows", "open", "local:build", "--note", "a\u{7}b"],
+        vec!["tmux", "attach", "-t", "build"],
+        vec!["tmux", "kill-server"],
+        vec!["tmux", "new-session", "-c", "/tmp"],
+    ] {
+        // `--state` belongs to the sessions and windows groups; tmux takes its words as they are.
+        let mut args = vec!["--json", tail[0]];
+        if tail[0] != "tmux" {
+            args.extend(state);
+        }
+        args.extend(&tail[1..]);
+        let out = run(&args);
+        let envelope: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&out.stderr)));
+        assert_eq!(envelope["ok"], false, "{args:?}: {envelope}");
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {envelope}");
+        assert!(
+            !envelope["next"].as_array().unwrap().is_empty(),
+            "{args:?}: {envelope}"
+        );
+    }
+}
+
+/// `--beside` and `--below` exclude each other, and either works without a value.
+#[test]
+fn windows_open_takes_one_side() {
+    let out = run(&[
+        "windows",
+        "open",
+        "local:build",
+        "--beside",
+        "--below",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

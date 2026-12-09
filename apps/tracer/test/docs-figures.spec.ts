@@ -157,7 +157,7 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
     const requests: string[] = [];
     page.on("request", (request) => requests.push(new URL(request.url()).pathname));
     try {
-      for (const [slug, expected] of [["terminal/multiplexer", ["sessions-windows", "multiplexer-switch"]], ["reference/keys", ["account-card", "add-machine"]]] as const) {
+      for (const [slug, expected] of [["terminal/multiplexer", ["sessions-windows", "multiplexer-switch"]], ["reference/keys", ["account-card", "add-host"]]] as const) {
         await page.goto(`/docs/${slug}/`);
         await page.evaluate(() => document.fonts.ready);
         const names = await page.locator(".figure").evaluateAll((figures) => figures.map((f) => (f as HTMLElement).dataset.figure!));

@@ -130,8 +130,8 @@ function mountNode(context: ViewContext, mesh: MeshSource): MountedView {
       const group = "Connection";
       rows.push({ group, key: "Path", value: pathWord(node), mark: node.state === "offline" ? "off" : "ok" });
       if (node.address) rows.push({ group, key: "Mesh address", value: node.address });
-      if (node.os && node.os !== "unknown") rows.push({ group: "Machine", key: "Operating system", value: hostPlatformName(node.os) });
-      if (node.tags.length) rows.push({ group: "Machine", key: "Tags", value: node.tags.join(", ") });
+      if (node.os && node.os !== "unknown") rows.push({ group: "Host", key: "Operating system", value: hostPlatformName(node.os) });
+      if (node.tags.length) rows.push({ group: "Host", key: "Tags", value: node.tags.join(", ") });
       context.setIcon(hostIconMarkup(node.os ?? "unknown", "ui-host-mark"));
     }
     context.setActions(node ? [{ id: "access", label: "Access rules", icon: ICONS.shield, run: () => context.open({ section: "mesh", kind: "rules-for-node", ref: target.ref }, "beside") }] : []);

@@ -300,6 +300,8 @@ export interface RealServer {
   token: string;
   binary: string;
   dataDir: string;
+  /** The private runtime folder the server's infraternal agent keeps its sockets in (`<runtime>/infraternal`). */
+  runtime: string;
   pid: number;
   /** Epoch milliseconds from the monotonic clock, for perf-VM-only recovery measurements. */
   recoveredAt?: number;
@@ -882,7 +884,7 @@ export async function startRealServer(options: {
     const fixture: RealServer = {
       ...(remoteListen ? { remoteListen } : {}),
       protocol,
-      origin, backend, bridges, token: setupToken, binary, dataDir: state, get pid() { return child.pid!; },
+      origin, backend, bridges, token: setupToken, binary, dataDir: state, runtime, get pid() { return child.pid!; },
       retainBrowserRoutes() { for (const browser of activeBrowsers) retainedBrowsers.add(browser); },
       async restart(whileStopped) {
         await stop();

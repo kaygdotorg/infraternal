@@ -157,7 +157,7 @@ export async function enhanceInstallPage(
         hintEl.hidden = false;
         hintEl.textContent = state.platform === "macos"
           ? "Run in Terminal on the Mac, allow Local Network if asked, and open the link it prints to approve the Mac with your passkey."
-          : "Run on the Linux machine, then open the link it prints to approve the host with your passkey.";
+          : "Run on the Linux host, then open the link it prints to approve the host with your passkey.";
       } else {
         hintEl.hidden = true;
         hintEl.textContent = "";
@@ -236,7 +236,7 @@ export async function enhanceInstallPage(
       "install-host-name",
       "Host name",
       state.hostName,
-      "Use machine hostname",
+      "Use host hostname",
       (next) => {
         state.hostName = next;
         updateCommand();

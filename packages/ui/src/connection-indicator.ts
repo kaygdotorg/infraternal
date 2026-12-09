@@ -84,14 +84,14 @@ export function connectionSentence(state: ConnectionIndicatorState, rtt?: number
   const keys = queued === 1 ? "1 key you typed is kept" : `${queued} keys you typed are kept`;
   const ms = rtt === undefined ? "" : `, ${Math.round(rtt)} ms`;
   switch (state) {
-    case "connecting": return "Connecting to this machine…";
+    case "connecting": return "Connecting to this host…";
     case "connected": return `Connected${ms}`;
     case "slow": return `Slow connection${ms}. Typing may feel a little delayed.`;
     case "reconnecting": return queued > 0 ? `Connection lost — resuming. ${keys} and will be sent.` : "Connection lost — resuming without losing anything";
     case "resumed": return "Back online. You are exactly where you left off.";
     case "approximate": return "Back online. The screen was rebuilt from the latest state; a little scrollback may be approximate.";
     case "stale": return "Screen may be out of date";
-    case "offline": return queued > 0 ? `Offline. ${keys} and will be sent when it is back.` : detail ? `Offline. ${detail}` : "Offline. This machine can't be reached right now.";
+    case "offline": return queued > 0 ? `Offline. ${keys} and will be sent when it is back.` : detail ? `Offline. ${detail}` : "Offline. This host can't be reached right now.";
   }
 }
 

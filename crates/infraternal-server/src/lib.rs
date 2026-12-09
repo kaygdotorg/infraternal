@@ -31,6 +31,8 @@ pub mod ca_memory;
 pub mod ca_status;
 #[cfg(feature = "canvas")]
 pub mod canvas_store;
+/// Largest `windows.request` event a host link accepts; its note is at most 280 characters.
+pub(crate) const WINDOW_REQUEST_BYTES: usize = 2048;
 /// Server command rendering and, when enabled, CLI action definitions.
 pub mod cli;
 /// Whether the server's clock can be trusted for certificate decisions (#285).
@@ -71,6 +73,9 @@ pub mod update_apply;
 /// Preserves the wire writer-ID clock across D295 database restores (#211).
 #[cfg(feature = "release")]
 mod update_writer_clock;
+/// `infraternal windows`: host requests handed to the person's last-used device (D493).
+#[cfg(feature = "remote")]
+mod windows;
 /// Encrypted account workspace storage on the coordinator.
 #[cfg(feature = "secrets")]
 mod workspace_store;

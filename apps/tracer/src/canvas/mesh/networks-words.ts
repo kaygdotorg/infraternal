@@ -23,7 +23,7 @@ export function networkSub(n: MeshNetwork): string {
   if (n.state === "pending") return n.refusal ? n.refusal.short : "Waiting for approval";
   if (n.state === "declined") return "Declined";
   if (!n.advertised) return `${n.router} stopped offering it`;
-  return n.keepSource ? "Keeps each machine's own address" : `Appears as ${n.router}`;
+  return n.keepSource ? "Keeps each host's own address" : `Appears as ${n.router}`;
 }
 
 /** Text of the server's refusal: a full stop at the end and a capital at the start. */
@@ -42,7 +42,7 @@ export function refusalWords(reason: string): { short: string; sentence: string 
   const overlap = /^(\S+) overlaps (\S+), which is already approved/.exec(reason);
   if (overlap) return { short: `Overlaps ${overlap[2]}`, sentence: overlapRefusal(overlap[1]!, overlap[2]!) };
   const mesh = /^(\S+) overlaps the mesh's own range (\S+?);/.exec(reason);
-  if (mesh) return { short: "Overlaps the mesh", sentence: `${mesh[1]} overlaps the mesh's own addresses (${mesh[2]}). Have the machine advertise a network outside them.` };
+  if (mesh) return { short: "Overlaps the mesh", sentence: `${mesh[1]} overlaps the mesh's own addresses (${mesh[2]}). Have the host advertise a network outside them.` };
   const clean = reason.replace(/ \(route \d+\)/g, "");
   if (/is an IPv6 network/.test(clean)) return { short: "IPv6 is not routed yet", sentence: sentence(clean) };
   if (/is every address/.test(clean)) return { short: "That is every address", sentence: sentence(clean) };
@@ -53,21 +53,21 @@ export function refusalWords(reason: string): { short: string; sentence: string 
 
 /** The sentence when two networks overlap (the server's own refusal, in plain words: no route numbers). */
 export const overlapRefusal = (cidr: string, approved: string): string =>
-  `${cidr} overlaps ${approved}, which is already approved. Revoke that one first, or have the machine advertise a network that does not overlap.`;
+  `${cidr} overlaps ${approved}, which is already approved. Revoke that one first, or have the host advertise a network that does not overlap.`;
 
 /** The question before Revoke: names the network, says what stops, and that the arrows do not come back (D295: say what is lost). */
 export function revokeConfirm(n: Pick<MeshNetwork, "cidr" | "router">, arrows: number): { title: string; effect: string; confirmLabel: string; cancelLabel: string } {
   const lost = arrows === 0 ? "No arrow ends on it." : arrows === 1 ? "The 1 arrow that ends on it is deleted." : `The ${arrows} arrows that end on it are deleted.`;
   return {
     title: `Stop routing ${n.cidr}?`,
-    effect: `Machines can no longer reach it through ${n.router}. ${lost} Approving it again does not bring them back.`,
+    effect: `Hosts can no longer reach it through ${n.router}. ${lost} Approving it again does not bring them back.`,
     confirmLabel: "Revoke",
     cancelLabel: "Keep it",
   };
 }
 
 /** The toast after an approval: what arrows can do now. */
-export const approvedToast = (cidr: string): string => `${cidr} is approved. Draw an arrow to it to let a machine reach it.`;
+export const approvedToast = (cidr: string): string => `${cidr} is approved. Draw an arrow to it to let a host reach it.`;
 /** The toast after a decline: it will not ask again. */
 export const declinedToast = (cidr: string, router: string): string => `${cidr} is declined. ${router} will not ask about it again.`;
 /** The toast after a revoke. */

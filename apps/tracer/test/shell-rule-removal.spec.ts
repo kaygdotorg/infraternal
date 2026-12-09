@@ -48,7 +48,7 @@ test("a large removal opens one page and confirms without asking for the rest", 
 
 test("optional impact pages keep the first receipt", async ({ page }) => {
   await openRemoval(page, { removalReviewPairs: 1_001 });
-  await page.getByRole("button", { name: "Review more machines", exact: true }).click();
+  await page.getByRole("button", { name: "Review more hosts", exact: true }).click();
   await expect(page.locator(".sh-content").first()).toContainText("Builder 9 loses access");
   const previews = await called(page, "mesh.rule.preview");
   expect(previews).toHaveLength(2);

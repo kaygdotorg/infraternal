@@ -5,7 +5,7 @@
  * Writing one. In `docs/user/*.md`, an image whose address is `figure:<name>` standing alone in its paragraph:
  *
  *     ![Alt text for a screen reader](figure:startup-question "The caption, shown under the picture.")
- *     ![Adding a machine, step by step.](figure:add-machine+clip "Adding a machine takes a minute.")
+ *     ![Adding a host, step by step.](figure:add-host+clip "Adding a host takes a minute.")
  *
  * The alt text and the caption are both required: a figure a screen reader cannot describe, or a reader cannot place, fails the
  * build. `+clip` says the figure also has a clip; the still is then its poster.

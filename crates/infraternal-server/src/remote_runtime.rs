@@ -930,6 +930,8 @@ impl RemoteHosts {
         } else {
             self.prove_paths(&mut link)?;
             let (actor, accepts) = EmbeddedAgent::remote(uid);
+            // This host's `infraternal windows` requests (D493); ends with the actor.
+            crate::windows::serve_host(&actor, Some(id));
             accepts
                 .try_send(link.authorize(authority.clone()))
                 .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;

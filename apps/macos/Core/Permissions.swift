@@ -27,7 +27,7 @@ enum Permission: Equatable, CaseIterable {
     /// One line about what it lets this Mac do.
     var why: String {
         switch self {
-        case .localNetwork: "Lets this Mac connect directly to nearby mesh machines."
+        case .localNetwork: "Lets this Mac connect directly to nearby mesh hosts."
         case .screenRecording: "Lets this Mac share an app window."
         case .accessibility: "Lets you control a shared window."
         }

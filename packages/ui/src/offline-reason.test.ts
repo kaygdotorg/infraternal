@@ -9,7 +9,7 @@ test("only a browser that knows it is offline counts as no network", () => {
 
 test("each case has its own sentence from the offline-first report", () => {
   expect(offlineSentence("no-network")).toBe("Needs a connection.");
-  expect(offlineSentence("server-unreachable")).toBe("Needs the server, which is not reachable. Your machines keep working.");
+  expect(offlineSentence("server-unreachable")).toBe("Needs the server, which is not reachable. Your hosts keep working.");
   expect(offlineSentence("machine-unreachable", { machine: "build01", lastSeen: "14:02" })).toBe("Needs build01 to be online. Last seen 14:02.");
-  expect(offlineSentence("machine-unreachable", { machine: " " })).toBe("Needs this machine to be online.");
+  expect(offlineSentence("machine-unreachable", { machine: " " })).toBe("Needs this host to be online.");
 });
