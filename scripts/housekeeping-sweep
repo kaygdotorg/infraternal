@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# housekeeping-sweep: delete branches, worktrees and build output that are provably done.
+#
+# The owner asked for this on 2026-12-09 (#828): "periodically delete work trees and branches
+# that are no longer in use, stale, or are already merged." Jobs leave pushed branches, git
+# worktrees on the control host and Rust target directories on the build hosts behind. This
+# script removes only the pieces whose work is already in `origin/dev` or that nobody has
+# touched for a long time. It is a dry run unless you pass --apply.
+#
+# Usage:
+#   scripts/housekeeping-sweep [--apply] [--only branches|worktrees|targets]...
+#                              [--repo DIR] [--host USER@HOST]... [--keep NAME]...
+#                              [--keep-file FILE] [--worktree-idle-hours N]
+#                              [--target-idle-hours N] [--include-bb] [--log-dir DIR]
+#
+# What it does, in order:
+#   branches   Deletes `origin/<b>` when its tip is an ancestor of `origin/dev`. Each delete
+#              carries a lease on the SHA it saw, so a branch that moved in the meantime is
+#              left alone.
+#   worktrees  Removes a worktree of --repo when its HEAD is an ancestor of `origin/dev`, it has
+#              no modified, untracked or non-build ignored files, no process has its cwd or an
+#              open file inside it, and neither its index nor any file in it (outside target/,
+#              node_modules/ and .git) changed in the last --worktree-idle-hours. Its local
+#              branch goes too, after the same ancestor check.
+#   targets    On each --host, deletes `~/jobs/<job>/**/target*` directories in which no file
+#              changed in the last --target-idle-hours and no process holds a path inside.
+#
+# Never touched, whatever the flags:
+#   - the branches `dev` and `main`, `train/*` and `infraternal/upstream-*`;
+#   - any name in --keep or --keep-file (one branch name or worktree path per line, `#`
+#     comments allowed). The orchestrator puts the branches and checkouts of running AI agent
+#     threads here: this script cannot see thread state, only processes and file times;
+#   - a merged branch whose tip commit is newer than --worktree-idle-hours, or whose name shows
+#     up in a process command line on this host or any --host, or
+#     that is checked out in a worktree that is busy or was touched recently;
+#   - worktrees under ~/.bb unless --include-bb, because the bb thread that owns one may
+#     resume it;
+#   - anything outside the infraternal repository and the remote account's ~/jobs (another
+#     project's files, branches and targets are out of reach by construction);
+#   - the nix store: the script never collects garbage, and it never kills a process.
+#
+# Restoring: every deleted branch and worktree is logged with its full SHA in
+# --log-dir/sweep-<UTC time>.log (default ~/.cache/housekeeping). A branch comes back with
+# `git push origin <sha>:refs/heads/<name>`, a worktree with `git worktree add <path> <sha>`.
+# Deleted target directories are build output and are rebuilt by the next build.
+#
+# Options:
+#   --apply                  act; without it the script only prints what it would do.
+#   --only PART              run only this part (repeatable): branches, worktrees, targets.
+#   --repo DIR               the infraternal checkout whose remote and worktrees to sweep
+#                            (default: the main worktree of the repository holding this script).
+#   --host USER@HOST         a build host to sweep targets on and to read processes from
+#                            (repeatable; default: infraternal@build-std and
+#                            infraternal@build-compute01.vpn.kayg.org). Reached with
+#                            `netbird ssh`, never as root.
+#   --keep NAME              never delete this branch or worktree path (repeatable).
+#   --keep-file FILE         more --keep names, one per line.
+#   --worktree-idle-hours N  minimum idle time for a worktree (default 6).
+#   --target-idle-hours N    minimum idle time for a target directory (default 12).
+#   --include-bb             also consider worktrees under ~/.bb.
+#   --log-dir DIR            where the restore log goes (default ~/.cache/housekeeping).
+#
+# Exit codes: 0 done, 2 usage error or run as root, 3 a step failed (the rest still ran).
+#
+# Secrets: none. Git uses the checkout's own remotes and credentials; ssh uses netbird's
+# network authentication. Nothing is read from or written to argv beyond paths and names.
+set -euo pipefail
+
+usage() { sed -n '4,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; }
+die() { echo "housekeeping-sweep: $*" >&2; exit 2; }
+
+[ "$(id -u)" -ne 0 ] || die "refusing to run as root"
+
+apply=0
+parts=()
+repo=""
+hosts=()
+keeps=()
+wt_idle=6
+tg_idle=12
+include_bb=0
+log_dir="$HOME/.cache/housekeeping"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply) apply=1 ;;
+    --only) parts+=("${2:?--only needs a part}"); shift ;;
+    --repo) repo="${2:?--repo needs a directory}"; shift ;;
+    --host) hosts+=("${2:?--host needs USER@HOST}"); shift ;;
+    --keep) keeps+=("${2:?--keep needs a name}"); shift ;;
+    --keep-file)
+      [ -r "${2:?--keep-file needs a file}" ] || die "cannot read $2"
+      while IFS= read -r line; do
+        line="${line%%#*}"; line="${line//[[:space:]]/}"
+        [ -n "$line" ] && keeps+=("$line")
+      done < "$2"; shift ;;
+    --worktree-idle-hours) wt_idle="${2:?}"; shift ;;
+    --target-idle-hours) tg_idle="${2:?}"; shift ;;
+    --include-bb) include_bb=1 ;;
+    --log-dir) log_dir="${2:?}"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown argument: $1 (see --help)" ;;
+  esac
+  shift
+done
+[[ $wt_idle =~ ^[0-9]+$ && $tg_idle =~ ^[0-9]+$ ]] || die "idle hours must be whole numbers"
+[ ${#parts[@]} -gt 0 ] || parts=(branches worktrees targets)
+for p in "${parts[@]}"; do
+  case "$p" in branches|worktrees|targets) ;; *) die "unknown part: $p" ;; esac
+done
+[ ${#hosts[@]} -gt 0 ] || hosts=(infraternal@build-std infraternal@build-compute01.vpn.kayg.org)
+
+# The main worktree is the first entry of `git worktree list`; sweeping from inside a linked
+# worktree must still see all of them.
+if [ -z "$repo" ]; then
+  here=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
+  repo=$(git -C "$here" worktree list --porcelain | awk '/^worktree / && !n++ {print substr($0,10)}')
+fi
+git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || die "not a git checkout: $repo"
+
+mkdir -p "$log_dir"
+log="$log_dir/sweep-$(date -u +%Y%m%dT%H%M%SZ).log"
+mode=$([ $apply -eq 1 ] && echo apply || echo dry-run)
+failed=0
+
+# say: print a line and append it to the restore log.
+say() { printf '%s\n' "$*" | tee -a "$log"; }
+wants() { local p; for p in "${parts[@]}"; do [ "$p" = "$1" ] && return 0; done; return 1; }
+kept() { local k; for k in "${keeps[@]+"${keeps[@]}"}"; do [ "$k" = "$1" ] && return 0; done; return 1; }
+protected_branch() { [[ $1 =~ ^(dev|main|HEAD)$ || $1 == train/* || $1 == infraternal/upstream-* ]]; }
+ssh_host() { local h="$1"; shift; timeout 600 netbird ssh "$h" "$@"; }
+
+# held_paths: every cwd, root, executable and open file of this user's processes, one per line.
+# Reading another user's /proc entries fails quietly, so only our own processes count; that is
+# enough because jobs run as this user.
+held_paths() {
+  local p l
+  for p in /proc/[0-9]*; do
+    for l in "$p/cwd" "$p/root" "$p/exe" "$p"/fd/*; do readlink "$l" 2>/dev/null || true; done
+  done | sort -u
+}
+
+# is_held PATH: true when PATH itself or anything below it is in $held. Comparing on a path
+# boundary keeps /x/t3-ab from matching /x/t3-abc.
+is_held() { printf '%s\n' "$held" | awk -v p="$1" '$0 == p || index($0, p "/") == 1 {f=1} END {exit !f}'; }
+
+# Disk usage, before and after, for the summary on the issue.
+df_report() {
+  say "df $1 $(hostname): $(df -B1 --output=avail,pcent / | tail -1 | xargs)"
+  if wants targets; then
+    local h
+    for h in "${hosts[@]}"; do
+      say "df $1 $h: $(ssh_host "$h" 'df -B1 --output=avail,pcent / | tail -1' 2>/dev/null | xargs || echo unreachable)"
+    done
+  fi
+}
+
+say "housekeeping-sweep $mode $(date -u +%FT%TZ) repo=$repo parts=${parts[*]}"
+df_report before
+git -C "$repo" fetch --quiet --prune origin
+dev_sha=$(git -C "$repo" rev-parse origin/dev)
+say "origin/dev $dev_sha"
+held=$(held_paths)
+
+# Process command lines on every host, so a branch a job is building right now is kept.
+cmdlines=$(ps -eo args= 2>/dev/null || true)
+for h in "${hosts[@]}"; do
+  cmdlines+=$'\n'$(ssh_host "$h" 'ps -u "$(id -u)" -o args=' 2>/dev/null || true)
+done
+
+# worktree_rows: path<TAB>branch<TAB>head for every linked worktree (main checkout excluded).
+worktree_rows() {
+  git -C "$repo" worktree list --porcelain | awk -v main="$repo" '
+    /^worktree /{p=substr($0,10)} /^HEAD /{h=$2} /^branch /{b=substr($2,12)}
+    /^detached/{b=""} /^$/{if (p != main) print p "\t" b "\t" h; p=""; b=""; h=""}'
+}
+
+# worktree_busy PATH: true when a process holds the worktree or it changed within the idle
+# window. The index moves on every checkout, commit and status refresh; files cover editors and
+# generators that never touch git.
+worktree_busy() {
+  local p="$1" idx
+  is_held "$p" && return 0
+  idx="$(git -C "$p" rev-parse --absolute-git-dir 2>/dev/null)/index"
+  [ -n "$(find "$idx" -newermt "-$wt_idle hours" 2>/dev/null)" ] && return 0
+  [ -n "$(find "$p" -path "$p/.git" -prune -o \( -name 'target*' -o -name node_modules \) -prune \
+          -o -newermt "-$wt_idle hours" -print -quit 2>/dev/null)" ] && return 0
+  return 1
+}
+
+# Ignored files that are not build output may be someone's notes or receipts; a worktree with
+# any of them is kept, because `git worktree remove` deletes ignored files without asking.
+build_output_re='(^|/)(target[^/]*|node_modules|dist|build|\.svelte-kit|\.turbo|test-results|playwright-report|\.cache|__pycache__|\.venv|\.zig-cache|zig-out|\.wrangler|coverage|\.direnv)/?$'
+
+if wants branches; then
+  say "== branches merged into origin/dev"
+  busy_branches=$(worktree_rows | while IFS=$'\t' read -r p b _; do
+    [ -n "$b" ] && worktree_busy "$p" && echo "$b"; done || true)
+  recent=$(( $(date +%s) - wt_idle * 3600 ))
+  git -C "$repo" for-each-ref --format='%(refname:strip=3) %(objectname) %(committerdate:unix)' \
+      --merged origin/dev refs/remotes/origin |
+  while read -r b sha when; do
+    protected_branch "$b" && continue
+    if kept "$b"; then say "keep  branch $b (keep list)"; continue; fi
+    # A merged branch that got a commit in the idle window is usually a merge train or a job
+    # that just landed and may push again; give it the same grace as a worktree.
+    if [ "$when" -gt "$recent" ]; then say "keep  branch $b (tip newer than ${wt_idle} h)"; continue; fi
+    if printf '%s\n' "$busy_branches" | grep -q -x -F -- "$b"; then say "keep  branch $b (worktree in use)"; continue; fi
+    if printf '%s\n' "$cmdlines" | grep -q -F -- "$b"; then say "keep  branch $b (named by a running process)"; continue; fi
+    if [ $apply -eq 1 ]; then
+      if git -C "$repo" push --quiet origin "--force-with-lease=refs/heads/$b:$sha" ":refs/heads/$b"; then
+        say "DELETED branch $b $sha"
+      else say "FAILED branch $b $sha"; failed=1; fi
+    else say "would delete branch $b $sha"; fi
+  done
+fi
+
+if wants worktrees; then
+  say "== worktrees"
+  while IFS=$'\t' read -r p b h; do
+    [ -d "$p" ] || continue
+    if [ $include_bb -eq 0 ] && [[ $p == "$HOME"/.bb/* ]]; then continue; fi
+    git -C "$repo" merge-base --is-ancestor "$h" origin/dev 2>/dev/null || continue
+    if kept "$p" || { [ -n "$b" ] && kept "$b"; }; then say "keep  worktree $p (keep list)"; continue; fi
+    if worktree_busy "$p"; then say "keep  worktree $p (in use or touched < ${wt_idle} h)"; continue; fi
+    if [ -n "$(git -C "$p" status --porcelain 2>/dev/null | head -1)" ]; then say "keep  worktree $p (changes)"; continue; fi
+    if git -C "$p" status --ignored --porcelain 2>/dev/null | awk '/^!!/{print $2}' | grep -q -v -E "$build_output_re"; then
+      say "keep  worktree $p (ignored files that are not build output)"; continue
+    fi
+    if [ $apply -eq 1 ]; then
+      if git -C "$repo" worktree remove "$p"; then
+        say "REMOVED worktree $p ${b:-detached} $h"
+        if [ -n "$b" ] && git -C "$repo" merge-base --is-ancestor "refs/heads/$b" origin/dev 2>/dev/null; then
+          git -C "$repo" branch -D --quiet "$b" && say "DELETED local-branch $b $h"
+        fi
+      else say "FAILED worktree $p"; failed=1; fi
+    else say "would remove worktree $p ${b:-detached} $h"; fi
+  done < <(worktree_rows)
+fi
+
+if wants targets; then
+  # Runs on each build host as the job account. It prints one line per target directory and
+  # deletes it only when APPLY=1. The checks are repeated right before each delete.
+  remote_sweep='
+    set -u
+    [ "$(id -u)" -ne 0 ] || { echo "FAILED refusing root"; exit 0; }
+    held=$(for p in /proc/[0-9]*; do for l in "$p/cwd" "$p/root" "$p/exe" "$p"/fd/*; do
+      readlink "$l" 2>/dev/null; done; done | grep "^$HOME/jobs/" | sort -u)
+    find "$HOME/jobs" -mindepth 2 -maxdepth 4 -type d -name "target*" -prune 2>/dev/null |
+    while read -r t; do
+      if [ -n "$(find "$t" -newermt "-$IDLE hours" -print -quit 2>/dev/null)" ]; then continue; fi
+      if printf "%s\n" "$held" | awk -v p="$t" '"'"'$0 == p || index($0, p "/") == 1 {f=1} END {exit !f}'"'"'; then
+        echo "keep  target $t (held)"; continue
+      fi
+      kb=$(du -sk "$t" | cut -f1)
+      if [ "$APPLY" = 1 ]; then rm -rf -- "$t" && echo "DELETED target $t ${kb}KiB" || echo "FAILED target $t"
+      else echo "would delete target $t ${kb}KiB"; fi
+    done'
+  for h in "${hosts[@]}"; do
+    say "== targets on $h (idle > ${tg_idle} h)"
+    if out=$(ssh_host "$h" "APPLY=$apply IDLE=$tg_idle bash -s" <<< "$remote_sweep" 2>&1); then
+      [ -n "$out" ] && printf '%s\n' "$out" | sed "s|^|$h: |" | tee -a "$log"
+      printf '%s\n' "$out" | grep -q '^FAILED' && failed=1
+    else say "FAILED host $h unreachable"; failed=1; fi
+  done
+fi
+
+df_report after
+say "restore log: $log"
+[ $failed -eq 0 ] || exit 3
