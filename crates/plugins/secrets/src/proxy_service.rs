@@ -177,6 +177,10 @@ struct Audit {
 const AUDIT_CHUNK_LEN: usize = 1024 * 1024;
 
 /// Rows one admitted use can leave unsynced: its admission row and its final row.
+///
+/// Only the Linux proxy node checks this bound (the proxy node runs on Linux only), so
+/// other targets leave it out rather than carry an unused constant.
+#[cfg(target_os = "linux")]
 pub(crate) const AUDIT_ROWS_PER_USE: usize = 2;
 
 /// Largest row `append` accepts. Real rows are far smaller. The limit makes the bound on
@@ -189,6 +193,10 @@ pub(crate) const MAX_AUDIT_ROW_BYTES: usize = 8 * 1024;
 /// connection holds at most `AUDIT_ROWS_PER_USE` of them, so the bound is the connection
 /// limit times rows times row size. `proxy_node` asserts, at compile time, that it fits
 /// in `AUDIT_CHUNK_LEN`, so raising the connection limit cannot silently break recovery.
+///
+/// Only the Linux proxy node checks this bound (the proxy node runs on Linux only), so
+/// other targets leave it out rather than carry an unused constant.
+#[cfg(target_os = "linux")]
 pub(crate) const AUDIT_UNSYNCED_LIMIT: usize = AUDIT_CHUNK_LEN;
 
 /// Where recovery found the end of the committed rows.

@@ -972,3 +972,40 @@ fn reviewer_fifo_replacement_is_refused_without_waiting_for_a_writer() {
 #[cfg(target_os = "linux")]
 #[path = "restart_path_review_tests.rs"]
 mod path_review;
+
+/// `server mesh status` on a machine without a server names the folder it checked and says
+/// what is wrong in words; a socket nobody answers on is unreachable (exit 5, D303) (#794).
+#[test]
+fn mesh_status_without_a_server_says_why_in_words() {
+    let data = Path::new("/srv/infraternal");
+    let (message, details, next, exit) = mesh_status_failure(io::ErrorKind::NotFound, data);
+    assert_eq!(
+        message,
+        "No infraternal server is running with its data in /srv/infraternal."
+    );
+    assert_eq!(details, "Its control socket is missing.");
+    assert!(next.starts_with("Run this on the server machine"), "{next}");
+    assert_eq!(exit, Exit::NotFound);
+    let (message, _, _, exit) = mesh_status_failure(io::ErrorKind::ConnectionRefused, data);
+    assert_eq!(
+        message,
+        "The infraternal server with its data in /srv/infraternal is not answering."
+    );
+    assert_eq!(exit, Exit::Unreachable);
+    assert_eq!(
+        mesh_status_failure(io::ErrorKind::PermissionDenied, data).3,
+        Exit::NotAllowed
+    );
+    for kind in [
+        io::ErrorKind::NotFound,
+        io::ErrorKind::ConnectionRefused,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::InvalidData,
+    ] {
+        let (message, details, ..) = mesh_status_failure(kind, data);
+        assert!(
+            !format!("{message}{details}").contains("Error"),
+            "{message} {details}"
+        );
+    }
+}

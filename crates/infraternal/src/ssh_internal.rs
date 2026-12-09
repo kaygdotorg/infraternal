@@ -66,6 +66,7 @@ fn session(args: &[OsString]) -> Option<ExitCode> {
 /// SSH sessions run in the Linux session daemon, which macOS does not build
 /// (#320). The shape stays recognized so it is refused, not parsed as public.
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
 fn session(_args: &[OsString]) -> Option<ExitCode> {
     Some(ExitCode::FAILURE)
 }
