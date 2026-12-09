@@ -7,23 +7,40 @@
 //!
 //! The proof is built so that bytes can never become one:
 //! - it has no `Serialize`/`Deserialize`, no `FromStr`, no `From<&[u8]>` and no `Default`;
-//! - its field is private, so it can only be made through [`TapProof::after_spending_bound_tap`];
-//! - it is neither `Clone` nor `Copy`, and the registry takes it by value, so one tap runs one call;
+//! - its field is private, and its only constructor exists in this crate's own tests, so no
+//!   production code anywhere can make one;
+//! - its constructor is not `const`, so no `const` item can stand in for a proof that is used
+//!   again and again;
+//! - it is neither `Clone` nor `Copy`, and the registry takes it by value, so one proof runs one call;
 //! - it names one action id, and the registry refuses it for any other action.
 //!
 //! Every byte-facing entry point of the registry ([`crate::PluginRegistry::call_public`] behind
 //! `plugins.sock`, and [`crate::PluginRegistry::call_with_reply`] /
 //! [`crate::PluginRegistry::begin_call`] behind the node link) takes no proof at all, so a caller on
-//! those paths has nothing to present. Only code running in the same process right after a
-//! server-verified tap may make one.
+//! those paths has nothing to present.
+//!
+//! Today, then, every fresh plugin action is refused on every path: no route yet carries a tap
+//! to the process that runs the plugin. That route is an open owner question (#835). A
+//! production constructor added for it must at least:
+//! - bind the exact request input the person approved, not only the action id (D336);
+//! - expire, so a proof cannot be kept and spent later;
+//! - rest on something the host verifies for itself, never on the server's word alone (D491).
 
 use crate::ActionDef;
 
 /// One verified passkey tap, bound to one fresh action and spent by exactly one registry call.
 ///
-/// Make it only in the process that just spent the tap bound to this action (for the server, its
-/// `action_tap::require_tap_tx` ceremony), and hand it straight to
-/// [`crate::PluginRegistry::call_with_tap`]. Never build one from anything a peer sent.
+/// Only this crate's tests make one, to prove the registry runs a fresh action with its own
+/// proof and refuses it with any other. See the module docs for what a production constructor
+/// must add before one exists.
+///
+/// No other crate can make one, so no production code can claim a tap it never verified:
+/// ```compile_fail
+/// use infraternal_plugin_api::{ActionDef, TapProof};
+/// fn forge(action: &ActionDef) -> TapProof {
+///     TapProof::after_spending_bound_tap(action)
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "a tap proof does nothing unless the registry call spends it"]
 pub struct TapProof {
@@ -32,12 +49,13 @@ pub struct TapProof {
 }
 
 impl TapProof {
-    /// Record that the caller has just spent a passkey tap bound to `action`.
+    /// Record, in a test, that a passkey tap bound to `action` was just spent.
     ///
-    /// The name is long on purpose: a call site reads as the claim it makes. The caller is
-    /// responsible for that claim being true; this type only guarantees that the claim cannot
-    /// arrive as bytes and cannot be reused or redirected to another action.
-    pub const fn after_spending_bound_tap(action: &ActionDef) -> Self {
+    /// Test-only and not `const` on purpose (#835 review): a public constructor would let any
+    /// crate claim a tap it never verified, and a `const` item built from it would hand out a
+    /// fresh copy at every use, defeating the one-call rule.
+    #[cfg(test)]
+    pub(crate) fn after_spending_bound_tap(action: &ActionDef) -> Self {
         Self { action: action.id }
     }
 

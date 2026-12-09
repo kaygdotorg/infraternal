@@ -1501,6 +1501,9 @@ impl PluginRegistry {
     /// The only way a `fresh_passkey` action reaches its handler. `tap` is spent by this call;
     /// a tap for another action is refused like no tap at all. An ordinary action runs as it would
     /// through [`Self::call_with_reply`].
+    ///
+    /// No production code can make a [`TapProof`] yet (see its module docs), so outside this
+    /// crate's tests nothing calls this.
     /// # Errors
     /// Same as [`Self::call_with_reply`], and [`PluginError::TapRequired`] when `tap` names
     /// another action.
