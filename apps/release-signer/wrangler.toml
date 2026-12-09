@@ -5,6 +5,10 @@ main = "src/index.js"
 compatibility_date = "2026-10-01"
 # One address only (D224): wrangler otherwise turns on wildcard preview URLs.
 preview_urls = false
+# The public-key variables (PUBLIC_KEY, COMPOSITE_PUBLIC_KEY) are set in the dashboard, so a
+# deploy must keep them: without this, `wrangler deploy` deletes every dashboard variable and
+# the Worker then refuses to sign. Secrets are never deleted by a deploy.
+keep_vars = true
 
 [[r2_buckets]]
 binding = "BUILDS"
