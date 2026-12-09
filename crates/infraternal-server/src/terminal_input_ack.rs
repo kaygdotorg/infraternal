@@ -36,11 +36,19 @@ use sqlx::SqlitePool;
 
 /// Advance the device's durable writer range to `in_seq_acked`, if the login
 /// session is live and the row belongs to this connection, stream and session.
-const SQL_WRITER_ACK: &str = "UPDATE terminal_writers SET input_acked=? WHERE connection_id=? AND client_stream=? AND session_id=? AND input_acked<=? AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>unixepoch())";
+const SQL_WRITER_ACK: &str = concat!(
+    "UPDATE terminal_writers SET input_acked=? WHERE connection_id=? AND client_stream=? AND session_id=? AND input_acked<=? AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+    crate::auth::primary_address!(),
+    " AND user_id=? AND unlocked=1 AND expires>unixepoch())"
+);
 
 /// Raise the session row's diagnostic acknowledged offset and touch `last_seen`.
 /// The legacy signed column only moves while the offset still fits in `i64`.
-const SQL_SESSION_ACK: &str = "UPDATE terminal_sessions SET input_acked_u64=CASE WHEN input_acked_u64<? THEN ? ELSE input_acked_u64 END, input_acked=CASE WHEN ?>=0 THEN MAX(input_acked,?) ELSE input_acked END, last_seen=? WHERE id=? AND user_id=? AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>unixepoch())";
+const SQL_SESSION_ACK: &str = concat!(
+    "UPDATE terminal_sessions SET input_acked_u64=CASE WHEN input_acked_u64<? THEN ? ELSE input_acked_u64 END, input_acked=CASE WHEN ?>=0 THEN MAX(input_acked,?) ELSE input_acked END, last_seen=? WHERE id=? AND user_id=? AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+    crate::auth::primary_address!(),
+    " AND user_id=? AND unlocked=1 AND expires>unixepoch())"
+);
 
 /// One acknowledgement to record: who sent the input, on which attachment,
 /// and how far the shim has written it.

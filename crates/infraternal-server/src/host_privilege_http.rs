@@ -111,7 +111,7 @@ async fn admit(
     let (parts, body) = incoming.into_parts();
     let headers: &HeaderMap = &parts.headers;
     let mut origins = headers.get_all(header::ORIGIN).iter();
-    if origins.next().and_then(|v| v.to_str().ok()) != Some(api.auth.origin())
+    if origins.next().and_then(|v| v.to_str().ok()) != Some(&*api.auth.origin())
         || origins.next().is_some()
     {
         return Err(StatusCode::FORBIDDEN);

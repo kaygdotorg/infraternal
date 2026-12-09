@@ -1,7 +1,7 @@
 /** Renders the discoverable passkey sign-in for the tracer and hands first-run setup to its on-demand module. */
 import { recoveryUiEnabled } from "./recovery-ui";
 import { swapCard } from "./auth-motion";
-import { AuthError, loginWithPasskey, nativeSignIn } from "./auth";
+import { addMovePasskey, AuthError, loginWithPasskey, nativeSignIn } from "./auth";
 import { loading, type Loading } from "../../../packages/ui/src/countup";
 import { BRAND_MARK, KEY_MARK } from "./auth-marks";
 import { onDemand } from "./on-demand";
@@ -19,9 +19,11 @@ export function mountOnboarding(
   message: string,
   onAuthenticated: (userId: string, firstSetup: boolean, welcomeName?: string, instant?: boolean) => void,
   setupTokenCommand = "infraternal server setup-token",
+  /** During a move to a new address (D478), the old origin: the sign-in card then also offers the old passkey. */
+  moveFrom?: string,
 ): void {
   if (setupRequired) loadSetup(host, message, onAuthenticated, setupTokenCommand);
-  else mountSignIn(host, message, onAuthenticated);
+  else mountSignIn(host, message, onAuthenticated, 0, undefined, moveFrom);
 }
 
 /** Reuses the server's sign-in card for the app's passkey-only system sheet. */
@@ -80,8 +82,11 @@ function mountSignIn(
   /** -1 when arriving from the recovery card, so the swap slides the other way. */
   from: 0 | -1 = 0,
   nativeChallenge?: string,
+  /** The server's old origin during a move (D478); see {@link mountOnboarding}. */
+  moveFrom?: string,
 ): void {
   const recovery = nativeChallenge === undefined && recoveryUiEnabled();
+  const oldPasskey = nativeChallenge === undefined && moveFrom !== undefined;
   swapCard(host, from, () => { host.innerHTML = `<section class="auth-screen" aria-label="Sign in">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="signin-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
@@ -89,6 +94,7 @@ function mountSignIn(
       <p class="auth-lede">Your passkey is all you need.</p>
       <div class="auth-note"><div><p class="auth-message" id="auth-error" role="alert"></p></div></div>
       <button class="auth-primary auth-login" id="login-passkey" type="button">${KEY_MARK}<span>Continue with passkey</span></button>
+      ${oldPasskey ? '<button class="auth-text-button" id="use-old-passkey" type="button"></button>' : ""}
       ${recovery ? '<button class="auth-text-button" id="use-recovery" type="button">Use recovery key</button>' : ""}
       <div class="auth-note"><div><p class="auth-loading" id="login-loading" role="status" aria-live="polite"><span class="busy-count" hidden></span></p></div></div>
     </section>
@@ -98,6 +104,17 @@ function mountSignIn(
   if (recovery) window.setTimeout(() => { void import("./recovery"); }, 0);
   const events = new AbortController();
   const button = host.querySelector<HTMLButtonElement>("#login-passkey")!;
+  const old = host.querySelector<HTMLButtonElement>("#use-old-passkey");
+  if (old && moveFrom) {
+    old.textContent = `Use your passkey for ${new URL(moveFrom).host}`;
+    // D478 M2: signing in with the old passkey also makes the new one, so this is two taps and lands in the app.
+    old.addEventListener("click", (event) => {
+      void beginLogin(button, host, (...args) => {
+        events.abort();
+        onAuthenticated(...args);
+      }, event.detail === 0, undefined, true);
+    });
+  }
   host.querySelector<HTMLButtonElement>("#use-recovery")?.addEventListener("click", () => {
     if (button.disabled || !recoveryUiEnabled()) return;
     void import("./recovery").then(({ mountRecovery }) => {
@@ -131,6 +148,8 @@ async function beginLogin(
   onAuthenticated: (userId: string, firstSetup: boolean, welcomeName?: string, instant?: boolean) => void,
   instant: boolean,
   nativeChallenge?: string,
+  /** Sign in with the passkey for the server's old address and make the new one in the same flow (D478 M2). */
+  movePasskey = false,
 ): Promise<void> {
   if (button.disabled) return;
   host.querySelector<HTMLElement>(".auth-card")!.toggleAttribute("data-no-motion", instant);
@@ -139,9 +158,11 @@ async function beginLogin(
   const counter = host.querySelector<HTMLElement>("#login-loading .busy-count")!;
   const waiting: Loading = loading(counter, 400);
   try {
-    const userId = nativeChallenge === undefined
-      ? await loginWithPasskey(deviceName())
-      : await nativeSignIn(nativeChallenge);
+    const userId = movePasskey
+      ? await addMovePasskey(undefined, deviceName())
+      : nativeChallenge === undefined
+        ? await loginWithPasskey(deviceName())
+        : await nativeSignIn(nativeChallenge);
     waiting.done();
     onAuthenticated(userId, false, undefined, instant);
   } catch (error: unknown) {

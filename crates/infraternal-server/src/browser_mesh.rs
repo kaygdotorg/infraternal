@@ -337,7 +337,7 @@ async fn issue_lease(
     if headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
-        != Some(state.auth.origin())
+        != Some(&*state.auth.origin())
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -1062,7 +1062,7 @@ async fn upgrade_relay(
     if headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
-        != Some(state.auth.origin())
+        != Some(&*state.auth.origin())
     {
         return StatusCode::FORBIDDEN.into_response();
     }

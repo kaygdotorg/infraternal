@@ -12,7 +12,11 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 
 /// Mark the session closed with its exit status, only while the login session is live.
-const SQL_EXIT: &str = "UPDATE terminal_sessions SET closed_at=COALESCE(closed_at,unixepoch()),exit_status=? WHERE id=? AND user_id=? AND (exit_status IS NULL OR exit_status=?) AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>unixepoch())";
+const SQL_EXIT: &str = concat!(
+    "UPDATE terminal_sessions SET closed_at=COALESCE(closed_at,unixepoch()),exit_status=? WHERE id=? AND user_id=? AND (exit_status IS NULL OR exit_status=?) AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+    crate::auth::primary_address!(),
+    " AND user_id=? AND unlocked=1 AND expires>unixepoch())"
+);
 
 /// The exit notice a host sends. Unknown fields are rejected.
 #[derive(Deserialize)]

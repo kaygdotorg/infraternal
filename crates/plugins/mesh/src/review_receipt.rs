@@ -90,17 +90,20 @@ struct Receipt {
 /// Issued receipts live only in this process. Restarting clears every receipt.
 static REVIEWS: LazyLock<Mutex<VecDeque<Receipt>>> = LazyLock::new(Mutex::default);
 
-/// The current time if this same browser session remains unlocked and live.
+/// The current time if this same browser session remains unlocked and live on the primary
+/// address. A session of an old address (D478) confirms nothing.
 pub(crate) async fn live_session(
     tx: &mut Transaction<'_, Sqlite>,
     actor: &str,
     session: &str,
 ) -> Result<Option<i64>, MeshApiError> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         "SELECT unixepoch() FROM sessions s JOIN users u ON u.id=s.user_id
-         WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>unixepoch()
-           AND u.removed_at IS NULL",
-    )
+         WHERE s.token_hash=? AND ",
+        infraternal_plugin_api::primary_address!("s"),
+        " AND s.user_id=? AND s.unlocked=1 AND s.expires>unixepoch()
+           AND u.removed_at IS NULL"
+    ))
     .bind(session)
     .bind(actor)
     .fetch_optional(&mut **tx)
@@ -322,6 +325,41 @@ mod network_tests {
     use super::*;
     use serde_json::json;
 
+    /// A session stamped with an old address by a server move (D478, #784) confirms no
+    /// review, even while it is otherwise unlocked and unexpired; the same row on the primary
+    /// address does.
+    #[tokio::test]
+    async fn an_old_address_session_is_not_live() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE users(id TEXT,removed_at INTEGER);
+             CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,address TEXT);
+             INSERT INTO users VALUES('owner',NULL);
+             INSERT INTO sessions VALUES('current-fixture','owner',1,unixepoch()+1000,NULL),
+                                        ('moved-fixture','owner',1,unixepoch()+1000,'https://old.example');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            live_session(&mut tx, "owner", "current-fixture")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            live_session(&mut tx, "owner", "moved-fixture")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
     /// Reusing one receipt preserves its confirmation, but expiry blocks a prepared write.
     #[tokio::test]
     async fn network_paging_preserves_confirmation_and_commit_rechecks_expiry() {
@@ -332,9 +370,9 @@ mod network_tests {
             .unwrap();
         sqlx::raw_sql(
             "CREATE TABLE users(id TEXT,removed_at INTEGER);
-             CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER);
+             CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,address TEXT);
              INSERT INTO users VALUES('owner',NULL);
-             INSERT INTO sessions VALUES('pager-fixture','owner',1,unixepoch()+1000);",
+             INSERT INTO sessions VALUES('pager-fixture','owner',1,unixepoch()+1000,NULL);",
         )
         .execute(&pool)
         .await

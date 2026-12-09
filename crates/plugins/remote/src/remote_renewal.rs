@@ -62,6 +62,41 @@ pub trait CertificatePublisher: Send + Sync {
     /// # Errors
     /// Unsafe paths, invalid metadata, serialization or publication failure.
     fn publish(&self, certificate: &X509) -> io::Result<()>;
+
+    /// Durably save the server's public HTTPS origin after the server moved to a new address
+    /// (D478): later starts use it for the HTTPS fallback path. Saving the same origin again
+    /// changes nothing. Installations without a stored identity refuse.
+    /// # Errors
+    /// Unsupported installation, unsafe paths, serialization or publication failure.
+    fn publish_origin(&self, _origin: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// True for a serialized https origin as the server sends it: `https://` and a lowercase
+/// host (letters, digits, `-` and `.`, or a bracketed IPv6 address) with an optional port, and
+/// nothing after it. Anything with a path, query, fragment or user info is refused.
+fn serialized_https_origin(origin: &str) -> bool {
+    let Some(authority) = origin.strip_prefix("https://") else {
+        return false;
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.ends_with(':') && !port.contains(']') => (host, Some(port)),
+        _ => (authority, None),
+    };
+    let host_ok = if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
+    } else {
+        !host.is_empty()
+            && host.len() <= 253
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    };
+    let port_ok = port.is_none_or(|port| {
+        !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
+    });
+    host_ok && port_ok && origin.len() <= 300
 }
 
 /// One process owns the current leaf; reconnects read the acknowledged replacement.
@@ -213,6 +248,23 @@ impl RenewalIdentity {
             );
         }
         match action {
+            // `transport.server.origin {"origin": "https://<host>[:port]"}`: the pinned server
+            // moved to a new address (D478, #784). Only the server end of this mutually
+            // authenticated link can send it; the TLS name and the pinned CA stay as they are,
+            // so this changes only where the HTTPS fallback dials.
+            "transport.server.origin" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Origin {
+                    origin: String,
+                }
+                let Origin { origin } = serde_json::from_slice(input).map_err(|_| denied())?;
+                if !serialized_https_origin(&origin) {
+                    return Err(denied());
+                }
+                self.publisher.publish_origin(&origin)?;
+                Ok(b"{}".to_vec())
+            }
             "transport.csr" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -358,6 +410,34 @@ mod tests {
         let expected = 1_900_000_000;
         let time = Asn1Time::from_unix(expected).unwrap();
         assert_eq!(epoch_seconds(time.as_ref()).unwrap(), expected);
+    }
+
+    /// A moved server's origin is accepted only in its exact serialized https form (D478).
+    #[test]
+    fn only_serialized_https_origins_are_saved() {
+        for good in [
+            "https://new.example.test",
+            "https://new.example.test:8443",
+            "https://[::1]",
+            "https://[::1]:443",
+        ] {
+            assert!(serialized_https_origin(good), "{good}");
+        }
+        for bad in [
+            "http://new.example.test",
+            "https://New.example.test",
+            "https://new.example.test/",
+            "https://new.example.test/x",
+            "https://u@new.example.test",
+            "https://new.example.test?q",
+            "https://new.example.test#f",
+            "https://",
+            "https://a:",
+            "https://a:123456",
+            "new.example.test",
+        ] {
+            assert!(!serialized_https_origin(bad), "{bad}");
+        }
     }
 
     struct Publisher;

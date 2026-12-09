@@ -65,7 +65,7 @@ async fn require_session(
 ) -> Result<Membership, CaError> {
     // A write before the security-sensitive read serializes role, credential
     // and session revocation with the caller's eventual in-memory installation.
-    sqlx::query("UPDATE ca_administrators SET generation=generation WHERE user_id=(SELECT user_id FROM sessions WHERE token_hash=?)")
+    sqlx::query(concat!("UPDATE ca_administrators SET generation=generation WHERE user_id=(SELECT user_id FROM sessions WHERE token_hash=? AND ", crate::auth::primary_address!(), ")"))
         .bind(token_hash).execute(&mut **tx).await.map_err(|_|CaError)?;
     let row = sqlx::query(MEMBERSHIP)
         .bind(token_hash)
@@ -87,7 +87,11 @@ async fn require_session(
 /// The one membership query behind every check: an active administrator whose session is
 /// unlocked and unexpired and whose passkey still belongs to them. The third bind turns on the
 /// 300-second freshness requirement.
-const MEMBERSHIP: &str = "SELECT a.user_id,a.generation,a.copy_pending FROM ca_administrators a JOIN sessions s ON s.user_id=a.user_id JOIN passkeys p ON p.id=s.passkey_id AND p.user_id=s.user_id WHERE s.token_hash=? AND a.active=1 AND s.unlocked=1 AND s.expires>MAX(?,unixepoch()) AND (?=0 OR s.fresh>MAX(?,unixepoch())-300) AND s.fresh<=MAX(?,unixepoch())";
+const MEMBERSHIP: &str = concat!(
+    "SELECT a.user_id,a.generation,a.copy_pending FROM ca_administrators a JOIN sessions s ON s.user_id=a.user_id JOIN passkeys p ON p.id=s.passkey_id AND p.user_id=s.user_id WHERE s.token_hash=? AND ",
+    crate::auth::primary_address!("s"),
+    " AND a.active=1 AND s.unlocked=1 AND s.expires>MAX(?,unixepoch()) AND (?=0 OR s.fresh>MAX(?,unixepoch())-300) AND s.fresh<=MAX(?,unixepoch())"
+);
 
 /// Check a live administrator session with a plain read, outside any transaction.
 ///

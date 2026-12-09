@@ -178,7 +178,7 @@ async fn fixture() -> (ReleaseService, Arc<Lookup>, SocketTempDir, Database) {
     )
     .await
     .unwrap();
-    write_sql(&pool, "CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER,admin INTEGER NOT NULL DEFAULT 0); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER);").await;
+    write_sql(&pool, "CREATE TABLE plugin_settings(role TEXT,plugin TEXT,enabled INTEGER,settings TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(role,plugin)); CREATE TABLE users(id TEXT,owner INTEGER,admin INTEGER NOT NULL DEFAULT 0); CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER,address TEXT);").await;
     let authority_pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path))
         .await
@@ -316,6 +316,40 @@ impl SocketHost for Host {
         Box::pin(async { true })
     }
 }
+/// A session stamped with an old address by a server move (D478, #784) holds no channel
+/// authority: the administrator check refuses it before the freshness check is reached.
+#[tokio::test]
+async fn api_setting_refuses_an_old_address_session() {
+    let (service, _lookup, _folder, pool) = fixture().await;
+    let host = Host::default();
+    write_sql(
+        &pool,
+        "INSERT INTO users(id,owner) VALUES('owner',1); INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch()-600,NULL)",
+    )
+    .await;
+    assert!(
+        service
+            .call(
+                CHANNEL_SET.id,
+                br#"{"channel":"edge","confirmed":true}"#,
+                Some(&host)
+            )
+            .await
+            .is_ok()
+    );
+    write_sql(&pool, "UPDATE sessions SET address='https://old.example'").await;
+    assert_eq!(
+        service
+            .call(
+                CHANNEL_SET.id,
+                br#"{"channel":"stable","confirmed":true}"#,
+                Some(&host)
+            )
+            .await,
+        Err("not permitted")
+    );
+}
+
 #[tokio::test]
 /// Require administrator authority and a current passkey window.
 async fn api_setting_requires_owner_and_current_fresh_session() {
@@ -333,7 +367,7 @@ async fn api_setting_requires_owner_and_current_fresh_session() {
     );
     write_sql(
         &pool,
-        "INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch()-600)",
+        "INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch()-600,NULL)",
     )
     .await;
     assert!(
@@ -443,7 +477,7 @@ async fn update_actions_run_only_for_an_admitted_caller() {
 /// Roll back when the setting write also invalidates authority.
 async fn authority_is_rechecked_after_the_setting_write_before_commit() {
     let (service, _, _folder, pool) = fixture().await;
-    write_sql(&pool, "INSERT INTO users(id,owner) VALUES('owner',1); INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch()); CREATE TRIGGER release_write_retires_freshness AFTER INSERT ON plugin_settings BEGIN UPDATE sessions SET fresh=0; END;").await;
+    write_sql(&pool, "INSERT INTO users(id,owner) VALUES('owner',1); INSERT INTO sessions VALUES('fixture-session-hash','owner',1,unixepoch()+600,unixepoch(),NULL); CREATE TRIGGER release_write_retires_freshness AFTER INSERT ON plugin_settings BEGIN UPDATE sessions SET fresh=0; END;").await;
     assert_eq!(
         service
             .call(

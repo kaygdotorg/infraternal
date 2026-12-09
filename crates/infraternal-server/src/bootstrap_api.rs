@@ -369,7 +369,7 @@ async fn authenticate_headers<'a>(
     headers: &'a HeaderMap,
 ) -> Result<(String, &'a str), StatusCode> {
     if headers.get_all(header::ORIGIN).iter().count() != 1
-        || headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(api.auth.origin())
+        || headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&*api.auth.origin())
     {
         return Err(StatusCode::FORBIDDEN);
     }

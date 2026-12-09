@@ -391,15 +391,17 @@ impl Push {
             .bind(session_hash)
             .execute(&mut *tx)
             .await?;
-        // The session row must still be live and belong to this account; the
-        // INSERT ... SELECT makes the check and the write one statement.
-        let written = sqlx::query(
+        // The session row must still be live, belong to this account and be a sign-in of the
+        // current address (an old address's session authenticates nothing during a move, D478);
+        // the INSERT ... SELECT makes the check and the write one statement.
+        let written = sqlx::query(concat!(
             "INSERT INTO push_subscriptions(session_hash,user_id,endpoint,p256dh,auth,created_at) \
              SELECT token_hash,user_id,?,?,?,? FROM sessions \
-             WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>? \
-             ON CONFLICT(session_hash) DO UPDATE SET \
+             WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>? AND ",
+            crate::auth::primary_address!(),
+            " ON CONFLICT(session_hash) DO UPDATE SET \
              endpoint=excluded.endpoint,p256dh=excluded.p256dh,auth=excluded.auth,created_at=excluded.created_at",
-        )
+        ))
         .bind(&subscription.endpoint)
         .bind(&subscription.p256dh)
         .bind(&subscription.auth)
@@ -650,11 +652,14 @@ impl Push {
         if !wanted {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query(
+        // Only sign-ins of the current address are notified: during a move, an old address's
+        // session is not a sign-in (D478), and its browser subscribes again once handed over.
+        let rows = sqlx::query(concat!(
             "SELECT p.id,p.endpoint,p.p256dh,p.auth FROM push_subscriptions p \
              JOIN sessions s ON s.token_hash=p.session_hash AND s.user_id=p.user_id \
-             WHERE p.user_id=? AND s.unlocked=1 AND s.expires>?",
-        )
+             WHERE p.user_id=? AND s.unlocked=1 AND s.expires>? AND ",
+            crate::auth::primary_address!("s"),
+        ))
         .bind(user_id)
         .bind(event.now)
         .fetch_all(&self.0.pool)

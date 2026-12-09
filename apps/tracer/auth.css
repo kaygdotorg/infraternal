@@ -315,3 +315,11 @@
   .auth-primary:active { transform: none; transition: none; }
   .auth-check[data-pressed] { transform: none; }
 }
+
+/* "Move to a new address" screens (D478, #784). The card, buttons and lists are the shared ones; these only space the body. */
+.auth-move-body { margin: 0 0 1.5rem; }
+.auth-move-body:empty { display: none; }
+.auth-move-status { margin: 0.875rem 0 0; }
+.auth-move-qr { display: grid; justify-items: center; gap: 0.5rem; }
+.auth-move-qr canvas { width: min(14rem, 100%); aspect-ratio: 1; image-rendering: pixelated; border-radius: var(--r-md); }
+.auth-move-words { width: 100%; resize: none; }

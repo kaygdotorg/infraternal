@@ -285,9 +285,9 @@ mod tests {
             .unwrap();
         db.write(|tx| tx.execute_batch(
             "CREATE TABLE users(id TEXT PRIMARY KEY, removed_at INTEGER);
-             CREATE TABLE sessions(token_hash TEXT PRIMARY KEY, user_id TEXT, unlocked INTEGER, expires INTEGER);
+             CREATE TABLE sessions(token_hash TEXT PRIMARY KEY, user_id TEXT, unlocked INTEGER, expires INTEGER, address TEXT);
              INSERT INTO users VALUES('a',NULL),('b',NULL);
-             INSERT INTO sessions VALUES('ta','a',1,unixepoch()+600),('tb','b',1,unixepoch()+600);"
+             INSERT INTO sessions VALUES('ta','a',1,unixepoch()+600,NULL),('tb','b',1,unixepoch()+600,NULL);"
         ).map_err(infraternal_db::Error::from)).await.unwrap();
         let store = Store::open(db.clone()).await.unwrap();
         let generation = store.generation();
@@ -426,7 +426,7 @@ mod tests {
         );
         db.write(|tx| tx.execute_batch(
             "INSERT INTO users VALUES('c',NULL);
-             INSERT INTO sessions VALUES('expired','c',1,unixepoch()-1),('revoked','c',1,unixepoch()+600);
+             INSERT INTO sessions VALUES('expired','c',1,unixepoch()-1,NULL),('revoked','c',1,unixepoch()+600,NULL);
              DELETE FROM sessions WHERE token_hash='revoked';",
         ).map_err(infraternal_db::Error::from)).await.unwrap();
         let key = WorkspaceKey::new("c", &dek).unwrap();
