@@ -146,12 +146,13 @@ ssh_host() { local h="$1"; shift; timeout 600 netbird ssh "$h" "$@"; }
 
 # held_paths: every cwd, root, executable and open file of this user's processes, one per line.
 # Reading another user's /proc entries fails quietly, so only our own processes count; that is
-# enough because jobs run as this user.
+# enough because jobs run as this user. One find instead of a readlink per link: on the
+# control host (~500 processes, ~2,600 links) that is 0.1 s instead of 19 s, which matters
+# because the scan is repeated before every delete. A process that exits mid-scan makes find
+# fail on its entries; that is ignored, since a gone process holds nothing.
 held_paths() {
-  local p l
-  for p in /proc/[0-9]*; do
-    for l in "$p/cwd" "$p/root" "$p/exe" "$p"/fd/*; do readlink "$l" 2>/dev/null || true; done
-  done | sort -u
+  { find /proc/[0-9]*/cwd /proc/[0-9]*/root /proc/[0-9]*/exe /proc/[0-9]*/fd -maxdepth 1 \
+      -lname '*' -printf '%l\n' 2>/dev/null || true; } | sort -u
 }
 
 # is_held PATH: true when PATH itself or anything below it is in $held. /proc links are
@@ -231,7 +232,11 @@ worktree_busy() {
 # "target"). A rename's second NUL field reads as a change, which is the right answer anyway.
 worktree_state() {
   local p="$1" e state=clean
-  git -C "$p" status --porcelain -z --ignored=matching > "$scratch" 2>/dev/null || { echo error; return; }
+  # --no-optional-locks: a plain `git status` may rewrite the index to refresh stat data, which
+  # would make this worktree look touched to the next run's idle check (a dry run would then
+  # change what --apply sees).
+  git -C "$p" --no-optional-locks status --porcelain -z --ignored=matching > "$scratch" 2>/dev/null ||
+    { echo error; return; }
   while IFS= read -r -d '' e; do
     case "$e" in
       '!! '*) [[ ${e:3} =~ $build_output_re ]] || { echo foreign-ignored; return; } ;;
@@ -243,7 +248,9 @@ worktree_state() {
 
 # Ignored files that are not build output may be someone's notes or receipts; a worktree with
 # any of them is kept, because `git worktree remove` deletes ignored files without asking.
-build_output_re='(^|/)(target[^/]*|node_modules|dist|build|\.svelte-kit|\.turbo|test-results|playwright-report|\.cache|__pycache__|\.venv|\.zig-cache|zig-out|\.wrangler|coverage|\.direnv)/?$'
+# Build output is a directory, which `git status` prints with a trailing slash; requiring it
+# keeps a file such as "target notes.txt" from passing as the target-dir pattern.
+build_output_re='(^|/)(target[^/]*|node_modules|dist|build|\.svelte-kit|\.turbo|test-results|playwright-report|\.cache|__pycache__|\.venv|\.zig-cache|zig-out|\.wrangler|coverage|\.direnv)/$'
 
 if wants branches && [ $procs_ok -eq 0 ]; then
   say "== branches: skipped, a host's processes could not be read"
@@ -326,8 +333,8 @@ if wants targets; then
     # target still keeps it. /proc links are canonical, so targets are compared canonicalized,
     # as literal path prefixes.
     is_held() {
-      for p in /proc/[0-9]*; do for l in "$p/cwd" "$p/root" "$p/exe" "$p"/fd/*; do
-        readlink "$l" 2>/dev/null; done; done |
+      find /proc/[0-9]*/cwd /proc/[0-9]*/root /proc/[0-9]*/exe /proc/[0-9]*/fd -maxdepth 1 \
+          -lname "*" -printf "%l\n" 2>/dev/null |
       awk -v p="$1" '"'"'$0 == p || index($0, p "/") == 1 {f=1} END {exit !f}'"'"'
     }
     # fresh DIR: true when something in DIR changed within the idle window, or find failed.
