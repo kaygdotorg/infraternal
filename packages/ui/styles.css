@@ -1756,7 +1756,10 @@
 .ui-field .ui-kv-text[data-mono="masked"] { letter-spacing: 0.08em; color: var(--ui-text-secondary); }
 .ui-field .ui-kv-text[data-mono="code"] { font-size: 1.0625em; font-weight: var(--fw-label, 600); letter-spacing: 0.04em; }
 .ui-field .ui-kv-text[data-kind="url"] { color: var(--accent); }
-.ui-field[data-long] { flex-direction: column; align-items: stretch; padding-block: 0.5rem; }
+/* A long field is one column: label, then its value under it at the same left edge. `nowrap` keeps it one flex line, because the
+   key/value row wraps and centres its lines (`align-content: center`), which drew a wrapped column as a narrow line in the
+   middle of the row, its label indented away from the other labels (#830). */
+.ui-field[data-long] { flex-direction: column; flex-wrap: nowrap; align-items: stretch; padding-block: 0.5rem; }
 .ui-field[data-long] > .ui-field-end { margin-inline-start: 0; align-items: flex-start; }
 .ui-field[data-long] > .ui-field-end > .ui-kv-value { flex: 1; text-align: start; }
 .ui-field[data-long] .ui-kv-text[data-kind="note"] { white-space: pre-wrap; }

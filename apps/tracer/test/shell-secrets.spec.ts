@@ -620,3 +620,15 @@ for (const width of [1440, 1000]) {
     await expect(page.getByLabel("Value of Username")).toBeVisible();
   });
 }
+
+test("a note that takes its own lines keeps its label in the same column as the other labels (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  const left = async (name: string) => fieldRow(page, name).locator(".ui-kv-key").evaluate((key) => key.getBoundingClientRect().left);
+  await expect(fieldRow(page, "Security notes")).toHaveAttribute("data-long", "");
+  const label = await left("Username");
+  expect(Math.abs((await left("Security notes")) - label)).toBeLessThanOrEqual(0.5);
+  // The note's text starts under its label, at the same edge.
+  const text = await fieldRow(page, "Security notes").locator(".ui-kv-value").evaluate((value) => value.getBoundingClientRect().left);
+  expect(Math.abs(text - label)).toBeLessThanOrEqual(0.5);
+});
