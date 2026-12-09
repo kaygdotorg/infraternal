@@ -5,6 +5,7 @@
 //! - the start needs the owner's exact-address tap, and only one move can be open;
 //! - an old passkey signs in on the new origin through Related Origin Requests, and its tap
 //!   adds the new-address passkey (M2), which then counts on its own;
+//! - no app opens before that passkey exists, whether the sign-in came by handoff or old passkey;
 //! - an old passkey never satisfies a new-address ceremony, nor the reverse;
 //! - a handoff code is single use, needs a live old-origin session, moves that session and
 //!   dies with its move;
@@ -194,6 +195,52 @@ async fn an_old_passkey_signs_in_on_the_new_origin_and_its_tap_adds_the_new_pass
             .await
             .is_err()
     );
+}
+
+/// The new passkey is required at once (M2, owner 2026-12-09: "we shouldn't delay making new
+/// passkeys"): a sign-in carried over by the handoff, or made with an old passkey, opens no app
+/// until the person made a passkey for the new address. There is no "Later".
+#[tokio::test]
+async fn no_app_opens_before_the_new_passkey_exists() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    // No move: nothing to make first.
+    assert!(f.auth.may_open_app(&f.user).await);
+    start_move(&f, NOW).await;
+
+    // The handoff moves the sign-in, not the requirement.
+    let handoff = f
+        .auth
+        .move_handoff_start(&f.session, NOW + 1)
+        .await
+        .unwrap();
+    let moved = f
+        .auth
+        .move_handoff_redeem(str_field(&handoff, "code"), NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.auth.session(&moved, NOW + 1).await.unwrap().user_id,
+        f.user
+    );
+    assert!(!f.auth.may_open_app(&f.user).await);
+
+    // A plain sign-in with the old passkey (no `passkey.add` tap) does not count either.
+    let start = f
+        .auth
+        .login_start_at(&f.user, None, true, NOW + 2)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, NEW, true);
+    f.auth
+        .login_finish(str_field(&start, "ceremony"), proof, "phone", NOW + 2)
+        .await
+        .unwrap();
+    assert!(!f.auth.may_open_app(&f.user).await);
+
+    // Once the passkey for the new address exists, the app opens, on every browser of the person.
+    make_new_passkey(&mut f, NOW + 3).await;
+    assert!(f.auth.may_open_app(&f.user).await);
 }
 
 /// A handoff code moves one live old session once, keeping its last tap and deadline (M4).
