@@ -632,3 +632,24 @@ test("a note that takes its own lines keeps its label in the same column as the 
   const text = await fieldRow(page, "Security notes").locator(".ui-kv-value").evaluate((value) => value.getBoundingClientRect().left);
   expect(Math.abs(text - label)).toBeLessThanOrEqual(0.5);
 });
+
+test("the Add field menu near the bottom of its window shows every row inside the window and the screen (#830)", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const add = page.locator(".ui-field-add");
+  // Add field at the window's lower edge: the room under it is far less than the menu.
+  await add.evaluate((element) => element.scrollIntoView({ block: "end" }));
+  await add.click();
+  const menu = page.getByRole("menu", { name: "Add field" });
+  await expect(menu.getByRole("menuitem").first()).toBeVisible();
+  const box = await menu.evaluate((element) => {
+    const own = element.getBoundingClientRect(), frame = element.closest(".ui-window")!.getBoundingClientRect();
+    return { top: own.top, bottom: own.bottom, scroll: element.scrollHeight, client: element.clientHeight, frameTop: frame.top, frameBottom: frame.bottom, view: innerHeight };
+  });
+  // Every row is shown: the menu is not cut to a scrolling sliver.
+  expect(box.scroll).toBeLessThanOrEqual(box.client + 1);
+  expect(box.top).toBeGreaterThanOrEqual(box.frameTop);
+  expect(box.bottom).toBeLessThanOrEqual(Math.min(box.frameBottom, box.view));
+});
