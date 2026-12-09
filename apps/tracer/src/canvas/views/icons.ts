@@ -84,7 +84,7 @@ export const SECTION_ICON: Record<string, string> = {
    * A certificate: a card with two lines of writing and a seal with ribbons at its lower right (Settings → Certificates).
    * Not the shield, which is Access's mark, nor a lock, which reads as Secrets in the same sidebar.
    */
-  certificate: '<path d="M13 18.5H5.5a2 2 0 0 1-2-2v-10a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v4"/><path d="M7 9h7M7 12.5h4"/><circle cx="17.5" cy="14" r="2.5"/><path d="m16 16.2-.7 3.8 2.2-1.2 2.2 1.2-.7-3.8"/>',
+  certificate: '<path d="M13 18.5H5.5a2 2 0 0 1-2-2v-10a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v4"/><path d="M7 9h7M7 12.5h4"/><circle cx="17.5" cy="14" r="2.5"/><path d="m16 16.2-.7 3.8 2.2-1.7 2.2 1.7-.7-3.8"/>',
 };
 
 /** The icon in a window's pill: the host's OS mark for a terminal (the machine glyph until the system is known; never a terminal glyph), a glyph for the other kinds. */
