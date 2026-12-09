@@ -192,6 +192,8 @@ fn only_the_sticky_root_owned_nix_store_is_excused() {
     assert!(!super::is_nix_store(store, 0, 0o041_777, 0));
     assert!(!super::is_nix_store(store, 0, 0o101_775, 0));
     assert!(!super::is_nix_store(Path::new("/tmp"), 0, 0o041_775, 0));
+    // Only for a chain root must own: never for an account's own chain.
+    assert!(!super::is_nix_store(store, 1000, 0o041_775, 1000));
     assert!(!super::is_nix_store(
         Path::new("/nix/store/x"),
         0,
