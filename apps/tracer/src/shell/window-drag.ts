@@ -1,14 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * What a person sees while a window or a sidebar row is dragged: a small live copy under the pointer, one preview surface
- * that glides between the places it could land and says what each does, and the source lifted out of the light. The
- * strip decides where it may land; this file draws it. A move only writes a transform, and nothing runs at rest.
+ * What a person sees while a window or a sidebar row is dragged: one light snapshot of the window (packages/ui window-snapshot.ts), the one
+ * drop box that glides between the places it could land and says what each does, and the source lifted out of the light. The strip decides
+ * where it may land; this file draws it.
+ *
+ * Over a place the window would fill, the box is opaque and the snapshot sits in it, scaled by one factor and anchored at its top left, so
+ * the box shows the window as it will look there: its pill, its action pill and the last picture of its content (owner, 2026-12-06: "I don't
+ * see a window control icon where it says New Column here"). Elsewhere the snapshot follows the pointer, small. The words are a layer of
+ * their own above it. A move writes only `translate` and `scale` on the snapshot, and nothing runs at rest.
+ * Ported from j1752 8659607986, e95464634d, 797970f365 and 13c48a52e2 (#691).
  */
 import { raiseDragShield } from "../../../../packages/ui/src/drag-shield";
+import { settleSnapshot, snapshotWindow } from "../../../../packages/ui/src/window-snapshot";
 import type { StripRect } from "./layout-geometry";
 
-/** A place under the pointer, in viewport pixels, and the words for it. */
-export interface DragPlace { readonly rect: StripRect; readonly label: string }
+/** How far the small snapshot sits from the pointer, in pixels, so the pointer never covers its pill. */
+const POINTER_GAP = 12;
+/** The width of the drop box's outline, in pixels: a docked snapshot sits inside it. */
+const OUTLINE = 2;
+
+/**
+ * A place under the pointer, in viewport pixels, and the words for it. `dock` marks a place the window would fill (a column, a side of a
+ * window, the whole area); a workspace row of the sidebar is only a target, so the snapshot stays small under the pointer there.
+ */
+export interface DragPlace { readonly rect: StripRect; readonly label: string; readonly dock?: boolean }
 
 /** What the strip supplies for one drag. */
 export interface WindowDragHost {
@@ -28,34 +43,6 @@ export interface WindowDragHost {
   end(drop: boolean): void;
 }
 
-/**
- * A still picture of a window: no ids, nothing that loads, and what its canvases show now.
- *
- * The picture is shown at `scale` of the window's size, so each canvas copy is drawn at that size too: a copy at full
- * size would upload a texture many times larger than anything the pointer can show, and the first frame of the drag
- * would wait for the compositor to do it (measured in Safari's Timelines: 11 ms of composite at the press, #691).
- * The copy keeps the source's layout size in CSS pixels, so only its pixel count changes.
- */
-function copyOf(source: HTMLElement, scale: number): HTMLElement {
-  const copy = source.cloneNode(true) as HTMLElement;
-  const drawn = source.querySelectorAll("canvas");
-  copy.querySelectorAll("canvas").forEach((canvas, index) => {
-    const from = drawn[index];
-    if (!from?.width || !from.height) return;
-    canvas.style.width = `${from.offsetWidth}px`;
-    canvas.style.height = `${from.offsetHeight}px`;
-    canvas.width = Math.max(1, Math.round(from.width * scale));
-    canvas.height = Math.max(1, Math.round(from.height * scale));
-    canvas.getContext("2d")?.drawImage(from, 0, 0, canvas.width, canvas.height);
-  });
-  for (const node of copy.querySelectorAll("iframe, video, object, script")) node.remove();
-  for (const node of copy.querySelectorAll("[id]")) node.removeAttribute("id");
-  copy.removeAttribute("id");
-  copy.removeAttribute("data-maximised");
-  copy.style.cssText = `position:relative;width:${source.offsetWidth}px;height:${source.offsetHeight}px`;
-  return copy;
-}
-
 /** Starts drawing a drag from an event that has already passed the press slop. Returns a function that cancels it. */
 export function startWindowDrag(host: WindowDragHost, first: PointerEvent): () => void {
   const zone = document.createElement("div");
@@ -63,17 +50,25 @@ export function startWindowDrag(host: WindowDragHost, first: PointerEvent): () =
   const ghost = document.createElement("div");
   zone.className = "sh-drop";
   words.className = "sh-drop-label";
-  zone.append(words);
+  // The box is the live region and says the words to a screen reader; the words on screen are a layer of their own above the snapshot.
+  const said = document.createElement("span");
+  said.className = "visually-hidden";
+  zone.append(said);
   zone.setAttribute("role", "status");
+  words.setAttribute("aria-hidden", "true");
   ghost.className = "sh-ghost";
   ghost.setAttribute("aria-hidden", "true");
   ghost.inert = true;
   const { source } = host;
+  /** The size of the window the snapshot was taken of, or nothing for a drag that carries a name. */
+  let carried: { width: number; height: number } | undefined;
+  /** The scale of the small snapshot that follows the pointer. */
+  let small = 1;
   if (source) {
     ghost.classList.add("sh-ghost-window");
-    const scale = Math.min(1, host.copyWidth() / Math.max(1, source.offsetWidth));
-    ghost.style.setProperty("--sh-ghost-scale", String(scale));
-    ghost.append(copyOf(source, scale));
+    carried = { width: Math.max(1, source.offsetWidth), height: Math.max(1, source.offsetHeight) };
+    small = Math.min(1, host.copyWidth() / carried.width);
+    ghost.append(snapshotWindow(source, small));
     source.dataset.lifted = "";
   } else {
     ghost.classList.add("ui-pill");
@@ -82,7 +77,8 @@ export function startWindowDrag(host: WindowDragHost, first: PointerEvent): () =
     ghost.hidden = !host.label;
   }
   const lower = raiseDragShield("grabbing", host.stage);
-  host.stage.append(zone, ghost);
+  host.stage.append(zone, ghost, words);
+  if (source) settleSnapshot(ghost.firstElementChild as HTMLElement);
   document.documentElement.dataset.shellDragging = "";
   const events = new AbortController();
   let point = { x: first.clientX, y: first.clientY };
@@ -90,29 +86,50 @@ export function startWindowDrag(host: WindowDragHost, first: PointerEvent): () =
   let over = false;
   let drawnZone = "";
 
-  /** Moves the copy and the preview to the last point, and keeps the strip scrolling while the point is at its edge. */
+  /** Puts the one carried layer where it belongs: docked in the box at one uniform scale, or small beside the pointer. `translate` and `scale` only. */
+  function placeGhost(place: DragPlace | undefined): void {
+    if (!carried) { ghost.style.translate = `${point.x}px ${point.y}px`; return; }
+    if (place?.dock) {
+      const fit = Math.min(1, (place.rect.width - OUTLINE * 2) / carried.width, (place.rect.height - OUTLINE * 2) / carried.height);
+      ghost.dataset.docked = "";
+      ghost.style.translate = `${place.rect.x + OUTLINE}px ${place.rect.y + OUTLINE}px`;
+      ghost.style.scale = String(Math.max(0.01, fit));
+      return;
+    }
+    delete ghost.dataset.docked;
+    ghost.style.translate = `${point.x + POINTER_GAP}px ${point.y + POINTER_GAP}px`;
+    ghost.style.scale = String(small);
+  }
+
+  /** Moves the snapshot and the box to the last point, and keeps the strip scrolling while the point is at its edge. */
   function paint(): void {
     scheduled = 0;
     // The strip measures before anything is written, so a frame never lays the page out twice.
     const moved = host.nudge(point.x);
     const place = host.aim(point.x, point.y);
     over = Boolean(place);
-    ghost.style.translate = `${point.x}px ${point.y}px`;
-    const next = place ? [place.rect.x, place.rect.y, place.rect.width, place.rect.height, place.label].join() : "";
+    placeGhost(place);
+    const next = place ? [place.rect.x, place.rect.y, place.rect.width, place.rect.height, place.label, place.dock].join() : "";
     if (next === drawnZone) {
       // The place under the pointer is the same one: nothing to draw.
     } else if (place) {
-      // The surface appears in place; it only glides from one place to the next.
+      // The box appears in place; it only glides from one place to the next.
       const appears = zone.dataset.on === undefined;
       zone.style.transitionProperty = appears ? "opacity" : "";
+      words.style.transitionProperty = appears ? "opacity" : "";
       zone.style.translate = `${place.rect.x}px ${place.rect.y}px`;
       zone.style.width = `${place.rect.width}px`;
       zone.style.height = `${place.rect.height}px`;
+      // A window going into a place is drawn over an opaque box; a row of the sidebar keeps its own look under the outline.
+      zone.toggleAttribute("data-solid", Boolean(carried && place.dock));
+      words.style.translate = `${place.rect.x + place.rect.width / 2}px ${place.rect.y + place.rect.height / 2}px`;
       zone.dataset.on = "";
-      if (words.textContent !== place.label) words.textContent = place.label;
+      words.dataset.on = "";
+      if (words.textContent !== place.label) words.textContent = said.textContent = place.label;
     } else {
       delete zone.dataset.on;
-      words.textContent = "";
+      delete words.dataset.on;
+      words.textContent = said.textContent = "";
     }
     drawnZone = next;
     if (moved) scheduled = requestAnimationFrame(paint);
@@ -134,6 +151,7 @@ export function startWindowDrag(host: WindowDragHost, first: PointerEvent): () =
     lower();
     zone.remove();
     ghost.remove();
+    words.remove();
     delete document.documentElement.dataset.shellDragging;
   }
   const options = { signal: events.signal, capture: true };
