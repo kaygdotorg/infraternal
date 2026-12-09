@@ -396,8 +396,14 @@ export function mountShell(options: ShellOptions): Shell {
         // The list this choice belongs to: a nested list (a vault's items) is named by the choice's own reference, so a deep
         // link to an item opens that vault's list beside it, not an empty list with no vault (#830).
         const listTarget: WindowTarget = { section: target.section, kind: list, ref: definition?.listRef?.(target.ref) ?? "" };
-        const lists = layout.active().columns.flatMap((column) => column.windows).find((item) => sameTarget(item.target, listTarget));
-        if (lists) edit({ type: "focus", id: lists.id }); else open(listTarget);
+        // One list of a kind at a time, as `follow` keeps one choice: a list of this kind already open is reused, and shows the
+        // new list in place when it is another one (another vault), so moving between vaults by address, Back or Forward never
+        // leaves the old list behind as a column of its own. Only with no such list does a new one open.
+        const lists = layout.active().columns.flatMap((column) => column.windows).find((item) => item.target.section === listTarget.section && item.target.kind === listTarget.kind);
+        if (lists) {
+          edit({ type: "focus", id: lists.id });
+          if (!sameTarget(lists.target, listTarget)) layout.replaceTarget(lists.id, listTarget, registry.get(listTarget)?.persist !== false);
+        } else open(listTarget);
         follow(target);
         const child = layout.active().columns.flatMap((column) => column.windows).find((item) => sameTarget(item.target, target));
         if (child) focus(child.id);

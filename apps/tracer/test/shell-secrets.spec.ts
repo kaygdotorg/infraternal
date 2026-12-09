@@ -707,3 +707,16 @@ test("arrowing through a list reveals its choice without a smooth scroll (#830)"
   await expect.poll(() => bank.evaluate((element) => element.getBoundingClientRect().right <= innerWidth + 0.5)).toBe(true);
   expect(await stripScrolls(page)).not.toContain("smooth");
 });
+
+test("moving between items of two vaults by address keeps one list and one item window (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await expect(shown(page).getByText("Recovery phone", { exact: true })).toBeVisible();
+  const titles = () => page.locator(".sh-root .ui-window:visible .ui-window-title").allTextContents();
+  await page.evaluate(() => { location.hash = "#/secrets/vault/team/dns"; });
+  await expect(shown(page).getByText("ops@example.com", { exact: true }).last()).toBeVisible();
+  await expect.poll(titles).toEqual(["Secrets → Team", "Team → DNS account"]);
+  await page.goBack();
+  await expect(shown(page).getByText("Recovery phone", { exact: true })).toBeVisible();
+  await expect.poll(titles).toEqual(["Secrets → Personal", "Personal → Mail"]);
+});
