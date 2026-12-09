@@ -73,7 +73,7 @@ function openSeal(sealed: Buffer, hostKey: KeyObject, sealPublic: Buffer, method
 }
 
 /** What a case can read back from the routed server. */
-interface Fixture { calls: string[]; opened: string[]; answered: string[]; rename(name: string): void; releaseFinish(): void; releaseFirstProbe(): void }
+interface Fixture { calls: string[]; opened: string[]; answered: string[]; rename(name: string): void; releaseFinish(): void; releaseFirstProbe(): void; releaseBegin(): void }
 
 /** How the routed server behaves for one case. */
 interface Options {
@@ -87,6 +87,8 @@ interface Options {
   passwordless?: boolean;
   /** `finish` answers only once the case calls `releaseFinish`, so the step before it can be looked at. */
   holdFinish?: boolean;
+  /** `begin` answers only once the case calls `releaseBegin`, and then refuses: one terminal is open on the host. */
+  refuseBegin?: boolean;
 }
 
 /** Routes the host list, the host actions and the privilege endpoints, then opens the product shell. */
@@ -101,6 +103,8 @@ async function open(page: Page, theme: string, options: Options = {}): Promise<F
   let probes = 0;
   let releaseFinish: () => void = () => undefined;
   const finishHeld = new Promise<void>((resolve) => { releaseFinish = resolve; });
+  let releaseBegin: () => void = () => undefined;
+  const beginHeld = new Promise<void>((resolve) => { releaseBegin = resolve; });
   const word = options.passwordless ? "sudo-nopasswd" : "sudo";
   let mode: "rootless" | "rootful" = "rootless";
   let name: string = HOST.name;
@@ -132,6 +136,10 @@ async function open(page: Page, theme: string, options: Options = {}): Promise<F
     }
     if (path === "begin") {
       expect(body).toEqual({ host: HOST.id });
+      if (options.refuseBegin) {
+        await beginHeld;
+        return route.fulfill({ json: { outcome: "terminals", open: 1 } });
+      }
       return route.fulfill({ json: {
         attempt: ATTEMPT, method: word, sealKey: options.passwordless ? null : sealPublic.toString("base64"), expires: Math.floor(Date.now() / 1000) + 900,
         approval: { ceremony: `promote-${calls.length}`, options: { publicKey: { challenge: "AQID", rpId: "localhost", allowCredentials: [] } } },
@@ -184,7 +192,7 @@ async function open(page: Page, theme: string, options: Options = {}): Promise<F
   await (await metadata).finished();
   await expect(page.locator(".sh-root")).toBeVisible({ timeout: 20_000 });
   await expect.poll(() => Boolean(push)).toBe(true);
-  return { calls, opened, answered, rename: (next) => { name = next; push?.(); }, releaseFinish, releaseFirstProbe };
+  return { calls, opened, answered, rename: (next) => { name = next; push?.(); }, releaseFinish, releaseFirstProbe, releaseBegin };
 }
 
 /** Waits until a step transition has finished, so a screenshot shows one step and not the crossfade. */
@@ -217,7 +225,13 @@ for (const [width, theme] of [[1440, "dark"], [1440, "light"], [393, "dark"], [3
     await page.screenshot({ path: tracerEvidencePath("shell-host-privilege", `consent-${width}-${theme}.png`) });
     expect(fixture.calls.filter((c) => c === "begin")).toEqual([]);
     await page.getByRole("button", { name: "Continue" }).click();
-    await expect(page.getByRole("textbox", { name: `Your sudo password for ${HOST.user}` })).toBeVisible();
+    const field = page.getByRole("textbox", { name: `Your sudo password for ${HOST.user}` });
+    await expect(field).toBeVisible();
+    // A password for another machine, used once: Safari must not offer "Use Strong Password?", managers must not save it.
+    await expect(field).toHaveAttribute("type", "password");
+    await expect(field).toHaveAttribute("autocomplete", "current-password");
+    await expect(field).toHaveAttribute("data-1p-ignore", "");
+    await expect(field).toHaveAttribute("data-form-type", "other");
     await settled(page);
     await page.screenshot({ path: tracerEvidencePath("shell-host-privilege", `password-${width}-${theme}.png`) });
     await sendPassword(page, SECRET);
@@ -308,6 +322,21 @@ test("passwordless sudo never speaks of a password while it checks", async ({ pa
   fixture.releaseFinish();
   await expect(page.getByText(`${HOST.name} now has full access.`)).toBeVisible({ timeout: 20_000 });
   expect(fixture.opened).toEqual([]);
+});
+
+test("a refusal that arrives while the password is typed leaves no password behind", async ({ page }) => {
+  const fixture = await open(page, "dark", { refuseBegin: true });
+  await page.locator(".sh-root").getByText("Allow full access", { exact: true }).click();
+  await page.getByRole("button", { name: "Continue" }).click();
+  const field = page.getByRole("textbox", { name: `Your sudo password for ${HOST.user}` });
+  await expect(field).toHaveCount(1);
+  await field.fill(SECRET);
+  // Keep the element itself: the step it is on slides out and is dropped, but the node must not keep the password.
+  const node = await field.elementHandle();
+  fixture.releaseBegin();
+  await expect(page.getByText(`Close the open terminal on ${HOST.name} first.`, { exact: false })).toBeVisible({ timeout: 20_000 });
+  expect(await node!.evaluate((input) => (input as HTMLInputElement).value)).toBe("");
+  expect(fixture.calls).not.toContain("finish");
 });
 
 test("closing the pane mid-upgrade stops following it", async ({ page }) => {
