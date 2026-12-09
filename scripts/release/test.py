@@ -371,6 +371,9 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
     def test_final_error_before_any_write_is_not_partial(self):
         self.local_publication('edge-20261209T101610Z', scenario='not-started')
 
+    def test_unknown_first_upload_outcome_is_not_called_unwritten(self):
+        self.local_publication('edge-20261209T101610Z', scenario='first-upload-unknown')
+
     def test_conditional_upload_race_is_verified(self):
         self.local_publication('edge-20261209T101610Z', scenario='race')
 
@@ -469,6 +472,7 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             truncated_empty_pages = [truncated_pages]
             # Injected provider behaviour, consumed in order: (method, object name, action).
             # "error": answer 500 without storing; "forbidden": a final 403;
+            # "drop": close the connection with no reply (a transport error);
             # "commit-error": store, then answer 500
             # (a write whose reply was lost); "foreign": another writer stores other bytes
             # first, so the PUT meets 412.
@@ -526,6 +530,10 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                         faults.remove(fault)
                         if fault[2] == 'error':
                             self.respond(500, b'<Error><Code>InternalError</Code></Error>')
+                            return
+                        if fault[2] == 'drop':
+                            # Close without any reply: curl sees an empty response (exit 52).
+                            self.close_connection = True
                             return
                         if fault[2] == 'forbidden':
                             self.respond(403)
@@ -864,6 +872,16 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             self.assertEqual(result.returncode, 1)
             self.assertIn(f'release {version} was not written: uploading VERSION failed (HTTP 403)', result.stderr)
             self.assertNotIn('transient', result.stderr, 'a 403 is final, not retried')
+        elif scenario == 'first-upload-unknown':
+            # A 5xx or a lost connection on the first PUT says nothing about whether it
+            # committed: never "was not written" (#820 review P2-d).
+            for action, code in (('error', '500'), ('drop', '000')):
+                with self.subTest(action=action):
+                    faults.extend([('PUT', 'VERSION', action)] * 3)
+                    result = run('publish')
+                    self.assertEqual(result.returncode, 1)
+                    self.assertNotIn('was not written', result.stderr)
+                    self.assertIn(f'release {version} may be partial: uploading VERSION failed (HTTP {code}); run publish again to resume', result.stderr)
         elif scenario == 'race':
             # Our PUT commits but its reply is lost; the retry meets 412 and is verified.
             faults.append(('PUT', 'infraternal-x86_64-musl', 'commit-error'))

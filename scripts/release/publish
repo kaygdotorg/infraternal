@@ -77,7 +77,7 @@ plan_status=0
 python3 "$state" plan "$version" "$bundle" "$staging/names" "$staging/listing" > "$staging/plan" || plan_status=$?
 [[ "$plan_status" != 3 ]] || { printf 'nothing to publish\n' >&2; exit 1; }
 [[ "$plan_status" == 0 ]] || exit 1
-# Whether the prefix holds any object of this bundle yet; only then is a failed run "partial".
+# Whether the prefix is known to hold an object of this bundle; then a failed run is "partial".
 stored=0
 [[ ! -s "$staging/listing" ]] || stored=1
 while read -r step name; do
@@ -103,10 +103,14 @@ while read -r step name; do
         continue
     fi
     [[ "$code" == 2?? ]] || {
+        # Only a final 4xx proves this PUT stored nothing. After a 5xx or no reply the
+        # write may have committed, so a release with nothing known stored "may be" partial.
         if [[ "$stored" == 1 ]]; then
             printf 'release %s is partial: uploading %s failed (HTTP %s); run publish again to resume\n' "$version" "$name" "$code" >&2
-        else
+        elif [[ "$code" == 4?? ]]; then
             printf 'release %s was not written: uploading %s failed (HTTP %s)\n' "$version" "$name" "$code" >&2
+        else
+            printf 'release %s may be partial: uploading %s failed (HTTP %s); run publish again to resume\n' "$version" "$name" "$code" >&2
         fi
         exit 1
     }

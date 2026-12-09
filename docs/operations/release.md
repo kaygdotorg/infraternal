@@ -253,7 +253,9 @@ message says which state the release is in:
 - **partial but resumable**: some objects are stored and all of them match;
   publish continues.
 - **partial: uploading NAME failed**: run `publish` again once the provider
-  recovers. (**was not written** when nothing of the bundle was stored yet.)
+  recovers. **may be partial** when nothing was known to be stored and the
+  failed upload may still have committed (5xx or no reply); run it again too.
+  **was not written** only when a final 4xx proves nothing was stored.
 - **uploaded but signing failed**: every object is stored; a re-run writes no
   object and resumes at signing.
 - **in conflict and cannot be resumed: NAME …**: an object outside the bundle,
