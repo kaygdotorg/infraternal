@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Answer Start, then record Status requests without answering them."""
+"""Answer Start, then record Status requests without answering them.
+
+The bridge retires this helper when Status reaches its control deadline: it
+closes the socket and sends SIGTERM straight away. A busy host can stall this
+process past that deadline before it has read Status or written the marker,
+and the default SIGTERM action would then kill it with the marker unwritten.
+So SIGTERM is ignored. The Status bytes are already in the socket ahead of the
+EOF, so the marker is always written, and EOF then ends the loop. The bridge
+already allows for this: EOF drives the real helper's cleanup, and a retired
+helper gets 12 s after SIGTERM before SIGKILL.
+"""
 
 import json
 import os
+import signal
 import socket
 import struct
 import sys
 
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
 sys.dont_write_bytecode = True
 from atomic_marker import publish_marker
 from launcher_peer import read_launcher_token
