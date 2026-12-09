@@ -426,9 +426,12 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     private func runJoin(deviceName: String) async {
         // A tunnel started only for this join is stopped again if the join fails.
         var startedHere: NETunnelProviderSession?
+        // The running extension, so a failed join can still ask it what it keeps.
+        var extensionSession: NETunnelProviderSession?
         do {
             let origin = try serverOrigin(input: server)
             let (tunnel, wasRunning) = try await startExtension(deviceName: deviceName)
+            extensionSession = tunnel
             if !wasRunning { startedHere = tunnel }
             let facts = try await sendProviderMessage(tunnel, command: "enrolment")
             let enrolledHostId = (try? JSONDecoder().decode([String: String].self, from: facts))?["host_id"]
@@ -495,7 +498,11 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             }
             if keptByExtension {
                 // The extension already holds a join: show it instead of replacing it.
-                let existingHostId = (try? await sendProviderMessage(tunnel, command: "report"))
+                var existingReport: Data?
+                if let extensionSession {
+                    existingReport = try? await sendProviderMessage(extensionSession, command: "report")
+                }
+                let existingHostId = existingReport
                     .flatMap { try? JSONDecoder().decode(MeshReport.self, from: $0) }?.hostId
                 rememberJoin(hostId: existingHostId ?? report?.hostId)
                 tunnelUp = true
