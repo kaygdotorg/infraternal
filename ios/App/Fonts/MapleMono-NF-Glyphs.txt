@@ -2,7 +2,9 @@ Glyph notices for Maple Mono NF
 
 Maple Mono v7.9 includes glyphs from Nerd Fonts v3.4.0. The upstream
 projects selected, remapped and combined those glyphs to make the font.
-The app ships the upstream Regular and SemiBold files unchanged.
+The app ships the upstream Regular and SemiBold files unchanged. Its
+SemiBold Italic, used only for the sidebar's wordmark, is the web app's
+Latin italic subset fixed at weight 600 (fontTools instancer).
 
 Glyph source list and licence audit
 https://github.com/ryanoasis/nerd-fonts/blob/v3.4.0/license-audit.md

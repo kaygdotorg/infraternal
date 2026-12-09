@@ -15,6 +15,10 @@ extension Font {
         return .custom(semibold ? "MapleMono-NF-SemiBold" : "MapleMono-NF-Regular",
                        size: size, relativeTo: style)
     }
+
+    /// The wordmark's face: the web sidebar's `--sh-type-brand`, italic 600 at the
+    /// phone's 17 pt body size, scaling with the person's text size.
+    static let brand = Font.custom("MapleMono-SemiBoldItalic", size: 17, relativeTo: .body)
 }
 
 extension View {

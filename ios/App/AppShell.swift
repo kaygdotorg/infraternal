@@ -159,14 +159,31 @@ struct AppShell<Page: View>: View {
             }
         }
         .listStyle(.insetGrouped)
+        // The web sidebar's wordmark, on the rows' left edge: the list's 16 pt margin
+        // plus the row's own inset, as the web puts it on the tree's left edge (#726).
+        .safeAreaInset(edge: .top, spacing: 0) { wordmark }
         // The card sits the same 16 pt from the screen edge and from the page card's
         // edge. Left to itself the list measured 16 and 16 in the Simulator but about
         // 18 and 8 on kayg's iPhone (#726), so both sides are set rather than inherited.
         .contentMargins(.horizontal, 16, for: .scrollContent)
+        // 12 pt under the wordmark's row, the web's gap above the sidebar's blocks.
+        .contentMargins(.top, 12, for: .scrollContent)
         .scrollContentBackground(.hidden)
         .frame(width: width)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .background(Color(web: theme.sidebar).ignoresSafeArea())
+    }
+
+    /// "infraternal" at the top of the sidebar, in the web's brand type and the
+    /// sidebar's text colour. A 44 pt row like the web's on a phone.
+    private var wordmark: some View {
+        Text(verbatim: "infraternal")
+            .font(.brand)
+            .foregroundStyle(Color(web: theme.fg))
+            .lineLimit(1)
+            .padding(.leading, 32)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .accessibilityAddTraits(.isHeader)
     }
 
     /// D487's bar from system glass parts: the round section button and the pill.
