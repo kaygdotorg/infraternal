@@ -18,7 +18,7 @@ import { expect, test, type Browser, type Page } from "playwright/test";
  */
 const PAGES = [
   "themes", "shortcuts", "terminal/hosts", "terminal/display", "you/profile", "you/passkeys", "you/admin-window", "you/recovery",
-  "you/apps", "you/browser-extension", "hosts/app-windows", "developer", "this-device", "connection", "about", "about/licences", "access",
+  "you/apps", "you/browser-extension", "machines/app-windows", "developer", "this-device", "connection", "about", "about/licences", "access",
 ] as const;
 /** The Tab bar page exists only on a touch device, so it is measured on the phone alone. */
 const PHONE_ONLY = ["tab-bar"] as const;
