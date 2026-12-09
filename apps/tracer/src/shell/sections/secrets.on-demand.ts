@@ -141,14 +141,19 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
    * even when the source still holds the vaults in memory: the page then drops the fields, their reveals and any open view.
    */
   const current = (): { vault: Vault; item: VaultItem } | undefined => source.status() === "ready" ? itemByRef(source, target.ref) : undefined;
-  /** Stores an item's new field list; says so, or that nothing changed. Resolves true when it was kept. */
-  const store = async (next: readonly ItemField[]): Promise<boolean> => {
+  /**
+   * Stores an item's new field list and owns what follows: on success the `done` words and a redraw from the source (a
+   * source that does not tell its listeners is still shown right); on a refusal an error, and nothing on screen changes.
+   * Resolves true when it was kept.
+   */
+  const store = async (next: readonly ItemField[], done = "Saved. The old version is in the history."): Promise<boolean> => {
     const found = current();
     if (!found || !source.save || saving) return false;
     saving = true;
     try {
       await source.save(found.vault.id, found.item.id, next);
-      toast.show({ message: "Saved. The old version is in the history.", tone: "ok" });
+      toast.show({ message: done, tone: "ok" });
+      render();
       return true;
     } catch {
       toast.show({ message: "Couldn’t save. Nothing changed.", tone: "error" });
@@ -157,9 +162,8 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
   };
   const fields = createItemFields({
     stage: context.stage,
-    // A field deleted from its menu is a save of its own; when it fails the list is drawn again from the source.
-    onChange: (next) => { void store(next).then((kept) => { if (!kept) render(); }); },
-    toast: (message) => { toast.show({ message, tone: "ok" }); },
+    // A field deleted from its menu is a save of its own: the row goes, and the toast says so, only once it is stored.
+    deleteField: (next) => { void store(next, "Field deleted. The old version is in the history."); },
     onState: () => render(),
     canEdit: Boolean(source.save),
   });

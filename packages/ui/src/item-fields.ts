@@ -38,9 +38,12 @@ import type { WindowMenuItem } from "./window-menu.on-demand";
 export interface ItemFieldsOptions {
   /** The container that menus, confirmations and full-screen views float over. */
   stage: HTMLElement;
-  /** A change the list made on its own (a field deleted from the menu); the page keeps it. */
-  onChange(fields: ItemField[]): void;
-  toast(message: string): void;
+  /**
+   * A field was deleted from its menu: `fields` is the list without it. The page stores it and says how that went (only a
+   * stored delete may say it is done). The list itself does not change here: the row goes when the page sets the stored
+   * fields again, so a refused delete leaves the row where it was and nothing is drawn twice.
+   */
+  deleteField(fields: ItemField[]): void;
   /** The page's capsule changed: Reveal, Edit and Add field read these. */
   onState(): void;
   /** Saves a file field's content to the device. Absent where the page cannot fetch files: then a file row has no Save. */
@@ -276,7 +279,7 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       {
         id: "delete", label: "Delete field…", icon: TRASH, danger: true,
         confirm: { title: `Delete ${field.key}?`, question: "Delete field?", shortQuestion: "Delete?", effect: `${field.key} leaves this item. The old version stays in the history.`, confirmLabel: "Delete" },
-        run: () => { fields = fields.filter((entry) => entry.id !== field.id); revealed.delete(field.id); options.onChange(fields.slice()); drawRead(); options.onState(); options.toast("Field deleted. The old version is in the history."); },
+        run: () => { options.deleteField(fields.filter((entry) => entry.id !== field.id)); },
       },
     );
     return list;

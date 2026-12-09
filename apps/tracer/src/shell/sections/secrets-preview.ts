@@ -17,6 +17,8 @@ import type { Vault, VaultField, VaultItem, VaultSource, VaultSourceStatus } fro
 export interface SecretsPreviewDouble {
   /** Moves the source to another status and tells the listeners, as a vault that locks, fails or reloads would. */
   setStatus(status: VaultSourceStatus): void;
+  /** While on, every save is refused and changes nothing, as a store that cannot be reached would. */
+  failSaves(on: boolean): void;
 }
 
 /** The preview source and its spec controls. */
@@ -79,15 +81,17 @@ const seed = (): Vault[] => [
 export function createPreviewVaultSource(): PreviewVaultSource {
   let vaults = seed();
   let status: VaultSourceStatus = "ready";
+  let failing = false;
   const listeners = new Set<() => void>();
   const tell = (): void => { for (const listener of [...listeners]) listener(); };
   return {
-    double: { setStatus(next) { status = next; tell(); } },
+    double: { setStatus(next) { status = next; tell(); }, failSaves(on) { failing = on; } },
     status: () => status,
     vaults: () => vaults,
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     retry() { /* the preview never fails */ },
     async save(vaultId, itemId, fields) {
+      if (failing) throw new Error("The preview refused this save.");
       vaults = vaults.map((vault) => vault.id !== vaultId ? vault : {
         ...vault,
         items: vault.items.map((item) => item.id !== itemId ? item : { ...item, changed: "Today", fields: fields.map((field) => ({ ...field })) }),

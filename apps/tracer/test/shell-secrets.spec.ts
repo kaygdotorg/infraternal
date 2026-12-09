@@ -234,3 +234,48 @@ test("when the vaults stop being ready the item page empties and closes its view
   await expect(fieldRow(page, "Password")).toContainText("••••••••");
   expect(await pageMarkup(page)).not.toContain("example-mail-9f2c");
 });
+
+/** Deletes a field from its row menu and answers the row's question. */
+async function deleteField(page: Page, name: string): Promise<void> {
+  await fieldAction(page, name, "Delete field…");
+  await page.locator(".ui-row-ask").getByRole("button", { name: "Delete", exact: true }).click();
+}
+
+/**
+ * Starts writing down every toast message as it appears, so a test can tell which messages were ever shown: a toast that
+ * left again on its own clock would pass a waiting `toHaveCount(0)`.
+ */
+async function recordToasts(page: Page): Promise<{ seen: () => Promise<string[]>; clear: () => Promise<void> }> {
+  await page.evaluate(() => {
+    const seen: string[] = [];
+    (window as unknown as { __seenToasts: string[] }).__seenToasts = seen;
+    new MutationObserver((changes) => {
+      for (const change of changes) for (const node of change.addedNodes) {
+        if (node instanceof Element) for (const message of node.matches(".ui-toast-message") ? [node] : node.querySelectorAll(".ui-toast-message")) seen.push(message.textContent ?? "");
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+  });
+  return {
+    seen: () => page.evaluate(() => (window as unknown as { __seenToasts: string[] }).__seenToasts.slice()),
+    clear: () => page.evaluate(() => { (window as unknown as { __seenToasts: string[] }).__seenToasts.length = 0; }),
+  };
+}
+
+test("a field deleted from its menu is reported only once it is stored; a refused delete keeps the row (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  const toasts = await recordToasts(page);
+  const website = page.locator(".ui-field", { has: page.locator(".ui-kv-key", { hasText: "Website" }) });
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.failSaves(true));
+  await deleteField(page, "Website");
+  await expect.poll(toasts.seen).toContain("Couldn’t save. Nothing changed.");
+  expect(await toasts.seen()).toEqual(["Couldn’t save. Nothing changed."]);
+  await expect(website).toHaveCount(1);
+  await toasts.clear();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.failSaves(false));
+  await deleteField(page, "Website");
+  // One success, one message: the delete's own words, not a second "Saved" beside them.
+  await expect(website).toHaveCount(0);
+  await expect.poll(toasts.seen).toContain("Field deleted. The old version is in the history.");
+  expect(await toasts.seen()).toEqual(["Field deleted. The old version is in the history."]);
+});
