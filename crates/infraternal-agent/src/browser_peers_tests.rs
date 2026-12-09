@@ -459,3 +459,63 @@ async fn grants_are_checked_and_links_are_bounded() {
     assert!(!peers.close(format!(r#"{{"link":{}}}"#, links[0]).as_bytes()));
     open_link(&mut peers, &Browser::new(host));
 }
+
+/// Terminal frames queued together travel packed (#580 JMESH-PERF): a key's Ack and echo become
+/// one message, order is kept, no message passes one tunnel segment, and a frame larger than a
+/// segment still goes alone and whole.
+#[test]
+fn queued_terminal_frames_are_packed_in_order_within_one_segment() {
+    use infraternal_browser_peer::MAX_SEGMENT_PAYLOAD;
+    let encode = |frame: &Frame<'_>| {
+        let mut raw = Vec::new();
+        encode_frame_into(frame, &mut raw).unwrap();
+        raw
+    };
+    let ack = encode(&Frame::Ack { in_seq_acked: 7 });
+    let echo = encode(&Frame::Output {
+        out_seq: 3,
+        bytes: b"a",
+    });
+    let big_bytes = vec![b'x'; MAX_SEGMENT_PAYLOAD + 10];
+    let big = encode(&Frame::Output {
+        out_seq: 4,
+        bytes: &big_bytes,
+    });
+    let tail = encode(&Frame::Output {
+        out_seq: 4 + big_bytes.len() as u64,
+        bytes: b"b",
+    });
+
+    let packed = pack_frames(&[(1, ack.clone()), (1, echo.clone())]);
+    assert_eq!(
+        packed.len(),
+        1,
+        "a key's Ack and echo travel as one message"
+    );
+
+    let frames = [(1, ack), (1, echo), (3, big), (1, tail)];
+    let packed = pack_frames(&frames);
+    assert_eq!(
+        packed.len(),
+        3,
+        "the oversized frame goes alone between the packed ones"
+    );
+    for message in &packed {
+        assert!(
+            message.len() <= MAX_SEGMENT_PAYLOAD || message.len() == frames[2].1.len() + 1,
+            "only a frame too large on its own passes one segment"
+        );
+    }
+    // The browser reads the concatenated messages as one stream of the same frames, in order.
+    let stream: Vec<u8> = packed.concat();
+    let mut rest = stream.as_slice();
+    let mut seen = Vec::new();
+    while !rest.is_empty() {
+        let decoded = decode_muxed_frame(rest).unwrap();
+        let mut raw = Vec::new();
+        encode_frame_into(&decoded.frame, &mut raw).unwrap();
+        seen.push((decoded.stream_id, raw));
+        rest = &rest[decoded.wire_len..];
+    }
+    assert_eq!(seen, frames.to_vec());
+}

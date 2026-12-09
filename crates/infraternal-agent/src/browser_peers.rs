@@ -46,7 +46,7 @@
 use crate::{channel::Channel, daemon::Viewer, reply_arbiter::DirectViewer, transport::Receive};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use infraternal_browser_peer::{
-    BrowserPeer, LocalKey, PeerEvent,
+    BrowserPeer, LocalKey, MAX_SEGMENT_PAYLOAD, PeerEvent,
     pq::{
         self, Binding, PQ_KIND_HELLO, PQ_KIND_REPLY, PqAssembler,
         providers::{CompositeNodeProver, MlKem1024Responder},
@@ -575,7 +575,7 @@ impl Tunnel {
                 frame = self.terminal_out_rx.recv() => {
                     // The tunnel holds a sender, so this never ends while it runs.
                     let Some((stream, bytes)) = frame else { return Ok(()) };
-                    self.send_wrapped(stream, &bytes).await?;
+                    self.send_terminal_frames(stream, &bytes).await?;
                 }
             }
         }
@@ -882,18 +882,31 @@ impl Tunnel {
     /// Wrap one encoded frame in the mux envelope of `stream` and send it.
     async fn send_wrapped(&mut self, stream: u32, raw: &[u8]) -> io::Result<()> {
         let mut bytes = Vec::with_capacity(raw.len() + 5);
-        let mut value = stream;
-        loop {
-            let byte = u8::try_from(value & 0x7f).unwrap_or(0);
-            value >>= 7;
-            if value == 0 {
-                bytes.push(byte);
-                break;
-            }
-            bytes.push(byte | 0x80);
-        }
-        bytes.extend_from_slice(raw);
+        wrap_into(stream, raw, &mut bytes);
         self.send_message(&bytes).await
+    }
+
+    /// Send `first` and every terminal frame already queued behind it, packing frames that fit
+    /// together into one leg-A message.
+    ///
+    /// A keystroke makes the terminal write its `Ack` and the echoed `Output` back to back. Sent
+    /// one by one they cost two encryptions, two leg-B frames, two relay messages and two browser
+    /// decrypts, and the echo waits behind the Ack on each hop. Packed, they travel as one
+    /// datagram. Nothing waits for more frames: only frames that are already queued are taken.
+    /// A packed message stays within one tunnel segment ([`MAX_SEGMENT_PAYLOAD`]), so the
+    /// browser never holds packed frames back to reassemble a longer message; a frame that is
+    /// larger on its own still goes alone, as before. Leg A is a byte stream of whole frames, so
+    /// the browser reads a packed message exactly as it reads the same frames one at a time.
+    async fn send_terminal_frames(&mut self, stream: u32, first: &[u8]) -> io::Result<()> {
+        let mut queued = vec![(stream, first.to_vec())];
+        // The queue is bounded (TERMINAL_QUEUE), so this takes at most that many frames.
+        while let Ok(frame) = self.terminal_out_rx.try_recv() {
+            queued.push(frame);
+        }
+        for message in pack_frames(&queued) {
+            self.send_message(&message).await?;
+        }
+        Ok(())
     }
 
     /// Encrypt one leg-A message and send its datagrams.
@@ -907,6 +920,44 @@ impl Tunnel {
         }
         Ok(())
     }
+}
+
+/// Pack mux-wrapped frames, in order, into as few leg-A messages as fit in one tunnel segment
+/// ([`MAX_SEGMENT_PAYLOAD`]) each. A frame too large for a segment on its own gets a message of
+/// its own. Order is kept, so the browser's stream decoder reads the same frames in the same
+/// order as when each travelled alone.
+fn pack_frames(frames: &[(u32, Vec<u8>)]) -> Vec<Vec<u8>> {
+    let mut messages = Vec::new();
+    let mut message = Vec::new();
+    for (stream, raw) in frames {
+        let start = message.len();
+        wrap_into(*stream, raw, &mut message);
+        if start > 0 && message.len() > MAX_SEGMENT_PAYLOAD {
+            let next = message.split_off(start);
+            messages.push(std::mem::replace(&mut message, next));
+        }
+    }
+    if !message.is_empty() {
+        messages.push(message);
+    }
+    messages
+}
+
+/// Append one encoded frame to `out` in the mux envelope of `stream` (its varint stream id, then
+/// the frame bytes unchanged).
+fn wrap_into(stream: u32, raw: &[u8], out: &mut Vec<u8>) {
+    out.reserve(raw.len() + 5);
+    let mut value = stream;
+    loop {
+        let byte = u8::try_from(value & 0x7f).unwrap_or(0);
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+    out.extend_from_slice(raw);
 }
 
 /// Encode a `Close` frame without a mux envelope.
