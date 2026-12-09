@@ -216,3 +216,21 @@ test("every QR view of a one-time code asks for Reveal again; revealing one leav
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   await expect(page.getByLabel("Setup key of One-time code")).toHaveAttribute("type", "password");
 });
+
+test("when the vaults stop being ready the item page empties and closes its view, and comes back masked (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Reveal", exact: true }).click();
+  await fieldAction(page, "Password", "Show large");
+  await expect(page.getByRole("dialog", { name: "Large text: Password" }).locator(".ui-field-cell").first()).toBeVisible();
+  // The preview source keeps its vaults in memory whatever its status, the hard case: only the status says they are gone.
+  for (const status of ["error", "loading"] as const) {
+    await page.evaluate((next) => window.__tracerSecretsPreviewDouble!.setStatus(next), status);
+    await expect(page.locator(".ui-field-view")).toHaveCount(0);
+    await expect(page.locator(".ui-fields .ui-field")).toHaveCount(0);
+    expect(await pageMarkup(page)).not.toContain("example-mail-9f2c");
+  }
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("ready"));
+  await expect(fieldRow(page, "Password")).toContainText("••••••••");
+  expect(await pageMarkup(page)).not.toContain("example-mail-9f2c");
+});

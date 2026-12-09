@@ -128,6 +128,8 @@ declare global {
       terminalLinks: () => readonly { target: string; openable: boolean }[];
       rendererMetrics: () => TerminalClient["rendererMetrics"] | undefined;
     };
+    /** The preview Secrets source's controls, for browser specs that lock or fail the vaults (secrets-preview.ts). */
+    __tracerSecretsPreviewDouble?: import("./shell/sections/secrets-preview").SecretsPreviewDouble;
     /** Controlled shared-layout hooks for mock-browser break-it specs. */
     __tracerLayoutReviewDouble?: {
       revisions: () => { server: number; client: number };
@@ -765,7 +767,9 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         // The preview build has invented vaults to try the Secrets section with; a production build has no source, so no section.
         ...(__CLUSTERS_PREVIEW__ && previewSourcesPromise ? await (async () => {
           const [vaults, records] = await previewSourcesPromise;
-          return { secrets: vaults.createPreviewVaultSource(), publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource() };
+          const secrets = vaults.createPreviewVaultSource();
+          window.__tracerSecretsPreviewDouble = secrets.double;
+          return { secrets, publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource() };
         })() : {}),
         ...(__CLUSTERS_PREVIEW__ && previewStorePromise ? { previewStore: new (await previewStorePromise).LocalCanvasStore(activeUserId ?? "account") } : {}),
         ...(productTestMode ? { onFirstClient: (client: TerminalClient) => {
@@ -948,6 +952,7 @@ function endSession(message = ""): void {
   coreScreen = undefined;
   delete window.__tracerTestDouble;
   delete window.__tracerProductTestDouble;
+  delete window.__tracerSecretsPreviewDouble;
   delete window.__tracerLayoutReviewDouble;
   activeUserId = undefined;
   renderAuth(false, message);

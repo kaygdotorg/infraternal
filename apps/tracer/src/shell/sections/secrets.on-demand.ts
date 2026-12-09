@@ -136,9 +136,14 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
   const status = el("p");
   status.setAttribute("role", "status");
   let saving = false;
+  /**
+   * The item this page shows, only while the source is `ready`. Any other status (locked, loading, failed) shows nothing,
+   * even when the source still holds the vaults in memory: the page then drops the fields, their reveals and any open view.
+   */
+  const current = (): { vault: Vault; item: VaultItem } | undefined => source.status() === "ready" ? itemByRef(source, target.ref) : undefined;
   /** Stores an item's new field list; says so, or that nothing changed. Resolves true when it was kept. */
   const store = async (next: readonly ItemField[]): Promise<boolean> => {
-    const found = itemByRef(source, target.ref);
+    const found = current();
     if (!found || !source.save || saving) return false;
     saving = true;
     try {
@@ -208,7 +213,7 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
   };
 
   function render(): void {
-    const found = itemByRef(source, target.ref);
+    const found = current();
     context.setTitle(found?.item.name ?? "Secret", found?.vault.name ?? "Secrets");
     heading(found?.item.name ?? "Secret");
     context.setIcon(lineIcon(found?.item.kind === "note" ? ICONS.note : ICONS.key));

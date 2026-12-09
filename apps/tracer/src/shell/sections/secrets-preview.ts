@@ -8,7 +8,19 @@
  * 64-character token with symbols, an address with no break point, a long URL, a note of several lines. The one-time-code
  * setup keys are invented Base32 text, valid only so a code can be drawn.
  */
-import type { Vault, VaultField, VaultItem, VaultSource } from "./secrets-source";
+import type { Vault, VaultField, VaultItem, VaultSource, VaultSourceStatus } from "./secrets-source";
+
+/**
+ * What a browser spec may change in the preview source, to drive the states a real source reaches on its own: exposed by
+ * the preview build only, as `window.__tracerSecretsPreviewDouble` (main.ts).
+ */
+export interface SecretsPreviewDouble {
+  /** Moves the source to another status and tells the listeners, as a vault that locks, fails or reloads would. */
+  setStatus(status: VaultSourceStatus): void;
+}
+
+/** The preview source and its spec controls. */
+export type PreviewVaultSource = VaultSource & { readonly double: SecretsPreviewDouble };
 
 /** A sign-in item with the three usual fields, plus any extra ones. The password is an obvious placeholder. */
 const login = (id: string, name: string, user: string, site: string, changed: string, extra: VaultField[] = []): VaultItem => ({
@@ -59,12 +71,19 @@ const seed = (): Vault[] => [
   ] },
 ];
 
-/** A ready source over the invented vaults. A save replaces the item's fields and its `changed` words. */
-export function createPreviewVaultSource(): VaultSource {
+/**
+ * A source over the invented vaults, ready until a spec says otherwise (`double`). A save replaces the item's fields and its
+ * `changed` words. The vaults stay in memory whatever the status: a page must check the status itself, never rely on a
+ * source that empties its list.
+ */
+export function createPreviewVaultSource(): PreviewVaultSource {
   let vaults = seed();
+  let status: VaultSourceStatus = "ready";
   const listeners = new Set<() => void>();
+  const tell = (): void => { for (const listener of [...listeners]) listener(); };
   return {
-    status: () => "ready",
+    double: { setStatus(next) { status = next; tell(); } },
+    status: () => status,
     vaults: () => vaults,
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     retry() { /* the preview never fails */ },
@@ -73,7 +92,7 @@ export function createPreviewVaultSource(): VaultSource {
         ...vault,
         items: vault.items.map((item) => item.id !== itemId ? item : { ...item, changed: "Today", fields: fields.map((field) => ({ ...field })) }),
       });
-      for (const listener of [...listeners]) listener();
+      tell();
     },
   };
 }
