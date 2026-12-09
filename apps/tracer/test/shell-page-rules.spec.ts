@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * The page shell's rules, on every page the sidebar offers (TASTE "One page shell", owner 2026-12-09, #691). The pages are read from the
+ * sidebar at run time, so a page added later is checked without touching this file ("make sure newer pages automatically follow them").
+ *
+ * On a desktop (1440 x 900), a phone (393 x 852, touch) and a narrow desktop window in the phone layout (560 x 900, mouse):
+ * - every page that is read has exactly one visible H1, the shell's, at the same place and size as every other page's
+ *   (owner: "there is no console heading here?", "why is the screen sharing header incorrectly placed?");
+ * - no page has a bare button standing on its own in the page, and no button says Refresh or Reload
+ *   (owner: "why is the refresh button there? refresh is anti-UX. anyways a lone butotn like that beolgs in a pill?");
+ * - in the phone layout the sticky row's blur band is the row plus a short tail that scales with the viewport, and the row is only as
+ *   tall as its words need (owner: "i feel like at this width the progressive blur is too vertically long? can we reduce its length?").
+ * Terminals, shared screens and the add-host flow are interactive and have no visible heading (D424); Docs draws its own document heading.
+ * `src/shell/page-rules.test.ts` holds the same rules in the source.
+ */
+import { expect, test, type Browser, type Page } from "playwright/test";
+
+// Every page twice over, on a build host that may be loaded: this is a functional check, not a timing gate.
+test.setTimeout(900_000);
+
+/** Opens the product shell at `width` x `height` on `hash`, with screen sharing wanted, and waits for its first window. */
+async function open(page: Page, width: number, height: number, hash: string): Promise<void> {
+  await page.setViewportSize({ width, height });
+  await page.goto("about:blank");
+  await page.request.post("/__mock/reset");
+  await page.addInitScript(() => { localStorage.setItem("tracer.app-shell", "on"); localStorage.setItem("infraternal.app-windows", "1"); });
+  await page.goto(`/?mock=1&proto=product&fresh=1&theme=ink${hash}`);
+  await expect(page.locator(".sh-root .sh-column > .ui-window:visible").first()).toBeVisible({ timeout: 90_000 });
+  await page.evaluate(() => document.fonts.ready);
+}
+
+/** A page in a context with touch on a phone, or a plain one (a mouse) otherwise. */
+async function pageFor(browser: Browser, touch: boolean): Promise<Page> {
+  const context = await browser.newContext(touch ? { hasTouch: true, isMobile: browser.browserType().name() === "chromium" } : {});
+  return context.newPage();
+}
+
+/** Every address the desktop sidebar offers: each section's own page and each page listed under it. */
+async function sidebarPages(browser: Browser): Promise<string[]> {
+  const page = await pageFor(browser, false);
+  await open(page, 1440, 900, "#/settings");
+  await expect(page.locator(".sh-block-app .bm-leaf[data-id^='#/settings/']").first()).toBeAttached({ timeout: 30_000 });
+  const hashes = await page.evaluate(() => [
+    ...[...document.querySelectorAll<HTMLElement>(".sh-block-app .bm-sec[data-id]")].map((n) => `#/${n.dataset.id}`),
+    ...[...document.querySelectorAll<HTMLElement>(".sh-block-app .bm-leaf[data-id^='#/']")].map((n) => n.dataset.id!),
+  ]);
+  await page.context().close();
+  return [...new Set(hashes)];
+}
+
+/** What one page shows: for each window on screen, its H1s and whether it is interactive or a document, plus its page buttons. */
+interface Seen {
+  windows: { interactive: boolean; document: boolean; headings: { top: number; left: number; size: string; height: number; shell: boolean; clipped: boolean }[] }[];
+  /** Buttons that stand directly in a page's content, outside any list, card or toolbar. */
+  bare: string[];
+  /** Buttons whose words are Refresh or Reload. */
+  refresh: string[];
+}
+
+/** Goes to `hash` in the open shell and reads what the rules check, once the page has painted. */
+async function visit(page: Page, hash: string): Promise<Seen> {
+  await page.evaluate((next) => { location.hash = next; }, hash);
+  await page.waitForTimeout(700);
+  return page.evaluate(() => {
+    const windows = [...document.querySelectorAll<HTMLElement>(".sh-root .sh-column > .ui-window")].filter((w) => w.getClientRects().length && !w.hidden);
+    const seen: Seen = { windows: [], bare: [], refresh: [] };
+    for (const win of windows) {
+      const box = win.getBoundingClientRect();
+      const headings = [...win.querySelectorAll<HTMLElement>("h1")].filter((h) => h.getClientRects().length && !h.closest(".doc, .doc-body")).map((h) => {
+        const r = h.getBoundingClientRect();
+        const style = getComputedStyle(h);
+        return { top: Math.round(r.top - box.top), left: Math.round(r.left - box.left), size: style.fontSize, height: r.height, shell: h.matches(".sh-body > .sh-h1"), clipped: style.clipPath.startsWith("inset(50%") };
+      });
+      seen.windows.push({ interactive: win.hasAttribute("data-interactive"), document: Boolean(win.querySelector(".sh-body > .sh-h1[hidden]")), headings });
+      for (const b of win.querySelectorAll<HTMLElement>(".sh-content > button, .sh-content > :not([class]) > button")) if (b.getClientRects().length) seen.bare.push((b.textContent ?? "").trim());
+    }
+    for (const b of document.querySelectorAll<HTMLElement>(".sh-root button")) {
+      const words = (b.getAttribute("aria-label") ?? b.textContent ?? "").trim();
+      if (b.getClientRects().length && /^(refresh|reload)\b/i.test(words)) seen.refresh.push(words);
+    }
+    return seen;
+  });
+}
+
+for (const [label, width, height, touch] of [["desktop", 1440, 900, false], ["phone", 393, 852, true], ["narrow window", 560, 900, false]] as const) {
+  test(`every sidebar page has the shell's one heading at one place, and no bare or refresh button, on the ${label}`, async ({ browser }) => {
+    const hashes = await sidebarPages(browser);
+    expect(hashes.length, "the sidebar offers pages").toBeGreaterThan(10);
+    const page = await pageFor(browser, touch);
+    await open(page, width, height, hashes[0]!);
+    let reference: { hash: string; top: number; left: number; size: string } | undefined;
+    for (const hash of hashes) {
+      const seen = await visit(page, hash);
+      expect.soft(seen.refresh, `${hash}: no Refresh or Reload button`).toEqual([]);
+      expect.soft(seen.bare, `${hash}: no bare button standing on the page (page actions go in the header pill)`).toEqual([]);
+      for (const win of seen.windows) {
+        if (win.interactive || win.document) continue;
+        const visible = win.headings.filter((h) => !h.clipped && h.height > 10);
+        expect.soft(visible.length, `${hash}: one visible H1`).toBe(1);
+        expect.soft(visible.every((h) => h.shell), `${hash}: the H1 is the shell's, not the view's`).toBe(true);
+        const h = visible[0];
+        if (!h) continue;
+        reference ??= { hash, top: h.top, left: h.left, size: h.size };
+        expect.soft(Math.abs(h.top - reference.top), `${hash}: the H1 stands where ${reference.hash}'s does (top ${h.top} vs ${reference.top})`).toBeLessThanOrEqual(1);
+        expect.soft(Math.abs(h.left - reference.left), `${hash}: the H1 starts where ${reference.hash}'s does (left ${h.left} vs ${reference.left})`).toBeLessThanOrEqual(1);
+        expect.soft(h.size, `${hash}: the H1 has ${reference.hash}'s size`).toBe(reference.size);
+      }
+    }
+    await page.context().close();
+  });
+}
+
+for (const [label, width, height, touch, line] of [["phone", 393, 852, true, 44], ["narrow window", 560, 900, false, 36]] as const) {
+  // Owner, 2026-12-09 (#691, Settings → Colour in a narrow window): "i feel like at this width the progressive blur is too vertically long? can we reduce its length?"
+  test(`the sticky row's blur band is the row plus a short tail, on the ${label}`, async ({ browser }) => {
+    const page = await pageFor(browser, touch);
+    await open(page, width, height, "#/settings/themes");
+    const body = page.locator(".sh-column > .ui-window:visible .sh-content").first();
+    await body.evaluate((node) => { node.scrollTop = 600; });
+    // The row's size does not depend on the scroll: the scroll only makes sure a heading has handed off and the band is drawn.
+    await page.waitForTimeout(500);
+    const m = await page.evaluate(() => {
+      const row = [...document.querySelectorAll<HTMLElement>(".sh-compact-title")].find((n) => n.getClientRects().length)!;
+      const band = row.querySelector<HTMLElement>(".sh-compact-band")!;
+      return { row: row.getBoundingClientRect().height, band: band.getBoundingClientRect().height, viewport: innerHeight };
+    });
+    // No safe area here and no Safari edge (that 18 px gap is for an iPhone Safari tab only): a 6 px gap and the words' line.
+    expect(m.row, "the row is a 6 px gap and the words' line").toBeLessThanOrEqual(6 + line + 0.5);
+    const tail = m.band - m.row;
+    expect(tail, "the band's tail is 1.5 % of the viewport, 6 to 20 px").toBeLessThanOrEqual(Math.min(20, Math.max(6, m.viewport * 0.015)) + 0.5);
+    expect(tail).toBeGreaterThanOrEqual(5.5);
+    await page.context().close();
+  });
+}
