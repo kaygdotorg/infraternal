@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -842,7 +843,7 @@ class Lifecycle(unittest.TestCase):
         script.chmod(0o700)
         return [str(script), '--user', '--scope', '--'], calls
 
-    def run_with_manager(self, refusals, command, recovery=5):
+    def run_with_manager(self, refusals, command, recovery=5, on_start=None):
         """run_sandboxed with the flaky manager and `command` as the sandbox; returns
         (result, scope calls, printed lines)."""
         with tempfile.TemporaryDirectory() as directory:
@@ -853,7 +854,8 @@ class Lifecycle(unittest.TestCase):
                     mock.patch.object(p.time, 'sleep'), \
                     contextlib.redirect_stdout(out):
                 result = p.run_sandboxed(['unused'], {}, '/', Path(directory), Path('/t'), scope,
-                                         capture=True, timeout=30)
+                                         capture=True, timeout=30,
+                                         on_start=on_start and (lambda: on_start(Path(directory))))
             self.assertEqual(list(Path(directory).glob('.scope-started-*')), [])
             return result, int(calls.read_text()), out.getvalue()
 
@@ -866,6 +868,34 @@ class Lifecycle(unittest.TestCase):
         # run, two refused probes, the probe that answers, the retried run
         self.assertEqual(calls, 5)
         self.assertIn('INFRA: the user manager did not start', printed)
+
+    def test_on_start_runs_once_across_a_retry(self):
+        """The self-check binds a host socket in `on_start`; a retry must not bind it again
+        (EADDRINUSE), and the retried sandbox still runs with that socket in place."""
+        bound = []
+
+        def bind(directory):
+            """Bind a pathname socket like `self_check`'s post-start probe does."""
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(directory / 'post.sock'))
+            bound.append(listener)
+
+        try:
+            result, calls, _ = self.run_with_manager(1, ['sh', '-c', 'exit 0'], on_start=bind)
+        finally:
+            for listener in bound:
+                listener.close()
+        self.assertEqual((result.returncode, calls, len(bound)), (0, 3, 1))
+
+    def test_manager_probe_that_hangs_counts_as_not_ready(self):
+        """A probe the manager accepts but never answers is bounded and means not ready."""
+        with tempfile.TemporaryDirectory() as directory:
+            hang = Path(directory) / 'hang'
+            hang.write_text('#!/bin/sh\nexec sleep 30\n')
+            hang.chmod(0o700)
+            started = time.monotonic()
+            self.assertFalse(p.wait_for_user_manager([str(hang)], 1))
+        self.assertLess(time.monotonic() - started, 10)
 
     def test_retried_run_keeps_the_tests_own_failure(self):
         """After the retry a failing test fails as a test, not as INFRA."""

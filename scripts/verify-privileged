@@ -617,7 +617,10 @@ def run_sandboxed(command, environment, cwd, scratch, target, scope, capture=Fal
     for attempt in (1, 2):
         marker = Path(scratch) / f'.scope-started-{uuid.uuid4().hex}'
         argv = [*scope, '/bin/sh', '-c', ': > "$0" && exec "$@"', str(marker), *inner]
-        result = _run_once(argv, capture, timeout, on_start)
+        # `on_start` runs once: the retry reuses the same sandbox command, so the
+        # host-socket snapshot it was built from still predates whatever
+        # `on_start` created, and a second call would redo that (a bind would fail).
+        result = _run_once(argv, capture, timeout, on_start if attempt == 1 else None)
         started = marker.exists()
         marker.unlink(missing_ok=True)
         if started or result.returncode in (0, 124):
@@ -637,9 +640,14 @@ def wait_for_user_manager(scope, seconds, interval=1.0):
     """Wait until `scope` (the `memory_scope()` prefix) starts `true` again; whether it did in time."""
     deadline = time.monotonic() + seconds
     while True:
-        probe = subprocess.run([*scope, 'true'], capture_output=True)
-        if probe.returncode == 0:
-            return True
+        # A manager that accepts the call but never answers must not outlast the bound.
+        try:
+            probe = subprocess.run([*scope, 'true'], capture_output=True,
+                                   timeout=max(1.0, deadline - time.monotonic()))
+            if probe.returncode == 0:
+                return True
+        except subprocess.TimeoutExpired:
+            pass
         if time.monotonic() >= deadline:
             return False
         # sleep: poll the user manager until it answers again or the bound passes.
