@@ -281,8 +281,8 @@ pub(crate) struct Push(Arc<Inner>);
 /// Shared state behind [`Push`].
 struct Inner {
     pool: SqlitePool,
-    /// Our public origin, the VAPID `sub` claim.
-    subject: String,
+    /// Where the VAPID `sub` claim (our contact address) comes from.
+    subject: Subject,
     /// The VAPID key. [`Push::use_key_file`] fills it at startup; a push
     /// service that never got a key file (tests) makes a key in memory.
     vapid: tokio::sync::OnceCell<Arc<crypto::VapidKey>>,
@@ -303,21 +303,51 @@ struct Inner {
     delivery: Arc<dyn Delivery>,
 }
 
+/// Where a push service reads the address it names as its contact (the VAPID `sub` claim).
+pub(crate) enum Subject {
+    /// One address for the life of the service (tests and tools).
+    Fixed(Arc<str>),
+    /// The server's live addresses: after a move starts or ends, the next push names the
+    /// address the server answers on now, without a restart (D478).
+    Current(crate::auth::addresses::SharedAddresses),
+}
+
+impl Subject {
+    /// The contact address to sign into the next push.
+    fn get(&self) -> Arc<str> {
+        match self {
+            Self::Fixed(origin) => origin.clone(),
+            Self::Current(addresses) => addresses
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .primary
+                .clone(),
+        }
+    }
+}
+
+impl From<&str> for Subject {
+    fn from(origin: &str) -> Self {
+        Self::Fixed(origin.into())
+    }
+}
+
 impl Push {
-    /// A push service for the server at `origin`, sending over HTTPS.
-    pub(crate) fn new(pool: SqlitePool, origin: &str) -> Self {
-        Self::with_delivery(pool, origin, Arc::new(deliver::Https))
+    /// A push service for the server at `subject` (one origin, or the server's live addresses),
+    /// sending over HTTPS.
+    pub(crate) fn new(pool: SqlitePool, subject: impl Into<Subject>) -> Self {
+        Self::with_delivery(pool, subject, Arc::new(deliver::Https))
     }
 
     /// The same, with another way to deliver (tests record instead of sending).
     pub(crate) fn with_delivery(
         pool: SqlitePool,
-        origin: &str,
+        subject: impl Into<Subject>,
         delivery: Arc<dyn Delivery>,
     ) -> Self {
         Self(Arc::new(Inner {
             pool,
-            subject: origin.to_owned(),
+            subject: subject.into(),
             vapid: tokio::sync::OnceCell::new(),
             targets: Mutex::default(),
             join_alerts: Mutex::default(),
@@ -749,13 +779,15 @@ impl Push {
             return Outcome::Refused;
         };
         let audience = url.origin().ascii_serialization();
+        // Read once per message, so every retry of one message names the same address.
+        let subject = self.0.subject.get();
         let mut attempt = 0;
         loop {
             attempt += 1;
             // A fresh salt and key for every try: never reuse a nonce.
             let built = crypto::encrypt(&key, payload).and_then(|body| {
                 let authorization =
-                    vapid.authorization(&audience, &self.0.subject, event.now, VAPID_LIFETIME)?;
+                    vapid.authorization(&audience, &subject, event.now, VAPID_LIFETIME)?;
                 Ok((body, authorization))
             });
             let Ok((body, authorization)) = built else {

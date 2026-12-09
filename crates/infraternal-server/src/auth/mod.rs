@@ -575,14 +575,19 @@ impl Auth {
         // Read before this process writes any Activity: the newest stored row anchors the
         // key prune's idea of the time (see `keys::KeyPrune`).
         let key_prune = Arc::new(keys::KeyPrune::at_start(&pool).await?);
-        let addresses = server_move::startup_addresses(&pool, configured).await?;
-        // The push contact (the VAPID subject) is the address this process answers on, which a
-        // committed move may have changed from the configured one (D478).
-        let push = crate::push::Push::new(pool.clone(), &addresses.primary);
+        let addresses: addresses::SharedAddresses = Arc::new(std::sync::RwLock::new(Arc::new(
+            server_move::startup_addresses(&pool, configured).await?,
+        )));
+        // The push contact (the VAPID subject) follows the address this process answers on, which
+        // a move changes while the server runs (D478).
+        let push = crate::push::Push::new(
+            pool.clone(),
+            crate::push::Subject::Current(addresses.clone()),
+        );
         Ok(Self {
             pool,
             db,
-            addresses: Arc::new(std::sync::RwLock::new(Arc::new(addresses))),
+            addresses,
             address_change: Arc::default(),
             move_handoffs: Arc::default(),
             sign_out_observer: Arc::default(),
