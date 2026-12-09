@@ -486,15 +486,28 @@ fn queued_terminal_frames_are_packed_in_order_within_one_segment() {
         bytes: b"b",
     });
 
-    let packed = pack_frames(&[(1, ack.clone()), (1, echo.clone())]);
-    assert_eq!(
-        packed.len(),
-        1,
+    let (tx, mut rx) = mpsc::channel(TERMINAL_QUEUE);
+    tx.try_send((1, echo.clone())).unwrap();
+    let (message, overflow) = pack_queued(1, &ack, &mut rx);
+    assert!(
+        overflow.is_none() && rx.try_recv().is_err() && message.len() == ack.len() + echo.len() + 2,
         "a key's Ack and echo travel as one message"
     );
 
     let frames = [(1, ack), (1, echo), (3, big), (1, tail)];
-    let packed = pack_frames(&frames);
+    for frame in &frames[1..] {
+        tx.try_send(frame.clone()).unwrap();
+    }
+    let mut packed = Vec::new();
+    let (first_stream, first) = &frames[0];
+    let (message_a, overflow_a) = pack_queued(*first_stream, first, &mut rx);
+    packed.push(message_a);
+    packed.extend(overflow_a);
+    // The oversized frame came back as the overflow; the tail is still queued for the next turn.
+    let (tail_stream, tail_frame) = rx.try_recv().unwrap();
+    let (message_b, overflow_b) = pack_queued(tail_stream, &tail_frame, &mut rx);
+    assert!(overflow_b.is_none());
+    packed.push(message_b);
     assert_eq!(
         packed.len(),
         3,
@@ -518,4 +531,42 @@ fn queued_terminal_frames_are_packed_in_order_within_one_segment() {
         rest = &rest[decoded.wire_len..];
     }
     assert_eq!(seen, frames.to_vec());
+}
+
+/// A terminal that refills its queue as fast as the link task drains it (a flood of output) must
+/// not keep the task packing: each turn takes at most one segment and one overflow frame, so the
+/// task gets back to the browser's input, interrupts, pings and rekeys (#580, review finding 3).
+#[test]
+fn a_flooding_terminal_gives_the_link_task_back_after_one_segment() {
+    use infraternal_browser_peer::MAX_SEGMENT_PAYLOAD;
+    let mut frame = Vec::new();
+    encode_frame_into(
+        &Frame::Output {
+            out_seq: 1,
+            bytes: &[b'x'; 100],
+        },
+        &mut frame,
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel::<(u32, Vec<u8>)>(TERMINAL_QUEUE);
+    let refill = frame.clone();
+    // The producer blocks only while the queue is full, so it refills every slot a turn frees.
+    let producer =
+        std::thread::spawn(move || while tx.blocking_send((1, refill.clone())).is_ok() {});
+    while rx.len() < TERMINAL_QUEUE {
+        std::thread::yield_now();
+    }
+    for _ in 0..200 {
+        let (message, overflow) = pack_queued(1, &frame, &mut rx);
+        assert!(
+            message.len() <= MAX_SEGMENT_PAYLOAD,
+            "one turn packs at most one segment"
+        );
+        assert!(
+            overflow.is_none_or(|overflow| overflow.len() == frame.len() + 1),
+            "and at most one more frame"
+        );
+    }
+    drop(rx);
+    producer.join().unwrap();
 }

@@ -898,13 +898,10 @@ impl Tunnel {
     /// larger on its own still goes alone, as before. Leg A is a byte stream of whole frames, so
     /// the browser reads a packed message exactly as it reads the same frames one at a time.
     async fn send_terminal_frames(&mut self, stream: u32, first: &[u8]) -> io::Result<()> {
-        let mut queued = vec![(stream, first.to_vec())];
-        // The queue is bounded (TERMINAL_QUEUE), so this takes at most that many frames.
-        while let Ok(frame) = self.terminal_out_rx.try_recv() {
-            queued.push(frame);
-        }
-        for message in pack_frames(&queued) {
-            self.send_message(&message).await?;
+        let (message, overflow) = pack_queued(stream, first, &mut self.terminal_out_rx);
+        self.send_message(&message).await?;
+        if let Some(overflow) = overflow {
+            self.send_message(&overflow).await?;
         }
         Ok(())
     }
@@ -922,25 +919,46 @@ impl Tunnel {
     }
 }
 
-/// Pack mux-wrapped frames, in order, into as few leg-A messages as fit in one tunnel segment
-/// ([`MAX_SEGMENT_PAYLOAD`]) each. A frame too large for a segment on its own gets a message of
-/// its own. Order is kept, so the browser's stream decoder reads the same frames in the same
-/// order as when each travelled alone.
-fn pack_frames(frames: &[(u32, Vec<u8>)]) -> Vec<Vec<u8>> {
-    let mut messages = Vec::new();
-    let mut message = Vec::new();
-    for (stream, raw) in frames {
-        let start = message.len();
-        wrap_into(*stream, raw, &mut message);
-        if start > 0 && message.len() > MAX_SEGMENT_PAYLOAD {
-            let next = message.split_off(start);
-            messages.push(std::mem::replace(&mut message, next));
+/// Pack `first` and the terminal frames already queued behind it, in order, into one leg-A
+/// message of at most one tunnel segment ([`MAX_SEGMENT_PAYLOAD`]).
+///
+/// Draining stops at the first queued frame that does not fit: that frame comes back as its own
+/// message (the overflow) and everything behind it stays queued for the link task's next turn.
+/// So one turn sends at most one segment and one frame, however fast a terminal refills the
+/// queue, and the task's `select!` gets back to the browser's datagrams (input, an interrupt, a
+/// ping or a rekey) in between. A `first` frame that fills a segment on its own takes nothing
+/// from the queue. Order is kept, so the browser's stream decoder reads the same frames in the
+/// same order as when each travelled alone.
+fn pack_queued(
+    stream: u32,
+    first: &[u8],
+    queue: &mut mpsc::Receiver<(u32, Vec<u8>)>,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    let mut message = Vec::with_capacity(MAX_SEGMENT_PAYLOAD.max(first.len() + 5));
+    wrap_into(stream, first, &mut message);
+    while message.len() < MAX_SEGMENT_PAYLOAD {
+        let Ok((stream, raw)) = queue.try_recv() else {
+            break;
+        };
+        if message.len() + wrapped_len(stream, &raw) > MAX_SEGMENT_PAYLOAD {
+            let mut overflow = Vec::with_capacity(wrapped_len(stream, &raw));
+            wrap_into(stream, &raw, &mut overflow);
+            return (message, Some(overflow));
         }
+        wrap_into(stream, &raw, &mut message);
     }
-    if !message.is_empty() {
-        messages.push(message);
+    (message, None)
+}
+
+/// The length of `raw` in the mux envelope of `stream`: its varint stream id, then the frame.
+fn wrapped_len(stream: u32, raw: &[u8]) -> usize {
+    let mut id_len = 1;
+    let mut value = stream >> 7;
+    while value != 0 {
+        id_len += 1;
+        value >>= 7;
     }
-    messages
+    id_len + raw.len()
 }
 
 /// Append one encoded frame to `out` in the mux envelope of `stream` (its varint stream id, then
