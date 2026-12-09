@@ -6,7 +6,8 @@
  *    `https://b.example.test` (the same credential, the same PRF output).
  * 2. A sibling host cannot claim another sibling (`b` may not use RP ID `a.example.test`).
  * 3. A public suffix is refused before any prompt (`x.github.io` may not use `github.io`):
- *    the browser's own suffix list is the authority (#580 Q-RP1 option a).
+ *    the browser's own suffix list is the authority (#580 Q-RP1 option a). Not with
+ *    `PROOF_CA_DIR` (see below).
  * 4. The alternative, WebAuthn Related Origin Requests: a passkey for `a.example.test` used on
  *    `https://c.other.test`, listed in `https://a.example.test/.well-known/webauthn`, plus
  *    what `PublicKeyCredential.getClientCapabilities()` reports.
@@ -20,6 +21,7 @@
  * comparison only means something in Chromium.
  *
  * Use:
+ *   node scripts/browser-auth/passkey-domain-proof.mjs check-ca
  *   node scripts/browser-auth/passkey-domain-proof.mjs chromium <chromium binary>
  *   node scripts/browser-auth/passkey-domain-proof.mjs firefox <geckodriver URL>
  *   node scripts/browser-auth/passkey-domain-proof.mjs safari <safaridriver URL> --hosts
@@ -28,63 +30,212 @@
  * 127.0.0.1:443 directly (for Safari, which takes no proxy per session): the caller maps
  * the names in /etc/hosts and trusts the printed CA. Prints one JSON result line.
  *
- * `PROOF_CA_DIR=<folder>` keeps the CA in that folder (made on first use, mode 0700) instead
- * of a fresh one per run, so a host can trust it once, for example in the System keychain of
- * a Mac test VM for Safari. That CA may only sign the proof names (a critical name
- * constraint), so trusting it cannot vouch for any real site; each run still gets a new leaf.
+ * `PROOF_CA_DIR=<folder>` keeps the chain in that folder instead of a fresh one per run, so a
+ * host can trust its root once (for Safari on a Mac test VM). The chain is a root whose key is
+ * deleted right after it signs one intermediate; the intermediate may only issue TLS server
+ * certificates for the three `.test` names (see `makeChain`). The public-suffix step needs
+ * the real name `x.github.io`, so that chain never covers it and the step is skipped: it runs
+ * in Chromium and Firefox, whose trust in the throwaway chain lasts one run. Each run still
+ * signs a fresh two-day leaf. `check-ca` proves the chain refuses IP, email, client-only and
+ * real-domain leaves (with `openssl verify`, and on macOS with `security verify-cert`).
  */
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+/** Where the CA chain lives across runs (`PROOF_CA_DIR`), or `undefined` for a throwaway one. */
+const fixedCaFolder = process.env.PROOF_CA_DIR;
+/** The reserved `.test` names every chain covers and the proxy forwards. */
+const testNames = ["a.example.test", "b.example.test", "c.other.test"];
+/**
+ * A real host under a public suffix, for the "public suffix refused" step only. It is a real
+ * public name, so a chain that a host trusts for good never covers it: with `PROOF_CA_DIR`
+ * the step is skipped, which keeps it a Chromium and Firefox step (their trust lasts one run).
+ */
+const publicSuffixName = "x.github.io";
+/** Every name this run serves: the test names, plus the public-suffix host with a throwaway chain. */
+const names = fixedCaFolder ? testNames : [...testNames, publicSuffixName];
+
+/**
+ * Run the system openssl in `cwd` (OpenSSL on Linux, LibreSSL on macOS; both accept these
+ * flags). Every signature names SHA-256: LibreSSL's `x509 -req` otherwise signs with SHA-1,
+ * which macOS refuses for TLS.
+ */
+function openssl(cwd, ...args) {
+  return execFileSync("openssl", args, { cwd, stdio: "pipe" });
+}
+
+/**
+ * `req` flags for a new P-256 key in `cwd`. The curve comes from a parameter file so the key
+ * names its curve by OID: LibreSSL's `-pkeyopt ec_paramgen_curve` writes explicit curve
+ * parameters, which macOS rejects as a broken key.
+ */
+function newP256Key(cwd) {
+  const params = join(cwd, "p256.pem");
+  if (!existsSync(params)) openssl(cwd, "ecparam", "-name", "prime256v1", "-out", params);
+  return ["-newkey", `ec:${params}`, "-nodes"];
+}
+
+/**
+ * Make the two-tier chain in `caFolder` for `permitted` DNS names.
+ *
+ * The root (`root.pem`) is the only thing a host trusts. It signs one intermediate (`ca.pem`,
+ * key `ca.key`) and its own key is deleted at once, so no second intermediate can ever exist.
+ * The intermediate carries every limit, because validators must enforce constraints on a
+ * non-anchor certificate while RFC 5280 6.1 lets them skip those of a trust anchor:
+ * `pathlen:0` (no further CAs), `keyCertSign` only, server authentication only, DNS names
+ * only under `permitted`, every IPv4 and IPv6 address excluded, and email addresses only at
+ * the reserved `invalid` domain (a permitted DNS subtree alone leaves the other name forms
+ * open).
+ */
+function makeChain(caFolder, permitted, days) {
+  mkdirSync(caFolder, { recursive: true, mode: 0o700 });
+  chmodSync(caFolder, 0o700);
+  const curve = newP256Key(caFolder);
+  openssl(caFolder, "req", "-x509", "-sha256", ...curve, "-keyout", "root.key", "-out", "root.pem", "-days", days,
+    "-subj", "/CN=passkey-domain-proof root",
+    "-addext", "basicConstraints=critical,CA:TRUE,pathlen:1", "-addext", "keyUsage=critical,keyCertSign",
+    // LibreSSL (macOS) adds no key identifier by itself; the intermediate's authority key id needs it.
+    "-addext", "subjectKeyIdentifier=hash");
+  writeFileSync(join(caFolder, "ca.ext"), [
+    "basicConstraints=critical,CA:TRUE,pathlen:0",
+    "keyUsage=critical,keyCertSign",
+    "extendedKeyUsage=serverAuth",
+    `nameConstraints=critical,${permitted.map((name) => `permitted;DNS:${name}`).join(",")},` +
+      // No wildcard excludes every mailbox (`excluded;email:.` matches only domains ending in
+      // a dot), so email is permitted only at the reserved `invalid` domain (RFC 6761).
+      "excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0,permitted;email:invalid,permitted;email:.invalid",
+    "subjectKeyIdentifier=hash",
+    "authorityKeyIdentifier=keyid:always",
+  ].join("\n") + "\n");
+  openssl(caFolder, "req", ...curve, "-keyout", "ca.key", "-out", "ca.csr", "-subj", "/CN=passkey-domain-proof issuer");
+  chmodSync(join(caFolder, "ca.key"), 0o600);
+  try {
+    openssl(caFolder, "x509", "-req", "-sha256", "-in", "ca.csr", "-CA", "root.pem", "-CAkey", "root.key",
+      "-set_serial", `0x${randomBytes(16).toString("hex")}`, "-days", days, "-extfile", "ca.ext", "-out", "ca.pem");
+  } finally {
+    rmSync(join(caFolder, "root.key"), { force: true });
+    rmSync(join(caFolder, "ca.csr"), { force: true });
+    rmSync(join(caFolder, "ca.ext"), { force: true });
+  }
+}
+
+/** The chain in `caFolder`: all three files, or none (then it is made). Anything else is refused. */
+function chainIn(caFolder, permitted, days) {
+  const files = ["root.pem", "ca.pem", "ca.key"].map((file) => join(caFolder, file));
+  const present = files.filter((file) => existsSync(file));
+  if (present.length === 0) makeChain(caFolder, permitted, days);
+  else if (present.length !== files.length) {
+    throw new Error(`${caFolder} holds only ${present.join(", ")}; it needs root.pem, ca.pem and ca.key, or nothing`);
+  }
+  chmodSync(caFolder, 0o700);
+  chmodSync(files[2], 0o600);
+  const [root, ca, key] = files;
+  return { root, ca, key };
+}
+
+/**
+ * Sign a two-day certificate in `folder` named `name` with `san` and `eku`, issued by
+ * `chain.ca` with `chain.key`. `extra` adds extension lines (`check-ca` uses it to try a
+ * subordinate CA).
+ */
+function signLeaf(folder, name, chain, san, eku = "serverAuth", extra = []) {
+  writeFileSync(join(folder, `${name}.ext`), [`subjectAltName=${san}`, `extendedKeyUsage=${eku}`, ...extra].join("\n") + "\n");
+  openssl(folder, "req", ...newP256Key(folder),
+    "-keyout", `${name}.key`, "-out", `${name}.csr`, "-subj", "/CN=a.example.test");
+  openssl(folder, "x509", "-req", "-sha256", "-in", `${name}.csr`, "-CA", chain.ca, "-CAkey", chain.key,
+    "-set_serial", `0x${randomBytes(16).toString("hex")}`, "-out", `${name}.pem`, "-days", "2", "-extfile", `${name}.ext`);
+  return join(folder, `${name}.pem`);
+}
+
+/**
+ * `check-ca`: prove the chain refuses what it must. Signs, from a fresh chain made exactly as
+ * the fixed one is, a good leaf and leaves it must not vouch for (IPv4 and IPv6 addresses, an
+ * email address on a TLS leaf and on a mail and code-signing one, a client-only leaf, a real
+ * domain, and a leaf under a subordinate CA the intermediate tried to make), then asks
+ * `openssl verify` and, on macOS, `security verify-cert` with the root as an anchor for that
+ * one call only (no keychain is changed). Prints one JSON line; exits 1 if any answer is wrong.
+ */
+function checkChain() {
+  const scratch = mkdtempSync(join(tmpdir(), "pkd-check-"));
+  const results = [];
+  try {
+    const chain = chainIn(join(scratch, "ca"), testNames, "2");
+    const cases = [
+      { leaf: "good", san: "DNS:a.example.test", host: "a.example.test", want: true },
+      { leaf: "ip", san: "DNS:a.example.test,IP:1.1.1.1", host: "1.1.1.1", ip: true, want: false },
+      { leaf: "ipv6", san: "DNS:a.example.test,IP:2606:4700::1111", host: "2606:4700::1111", ip: true, want: false },
+      { leaf: "email-tls", san: "DNS:a.example.test,email:someone@example.com", host: "a.example.test", want: false },
+      { leaf: "email", san: "DNS:a.example.test,email:someone@example.com", eku: "codeSigning,emailProtection", want: false },
+      { leaf: "client-only", san: "DNS:a.example.test", eku: "clientAuth", host: "a.example.test", want: false },
+      { leaf: "real-domain", san: "DNS:github.com", host: "github.com", want: false },
+      { leaf: "under-sub-ca", san: "DNS:a.example.test", host: "a.example.test", sub: true, want: false },
+    ];
+    // What a stolen intermediate key could try: a CA of its own (refused by `pathlen:0`).
+    const sub = signLeaf(scratch, "sub", chain, "DNS:a.example.test", "serverAuth",
+      ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign,digitalSignature"]);
+    const subChain = { ca: sub, key: join(scratch, "sub.key") };
+    for (const item of cases) {
+      const leaf = signLeaf(scratch, item.leaf, item.sub ? subChain : chain, item.san, item.eku);
+      const untrusted = item.sub ? join(scratch, "untrusted.pem") : chain.ca;
+      if (item.sub) writeFileSync(untrusted, Buffer.concat([readFileSync(sub), readFileSync(chain.ca)]));
+      const target = item.ip ? ["-verify_ip", item.host] : item.host ? ["-verify_hostname", item.host] : [];
+      const answer = (command, args) => {
+        try {
+          return { ok: true, out: execFileSync(command, args, { stdio: "pipe" }).toString().trim() };
+        } catch (error) {
+          return { ok: false, out: `${error.stdout ?? ""}${error.stderr ?? ""}`.trim() };
+        }
+      };
+      const row = { ...item };
+      if (process.platform === "darwin") {
+        // LibreSSL's `verify` has no host or IP check, so on macOS the system's own answer counts.
+        row.secTrust = answer("security", ["verify-cert", "-c", leaf, ...(item.sub ? ["-c", sub] : []), "-c", chain.ca,
+          "-r", chain.root, "-p", "ssl",
+          ...(item.host ? ["-s", item.host] : []), "-L", "-n", "-v"]);
+      } else {
+        row.openssl = answer("openssl",
+          ["verify", "-x509_strict", "-purpose", "sslserver", ...target, "-CAfile", chain.root, "-untrusted", untrusted, leaf]);
+      }
+      row.right = (row.openssl ?? row.secTrust).ok === item.want;
+      results.push(row);
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+  console.log(JSON.stringify({ check: "ca", platform: process.platform, results }));
+  process.exit(results.every((row) => row.right) ? 0 : 1);
+}
+
+if (process.argv[2] === "check-ca") checkChain();
+
 /** Which browser to drive, its binary or WebDriver URL, and the optional `--hosts` flag. */
 const [browserName, target, ...flags] = process.argv.slice(2);
 if (!["chromium", "firefox", "safari"].includes(browserName) || !target) {
-  throw new Error("usage: passkey-domain-proof.mjs chromium|firefox|safari <binary or driver URL> [--hosts]");
+  throw new Error("usage: passkey-domain-proof.mjs check-ca | chromium|firefox|safari <binary or driver URL> [--hosts]");
 }
 /** Serve on 127.0.0.1:443 directly instead of behind the CONNECT proxy (Safari). */
 const directHosts = flags.includes("--hosts");
-/** Every name the certificate covers and the proxy forwards; nothing else is reachable. */
-const names = ["a.example.test", "b.example.test", "c.other.test", "x.github.io"];
-
-/** Where the CA lives across runs (`PROOF_CA_DIR`), or `undefined` for a throwaway one. */
-const fixedCaFolder = process.env.PROOF_CA_DIR;
 
 /**
- * The CA (throwaway, or the fixed one in `PROOF_CA_DIR`) and a fresh leaf for every proof
- * name, made with the system openssl.
+ * The chain (throwaway, or the fixed one in `PROOF_CA_DIR`) and a fresh leaf for every name
+ * this run serves. The server sends the leaf with the intermediate; browsers trust the root.
  */
 function makeCertificates(folder) {
-  const run = (...args) => execFileSync("openssl", args, { cwd: folder, stdio: "pipe" });
-  const caFolder = fixedCaFolder ?? folder;
-  const caPath = join(caFolder, "ca.pem");
-  const caKey = join(caFolder, "ca.key");
-  if (!existsSync(caPath)) {
-    mkdirSync(caFolder, { recursive: true, mode: 0o700 });
-    // The name constraint keeps a CA that a host trusts for good from vouching for anything else.
-    const permitted = names.map((name) => `permitted;DNS:${name}`).join(",");
-    run("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-      "-keyout", caKey, "-out", caPath, "-days", fixedCaFolder ? "825" : "2",
-      "-subj", "/CN=passkey-domain-proof CA", "-addext", `nameConstraints=critical,${permitted}`);
-  }
-  writeFileSync(join(folder, "leaf.ext"),
-    `subjectAltName=${names.map((name) => `DNS:${name}`).join(",")}\nextendedKeyUsage=serverAuth\n`);
-  run("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-    "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", "/CN=a.example.test");
-  run("x509", "-req", "-in", "leaf.csr", "-CA", caPath, "-CAkey", caKey,
-    "-set_serial", `0x${randomBytes(16).toString("hex")}`, "-out", "leaf.pem", "-days", "2", "-extfile", "leaf.ext");
+  const chain = chainIn(fixedCaFolder ?? join(folder, "ca"), names, fixedCaFolder ? "825" : "2");
+  const leaf = signLeaf(folder, "leaf", chain, names.map((name) => `DNS:${name}`).join(","));
   // Chromium's --ignore-certificate-errors-spki-list wants base64(SHA-256(SPKI DER)).
   const spki = execFileSync("sh", ["-c",
     "openssl x509 -in leaf.pem -pubkey -noout | openssl pkey -pubin -outform der"], { cwd: folder });
   return {
     key: readFileSync(join(folder, "leaf.key")),
-    cert: readFileSync(join(folder, "leaf.pem")),
-    caPath,
+    cert: Buffer.concat([readFileSync(leaf), readFileSync(chain.ca)]),
+    caPath: chain.root,
     spki: createHash("sha256").update(spki).digest("base64"),
   };
 }
@@ -254,7 +405,11 @@ try {
         "network.proxy.no_proxies_on": "", "network.proxy.allow_hijacking_localhost": true,
         "security.webauth.webauthn_enable_softtoken": true, "security.webauth.webauthn_enable_usbtoken": false,
       } } });
-  } else browser = await openWebDriver(target, { browserName: "safari", acceptInsecureCerts: true });
+  } else {
+    // With the fixed chain the proof must exercise the system's trust in its root, so no
+    // certificate errors are waved through.
+    browser = await openWebDriver(target, { browserName: "safari", acceptInsecureCerts: !fixedCaFolder });
+  }
   result.version = browser.version;
   if (browser.authenticator) result.authenticator = browser.authenticator;
   const steps = result.steps;
@@ -267,8 +422,12 @@ try {
   steps.getSharedOnB = await browser.call("proofGet", "example.test");
   steps.siblingRpIdOnB = await browser.call("proofCreate", "a.example.test");
   await browser.shot(join(process.env.PROOF_EVIDENCE ?? folder, `${browserName}-b.png`));
-  await browser.open("https://x.github.io/");
-  steps.publicSuffixRpId = await browser.call("proofCreate", "github.io");
+  if (names.includes(publicSuffixName)) {
+    await browser.open(`https://${publicSuffixName}/`);
+    steps.publicSuffixRpId = await browser.call("proofCreate", "github.io");
+  } else {
+    steps.publicSuffixRpId = { skipped: `${publicSuffixName} is a real name, outside the fixed chain (PROOF_CA_DIR)` };
+  }
   await browser.open("https://c.other.test/");
   steps.relatedOriginGetOnC = await browser.call("proofGet", "a.example.test");
   await browser.shot(join(process.env.PROOF_EVIDENCE ?? folder, `${browserName}-c.png`));
@@ -280,7 +439,7 @@ try {
       && b.rpIdHash === shared && b.origin === "https://b.example.test"),
     samePrfOnAAndB: Boolean(a.prf && a.prf === b.prf),
     siblingRefused: steps.siblingRpIdOnB.ok === false,
-    publicSuffixRefused: steps.publicSuffixRpId.ok === false,
+    publicSuffixRefused: steps.publicSuffixRpId.skipped ? null : steps.publicSuffixRpId.ok === false,
     relatedOriginsWork: steps.relatedOriginGetOnC.ok === true,
   };
 } catch (error) {
