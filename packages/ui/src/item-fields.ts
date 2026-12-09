@@ -571,7 +571,11 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       // Another item (or none, when the vaults lock): nothing revealed, no half-made edit, and no view or field menu of the
       // last item left on the screen. The menu floats over the stage, outside this list, and its actions hold the old field.
       item = meta.item;
-      if (meta.key !== itemKey) { itemKey = meta.key; revealed.clear(); editing = false; delete root.dataset.editing; view?.close(true); menu?.close(); closeAdder(); }
+      if (meta.key !== itemKey) {
+        // The edit ends here too, and forgets its copy of the old fields and its inputs: nothing of the last item is kept.
+        itemKey = meta.key; revealed.clear(); editing = false; beforeEdit = []; editors = new Map(); delete root.dataset.editing;
+        view?.close(true); menu?.close(); closeAdder();
+      }
       else if (editing) return;
       fields = next.map((field) => ({ ...field }));
       drawRead();
@@ -592,6 +596,8 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       menu?.dispose();
       menu = undefined;
       closeAdder();
+      beforeEdit = [];
+      editors = new Map();
       root.remove();
     },
   };

@@ -249,6 +249,25 @@ test("a view already fading out goes at once when the vaults lock (#830)", async
   expect(left).toBe(0);
 });
 
+test("a lock during an edit draws nothing of the item again, not even its one-time code (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(page.getByLabel("Value of Username")).toBeVisible();
+  // Every one-time code drawn imports its key: an import after the lock means the locked item was drawn again.
+  const imports = await page.evaluate(() => {
+    const subtle = crypto.subtle;
+    const importKey = subtle.importKey.bind(subtle);
+    let count = 0;
+    subtle.importKey = ((...args: Parameters<SubtleCrypto["importKey"]>) => { count += 1; return importKey(...args); }) as SubtleCrypto["importKey"];
+    window.__tracerSecretsPreviewDouble!.setStatus("error");
+    return count;
+  });
+  expect(imports).toBe(0);
+  await expect(page.locator(".ui-fields .ui-field")).toHaveCount(0);
+  await expect(page.locator(".sh-edit-bar")).toBeHidden();
+});
+
 test("an open field menu closes when the vaults stop being ready, so it cannot copy or show a locked secret (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/secrets/vault/personal/mail");

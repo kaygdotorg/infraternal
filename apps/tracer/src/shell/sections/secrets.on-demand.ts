@@ -237,7 +237,7 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
       // The key is the item's reference, so another item (even one of the same name) starts masked and closes any open view.
       fields.set(found.item.fields, { key: target.ref, item: found.item.name, heading: found.item.kind === "login" ? "Sign-in" : "Note" });
     } else {
-      if (fields.editing) fields.stopEdit(false);
+      // set() with another key ends an edit without drawing the old fields again (a Cancel would redraw them first).
       fields.set([], { key: "", item: "", heading: "" });
     }
     fields.root.hidden = !found;
