@@ -847,16 +847,6 @@ private extension TunnelStart.Status {
     }
 }
 
-/// The sections of the iPhone app's one tab bar. They follow the web app's
-/// section order (Console, Mesh, …, Settings), so a person who knows one finds
-/// the same place in the other (D487). The web's other sections are not in the
-/// app yet.
-private enum AppTab: Hashable {
-    case console
-    case mesh
-    case settings
-}
-
 /// Keeps the tunnel observers alive when the user changes tabs.
 private struct ContentView: View {
     /// Shared join and tunnel state for both tabs.
@@ -868,7 +858,7 @@ private struct ContentView: View {
     /// Retains the user's text size in the screenshot.
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// The selected destination and the screen the screenshot service can export.
-    @State private var tab: AppTab = .console
+    @State private var tab: AppSection = .console
     /// The user's filter stays in place across live reports.
     @State private var peerQuery = ""
     /// A detail uses the same peer address as the engine's live report.
@@ -892,16 +882,17 @@ private struct ContentView: View {
         _keys = StateObject(wrappedValue: TerminalKeys(send: { [weak console] bytes in console?.input(bytes) }))
     }
 
-    /// Shows the app's only tab bar and runs the observers once for the whole app.
-    /// There is exactly one bar: nesting another TabView inside a tab stacks a
-    /// second bar above this one.
+    /// Shows the one page shell (D487) and runs the observers once for the whole app.
+    /// The sections follow the web's order (Console, Mesh, …, Settings), so a person
+    /// who knows one finds the same place in the other; the web's other sections are
+    /// not in the app yet.
     var body: some View {
-        TabView(selection: $tab) {
+        AppShell(section: $tab, canGoBack: canGoBack, pill: pill) {
+            switch tab {
             // Console uses a person session that ends when this enrolled device is removed (D427).
-            Tab("Console", systemImage: "terminal", value: .console) {
+            case .console:
                 PhoneConsole(model: console, places: places, path: $consolePath, keys: keys)
-            }
-            Tab("Mesh", systemImage: "network", value: .mesh) {
+            case .mesh:
                 NavigationStack(path: $meshPath) {
                     Form { meshSections(exporting: false) }
                         .canvasTitle("Mesh")
@@ -924,8 +915,7 @@ private struct ContentView: View {
                             }
                         }
                 }
-            }
-            Tab("Settings", systemImage: "gearshape", value: .settings) {
+            case .settings:
                 DeviceSettings(model: model)
             }
         }
@@ -948,6 +938,40 @@ private struct ContentView: View {
         .task(id: scenePhase) {
             if scenePhase == .active { await model.watchMesh() }
         }
+    }
+
+    /// Whether the page in front has somewhere to go back to.
+    private var canGoBack: Bool {
+        switch tab {
+        case .console: !consolePath.isEmpty
+        case .mesh: !meshPath.isEmpty
+        case .settings: false
+        }
+    }
+
+    /// The bar's middle: the terminal in front with its window buttons, else the
+    /// Console's server, else the section's name. Its menu lists the open terminals.
+    private var pill: ShellPill {
+        guard tab == .console else { return ShellPill(title: tab.title, symbol: tab.symbol) }
+        let server = consoleServerName(console.origin)
+        let ids = console.sessions
+        let windows = ids.map { (id: $0, title: consoleSessionName($0)) }
+        let show: (String) -> Void = { id in
+            consolePath = [.terminal(id)]
+        }
+        guard !consolePath.isEmpty, let current = console.selected else {
+            return ShellPill(title: server, symbol: "server.rack", windows: windows, current: console.selected, show: show)
+        }
+        // Previous and next walk the server's list, wrapping; nothing when it has one terminal.
+        let index = ids.firstIndex(of: current)
+        let step: (Int) -> (() -> Void)? = { offset in
+            guard ids.count > 1 else { return nil }
+            let target = ids[((index ?? 0) + offset + ids.count) % ids.count]
+            return { consolePath = [.terminal(target)] }
+        }
+        return ShellPill(title: consoleSessionName(current), symbol: "apple.terminal", windows: windows,
+                         current: current, show: show, windowControls: true,
+                         keyboard: keys.showKeyboard, previous: step(-1), next: step(1))
     }
 
     /// Use the same row content for the live form and the expanded screenshot.
