@@ -1013,3 +1013,88 @@ async fn a_send_after_a_restart_signs_with_the_key_file() {
     );
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// The `sub` claim of a recorded request's VAPID token: `vapid t=<header>.<claims>.<sig>, k=…`.
+fn vapid_subject(request: &Request) -> String {
+    use base64::Engine as _;
+    let token = request
+        .authorization
+        .strip_prefix("vapid t=")
+        .and_then(|rest| rest.split(',').next())
+        .unwrap();
+    let claims = token.split('.').nth(1).unwrap();
+    let claims: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(claims)
+            .unwrap(),
+    )
+    .unwrap();
+    claims["sub"].as_str().unwrap().to_owned()
+}
+
+/// The VAPID subjects of the recorded requests from index `from` on.
+fn subjects(recorder: &Recorder, from: usize) -> Vec<String> {
+    recorder.requests.lock().unwrap()[from..]
+        .iter()
+        .map(vapid_subject)
+        .collect()
+}
+
+/// The contact address in every push follows a move while the server runs (D478): the start
+/// makes it the new address, moving back makes it the old one again, with no restart.
+#[tokio::test]
+async fn the_push_contact_follows_a_move_without_a_restart() {
+    const NEW: &str = "https://new.example.test";
+    let _guard = SERIAL.lock().await;
+    let recorder = Recorder::answering(&[]);
+    let mut f = fixture().await;
+    f.auth.push = Push::with_delivery(
+        f.auth.pool.clone(),
+        crate::push::Subject::Current(f.auth.addresses.clone()),
+        recorder.clone(),
+    );
+    let send = |f: &Fixture, now: i64| {
+        f.auth
+            .push
+            .approval_waiting(&f.user, "action-approval=x".into(), now + 600, now);
+    };
+    subscribe(&f, &f.session, "before").await;
+    send(&f, NOW);
+    recorder.wait_for(1).await;
+    assert_eq!(subjects(&recorder, 0), [ORIGIN]);
+
+    // Start the move (owner tap bound to the address).
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"server.move.start","address":NEW}),
+        NOW,
+    )
+    .await;
+    f.auth.move_start(&f.session, NEW, NOW).await.unwrap();
+    // A sign-in of the new address subscribes; its push names the new address.
+    let moved = tapped_session(
+        &f.auth,
+        &f.user,
+        json!({"kind":"server.move.end","keep":"old"}),
+        NOW + 1,
+    )
+    .await;
+    subscribe(&f, &moved, "after-start").await;
+    send(&f, NOW + 1);
+    recorder.wait_for(2).await;
+    assert_eq!(subjects(&recorder, 1), [NEW]);
+
+    // Move back: the old address is the contact again.
+    f.auth
+        .move_end(&moved, server_move::Keep::Old, NOW + 2)
+        .await
+        .unwrap();
+    send(&f, NOW + 2);
+    recorder.wait_for(3).await;
+    let after_end = subjects(&recorder, 2);
+    assert!(
+        !after_end.is_empty() && after_end.iter().all(|sub| sub == ORIGIN),
+        "every push after moving back names the old address: {after_end:?}"
+    );
+}

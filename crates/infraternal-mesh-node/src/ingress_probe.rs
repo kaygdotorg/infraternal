@@ -226,9 +226,9 @@ pub fn parse_token(text: &str) -> Option<Token> {
 /// A fresh random token from the OS generator. `None` when the generator fails.
 #[must_use]
 pub fn new_token() -> Option<Token> {
-    ring::rand::generate::<Token>(&ring::rand::SystemRandom::new())
-        .ok()
-        .map(ring::rand::Random::expose)
+    let mut token = [0u8; 16];
+    getrandom::fill(&mut token).ok()?;
+    Some(token)
 }
 
 /// The frame a mesh check sends: [`TOKEN_KIND`], three zero bytes, then the token.

@@ -358,16 +358,16 @@ impl EnrollmentStore {
         // INSERT SELECT checks authority in the same write statement as replacement;
         // a concurrent revocation cannot race a separate read/check.
         let changed = sqlx::query(
-            "INSERT INTO remote_join_tokens (host_id, mode, digest, issued_at, expires_at, expected_key_digest, key_algorithm) \
+            concat!("INSERT INTO remote_join_tokens (host_id, mode, digest, issued_at, expires_at, expected_key_digest, key_algorithm) \
              SELECT id, mode, ?, ?, ?, ?, 'ed25519' FROM remote_hosts \
              WHERE id = ? AND owner_id = ? AND mode = ? AND revoked_at IS NULL \
              AND NOT EXISTS (SELECT 1 FROM remote_login_cleanup q WHERE q.host_id=remote_hosts.id AND q.confirmed=0) \
              AND (? IS NULL OR EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
-             WHERE s.token_hash=? AND s.user_id=remote_hosts.owner_id AND s.unlocked=1 \
+             WHERE s.token_hash=? AND s.user_id=remote_hosts.owner_id AND ", crate::auth::primary_address!("s"), " AND s.unlocked=1 \
              AND s.expires>unixepoch() AND u.removed_at IS NULL)) \
              ON CONFLICT(host_id) DO UPDATE SET digest=excluded.digest, \
              issued_at=excluded.issued_at, expires_at=excluded.expires_at, consumed_at=NULL, \
-             expected_key_digest=excluded.expected_key_digest, key_algorithm=excluded.key_algorithm",
+             expected_key_digest=excluded.expected_key_digest, key_algorithm=excluded.key_algorithm"),
         )
         .bind(digest.as_slice())
         .bind(now)
@@ -425,18 +425,18 @@ impl EnrollmentStore {
         // On conflict, only the exact still-live request may read its original receipt.
         // Existing expiry and consumption state are never refreshed by a poll retry.
         let changed = sqlx::query(
-            "INSERT INTO remote_join_tokens (host_id, mode, digest, issued_at, expires_at, expected_key_digest, key_algorithm) \
+            concat!("INSERT INTO remote_join_tokens (host_id, mode, digest, issued_at, expires_at, expected_key_digest, key_algorithm) \
              SELECT h.id, h.mode, ?, ?, ?, ?, ? FROM remote_hosts h \
              WHERE h.id = ? AND h.owner_id = ? AND h.mode = ? AND h.revoked_at IS NULL \
              AND EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
-                 WHERE s.token_hash=? AND s.user_id=h.owner_id AND s.unlocked=1 \
+                 WHERE s.token_hash=? AND s.user_id=h.owner_id AND ", crate::auth::primary_address!("s"), " AND s.unlocked=1 \
                  AND s.expires>? AND u.removed_at IS NULL) \
              ON CONFLICT(host_id) DO UPDATE SET digest=excluded.digest \
                  WHERE remote_join_tokens.digest=excluded.digest \
                  AND remote_join_tokens.issued_at=excluded.issued_at \
                  AND remote_join_tokens.expires_at=excluded.expires_at \
                  AND remote_join_tokens.expected_key_digest=excluded.expected_key_digest \
-                 AND remote_join_tokens.key_algorithm=excluded.key_algorithm",
+                 AND remote_join_tokens.key_algorithm=excluded.key_algorithm"),
         )
         .bind(digest.as_slice())
         .bind(issued_at)

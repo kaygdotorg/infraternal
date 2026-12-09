@@ -38,10 +38,10 @@ use infraternal_plugin_api::{mesh_view::MeshView, pending::PendingBound};
 use infraternal_plugin_remote::{
     node_permission::{self, Grant, MAX_PERMISSION, Permission, Subject},
     node_transport::{self, ADMISSION_TIME, ADMIT_ACTION, ADMIT_CALL, Admit, Native},
-    remote_tls::Identity,
+    remote_tls::{Identity, ServerConfig},
 };
 use infraternal_protocol::{Frame, decode_frame, encode_frame_into};
-use openssl::{hash::MessageDigest, ssl::SslAcceptor, x509::X509};
+use openssl::{hash::MessageDigest, x509::X509};
 use std::{
     collections::HashMap,
     future::Future,
@@ -306,7 +306,7 @@ pub struct NodeService {
     /// Admitted connections of each subject.
     subjects: Arc<Mutex<HashMap<Subject, usize>>>,
     /// The TLS settings built for the certificate with this digest.
-    tls: Mutex<Option<([u8; 32], SslAcceptor)>>,
+    tls: Mutex<Option<([u8; 32], ServerConfig)>>,
     /// Refusals so far, to sample the log.
     refusals: AtomicU64,
     /// The permissions admitted, which a client may resume after they expire.
@@ -513,7 +513,7 @@ impl NodeService {
     }
 
     /// The TLS settings for the node's current certificate.
-    fn acceptor(&self) -> Result<SslAcceptor, &'static str> {
+    fn acceptor(&self) -> Result<ServerConfig, &'static str> {
         const UNAVAILABLE: &str = "this node's certificate is unavailable";
         let identity = (self.node.identity)().map_err(|_| UNAVAILABLE)?;
         let digest: [u8; 32] = identity

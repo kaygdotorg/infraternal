@@ -248,8 +248,9 @@ impl Exchange {
             if self.deadline <= Instant::now() || !self.is_active(view) {
                 break;
             }
-            let id = ring::rand::generate::<[u8; 2]>(&ring::rand::SystemRandom::new()).ok()?;
-            query.metadata.id = u16::from_be_bytes(id.expose());
+            let mut id = [0; 2];
+            getrandom::fill(&mut id).ok()?;
+            query.metadata.id = u16::from_be_bytes(id);
             let wire = query.to_vec().ok()?;
             match self.exchange(server, &query, &wire, view) {
                 Ok(mut reply) => {

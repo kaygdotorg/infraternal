@@ -142,7 +142,7 @@ impl RemoteBackend {
             changed
         } else {
             let cookie = cookie(authority)?;
-            sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,remote_host_id) SELECT ?,?,unixepoch(),unixepoch(),? FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>unixepoch() AND EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL) ON CONFLICT(id) DO NOTHING")
+            sqlx::query(concat!("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen,remote_host_id) SELECT ?,?,unixepoch(),unixepoch(),? FROM sessions WHERE token_hash=? AND ", crate::auth::primary_address!(), " AND user_id=? AND unlocked=1 AND expires>unixepoch() AND EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=? AND revoked_at IS NULL) ON CONFLICT(id) DO NOTHING"))
                 .bind(session_id.as_bytes().as_slice())
                 .bind(&authority.owner)
                 .bind(host.as_bytes().as_slice())
@@ -888,7 +888,7 @@ impl Backend for RemoteBackend {
         })
     }
     fn enrollment_origin(&self) -> Option<String> {
-        Some(self.issuer.origin().to_owned())
+        Some(self.issuer.origin().to_string())
     }
     fn preflight_existing_host<'a>(
         &'a self,

@@ -269,6 +269,10 @@ pub fn status_with(
                 None => format!("{kind} ({reason})"),
             },
         ));
+        // A verified public HTTPS link that fell back to a classical key exchange says so (D434).
+        if let Some(note) = link.https_notice {
+            rows.push(("HTTPS", note));
+        }
     }
     if let Some(version) = value["version"].as_u64() {
         rows.push(("Rules", format!("version {version}")));
@@ -622,6 +626,30 @@ mod tests {
         status_with(value, width, |_, _| Ok(None))
     }
 
+    /// The agent's observed classical HTTPS note is visible in human status, on its own
+    /// "HTTPS" row right after the one "Server" row that carries the address (#794, D434).
+    #[test]
+    fn shows_the_classical_public_https_notice() {
+        let note = infraternal_plugin_api::server_path::NOT_POST_QUANTUM;
+        let link = ServerLink {
+            kind: ServerLinkKind::Fallback,
+            endpoint: Some("10.254.0.1:7443".parse().expect("fixture address")),
+            https_notice: Some(note.to_owned()),
+            ..ServerLink::default()
+        };
+        let value = serde_json::json!({"state":"On","peer_count":1,"server_link":link});
+        let presented = status(value, 100).expect("agent HTTPS status");
+        let body = &presented.body;
+        let server = body
+            .find("over the port used to join, 10.254.0.1:7443")
+            .expect("one Server row with the address");
+        let https = body.find(note).expect("the HTTPS note");
+        assert!(server < https, "{body}");
+        // The row label and the note itself both say HTTPS.
+        assert_eq!(body.matches("HTTPS").count(), 2, "{body}");
+        assert!(!body.contains("Link"), "{body}");
+    }
+
     /// Human mesh status distinguishes a publish node assignment from an ordinary node.
     #[test]
     fn publish_node_assignment_appears_in_human_mesh_status() {
@@ -673,6 +701,7 @@ mod tests {
                 reason,
                 endpoint: Some("10.254.0.1:7443".parse().expect("fixture address")),
                 source_port: None,
+                https_notice: None,
             };
             let value = serde_json::json!({"state":"On","peer_count":2,"server_link":link});
             let text = status(value, 100).expect("human status").body;

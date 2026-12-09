@@ -18,8 +18,8 @@ const TOKEN_LABEL: &[u8] = b"infraternal relay pair token v1\0";
 /// name, so two relays carrying the same pair see unrelated tokens.
 #[must_use]
 pub fn pair_token(shared: &[u8; 32], relay: &str) -> Token {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, shared);
-    let mut context = ring::hmac::Context::with_key(&key);
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, shared);
+    let mut context = aws_lc_rs::hmac::Context::with_key(&key);
     context.update(TOKEN_LABEL);
     context.update(relay.as_bytes());
     let tag = context.sign();

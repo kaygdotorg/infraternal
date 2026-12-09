@@ -831,6 +831,8 @@ fn prepare_store(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Add one signed-in key to the private credential file in `directory`, replacing the file
+/// atomically under the directory lock, and return the file's path.
 fn store_credential(directory: &Path, credential: StoredCredential) -> io::Result<PathBuf> {
     // Keep the lock across read, replacement and directory sync so concurrent
     // sign-ins cannot overwrite one another's credentials.
@@ -846,6 +848,34 @@ fn store_credential(directory: &Path, credential: StoredCredential) -> io::Resul
     let path = directory.join(CREDENTIAL_FILE_NAME);
     replace_file_atomically(&locked_directory, &encoded)?;
     Ok(path)
+}
+
+/// Point every saved key for the origin `old` at the origin `new`, after a checked and confirmed
+/// move (D478, `cli::server_move`). One atomic replace under the directory lock, like a sign-in.
+/// Returns how many entries changed.
+pub(crate) fn replace_saved_server(old: &str, new: &str) -> io::Result<usize> {
+    let directory = credential_directory()?;
+    let locked_directory = lock_private_directory(&directory)?;
+    let mut file = read_credential_file(&locked_directory)?;
+    let mut changed = 0;
+    for credential in &mut file.credentials {
+        if server_url(&credential.server).is_ok_and(|url| url.origin().ascii_serialization() == old)
+        {
+            new.clone_into(&mut credential.server);
+            changed += 1;
+        }
+    }
+    if changed == 0 {
+        return Ok(0);
+    }
+    let encoded = Zeroizing::new(serde_json::to_vec(&file).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "credential data could not be encoded",
+        )
+    })?);
+    replace_file_atomically(&locked_directory, &encoded)?;
+    Ok(changed)
 }
 
 /// Holds the locked directory inode so every credential operation can stay relative to it.

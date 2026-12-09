@@ -85,7 +85,7 @@ fn transaction_timestamp(transaction: &[u8; 16]) -> u64 {
 /// Per-connection probe credentials, derived identically by node and relay.
 pub struct ProbeKey {
     session: u64,
-    key: ring::hmac::Key,
+    key: aws_lc_rs::hmac::Key,
     replay: Mutex<ReplayWindow>,
 }
 
@@ -108,7 +108,7 @@ impl ProbeKey {
         session.copy_from_slice(&material[..8]);
         Self {
             session: u64::from_be_bytes(session),
-            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &material[8..]),
+            key: aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &material[8..]),
             replay: Mutex::new(ReplayWindow::default()),
         }
     }
@@ -199,7 +199,7 @@ impl ProbeKey {
     }
 
     fn sign(&self, packet: &mut [u8; LEN]) {
-        let tag = ring::hmac::sign(&self.key, &packet[..SIGNED]);
+        let tag = aws_lc_rs::hmac::sign(&self.key, &packet[..SIGNED]);
         packet[SIGNED..].copy_from_slice(tag.as_ref());
     }
 
@@ -207,7 +207,7 @@ impl ProbeKey {
         if packet[..4] != MAGIC || session(packet) != Some(self.session) {
             return None;
         }
-        ring::hmac::verify(&self.key, &packet[..SIGNED], &packet[SIGNED..]).ok()
+        aws_lc_rs::hmac::verify(&self.key, &packet[..SIGNED], &packet[SIGNED..]).ok()
     }
 }
 
@@ -239,7 +239,7 @@ fn canonical(ip: IpAddr) -> IpAddr {
 /// Fails if the clock precedes the Unix epoch, the timestamp does not fit, or
 /// the system random source fails.
 pub fn transaction() -> io::Result<[u8; 16]> {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let issued_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| io::Error::other("system clock precedes Unix epoch"))?;
@@ -247,7 +247,7 @@ pub fn transaction() -> io::Result<[u8; 16]> {
         .map_err(|_| io::Error::other("probe transaction timestamp does not fit"))?;
     let mut out = [0; 16];
     out[..8].copy_from_slice(&issued_at_ms.to_be_bytes());
-    ring::rand::SystemRandom::new()
+    aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut out[8..])
         .map_err(|_| io::Error::other("system random source failed"))?;
     Ok(out)

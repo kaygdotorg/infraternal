@@ -62,6 +62,12 @@ for arg in "$@"; do
         --target="$TARGET") ;;
         --target=*) printf 'unexpected C target override
 ' >&2; exit 1 ;;
+        */third_party/jitterentropy/jitterentropy-library/src/*.c)
+            # AWS-LC compiles jitterentropy at -O0 to preserve its timing
+            # measurements. Zig inserts UBSan at -O0, but our static link
+            # does not include Zig's sanitizer runtime (#755).
+            args+=("-fno-sanitize=undefined" "$arg")
+            ;;
         *) args+=("$arg") ;;
     esac
 done

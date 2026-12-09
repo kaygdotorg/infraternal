@@ -32,13 +32,30 @@ ignore = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# D289 keeps ring as the default provider. The owner approved AWS-LC for
-# credential proxy TLS on 2026-12-03 (#609, #762). Only the TLS dependency
-# chain may pull in AWS-LC.
+# D434 selects the non-FIPS AWS-LC provider.
 deny = [
-    { crate = "aws-lc-rs", wrappers = ["rustls", "rustls-webpki"], reason = "AWS-LC is approved for credential proxy TLS" },
-    { crate = "aws-lc-sys", wrappers = ["aws-lc-rs"], reason = "AWS-LC is approved for credential proxy TLS" },
+    { crate = "aws-lc-fips-sys", reason = "D434 selects non-FIPS AWS-LC" },
+    # rustls deprecated ring (rustls#3487), and the owner removed it everywhere:
+    # AWS-LC natively, RustCrypto and libcrux in the browser (#755, D434).
+    #
+    # Why quinn-proto may still wrap it: cargo-deny resolves every workspace
+    # crate for every target in [graph].targets, wasm32-unknown-unknown
+    # included. The native crates that use QUIC (agent, server, link) depend on
+    # quinn, so that check puts quinn-proto in the wasm32 graph although those
+    # crates are never built for it. quinn-proto 0.11.19 declares ring as a
+    # plain target dependency for wasm32-unknown-unknown, outside any feature,
+    # so ring appears there with every ring feature off. Quinn #2930 makes it
+    # optional; drop this wrapper once a release with it is in Cargo.lock.
+    # A browser crate must not depend on quinn: this exception would hide that
+    # ring. The feature ban below keeps quinn-proto's ring features off on
+    # every target.
+    { crate = "ring", reason = "#755: deprecated; AWS-LC natively, RustCrypto in the browser", wrappers = ["quinn-proto"] },
 ]
+
+# quinn-proto may wrap ring only through its unconditional wasm32 edge.
+[[bans.features]]
+crate = "quinn-proto"
+deny = ["ring", "rustls", "rustls-ring"]
 
 [licenses]
 version = 2
@@ -56,7 +73,7 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "Zlib",
-    # The decided quinn stack uses the permissive rustls-ring provider.
+    # AWS-LC includes ISC code.
     "ISC",
 ]
 confidence-threshold = 0.8

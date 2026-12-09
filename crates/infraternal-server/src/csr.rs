@@ -696,19 +696,16 @@ mod tests {
         assert!(ValidatedCsr::parse_as(&ed25519, KeyAlgorithm::P256).is_err());
     }
 
-    /// A request signed by a second, independent implementation (ring, which
-    /// the client core signs with) passes the server's OpenSSL verification,
-    /// so the two agree on the DER signature encoding.
+    /// Verify that OpenSSL accepts the DER signature from the client core's AWS-LC provider.
     #[test]
-    fn p256_request_signed_by_ring_is_admitted() {
-        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
-        let random = ring::rand::SystemRandom::new();
+    fn p256_request_signed_by_aws_lc_is_admitted() {
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+        let random = aws_lc_rs::rand::SystemRandom::new();
         for _ in 0..32 {
             let pkcs8 =
                 EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random).unwrap();
             let pair =
-                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &random)
-                    .unwrap();
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
             let mut point = vec![0];
             point.extend(pair.public_key().as_ref());
             let spki = der(

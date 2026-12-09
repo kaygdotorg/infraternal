@@ -79,7 +79,7 @@ pub fn raw_public_key(signer: &dyn IdentitySigner) -> Result<Vec<u8>, SignError>
 /// # Errors
 /// The refusals of [`raw_public_key`].
 pub fn key_digest(signer: &dyn IdentitySigner) -> Result<[u8; 32], SignError> {
-    let digest = ring::digest::digest(&ring::digest::SHA256, &raw_public_key(signer)?);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &raw_public_key(signer)?);
     digest.as_ref().try_into().map_err(|_| SignError)
 }
 
@@ -131,12 +131,12 @@ fn der(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Tests for the request's exact bytes and signatures, with keys made by ring.
+/// Tests for the request's exact bytes and signatures, with keys made by AWS-LC.
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::identity::{Ed25519Pkcs8, SoftwareP256};
-    use ring::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
 
     /// Splits off one DER element of `tag` from the front of `input`.
     fn take<'a>(input: &mut &'a [u8], tag: u8) -> &'a [u8] {
@@ -201,8 +201,8 @@ mod tests {
     /// An Ed25519 request has the 64-byte signature and `id-Ed25519`.
     #[test]
     fn ed25519_request_is_signed_by_its_own_key() {
-        let random = ring::rand::SystemRandom::new();
-        let document = ring::signature::Ed25519KeyPair::generate_pkcs8(&random).unwrap();
+        let random = aws_lc_rs::rand::SystemRandom::new();
+        let document = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&random).unwrap();
         let signer = Ed25519Pkcs8::from_pkcs8(document.as_ref()).unwrap();
         let request = certification_request(&signer).unwrap();
         let (info, algorithm, signature) = parts(&request);
@@ -217,8 +217,10 @@ mod tests {
     #[test]
     fn key_digest_hashes_the_raw_point() {
         let signer = SoftwareP256::generate().unwrap();
-        let expected =
-            ring::digest::digest(&ring::digest::SHA256, &raw_public_key(&signer).unwrap());
+        let expected = aws_lc_rs::digest::digest(
+            &aws_lc_rs::digest::SHA256,
+            &raw_public_key(&signer).unwrap(),
+        );
         assert_eq!(key_digest(&signer).unwrap(), expected.as_ref());
     }
 

@@ -22,8 +22,8 @@
 #         upstream commits that touched them, then aborts and deletes the half-made branch
 #         (exit 3), unless --keep-conflict leaves the rebase stopped for a person to finish.
 #   test  runs the fork's own gate in the checkout as it is: rustfmt, clippy with warnings
-#         denied, the product's feature set (`device,ring`, which must not contain aws-lc-rs,
-#         D289), and the workspace tests with `ring` and with all features. It is heavy: run it on a build VM through build-slot,
+#         denied, the product's AWS-LC feature set (D434), both exclusive backend
+#         graphs, and the workspace tests with each backend and with all features. Run it on a build VM through build-slot,
 #         never on the control host.
 #
 # Options:
@@ -119,7 +119,8 @@ run_fork_tests() {
   local -a steps=(
     "cargo fmt --all --check"
     "cargo clippy --locked --workspace --all-targets --all-features -j $jobs"
-    "cargo check --locked -p gotatun --no-default-features --features device,ring -j $jobs"
+    "cargo check --locked -p gotatun --no-default-features --features device,aws-lc-rs -j $jobs"
+    "cargo test --locked --workspace --no-default-features --features aws-lc-rs -j $jobs"
     "cargo test --locked --workspace --no-default-features --features ring -j $jobs"
     "cargo test --locked --workspace --all-features -j $jobs"
   )
@@ -137,6 +138,17 @@ run_fork_tests() {
     rc=1
   else
     printf '=== RESULT 0 :: no aws-lc-rs in the device,ring build\n'
+  fi
+  section "STEP AWS-LC product build has no ring"
+  if ! graph="$(cd "$FORK" && cargo tree --locked -p gotatun --no-default-features \
+    --features device,aws-lc-rs -e normal --prefix none --format '{p}')"; then
+    printf '=== RESULT 1 :: could not inspect the device,aws-lc-rs dependency graph\n'
+    rc=1
+  elif [[ "$graph" == *"ring v"* ]]; then
+    printf '=== RESULT 1 :: ring is in the device,aws-lc-rs build (D434)\n'
+    rc=1
+  else
+    printf '=== RESULT 0 :: no ring in the device,aws-lc-rs build\n'
   fi
   for s in "${steps[@]}"; do
     section "STEP $s"

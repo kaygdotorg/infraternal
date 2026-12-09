@@ -13,8 +13,7 @@ use hyper::{
 use infraternal_plugin_api::authority::{SURFACE_HEADER, Surface};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet, fmt::Write as _, io::IsTerminal as _, pin::Pin, process::ExitCode,
-    time::Duration,
+    collections::HashSet, fmt::Write as _, io::IsTerminal as _, process::ExitCode, time::Duration,
 };
 use tokio::net::TcpStream;
 use url::Url;
@@ -178,6 +177,7 @@ pub fn run(
         &runtime,
         dispatch(definition, &server, &credential.api_key, input, json_output),
     );
+    crate::block_on(&runtime, follow_move(&server, &credential.api_key));
     match result {
         Ok(data) => {
             let data = scrub_value(data, credential.api_key.as_str());
@@ -1397,6 +1397,49 @@ async fn post_json_inner(
     })
 }
 
+/// After a command: when a reply from `server` said the server moved, and the notice checked out
+/// with this key, confirm the new address and save it in place of the old one (D478). Says so
+/// on stderr in one line, so JSON on stdout stays clean. Any failure changes nothing: the old
+/// address keeps working during the move, and the next command tries again.
+async fn follow_move(server: &Url, api_key: &str) {
+    let old = server.origin().ascii_serialization();
+    let Some(moved) = super::server_move::take(&old) else {
+        return;
+    };
+    let Ok(new) = Url::parse(&moved.new) else {
+        return;
+    };
+    let confirmed = tokio::time::timeout(
+        HTTP_TIMEOUT,
+        exchange(&new, api_key, "/v1/move/confirm", &json!({}), Surface::Cli),
+    )
+    .await;
+    let Ok(Ok((status, bytes))) = confirmed else {
+        eprintln!(
+            "This server is moving to {}. It does not answer there yet; this machine keeps using {old}.",
+            terminal_safe(&moved.new)
+        );
+        return;
+    };
+    let answered = serde_json::from_slice::<Value>(&bytes).ok();
+    if !status.is_success()
+        || answered.as_ref().and_then(|value| value["origin"].as_str()) != Some(moved.new.as_str())
+    {
+        return;
+    }
+    match sign_in::replace_saved_server(&old, &moved.new) {
+        Ok(_) => eprintln!(
+            "This server moved to {}. Saved the new address.",
+            terminal_safe(&moved.new)
+        ),
+        Err(_) => eprintln!(
+            "This server moved to {}. The new address could not be saved; run `infraternal sign-in {}`.",
+            terminal_safe(&moved.new),
+            terminal_safe(&moved.new)
+        ),
+    }
+}
+
 /// A typed challenge is a route result. Error text alone never requests another sign-in.
 fn is_challenge(value: &Value) -> bool {
     value["type"] == "challenge"
@@ -1481,6 +1524,12 @@ async fn exchange(
         .await
         .map_err(|_| Exchange::NoAnswer)?;
     let status = response.status();
+    // A server that moved says so on every reply that reached its old address (D478).
+    super::server_move::note(
+        &server.origin().ascii_serialization(),
+        api_key,
+        response.headers(),
+    );
     let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
         .collect()
         .await
@@ -1721,25 +1770,15 @@ fn status_failure(status: StatusCode) -> ActionFailure {
     }
 }
 
-async fn tls_stream(server: &Url) -> Result<tokio_openssl::SslStream<TcpStream>, ()> {
+/// Connect to the hosted API with the same verified public TLS as sign-in.
+async fn tls_stream(server: &Url) -> Result<infraternal_link::public_https::Stream, ()> {
     let name = server.host_str().ok_or(())?;
     let port = server.port_or_known_default().ok_or(())?;
-    let ssl = hosted_tls_connector()?
-        .configure()
-        .map_err(|_| ())?
-        .into_ssl(name)
-        .map_err(|_| ())?;
+    let connector = crate::remote::outbound_tls_connector(None).map_err(|_| ())?;
     let socket = TcpStream::connect((name, port)).await.map_err(|_| ())?;
-    let mut stream = tokio_openssl::SslStream::new(ssl, socket).map_err(|_| ())?;
-    Pin::new(&mut stream).connect().await.map_err(|_| ())?;
-    Ok(stream)
-}
-
-/// The TLS client for hosted actions: the connector `sign-in` uses, so both trust the host's
-/// public CA bundle even when the linked OpenSSL's default paths hold no roots (a vendored
-/// build names its build prefix). TLS 1.3, peer and hostname verification, HTTP/1.1 ALPN.
-fn hosted_tls_connector() -> Result<openssl::ssl::SslConnector, ()> {
-    crate::remote::outbound_tls_connector(None).map_err(|_| ())
+    crate::remote::connect_public_https(&connector, name, socket)
+        .await
+        .map_err(|_| ())
 }
 
 fn bearer_header(api_key: &str) -> Result<HeaderValue, ()> {
@@ -2233,50 +2272,6 @@ mod tests {
             failure.message,
             status_failure(StatusCode::BAD_REQUEST).message
         );
-    }
-
-    /// Found on the test server (#303, J94e): `sign-in` reached it but every hosted action
-    /// said "could not be reached securely". Shipping builds link a vendored OpenSSL whose
-    /// default paths name its build prefix, so they hold no roots on the host. Hosted actions
-    /// must load the host's public CA bundle, the same trust `sign-in` uses. The child run
-    /// points OpenSSL's defaults at nothing, so only explicitly loaded roots count.
-    #[test]
-    fn hosted_actions_trust_the_host_ca_bundle() {
-        if infraternal_plugin_api::tls_roots::first_present().is_none() {
-            return;
-        }
-        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args([
-                "--exact",
-                "cli::api_actions::tests::hosted_trust_probe",
-                "--ignored",
-                "--test-threads=1",
-            ])
-            .env(
-                "SSL_CERT_FILE",
-                "/nonexistent/infraternal-no-default-roots.pem",
-            )
-            .env("SSL_CERT_DIR", "/nonexistent/infraternal-no-default-roots")
-            .output()
-            .expect("run the trust probe");
-        let output = String::from_utf8_lossy(&child.stdout);
-        assert!(
-            child.status.success() && output.contains("1 passed"),
-            "hosted actions have no trust roots without OpenSSL's defaults:\n{output}"
-        );
-    }
-
-    /// Run only by `hosted_actions_trust_the_host_ca_bundle`, with OpenSSL's defaults unset.
-    #[test]
-    #[ignore = "child of hosted_actions_trust_the_host_ca_bundle"]
-    fn hosted_trust_probe() {
-        let ssl = super::hosted_tls_connector()
-            .expect("hosted TLS connector")
-            .configure()
-            .expect("TLS configuration")
-            .into_ssl("ssh.kayg.org")
-            .expect("TLS session");
-        assert!(!ssl.ssl_context().cert_store().all_certificates().is_empty());
     }
 
     #[test]
