@@ -1,6 +1,40 @@
 //! Shares one descriptor between server socket work and node component lifecycle [15,16,28,198,201].
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+/// The one definition of "a session of the primary address" (D478, #784), as a SQL condition
+/// for `concat!`: `primary_address!()` is `address IS NULL`, and `primary_address!("s")` is
+/// `s.address IS NULL` for a statement that names the table `s`.
+///
+/// While a move is open, every session of the old address is stamped with that address. Such a
+/// session must authenticate nothing, whatever `Origin` it is sent with, and nothing may treat
+/// it as live. So every statement in the workspace that reads, joins or updates `sessions` (to
+/// authenticate a caller, to check that a session is live, or to change one) includes this
+/// condition, once for each time it names the table. Only the move's own code, which stamps and
+/// unstamps sessions and hands an old one over, reads stamped rows by their address. Plain
+/// deletes and inserts need no condition: they authenticate nothing.
+///
+/// It lives here, in the crate every plugin and the server already depend on, so the server
+/// and plugins share one definition. The server re-exports it as `auth::primary_address`.
+/// `infraternal-server`'s `auth::session_query_guard_tests` scans every workspace crate's
+/// `src` and fails when a statement on `sessions` leaves it out.
+///
+/// ```
+/// const LIVE: &str = concat!(
+///     "SELECT 1 FROM sessions s WHERE s.token_hash=? AND ",
+///     infraternal_plugin_api::primary_address!("s"),
+/// );
+/// assert!(LIVE.ends_with("s.address IS NULL"));
+/// ```
+#[macro_export]
+macro_rules! primary_address {
+    () => {
+        "address IS NULL"
+    };
+    ($table:literal) => {
+        concat!($table, ".address IS NULL")
+    };
+}
+
 pub mod action;
 #[cfg(unix)]
 pub mod cli_alias;
@@ -633,9 +667,14 @@ pub trait Plugin: Send + Sync {
         registry: SubscriptionRegistry,
     ) -> Operation<'static, ()>;
 }
-/// Shared predicate for a live, unlocked session inside the commit-time admin window.
+/// Shared predicate for a live, unlocked session of the primary address (D478) inside the
+/// commit-time admin window.
 #[cfg(feature = "socket-host")]
-pub const FRESH_SESSION_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()) AND fresh>MAX(?,unixepoch())-? AND fresh<=MAX(?,unixepoch()))";
+pub const FRESH_SESSION_SQL: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+    crate::primary_address!(),
+    " AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()) AND fresh>MAX(?,unixepoch())-? AND fresh<=MAX(?,unixepoch()))"
+);
 
 /// Check destructive authority at the transaction's commit boundary using SQLite's clock [28].
 /// The host and plugins share this query so freshness cannot diverge by adapter.
@@ -1569,4 +1608,42 @@ impl PluginDescriptor {
 #[must_use]
 pub const fn direct_lane_enabled() -> bool {
     cfg!(feature = "direct-lane")
+}
+
+/// A session stamped with an old address by a server move (D478, #784) is never fresh, so no
+/// host or plugin admin write accepts it at commit time.
+#[cfg(all(test, feature = "socket-host"))]
+mod fresh_session_tests {
+    /// The same row passes on the primary address and fails once stamped.
+    #[tokio::test]
+    async fn an_old_address_session_is_not_fresh() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE sessions(token_hash TEXT,user_id TEXT,unlocked INTEGER,expires INTEGER,fresh INTEGER,address TEXT);
+             INSERT INTO sessions VALUES('fixture-hash','owner',1,unixepoch()+600,unixepoch(),NULL);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let now = 0;
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            super::fresh_session_tx(&mut tx, "fixture-hash", "owner", now, 300)
+                .await
+                .unwrap()
+        );
+        sqlx::query("UPDATE sessions SET address='https://old.example'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            !super::fresh_session_tx(&mut tx, "fixture-hash", "owner", now, 300)
+                .await
+                .unwrap()
+        );
+    }
 }

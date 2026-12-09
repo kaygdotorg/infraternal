@@ -58,28 +58,10 @@ use super::{Auth, Error, Result, Row, SESSION, Serialize, hash};
 use infraternal_db::rusqlite::{OptionalExtension, Transaction, params};
 use std::sync::Arc;
 
-/// The one definition of "a session of the primary address" (D478, #784), as a SQL condition
-/// for `concat!`: `primary_address!()` is `address IS NULL`, and `primary_address!("s")` is
-/// `s.address IS NULL` for a statement that names the table `s`.
-///
-/// While a move is open, every session of the old address is stamped with that address. Such a
-/// session must authenticate nothing, whatever `Origin` it is sent with, and nothing may treat
-/// it as live. So every statement that reads, joins or updates `sessions` (to authenticate a
-/// caller, to check that a session is live, or to change one) includes this condition. Only the
-/// move's own code, which stamps and unstamps sessions and hands an old one over, reads stamped
-/// rows by their address. Deletes and inserts need no condition: they authenticate nothing.
-///
-/// `auth::session_query_guard_tests` scans the crate's source and fails when a statement on
-/// `sessions` leaves this out, so a new query cannot quietly accept an old-address session.
-macro_rules! primary_address {
-    () => {
-        "address IS NULL"
-    };
-    ($table:literal) => {
-        concat!($table, ".address IS NULL")
-    };
-}
-pub(crate) use primary_address;
+/// The one definition of "a session of the primary address" (D478, #784), shared with the
+/// plugins: see [`infraternal_plugin_api::primary_address`]. Re-exported here so the server's
+/// queries keep writing `crate::auth::primary_address!()`.
+pub(crate) use infraternal_plugin_api::primary_address;
 
 /// The columns a `Session` is built from, shared by the read and the slide so
 /// both return exactly the same row. A macro, so `concat!` can splice it into
