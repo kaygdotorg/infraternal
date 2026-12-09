@@ -11,12 +11,18 @@ import { installFakeIndexedDb } from "../test/fake-indexeddb";
 const posted: Array<{ action: string; body: unknown }> = [];
 /** The real `fetch`, put back after these tests. */
 const realFetch = globalThis.fetch;
+/** The account the fake server's session belongs to. */
+let sessionUser = "alice";
 
 beforeAll(() => {
-  // `post` calls `fetch("/auth/<action>")`; answer every call with `{ok: true}` and record it.
+  // `post` calls `fetch("/auth/<action>")`. The session check answers `sessionUser` and is not
+  // recorded; every other call is recorded and answered with `{ok: true}`.
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
-    posted.push({ action: String(url).replace("/auth/", ""), body: JSON.parse(String(init?.body)) });
-    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+    const action = String(url).replace("/auth/", "");
+    const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } });
+    if (action === "session") return json({ user_id: sessionUser });
+    posted.push({ action, body: JSON.parse(String(init?.body)) });
+    return json({ ok: true });
   }) as typeof fetch;
 });
 afterAll(() => { globalThis.fetch = realFetch; });
@@ -39,6 +45,7 @@ function base(byte = 7): Promise<CryptoKey> {
 async function load(): Promise<typeof import("./roster-anchor.on-demand")> {
   installFakeIndexedDb();
   posted.length = 0;
+  sessionUser = "alice";
   return import(`./roster-anchor.on-demand?fresh=${Math.random()}`);
 }
 
@@ -134,5 +141,26 @@ describe("roster anchor (#580 JPIN)", () => {
     await roster.keepVerifiedRoster({ anchor: anchor(2, 9), checkpoint: new Uint8Array([1]), pin: new Uint8Array([2]), generation: 9 });
     expect(await roster.savedRoster()).toBeUndefined();
     expect(await roster.trustedAnchor()).toEqual(anchor(1, 3));
+  });
+
+  test("sign-out forgets the sealing key: nothing is sealed afterwards, and the anchor stays (#580 review P2.5)", async () => {
+    await roster.rememberRosterKey(await base(), "alice", undefined);
+    await roster.adoptAnchor(anchor(1, 2));
+    await roster.forgetRosterKey();
+    posted.length = 0;
+    await roster.keepVerifiedRoster({ anchor: anchor(1, 6), checkpoint: new Uint8Array([1]), pin: new Uint8Array([2]), generation: 6 });
+    await roster.sealingSettled();
+    expect(posted).toEqual([]);
+    expect(await roster.trustedAnchor()).toEqual(anchor(1, 6));
+  });
+
+  test("a key left from another account never seals into the signed-in account (#580 review P2.5)", async () => {
+    await roster.rememberRosterKey(await base(), "alice", undefined);
+    await roster.sealingSettled();
+    posted.length = 0;
+    sessionUser = "bob";
+    await roster.keepVerifiedRoster({ anchor: anchor(1, 6), checkpoint: new Uint8Array([1]), pin: new Uint8Array([2]), generation: 6 });
+    await roster.sealingSettled();
+    expect(posted).toEqual([]);
   });
 });

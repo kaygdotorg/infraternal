@@ -432,6 +432,7 @@ export async function readAccountSummary(): Promise<AccountSummary> {
 export async function logout(): Promise<void> {
   try {
     const result = await post<{ extension_profile_ids: readonly string[] } | undefined>("logout", {});
+    await forgetRosterKey();
     if (Array.isArray(result?.extension_profile_ids) && result.extension_profile_ids.length > 0) {
       // The server already ended the session. Its IDs let any tab clear the matching local key.
       await onDemand(() => import("./browser-extension.on-demand"))
@@ -439,9 +440,26 @@ export async function logout(): Promise<void> {
         .catch(() => {});
     }
   } catch (error: unknown) {
-    if (error instanceof AuthError && error.status === 401) return;
+    if (error instanceof AuthError && error.status === 401) { await forgetRosterKey(); return; }
     throw error;
   }
+}
+
+/**
+ * Drop the roster pin's sealing key at sign-out, so it never seals for the next account signed in
+ * on this browser (#580 JPIN review P2.5). Chained on {@link rosterSignInSettled}, so a sign-in
+ * hand-over still running finishes first and cannot store the key again afterwards. Loads the
+ * roster module only when this browser could have a key: the Developer switch is on now, or the
+ * module already ran in this page. Never rejects; sign-out waits for it so a reload right after
+ * cannot cut the delete short.
+ */
+function forgetRosterKey(): Promise<void> {
+  if (!isBrowserMeshPeerEnabled() && !rosterKeyHandedOver) return Promise.resolve();
+  rosterSignIn = rosterSignIn
+    .then(() => onDemand(() => import("./roster-anchor.on-demand")))
+    .then((roster) => roster.forgetRosterKey())
+    .catch(() => undefined);
+  return rosterSignIn;
 }
 
 /** Creates the owner, pauses for recovery-key acknowledgement, then commits both wraps. */
@@ -785,6 +803,9 @@ async function unlockWithPasskey(
  */
 let rosterSignIn: Promise<void> = Promise.resolve();
 
+/** Whether a sign-in in this page handed the roster pin a key (the switch may be off again by sign-out). */
+let rosterKeyHandedOver = false;
+
 /** Settles when the last sign-in (or sign-out) finished updating the roster pin's keys and anchor. */
 export function rosterSignInSettled(): Promise<void> {
   return rosterSignIn;
@@ -816,6 +837,7 @@ function sealedRosterAnchor(stored: StoredWrap[]): string | undefined {
  * roster check waits for it through {@link rosterSignInSettled}.
  */
 function keepRosterKey(base: CryptoKey, userId: string, sealed: string | undefined): void {
+  rosterKeyHandedOver = true;
   rosterSignIn = rosterSignIn
     .then(() => onDemand(() => import("./roster-anchor.on-demand")))
     .then((roster) => roster.rememberRosterKey(base, userId, sealed))

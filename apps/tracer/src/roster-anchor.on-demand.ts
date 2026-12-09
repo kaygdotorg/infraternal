@@ -24,7 +24,7 @@
  * An anchor for a different roster never replaces the one this browser has. Changing the
  * deployment is a deliberate reset (clearing site data), never a server answer.
  */
-import { post, rosterSignInSettled } from "./auth";
+import { checkSession, post, rosterSignInSettled } from "./auth";
 import { anchorFloor, decodeAnchorCode, encodeAnchorCode, higherAnchor, sameRoster } from "../../../packages/browser-peer/src/anchor";
 import type { SavedRoster } from "../../../packages/browser-peer/src/roster";
 
@@ -248,10 +248,16 @@ function sealForAccount(anchor: Uint8Array): Promise<void> {
   return next;
 }
 
-/** One sealing step of {@link sealForAccount}. */
+/**
+ * One sealing step of {@link sealForAccount}. The sealing key belongs to the account that signed
+ * in last on this browser; the copy is sent only while that account is the one signed in, so a
+ * key left behind never seals into another account's session.
+ */
 async function sealNow(anchor: Uint8Array): Promise<void> {
   const seal = await read<SealEntry>(SEAL_KEY);
   if (!seal) return;
+  const session = await checkSession();
+  if (session?.user_id !== seal.userId) return;
   const floor = anchorFloor(anchor);
   const done = await read<{ userId: string; floor: number }>(SEALED_FLOOR_KEY);
   if (done && done.userId === seal.userId && done.floor >= floor) return;
@@ -287,4 +293,16 @@ export async function rememberRosterKey(base: CryptoKey, userId: string, sealed:
   } catch {
     // Storage or crypto unavailable: the roster check uses what this browser already saved.
   }
+}
+
+/**
+ * Forget the account's sealing key and what it sealed, at sign-out (#580 JPIN review P2.5). The
+ * trusted anchor and the verified roster stay: they belong to the deployment, not the account,
+ * and keep protecting the next person who signs in on this browser.
+ */
+export async function forgetRosterKey(): Promise<void> {
+  await readModifyWrite<void>((store) => {
+    store.delete(SEAL_KEY);
+    store.delete(SEALED_FLOOR_KEY);
+  });
 }

@@ -5,8 +5,13 @@
  * or sent before the session is active.
  */
 import { expect, test } from "bun:test";
-import { loginWithPasskey, rosterSignInSettled } from "./auth";
+import { loginWithPasskey, logout, rosterSignInSettled } from "./auth";
 import { installFakeIndexedDb } from "../test/fake-indexeddb";
+
+/** Where storage requests are recorded: the running sign-in's event list. */
+let events: string[] = [];
+// One database for the file: the roster module opens it once per page and keeps it.
+installFakeIndexedDb((kind, key) => { if (kind !== "get") events.push(`idb ${kind} ${key}`); });
 
 /** The account the fake server signs in. */
 const USER = "11111111-1111-4111-8111-111111111111";
@@ -33,10 +38,12 @@ async function envelope() {
   } };
 }
 
-/** Sign in against a fake server whose activation answers `activation`, recording requests and storage writes in order. */
-async function signIn(activation: "ok" | "refused"): Promise<{ events: string[]; result: "resolved" | "rejected" }> {
-  const events: string[] = [];
-  installFakeIndexedDb((kind, key) => { if (kind !== "get") events.push(`idb ${kind} ${key}`); });
+/**
+ * Sign in against a fake server whose activation answers `activation`, recording requests and
+ * storage writes in order; `then` runs afterwards with the same fakes in place.
+ */
+async function signIn(activation: "ok" | "refused", then?: () => Promise<void>): Promise<{ events: string[]; result: "resolved" | "rejected" }> {
+  events = [];
   const names = ["PublicKeyCredential", "AuthenticatorAssertionResponse", "AuthenticatorAttestationResponse", "window"] as const;
   const globals = globalThis as unknown as Record<string, unknown>;
   const saved = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
@@ -68,6 +75,7 @@ async function signIn(activation: "ok" | "refused"): Promise<{ events: string[];
     const result = await loginWithPasskey("Browser").then(() => "resolved" as const, () => "rejected" as const);
     await rosterSignInSettled();
     await (await import("./roster-anchor.on-demand")).sealingSettled();
+    await then?.();
     return { events, result };
   } finally {
     globalThis.fetch = original;
@@ -91,4 +99,10 @@ test("a sign-in whose activation is refused stores nothing for the roster pin", 
   expect(result).toBe("rejected");
   expect(events).toContain("unlock-finish");
   expect(events.filter((event) => event.startsWith("idb") || event === "roster-anchor-save")).toEqual([]);
+});
+
+test("sign-out deletes the roster pin's sealing key (#580 JPIN review P2.5)", async () => {
+  const { events } = await signIn("ok", () => logout());
+  const signedOut = events.lastIndexOf("logout");
+  expect(events.slice(signedOut)).toEqual(["logout", "idb delete seal", "idb delete sealed-floor"]);
 });
