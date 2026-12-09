@@ -19,7 +19,7 @@ import type { AppearanceTheme } from "./model";
 export function paintLook(core: CoreScreen, theme: AppearanceTheme): void {
   const root = document.documentElement;
   const scheme = THEMES[theme.colors] ?? THEMES.mocha!;
-  const glass = gradientGlass(scheme, theme.background, theme.tint);
+  const glass = gradientGlass(scheme, theme.background, theme.tint, theme.customSolid);
   root.toggleAttribute("data-look-gradient", glass !== undefined);
   // No answer (Solid, or a background with no solver) must not leave the last look's answer behind: the shell reads these without the attribute.
   if (!glass) clearGlassVars(root);

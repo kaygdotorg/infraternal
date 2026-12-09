@@ -2,9 +2,9 @@
 /** Solves contrast for the translucent window and card materials over built-in gradients (D365, #694). */
 import { GLASS_CEILING, MAX_DRIFT, MAX_SHIFT, glassColours, glassFills, glassRoles, hexToRgb, solveGlass, type BackdropRange, type GlassSolution, type Rgb } from "../../../../../packages/ui/src/glass-rules.on-demand";
 import { glassTint, mix, type Ansi, type Theme } from "../../../../../packages/ui/src/themes";
-import { gradientsFor, isPaperPreset, paperBackdropBounds, shaderBackdropBounds } from "./gradients";
+import { gradientsFor, isPaperPreset, paperBackdropBounds, shaderBackdropBounds, solidsFor } from "./gradients";
 import { ANY_BACKDROP, rgbToHex } from "../../../../../packages/ui/src/glass-contrast";
-import { PICTURE_ID } from "./backgrounds";
+import { isSolid, PICTURE_ID, SOLID_CUSTOM_ID } from "./backgrounds";
 
 /** The two glass materials and the terminal palette repaired against the window. */
 export interface GradientGlass {
@@ -77,16 +77,28 @@ function solveWindow(theme: Theme, nominal: number, range: BackdropRange): Glass
 }
 
 /**
- * Finds the lowest safe tint at or above the look's requested tint. Solid and custom backgrounds use their existing
- * materials. Keep a separate card answer because a floating card's tint is lighter and has interactive fills.
+ * The one colour behind the windows when the background is an extra solid ("solid-<role>" or "solid-custom"), else undefined.
+ * The scheme's own solid ("solid") is not one: the window is the scheme's colour over itself, which its audit already covers.
  */
-export function gradientGlass(theme: Theme, gradient: string, tint: number): GradientGlass | undefined {
+function extraSolid(theme: Theme, background: string, customSolid: string): string | undefined {
+  if (background === "solid" || !isSolid(background)) return undefined;
+  if (background === SOLID_CUSTOM_ID) return customSolid;
+  return solidsFor(theme).find((row) => row.id === background)?.colour || undefined;
+}
+
+/**
+ * Finds the lowest safe tint at or above the look's requested tint. A solid colour is a backdrop of one colour (a blur of it is itself),
+ * so it is solved like a gradient whose stops are all that colour; `customSolid` is the person's own colour for "solid-custom". The scheme's
+ * own solid and a person's own gradient use their existing materials. Keep a separate card answer because a floating card's tint is lighter and has interactive fills.
+ */
+export function gradientGlass(theme: Theme, gradient: string, tint: number, customSolid = ""): GradientGlass | undefined {
   if (tint === 100) return undefined;
   if (gradient === PICTURE_ID) return pictureLook?.(theme, tint);
-  const key = `${theme.name}|${gradient}|${tint}`;
+  const flat = extraSolid(theme, gradient, customSolid);
+  const key = `${theme.name}|${gradient}${flat ? `|${flat}` : ""}|${tint}`;
   const saved = materials.get(key);
   if (saved) return saved;
-  const range = rangeOf(theme, gradient);
+  const range = flat ? bounds([theme.bg, flat]) : rangeOf(theme, gradient);
   if (!range) return undefined;
   const solution = solveFor(theme, tint, range);
   if (materials.size >= 512) materials.clear();

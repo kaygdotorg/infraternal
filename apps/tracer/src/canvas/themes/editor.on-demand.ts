@@ -309,7 +309,7 @@ export function renderThemeEditor(pane: HTMLElement, showFonts = true, allowPict
   const cards = (): ThemeCard[] => store.themes().map((p) => {
     const theme = THEMES[p.colors] ?? THEMES.mocha!;
     const face = fontById(p.font) ?? FONTS[0]!;
-    const glass = gradientGlass(theme, p.background, p.tint);
+    const glass = gradientGlass(theme, p.background, p.tint, p.customSolid);
     return {
       id: p.id, name: p.name, tint: p.tint, effectiveTint: glass ? Math.round(glass.window.alpha * 100) : p.tint, blur: p.blur, grainImage: grainImage(p.grain), fontFamily: face.family, fontWeight: face.bodyWeight, uiSize: p.uiSize,
       description: `${face.label}, ${theme.name}, ${p.background === PICTURE_ID ? "your picture" : p.background === "solid" ? "solid background" : p.background === SOLID_CUSTOM_ID ? "your own solid colour" : isSolid(p.background) ? `${p.background.slice(6)} solid` : p.background === CUSTOM_ID ? "your own gradient" : `${p.background} gradient`}, UI size ${p.uiSize}%`,

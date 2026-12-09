@@ -9,7 +9,7 @@ import { DEFAULT_CARD, glassTint } from "./themes";
 import { auditTheme, cardSurface, contrast, repair, rolesOf } from "./theme-audit";
 import { THEMES } from "./themes";
 import { gradientGlass, isTerminalRole } from "../../../apps/tracer/src/canvas/themes/gradient-glass";
-import { gradientsFor, horizonBase, sampleGradientBackdrop, toned } from "../../../apps/tracer/src/canvas/themes/gradients";
+import { gradientsFor, horizonBase, solidsFor, sampleGradientBackdrop, toned } from "../../../apps/tracer/src/canvas/themes/gradients";
 import { modernPaletteOklab } from "./backdrop-colours";
 
 /** The rounded Oklab blend the shared secondary-text token asks the browser to paint. */
@@ -103,6 +103,27 @@ test.each(Object.entries(THEMES))("Medium gradients keep glass and meet D365 in 
     }
   }
   console.log(`${id} Medium gradients: window ${windowWorst.toFixed(3)}, overlay ${overlayWorst.toFixed(3)}, tint ${Math.round(low * 100)}–${Math.round(high * 100)}%`);
+  expect(failures).toEqual([]);
+}, 60_000);
+
+/**
+ * An extra solid background (a hue of the palette, or the person's own colour) under a see-through look is one backdrop colour: the window's text must
+ * keep 4.5:1 over the scheme's colour blended with it (D365, #323). Before the solver took solids, 227 of these combinations fell under 4.5:1 (worst 3.81).
+ */
+test.each(Object.entries(THEMES))("see-through looks over a solid colour keep fg, fg-2 and fg-3 at 4.5:1 in %s", (id, theme) => {
+  const failures: string[] = [];
+  const solids = [...solidsFor(theme).filter((s) => s.id !== "solid").map((s) => ({ id: s.id, colour: s.colour })), { id: "solid-custom", colour: "#3b4252" }, { id: "solid-custom", colour: "#ff3b6b" }, { id: "solid-custom", colour: "#ffffff" }];
+  const windowTint = hexToRgb(theme.bg);
+  for (const { id: background, colour } of solids) {
+    for (const tint of [10, 25, 50, 75]) {
+      const glass = gradientGlass(theme, background, tint, colour)!;
+      expect(glass, `${id} ${background} ${tint}: a solver answer`).toBeDefined();
+      for (const role of ["fg", "fg2", "fg3"]) {
+        const ratio = worstRatio(glass.window.colours[role]!, windowTint, glass.window.alpha, glass.range);
+        if (ratio < 4.5) failures.push(`${id} ${background} ${colour} ${tint}: ${role} ${ratio.toFixed(3)} < 4.5`);
+      }
+    }
+  }
   expect(failures).toEqual([]);
 }, 60_000);
 
