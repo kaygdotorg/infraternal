@@ -489,9 +489,18 @@ export function attachRowMenu(host: HTMLElement, source: RowMenuSource): RowMenu
     closeSwipe();
   }, { signal, capture: true });
 
+  /**
+   * Forgets a press or wheel gesture still under way. Its timers hold the row they started on: left running after a close,
+   * a long press due later would still ask that row for its actions and close a menu opened since.
+   */
+  const dropGestures = (): void => {
+    if (touch) { window.clearTimeout(touch.timer); cancelAnimationFrame(touch.frame); touch = undefined; }
+    if (wheel) { window.clearTimeout(wheel.timer); wheel = undefined; }
+  };
+
   return {
     open, perform,
-    close() { closeMenu("keyboard"); closeSwipe(false); confirm?.close(false); },
-    dispose() { events.abort(); closeMenu("keyboard"); closeSwipe(false); confirm?.close(false); },
+    close() { dropGestures(); closeMenu("keyboard"); closeSwipe(false); confirm?.close(false); },
+    dispose() { events.abort(); dropGestures(); closeMenu("keyboard"); closeSwipe(false); confirm?.close(false); },
   };
 }

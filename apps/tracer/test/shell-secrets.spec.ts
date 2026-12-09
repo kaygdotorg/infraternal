@@ -307,6 +307,24 @@ test("an item menu opened twice on the same row still closes when the vaults sto
   await expect(page.getByRole("menuitem")).toHaveCount(0);
 });
 
+test("a long press cut short by a lock does not close a menu opened afterwards (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  const mail = shown(page).getByText("Mail", { exact: true }).first();
+  // A finger goes down on Mail and the vaults lock and come back before the long press is due: the list is drawn anew.
+  await mail.evaluate((label) => {
+    const box = label.getBoundingClientRect();
+    label.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 7, pointerType: "touch", isPrimary: true, clientX: box.left + 4, clientY: box.top + 4 }));
+    window.__tracerSecretsPreviewDouble!.setStatus("error");
+    window.__tracerSecretsPreviewDouble!.setStatus("ready");
+  });
+  await mail.click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Copy password" })).toBeVisible();
+  // sleep: let the old press's 480 ms long-press timer come due; nothing on the page marks that moment.
+  await page.waitForTimeout(700);
+  await expect(page.getByRole("menuitem", { name: "Copy password" })).toBeVisible();
+});
+
 test("the Add field menu closes when the vaults stop being ready (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/secrets/vault/personal/bank");
