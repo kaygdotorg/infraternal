@@ -765,8 +765,8 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
         )
     if "push_subscriptions" in table_names(conn):
         # The owner's live phone gets pushes and has turned finished commands on;
-        # Alice keeps the defaults (no row). The keys and the VAPID blob are
-        # filler of the right length, not real keys (#770).
+        # Alice keeps the defaults (no row). The keys are filler of the right
+        # length, not real keys (#770).
         conn.execute(
             "INSERT INTO push_subscriptions(session_hash, user_id, endpoint, p256dh, auth, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
@@ -776,10 +776,6 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
         conn.execute(
             "INSERT INTO push_preferences(user_id, approvals, commands) VALUES (?, ?, ?)",
             ("u-owner", 1, 1),
-        )
-        conn.execute(
-            "INSERT INTO push_vapid(id, private_key) VALUES (1, ?)",
-            (b"synthetic-vapid-pkcs8-der",),
         )
     if "node_authorizations" in table_names(conn):
         # One terminal of Bob's sign-in on a node, with its ordered generation, an

@@ -744,11 +744,7 @@ async fn build_router_core(
     // The VAPID key lives in a 0600 file beside the database, never in it (#770).
     auth.push
         .use_key_file(&config.data_dir)
-        .await
-        .map_err(|error| match error {
-            crate::push::key_file::KeyFileError::Database(error) => ServerError::Storage(error),
-            crate::push::key_file::KeyFileError::Unusable(problem) => ServerError::PushKey(problem),
-        })?;
+        .map_err(ServerError::PushKey)?;
     #[cfg(not(feature = "remote"))]
     let ca_api = Router::new();
     let now = unix_seconds()?;

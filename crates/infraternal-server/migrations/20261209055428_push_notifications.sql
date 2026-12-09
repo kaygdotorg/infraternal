@@ -1,5 +1,8 @@
 -- Push notifications for approvals and finished commands (#770, J1857).
 --
+-- The server's VAPID signing key is not here: it lives in a 0600 file in the
+-- data directory (push/key_file.rs), so no database copy or backup holds it.
+--
 -- `push_subscriptions`: one Web Push subscription per signed-in browser
 -- session. The row hangs off the login session, so signing out, removing a
 -- device, removing a person or recovery (each deletes the `sessions` row)
@@ -23,12 +26,4 @@ CREATE TABLE push_preferences (
     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     approvals INTEGER NOT NULL DEFAULT 1 CHECK (approvals IN (0, 1)),
     commands INTEGER NOT NULL DEFAULT 0 CHECK (commands IN (0, 1))
-);
-
--- `push_vapid`: the server's one VAPID signing key (RFC 8292), a PKCS#8 DER
--- P-256 private key. It only proves to push services that our server sent a
--- message; it protects no content.
-CREATE TABLE push_vapid (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    private_key BLOB NOT NULL
 );

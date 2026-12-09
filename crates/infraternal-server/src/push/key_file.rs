@@ -11,16 +11,10 @@
 //! The file holds the PKCS#8 DER form of the P-256 key ([`FILE`]). Its bytes
 //! and its contents are never logged; errors name only the step that failed.
 //!
-//! # Moving an old key out of the database
-//!
-//! Servers that ran the first push build keep the key in the `push_vapid`
-//! table. [`load_or_create`] moves it in one step at startup: it writes the
-//! row's key to the file durably first, then drops the table. A crash between
-//! the two leaves the file in place, and the next start only drops the table,
-//! so the key is never lost and never generated twice. Browsers stay
-//! subscribed because the public key does not change.
+//! The first start makes the key and writes the file; every later start reads
+//! it. There is no other copy: a lost file means a new key, and each browser
+//! must then turn notifications on again.
 use super::crypto::VapidKey;
-use sqlx::SqlitePool;
 use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -30,88 +24,33 @@ use std::{
 /// The key file's name inside the server's data directory.
 pub(crate) const FILE: &str = "push-vapid.key";
 
-/// Why the server cannot use its key file, in words an admin can act on.
-///
-/// Each problem names the path, says what is wrong, and gives the command
-/// that fixes it. Its text never holds key bytes.
-#[derive(Debug)]
-pub(crate) enum KeyFileError {
-    /// The database step (reading an old row or dropping the table) failed.
-    Database(sqlx::Error),
-    /// The file or its directory is unsafe, unreadable or holds no key.
-    Unusable(String),
-}
-
-impl From<sqlx::Error> for KeyFileError {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Database(error)
-    }
-}
-
 /// Load the VAPID key from `directory/`[`FILE`], creating it when missing.
-///
-/// When the file is missing and the database still holds a key from an older
-/// build, that key is written to the file instead of a new one. In every case
-/// the old `push_vapid` table is dropped once the file is durable.
 /// # Errors
-/// [`KeyFileError::Unusable`] for a directory or file that is not private to
-/// this account, a file that does not hold a P-256 PKCS#8 key, or a failed
-/// write; [`KeyFileError::Database`] for a failed database step.
-pub(crate) async fn load_or_create(
-    pool: &SqlitePool,
-    directory: &Path,
-) -> Result<VapidKey, KeyFileError> {
-    safe_directory(directory).map_err(KeyFileError::Unusable)?;
+/// A message an admin can act on: it names the path, says what is wrong and
+/// gives the command that fixes it, never key bytes. It covers a directory or
+/// file that is not private to this account, a file that does not hold a
+/// P-256 PKCS#8 key, and a failed write.
+pub(crate) fn load_or_create(directory: &Path) -> Result<VapidKey, String> {
+    safe_directory(directory)?;
     let path = directory.join(FILE);
-    let key = if path.symlink_metadata().is_ok() {
-        let der = read_private(&path).map_err(KeyFileError::Unusable)?;
-        VapidKey::from_der(&der).map_err(|_| KeyFileError::Unusable(no_key(&path)))?
-    } else {
-        let key = match old_row(pool).await? {
-            Some(der) => VapidKey::from_der(&der).map_err(|_| {
-                KeyFileError::Unusable(
-                    "the push key saved in the server database is not a valid key".into(),
-                )
-            })?,
-            None => VapidKey::generate()
-                .map_err(|_| KeyFileError::Unusable("could not make a new push key".into()))?,
-        };
-        let der = key
-            .to_der()
-            .map_err(|_| KeyFileError::Unusable("could not encode the push key".into()))?;
-        write(directory, &der).map_err(|error| {
-            KeyFileError::Unusable(format!(
-                "could not write the push key file {}: {}. Check that the disk has room and \
-                 that the server account can write {}",
-                path.display(),
-                error.kind(),
-                directory.display()
-            ))
-        })?;
-        key
-    };
-    // Only after the file is durable: the database must not keep a copy.
-    sqlx::query("DROP TABLE IF EXISTS push_vapid")
-        .execute(pool)
-        .await?;
-    Ok(key)
-}
-
-/// The key an older build kept in the `push_vapid` row, if the table and row
-/// still exist.
-async fn old_row(pool: &SqlitePool) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, sqlx::Error> {
-    let table: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='push_vapid'",
-    )
-    .fetch_optional(pool)
-    .await?;
-    if table.is_none() {
-        return Ok(None);
+    if path.symlink_metadata().is_ok() {
+        let der = read_private(&path)?;
+        return VapidKey::from_der(&der).map_err(|_| no_key(&path));
     }
-    let der: Option<Vec<u8>> = sqlx::query_scalar("SELECT private_key FROM push_vapid WHERE id=1")
-        .fetch_optional(pool)
-        .await?;
-    Ok(der.map(zeroize::Zeroizing::new))
+    let key = VapidKey::generate().map_err(|_| "could not make a new push key".to_owned())?;
+    let der = key
+        .to_der()
+        .map_err(|_| "could not encode the push key".to_owned())?;
+    write(directory, &der).map_err(|error| {
+        format!(
+            "could not write the push key file {}: {}. Check that the disk has room and that \
+             the server account can write {}",
+            path.display(),
+            error.kind(),
+            directory.display()
+        )
+    })?;
+    Ok(key)
 }
 
 /// Write `der` as `directory/`[`FILE`] through a synced 0600 temporary and an

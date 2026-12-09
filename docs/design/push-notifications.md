@@ -39,11 +39,9 @@ tap ──▶ /#push=<id> ──push-open (signed in)──▶ approval page, In
   temporary and an atomic rename, and loads it once at startup. It refuses a
   file that others can read or a directory that others can write, with a
   startup message that names the path, the problem and the `chmod` or
-  `chown` that fixes it. A server
-  that ran the first push build moves its `push_vapid` row into the file at
-  startup and then drops the table: the file is durable before the row goes,
-  so a crash loses nothing, and the public key stays the same, so browsers
-  stay subscribed.
+  `chown` that fixes it. There is no database copy and nothing to migrate:
+  push was never deployed before the key moved to the file. A lost file
+  means a new key, and each browser turns notifications on again.
 - **Payload.** `{"kind","id"}`. `kind` is a notice word: `approval`,
   `device-join` or `finished`. The service worker shows its own
   fixed title for each word ("Approval needed", "A phone wants to join",

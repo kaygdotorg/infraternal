@@ -329,22 +329,18 @@ impl Push {
     }
 
     /// Load the VAPID key from the server's data `directory`, creating the
-    /// 0600 key file or moving an older database copy into it
-    /// ([`key_file::load_or_create`]). The real server calls this once at
-    /// startup, before any send, so a restart keeps the same key and browsers
-    /// stay subscribed.
+    /// 0600 key file on first start ([`key_file::load_or_create`]). The real
+    /// server calls this once at startup, before any send, so a restart keeps
+    /// the same key and browsers stay subscribed.
     /// # Errors
-    /// Refuses an unsafe or invalid key file, a key already in use, and any
-    /// storage failure.
-    pub(crate) async fn use_key_file(
-        &self,
-        directory: &std::path::Path,
-    ) -> Result<(), key_file::KeyFileError> {
-        let key = key_file::load_or_create(&self.0.pool, directory).await?;
+    /// Refuses an unsafe or invalid key file, a failed write, and a key
+    /// already in use; the message names the path and the fix.
+    pub(crate) fn use_key_file(&self, directory: &std::path::Path) -> Result<(), String> {
+        let key = key_file::load_or_create(directory)?;
         self.0
             .vapid
             .set(Arc::new(key))
-            .map_err(|_| key_file::KeyFileError::Unusable("the push key is already loaded".into()))
+            .map_err(|_| "the push key is already loaded".to_owned())
     }
 
     /// The server's VAPID key. Without [`Self::use_key_file`] (tests only) a

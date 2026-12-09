@@ -993,12 +993,12 @@ async fn a_send_after_a_restart_signs_with_the_key_file() {
     }
     // The first run writes the key file; the "restarted" push service below reads it.
     let first = Push::new(fixture().await.auth.pool.clone(), ORIGIN);
-    first.use_key_file(&directory).await.unwrap();
+    first.use_key_file(&directory).unwrap();
     let advertised = first.public_key().await.unwrap();
 
     let recorder = Recorder::answering(&[]);
     let f = fixture_recording(recorder.clone()).await;
-    f.auth.push.use_key_file(&directory).await.unwrap();
+    f.auth.push.use_key_file(&directory).unwrap();
     subscribe(&f, &f.session, "laptop").await;
     f.auth
         .push
