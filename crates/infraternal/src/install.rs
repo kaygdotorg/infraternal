@@ -991,6 +991,10 @@ fn render_unit(
         OsString::from("--public-origin"),
         OsString::from(origin),
     ]);
+    if let Some(domain) = &args.passkey_domain {
+        command.push(OsString::from("--passkey-domain"));
+        command.push(OsString::from(domain));
+    }
     if let Some(web_root) = args.web_root.as_ref().filter(|_| !release_web) {
         command.push(OsString::from("--web-root"));
         command.push(absolute(web_root)?.into_os_string());
@@ -1145,6 +1149,7 @@ mod tests {
             listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
             data: PathBuf::from("./state"),
             public_origin: Some("https://localhost:47361".to_owned()),
+            passkey_domain: None,
             web_root: None,
             tls_cert: Some(PathBuf::from("server.crt")),
             tls_key: Some(PathBuf::from("server.key")),
@@ -1182,6 +1187,7 @@ mod tests {
             listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
             data: PathBuf::from("./state"),
             public_origin: Some("https://localhost:47361".to_owned()),
+            passkey_domain: None,
             web_root: None,
             tls_cert: None,
             tls_key: None,
@@ -1298,6 +1304,7 @@ mod tests {
             listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
             data: PathBuf::from("/srv/state"),
             public_origin: Some("https://localhost:47361".to_owned()),
+            passkey_domain: None,
             web_root: Some(PathBuf::from("/srv/web")),
             tls_cert: None,
             tls_key: None,
@@ -1322,6 +1329,39 @@ mod tests {
         assert!(output.contains("Web folder: /srv/web\n"));
     }
 
+    /// The owner's passkey domain reaches the service, so a restart before the first passkey
+    /// settles the same domain (D416 UI1); without the flag the unit names none.
+    #[test]
+    fn the_unit_keeps_the_passkey_domain() {
+        let mut args = ServerArgs {
+            remote: super::super::remote_server::Options::default(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
+            data: PathBuf::from("/srv/state"),
+            public_origin: Some("https://ssh.example.org".to_owned()),
+            passkey_domain: None,
+            web_root: None,
+            tls_cert: None,
+            tls_key: None,
+            behind_proxy: true,
+            trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
+            host_firewall_listen_interface: None,
+            host_firewall_remote_interface: None,
+            host_firewall_remote_sources: Vec::new(),
+            host_firewall_accept_interfaces: Vec::new(),
+            host_firewall_allow: Vec::new(),
+            host_firewall_off: false,
+        };
+        let origin = "https://ssh.example.org";
+        let without = render_unit(&args, "infraternal", origin, true).unwrap();
+        assert!(!without.contains("--passkey-domain"), "{without}");
+        args.passkey_domain = Some("example.org".to_owned());
+        let with = render_unit(&args, "infraternal", origin, true).unwrap();
+        assert!(
+            with.contains("\"--passkey-domain\" \"example.org\""),
+            "{with}"
+        );
+    }
+
     /// With a release installed in the data folder, the unit starts the boot pointer, so an
     /// applied update survives a cold start; a release with its own web build drops
     /// `--web-root`, and every other flag stays (#211 S6). The pointer is the server image
@@ -1344,6 +1384,7 @@ mod tests {
             listen: SocketAddr::from(([127, 0, 0, 1], 47362)),
             data: data.clone(),
             public_origin: Some("https://localhost:47362".to_owned()),
+            passkey_domain: None,
             web_root: Some(PathBuf::from("/opt/infraternal/old/web")),
             tls_cert: None,
             tls_key: None,
@@ -1492,6 +1533,7 @@ mod tests {
             listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
             data: PathBuf::from("./state"),
             public_origin: Some("https://localhost:47361".to_owned()),
+            passkey_domain: None,
             web_root: None,
             tls_cert: None,
             tls_key: None,
@@ -1543,6 +1585,7 @@ mod tests {
                 listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
                 data: PathBuf::from("./state"),
                 public_origin: Some("https://localhost:47361".to_owned()),
+                passkey_domain: None,
                 web_root: None,
                 tls_cert: None,
                 tls_key: None,
@@ -1730,6 +1773,7 @@ mod tests {
             listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
             data: PathBuf::from("/srv/state"),
             public_origin: Some("https://localhost:47361".to_owned()),
+            passkey_domain: None,
             web_root: None,
             tls_cert: None,
             tls_key: None,
