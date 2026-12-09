@@ -229,7 +229,7 @@ mod tests {
         assert!(
             shown
                 .body
-                .contains("https://port-3000.example.org · mesh grant")
+                .contains("https://port-3000.example.org, mesh grant")
         );
         assert!(shown.body.contains("Containment: contained"));
         assert_eq!(shown.next, Vec::<String>::new());

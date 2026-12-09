@@ -66,7 +66,7 @@ export function hostPaletteEntries({ sessions, removal, openShell, openAccess }:
     // Found by typing, like every action (D376: "in search").
     if (openAccess && canRaise(host, openAccess.canManage())) {
       out.push({
-        group: "Hosts", glyph: "✓", icon: ICON_KEY, label: `Allow full access on ${host.name}`, hint: info?.detail || "host · privileged access",
+        group: "Hosts", glyph: "✓", icon: ICON_KEY, label: `Allow full access on ${host.name}`, hint: info?.detail || "host, privileged access",
         search: "root sudo privileged access upgrade", action: `canvas:access:${host.id}`, queryOnly: true, open: () => openAccess.open(host.id),
       });
     }
