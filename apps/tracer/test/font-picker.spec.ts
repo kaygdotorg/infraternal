@@ -4,6 +4,7 @@
  * fetched only when first previewed or picked.
  */
 import { expect, test, type Page } from "playwright/test";
+import { DEFAULT_TERMINAL_FONT_ID } from "../../../packages/ui/src/fonts";
 
 const port = Number(process.env.TRACER_TEST_PORT ?? "4621");
 const baseURL = `http://localhost:${port}`;
@@ -43,8 +44,9 @@ test("arrow previews a font, Escape reverts, nothing is saved", async ({ browser
   expect(preview.loaded).toContain("Geist Mono");
   expect(preview.saved).toBeNull();
   await page.keyboard.press("Escape");
-  await expect.poll(async () => (await state(page)).dataFont).toBe("maple-mono-nf");
-  await expect.poll(async () => (await state(page)).terminalId).toBe("maple-mono-nf");
+  // Back to where it started: the signed-in test account never picked a font, so it is on the terminal default (Cascadia Code, #691).
+  await expect.poll(async () => (await state(page)).dataFont).toBe(DEFAULT_TERMINAL_FONT_ID);
+  await expect.poll(async () => (await state(page)).terminalId).toBe(DEFAULT_TERMINAL_FONT_ID);
   expect((await state(page)).saved).toBeNull();
   await context.close();
 });

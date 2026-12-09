@@ -3,7 +3,7 @@
 import { createGroupedList, type ListGroup } from "../../../../../packages/ui/src/grouped-list";
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import { createInsetGroup } from "../../../../../packages/ui/src/inset-group";
-import { createSettingRow } from "../../../../../packages/ui/src/setting-row";
+import { SETTING_FOUND_EVENT, createSettingRow } from "../../../../../packages/ui/src/setting-row";
 import { onRoutesSource } from "../../canvas/mesh/networks";
 import { SETTINGS_MAP } from "../../canvas/settings-rows/catalog";
 import { ICON_OF, spots, type Spot } from "../../canvas/settings-rows/model";
@@ -318,6 +318,8 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
           const row = route.parse(parts);
           if (!row) return row;
           if (group.themes && THEME_GROUPS.has(row)) return row;
+          // A setting drawn inside a panel (Ligatures under the terminal font picker) needs no backing: its panel saves it.
+          if (group.embedded?.includes(row)) return row;
           return group.settings?.includes(row) && deps.adapters.settings.backing?.(row) ? row : undefined;
         },
       },
@@ -341,8 +343,10 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
             if (context.signal.aborted) return;
             const ref = context.target.ref;
             if (group.themes) {
-              const anchor = context.body.querySelector(`[data-settings-anchor="${CSS.escape(ref)}"]`);
-              anchor?.scrollIntoView({ block: "start", behavior: "instant" });
+              // A section of the panel is a settings anchor; an embedded setting is a row, which also shows the found highlight.
+              const anchor = context.body.querySelector(`[data-settings-anchor="${CSS.escape(ref)}"], [data-setting="${CSS.escape(ref)}"]`);
+              anchor?.scrollIntoView({ block: anchor.hasAttribute("data-setting") ? "center" : "start", behavior: "instant" });
+              anchor?.dispatchEvent(new Event(SETTING_FOUND_EVENT));
             } else body.revealSetting(context.id, ref);
           }) : 0;
           return { dispose() { cancelAnimationFrame(frame); stop(); } };
