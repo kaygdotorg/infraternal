@@ -11,8 +11,10 @@
  * sits on a light tile with dark modules, in every theme, because a camera needs that.
  *
  * Both views honour one rule: a secret field is covered until the person reveals it. The cover has one button, "Reveal",
- * and revealing here reveals the field on the item page too (one state, not two). The QR view covers itself again when the
- * app loses focus (`blur`) or the page is hidden (`visibilitychange`). There is no timer for that: the browser tells us.
+ * and revealing a hidden field here reveals it on the item page too (one state, not two). A one-time code's setup key is
+ * revealed for the one view only, so every QR view of it asks again (the caller's `reveal` decides). The QR view covers
+ * itself again when the app loses focus (`blur`) or the page is hidden (`visibilitychange`). There is no timer for that:
+ * the browser tells us.
  * The page that opened a view closes it at once (`close(true)`) when it goes away: a new item, a closed window or the end of
  * the session never leaves a secret on the screen.
  *

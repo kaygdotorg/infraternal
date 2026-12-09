@@ -227,12 +227,21 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
 
   /** The full-screen view that is open now, if any: closed at once when the item changes or the list goes away. */
   let view: FieldView | undefined;
+  /**
+   * Opens a full-screen view of a field. A hidden field's reveal is shared with the page (one state, not two). A one-time
+   * code's setup key is revealed for that one view only: its row shows the live code, so the page has no Hide for the key,
+   * and a reveal kept in `revealed` would let the next QR view skip its cover with nothing on screen to undo it (D471).
+   */
   const open = (field: ItemField, mode: "large" | "qr", opener: HTMLElement, source: "pointer" | "keyboard"): void => {
     view?.close(true);
+    const shared = field.type === "hidden";
     const opened: FieldView = openFieldView({
       stage, field, item, mode, opener, source,
-      revealed: revealed.has(field.id),
-      reveal: () => { revealed.add(field.id); repaintRow(field.id); options.onState(); return true; },
+      revealed: shared && revealed.has(field.id),
+      reveal: () => {
+        if (!shared) return true;
+        revealed.add(field.id); repaintRow(field.id); options.onState(); return true;
+      },
       qrText: () => qrText(field, item),
       onClosed: () => { if (view === opened) view = undefined; },
     });
@@ -540,7 +549,8 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       drawRead();
     },
     setRevealed(on) {
-      for (const field of hiddenOnes()) { if (on) revealed.add(field.id); else revealed.delete(field.id); }
+      // Hide forgets every reveal, not only the hidden fields listed now: nothing stays revealed that the page cannot show.
+      if (on) for (const field of hiddenOnes()) revealed.add(field.id); else revealed.clear();
       if (editing) drawEdit(); else drawRead();
     },
     startEdit,

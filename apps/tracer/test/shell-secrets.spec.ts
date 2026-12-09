@@ -199,3 +199,20 @@ test("Edit keeps every secret masked: a one-time code's setup key is a password 
   await expect(page.getByLabel("Value of Password")).toHaveAttribute("type", "password");
   await expect(page.getByLabel("Value of Username")).toHaveAttribute("type", "text");
 });
+
+test("every QR view of a one-time code asks for Reveal again; revealing one leaves its setup key masked elsewhere (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  const view = page.getByRole("dialog", { name: "QR code: One-time code" });
+  await fieldAction(page, "One-time code", "Show as QR");
+  await view.getByRole("button", { name: "Reveal" }).click();
+  await expect(view.locator(".ui-field-qr svg path")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(view).toHaveCount(0);
+  await fieldAction(page, "One-time code", "Show as QR");
+  await expect(view.getByText("A QR code shows this to any camera")).toBeVisible();
+  await expect(view.locator(".ui-field-qr")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(page.getByLabel("Setup key of One-time code")).toHaveAttribute("type", "password");
+});
