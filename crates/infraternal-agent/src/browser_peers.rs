@@ -529,9 +529,9 @@ struct Tunnel {
     opened: bool,
     /// The terminal stream, once attached: its mux id and the frames queued for its relay.
     terminal: Option<(u32, mpsc::Sender<Vec<u8>>)>,
-    /// Frames the terminal relay wrote, to wrap and encrypt.
-    terminal_out_tx: mpsc::Sender<(u32, Vec<u8>)>,
-    terminal_out_rx: mpsc::Receiver<(u32, Vec<u8>)>,
+    /// Frames the terminal relay wrote, already in their mux envelope, to pack and encrypt.
+    terminal_out_tx: mpsc::Sender<Vec<u8>>,
+    terminal_out_rx: mpsc::Receiver<Vec<u8>>,
 }
 
 impl Tunnel {
@@ -574,8 +574,8 @@ impl Tunnel {
                 }
                 frame = self.terminal_out_rx.recv() => {
                     // The tunnel holds a sender, so this never ends while it runs.
-                    let Some((stream, bytes)) = frame else { return Ok(()) };
-                    self.send_terminal_frames(stream, &bytes).await?;
+                    let Some(wrapped) = frame else { return Ok(()) };
+                    self.send_terminal_frames(wrapped).await?;
                 }
             }
         }
@@ -897,8 +897,11 @@ impl Tunnel {
     /// browser never holds packed frames back to reassemble a longer message; a frame that is
     /// larger on its own still goes alone, as before. Leg A is a byte stream of whole frames, so
     /// the browser reads a packed message exactly as it reads the same frames one at a time.
-    async fn send_terminal_frames(&mut self, stream: u32, first: &[u8]) -> io::Result<()> {
-        let (message, overflow) = pack_queued(stream, first, &mut self.terminal_out_rx);
+    ///
+    /// Frames arrive already wrapped (the terminal channel wraps each one as it queues it), so a
+    /// lone frame is encrypted straight from the buffer it was queued in, with no copy here.
+    async fn send_terminal_frames(&mut self, first: Vec<u8>) -> io::Result<()> {
+        let (message, overflow) = pack_queued(first, &mut self.terminal_out_rx);
         self.send_message(&message).await?;
         if let Some(overflow) = overflow {
             self.send_message(&overflow).await?;
@@ -919,8 +922,9 @@ impl Tunnel {
     }
 }
 
-/// Pack `first` and the terminal frames already queued behind it, in order, into one leg-A
-/// message of at most one tunnel segment ([`MAX_SEGMENT_PAYLOAD`]).
+/// Pack `first` and the terminal frames already queued behind it (each already in its mux
+/// envelope), in order, into one leg-A message of at most one tunnel segment
+/// ([`MAX_SEGMENT_PAYLOAD`]). The message is `first`'s own buffer, so a lone frame is never copied.
 ///
 /// Draining stops at the first queued frame that does not fit: that frame comes back as its own
 /// message (the overflow) and everything behind it stays queued for the link task's next turn.
@@ -930,35 +934,19 @@ impl Tunnel {
 /// from the queue. Order is kept, so the browser's stream decoder reads the same frames in the
 /// same order as when each travelled alone.
 fn pack_queued(
-    stream: u32,
-    first: &[u8],
-    queue: &mut mpsc::Receiver<(u32, Vec<u8>)>,
+    mut message: Vec<u8>,
+    queue: &mut mpsc::Receiver<Vec<u8>>,
 ) -> (Vec<u8>, Option<Vec<u8>>) {
-    let mut message = Vec::with_capacity(MAX_SEGMENT_PAYLOAD.max(first.len() + 5));
-    wrap_into(stream, first, &mut message);
     while message.len() < MAX_SEGMENT_PAYLOAD {
-        let Ok((stream, raw)) = queue.try_recv() else {
+        let Ok(next) = queue.try_recv() else {
             break;
         };
-        if message.len() + wrapped_len(stream, &raw) > MAX_SEGMENT_PAYLOAD {
-            let mut overflow = Vec::with_capacity(wrapped_len(stream, &raw));
-            wrap_into(stream, &raw, &mut overflow);
-            return (message, Some(overflow));
+        if message.len() + next.len() > MAX_SEGMENT_PAYLOAD {
+            return (message, Some(next));
         }
-        wrap_into(stream, &raw, &mut message);
+        message.extend_from_slice(&next);
     }
     (message, None)
-}
-
-/// The length of `raw` in the mux envelope of `stream`: its varint stream id, then the frame.
-fn wrapped_len(stream: u32, raw: &[u8]) -> usize {
-    let mut id_len = 1;
-    let mut value = stream >> 7;
-    while value != 0 {
-        id_len += 1;
-        value >>= 7;
-    }
-    id_len + raw.len()
 }
 
 /// Append one encoded frame to `out` in the mux envelope of `stream` (its varint stream id, then
@@ -992,7 +980,8 @@ struct TunnelChannel {
     writer: u32,
     /// Frames from the browser, the one being read, and how much of it was read.
     inbound: Mutex<(mpsc::Receiver<Vec<u8>>, Vec<u8>, usize)>,
-    outbound: mpsc::Sender<(u32, Vec<u8>)>,
+    /// Where written frames go, each already in the mux envelope of `stream`.
+    outbound: mpsc::Sender<Vec<u8>>,
     /// Query replies are arbitrated from the output this viewer is sent.
     viewer: DirectViewer,
 }
@@ -1026,8 +1015,11 @@ impl Channel for TunnelChannel {
             }
             rest = &rest[decoded.wire_len..];
         }
+        // Wrap here, in the one copy the queue needs anyway, so the link task sends it as is.
+        let mut wrapped = Vec::with_capacity(bytes.len() + 5);
+        wrap_into(self.stream, bytes, &mut wrapped);
         self.outbound
-            .send((self.stream, bytes.to_vec()))
+            .send(wrapped)
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
     }
