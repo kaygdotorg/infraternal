@@ -16,9 +16,7 @@ import type { AccessActions } from "./access-api";
 import { suffixRoute } from "../route";
 import { mountShellPeople } from "./shell-people";
 import { sectionHeading } from "./section-heading";
-
-/** One node of the permission-filtered source. */
-type MeshNodeRow = ReturnType<MeshSource["data"]>["nodes"] extends ReadonlyMap<string, infer Row> ? Row : never;
+import { hostListItem, pathWord } from "./mesh-host-row";
 
 /** The signed-in services shared with the existing Mesh and People surfaces. */
 export interface MeshSectionServices {
@@ -54,9 +52,6 @@ export function registerMesh(registry: WindowRegistry, services: MeshSectionServ
   registerAccess(registry, mesh, actions, peopleAdmin);
 }
 
-/** How a node is reached, in one word: the path while it is online, else that it is not. */
-const pathWord = (node: MeshNodeRow): string => node.state === "offline" ? "Offline" : node.path === "direct" ? "Direct" : node.path === "relay" ? "Relayed" : "Online";
-
 /** The nodes as rows of the sidebar, under Mesh. */
 export function meshNavigation(mesh: MeshSource): NavigationTarget[] {
   if (mesh.status() !== "ready" || !mesh.canView()) return [];
@@ -89,13 +84,7 @@ function mountNodes(context: ViewContext, mesh: MeshSource): MountedView {
     retry.hidden = state !== "error";
     const nodes = state !== "ready" || !mesh.canView() ? [] : [...mesh.data().nodes.values()];
     void ensureHostMarks(nodes.map((node) => node.os));
-    const items: ListItem[] = nodes.map((node) => ({
-      id: String(node.id), title: node.name,
-      ...(node.address ? { detail: node.address } : {}),
-      trailing: pathWord(node),
-      mark: hostIconMarkup(node.os ?? "unknown", "ui-host-mark"),
-      tone: node.state === "offline" ? "off" : "ok",
-    }));
+    const items: ListItem[] = nodes.map(hostListItem);
     status.textContent = state === "loading" ? "Loading the mesh…"
       : state === "unavailable" ? "Mesh is unavailable for this account."
         : state === "error" ? "Couldn’t load the mesh. Try again."
