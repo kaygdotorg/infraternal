@@ -60,6 +60,7 @@ interface Seen {
 /** Goes to `hash` in the open shell and reads what the rules check, once the page has painted. */
 async function visit(page: Page, hash: string): Promise<Seen> {
   await page.evaluate((next) => { location.hash = next; }, hash);
+  // sleep: a page has no common "painted" signal (some fill from the test double, some at once), and the walk reads every page as it rests.
   await page.waitForTimeout(700);
   return page.evaluate(() => {
     const windows = [...document.querySelectorAll<HTMLElement>(".sh-root .sh-column > .ui-window")].filter((w) => w.getClientRects().length && !w.hidden);
@@ -118,6 +119,7 @@ for (const [label, width, height, touch, line] of [["phone", 393, 852, true, 44]
     const body = page.locator(".sh-column > .ui-window:visible .sh-content").first();
     await body.evaluate((node) => { node.scrollTop = 600; });
     // The row's size does not depend on the scroll: the scroll only makes sure a heading has handed off and the band is drawn.
+    // sleep: the hand-off runs on the scroll event's frame and sets no attribute that a locator could wait for.
     await page.waitForTimeout(500);
     const m = await page.evaluate(() => {
       const row = [...document.querySelectorAll<HTMLElement>(".sh-compact-title")].find((n) => n.getClientRects().length)!;

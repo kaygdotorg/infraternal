@@ -20,8 +20,9 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
-/** The tracer's source folder and the shared UI package's. */
+/** The tracer's source folder. */
 const SRC = resolve(import.meta.dir, "..");
+/** The shared UI package's source folder: its controls are checked for Refresh labels too. */
 const UI = resolve(import.meta.dir, "../../../../packages/ui/src");
 
 /** Every non-test TypeScript file under `dir`. */
