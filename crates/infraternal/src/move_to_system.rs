@@ -306,8 +306,12 @@ pub(crate) enum AfterLost {
     Pending,
     /// The try ended before root, as [`finished`] would have said.
     Ended(Ended),
-    /// Root was reached and the move runs (or already ended): follow it.
+    /// Root was reached and the move is still running: follow it.
     Started,
+    /// The move already ended ([`Progress::Done`] or [`Progress::RolledBack`]). The server
+    /// forgets the hand-off once it reports an end, so this answer is the last one: settle on
+    /// it, never ask again.
+    Settled(Progress),
 }
 
 /// Read one status answer after a lost `finish` answer.
@@ -320,9 +324,22 @@ pub(crate) fn after_lost(status: &serde_json::Value) -> AfterLost {
         None | Some("open" | "elevating") => AfterLost::Pending,
         Some("wrong") => ended("wrong"),
         Some("failed") => ended("failed"),
-        // installing, enrolled, handed_over, rolled_back, abandoned: `follow` reads these.
-        Some(_) => AfterLost::Started,
+        // installing, enrolled, handed_over, rolled_back, abandoned: past root.
+        Some(_) => match progress(status) {
+            Progress::Running(_) => AfterLost::Started,
+            ended => AfterLost::Settled(ended),
+        },
     }
+}
+
+/// The ending of a move the driver rolled back: the user service runs as before.
+#[cfg(any(test, all(feature = "release", feature = "ssh")))]
+pub(crate) fn rolled_back() -> Ended {
+    Ended::plain(
+        "The move did not finish, and the user service was put back as it was.",
+        "Check infraternal status; the server's activity log for this host says which step failed.",
+        Exit::Failed,
+    )
 }
 
 /// The ending when neither `finish` nor the status route said how the password went.
@@ -536,13 +553,16 @@ mod drive {
                     AfterLost::Pending => {}
                     AfterLost::Ended(ended) => return Err(ended),
                     AfterLost::Started => return follow(remote, request, json_output).await,
+                    AfterLost::Settled(Progress::Done) => return Ok(()),
+                    AfterLost::Settled(_) => return Err(super::rolled_back()),
                 },
                 // The server forgets a hand-off whose try ended without root, so this most
-                // likely means the password was refused; it is not certain, so say so.
+                // likely means the password was refused. A revoked key, an expired session or
+                // a restarted server answer the same, so it is only "probably".
                 Err(RemoteFailure::Refused(status, _)) if status.is_client_error() => {
                     return Err(Ended::plain(
-                        "The server lost its answer to the password, and the move did not start.",
-                        "Check infraternal status; if this host still runs as a user service, run this command again.",
+                        "The server lost its answer to the password, and the move probably did not start.",
+                        "Check infraternal status: if this host still runs as a user service, run this command again.",
                         Exit::Failed,
                     ));
                 }
@@ -645,13 +665,7 @@ mod drive {
             {
                 match super::progress(&status) {
                     Progress::Done => return Ok(()),
-                    Progress::RolledBack => {
-                        return Err(Ended::plain(
-                            "The move did not finish, and the user service was put back as it was.",
-                            "Check infraternal status; the server's activity log for this host says which step failed.",
-                            Exit::Failed,
-                        ));
-                    }
+                    Progress::RolledBack => return Err(super::rolled_back()),
                     Progress::Running(step) if step != shown => {
                         if !json_output {
                             eprintln!("{}", super::step_words(&step));
@@ -693,7 +707,7 @@ mod drive {
 mod tests {
     use super::{
         AfterLost, Begun, Ended, Facts, Progress, after_lost, begun, check, finish_unknown,
-        finished, handed_over, progress, step_words,
+        finished, handed_over, progress, rolled_back, step_words,
     };
     use crate::cli::output::Exit;
     use serde_json::json;
@@ -858,12 +872,28 @@ mod tests {
                 ..
             })
         ));
-        for state in ["installing", "enrolled", "handed_over", "rolled_back"] {
+        for state in ["installing", "enrolled"] {
             assert!(
                 matches!(after_lost(&json!({ "state": state })), AfterLost::Started),
                 "{state}"
             );
         }
+        // A move that already ended is settled on this answer: the server forgets the
+        // hand-off after reporting the end, so following it would only meet refusals.
+        assert!(matches!(
+            after_lost(&json!({"state": "handed_over", "step": "done"})),
+            AfterLost::Settled(Progress::Done)
+        ));
+        for state in ["rolled_back", "abandoned"] {
+            assert!(
+                matches!(
+                    after_lost(&json!({ "state": state })),
+                    AfterLost::Settled(Progress::RolledBack)
+                ),
+                "{state}"
+            );
+        }
+        assert_eq!(rolled_back().exit, Exit::Failed);
         let unknown = finish_unknown();
         assert!(!unknown.message.contains("Nothing changed"));
         assert_eq!(unknown.exit, Exit::Partial);
