@@ -27,10 +27,15 @@
  * `certutil` (`PROOF_CERTUTIL`). `--hosts` serves on
  * 127.0.0.1:443 directly (for Safari, which takes no proxy per session): the caller maps
  * the names in /etc/hosts and trusts the printed CA. Prints one JSON result line.
+ *
+ * `PROOF_CA_DIR=<folder>` keeps the CA in that folder (made on first use, mode 0700) instead
+ * of a fresh one per run, so a host can trust it once, for example in the System keychain of
+ * a Mac test VM for Safari. That CA may only sign the proof names (a critical name
+ * constraint), so trusting it cannot vouch for any real site; each run still gets a new leaf.
  */
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { connect } from "node:net";
@@ -47,24 +52,39 @@ const directHosts = flags.includes("--hosts");
 /** Every name the certificate covers and the proxy forwards; nothing else is reachable. */
 const names = ["a.example.test", "b.example.test", "c.other.test", "x.github.io"];
 
-/** A throwaway CA and one leaf for every proof name, made with the system openssl. */
+/** Where the CA lives across runs (`PROOF_CA_DIR`), or `undefined` for a throwaway one. */
+const fixedCaFolder = process.env.PROOF_CA_DIR;
+
+/**
+ * The CA (throwaway, or the fixed one in `PROOF_CA_DIR`) and a fresh leaf for every proof
+ * name, made with the system openssl.
+ */
 function makeCertificates(folder) {
   const run = (...args) => execFileSync("openssl", args, { cwd: folder, stdio: "pipe" });
-  run("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-    "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=passkey-domain-proof CA");
+  const caFolder = fixedCaFolder ?? folder;
+  const caPath = join(caFolder, "ca.pem");
+  const caKey = join(caFolder, "ca.key");
+  if (!existsSync(caPath)) {
+    mkdirSync(caFolder, { recursive: true, mode: 0o700 });
+    // The name constraint keeps a CA that a host trusts for good from vouching for anything else.
+    const permitted = names.map((name) => `permitted;DNS:${name}`).join(",");
+    run("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+      "-keyout", caKey, "-out", caPath, "-days", fixedCaFolder ? "825" : "2",
+      "-subj", "/CN=passkey-domain-proof CA", "-addext", `nameConstraints=critical,${permitted}`);
+  }
   writeFileSync(join(folder, "leaf.ext"),
     `subjectAltName=${names.map((name) => `DNS:${name}`).join(",")}\nextendedKeyUsage=serverAuth\n`);
   run("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
     "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", "/CN=a.example.test");
-  run("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
-    "-out", "leaf.pem", "-days", "2", "-extfile", "leaf.ext");
+  run("x509", "-req", "-in", "leaf.csr", "-CA", caPath, "-CAkey", caKey,
+    "-set_serial", `0x${randomBytes(16).toString("hex")}`, "-out", "leaf.pem", "-days", "2", "-extfile", "leaf.ext");
   // Chromium's --ignore-certificate-errors-spki-list wants base64(SHA-256(SPKI DER)).
   const spki = execFileSync("sh", ["-c",
     "openssl x509 -in leaf.pem -pubkey -noout | openssl pkey -pubin -outform der"], { cwd: folder });
   return {
     key: readFileSync(join(folder, "leaf.key")),
     cert: readFileSync(join(folder, "leaf.pem")),
-    caPath: join(folder, "ca.pem"),
+    caPath,
     spki: createHash("sha256").update(spki).digest("base64"),
   };
 }
