@@ -51,13 +51,21 @@ interface Geometry {
 }
 
 /**
- * Reads the shell's geometry at the current width once the layout has settled: after the drawer's slide, when it moves, and two
- * frames. One round trip per width keeps the sweeps short.
+ * Reads the shell's geometry at the current width once the layout has settled. One round trip per width keeps the sweeps short.
+ * Settled means: the shell has taken the phone breakpoint's answer for this width, and the sidebar has no transition left (the
+ * drawer slides out when the window crosses into phone size). On a loaded host the resize can land a frame or more after the
+ * call, so it is checked again each pair of frames, for at most a second or so.
  */
 const measure = (page: Page): Promise<Geometry> => page.evaluate(async () => {
-  const sliding = document.querySelector(".sh-root .sh-sidebar")?.getAnimations().filter((animation) => animation.playState === "running") ?? [];
-  await Promise.all(sliding.map((animation) => animation.finished.catch(() => undefined)));
-  await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+  const frames = (): Promise<void> => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+  const phoneNow = matchMedia("(max-width: 639px)");
+  for (let tries = 0; tries < 30; tries++) {
+    await frames();
+    const shell = document.querySelector(".sh-root")!;
+    const moving = shell.querySelector(".sh-sidebar")?.getAnimations() ?? [];
+    if (!moving.length && shell.hasAttribute("data-phone") === phoneNow.matches) break;
+    await Promise.all(moving.map((animation) => animation.finished.catch(() => undefined)));
+  }
   const root = document.querySelector<HTMLElement>(".sh-root")!;
   const side = root.querySelector<HTMLElement>(".sh-sidebar")!;
   const main = root.querySelector<HTMLElement>(".sh-main")!;
@@ -181,9 +189,19 @@ test("Chromium: every width from 600 to 1100 px is a defined shell state, loaded
   await sweep(page, "chromium");
 });
 
+/**
+ * A WebKit started elsewhere, for hosts that cannot run it (the Linux build hosts lack its libraries): the `ws://` address of a
+ * `playwright run-server` of the same Playwright version, for example on a Mac. The remote browser opens this run's address as
+ * is (`localhost` and `TRACER_TEST_PORT`), so that host must forward the port back here, for example with `ssh -R`. Playwright's
+ * own loopback tunnel is not used: WebKit on macOS sends `localhost` past it.
+ */
+const webkitEndpoint = process.env.TRACER_WEBKIT_ENDPOINT;
+
 test("WebKit: every width from 600 to 1100 px is a defined shell state, loaded and resized live", async () => {
   let browser: Browser;
-  try { browser = await webkit.launch(); } catch (error) { test.skip(true, `WebKit cannot start on this host: ${String(error).split("\n")[0]}`); return; }
+  try {
+    browser = webkitEndpoint ? await webkit.connect(webkitEndpoint) : await webkit.launch();
+  } catch (error) { test.skip(true, `WebKit cannot start on this host: ${String(error).split("\n")[0]}`); return; }
   try {
     const context = await browser.newContext({ viewport: { width: 1100, height: 800 }, baseURL: test.info().project.use.baseURL ?? "http://localhost:4621" });
     await sweep(await context.newPage(), "webkit");
