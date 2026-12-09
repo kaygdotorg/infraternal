@@ -68,12 +68,57 @@ pub fn public_root_store() -> Result<X509Store, ErrorStack> {
 #[cfg(feature = "tls-roots")]
 pub fn public_root_store_builder() -> Result<X509StoreBuilder, ErrorStack> {
     let mut store = X509StoreBuilder::new()?;
+    #[cfg(feature = "test-trust-anchor")]
+    if !test_trust_anchor::add(&mut store)? {
+        // A named anchor that cannot be read fails closed: an empty store verifies nothing.
+        return Ok(store);
+    }
     if let Some(bundle) = first_present() {
         store
             .add_lookup(X509Lookup::file())?
             .load_cert_file(bundle, SslFiletype::PEM)?;
     }
     Ok(store)
+}
+
+/// A test-only way to trust the CA of a disposable test server from every public-root client
+/// (#355, #483, #795).
+///
+/// A live test runs real binaries against its own throwaway server, whose certificate no
+/// system bundle holds. With the non-default `test-trust-anchor` feature, the store also holds
+/// the certificates of the PEM file named by `INFRATERNAL_TEST_TRUST_ANCHOR`. This sits here,
+/// in the one store every public-root client builds, so the CLI's join, the infraternal
+/// agent's preflight and its link all trust the same test server. No shipped build has the
+/// feature: the variable name is not in its image, and the production-trust gate
+/// (`scripts/release/check-production-trust.py`) refuses any image that has it.
+#[cfg(feature = "test-trust-anchor")]
+mod test_trust_anchor {
+    use openssl::{
+        error::ErrorStack,
+        x509::{X509, store::X509StoreBuilder},
+    };
+
+    /// Names the PEM file whose certificates are trusted in addition to the public bundle.
+    const VARIABLE: &str = "INFRATERNAL_TEST_TRUST_ANCHOR";
+
+    /// Add the named anchor's certificates. `Ok(true)` when none is named or all were added;
+    /// `Ok(false)` when the named file is unreadable, empty or not PEM, so the caller fails closed.
+    pub(super) fn add(store: &mut X509StoreBuilder) -> Result<bool, ErrorStack> {
+        let Some(path) = std::env::var_os(VARIABLE) else {
+            return Ok(true);
+        };
+        let Some(roots) = std::fs::read(path)
+            .ok()
+            .and_then(|pem| X509::stack_from_pem(&pem).ok())
+            .filter(|roots| !roots.is_empty())
+        else {
+            return Ok(false);
+        };
+        for root in roots {
+            store.add_cert(root)?;
+        }
+        Ok(true)
+    }
 }
 
 /// Accept only a fixed bundle whose source and resolved path are root-owned and protected.

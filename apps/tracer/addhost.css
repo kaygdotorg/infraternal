@@ -321,7 +321,9 @@
 .ah-run[data-state="pending"] :is(.ah-name, .ah-os-mark) { color: var(--fg-3); }
 .ah-run[data-state="failed"] .ah-mark { display: none; }
 .ah-seg { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.25rem; margin: 2px 0.625rem 0.5rem calc(0.625rem + var(--ah-icon) + 0.75rem); }
-.ah-seg > span { display: block; height: 2px; border-radius: 1px; background: var(--line); transition: background-color var(--t-panel) ease; }
+/* The bar is a summary of the ticked steps below it, so it changes in the same frame they do (#807): a colour fade let a
+   finished host show its last segments still grey or mid-step beside five ticks. */
+.ah-seg > span { display: block; height: 2px; border-radius: 1px; background: var(--line); }
 .ah-seg > span[data-state="running"] { background: var(--fg-2); }
 .ah-seg > span[data-state="done"] { background: var(--ok); }
 .ah-seg > span[data-state="failed"] { background: var(--danger); }
