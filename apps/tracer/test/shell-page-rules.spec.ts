@@ -7,6 +7,8 @@
  * - every page that is read has exactly one visible H1, the shell's, at the same place and size as every other page's, its first
  *   glyph on the cards' left edge and the same gap under it on every page (owner: "there is no console heading here?", "why is the
  *   screen sharing header incorrectly placed?", "why is test host and connection headings differ in spacing?");
+ * - every section heading that follows a card stands the same distance below it, on every page (owner, on the phone's Secrets
+ *   list: "can we not reduce this space? generally i mean");
  * - no page has a bare button standing on its own in the page, and no button says Refresh or Reload
  *   (owner: "why is the refresh button there? refresh is anti-UX. anyways a lone butotn like that beolgs in a pill?");
  * - in the phone layout the sticky row's blur band is the row plus a short tail that scales with the viewport, and the row is only as
@@ -60,6 +62,8 @@ interface Seen {
     cardLeft?: number;
     /** From the title's bottom to the top of the page's first content. */
     gap?: number;
+    /** Each section heading drawn right after a card: its words and the distance from the card's end to the heading's box. */
+    sections: { name: string; gap: number }[];
   }[];
   /** Buttons that stand directly in a page's content, outside any list, card or toolbar. */
   bare: string[];
@@ -94,7 +98,23 @@ async function visit(page: Page, hash: string): Promise<Seen> {
         if (card?.getClientRects().length) measures.cardLeft = Math.round((card.getBoundingClientRect().left - box.left) * 10) / 10;
         if (first) measures.gap = Math.round((first.getBoundingClientRect().top - title.getBoundingClientRect().bottom) * 10) / 10;
       }
-      seen.windows.push({ interactive: win.hasAttribute("data-interactive"), document: Boolean(win.querySelector(".sh-body > .sh-h1[hidden]")), headings, ...measures });
+      // A section heading whose nearest drawn thing above is a card's end. Headings after a picture or a control row are not a
+      // section break between two groups, so they are left out.
+      const sections: { name: string; gap: number }[] = [];
+      const content = win.querySelector<HTMLElement>(".sh-content");
+      const drawn = content ? [...content.querySelectorAll<HTMLElement>("*")].filter((n) => n.getClientRects().length && n.getBoundingClientRect().height > 0) : [];
+      for (const head of drawn.filter((n) => n.matches(".ui-kv-group, .ui-ts-title"))) {
+        const top = head.getBoundingClientRect().top;
+        let end = -Infinity, card: Element | null = null;
+        for (const n of drawn) {
+          if (n.contains(head)) continue;
+          const bottom = n.getBoundingClientRect().bottom;
+          if (bottom <= top + 0.5 && bottom > end + 0.5) { end = bottom; card = n.closest(".ui-row-card"); }
+          else if (bottom <= top + 0.5 && Math.abs(bottom - end) <= 0.5 && n.matches(".ui-row-card")) card = n;
+        }
+        if (card && Math.abs(card.getBoundingClientRect().bottom - end) <= 0.5) sections.push({ name: (head.textContent ?? "").trim().slice(0, 24), gap: Math.round((top - end) * 10) / 10 });
+      }
+      seen.windows.push({ interactive: win.hasAttribute("data-interactive"), document: Boolean(win.querySelector(".sh-body > .sh-h1[hidden]")), headings, sections, ...measures });
       for (const b of win.querySelectorAll<HTMLElement>(".sh-content > button, .sh-content > :not([class]) > button")) if (b.getClientRects().length) seen.bare.push((b.textContent ?? "").trim());
     }
     for (const b of document.querySelectorAll<HTMLElement>(".sh-root button")) {
@@ -113,6 +133,8 @@ for (const [label, width, height, touch] of [["desktop", 1440, 900, false], ["ph
     await open(page, width, height, hashes[0]!);
     let reference: { hash: string; top: number; left: number; size: string } | undefined;
     let spacing: { hash: string; gap: number } | undefined;
+    let rhythm: { hash: string; name: string; gap: number } | undefined;
+    let breaks = 0;
     for (const hash of hashes) {
       const seen = await visit(page, hash);
       expect.soft(seen.refresh, `${hash}: no Refresh or Reload button`).toEqual([]);
@@ -136,8 +158,16 @@ for (const [label, width, height, touch] of [["desktop", 1440, 900, false], ["ph
           spacing ??= { hash, gap: win.gap };
           expect.soft(Math.abs(win.gap - spacing.gap), `${hash}: the gap under the title is ${spacing.hash}'s (${win.gap} vs ${spacing.gap})`).toBeLessThanOrEqual(1);
         }
+        // One section rhythm: from a card's end to the next section's heading is the same on every page.
+        for (const section of win.sections) {
+          breaks++;
+          rhythm ??= { hash, ...section };
+          expect.soft(Math.abs(section.gap - rhythm.gap), `${hash}: "${section.name}" stands ${section.gap} px below the card before it, "${rhythm.name}" on ${rhythm.hash} ${rhythm.gap} px`).toBeLessThanOrEqual(1);
+        }
       }
     }
+    // Settings alone has four section breaks, so the pages together must show some, or the rhythm check proved nothing.
+    expect(breaks, "section headings after a card were measured").toBeGreaterThan(3);
     await page.context().close();
   });
 }
