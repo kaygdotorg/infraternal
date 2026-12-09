@@ -103,7 +103,10 @@ Definition of Done (it is in every job prompt):
    per lane and slot (`scripts/verify lane <name>`,
    `.forgejo/workflows/gate.yml`, #798). Every row still runs in every gate,
    and `scripts/test-verify-architecture.py` lists them all and checks that
-   the CI matrix covers every lane. Set
+   the CI matrix covers every lane. A lane, `fast` or `iterate` refuses to
+   start when the filesystem of its target has less than
+   `VERIFY_MIN_FREE_GIB` GiB free (default 40, 0 turns it off). It exits 75
+   and names the free space and the threshold (#798). Set
    `VERIFY_QUICK_BASE` to compare against another ref. Between commits,
    iterate with `scripts/verify iterate` (#204): the
    same fmt, VT fmt, clippy, tests, cargo-deny, plugin compile-out,
@@ -229,6 +232,15 @@ because the original file and its checksum are already in deployment history.
   for each active burst and reuses that sample across TCP chunks, because TCP
   read boundaries can split one HTTP request or WebSocket frame. The relay
   preserves stream bytes and order; it needs neither root nor `tc`.
+- The tracer test link serves HTTP/2 over TLS by default, as production does
+  (#580). The relay's upstream is `apps/tracer/test/tls-front.ts`, which
+  answers ALPN `h2` as HTTP/2, other TLS as HTTP/1.1 (WebSockets) and plain
+  HTTP unchanged on the same port. Each run gets a fresh `localhost`
+  certificate that Chromium trusts by its key hash. Over HTTP/1.1 a page's
+  chunks queue on six connections, so load times measured on that link were
+  seconds longer than a person sees. `TRACER_TEST_HTTP=1` keeps the plain
+  HTTP/1.1 link for comparison. Load-time checks still belong in the perf
+  harness, not in spec assertions.
 - Native fixtures keep session sockets in a short per-run scratch directory
   (`INFRATERNAL_TEST_STATE_ROOT`, defaulting to
   `$HOME/.cache/codex-scratch/infraternal`). `fixture_state` checks that the

@@ -103,7 +103,7 @@ export function hostRowDetails(hosts: readonly HostEntry[], nowMs: number = Date
     }
 
     baseParts.set(host.id, parts);
-    const key = `${host.name}\0${parts.join(" · ")}`;
+    const key = `${host.name}\0${parts.join(", ")}`;
     const group = buckets.get(key);
     if (group) group.push(host);
     else buckets.set(key, [host]);
@@ -122,7 +122,7 @@ export function hostRowDetails(hosts: readonly HostEntry[], nowMs: number = Date
   const out = new Map<string, HostRowDetail>();
   for (const host of hosts) {
     out.set(host.id, {
-      detail: (baseParts.get(host.id) ?? []).join(" · "),
+      detail: (baseParts.get(host.id) ?? []).join(", "),
       duplicated: (nameCounts.get(host.name) ?? 0) > 1,
     });
   }

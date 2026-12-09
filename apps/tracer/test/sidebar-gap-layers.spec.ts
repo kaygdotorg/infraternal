@@ -104,14 +104,18 @@ test("crossing the gap beside the sidebar adds and removes no layer [J691f]", as
   expect(await churn(cdp, trees), "compositing layers that came and went while the pointer crossed the gap").toEqual([]);
 });
 
-test("the sidebar's resize mark still brightens under the pointer and fades back [J691f]", async ({ page }) => {
+// Owner, 2026-12-09 (#691, "5 and 6 agreed"): the sidebar's grip shows only on hover or focus and is invisible at rest.
+test("the sidebar's resize mark is invisible at rest and shows under the pointer and on keyboard focus [J691f]", async ({ page }) => {
   await open(page);
-  const rest = await markAlpha(page);
+  expect(await markAlpha(page), "the sidebar's mark is not drawn at rest").toBe(0);
   const edge = (await page.locator(".sh-sidebar-edge").boundingBox())!;
   await page.mouse.move(edge.x + edge.width / 2, edge.y + 160);
-  await expect.poll(() => markAlpha(page), { message: "the mark is stronger under the pointer" }).toBeGreaterThan(rest + 0.1);
+  await expect.poll(() => markAlpha(page), { message: "the mark shows under the pointer" }).toBeGreaterThan(0.1);
   await page.mouse.move(800, 600);
-  await expect.poll(() => markAlpha(page), { message: "the mark returns to its quiet look" }).toBeCloseTo(rest, 2);
-  expect(rest, "the sidebar's mark is always faintly drawn").toBeGreaterThan(0.1);
+  await expect.poll(() => markAlpha(page), { message: "the mark goes away again" }).toBe(0);
+  // A key press first, so the browser treats the focus that follows as keyboard focus (:focus-visible).
+  await page.keyboard.press("Shift");
+  await page.locator(".sh-sidebar-edge").focus();
+  await expect.poll(() => markAlpha(page), { message: "the mark shows on keyboard focus" }).toBeGreaterThan(0.1);
   expect(await page.locator(".sh-sidebar-edge > .ui-split-mark").evaluate((mark) => getComputedStyle(mark).transitionProperty), "the mark eases between its looks").toContain("background-color");
 });

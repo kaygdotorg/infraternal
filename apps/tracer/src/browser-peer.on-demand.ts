@@ -12,19 +12,56 @@
  * - When the tab becomes hidden (`visibilitychange`), the WireGuard peer sleeps: its keepalive
  *   and rekey timers stop completely and the relay WebSocket closes so a hidden tab causes zero
  *   peer wakeups. On return, the peer reconnects over a fresh signed lease and re-attaches.
+ *
+ * Node keys (D449, D491, #580 JPIN): when this browser holds a roster anchor, every open checks
+ * the passkey-signed roster first (see {@link rosterPinFor}), and a host's key comes only from that
+ * roster. A failed check, a host the roster does not list, or a node that cannot prove the rostered
+ * key stops the terminal with {@link MeshIdentityStop}: it never falls back to the server path,
+ * because that path would show whatever the server chose (D491). Only a browser without an anchor
+ * (today every real deployment: no roster genesis and no agent roster keys yet, #801 U5) keeps the
+ * first key the server names for the tab, and keeps the D422 fallback, as before.
  */
 import { MuxConnection } from "./connection";
 import { onBrowserMeshPeerFlagChange } from "./browser-peer-flag";
 import {
   fetchNodePin,
+  loadBrowserPeerWasm,
+  NodeIdentityRefusedError,
   openMeshPeerSocket,
   type MeshPeerMetrics,
+  type MeshPeerOptions,
   type MeshPeerSocket,
   type NodePin,
 } from "../../../packages/browser-peer/src/index";
+import { sameRoster, verifyRoster, type RosterPage, type VerifiedRoster } from "../../../packages/browser-peer/src/roster";
+import { post } from "./auth";
+// Re-exported so the window code reaches the stop's copy through this on-demand chunk only.
+export { identityUnconfirmedRefusal } from "./terminal-refusal";
+import { adoptAnchorCode, anchorCode, keepVerifiedRoster, savedRoster, trustedAnchor } from "./roster-anchor.on-demand";
 
 /** Active transport path reported to Connection Details and diagnostics (D422). */
 export type BrowserMeshPath = "mesh" | "server" | "sleeping";
+
+/** Why a roster-mode open stopped: the check failed, the roster does not list the host, or the node failed its proof. */
+export type MeshStopReason = "refused" | "unlisted" | "proof";
+
+/**
+ * A mesh open that must stop the terminal instead of falling back to `/v1/ws` (D491, #580).
+ *
+ * Thrown only when this browser holds a roster anchor. The caller shows the window's existing
+ * refusal state with one plain line and opens no server-path terminal for it.
+ */
+export class MeshIdentityStop extends Error {
+  /** What failed; for diagnostics, never shown as product copy. */
+  readonly reason: MeshStopReason;
+
+  /** Stop for `reason`, keeping the underlying error as `cause`. */
+  constructor(reason: MeshStopReason, cause?: unknown) {
+    super(`Browser mesh stopped (${reason})`, cause === undefined ? undefined : { cause });
+    this.name = "MeshIdentityStop";
+    this.reason = reason;
+  }
+}
 
 /** Read-only non-secret status exposed on `window` for Connection Details and measurements. */
 export interface BrowserMeshPeerStatus {
@@ -40,8 +77,23 @@ export interface BrowserMeshPeerStatus {
   simulateMeshDrop(): void;
 }
 
+/** Non-secret roster pin status and the pin code hooks, for the Developer switch and measurements. */
+export interface RosterPinStatus {
+  /** Result of the last roster check: `off` (no anchor), `verified`, or the refusal message. */
+  last: string;
+  /** Generation of the last verified roster. */
+  generation: number | undefined;
+  /** Milliseconds the last roster check took (fetch and verify), from start to the key lookup. */
+  lastCheckMs: number | undefined;
+  /** Adopt a pin code from a trusted device (`irp1:…`). Resolves `false` for another roster. */
+  adoptCode(code: string): Promise<boolean>;
+  /** This browser's anchor as a pin code, for another browser of the account. */
+  code(): Promise<string | undefined>;
+}
+
 declare global {
   interface Window {
+    __infraternalRosterPin?: RosterPinStatus;
     __infraternalBrowserMeshPeer?: BrowserMeshPeerStatus;
     __infraternalBrowserMeshRoutes?: Record<string, BrowserMeshPath>;
   }
@@ -60,6 +112,11 @@ export interface ConnectBrowserMeshOptions {
   sessionId?: () => string | undefined;
   /** Optional `AbortSignal` to cancel an in-flight first join immediately on hide or dispose. */
   signal?: AbortSignal;
+  /**
+   * Called once when a wake after a hidden spell stops with {@link MeshIdentityStop}. The
+   * connection is already disposed by then (no fallback to `/v1/ws`); the caller shows the stop.
+   */
+  onStopped?(stop: MeshIdentityStop): void;
 }
 
 /** Format the Connection Details reach label for one terminal window given its optional mesh path. */
@@ -134,15 +191,156 @@ function pinFor(hostId: string, signal: AbortSignal): Promise<NodePin> {
   return pin;
 }
 
-/** Open one mesh socket to `hostId`, attaching `sessionId` when the terminal already has one. */
-async function openToHost(hostId: string, sessionId: string | undefined, signal: AbortSignal): Promise<MeshPeerSocket> {
-  const pin = await pinFor(hostId, signal);
-  return openMeshPeerSocket({
-    signal,
-    targetHostId: hostId,
-    ...pin,
-    ...(sessionId ? { sessionId } : {}),
+/** The roster pin status object on `window`, created on first use. */
+function rosterStatus(): RosterPinStatus {
+  return (window.__infraternalRosterPin ??= {
+    last: "off",
+    generation: undefined,
+    lastCheckMs: undefined,
+    adoptCode: adoptAnchorCode,
+    code: anchorCode,
   });
+}
+
+/** The 16 bytes of a UUID string (the host ID is the host's roster installation ID). */
+function uuidBytes(hostId: string): Uint8Array {
+  const hex = hostId.replaceAll("-", "");
+  if (!/^[0-9a-f]{32}$/i.test(hex)) throw new Error("Browser mesh host ID is not a UUID");
+  return Uint8Array.from({ length: 16 }, (_, i) => Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16));
+}
+
+/** What a roster check found for one host: the verified generation and the host's key, if listed. */
+export interface RosterKey {
+  /** The verified roster generation. */
+  generation: number;
+  /** The node identity key the roster lists for the host, or `undefined` when it does not list it. */
+  nodeIdentity: Uint8Array | undefined;
+}
+
+/**
+ * What opening a mesh socket depends on. The defaults are the real roster check, first-key pin and
+ * socket; tests pass stand-ins to check the stop rules without IndexedDB, WASM or a relay.
+ */
+export interface MeshOpenDeps {
+  /** The anchor this browser trusts, or `undefined` when it has none (roster mode off). */
+  trustedAnchor(): Promise<Uint8Array | undefined>;
+  /** Verify the roster from `anchor` and look up `hostId` (16 bytes); throws a refusal or a fetch error. */
+  rosterKey(anchor: Uint8Array, hostId: Uint8Array, signal: AbortSignal): Promise<RosterKey>;
+  /** The first key the server names for a host, kept for the tab (roster mode off only). */
+  firstPin(hostId: string, signal: AbortSignal): Promise<NodePin>;
+  /** Open the mesh socket. */
+  open(options: MeshPeerOptions): Promise<MeshPeerSocket>;
+  /** Where the check reports; defaults to the status object on `window`. */
+  status?: RosterPinStatus;
+}
+
+/**
+ * The roster this tab verified last (#580 review P2.7). Kept for the life of the tab so an open
+ * whose check finds no change does no database read of the saved copy and no WASM work: one small
+ * request, then a map lookup. A newer roster replaces it; the old one is freed then.
+ */
+let verified: VerifiedRoster | undefined;
+
+/**
+ * The real roster check: load the verifier, catch up from the tab's last roster (or the saved copy
+ * on the first open), keep what verified, and look up the host. The lookup happens before any
+ * further wait, so a concurrent check cannot free the roster under it.
+ */
+async function rosterKey(anchor: Uint8Array, hostId: Uint8Array, signal: AbortSignal): Promise<RosterKey> {
+  await loadBrowserPeerWasm(undefined, undefined, signal);
+  const reuse = verified && sameRoster(verified.saved.anchor, anchor) ? verified : undefined;
+  const saved = reuse?.saved ?? (await savedRoster());
+  const roster = await verifyRoster({
+    anchor,
+    ...(saved ? { saved } : {}),
+    ...(reuse ? { current: reuse } : {}),
+    fetchPage: (after) => post<RosterPage>("roster", after === undefined ? {} : { after }, {}, signal),
+  });
+  const found = { generation: roster.generation, nodeIdentity: roster.nodeIdentity(hostId) };
+  if (roster !== verified) {
+    const previous = verified;
+    verified = roster;
+    previous?.release();
+  }
+  if (roster.saved !== saved) await keepVerifiedRoster(roster.saved);
+  return found;
+}
+
+/** The production dependencies of {@link openToHost}. */
+const realDeps: MeshOpenDeps = { trustedAnchor, rosterKey, firstPin: pinFor, open: openMeshPeerSocket };
+
+/** Whether `error` is a cancellation (hide, dispose, switch-off), which is never a stop. */
+function isAbort(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+/**
+ * The node key for `hostId` from the roster this tab verified (roster mode: this browser holds
+ * `anchor`).
+ *
+ * Every open re-checks: it asks the server for changes after the tab's generation (one small
+ * request when nothing changed) and verifies only those in WASM. Anything but a cancellation that
+ * keeps the check from naming a key throws {@link MeshIdentityStop}: a refused roster (`tampered`,
+ * `rollback`, `missing`, `malformed`), a roster request the server fails (else failing it would be
+ * a way around the check), and a host the roster does not list. The status says `verified` only
+ * when the key came from the roster; `lastCheckMs` runs from `started`, before the anchor read.
+ */
+async function rosterPinFor(
+  hostId: string,
+  anchor: Uint8Array,
+  signal: AbortSignal,
+  deps: MeshOpenDeps,
+  status: RosterPinStatus,
+  started: number,
+): Promise<NodePin> {
+  try {
+    const nodeHostId = uuidBytes(hostId);
+    const found = await deps.rosterKey(anchor, nodeHostId, signal);
+    status.generation = found.generation;
+    if (!found.nodeIdentity) throw new MeshIdentityStop("unlisted");
+    status.last = "verified";
+    return { nodeHostId, nodeIdentity: found.nodeIdentity };
+  } catch (error) {
+    status.last = error instanceof Error ? error.message : String(error);
+    if (error instanceof MeshIdentityStop || isAbort(error) || signal.aborted) throw error;
+    throw new MeshIdentityStop("refused", error);
+  } finally {
+    status.lastCheckMs = performance.now() - started;
+  }
+}
+
+/**
+ * Open one mesh socket to `hostId`, attaching `sessionId` when the terminal already has one.
+ *
+ * In roster mode the check runs alongside the lease request and gates the relay connection, so it
+ * adds no round trip of its own (#580 review P2.7); a stop ends the open with
+ * {@link MeshIdentityStop}, and so does a node that cannot prove the rostered key. Without an
+ * anchor, the first key the server names is used and a proof failure stays an ordinary failure
+ * with the usual fallback. Exported for tests, which pass `deps`.
+ */
+export async function openToHost(
+  hostId: string,
+  sessionId: string | undefined,
+  signal: AbortSignal,
+  deps: MeshOpenDeps = realDeps,
+): Promise<MeshPeerSocket> {
+  const status = deps.status ?? rosterStatus();
+  const started = performance.now();
+  const anchor = await deps.trustedAnchor();
+  const session = sessionId ? { sessionId } : {};
+  if (!anchor) {
+    status.last = "off";
+    return deps.open({ signal, targetHostId: hostId, ...(await deps.firstPin(hostId, signal)), ...session });
+  }
+  const nodePin = rosterPinFor(hostId, anchor, signal, deps, status, started);
+  // The open reports the pin's failure itself; this keeps an early one from also being unhandled.
+  nodePin.catch(() => undefined);
+  try {
+    return await deps.open({ signal, targetHostId: hostId, nodePin, ...session });
+  } catch (error) {
+    if (error instanceof NodeIdentityRefusedError) throw new MeshIdentityStop("proof", error);
+    throw error;
+  }
 }
 
 /** Update the per-terminal route map entry for `windowId`. */
@@ -159,7 +357,8 @@ function setWindowRoute(windowId: string, path: BrowserMeshPath | undefined): vo
 /**
  * Establish a browser mesh peer tunnel and wrap it in a dedicated `MuxConnection` for one
  * terminal session. Manages hidden-tab sleep/wake, per-terminal route reporting, and silent
- * fallback to `/v1/ws`.
+ * fallback to `/v1/ws`, except after a {@link MeshIdentityStop}: a first join throws it, and a wake
+ * disposes the connection and reports it through `onStopped`.
  */
 export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions): Promise<{
   connection: MuxConnection;
@@ -229,6 +428,19 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
     },
   });
 
+  /** End the terminal's connection for a roster-mode stop, with no server-path fallback, and tell the caller once. */
+  const stop = (error: MeshIdentityStop): void => {
+    if (disposed) return;
+    disposed = true;
+    unsubscribeFlag();
+    document.removeEventListener("visibilitychange", onVisibilityChange, { capture: true });
+    setWindowRoute(windowId, undefined);
+    if (window.__infraternalBrowserMeshPeer === status) delete window.__infraternalBrowserMeshPeer;
+    connection.dispose();
+    currentSocket.close(1000, "mesh identity stop");
+    options.onStopped?.(error);
+  };
+
   const onVisibilityChange = (): void => {
     if (disposed) return;
     if (document.hidden) {
@@ -258,8 +470,15 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
         // Close the sleeping socket and reconnect immediately with zero backoff onto `fresh`.
         sleepingSocket.notifyWakeClose();
         connection.connectNow();
-      }, () => {
+      }, (error: unknown) => {
         if (disposed || document.hidden || wakeSignal.aborted || status.path !== "sleeping") return;
+        if (error instanceof MeshIdentityStop) {
+          // A roster-mode stop never falls back (D491): end the connection and let the window say so.
+          wakeGuard.invalidate();
+          nextMeshSocket = undefined;
+          stop(error);
+          return;
+        }
         // Mesh wake failed: fall back silently to `/v1/ws`.
         wakeGuard.invalidate();
         nextMeshSocket = undefined;

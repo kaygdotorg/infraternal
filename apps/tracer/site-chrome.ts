@@ -104,7 +104,7 @@ export function sitePage(chrome: Chrome): string {
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#101113" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f6f6f4" media="(prefers-color-scheme: light)">
-<title>${escapeHtml(chrome.title)} · Infraternal</title>
+<title>${escapeHtml(chrome.title)}, Infraternal</title>
 <link rel="icon" href="/docs/icons/light.svg" type="image/svg+xml" media="(prefers-color-scheme: light)">
 <link rel="icon" href="/docs/icons/dark.svg" type="image/svg+xml" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="/docs/icons/dark-32.png" type="image/png" sizes="32x32">

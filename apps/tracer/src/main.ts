@@ -10,6 +10,7 @@ import { forgetAccountWork, sessionNotifications } from "./account-lifetime";
 import { clearAccountStorage } from "./account-storage";
 import { recordSignIn } from "./hints";
 import type { FaultyTerminal } from "../../../packages/ui/src/faulty-terminal";
+import { BACKDROP_START_MS } from "../../../packages/ui/src/backdrop-start";
 import { glitchText } from "../../../packages/ui/src/glitch";
 import { installTooltips } from "../../../packages/ui/src/tooltip";
 import { installFocusRing } from "../../../packages/ui/src/focus-ring";
@@ -128,6 +129,8 @@ declare global {
       terminalLinks: () => readonly { target: string; openable: boolean }[];
       rendererMetrics: () => TerminalClient["rendererMetrics"] | undefined;
     };
+    /** The preview Secrets source's controls, for browser specs that lock or fail the vaults (secrets-preview.ts). */
+    __tracerSecretsPreviewDouble?: import("./shell/sections/secrets-preview").SecretsPreviewDouble;
     /** Controlled shared-layout hooks for mock-browser break-it specs. */
     __tracerLayoutReviewDouble?: {
       revisions: () => { server: number; client: number };
@@ -643,14 +646,17 @@ function startBackdrop(): void {
   }).catch(() => undefined);
 }
 
+/**
+ * Starts the sign-in backdrop BACKDROP_START_MS after an auth screen appears, once; does nothing when one is
+ * running or already scheduled. The wait keeps WebGL shader compilation off the first paint, and the field's 1.2 s
+ * intro reveal runs while the card is already readable.
+ */
 function scheduleBackdrop(): void {
   if (backdrop || backdropTimer) return;
-  // Keep WebGL shader compilation off the auth screenshot/first-paint path. The field
-  // begins its 1.2 s intro reveal after 600 ms, while setup is still in progress.
   backdropTimer = window.setTimeout(() => {
     backdropTimer = 0;
     if (app.querySelector(".auth-screen")) startBackdrop();
-  }, 600);
+  }, BACKDROP_START_MS);
 }
 
 /** Cancels any pending or active sign-in backdrop and fades out its canvas (immediately when `instant` is true). */
@@ -833,7 +839,10 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         // The preview build has invented vaults to try the Secrets section with; a production build has no source, so no section.
         ...(__CLUSTERS_PREVIEW__ && previewSourcesPromise ? await (async () => {
           const [vaults, records] = await previewSourcesPromise;
-          return { secrets: vaults.createPreviewVaultSource(), publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource() };
+          const secrets = vaults.createPreviewVaultSource();
+          // A sign-out while the preview code loaded has already removed the double: this older session must not put it back.
+          if (generation === sessionGeneration) window.__tracerSecretsPreviewDouble = secrets.double;
+          return { secrets, publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource() };
         })() : {}),
         ...(__CLUSTERS_PREVIEW__ && previewStorePromise ? { previewStore: new (await previewStorePromise).LocalCanvasStore(activeUserId ?? "account") } : {}),
         ...(productTestMode ? { onFirstClient: (client: TerminalClient) => {
@@ -1016,6 +1025,7 @@ function endSession(message = ""): void {
   coreScreen = undefined;
   delete window.__tracerTestDouble;
   delete window.__tracerProductTestDouble;
+  delete window.__tracerSecretsPreviewDouble;
   delete window.__tracerLayoutReviewDouble;
   activeUserId = undefined;
   renderAuth(false, message);

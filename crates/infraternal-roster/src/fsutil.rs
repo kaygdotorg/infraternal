@@ -63,6 +63,8 @@ pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
 /// # Errors
 ///
 /// Any I/O error from opening or syncing it.
+// Without unix (the browser build) there is nothing to sync, but the signature stays shared.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

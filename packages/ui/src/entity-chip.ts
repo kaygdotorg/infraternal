@@ -3,7 +3,8 @@
  * domain) is drawn as a small chip so it stands out from the words around it. One component serves every dialog,
  * confirmation, toast, list and card, so a tag looks the same everywhere (D160).
  *
- * - tag and group: a solid fill in the colour of the name (`entity-palette.ts`), with a `#` or a people glyph.
+ * - tag and group: a solid fill in the colour of the name (`entity-palette.ts`), with a `#` or a people glyph and the
+ *   bare name (`ci`, not `tag:ci`): the glyph already says which kind it is.
  * - host: a left-to-right gradient across the colours of its tags, in tag order (one tag: solid; none: neutral), with
  *   its operating system's mark.
  * - user: a radial gradient of its groups' colours from the centre out (one: solid; none: neutral), with its initial.
@@ -82,9 +83,19 @@ export function entityChip(ref: EntityRef): HTMLElement {
   chip.style.background = p.background;
   chip.style.color = p.color;
   chip.insertAdjacentHTML("afterbegin", glyph(ref));
+  // A tag or group says what it is once: the `#` or people glyph already does, so the name drops its `tag:` or
+  // `group:` prefix ("the tag chips should either say # or tag, not both", owner, 2026-12-09). The glyph is hidden
+  // from assistive technology, so the kind is spoken from a hidden word instead.
+  const kindWord = ref.kind === "tag" || ref.kind === "group" ? ref.kind : "";
+  if (kindWord) {
+    const spoken = document.createElement("span");
+    spoken.className = "visually-hidden";
+    spoken.textContent = `${kindWord} `;
+    chip.append(spoken);
+  }
   const label = document.createElement("span");
   label.className = "ui-entity-name";
-  label.textContent = ref.name;
+  label.textContent = kindWord ? bare(ref.name) : ref.name;
   chip.append(label);
   return chip;
 }

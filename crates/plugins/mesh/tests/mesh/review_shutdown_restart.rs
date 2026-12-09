@@ -207,7 +207,12 @@ fn assert_foreign_routes() {
 fn restart_at(directory: &Path, boundary: &str, backend: &str) {
     let mut child = Process(
         Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "crash_child", "--nocapture"])
+            .args([
+                "--ignored",
+                "--exact",
+                crate::own_test(module_path!(), "crash_child").as_str(),
+                "--nocapture",
+            ])
             .env("INFRATERNAL_MESH_DOWN_TEST_BOUNDARY", boundary)
             .env("INFRATERNAL_MESH_DOWN_TEST_STATE", directory)
             .env("INFRATERNAL_MESH_DOWN_TEST_BACKEND", backend)

@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import tarfile
 import threading
 import tempfile
 import unittest
@@ -606,6 +607,51 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                 server.server_close()
                 worker.join()
             self.assertNotEqual(run('verify').returncode, 0)
+
+class WebArchiveTests(unittest.TestCase):
+    """Check what the signed web payload holds besides the web app (#784)."""
+
+    def test_holds_the_browser_extension_downloads(self):
+        """The release's web payload carries one extension zip per browser under /downloads/, so every
+        server offers the extension that matches its own build. A stand-in `bun` writes the web build
+        and the extension packages, so the test needs neither bun nor a WASM build."""
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder) / 'repo'
+            (repo / 'scripts/release').mkdir(parents=True)
+            shutil.copy2(ROOT / 'scripts/release/web-archive', repo / 'scripts/release/web-archive')
+            (repo / 'apps/tracer').mkdir(parents=True)
+            (repo / 'apps/browser-extension').mkdir(parents=True)
+            tools = Path(folder) / 'tools'
+            tools.mkdir()
+            bun = tools / 'bun'
+            bun.write_text(
+                '#!/usr/bin/env bash\nset -eu\n'
+                'case "$*" in\n'
+                '  "install --frozen-lockfile") ;;\n'
+                '  "run build") mkdir -p "$TRACER_DIST"; printf "app\\n" > "$TRACER_DIST/index.html" ;;\n'
+                '  "run build.ts --server "*) out="$4"; mkdir -p "$out/chromium" "$out/firefox"\n'
+                '     printf "unpacked\\n" > "$out/chromium/manifest.json"\n'
+                '     for b in chromium firefox; do printf "zip-%s\\n" "$b" > "$out/infraternal-browser-extension-$b.zip"; done ;;\n'
+                '  *) printf "unexpected bun %s\\n" "$*" >&2; exit 9 ;;\n'
+                'esac\n')
+            bun.chmod(0o755)
+            output = Path(folder) / 'infraternal-web.tar'
+            result = subprocess.run([str(repo / 'scripts/release/web-archive'), str(output)], text=True,
+                                    capture_output=True, env=dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}'))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with tarfile.open(output) as archive:
+                names = sorted(name.removeprefix('./') for name in archive.getnames())
+                read = lambda name: archive.extractfile('./' + name).read()
+                self.assertEqual(read('downloads/infraternal-browser-extension-chromium.zip'), b'zip-chromium\n')
+                self.assertEqual(read('downloads/infraternal-browser-extension-firefox.zip'), b'zip-firefox\n')
+            # Only the zips: the unpacked folders stay out of what the server serves.
+            self.assertEqual([name for name in names if name.startswith('downloads')], [
+                'downloads',
+                'downloads/infraternal-browser-extension-chromium.zip',
+                'downloads/infraternal-browser-extension-firefox.zip',
+            ])
+            self.assertIn('index.html', names)
+
 
 class InstallerStreamTests(unittest.TestCase):
     """Check that the shell must receive a whole installer before starting work."""

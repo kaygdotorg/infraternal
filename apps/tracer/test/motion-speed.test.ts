@@ -55,6 +55,9 @@ const ALLOWED: Array<{ file: string; has: string; why: string; within?: string }
   // 450 ms, so it never plays its nominal 570 ms, and the release reverses in 220 ms. It follows a gesture's progress
   // like a spinner follows work; shortening it would make the cue finish before the hold counts.
   { file: "packages/ui/src/window-resize.ts", has: "duration: HOLD_MS", why: "press-and-hold progress cue, as long as the hold itself; cancelled at the hold time" },
+  // A one-time code's countdown ring (D455) shows how much of the code's 30 seconds is left, so it lasts exactly that period.
+  // It moves in 60 steps (twice a second, for battery) with no easing curve; shortening it would make it lie about the time left.
+  { file: "packages/ui/src/otp-ring.ts", has: "duration: OTP_PERIOD_MS", why: "countdown of a one-time code's period (D455): a continuous indicator as long as the code lives, stepped, never an enter or exit" },
   // The reflow's duration comes from `flipEasing(cfg)` (visualDuration x 1000); its own test below checks that, and every
   // `flip.play` visualDuration is scanned by the spring rule.
   // A phone page's sticky-row hand-off is driven by the scroll position (`animation-timeline: --sh-scroll`), not by time: it has no duration, so no curve

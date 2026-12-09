@@ -115,7 +115,7 @@ class PrivilegedAreas(unittest.TestCase):
             ('crates/plugins/ssh/src/install/setup_scripts.rs', {'install'}),
             ('crates/plugins/remote/src/uninstall.rs', {'install'}),
             ('crates/plugins/proxy/src/cgroup.rs', {'proxy'}),
-            ('crates/plugins/mesh/tests/gotatun_restore.rs', {'mesh'}),
+            ('crates/plugins/mesh/tests/mesh/gotatun_restore.rs', {'mesh'}),
             ('crates/infraternal-mesh/src/lib.rs', {'mesh'}),
             ('crates/infraternal-server/src/mesh_api_tests/identity.rs', {'mesh'}),
             ('crates/infraternal/src/main.rs', {'install'}),
@@ -279,12 +279,21 @@ class IgnoredSelection(unittest.TestCase):
         """Unit tests of a package without src/lib.rs live in its binary target."""
         self.assertEqual(p.target_of('src/install.rs', 'bin:infraternal'), 'bin:infraternal')
         self.assertIsNone(p.target_of('fuzz/fuzz_targets/x.rs', 'lib'))
+        # A combined target (tests/<dir>/main.rs) keys each file by its module (#798).
+        combined = frozenset({'mesh'})
+        self.assertEqual(p.target_of('tests/mesh/dns.rs', 'lib', combined), 'test:mesh::dns')
+        self.assertEqual(p.target_of('tests/mesh/dns/helper.rs', 'lib', combined), 'test:mesh::dns')
+        self.assertEqual(p.target_of('tests/split/part.rs', 'lib', combined), 'test:split')
+        self.assertEqual(p.split_target('test:mesh::dns'), ('test:mesh', 'dns'))
+        self.assertEqual(p.split_target('test:store'), ('test:store', None))
+        self.assertEqual(p.cargo_selector('test:mesh::dns'), ['--test', 'mesh'])
 
     def test_real_tree_finds_mesh_namespace_tests(self):
         """The real mesh package yields its `GotaTun` and namespace tests, so the scan is not dead."""
         root = Path(__file__).resolve().parents[1]
         found = p.privileged_ignored(root, 'infraternal-plugin-mesh', 'crates/plugins/mesh')
-        for target in ('test:gotatun_restore', 'test:proxy_ingress_namespace', 'test:review_retire_ownership'):
+        for target in ('test:mesh::gotatun_restore', 'test:mesh::proxy_ingress_namespace',
+                       'test:mesh::review_retire_ownership'):
             self.assertIn(target, found)
 
     def test_review_wrappers_keep_their_required_mounts(self):
@@ -294,7 +303,7 @@ class IgnoredSelection(unittest.TestCase):
         for name in ('review_j529_failed_cleanup_does_not_cache_previous_success',
                      'review_j485c_changed_file_invalidates_success'):
             self.assertNotIn(name, found.get('lib', {}))
-        routes = found['test:restart_route_ownership']
+        routes = found['test:mesh::restart_route_ownership']
         self.assertNotIn('review_j529_networkd_reload_recovers_all_peers', routes)
         self.assertIn('review_j529_repair_does_not_follow_a_reused_interface_name', routes)
         self.assertIn('fallback_after_unobserved_deletion_repairs_inventory', found['lib'])
@@ -323,9 +332,9 @@ class IgnoredSelection(unittest.TestCase):
         self.assertIn('mesh-dns', manifest['features']['default'])
         self.assertNotIn('mesh-dns-spike', manifest['features'])
         self.assertNotIn('mesh-dns', shared)
-        self.assertIn('mesh-dns', p.TARGET_FEATURES[('infraternal-plugin-mesh', 'test:dns')])
+        self.assertIn('mesh-dns', p.TARGET_FEATURES[('infraternal-plugin-mesh', 'test:mesh::dns')])
         self.assertIn('mesh-dns', p.TARGET_FEATURES[
-            ('infraternal-plugin-mesh', 'test:review_authorized_reenrollment')])
+            ('infraternal-plugin-mesh', 'test:mesh::review_authorized_reenrollment')])
 
     def test_mesh_dns_is_forwarded_to_both_shipping_roles(self):
         """A rootless node and the coordinator both need DNS in their normal mesh build."""
@@ -343,9 +352,11 @@ class IgnoredSelection(unittest.TestCase):
         entries = p.builds({'mesh'})
         shared = next(args for args, provides in entries if provides == 'infraternal-plugin-mesh')
         dns = next(args for args, provides in entries
-                   if provides == ('infraternal-plugin-mesh', 'test:dns'))
+                   if provides == ('infraternal-plugin-mesh', 'test:mesh::dns'))
         self.assertIn('--no-default-features', shared)
         self.assertIn('--no-default-features', dns)
+        # Cargo builds the combined target; the module part only picks which copy runs it.
+        self.assertEqual(dns[dns.index('--test') + 1], 'mesh')
         self.assertIn('mesh-dns', dns[dns.index('--features') + 1])
         self.assertIn('test-support', dns[dns.index('--features') + 1])
 
@@ -598,9 +609,9 @@ class Builds(unittest.TestCase):
         self.assertIn('infraternal-plugin-mesh', provided)
         # Single-target builds come last, in name order.
         self.assertEqual(provided[-3:], [
-            ('infraternal-plugin-mesh', 'test:dns'),
-            ('infraternal-plugin-mesh', 'test:ipv6_disabled'),
-            ('infraternal-plugin-mesh', 'test:review_authorized_reenrollment'),
+            ('infraternal-plugin-mesh', 'test:mesh::dns'),
+            ('infraternal-plugin-mesh', 'test:mesh::ipv6_disabled'),
+            ('infraternal-plugin-mesh', 'test:mesh::review_authorized_reenrollment'),
         ])
         self.assertNotIn('infraternal-plugin-remote', provided)
 
@@ -650,16 +661,18 @@ class Builds(unittest.TestCase):
 
         outputs = iter([
             '\n'.join([artifact('crates/plugins/mesh', 'test', 'kernel', '/w/kernel'),
-                       artifact('crates/plugins/mesh', 'test', 'dns', '/w/dns-without-feature'),
+                       artifact('crates/plugins/mesh', 'test', 'mesh', '/w/mesh-workspace'),
                        artifact('crates/plugins/proxy', 'lib', 'proxy', '/w/proxy'),
                        artifact('crates/plugins/mesh', 'example', 'kernel_node', '/w/example', test=False),
                        artifact('/elsewhere', 'lib', 'x', '/w/outside')]),
             '\n'.join([artifact('crates/plugins/mesh', 'test', 'kernel', '/m/kernel'),
-                       artifact('crates/plugins/mesh', 'test', 'review_authorized_reenrollment', '/m/reenroll'),
+                       artifact('crates/plugins/mesh', 'test', 'mesh', '/m/mesh-shared'),
                        artifact('crates/plugins/proxy', 'lib', 'proxy', '/m/not-mesh')]),
-            artifact('crates/plugins/mesh', 'test', 'dns', '/d/dns'),
-            artifact('crates/plugins/mesh', 'test', 'ipv6_disabled', '/i/ipv6'),
-            artifact('crates/plugins/mesh', 'test', 'review_authorized_reenrollment', '/r/reenroll'),
+            # One DNS-featured copy of the combined target per module that asks for it.
+            artifact('crates/plugins/mesh', 'test', 'mesh', '/d/mesh-dns'),
+            artifact('crates/plugins/mesh', 'test', 'mesh', '/i/mesh-dns'),
+            '\n'.join([artifact('crates/plugins/mesh', 'test', 'mesh', '/r/mesh-dns'),
+                       artifact('crates/plugins/mesh', 'test', 'kernel', '/r/not-this-target')]),
         ])
         calls = []
 
@@ -677,9 +690,11 @@ class Builds(unittest.TestCase):
         self.assertIn('--examples', uplift[0])
         self.assertNotIn('--tests', uplift[0])
         self.assertEqual(found, {('crates/plugins/mesh', 'test:kernel'): '/m/kernel',
-                                 ('crates/plugins/mesh', 'test:dns'): '/d/dns',
-                                 ('crates/plugins/mesh', 'test:ipv6_disabled'): '/i/ipv6',
-                                 ('crates/plugins/mesh', 'test:review_authorized_reenrollment'): '/r/reenroll',
+                                 ('crates/plugins/mesh', 'test:mesh'): '/m/mesh-shared',
+                                 ('crates/plugins/mesh', 'test:mesh::dns'): '/d/mesh-dns',
+                                 ('crates/plugins/mesh', 'test:mesh::ipv6_disabled'): '/i/mesh-dns',
+                                 ('crates/plugins/mesh', 'test:mesh::review_authorized_reenrollment'):
+                                     '/r/mesh-dns',
                                  ('crates/plugins/proxy', 'lib'): '/w/proxy'})
 
 
@@ -970,6 +985,33 @@ class Lifecycle(unittest.TestCase):
                                        {entry: 'needs a second uid'})
         self.assertEqual(missing, [])
         self.assertEqual([run[0] for run in runs], ['infraternal-plugin-mesh test:gotatun_tun_owner other'])
+
+    def test_combined_target_modules_take_only_their_own_tests(self):
+        """A module key runs only its module's tests, from its own build when it has one (#798)."""
+        listings = {'/b/shared': 'dns::up: test\nstore::up: test\nstore::down: test\n',
+                    '/b/dns': 'dns::up: test\nstore::up: test\n'}
+        listed = []
+
+        def fake(command, *_args, **_kwargs):
+            """Answer `--list` for whichever binary was asked, and count the listings."""
+            listed.append(command[4])
+            return subprocess.CompletedProcess(command, 0, listings[command[4]], '')
+
+        binaries = {('crates/plugins/mesh', 'test:mesh'): '/b/shared',
+                    ('crates/plugins/mesh', 'test:mesh::dns'): '/b/dns'}
+        candidates = {'test:mesh::dns': {'up': 'namespace'}, 'test:mesh::store': {'up': 'namespace'},
+                      'test:mesh::naming': {'up': 'namespace'}}
+        with mock.patch.object(p, 'run_sandboxed', side_effect=fake), \
+                mock.patch.object(p, 'privileged_ignored', return_value=candidates), \
+                mock.patch.object(p, 'NOT_COVERED_TESTS', {}):
+            runs, missing = p.plan(Path('/clone'), {'mesh'}, binaries, {}, Path('/s'), Path('/t'), [])
+        self.assertEqual(sorted((run[0], run[2]) for run in runs), [
+            ('infraternal-plugin-mesh test:mesh::dns dns::up', '/b/dns'),
+            ('infraternal-plugin-mesh test:mesh::store store::up', '/b/shared')])
+        # A module whose tests the shared binary lacks is reported, not borrowed from another module.
+        self.assertEqual(missing, ['infraternal-plugin-mesh test:mesh::naming up (selected but not in the test binary)'])
+        # One listing per binary, however many modules share it.
+        self.assertEqual(sorted(listed), ['/b/dns', '/b/shared'])
 
     def test_stale_not_covered_entry_fails(self):
         """An entry whose test no longer exists fails the row, so the list only shrinks."""

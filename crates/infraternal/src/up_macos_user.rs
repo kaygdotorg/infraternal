@@ -41,7 +41,7 @@ use super::{
 };
 use crate::cli::output::{CommandResult, CommandState, Exit, Progress, emit};
 use crate::install_check;
-use crate::shell_path::LoginShell;
+use crate::shell_path::{self, LoginShell};
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use infraternal_plugin_api::elevation_prompt::ElevationPrompt;
 use infraternal_plugin_mesh::{
@@ -151,7 +151,13 @@ impl Paths {
     }
 }
 
-/// Add the installed command to future interactive shell sessions if the user agrees.
+/// Put the installed command on PATH for future terminals, asking before any change.
+///
+/// Standard locations come first (see [`crate::shell_path`]): when a user command directory
+/// such as `~/.local/bin` is already on PATH, the question offers a link there and no startup
+/// file changes. Otherwise it offers to edit the shell's startup file, but only after checking
+/// the file can be written; when it can't, the file, the reason and the exact line are printed
+/// instead of a question that would fail.
 async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
     if cancelled.check().is_err() {
         return;
@@ -159,55 +165,135 @@ async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
     let Some(directory) = paths.binary.parent() else {
         return;
     };
-    if env::var_os("PATH")
-        .is_some_and(|path| env::split_paths(&path).any(|entry| entry == directory))
+    let search_path = env::var_os("PATH");
+    if search_path
+        .as_ref()
+        .is_some_and(|path| env::split_paths(path).any(|entry| entry == directory))
     {
         return;
     }
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return;
     }
-    let shell = login_shell(nix::unistd::Uid::current().as_raw());
+    let uid = nix::unistd::Uid::current().as_raw();
+    let candidates =
+        shell_path::user_bin_directories(&paths.home, env::var_os("XDG_BIN_HOME").as_deref());
+    match shell_path::link_directory(&candidates, search_path.as_deref(), uid, &paths.binary) {
+        Some(shell_path::CommandLink::Present(_)) => return,
+        Some(shell_path::CommandLink::Missing(link)) => {
+            let folder = link.parent().unwrap_or(&link);
+            let question = format!(
+                "Link infraternal into {}, which is already on your PATH?",
+                shell_path::display_path(folder)
+            );
+            if !ask(&question, cancelled).await {
+                return;
+            }
+            let mut stderr = io::stderr().lock();
+            let _ = match shell_path::link_command(&link, &paths.binary) {
+                Ok(()) => writeln!(
+                    stderr,
+                    "{}",
+                    done("infraternal is ready in every terminal.")
+                ),
+                Err(error) => writeln!(
+                    stderr,
+                    "{}",
+                    failed(&format!(
+                        "Could not create {}: {error}. Run infraternal with the full path shown above.",
+                        shell_path::display_path(&link)
+                    ))
+                ),
+            };
+            return;
+        }
+        None => {}
+    }
+    let shell = login_shell(uid);
+    let Ok(line) = shell.path_line(directory) else {
+        return;
+    };
     let zdotdir = env::var_os("ZDOTDIR");
     let xdg_config_home = env::var_os("XDG_CONFIG_HOME");
-    let Some(config) =
-        shell.startup_file(&paths.home, zdotdir.as_deref(), xdg_config_home.as_deref())
-    else {
-        if let Ok(line) = shell.path_line(directory) {
-            let mut stderr = io::stderr().lock();
+    let (Some(config), Some(shell_name)) = (
+        shell.startup_file(&paths.home, zdotdir.as_deref(), xdg_config_home.as_deref()),
+        shell.prompt_name(),
+    ) else {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "\nTo run infraternal by name, add this line to your shell configuration:\n  {line}"
+        );
+        return;
+    };
+    let shown = shell_path::display_path(&config);
+    let startup = match shell_path::inspect_startup_file(&config, uid) {
+        Ok(startup) => startup,
+        Err(reason) => {
             let _ = writeln!(
-                stderr,
-                "\nAdd this line to your shell configuration: {line}"
+                io::stderr().lock(),
+                "\n{shown} {reason}, so infraternal leaves it alone.\nTo run infraternal by name, add this line where that file is managed:\n  {line}"
             );
+            return;
         }
-        return;
     };
-    let Some(shell_name) = shell.prompt_name() else {
-        return;
+    let question = if startup.target == config {
+        format!("Add infraternal to PATH in {shown} for new {shell_name} sessions?")
+    } else {
+        format!(
+            "Add infraternal to PATH in {} (linked from {shown}) for new {shell_name} sessions?",
+            shell_path::display_path(&startup.target)
+        )
     };
+    if !ask(&question, cancelled).await {
+        return;
+    }
     let mut stderr = io::stderr().lock();
-    let prompt = format!("Add infraternal to PATH for new {shell_name} sessions? [y/N] ");
-    if write!(stderr, "\n{prompt}")
+    let _ = match shell_path::append_path_line(&startup, &line, uid) {
+        Ok(()) => writeln!(
+            stderr,
+            "{}",
+            done("Open a new terminal to run infraternal.")
+        ),
+        Err(error) => writeln!(
+            stderr,
+            "{}\n  {line}",
+            failed(&format!(
+                "Could not update {}: {error}. Add this line to it yourself:",
+                shell_path::display_path(&startup.target)
+            ))
+        ),
+    };
+}
+
+/// A finished step on terminal stderr: `✓ text` with the mark in the good color.
+fn done(text: &str) -> String {
+    outcome(infraternal_plugin_api::present::Glyph::Done, text)
+}
+
+/// A step that did not work on terminal stderr: `✗ text` with the mark in the failure color.
+fn failed(text: &str) -> String {
+    outcome(infraternal_plugin_api::present::Glyph::Failed, text)
+}
+
+/// Style one outcome line for stderr with the shared marks (#833).
+fn outcome(mark: infraternal_plugin_api::present::Glyph, text: &str) -> String {
+    crate::cli::output::stderr_status(mark, text)
+}
+
+/// Print a yes/no question on the terminal and wait for the answer, which defaults to no.
+async fn ask(question: &str, cancelled: &Cancellation) -> bool {
+    let style = infraternal_plugin_api::present::OutputStyle::detect(true);
+    let question =
+        infraternal_plugin_api::present::question(question, "y/N", style.unicode, style.color);
+    let mut stderr = io::stderr().lock();
+    if write!(stderr, "\n{question}")
         .and_then(|()| stderr.flush())
         .is_err()
     {
-        return;
+        return false;
     }
     drop(stderr);
-    if cancelled.confirm_on_terminal().await {
-        let mut stderr = io::stderr().lock();
-        match add_to_shell_path(&config, directory, shell) {
-            Ok(()) => {
-                let _ = writeln!(stderr, "Open a new terminal to run infraternal.");
-            }
-            Err(_) => {
-                let _ = writeln!(
-                    stderr,
-                    "Could not update the shell configuration file. Run infraternal with the full path shown above."
-                );
-            }
-        }
-    }
+    cancelled.confirm_on_terminal().await
 }
 
 /// Find the login shell from the environment, then the account record.
@@ -219,34 +305,11 @@ fn login_shell(uid: u32) -> LoginShell {
     LoginShell::detect(env::var_os("SHELL").as_deref(), account_shell.as_deref())
 }
 
-/// Append one shell-safe PATH line. Refuse special files, links and other users' files.
-fn add_to_shell_path(config: &Path, directory: &Path, shell: LoginShell) -> io::Result<()> {
-    /// Bound the read before scanning for the existing entry.
-    const LIMIT: usize = 1024 * 1024;
-    let line = shell.path_line(directory)?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(config)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.uid() != nix::unistd::Uid::current().as_raw() {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    file.lock()?;
-    let mut previous = String::new();
-    (&file)
-        .take(LIMIT as u64 + 1)
-        .read_to_string(&mut previous)?;
-    if previous.len() > LIMIT {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    if !previous.lines().any(|existing| existing == line) {
-        writeln!(&file, "\n{line}")?;
-    }
-    Ok(())
+/// The `infraternal` links this install placed in standard user command directories.
+fn command_links(paths: &Paths) -> Vec<PathBuf> {
+    let candidates =
+        shell_path::user_bin_directories(&paths.home, env::var_os("XDG_BIN_HOME").as_deref());
+    shell_path::command_links(&candidates, &paths.binary)
 }
 
 /// Whether a path exists, without following a final link.
@@ -349,7 +412,10 @@ pub(crate) async fn run(
     let uid = nix::unistd::Uid::current().as_raw();
     if uid == 0 || nix::unistd::Uid::effective().is_root() {
         eprintln!(
-            "infraternal up: run this as the person who uses this Mac, without sudo. For a Mac without a logged-in user, use infraternal up --system."
+            "{}",
+            failed(
+                "Run infraternal up as the person who uses this Mac, without sudo. For a Mac without a logged-in user, use infraternal up --system."
+            )
         );
         return Err(Failure::InstallConflict);
     }
@@ -362,7 +428,12 @@ pub(crate) async fn run(
     let sudo = trusted_tool(&SUDO_CANDIDATES, Failure::SudoUnavailable)?;
     let paths = Paths::for_uid(uid).map_err(|_| Failure::LocalState)?;
     let _lock = paths.lock().map_err(|error| {
-        eprintln!("Could not lock this account for installation: {error}");
+        eprintln!(
+            "{}",
+            failed(&format!(
+                "Could not lock this account for installation: {error}"
+            ))
+        );
         Failure::InstallConflict
     })?;
     if let Some(refusal) = joined_elsewhere(&paths, &origin) {
@@ -373,7 +444,18 @@ pub(crate) async fn run(
     check_server(&server).await?;
     if env::var_os("INFRATERNAL_INSTALLER_JOIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
         if installer_already_joined(&paths, uid, &origin, &executable)? {
-            println!("This Mac already uses this release with {origin}.");
+            let style =
+                infraternal_plugin_api::present::OutputStyle::detect(io::stdout().is_terminal());
+            println!(
+                "{}",
+                infraternal_plugin_api::present::status_line(
+                    infraternal_plugin_api::present::Glyph::Done,
+                    infraternal_plugin_api::present::Tone::Good,
+                    &format!("This Mac already uses this release with {origin}."),
+                    style.unicode,
+                    style.color,
+                )
+            );
             return Ok(ExitCode::SUCCESS);
         }
     } else if let Some(outcome) = refresh_existing(
@@ -453,7 +535,7 @@ pub(crate) async fn run(
         )
         .with_text_message(joined_message(&hostname))
         .with_body(format!(
-            "Server   {origin}\nMode     Runs while you're signed in to this Mac\nCommand  {}",
+            "Server   {origin}\nMode     Runs while you're logged in\nCommand  {}",
             paths.binary.display()
         )),
         json_output,
@@ -530,18 +612,27 @@ fn installer_already_joined(
             Ok(true) => return Ok(true),
             Ok(false) => {
                 eprintln!(
-                    "This Mac has this release, but its infraternal agent is not running. Sign in again to start it."
+                    "{}",
+                    failed(
+                        "This Mac has this release, but its infraternal agent is not running. Log in again to start it."
+                    )
                 );
             }
             Err(_) => {
                 eprintln!(
-                    "This Mac has this release, but launchd could not report its agent state."
+                    "{}",
+                    failed(
+                        "This Mac has this release, but launchd could not report its agent state."
+                    )
                 );
             }
         }
         return Err(Failure::InstallConflict);
     }
-    eprintln!("This Mac already has an installation. Manage it before joining again.");
+    eprintln!(
+        "{}",
+        failed("This Mac already has an installation. Manage it before joining again.")
+    );
     Err(Failure::InstallConflict)
 }
 
@@ -592,7 +683,13 @@ async fn wait_for_local_network(state: &Path, json_output: bool) -> Option<Local
     ];
     eprint!(
         "\n{}",
-        infraternal_plugin_api::present::next_steps(&steps, 0, 80, style.unicode)
+        infraternal_plugin_api::present::styled_next_steps(
+            &steps,
+            0,
+            80,
+            style.unicode,
+            style.color
+        )
     );
     let progress = Progress::start(
         format!("Waiting up to {} seconds", LOCAL_NETWORK_WAIT.as_secs()),
@@ -605,7 +702,7 @@ async fn wait_for_local_network(state: &Path, json_output: bool) -> Option<Local
     .await;
     drop(progress);
     if last == Some(LocalNetwork::Allowed) {
-        eprintln!("\nLocal Network access allowed.\n");
+        eprintln!("\n{}\n", done("Local Network access allowed."));
     } else {
         let message = "Local Network access is off. To connect directly to nearby mesh hosts, turn on infraternal in System Settings > Privacy & Security > Local Network.";
         eprintln!(
@@ -843,8 +940,9 @@ impl Refreshed {
                 "local_network": self.local_network.map(LocalNetwork::word),
             }),
         )
+        // Aligned pairs like the join result; the headline already says it was updated.
         .with_body(format!(
-            "User mode updated to this build.\nService: active ({AGENT_LABEL})\nCommand: {}",
+            "Mode     Runs while you're logged in\nService  active ({AGENT_LABEL})\nCommand  {}",
             paths.binary.display()
         ))
     }
@@ -2254,6 +2352,7 @@ pub(crate) fn review_uninstall(uid: u32) -> io::Result<UninstallReview> {
     };
     let mut targets = checked_uninstall_paths(&paths, uid)?;
     let helper = macos_helper::registration_for_current_user()?;
+    targets.extend(command_links(&paths));
     targets.push(paths.base.clone());
     targets.extend(infraternal_shim::runtime_dir::review_managed_macos_session_dir(&paths.state)?);
     let foreign_logs = match checked_logs(&paths.logs, uid) {
@@ -2455,6 +2554,11 @@ fn uninstall(paths: &Paths, uid: u32, host: &str, keep_state: bool) -> io::Resul
         }
     }
     infraternal_shim::runtime_dir::remove_managed_macos_session_dir(&paths.state)?;
+    // The PATH link `up` may have placed in `~/.local/bin` or a sibling; only a link that
+    // still points at this install's binary is removed.
+    for link in command_links(paths) {
+        shell_path::remove_command_link(&link, &paths.binary)?;
+    }
     let mut left = Vec::new();
     match checked_logs(&paths.logs, uid) {
         Ok(true) => {

@@ -130,9 +130,9 @@ test("ended strips name actual signals and preserve recorded ordinary exit codes
   expect(endedStripText(undefined)).toBe("Session ended");
   expect(endedStripText(-1)).toBe("Stopped by signal 1");
   expect(endedStripText(-9)).toBe("Stopped by signal 9");
-  expect(endedStripText(0)).toBe("Session ended · Exit 0");
-  expect(endedStripText(3)).toBe("Session ended · Exit 3");
-  expect(endedStripText(129)).toBe("Session ended · Exit 129");
+  expect(endedStripText(0)).toBe("Session ended with exit 0");
+  expect(endedStripText(3)).toBe("Session ended with exit 3");
+  expect(endedStripText(129)).toBe("Session ended with exit 129");
 });
 
 test("the account's connection limit is left to the page's own notice, not repeated per terminal (#523)", () => {

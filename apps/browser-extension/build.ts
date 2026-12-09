@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Bundle the same source for both MV3 targets and produce stable, unsigned release inputs. */
-import { chmod, copyFile, mkdir, mkdtemp, rm, utimes } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { join, relative, resolve } from "node:path";
 import pkg from "./package.json";
+import { pageStyles } from "./page-styles";
 
 /** Keep Firefox updates tied to one permanent add-on ID. */
 const firefoxId = "browser-peer@infraternal.com";
@@ -51,6 +52,9 @@ function manifest(browser: Browser, version: string, release: boolean) {
   };
 }
 
+/** The product's default font face, at the path its stylesheet (apps/tracer/style.css) names. */
+const FONT = "fonts/maple-mono-nf/roman.latin.woff2";
+
 /** The command line after `bun run build.ts`. */
 const args = Bun.argv.slice(2);
 /**
@@ -59,20 +63,30 @@ const args = Bun.argv.slice(2);
  * shown to people, in the page, the docs or package names (owner 2026-12-08: no version numbers on the extension yet).
  */
 const release = args[0] === "--release";
-const [output = "dist", releaseVersion, ...extra] = release ? args.slice(1) : args;
+/**
+ * `--server <output>` is the preview build plus one zip per browser, named without a version: the packages a server
+ * offers at /downloads/ for loading by hand (scripts/release/web-archive, #784). No Firefox update feed: an add-on
+ * loaded by hand never updates from it, and a newer server ships a newer zip.
+ */
+const server = args[0] === "--server";
+const [output = "dist", releaseVersion, ...extra] = release || server ? args.slice(1) : args;
 const version = release ? releaseVersion : pkg.version;
 if (extra.length || (!release && releaseVersion) || !version || (!release && output.startsWith("https:")) ||
+    (server && !args[1]) ||
     !/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(version) ||
     version === "0.0.0" || version.split(".").some((part) => Number(part) > 65_535)) {
-  throw new Error("Use: bun run build.ts [output] or bun run build.ts --release <output> <major.minor.patch>. The server is chosen in the extension, not at build time.");
+  throw new Error("Use: bun run build.ts [output], bun run build.ts --server <output> or bun run build.ts --release <output> <major.minor.patch>. The server is chosen in the extension, not at build time.");
 }
 /** Keep both browser outputs under one absolute output path. */
 const root = resolve(output);
 await mkdir(root, { recursive: true });
 
+/** The files every package holds besides the bundled scripts, which `build` lists from the bundler's output. */
+const STATIC_ENTRIES = ["icon-192.png", "icon-32.png", "manifest.json", FONT, "setup.css", "setup.html", "signature-core_bg.wasm"];
+
 /** Pin ZIP entry order, timestamps, modes and compression so time and directory do not change the archive. */
-async function archive(directory: string, finalPath: string): Promise<void> {
-  const entries = ["background.js", "content.js", "icon-192.png", "icon-32.png", "manifest.json", "setup.html", "setup.js", "signature-core_bg.wasm"];
+async function archive(directory: string, finalPath: string, scripts: string[]): Promise<void> {
+  const entries = [...scripts, ...STATIC_ENTRIES].sort();
   const epoch = new Date("2000-01-01T00:00:00Z");
   for (const entry of entries) {
     const path = join(directory, entry);
@@ -96,32 +110,56 @@ async function archive(directory: string, finalPath: string): Promise<void> {
 async function build(browser: Browser, signature: string): Promise<void> {
   const outdir = join(root, browser);
   await mkdir(outdir, { recursive: true });
-  const result = await Bun.build({
-    entrypoints: ["src/background.ts", "src/content.ts", "src/setup.ts"],
-    target: "browser",
+  /** What both bundles share: the browser, the minifier and the locally built signer. */
+  const common = {
+    target: "browser" as const,
     outdir,
-    format: "iife",
     minify: true,
-    naming: { asset: "[name].[ext]" },
     plugins: [{
       name: "extension-signature",
-      setup(builder) {
+      setup(builder: Bun.PluginBuilder) {
         builder.onResolve({ filter: /^#extension-signature$/ }, () => ({ path: join(signature, "signature-core.js") }));
       },
     }],
     define: { TARGET_BROWSER: JSON.stringify(browser) },
+  };
+  // Classic scripts: the content script and the head scheme script cannot be modules (a content script is never a
+  // module; a module in the head would run after the first paint). The background worker stays with them.
+  const classic = await Bun.build({
+    ...common,
+    entrypoints: ["src/background.ts", "src/content.ts", "src/scheme.ts"],
+    format: "iife",
+    naming: "[name].[ext]",
   });
-  if (!result.success) throw new AggregateError(result.logs, `${browser} build failed`);
+  if (!classic.success) throw new AggregateError(classic.logs, `${browser} build failed`);
+  // The setup page and its backdrop worker as modules split into shared chunks: both use the glyph-field renderer,
+  // which the page needs for its no-worker fallback and the worker for drawing, so it ships once instead of twice.
+  // Flat entry names: the backdrop loads its worker as `faulty-terminal.worker.js` next to the page.
+  const page = await Bun.build({
+    ...common,
+    entrypoints: ["src/setup.ts", "../../packages/ui/src/faulty-terminal.worker.ts"],
+    format: "esm",
+    splitting: true,
+    naming: { entry: "[name].[ext]", chunk: "shared-[hash].[ext]", asset: "[name].[ext]" },
+  });
+  if (!page.success) throw new AggregateError(page.logs, `${browser} build failed`);
+  /** Every bundled script, as a path inside the package. */
+  const scripts = [...classic.outputs, ...page.outputs].map((output) => relative(outdir, output.path));
   await Bun.write(join(outdir, "manifest.json"), JSON.stringify(manifest(browser, version!, release), null, 2) + "\n");
   await Promise.all([
     copyFile("../tracer/icons/dark-32.png", join(outdir, "icon-32.png")),
     copyFile("../tracer/icons/dark-192.png", join(outdir, "icon-192.png")),
     copyFile(join(signature, "signature-core_bg.wasm"), join(outdir, "signature-core_bg.wasm")),
     copyFile("src/setup.html", join(outdir, "setup.html")),
+    mkdir(join(outdir, "fonts/maple-mono-nf"), { recursive: true })
+      .then(() => copyFile("../tracer/fonts/maple-mono-nf/roman.latin.woff2", join(outdir, FONT))),
+    writeFile(join(outdir, "setup.css"), await pageStyles()),
   ]);
   if (release) {
     const channel = browser === "chromium" ? "chrome-private" : "firefox-signing";
-    await archive(outdir, join(root, `infraternal-${channel}-${version}.zip`));
+    await archive(outdir, join(root, `infraternal-${channel}-${version}.zip`), scripts);
+  } else if (server) {
+    await archive(outdir, join(root, `infraternal-browser-extension-${browser}.zip`), scripts);
   }
 }
 

@@ -121,11 +121,11 @@ for (const size of [
 
         // All 5 rows have distinct hints; IDs appear only on the two colliding rows.
         expect(new Set(metrics.map((m) => m.hint)).size).toBe(5);
-        expect(metrics[0]?.hint).toBe("online · added 5m ago · macOS · user");
-        expect(metrics[1]?.hint).toBe("offline · seen 2h ago · macOS · user");
-        expect(metrics[2]?.hint).toBe("offline · seen 1d ago · macOS · system");
-        expect(metrics[3]?.hint).toBe("offline · added 3d ago · macOS · user · 444444");
-        expect(metrics[4]?.hint).toBe("offline · added 3d ago · macOS · user · 555555");
+        expect(metrics[0]?.hint).toBe("online, added 5m ago, macOS, user");
+        expect(metrics[1]?.hint).toBe("offline, seen 2h ago, macOS, user");
+        expect(metrics[2]?.hint).toBe("offline, seen 1d ago, macOS, system");
+        expect(metrics[3]?.hint).toBe("offline, added 3d ago, macOS, user, 444444");
+        expect(metrics[4]?.hint).toBe("offline, added 3d ago, macOS, user, 555555");
 
         for (const m of metrics) {
           expect(m.hintVisible, `${m.action} hint visible`).toBe(true);

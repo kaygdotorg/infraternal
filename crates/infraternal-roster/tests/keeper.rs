@@ -679,3 +679,25 @@ fn create_refuses_reuse_and_wrong_key() {
         Err(KeeperError::Refused(_))
     ));
 }
+
+/// A peer with only the genesis pin (a fresh browser, #580) catches up through the keeper's
+/// genesis and its changes, one page at a time; a short page means the head.
+#[test]
+fn genesis_and_change_pages_catch_a_fresh_peer_up() {
+    let (fx, mut keeper, _dir) = keeper();
+    for _ in 0..3 {
+        let (proposal, _) = add_proposal(&fx, &keeper);
+        keeper.order(&proposal, &common::SystemClock).unwrap();
+    }
+    let mut peer = Verifier::from_genesis(&keeper.genesis().unwrap(), &fx.pin).unwrap();
+    let first = keeper.changes_page(0, 2).unwrap();
+    assert_eq!(first.len(), 2);
+    for change in &first {
+        assert_eq!(peer.offer(change).unwrap(), Offer::Applied);
+    }
+    let rest = keeper.changes_page(peer.head().generation, 2).unwrap();
+    assert_eq!(rest.len(), 1, "a short page reaches the head");
+    assert_eq!(peer.offer(&rest[0]).unwrap(), Offer::Applied);
+    assert_eq!(peer.head(), keeper.head());
+    assert_eq!(keeper.changes_page(3, 2).unwrap(), Vec::<Vec<u8>>::new());
+}

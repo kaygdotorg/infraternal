@@ -18,9 +18,12 @@
 /* Windows sit edge to edge and a hairline parts them (the Lines edges, the only style since 2026-12-08, #803). */
 .sh-main .sh-column > .ui-window { border: 0; border-radius: 0; }
 .sh-main .sh-column > .ui-window ~ .ui-window { border-block-start: 1px solid var(--sh-line); }
-.sh-main:not([data-covering]) .sh-column:not([hidden]) ~ .sh-column:not([hidden]) {
-  border-inline-start: 1px solid var(--sh-line);
-  box-sizing: border-box;
+/* Between columns the hairline is a line laid over the window's left edge, taking no width from anything. A window is placed at
+   its column's full width (window-strip.on-demand.ts): a border on the column pushed the window a pixel right and past the column
+   and the screen (x 1441 in a 1440 px window, #580 comment 132910), and a border on the window took a pixel from its header, which
+   then folded its actions into the menu one pixel early. A window that is maximised or flying has left its column and has no seam. */
+.sh-main:not([data-covering]) .sh-column:not([hidden]) ~ .sh-column:not([hidden]) > .ui-window:not([data-maximised], [data-flying])::after {
+  content: ""; position: absolute; z-index: 1; inset-block: 0; inset-inline-start: 0; width: 1px; background: var(--sh-line); pointer-events: none;
 }
 .sh-main .sh-column > .ui-window[data-active] .ui-window-pill {
   border-color: var(--accent);

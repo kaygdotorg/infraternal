@@ -22,7 +22,7 @@ export function openShellEntries(cx: Ctx): PaletteEntry[] {
   const details = hostRowDetails(hosts);
   return hosts.map((host) => {
     const info = details.get(host.id);
-    const hint = info?.detail || "terminal · ssh · console";
+    const hint = info?.detail || "terminal, ssh, console";
     return {
       group: "Console",
       glyph: "›_",
@@ -47,8 +47,8 @@ export function hostEntries(cx: Ctx): PaletteEntry[] {
     const info = details.get(host.id);
     if (host.state) {
       const canForget = removal?.label() && removal.forget;
-      const baseHint = host.state === "pending" ? "removal pending · access revoked" : canForget ? "unreachable" : "removed · unreachable, cleanup stopped";
-      const hint = info?.duplicated && info.detail ? `${baseHint} · ${info.detail}` : baseHint;
+      const baseHint = host.state === "pending" ? "removal pending, access revoked" : canForget ? "unreachable" : "removed, unreachable, cleanup stopped";
+      const hint = info?.duplicated && info.detail ? `${baseHint}, ${info.detail}` : baseHint;
       out.push({
         group: "Hosts",
         glyph: canForget ? "×" : "…",
@@ -60,7 +60,7 @@ export function hostEntries(cx: Ctx): PaletteEntry[] {
       continue;
     }
     if (host.id !== "embedded" && removal?.label()) {
-      const hint = info?.detail || "revoke access · uninstall";
+      const hint = info?.detail || "revoke access, uninstall";
       out.push({
         group: "Hosts",
         glyph: "×",
@@ -72,13 +72,13 @@ export function hostEntries(cx: Ctx): PaletteEntry[] {
       });
     }
     // The consent for full access: found by typing, like every action; it opens the machine's details on the row.
-    if (cx.adapters.privilege && !cx.adapters.privilege.isFull(host.name)) out.push({ group: "Hosts", glyph: "✓", icon: ICON_KEY, label: `Allow full access on ${host.name}`, hint: "host · privileged access", action: `canvas:access:${encodeURIComponent(host.name)}`, queryOnly: true });
+    if (cx.adapters.privilege && !cx.adapters.privilege.isFull(host.name)) out.push({ group: "Hosts", glyph: "✓", icon: ICON_KEY, label: `Allow full access on ${host.name}`, hint: "host, privileged access", action: `canvas:access:${encodeURIComponent(host.name)}`, queryOnly: true });
   }
   // A phone or tablet can be removed like a host, but it has no terminal and no uninstall, so that is the only row it gets (#580).
   for (const device of devices) {
     if (removal?.label()) {
       const info = details.get(device.id);
-      const hint = info?.detail || "device · revoke access";
+      const hint = info?.detail || "device, revoke access";
       out.push({
         group: "Hosts",
         glyph: "×",
@@ -94,7 +94,7 @@ export function hostEntries(cx: Ctx): PaletteEntry[] {
   // while the Mesh draws each host as a card; a big mesh has no card to put the field on.
   const meshView = cx.views.get("mesh");
   if (cx.mesh && cx.adapters.mesh?.status() === "ready" && meshView && !isFreeView(meshView.view)) {
-    for (const name of cx.adapters.mesh.data().nodes.keys()) out.push({ group: "Mesh", glyph: "✎", icon: SESSION_ICON.rename, label: `Rename ${name}`, hint: "mesh · host · name", action: `canvas:rename:${encodeURIComponent(name)}` });
+    for (const name of cx.adapters.mesh.data().nodes.keys()) out.push({ group: "Mesh", glyph: "✎", icon: SESSION_ICON.rename, label: `Rename ${name}`, hint: "mesh, host, name", action: `canvas:rename:${encodeURIComponent(name)}` });
   }
   return out;
 }

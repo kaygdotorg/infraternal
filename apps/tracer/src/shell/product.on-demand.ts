@@ -153,7 +153,9 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     canSave = status === "ready";
     if (message) core.toast.show({ message, tone: "error" });
   }) : undefined;
-  registerConsole(registry, services.console);
+  // A refused terminal whose way forward is a host (a rootless server, a host whose identity no longer matches) opens
+  // the add-host window from its notice.
+  registerConsole(registry, { ...services.console, addHost: () => shell?.open(addHostTarget) });
   registerMesh(registry, { core, mesh, actions: connection, peopleAdmin: services.peopleAdmin });
   registerAddHosts(registry, services.addHosts);
   registerDocs(registry, core.toast);
@@ -254,7 +256,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
         : undefined;
     if (!node) return undefined;
     return {
-      id: "machine", label: node.name, detail: [node.state === "offline" ? "Offline" : "Online", node.address].filter(Boolean).join(" · "), icon: ICON.host,
+      id: "machine", label: node.name, detail: [node.state === "offline" ? "Offline" : "Online", node.address].filter(Boolean).join(", "), icon: ICON.host,
       run: () => mounted.open({ section: "mesh", kind: "node", ref: String(node.id) }, "follow"),
     };
   };

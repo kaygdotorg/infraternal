@@ -43,7 +43,7 @@ export function createTree(cx: Ctx): TreeModule {
     const active = state.activeWin?.model.id;
     return outline!.rows().filter((row) => row.groups.some((g) => c.wins.has(g.windowId))).flatMap((row) => [
       { id: `st:${row.id}`, label: row.title, glyph: "▣", meta: String(row.groups.length) },
-      ...(row.groups.some((g) => g.windowId === active) ? row.groups.map((g) => ({ id: g.windowId, label: g.title, glyph: "·", depth: 1 as const })) : []),
+      ...(row.groups.some((g) => g.windowId === active) ? row.groups.map((g) => ({ id: g.windowId, label: g.title, glyph: "◦", depth: 1 as const })) : []),
     ]);
   };
   const viewSections = (): BranchSection[] => [...views.values()].map((c) => {
@@ -59,7 +59,7 @@ export function createTree(cx: Ctx): TreeModule {
       leaves: graph
         ? (isFreeView(c.view) ? [] : c.view.nodes).map((n) => ({ id: `n-${n.id}`, label: n.label, glyph: n.kind === "tag" ? "#" : "◦", ...(n.kind === "host" && c.view.id === "mesh" ? { renamable: true } : {}) }))
         : rows ? settingsLeaves(c)
-        : [...c.wins.values()].map((w) => ({ id: w.model.id, label: w.model.kind === "terminal" || w.model.kind === "app" || w.model.kind === "screen" ? `${w.model.host}${w.model.session ? ` · ${w.model.session}` : ""}` : w.model.kind === "settings" || w.model.kind === "docs" ? w.model.host : (w.model.session ?? w.model.kind), glyph: w.model.kind === "terminal" ? "›_" : w.model.kind === "app" || w.model.kind === "screen" ? "▢" : "▤" })),
+        : [...c.wins.values()].map((w) => ({ id: w.model.id, label: w.model.kind === "terminal" || w.model.kind === "app" || w.model.kind === "screen" ? `${w.model.host}${w.model.session ? `, ${w.model.session}` : ""}` : w.model.kind === "settings" || w.model.kind === "docs" ? w.model.host : (w.model.session ?? w.model.kind), glyph: w.model.kind === "terminal" ? "›_" : w.model.kind === "app" || w.model.kind === "screen" ? "▢" : "▤" })),
     };
   });
   // Warmed at idle too, so the first time the sidebar opens its sessions are there at once (#128).

@@ -1,5 +1,6 @@
 /** Shared presentation for @infraternal/ui browser primitives. */
 
+/* @shared base { */
 /* One type system (D372, TASTE section 2): the sizes of the sign-in-derived roles (--ui-size-*, further down), the same on every
    platform except body, which is set once for phones. --row is the list row height (macOS sidebar 28 px, iOS 44 px). --text-input is the one
    size that is not a role: it stays 16 px on touch so iOS never zooms. */
@@ -29,6 +30,7 @@
    2 px for anti-aliasing. focus-ring-clip.spec.ts measures every ring against every clipping ancestor. */
 :root { --focus-ring-room: 0.375rem; }
 [data-focus-ring="on"] :focus-visible { outline: 2px solid var(--focus-ring, var(--accent, #7a9cff)); outline-offset: 2px; }
+/* } @shared base */
 /* The person's accent (appearance.on-demand.ts): one colour for every accent cue in the app, the same in a window, a floating card and a
    popover (owner, 2026-12-08: "make sure accent colour is the same throughout!"). Surfaces set their own --accent from the theme (glass
    and gradient answers), so the person's choice must win over every one of them: it is declared on every element and marked important. */
@@ -39,6 +41,7 @@
 .ui-icon { width: var(--ui-icon); height: var(--ui-icon); flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .terminal-text-overlay { position: absolute; z-index: calc(var(--z-content) + 1); pointer-events: none; }
 
+/* @shared overlay { */
 /* The card tint is read by the element that carries it and by nothing inside it, so it does not inherit: a change then
    restyles the glass surfaces and not their descendants too (themes.ts `installLevelRules` sets it per element). */
 @property --overlay { syntax: "*"; inherits: false; }
@@ -68,6 +71,7 @@
    glass solver (text colour, then tint, then a solid surface), never from a glow behind the glyphs (TASTE: no glow behind text). */
 .ui-overlay-surface, .ui-panel { --ui-text-secondary: var(--ui-glass-secondary, color-mix(in oklab, var(--fg) 80%, var(--bg))); }
 .ui-overlay-surface[data-overlay-size="large"] { --ui-overlay-shadow: var(--overlay-shadow-large, var(--shadow)); }
+/* } @shared overlay */
 /* The glass bed under a small floating card (src/glass-bed.ts). A card's own backdrop blur fades at its edges and lets the
    unblurred page show through, so on a small card no blur value hides text. The bed is an oversized blurred layer clipped to the
    card's shape: the blur starts well outside the card, so nothing behind it is legible at any card level. */
@@ -180,6 +184,11 @@
    "blurred or doubled" label of the disabled and enabled primary alike (TASTE: button text is crisp in every state). */
 .ui-button[data-button="primary"] { background: var(--ui-button-background, var(--fg)); color: var(--ui-button-color, var(--bg)); text-shadow: none; }
 .ui-button[data-button="secondary"] { background: var(--ui-button-background, none); color: var(--ui-button-color, var(--fg-2, var(--fg))); }
+/* A label beside an icon is centred on its capitals, not on its line box: a font's ascent and descent differ, so a centred
+   line box leaves the words about 1.3 px above the icon (Maple Mono, 13 px; "fix alignment please", owner, 2026-12-09,
+   #580). Trimming the label's box to cap height and baseline makes the flex centring optical. A browser without
+   `text-box` keeps today's layout. */
+.ui-button[data-button] > span { text-box: trim-both cap alphabetic; }
 .ui-button[data-button]:active:not(:disabled) { transform: scale(var(--ui-press-scale)); }
 .ui-button[data-button]:disabled { cursor: default; }
 /* Lower emphasis comes from the quiet fill. The label keeps the normal text contrast line over that opaque fill, including on glass. */
@@ -469,6 +478,7 @@
   .swap .is-done path { stroke-dashoffset: 0; transition: none; }
 }
 
+/* @shared tokens { */
 /* ---------------------------------------------------------------------------------------
    Type roles, taken from the sign-in card's computed values (the owner's benchmark,
    docs/design/TASTE.md §2): the same on desktop and touch. Only row and control heights
@@ -552,6 +562,7 @@
 @media (pointer: coarse) {
   :root { --ui-control-h: 2.75rem; --ui-icon: 1.125rem; --ui-size-body: 0.9375rem; --ui-size-button: 0.9375rem; --ui-size-eyebrow: 0.8125rem; --ui-size-title: 1.375rem; --text-body: var(--ui-size-body); --text-secondary: var(--ui-size-body); --text-caption: var(--ui-size-label); --text-input: 1rem; /* ui-literal: D372, iOS never zooms at 16 px */ }
 }
+/* } @shared tokens */
 
 /* Window card (window-card.ts): the pane card's surface plus a quiet header. */
 .ui-window {
@@ -806,11 +817,14 @@
   transition: transform var(--t-press) var(--ease-out, ease-out);
   -webkit-user-select: text; user-select: text; -webkit-tap-highlight-color: transparent; touch-action: manipulation;
 }
-.ui-kv-key { color: var(--ui-text-secondary); font: var(--ui-type-label); letter-spacing: var(--ui-tracking); white-space: normal; }
+/* A row reads as its label first: the label is the text colour and the value beside it recedes by colour, the same in every
+   key-value card (#691, orchestrator 2026-12-09, following kayg's "17 px, like iOS" for the value's size). A wide row has no label,
+   so its value is the row's text: quiet when it is a fact, the text colour when it is a link. */
+.ui-kv-key { color: var(--fg); font: var(--ui-type-label); letter-spacing: var(--ui-tracking); white-space: normal; }
 .ui-kv-key { display: grid; justify-items: start; }
 /* Fit the main text first. A subtitle wraps within the key's width and does not force the value onto another line. */
 .ui-kv-hint { width: min-content; min-width: 100%; color: var(--fg-3); font: var(--ui-type-label); font-size: var(--ui-size-eyebrow); letter-spacing: var(--ui-tracking); white-space: normal; overflow-wrap: anywhere; }
-.ui-kv-value { color: var(--fg); font: var(--ui-type-body); letter-spacing: var(--ui-tracking); }
+.ui-kv-value { color: var(--fg-2); font: var(--ui-type-body); letter-spacing: var(--ui-tracking); }
 .ui-kv-cell:active { transform: scale(var(--ui-press-scale-soft)); }
 /* The highlighted run: 6 px of even padding either side (cancelled by a -6 px margin so the text
    still lines up with the row's edges), cloned across wrapped lines. */
@@ -868,7 +882,8 @@
 @media (prefers-reduced-motion: reduce) { .ui-mark[data-mark="busy"] { animation: none; } }
 /* A wide row (kv-list `wide`): no key, the value runs the whole row; a link ends in a quiet chevron. */
 .ui-kv-wide > .ui-kv-value { flex: 0 0 100%; padding-right: 1.25rem; }
-.ui-kv-wide:not(:has(.ui-kv-press)) > .ui-kv-value { color: var(--ui-text-secondary); padding-right: 0; }
+.ui-kv-wide:not(:has(.ui-kv-press)) > .ui-kv-value { padding-right: 0; }
+.ui-kv-wide:has(.ui-kv-press) > .ui-kv-value { color: var(--fg); }
 .ui-kv-chevron { position: absolute; right: 0; top: calc(50% - 0.5rem); width: var(--ui-icon-sm); height: var(--ui-icon-sm); fill: none; stroke: var(--ui-text-secondary); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .ui-kv-meter { flex: 0 0 100%; position: relative; height: 0.1875rem; margin: 0.25rem 0 2px; overflow: hidden; border-radius: 2px; background: var(--line); }
 .ui-kv-meter::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--accent); transform: scaleX(var(--meter, 0)); transform-origin: left; }
@@ -1727,3 +1742,89 @@
 }
 /* The row of Settings → This device that opens the guide: a plain button across the card, as tall as a touch row. */
 .ui-a2hs-row { display: flex; align-items: center; inline-size: 100%; min-height: 2.75rem; margin: 0; padding: 0.5rem 1rem; border: 0; color: var(--fg); font: inherit; text-align: start; cursor: pointer; }
+
+/* ---- Secrets item fields (D455): item-fields.ts, field-view.ts, otp-ring.ts ------------------------------------------------ */
+/* A field row is a fact row with a menu button at its end. The button shows on hover and keyboard focus; a touch screen has no
+   hover, so it is always there, and on a touch screen it is the full 44 px target itself (J1911: 36 px buttons were missed). */
+.ui-fields { --ui-field-btn: 1.75rem; }
+@media (pointer: coarse) { .ui-fields { --ui-field-btn: 2.75rem; } }
+.ui-field { align-items: center; }
+.ui-field-end { display: flex; align-items: center; gap: 0.375rem; min-width: 0; margin-inline-start: auto; }
+.ui-field-end > .ui-kv-value { min-width: 0; text-align: end; }
+.ui-field .ui-kv-value .ui-kv-text { overflow-wrap: anywhere; }
+.ui-field .ui-kv-text[data-mono] { font-family: var(--font-mono, ui-monospace, monospace); font-variant-numeric: slashed-zero tabular-nums; }
+.ui-field .ui-kv-text[data-mono="masked"] { letter-spacing: 0.08em; color: var(--ui-text-secondary); }
+.ui-field .ui-kv-text[data-mono="code"] { font-size: 1.0625em; font-weight: var(--fw-label, 600); letter-spacing: 0.04em; }
+.ui-field .ui-kv-text[data-kind="url"] { color: var(--accent); }
+.ui-field[data-long] { flex-direction: column; align-items: stretch; padding-block: 0.5rem; }
+.ui-field[data-long] > .ui-field-end { margin-inline-start: 0; align-items: flex-start; }
+.ui-field[data-long] > .ui-field-end > .ui-kv-value { flex: 1; text-align: start; }
+.ui-field[data-long] .ui-kv-text[data-kind="note"] { white-space: pre-wrap; }
+.ui-field-file-size { margin-inline-start: 0.5rem; color: var(--fg-3); }
+.ui-field-more, .ui-field-grip, .ui-field-delete {
+  position: relative; flex: none; display: grid; place-items: center; inline-size: var(--ui-field-btn); block-size: var(--ui-field-btn);
+  margin: 0; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--fg-3); cursor: pointer;
+  transition: background-color var(--ui-tint-time) var(--ease-out), color var(--ui-tint-time) var(--ease-out), opacity var(--t-press) var(--ease-out), transform var(--t-press) var(--ease-out);
+  -webkit-tap-highlight-color: transparent;
+}
+.ui-field-more::after, .ui-field-grip::after, .ui-field-delete::after { content: ""; position: absolute; inset: calc((var(--ui-field-btn) - 2.75rem) / 2); }
+.ui-field-more svg, .ui-field-grip svg, .ui-field-delete svg, .ui-field-add svg { inline-size: var(--ui-icon-sm, 0.875rem); block-size: var(--ui-icon-sm, 0.875rem); fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.ui-field-more:active, .ui-field-delete:active { transform: scale(var(--ui-press-scale-soft, 0.96)); }
+.ui-field-more { opacity: 0; }
+.ui-field:hover .ui-field-more, .ui-field:focus-within .ui-field-more, .ui-field-more[aria-expanded="true"] { opacity: 1; }
+@media (hover: none) { .ui-field-more { opacity: 1; } }
+@media (hover: hover) { .ui-field-more:hover, .ui-field-grip:hover, .ui-field-delete:hover { background: var(--hover); color: var(--fg); } .ui-field-delete:hover { color: var(--danger); } }
+.ui-otp-ring { flex: none; inline-size: 1.25rem; block-size: 1.25rem; }
+.ui-otp-track, .ui-otp-arc { fill: none; stroke-width: 2.25; }
+.ui-otp-track { stroke: var(--line); }
+.ui-otp-arc { stroke: var(--accent); stroke-linecap: butt; }
+/* Editing: a grip, a name over a value, and a delete button on one row. The name sits over the value so a narrow screen has the same rows. */
+.ui-field-edit { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.25rem 0.375rem; align-items: center; padding-block: 0.5rem; padding-inline: 0.25rem 0.5rem; touch-action: pan-y; }
+.ui-field-grip { cursor: grab; touch-action: none; }
+.ui-field-edit-body { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+.ui-field-edit-head { display: flex; align-items: baseline; gap: 0.5rem; min-width: 0; }
+.ui-field-kind { flex: none; color: var(--fg-3); font: var(--ui-type-label); font-size: var(--ui-size-eyebrow); }
+.ui-field-input {
+  box-sizing: border-box; inline-size: 100%; min-width: 0; block-size: var(--ui-field-btn); padding: 0 0.5rem; border: 0; border-radius: var(--r-sm);
+  background: var(--hover); color: var(--fg); font: var(--ui-type-body); font-size: var(--text-input, 1rem); outline: none;
+}
+.ui-field-input:focus { box-shadow: inset 0 0 0 1px var(--accent); }
+.ui-field-name { flex: 1; background: none; color: var(--ui-text-secondary); font: var(--ui-type-label); font-size: var(--text-input, 1rem); padding-inline: 0.5rem; margin-inline-start: -0.5rem; inline-size: auto; }
+.ui-field-name:focus { background: var(--hover); color: var(--fg); }
+textarea.ui-field-input { block-size: auto; min-block-size: 3.5rem; padding-block: 0.375rem; resize: none; }
+.ui-field-file-line { color: var(--fg-3); font: var(--ui-type-label); }
+.ui-row-card > .ui-field-edit[data-dragging] { position: relative; z-index: 2; transition: none; background-color: color-mix(in oklab, var(--bg) 88%, var(--fg)); box-shadow: 0 0.5rem 1.25rem color-mix(in oklab, var(--fg) 18%, transparent); border-radius: var(--ui-row-corner); }
+.ui-fields[data-reordering] .ui-field-edit:not([data-dragging]) { transition: transform var(--t-pop) var(--ease-out); }
+.ui-field-add { display: flex; align-items: center; justify-content: flex-start; gap: 0.5rem; padding-inline: var(--ui-row-separator-inset); border: 0; background: none; color: var(--accent); font: var(--ui-type-body); text-align: start; cursor: pointer; }
+@media (prefers-reduced-motion: reduce) { .ui-fields[data-reordering] .ui-field-edit:not([data-dragging]) { transition: none; } }
+
+/* The full-screen views: Show large and Show as QR. The surface is opaque on purpose: nothing behind it may be read through it. */
+.ui-field-view { position: absolute; inset: 0; z-index: var(--z-toast, 60); display: flex; flex-direction: column; background: var(--bg); color: var(--fg); outline: none; }
+.ui-field-view-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: max(env(safe-area-inset-top), 1rem) 1rem 0.75rem 1.25rem; }
+.ui-field-view-title { display: flex; flex-direction: column; min-width: 0; }
+.ui-field-view-name { font: var(--ui-type-body); font-weight: var(--fw-title, 600); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-field-view-item { color: var(--fg-3); font: var(--ui-type-label); }
+.ui-field-view-close { position: relative; flex: none; display: grid; place-items: center; inline-size: 2.25rem; block-size: 2.25rem; border: 0; border-radius: 50%; background: var(--hover); color: var(--fg); cursor: pointer; transition: transform var(--t-press) var(--ease-out); }
+.ui-field-view-close::after { content: ""; position: absolute; inset: -0.25rem; }
+.ui-field-view-close:active { transform: scale(var(--ui-press-scale, 0.97)); }
+.ui-field-view-close svg { inline-size: 1.125rem; block-size: 1.125rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.ui-field-view-body { flex: 1; min-height: 0; display: grid; place-items: center; padding: 1rem 1.25rem max(env(safe-area-inset-bottom), 1.5rem); overflow: auto; }
+.ui-field-large { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem 0.375rem; max-inline-size: 60rem; }
+.ui-field-large-otp { display: flex; align-items: center; gap: 1.25rem; flex-wrap: wrap; justify-content: center; }
+.ui-field-large-otp .ui-otp-ring { inline-size: 2rem; block-size: 2rem; }
+.ui-field-cell { display: flex; flex-direction: column; align-items: center; inline-size: 2.75rem; padding: 0.5rem 0 0.375rem; border-radius: var(--r-sm); background: color-mix(in oklab, var(--fg) 5%, transparent); font-family: var(--font-mono, ui-monospace, monospace); font-variant-numeric: slashed-zero tabular-nums; }
+.ui-field-char { font-size: 1.875rem; font-weight: 600; line-height: 1.15; color: var(--fg); }
+.ui-field-pos { margin-top: 0.125rem; color: var(--fg-3); font-size: 0.6875rem; line-height: 1; }
+.ui-field-cell[data-kind="digit"] .ui-field-char { color: var(--accent); }
+.ui-field-cell[data-kind="symbol"] .ui-field-char { color: var(--warn); }
+.ui-field-cell[data-kind="space"] .ui-field-char { color: var(--fg-3); font-weight: 400; }
+/* A space is drawn as a small open bracket on the baseline: it shows that a character is there without being one. */
+.ui-field-cell[data-kind="space"] .ui-field-char::after { content: ""; display: block; inline-size: 0.875rem; block-size: 0.3125rem; margin-inline: auto; border: 2px solid currentColor; border-top: 0; border-radius: 0 0 var(--r-xs) var(--r-xs); }
+@media (max-width: 40rem) { .ui-field-cell { inline-size: 2.375rem; } .ui-field-char { font-size: 1.625rem; } }
+.ui-field-cover { display: flex; flex-direction: column; align-items: center; gap: 0.75rem; max-inline-size: 22rem; text-align: center; }
+.ui-field-cover-icon svg { inline-size: 2rem; block-size: 2rem; fill: none; stroke: var(--fg-3); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.ui-field-cover-text { margin: 0; color: var(--ui-text-secondary); font: var(--ui-type-body); }
+.ui-field-qr { inline-size: min(22rem, 100%, 60vh); aspect-ratio: 1; border-radius: var(--r-md); background: #fff; overflow: hidden; }
+.ui-field-qr svg { display: block; inline-size: 100%; block-size: 100%; }
+.ui-field-qr path { fill: #000; stroke: none; }
+.ui-field-types { display: flex; flex-direction: column; padding: 0.25rem 0.75rem 0.5rem; }

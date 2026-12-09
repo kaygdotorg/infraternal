@@ -1472,10 +1472,10 @@ mod tests {
     /// signed-in person who has no passkey for the new address yet, and admit them once they do.
     #[tokio::test]
     async fn browser_mesh_waits_for_the_new_address_passkey_during_a_move() {
+        const NEW: &str = "https://new.test.example";
         let _freeze = FREEZE_FLAG.lock().await;
         let (auth, user_id, _token, cookie) = test_auth_and_session().await;
         // A move in progress: the new address is primary, and this person has no passkey for it.
-        const NEW: &str = "https://new.test.example";
         auth.set_addresses(
             crate::auth::addresses::Addresses::moving("https://test.example", NEW).unwrap(),
         );
@@ -1508,11 +1508,11 @@ mod tests {
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let served = router_with_state(Arc::clone(&state));
+        let mesh_app = router_with_state(Arc::clone(&state));
         let server = tokio::spawn(async move {
             axum::serve(
                 listener,
-                served.into_make_service_with_connect_info::<SocketAddr>(),
+                mesh_app.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .await
             .unwrap();

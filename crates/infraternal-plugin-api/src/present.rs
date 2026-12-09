@@ -76,7 +76,7 @@ const MIN_COLUMN: usize = 6;
 /// Blank columns between two table columns, and between a label and its value in `pairs`.
 const GAP: usize = 2;
 
-/// The five marks shared by every human-readable CLI result.
+/// The marks shared by every human-readable CLI result and question.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Glyph {
     /// A requested action finished.
@@ -89,6 +89,8 @@ pub enum Glyph {
     Waiting,
     /// An action the person can take next.
     Next,
+    /// The terminal is asking the person a question and waits for the answer.
+    Question,
 }
 
 /// Terminal environment values used to decide which output features are safe.
@@ -341,6 +343,7 @@ pub const fn glyph(mark: Glyph, unicode: bool) -> &'static str {
         (Glyph::State, true) => "●",
         (Glyph::Waiting, true) => "…",
         (Glyph::Next, true) => "→",
+        (Glyph::Question, true) => "?",
         (Glyph::Next, false) => "->",
         (_, false) => "",
     }
@@ -399,9 +402,195 @@ pub const fn role_color_prefix(role: ColorRole, depth: ColorDepth) -> &'static s
     }
 }
 
+/// Start of bold text: a headline, a command to type, an approval code.
+const BOLD: &str = "\u{1b}[1m";
+
+/// Return the prefix for the label tone: labels, table headers, frames and question hints.
+///
+/// Truecolor uses a mid grey that keeps at least 4.5:1 contrast on both a white and a black
+/// background (#767676). The 16-color palettes use faint (SGR 2) so the terminal's own theme
+/// decides how muted it looks; the owner approved faint on 16-color terminals (#833, Q1).
+#[must_use]
+pub const fn label_prefix(depth: ColorDepth) -> &'static str {
+    match depth {
+        ColorDepth::None => "",
+        ColorDepth::Truecolor => "\u{1b}[38;2;118;118;118m",
+        ColorDepth::Ansi16 | ColorDepth::Ansi16Light => "\u{1b}[2m",
+    }
+}
+
+/// Return the prefix for a visible URL: underlined, in the name color.
+///
+/// Underline and color share one escape so [`hyperlink_urls`] still sees a single color
+/// wrapper around the URL and can put the OSC 8 link inside it.
+#[must_use]
+pub const fn link_prefix(depth: ColorDepth) -> &'static str {
+    match depth {
+        ColorDepth::None => "",
+        ColorDepth::Truecolor => "\u{1b}[4;38;2;52;117;207m",
+        ColorDepth::Ansi16 => "\u{1b}[4;94m",
+        ColorDepth::Ansi16Light => "\u{1b}[4;34m",
+    }
+}
+
+/// Wrap text in one prefix and a reset, or return it unchanged when the prefix is empty.
+fn wrap_style(text: &str, prefix: &str) -> String {
+    if prefix.is_empty() || text.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{prefix}{text}{RESET}")
+    }
+}
+
+/// Color text with one state tone, such as a mark before a line. Plain when color is off.
+#[must_use]
+pub fn tone_text(text: &str, tone: Tone, depth: ColorDepth) -> String {
+    wrap_style(text, tone_color_prefix(tone, depth))
+}
+
+/// Render a question that is answered by typing one word, such as `Remove` or `yes`.
+///
+/// Typing a word is how the CLI guards a step that is hard to undo, so the word takes the
+/// failure color inside the bold question (#833). `word` is found from the end of `text`, so
+/// a server-supplied label earlier in the text cannot move the highlight. When `text` does
+/// not contain `word`, it is rendered as an ordinary [`question`] without a hint. The result
+/// ends with one space and no newline.
+#[must_use]
+pub fn typed_word_question(text: &str, word: &str, unicode: bool, depth: ColorDepth) -> String {
+    let Some((before, after)) = text.rsplit_once(word).filter(|_| !word.is_empty()) else {
+        return question(text, "", unicode, depth);
+    };
+    if depth == ColorDepth::None {
+        return question(text, "", unicode, depth);
+    }
+    let mut output = String::new();
+    if unicode {
+        output.push_str(&tone_text(
+            glyph(Glyph::Question, true),
+            Tone::Attention,
+            depth,
+        ));
+        output.push(' ');
+    }
+    output.push_str(&bold(before, depth));
+    output.push_str(&wrap_style(
+        word,
+        // Bold stays on through the word so it reads as part of the question.
+        match depth {
+            ColorDepth::None => "",
+            _ => tone_color_prefix(Tone::Failure, depth),
+        },
+    ));
+    output.push_str(&bold(after, depth));
+    output.push(' ');
+    output
+}
+
+/// Render one outcome line outside the result renderer: `✓ Done.`, `✗ Could not …`.
+///
+/// The mark takes its tone's color and the text stays plain. Without Unicode there is no
+/// mark and the line is the text alone, as in every other plain output. No newline.
+#[must_use]
+pub fn status_line(
+    mark: Glyph,
+    tone: Tone,
+    text: &str,
+    unicode: bool,
+    depth: ColorDepth,
+) -> String {
+    let symbol = glyph(mark, unicode);
+    if symbol.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{} {text}", tone_text(symbol, tone, depth))
+    }
+}
+
+/// Make text bold, such as a command to type or a code to compare. Plain when color is off.
+#[must_use]
+pub fn bold(text: &str, depth: ColorDepth) -> String {
+    wrap_style(text, if depth == ColorDepth::None { "" } else { BOLD })
+}
+
+/// Put text in the label tone. Plain when color is off.
+#[must_use]
+pub fn label(text: &str, depth: ColorDepth) -> String {
+    wrap_style(text, label_prefix(depth))
+}
+
+/// Style one visible URL as a link, with an OSC 8 target when `hyperlinks` is on.
+///
+/// The URL text always stays visible and complete, so it can be copied in every mode.
+#[must_use]
+pub fn link(url: &str, depth: ColorDepth, hyperlinks: bool) -> String {
+    hyperlink_urls(&wrap_style(url, link_prefix(depth)), hyperlinks)
+}
+
+/// Put a call-to-action URL (approve, open, sign in) in its own small card.
+///
+/// The frame fits the URL exactly, with one space on each side and nothing after it, so a
+/// double-click or a drag selects only the link (owner, #833). The frame takes the label
+/// tone; without Unicode it is drawn with `+`, `-` and `|`. When the card would not fit in
+/// `width` columns, the URL is printed bare on its own line so it never wraps inside a
+/// frame. Every line ends with a newline.
+#[must_use]
+pub fn link_card(
+    url: &str,
+    indent: usize,
+    width: usize,
+    unicode: bool,
+    depth: ColorDepth,
+    hyperlinks: bool,
+) -> String {
+    let margin = " ".repeat(indent);
+    let shown = link(url, depth, hyperlinks);
+    let url_width = UnicodeWidthStr::width(url);
+    if indent + url_width + 4 > width {
+        return format!("{margin}{shown}\n");
+    }
+    let (corner_top, corner_end, bottom_start, bottom_end, rule, side) = if unicode {
+        ("┌", "┐", "└", "┘", "─", "│")
+    } else {
+        ("+", "+", "+", "+", "-", "|")
+    };
+    let rule = rule.repeat(url_width + 2);
+    let side = label(side, depth);
+    format!(
+        "{margin}{}\n{margin}{side} {shown} {side}\n{margin}{}\n",
+        label(&format!("{corner_top}{rule}{corner_end}"), depth),
+        label(&format!("{bottom_start}{rule}{bottom_end}"), depth),
+    )
+}
+
+/// Render a question for the terminal, ready to print before reading the answer.
+///
+/// The `?` mark takes the attention color, the question is bold, and `hint` (such as
+/// `y/N`, with the default in capitals) follows in parentheses in the label tone. An empty
+/// hint is left out. The result ends with one space and no newline, so the answer is typed
+/// on the same line. Plain terminals get `Continue? (y/N) `.
+#[must_use]
+pub fn question(text: &str, hint: &str, unicode: bool, depth: ColorDepth) -> String {
+    let mut output = String::new();
+    if unicode {
+        output.push_str(&wrap_style(
+            glyph(Glyph::Question, true),
+            tone_color_prefix(Tone::Attention, depth),
+        ));
+        output.push(' ');
+    }
+    output.push_str(&bold(text, depth));
+    if !hint.is_empty() {
+        output.push(' ');
+        output.push_str(&label(&format!("({hint})"), depth));
+    }
+    output.push(' ');
+    output
+}
+
 /// Return the state represented by a complete state word.
 #[must_use]
 pub fn state_tone(word: &str) -> Option<Tone> {
+    let word = strip_state_mark(word);
     match word.to_ascii_lowercase().as_str() {
         "running" | "ready" | "connected" | "granted" | "done" | "active" | "healthy" => {
             Some(Tone::Good)
@@ -410,6 +599,36 @@ pub fn state_tone(word: &str) -> Option<Tone> {
         "waiting" | "pending" | "unavailable" | "starting" | "updating" => Some(Tone::Attention),
         "failed" | "failure" | "refused" | "restarting" | "denied" | "error" => Some(Tone::Failure),
         _ => None,
+    }
+}
+
+/// Drop a leading state mark (`● running`, `✗ failed`) so the word underneath is judged.
+fn strip_state_mark(word: &str) -> &str {
+    [glyph(Glyph::State, true), glyph(Glyph::Failed, true)]
+        .iter()
+        .find_map(|mark| {
+            word.strip_prefix(mark)
+                .and_then(|rest| rest.strip_prefix(' '))
+        })
+        .unwrap_or(word)
+}
+
+/// Put the approved mark before a state word for a table cell: `● running`, `✗ failed`.
+///
+/// Values that are not a single state word come back unchanged, as does everything when
+/// Unicode is off: plain output has no state symbols.
+#[must_use]
+pub fn mark_state(value: &str, unicode: bool) -> String {
+    match (unicode, state_tone(value)) {
+        (true, Some(tone)) if strip_state_mark(value) == value => {
+            let mark = if tone == Tone::Failure {
+                Glyph::Failed
+            } else {
+                Glyph::State
+            };
+            format!("{} {value}", glyph(mark, true))
+        }
+        _ => value.to_owned(),
     }
 }
 
@@ -523,21 +742,47 @@ fn looks_like_path(value: &str) -> bool {
     value.starts_with('/') || value.starts_with("~/") || value.starts_with("./")
 }
 
-/// Color a pre-laid-out field value while keeping state words more specific.
+/// Color a pre-laid-out field value by its role.
+///
+/// A value without a role is colored only when the whole value is a state word (with or
+/// without its mark) or a single URL. State words inside a longer phrase stay plain, so
+/// "not running" never shows "running" in the good color (#833).
 fn style_field_value(value: &str, role: Option<ColorRole>, depth: ColorDepth) -> String {
     if depth == ColorDepth::None {
         return value.to_owned();
     }
-    match role {
-        Some(role) => format!("{}{value}{RESET}", role_color_prefix(role, depth)),
-        None => style_state_words(value, depth),
+    if is_single_url(value) {
+        return wrap_style(value, link_prefix(depth));
     }
+    match (role, state_tone(value)) {
+        (Some(role), _) => format!("{}{value}{RESET}", role_color_prefix(role, depth)),
+        (None, Some(tone)) => wrap_style(value, tone_color_prefix(tone, depth)),
+        (None, None) => value.to_owned(),
+    }
+}
+
+/// Return whether a field holds something the person types or compares, such as an
+/// approval code, so its value is shown in bold (#833).
+fn is_literal_label(label: &str) -> bool {
+    let normalized: String = label
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect();
+    normalized == "code" || normalized.ends_with("usercode") || normalized == "approvalcode"
+}
+
+/// Return whether a value is exactly one HTTP or HTTPS URL with nothing around it.
+fn is_single_url(value: &str) -> bool {
+    (value.starts_with("https://") || value.starts_with("http://"))
+        && !value.contains(char::is_whitespace)
 }
 
 /// Apply one semantic color role to a value outside the shared result renderer.
 #[must_use]
 pub fn style_role_value(value: &str, role: ColorRole, depth: ColorDepth) -> String {
-    style_field_value(value, Some(role), depth)
+    // The caller chose this role on purpose, so a URL keeps it instead of the link style.
+    wrap_style(value, role_color_prefix(role, depth))
 }
 
 /// Color state words and recognized label/value rows in an already aligned block.
@@ -548,20 +793,90 @@ pub fn style_preformatted(text: &str, depth: ColorDepth) -> String {
     }
     let mut output = String::with_capacity(text.len());
     let mut table_header: Option<Vec<(String, usize)>> = None;
-    for line in text.split_inclusive('\n') {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    for (index, line) in lines.iter().enumerate() {
         let (line, newline) = line
             .strip_suffix('\n')
-            .map_or((line, ""), |line| (line, "\n"));
-        if let Some(header) = parse_table_header(line) {
-            output.push_str(line);
+            .map_or((*line, ""), |line| (line, "\n"));
+        let next = lines.get(index + 1).copied().unwrap_or("");
+        if is_group_heading(line, next) {
+            output.push_str(&label(line, depth));
+        } else if let Some(header) = parse_table_header(line) {
+            output.push_str(&tone_header(line, depth));
             table_header = Some(header);
         } else if is_table_rule(line) || line.trim().is_empty() {
-            output.push_str(line);
+            output.push_str(&tone_frame(line, depth));
             table_header = None;
         } else if let Some(header) = &table_header {
             output.push_str(&style_table_row(line, header, depth));
         } else {
             output.push_str(&style_preformatted_line(line, depth));
+        }
+        output.push_str(newline);
+    }
+    output
+}
+
+/// Return whether a line names the group of indented lines under it, such as "Removes".
+///
+/// Only one unindented word followed by an indented line counts, so ordinary one-word
+/// answers stay plain.
+fn is_group_heading(line: &str, next: &str) -> bool {
+    !line.is_empty()
+        && line.chars().all(char::is_alphabetic)
+        && next.starts_with("  ")
+        && !next.trim().is_empty()
+}
+
+/// Put a frame part (margin, then `│`, a rule, or a corner) in the label tone.
+///
+/// Leading spaces stay outside the escape so indentation is unchanged when copied.
+fn tone_frame(part: &str, depth: ColorDepth) -> String {
+    let visible = part.trim_start_matches(' ');
+    let margin = &part[..part.len() - visible.len()];
+    format!("{margin}{}", label(visible, depth))
+}
+
+/// Put an uppercase table heading and its frame in the label tone.
+fn tone_header(line: &str, depth: ColorDepth) -> String {
+    let (prefix, content, suffix) = panel_content(line).unwrap_or(("", line, ""));
+    let words = content.trim_matches(' ');
+    let leading = content.len() - content.trim_start_matches(' ').len();
+    format!(
+        "{}{}{}{}{}",
+        tone_frame(prefix, depth),
+        &content[..leading],
+        label(words, depth),
+        &content[leading + words.len()..],
+        if suffix.is_empty() {
+            String::new()
+        } else {
+            label(suffix, depth)
+        },
+    )
+}
+
+/// Put only the frames and uppercase heading of an already tinted table in the label tone.
+///
+/// Cells keep the colors their tint gave them; this pass touches no cell text.
+fn tone_table_frames(text: &str, depth: ColorDepth) -> String {
+    let mut output = String::with_capacity(text.len() + 64);
+    for line in text.split_inclusive('\n') {
+        let (line, newline) = line
+            .strip_suffix('\n')
+            .map_or((line, ""), |line| (line, "\n"));
+        if line.trim().is_empty() {
+            output.push_str(line);
+        } else if is_table_rule(line) {
+            output.push_str(&tone_frame(line, depth));
+        } else if parse_table_header(line).is_some() {
+            output.push_str(&tone_header(line, depth));
+        } else if let Some((prefix, content, suffix)) = panel_content(line) {
+            output.push_str(&tone_frame(prefix, depth));
+            output.push_str(content);
+            output.push_str(&label(suffix, depth));
+        } else {
+            output.push_str(line);
         }
         output.push_str(newline);
     }
@@ -612,7 +927,7 @@ fn is_table_rule(line: &str) -> bool {
 fn style_table_row(line: &str, header: &[(String, usize)], depth: ColorDepth) -> String {
     let (prefix, content, suffix) = panel_content(line).unwrap_or(("", line, ""));
     let mut output = String::with_capacity(line.len() + 32);
-    output.push_str(prefix);
+    output.push_str(&tone_frame(prefix, depth));
     let mut cursor = 0;
     for (index, (label, start_column)) in header.iter().enumerate() {
         let end_column = header.get(index + 1).map_or_else(
@@ -644,7 +959,7 @@ fn style_table_row(line: &str, header: &[(String, usize)], depth: ColorDepth) ->
         cursor = end_byte;
     }
     output.push_str(&content[cursor..]);
-    output.push_str(suffix);
+    output.push_str(&label(suffix, depth));
     output
 }
 
@@ -661,15 +976,46 @@ fn byte_at_column(text: &str, column: usize) -> usize {
 }
 
 /// Color one pair line without counting ANSI escapes as terminal columns.
+///
+/// The label takes the label tone and the value its role color. A line without a
+/// two-space label gap is prose and stays plain apart from its frame.
 fn style_preformatted_line(line: &str, depth: ColorDepth) -> String {
     let (prefix, content, suffix) = panel_content(line).unwrap_or(("", line, ""));
-    if content.trim().is_empty() || is_uppercase_heading(content) {
-        return line.to_owned();
+    let framed = |content: String| {
+        format!(
+            "{}{content}{}",
+            tone_frame(prefix, depth),
+            label(suffix, depth)
+        )
+    };
+    if content.trim().is_empty() {
+        return framed(content.to_owned());
+    }
+    if is_uppercase_heading(content) {
+        return framed(
+            tone_frame(content.trim_end_matches(' '), depth)
+                + &content[content.trim_end_matches(' ').len()..],
+        );
     }
     let bytes = content.as_bytes();
-    let separator = bytes.windows(2).position(|pair| pair == b"  ");
+    let label_start = content.len() - content.trim_start_matches(' ').len();
+    let separator = bytes[label_start..]
+        .windows(2)
+        .position(|pair| pair == b"  ")
+        .map(|offset| label_start + offset);
     let Some(separator) = separator else {
-        return style_state_words(line, depth);
+        // A line that is only a path, like an item in a list of files, takes the path color.
+        let item = content.trim();
+        if looks_like_path(item) && !item.contains("  ") {
+            let start = content.len() - content.trim_start().len();
+            return framed(format!(
+                "{}{}{}",
+                &content[..start],
+                wrap_style(item, role_color_prefix(ColorRole::Path, depth)),
+                &content[start + item.len()..]
+            ));
+        }
+        return framed(content.to_owned());
     };
     let mut value_start = separator;
     while bytes.get(value_start) == Some(&b' ') {
@@ -680,13 +1026,19 @@ fn style_preformatted_line(line: &str, depth: ColorDepth) -> String {
     let value = padded_value.trim_end_matches(' ');
     let trailing = &padded_value[value.len()..];
     let role = role_for_label(label, value);
-    let styled = style_field_value(value, role, depth);
+    let styled = if is_literal_label(label) {
+        bold(value, depth)
+    } else {
+        style_field_value(value, role, depth)
+    };
     let mut output = String::with_capacity(line.len() + styled.len());
-    output.push_str(prefix);
-    output.push_str(&content[..value_start]);
+    output.push_str(&tone_frame(prefix, depth));
+    output.push_str(&content[..label_start]);
+    output.push_str(&self::label(&content[label_start..separator], depth));
+    output.push_str(&content[separator..value_start]);
     output.push_str(&styled);
     output.push_str(trailing);
-    output.push_str(suffix);
+    output.push_str(&self::label(suffix, depth));
     output
 }
 
@@ -728,10 +1080,14 @@ pub fn styled_pairs(
         for (index, line) in wrap(value, room).iter().enumerate() {
             output.push_str(&" ".repeat(if index == 0 { indent } else { value_column }));
             if index == 0 {
-                output.push_str(label);
+                output.push_str(&self::label(label, depth));
                 output.push_str(&" ".repeat(label_width - UnicodeWidthStr::width(*label) + GAP));
             }
-            output.push_str(&style_field_value(line, role, depth));
+            if is_literal_label(label) {
+                output.push_str(&bold(line, depth));
+            } else {
+                output.push_str(&style_field_value(line, role, depth));
+            }
             output.push('\n');
         }
     }
@@ -758,19 +1114,45 @@ pub fn styled_terminal_table(
             .map(|role| role_color_prefix(role, depth))
             .and_then(nonempty_color)
     };
+    let marked: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(column, cell)| {
+                    if header
+                        .get(column)
+                        .is_some_and(|label| is_state_column(label))
+                    {
+                        mark_state(cell, unicode)
+                    } else {
+                        cell.clone()
+                    }
+                })
+                .collect()
+        })
+        .collect();
     let body = table(
         header,
-        rows,
+        &marked,
         0,
         width.saturating_sub(indent + if unicode { 4 } else { 0 }),
         Some(&tint),
     );
     let framed = panel(&body, indent, width, unicode);
     if framed.contains('\u{1b}') {
-        framed
+        tone_table_frames(&framed, depth)
     } else {
         style_preformatted(&framed, depth)
     }
+}
+
+/// Return whether a table column holds one state per row and so shows state marks.
+fn is_state_column(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "state" | "status"
+    )
 }
 
 /// Return no tint when styling is disabled.
@@ -1091,6 +1473,56 @@ pub fn next_steps(items: &[String], indent: usize, width: usize, unicode: bool) 
     out
 }
 
+/// Render next actions for a color terminal: the arrow in the attention color and the
+/// command after a leading "Run " in bold (#833). Without color this is [`next_steps`].
+///
+/// Wrapping is measured on the plain text, so styled and plain output break at the same
+/// places; a command that wraps stays bold on its continuation lines.
+#[must_use]
+pub fn styled_next_steps(
+    items: &[String],
+    indent: usize,
+    width: usize,
+    unicode: bool,
+    depth: ColorDepth,
+) -> String {
+    use std::fmt::Write as _;
+
+    if depth == ColorDepth::None {
+        return next_steps(items, indent, width, unicode);
+    }
+    let marker = wrap_style(
+        glyph(Glyph::Next, unicode),
+        tone_color_prefix(Tone::Attention, depth),
+    );
+    let prefix_width = glyph(Glyph::Next, unicode).width() + 1;
+    let margin = " ".repeat(indent);
+    let mut out = String::new();
+    for item in items {
+        let command = item
+            .strip_prefix("Run ")
+            .is_some_and(|rest| rest.starts_with("infraternal "));
+        for (index, line) in wrap(item, width.saturating_sub(indent + prefix_width))
+            .iter()
+            .enumerate()
+        {
+            let text = match (command, index) {
+                (true, 0) => line
+                    .strip_prefix("Run ")
+                    .map_or_else(|| line.clone(), |rest| format!("Run {}", bold(rest, depth))),
+                (true, _) => bold(line, depth),
+                (false, _) => line.clone(),
+            };
+            if index == 0 {
+                let _ = writeln!(out, "{margin}{marker} {text}");
+            } else {
+                let _ = writeln!(out, "{margin}{}{text}", " ".repeat(prefix_width));
+            }
+        }
+    }
+    out
+}
+
 /// Frame text that fits in the available columns. Keep long unbroken values
 /// intact and unframed when the window is too narrow to contain them.
 #[must_use]
@@ -1115,6 +1547,12 @@ pub fn panel(body: &str, indent: usize, width: usize, unicode: bool) -> String {
     }
     let _ = writeln!(out, "{margin}└{rule}┘");
     out
+}
+
+/// Count the columns a line of text takes on screen, ignoring ANSI and OSC controls.
+#[must_use]
+pub fn visible_width(text: &str) -> usize {
+    terminal_width(text)
 }
 
 /// Count display columns while ignoring ANSI and OSC terminal controls.
@@ -1232,6 +1670,11 @@ mod tests {
         ColorDepth, ColorRole, Glyph, OutputStyle, ProgressMode, TerminalEnvironment, Tone, age,
         bytes, color_prefix, glyph, hyperlink_urls, next_steps, pairs, panel, progress_dots,
         role_color_prefix, styled_pairs, table, terminal_table, tone_color_prefix, truncate, wrap,
+    };
+    use super::{
+        bold, label, label_prefix, link, link_card, question, state_tone, status_line,
+        style_preformatted, styled_next_steps, styled_terminal_table, terminal_width,
+        typed_word_question,
     };
 
     fn rows(items: &[&[&str]]) -> Vec<Vec<String>> {
@@ -1633,5 +2076,201 @@ mod tests {
         assert_eq!(text, "  Role     host\n  Version  0.1.0 edge\n");
         assert_eq!(truncate("abcdef", 4), "a...");
         assert_eq!(wrap("", 5), vec![String::new()]);
+    }
+
+    /// The label tone keeps contrast in truecolor, is faint on 16 colors, and is absent
+    /// without color; bold and links follow the same switch (#833).
+    #[test]
+    fn label_bold_and_link_styles_follow_the_color_depth() {
+        assert_eq!(
+            label_prefix(ColorDepth::Truecolor),
+            "\u{1b}[38;2;118;118;118m"
+        );
+        assert_eq!(label_prefix(ColorDepth::Ansi16), "\u{1b}[2m");
+        assert_eq!(label_prefix(ColorDepth::Ansi16Light), "\u{1b}[2m");
+        assert_eq!(label("Code", ColorDepth::None), "Code");
+        assert_eq!(bold("K7QM", ColorDepth::Ansi16), "\u{1b}[1mK7QM\u{1b}[0m");
+        assert_eq!(bold("K7QM", ColorDepth::None), "K7QM");
+        assert_eq!(
+            link("https://example.org/a", ColorDepth::Ansi16, false),
+            "\u{1b}[4;94mhttps://example.org/a\u{1b}[0m"
+        );
+        assert_eq!(
+            link("https://example.org/a", ColorDepth::Ansi16, true),
+            "\u{1b}]8;;https://example.org/a\u{1b}\\\u{1b}[4;94mhttps://example.org/a\u{1b}[0m\u{1b}]8;;\u{1b}\\"
+        );
+        assert_eq!(
+            link("https://example.org/a", ColorDepth::None, false),
+            "https://example.org/a"
+        );
+    }
+
+    /// A call-to-action link sits alone in a frame that fits it exactly, falls back to
+    /// ASCII, and prints bare when the terminal is too narrow for the frame.
+    #[test]
+    fn link_cards_frame_only_the_url() {
+        let url = "https://example.org/approve#K7QM";
+        assert_eq!(
+            link_card(url, 0, 80, true, ColorDepth::None, false),
+            format!("┌{0}┐\n│ {url} │\n└{0}┘\n", "─".repeat(url.len() + 2))
+        );
+        assert_eq!(
+            link_card(url, 2, 80, false, ColorDepth::None, false),
+            format!("  +{0}+\n  | {url} |\n  +{0}+\n", "-".repeat(url.len() + 2))
+        );
+        assert_eq!(
+            link_card(url, 0, url.len() + 3, true, ColorDepth::None, false),
+            format!("{url}\n")
+        );
+        let styled = link_card(url, 0, 80, true, ColorDepth::Ansi16, false);
+        let middle = styled.lines().nth(1).unwrap_or_default();
+        assert_eq!(
+            middle,
+            format!("\u{1b}[2m│\u{1b}[0m \u{1b}[4;94m{url}\u{1b}[0m \u{1b}[2m│\u{1b}[0m")
+        );
+        assert_eq!(terminal_width(middle), url.len() + 4);
+    }
+
+    /// Questions share one shape: attention mark, bold question, hint in the label tone.
+    #[test]
+    fn questions_have_one_shape_in_every_mode() {
+        assert_eq!(
+            question("Continue?", "y/N", true, ColorDepth::Ansi16),
+            "\u{1b}[93m?\u{1b}[0m \u{1b}[1mContinue?\u{1b}[0m \u{1b}[2m(y/N)\u{1b}[0m "
+        );
+        assert_eq!(
+            question("Continue?", "y/N", false, ColorDepth::None),
+            "Continue? (y/N) "
+        );
+        assert_eq!(
+            question("Type Remove:", "", false, ColorDepth::None),
+            "Type Remove: "
+        );
+        assert_eq!(
+            typed_word_question(
+                "Type Remove to uninstall, or press Enter to keep it.",
+                "Remove",
+                true,
+                ColorDepth::Ansi16
+            ),
+            "\u{1b}[93m?\u{1b}[0m \u{1b}[1mType \u{1b}[0m\u{1b}[91mRemove\u{1b}[0m\u{1b}[1m to uninstall, or press Enter to keep it.\u{1b}[0m "
+        );
+        assert_eq!(
+            typed_word_question(
+                "Delete yes-host? Type yes to confirm:",
+                "yes",
+                false,
+                ColorDepth::None
+            ),
+            "Delete yes-host? Type yes to confirm: "
+        );
+        assert!(
+            typed_word_question(
+                "Delete yes-host? Type yes to confirm:",
+                "yes",
+                true,
+                ColorDepth::Ansi16
+            )
+            .contains("yes-host? Type \u{1b}[0m\u{1b}[91myes\u{1b}[0m")
+        );
+        assert_eq!(
+            status_line(Glyph::Done, Tone::Good, "Linked.", true, ColorDepth::Ansi16),
+            "\u{1b}[92m✓\u{1b}[0m Linked."
+        );
+        assert_eq!(
+            status_line(
+                Glyph::Failed,
+                Tone::Failure,
+                "Could not link.",
+                false,
+                ColorDepth::None
+            ),
+            "Could not link."
+        );
+        assert_eq!(glyph(Glyph::Question, true), "?");
+        assert_eq!(glyph(Glyph::Question, false), "");
+    }
+
+    /// A state word is colored only when it is the whole value, so "not running" stays plain.
+    #[test]
+    fn only_whole_state_values_take_a_state_color() {
+        let rows = [
+            ("State", "running".to_owned()),
+            ("Detail", "not running".to_owned()),
+            ("Origin", "https://example.org".to_owned()),
+        ];
+        let rendered = styled_pairs(&rows, 2, 80, ColorDepth::Ansi16);
+        assert!(
+            rendered.contains("\u{1b}[92mrunning\u{1b}[0m"),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("  not running\n"), "{rendered:?}");
+        assert!(
+            rendered.contains("  \u{1b}[2mState\u{1b}[0m   "),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("\u{1b}[4;94mhttps://example.org\u{1b}[0m"));
+        let preformatted =
+            style_preformatted("  Mode  not running\n  Mesh  stopped\n", ColorDepth::Ansi16);
+        assert_eq!(
+            preformatted,
+            "  \u{1b}[2mMode\u{1b}[0m  not running\n  \u{1b}[2mMesh\u{1b}[0m  \u{1b}[96mstopped\u{1b}[0m\n"
+        );
+        assert_eq!(
+            style_preformatted("Code    K7QM\n", ColorDepth::Ansi16),
+            "\u{1b}[2mCode\u{1b}[0m    \u{1b}[1mK7QM\u{1b}[0m\n"
+        );
+        assert_eq!(
+            style_preformatted(
+                "Removes\n  ~/Library/Logs/x\n  Mesh tunnel\nReady\n",
+                ColorDepth::Ansi16
+            ),
+            "\u{1b}[2mRemoves\u{1b}[0m\n  \u{1b}[93m~/Library/Logs/x\u{1b}[0m\n  Mesh tunnel\nReady\n"
+        );
+        assert_eq!(state_tone("● running"), Some(Tone::Good));
+        assert_eq!(state_tone("✗ failed"), Some(Tone::Failure));
+    }
+
+    /// State cells carry their mark on Unicode terminals; the frame and heading take the
+    /// label tone; plain output keeps its exact words and no symbols.
+    #[test]
+    fn table_state_cells_show_marks_and_frames_take_the_label_tone() {
+        let header = ["COMPONENT", "STATE", "DETAIL"];
+        let rows = rows(&[
+            &["Mesh", "running", "6 peers"],
+            &["Backup", "failed", "disk full"],
+        ]);
+        let styled = styled_terminal_table(&header, &rows, 0, 80, true, ColorDepth::Ansi16);
+        assert!(
+            styled.contains("\u{1b}[92m● running\u{1b}[0m"),
+            "{styled:?}"
+        );
+        assert!(styled.contains("\u{1b}[91m✗ failed\u{1b}[0m"), "{styled:?}");
+        assert!(styled.starts_with("\u{1b}[2m┌"), "{styled:?}");
+        assert!(styled.contains("\u{1b}[2mCOMPONENT  STATE"), "{styled:?}");
+        let widths: Vec<usize> = styled.lines().map(terminal_width).collect();
+        assert!(
+            widths.windows(2).all(|pair| pair[0] == pair[1]),
+            "{widths:?}"
+        );
+        let plain = styled_terminal_table(&header, &rows, 0, 80, false, ColorDepth::None);
+        assert!(plain.contains("running") && !plain.contains('●') && !plain.contains('\u{1b}'));
+    }
+
+    /// Next actions color the arrow and bold the command; without color they are unchanged.
+    #[test]
+    fn styled_next_steps_bold_commands_and_match_plain_without_color() {
+        let items = vec![
+            "Run infraternal status --json".to_owned(),
+            "Check that the server is running.".to_owned(),
+        ];
+        assert_eq!(
+            styled_next_steps(&items, 0, 80, true, ColorDepth::Ansi16),
+            "\u{1b}[93m→\u{1b}[0m Run \u{1b}[1minfraternal status --json\u{1b}[0m\n\u{1b}[93m→\u{1b}[0m Check that the server is running.\n"
+        );
+        assert_eq!(
+            styled_next_steps(&items, 2, 80, false, ColorDepth::None),
+            next_steps(&items, 2, 80, false)
+        );
     }
 }

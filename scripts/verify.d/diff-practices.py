@@ -240,6 +240,26 @@ def check_sleeps(path, old, src, lang):
     return findings
 
 
+def renamed_from(base):
+    """Map each path Git sees as moved since `base` to its old path: {new: old}.
+
+    A moved file is compared with its own old content, so a pure move adds no
+    lines and only the edits made along with it are checked. Without this the
+    old content was looked up at the new path, found empty, and every line of a
+    moved file counted as new (#798: 47 mesh test files moved into tests/mesh/).
+    """
+    fields = git('diff', '--name-status', '--find-renames', '-z', base).decode().split('\0')
+    moved, i = {}, 0
+    while i < len(fields) - 1:
+        status = fields[i]
+        if status.startswith(('R', 'C')):
+            moved[fields[i + 2]] = fields[i + 1]
+            i += 3
+        else:
+            i += 2
+    return moved
+
+
 def main():
     """Compare the worktree (including staged edits) with the requested merge base."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -249,12 +269,13 @@ def main():
     base = git('merge-base', 'HEAD', args.base).decode().strip()
     paths = set(git('diff', '--name-only', '--diff-filter=ACMR', '-z', base).decode().split('\0'))
     paths.update(git('ls-files', '--others', '--exclude-standard', '-z').decode().split('\0'))
+    moved = renamed_from(base)
     findings = []
     for path in sorted(filter(None, paths)):
         lang = language(path)
         if not lang:
             continue
-        previous = subprocess.run(['git', 'show', f'{base}:{path}'], capture_output=True)
+        previous = subprocess.run(['git', 'show', f'{base}:{moved.get(path, path)}'], capture_output=True)
         old = previous.stdout.decode() if previous.returncode == 0 else ''
         src = Path(path).read_text()
         findings.extend((check_docs if args.mode == 'docs' else check_sleeps)(path, old, src, lang))

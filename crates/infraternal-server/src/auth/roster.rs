@@ -1,0 +1,279 @@
+//! The signed machine roster and the account's sealed roster anchor, as a browser reads them
+//! (D449, D491, #580).
+//!
+//! A browser checks a host's mesh identity key against the roster before it opens a mesh
+//! terminal. The server only carries data here; it can forge none of it:
+//! - `roster` returns one page of the keeper's signed chain (genesis, then changes). The tab
+//!   verifies every signature from an anchor the server never chooses, so the server can only
+//!   withhold pages.
+//! - `roster-anchor-save` stores the account's sealed anchor: the deployment, genesis digest and
+//!   highest generation the account has seen, sealed in the tab under a key derived from the
+//!   account key. Only a passkey sign-in unlocks the account key (owner, 2026-12-09, JPIN A).
+//!   It is kept with the account-key envelopes in `wraps` (kind `roster_anchor`) and read back
+//!   through `wraps` at sign-in. That way it is erased with them, on account removal and on a
+//!   recovery reset, which replaces the account key that sealed it.
+
+use super::{Auth, B64, Engine, Error, Result, hash, require_live_session_tx};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+/// The `wraps` kind of the sealed roster anchor. The tab looks for this kind at sign-in.
+pub(super) const ANCHOR_KIND: &str = "roster_anchor";
+
+/// The only `key_id` the sealed anchor uses: one anchor per account.
+const ANCHOR_KEY: &str = "roster";
+
+/// Exact size of a sealed anchor: a 12-byte AES-GCM nonce, the 108-byte anchor
+/// (`infraternal_browser_peer::roster::Anchor::BYTES`) and the 16-byte tag.
+const SEALED_ANCHOR_BYTES: usize = 12 + 108 + 16;
+
+/// Changes per `roster` page. A page is at most this many 64 KiB changes; real changes are a few
+/// KiB, so a page stays well under a megabyte. A shorter page means the browser reached the head.
+#[cfg(feature = "remote")]
+pub(super) const ROSTER_PAGE: u32 = 256;
+
+/// The `roster` request: the generation the browser already verified, or none for a fresh
+/// browser, which then also gets genesis.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RosterRequest {
+    /// The browser's verified generation.
+    #[serde(default)]
+    pub after: Option<u64>,
+}
+
+/// The `roster-anchor-save` request.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AnchorSave {
+    /// Standard base64 of the sealed anchor (nonce, ciphertext and tag).
+    pub sealed: String,
+}
+
+#[allow(clippy::missing_errors_doc)]
+impl Auth {
+    /// One page of the signed roster for a signed-in browser.
+    ///
+    /// Answers `{"available": false}` when this deployment has no roster yet, and otherwise
+    /// `{"available": true, "genesis": <base64 or null>, "changes": [<base64>...]}`.
+    pub(super) async fn roster_page(
+        &self,
+        token: &str,
+        request: RosterRequest,
+        now: i64,
+    ) -> Result<Value> {
+        self.session(token, now).await?;
+        #[cfg(feature = "remote")]
+        if let Some(keeper) = &self.join_keeper {
+            let (genesis, changes) = keeper.roster_page(request.after).await?;
+            return Ok(json!({
+                "available": true,
+                "genesis": genesis.map(|bytes| B64.encode(bytes)),
+                "changes": changes.iter().map(|bytes| B64.encode(bytes)).collect::<Vec<_>>(),
+            }));
+        }
+        let _ = request.after;
+        Ok(json!({ "available": false }))
+    }
+
+    /// Store this account's sealed roster anchor, replacing the previous one.
+    ///
+    /// The server cannot open or check the anchor. It checks only the exact size and the one
+    /// base64 spelling, and that the session is still live when the write commits.
+    pub(super) async fn save_roster_anchor(
+        &self,
+        token: &str,
+        save: AnchorSave,
+        now: i64,
+    ) -> Result<()> {
+        let decoded = B64.decode(&save.sealed).map_err(|_| Error::Invalid)?;
+        if decoded.len() != SEALED_ANCHOR_BYTES || B64.encode(&decoded) != save.sealed {
+            return Err(Error::Invalid);
+        }
+        let session = self.session(token, now).await?;
+        let mut tx = infraternal_plugin_api::storage::begin_immediate(&self.pool).await?;
+        // A logout, removal or recovery reset that committed first refuses the write.
+        require_live_session_tx(&mut tx, &hash(token), &session.user_id, now).await?;
+        sqlx::query(
+            "INSERT INTO wraps(user_id,kind,key_id,blob) VALUES (?,?,?,?)
+             ON CONFLICT(user_id,kind,key_id) DO UPDATE SET blob=excluded.blob",
+        )
+        .bind(&session.user_id)
+        .bind(ANCHOR_KIND)
+        .bind(ANCHOR_KEY)
+        .bind(json!({ "sealed": save.sealed }).to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// Roster page and sealed anchor tests.
+#[cfg(test)]
+mod tests {
+    use super::super::{Auth, Error, hash};
+    use super::{AnchorSave, B64, Engine, RosterRequest, SEALED_ANCHOR_BYTES};
+    use serde_json::Value;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    /// The fixed test time; sessions expire 100 s after it.
+    const NOW: i64 = 1_800_000_000;
+
+    /// A session token for `user`, as the fixture stores its hash.
+    fn token(user: &str) -> String {
+        format!("{user:_<43}")
+    }
+
+    /// An auth store with two signed-in accounts and no roster keeper.
+    async fn fixture() -> Auth {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let auth = Auth::new(
+            pool.clone(),
+            "auth.example.test",
+            "https://auth.example.test",
+        )
+        .await
+        .unwrap();
+        auth.set_test_http_time(NOW);
+        for (user, owner) in [("one", 1), ("two", 0)] {
+            sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,?,?,'unused',?,?)")
+                .bind(user).bind(user).bind(owner).bind(user).bind(user).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh) VALUES (?,?,'browser',?,?)")
+                .bind(hash(&token(user))).bind(user).bind(NOW + 100).bind(NOW).execute(&pool).await.unwrap();
+        }
+        auth
+    }
+
+    /// A deployment without a roster says so, and a signed-out caller gets nothing.
+    #[tokio::test]
+    async fn no_roster_is_reported_and_needs_a_session() {
+        let auth = fixture().await;
+        let page = auth
+            .roster_page(&token("one"), RosterRequest { after: None }, NOW)
+            .await
+            .unwrap();
+        assert_eq!(page, serde_json::json!({ "available": false }));
+        assert!(
+            auth.roster_page(&token("nobody"), RosterRequest { after: None }, NOW)
+                .await
+                .is_err()
+        );
+    }
+
+    /// The sealed anchor is size-checked, replaced in place, read back through `wraps` for its
+    /// own account only, and refused without a live session.
+    #[tokio::test]
+    async fn the_sealed_anchor_is_kept_per_account() {
+        let auth = fixture().await;
+        let save = |bytes: Vec<u8>| AnchorSave {
+            sealed: B64.encode(bytes),
+        };
+        assert!(matches!(
+            auth.save_roster_anchor(&token("one"), save(vec![1; SEALED_ANCHOR_BYTES - 1]), NOW)
+                .await,
+            Err(Error::Invalid)
+        ));
+        assert!(
+            auth.save_roster_anchor(&token("nobody"), save(vec![1; SEALED_ANCHOR_BYTES]), NOW)
+                .await
+                .is_err()
+        );
+        for fill in [1, 2] {
+            auth.save_roster_anchor(&token("one"), save(vec![fill; SEALED_ANCHOR_BYTES]), NOW)
+                .await
+                .unwrap();
+        }
+        let anchors = |wraps: Value| -> Vec<String> {
+            wraps
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|wrap| wrap["kind"] == super::ANCHOR_KIND)
+                .map(|wrap| wrap["wrap"]["sealed"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let mine = anchors(auth.wraps(&token("one"), NOW).await.unwrap());
+        assert_eq!(mine, vec![B64.encode([2; SEALED_ANCHOR_BYTES])]);
+        assert_eq!(
+            anchors(auth.wraps(&token("two"), NOW).await.unwrap()),
+            Vec::<String>::new()
+        );
+    }
+
+    /// With a keeper, a fresh browser gets genesis plus the changes, and a browser that already
+    /// verified the head gets an empty page; the bytes verify against the genesis pin.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn the_roster_pages_verify_from_the_genesis_pin() {
+        use infraternal_roster::keeper::Keeper;
+        use infraternal_roster::{
+            AccountId, CompositeKey, DeploymentId, GenesisBuilder, InstallMode, InstallationId,
+            LocalAdminKey, MachineKind, MachineRecord, Operation, Role, RoleKey, Verifier, propose,
+            prove_possession,
+        };
+
+        /// A clock with no trusted wall time: ordering reads only monotonic time.
+        struct NoWall;
+        impl infraternal_roster::keeper::TrustedClock for NoWall {
+            fn now(&self) -> Option<u64> {
+                None
+            }
+        }
+
+        let mut auth = fixture().await;
+        let deployment = DeploymentId([31; 32]);
+        let admin = LocalAdminKey::generate(AccountId::random().unwrap()).unwrap();
+        let role = RoleKey::generate().unwrap();
+        let builder = GenesisBuilder::new(deployment)
+            .admin(admin.record())
+            .delegation(role.delegation(Role::Keeper, 0));
+        let pin = builder.pin().unwrap();
+        let genesis = builder.sign(&[&admin], &role).unwrap().to_bytes();
+        let storage = infraternal_test_support::SocketTempDir::new("roster").unwrap();
+        let dir = storage.path().join("keeper");
+        {
+            let mut keeper = Keeper::create(&dir, &genesis, &pin, role).unwrap();
+            let secret = infraternal_sig::SecretKey::generate().unwrap();
+            let op = Operation::AddMachine(MachineRecord {
+                installation_id: InstallationId([7; 16]),
+                identity_key: CompositeKey::from_public(secret.public_key()),
+                wireguard_key: None,
+                kind: MachineKind::Host,
+                mode: InstallMode::System,
+                execution_uid: None,
+                mesh_v4: None,
+                mesh_v6: None,
+                tags: Vec::new(),
+            });
+            let proof = prove_possession(&deployment, &op, &secret).unwrap();
+            let proposal = propose(&keeper.view(), op, &admin, Some(proof)).unwrap();
+            keeper.order(&proposal.to_bytes(), &NoWall).unwrap();
+        }
+        auth.join_keeper = super::super::join_keys::JoinKeys::open(dir).await;
+        assert!(auth.join_keeper.is_some());
+
+        let page = auth
+            .roster_page(&token("two"), RosterRequest { after: None }, NOW)
+            .await
+            .unwrap();
+        assert_eq!(page["available"], true);
+        let decode = |value: &Value| B64.decode(value.as_str().unwrap()).unwrap();
+        let mut verifier = Verifier::from_genesis(&decode(&page["genesis"]), &pin).unwrap();
+        for change in page["changes"].as_array().unwrap() {
+            verifier.offer(&decode(change)).unwrap();
+        }
+        assert!(verifier.view().machine(&InstallationId([7; 16])).is_some());
+
+        let head = auth
+            .roster_page(&token("two"), RosterRequest { after: Some(1) }, NOW)
+            .await
+            .unwrap();
+        assert_eq!(head["genesis"], Value::Null);
+        assert_eq!(head["changes"], serde_json::json!([]));
+    }
+}
