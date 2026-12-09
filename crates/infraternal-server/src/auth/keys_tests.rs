@@ -1186,7 +1186,6 @@ async fn key_inventory_pages_filter_retained_rows_and_prune_old_activity() {
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn bearer_key_review_binds_actor_and_target_and_revocation_closes_authority() {
-    let _guard = SERIAL.lock().await;
     let directory = std::env::temp_dir().join(format!("keys-{}", rand::random::<u64>()));
     let (agent, _peer) = UnixStream::pair().unwrap();
     let (app, setup) = router_with_agent(

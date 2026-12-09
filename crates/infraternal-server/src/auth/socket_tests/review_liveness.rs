@@ -1,9 +1,9 @@
 //! Verify a watched host becomes offline when its observation expires without another edit [D164, #108].
 use super::*;
 
+/// Review mesh watch reports liveness expiry without another edit.
 #[tokio::test(start_paused = true)]
 async fn review_mesh_watch_reports_liveness_expiry_without_another_edit() {
-    let _guard = SERIAL.lock().await;
     let clock = FrozenSocketTime::new().await;
     let (f, address, server) =
         socket_fixture_from_fixture(fixture().await, Some(Duration::from_secs(2))).await;

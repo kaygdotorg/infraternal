@@ -23,10 +23,10 @@ async fn review_mesh_headroom_snapshot_does_not_close_shared_socket() {
         .await
         .unwrap();
     let (auth, token) = empty_with_pool(pool).await;
-    // Enrollment uses the shared recovery verifier, and socket construction
-    // registers services for release control. Keep those steps serialized.
-    let guard = SERIAL.lock().await;
-    let lock_started = Instant::now();
+    // Enrollment hashes on this test's own `Auth` budget (#798), and release
+    // control keys its registry by this test's own database file, so setup
+    // needs no turn behind other auth tests.
+    let setup_started = Instant::now();
     let f = fixture_with_bootstrap(auth, token).await;
     // Migrations and enrollment use real acquisition deadlines. Starting the
     // frozen-clock guard before them charges all setup to its 90-second bound;
@@ -36,12 +36,9 @@ async fn review_mesh_headroom_snapshot_does_not_close_shared_socket() {
     let clock = FrozenSocketTime::new().await;
     // Inventory correctness is independent of loaded-host authority-read latency.
     let (f, address, server) = socket_fixture_from_fixture(f, Some(Duration::from_secs(2))).await;
-    // The inventory and the socket now belong to this test's database, listener
-    // and runtime. Bulk inserts and paging can run alongside the other auth tests.
-    drop(guard);
     println!(
-        "mesh_headroom_auth_lock_hold_ms={}",
-        lock_started.elapsed().as_millis()
+        "mesh_headroom_setup_ms={}",
+        setup_started.elapsed().as_millis()
     );
     clock.progress();
     // Retain the author's measured design-point ratios: three named grants per node.

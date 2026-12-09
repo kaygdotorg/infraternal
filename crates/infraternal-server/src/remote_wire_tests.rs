@@ -212,15 +212,23 @@ fn definition() -> &'static WireStreamDef {
         .find_map(|stream| stream.wire.as_ref())
         .unwrap()
 }
+/// The attachment id every fixture opening carries. Each lane here is its own
+/// first attachment, so one constant is enough (#580 binds media to it).
+const ATTACHMENT: [u8; 16] = 1_u128.to_be_bytes();
+/// The native opening for session 1.
 fn opening() -> Bytes {
     opening_for(1)
 }
+/// A complete native lane opening for session `id`. Native lanes open with
+/// `NativeAttach` since 28ac8e2949 (#580); a browser-style `Attach` carries no
+/// attachment id, so the lane's opening identity refuses it.
 fn opening_for(id: u128) -> Bytes {
     let mut bytes = Vec::new();
     encode_frame_into(
-        &Frame::Desktop(Message::Attach {
+        &Frame::Desktop(Message::NativeAttach {
             session_id: Uuid::from_u128(id).as_bytes(),
             delivery: Delivery::Reliable,
+            attachment_id: &ATTACHMENT,
         }),
         &mut bytes,
     )
@@ -465,7 +473,8 @@ async fn retired_datagram_clone_releases_uuid_and_cannot_withdraw_replacement_ro
     encode_frame_into(
         &Frame::Desktop(Message::Fragment {
             session_id: Uuid::from_u128(1).as_bytes(),
-            attachment_id: None,
+            // The lane's datagram tag (0x48) is the attachment-bound fragment.
+            attachment_id: Some(&ATTACHMENT),
             sequence: 1,
             capture_ns: 2,
             keyframe: true,

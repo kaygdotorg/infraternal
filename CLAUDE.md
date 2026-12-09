@@ -20,7 +20,8 @@ Decisions are referenced by their number. Only the owner (kayg) can change one.
   this one. Dependencies must be compatible with AGPL.
 - Vocabulary: "infraternal agent" means the host daemon. "AI agent" means
   Claude, Codex and similar tools. Never use "agent" alone in user-facing text
-  when it could mean either.
+  when it could mean either. A computer a person manages is a "host", never a
+  "machine" (owner, 2026-12-07); see docs/design/TASTE.md.
 - Reuse first. Before you create a component or helper, look for an existing
   one in `packages/ui` and extend it. Do not create basic UI from nothing.
   bits-ui is for headless primitives only. Use sveltebits.xyz only as a

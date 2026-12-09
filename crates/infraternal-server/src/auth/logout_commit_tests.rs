@@ -43,9 +43,9 @@ async fn logout_publication_measurement() {
     );
 }
 
+/// Logout commit failure does not publish revocation or report success.
 #[tokio::test]
 async fn logout_commit_failure_does_not_publish_revocation_or_report_success() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let events = f.auth.revocation_events(&f.user);
     // Defer this constraint until statement completion, after RETURNING has produced its row.
@@ -73,9 +73,9 @@ async fn logout_commit_failure_does_not_publish_revocation_or_report_success() {
     assert_eq!(remaining, 1);
 }
 
+/// A rolled-back logout statement wakes nobody, and the later commit wakes the account's waiters once.
 #[tokio::test]
 async fn review_account_scope_statement_rollback_is_quiet_and_later_commit_wakes_once() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let mut events = f.auth.revocation_events(&f.user);
     // SQLite performs the DELETE, then the trigger refuses the statement and
@@ -114,7 +114,6 @@ async fn review_account_scope_statement_rollback_is_quiet_and_later_commit_wakes
 #[tokio::test]
 async fn review_account_scope_committed_logout_keeps_wake_when_waiter_is_cancelled() {
     use futures_util::FutureExt;
-    let _guard = SERIAL.lock().await;
     // Real commit visibility is tested independently of build-disk contention.
     let root = std::env::temp_dir().join("review-logout");
     std::fs::create_dir_all(&root).unwrap();

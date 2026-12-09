@@ -127,6 +127,7 @@ fn a_masked_service_its_manager_reports_running_is_not_stopped() {
     );
 }
 
+/// Checks that a mask alone does not make an infraternal agent count as down.
 #[test]
 fn a_mask_alone_does_not_make_a_down_infraternal_agent() {
     isolated(
@@ -151,7 +152,7 @@ fn a_mask_alone_does_not_make_a_down_infraternal_agent() {
                 fs::write(root.join("agent.properties"), MASKED_DEAD).unwrap();
                 let node = probe_local(&roots, &["server".to_owned(), "agent".to_owned()]);
                 let headline = node.headline().1;
-                if headline != "The server is running on this machine."
+                if headline != "The server is running on this host."
                     || node.confirmed_down_count() != 0
                 {
                     wrong.push(format!(

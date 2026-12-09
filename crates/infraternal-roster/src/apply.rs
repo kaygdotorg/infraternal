@@ -199,7 +199,7 @@ fn check_operation(
 /// Check that the machine is live. Admissions already reserve room for retirement.
 fn check_machine_retirement(state: &RosterState, id: &InstallationId) -> Result<(), RosterError> {
     if !state.machines.contains_key(id) {
-        return Err(RosterError::Refused("machine is not in the roster"));
+        return Err(RosterError::Refused("host is not in the roster"));
     }
     Ok(())
 }
@@ -215,7 +215,7 @@ fn check_offline_removal(
         .get(&removal.installation_id)
         .filter(|admission| admission.policy_id == removal.policy_id)
         .ok_or(RosterError::Refused(
-            "machine has no offline removal permission under this policy",
+            "host has no offline removal permission under this policy",
         ))?;
     if removal.offline_since < admission.admitted_at
         || removal.removed_at < state.last_accepted_at
@@ -262,7 +262,7 @@ fn check_new_machine(state: &RosterState, record: &MachineRecord) -> Result<(), 
         return Err(RosterError::Refused("WireGuard key is in use or retired"));
     }
     if state.machines.len() >= limits::MAX_MACHINES {
-        return Err(RosterError::OverLimit("machines"));
+        return Err(RosterError::OverLimit("hosts"));
     }
     // Keep room to retire every live machine later (#763 F8).
     if state.machines.len() + state.retired_machines.len() >= limits::MAX_RETIRED_MACHINES {
@@ -348,7 +348,7 @@ fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterEr
     let record = &claim.record;
     if policy.allowed_kinds & record.kind.mask_bit() == 0 {
         return Err(RosterError::Refused(
-            "setup policy does not allow this machine kind",
+            "setup policy does not allow this host kind",
         ));
     }
     if policy.allowed_modes & record.mode.mask_bit() == 0 {
@@ -358,7 +358,7 @@ fn check_claim(state: &RosterState, claim: &SetupClaimOp) -> Result<(), RosterEr
     }
     if record.tags != policy.tags {
         return Err(RosterError::Refused(
-            "machine tags differ from the setup policy",
+            "host tags differ from the setup policy",
         ));
     }
     check_new_machine(state, record)

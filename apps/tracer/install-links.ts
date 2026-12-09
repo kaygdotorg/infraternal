@@ -157,7 +157,7 @@ export async function enhanceInstallPage(
         hintEl.hidden = false;
         hintEl.textContent = state.platform === "macos"
           ? "Run in Terminal on the Mac and open the link it prints to approve the Mac with your passkey. When macOS then asks, allow infraternal on the Local Network."
-          : "Run on the Linux machine, then open the link it prints to approve the host with your passkey.";
+          : "Run on the Linux host, then open the link it prints to approve the host with your passkey.";
       } else {
         hintEl.hidden = true;
         hintEl.textContent = "";

@@ -28,13 +28,17 @@ test("a saved-key prompt completing after close never starts an SSH attempt", as
 });
 
 
+/**
+ * A wizard on the authority page with `service` as its provisioning service, built without the DOM. `observed`
+ * records the page it moves to, the batches it starts and how often it tells the page that it unlocked (#807).
+ */
 function authorityWizard(service: object) {
-  const observed: { page?: string; batches: boolean[] } = { batches: [] };
+  const observed: { page?: string; batches: boolean[]; unlocked: number } = { batches: [], unlocked: 0 };
   const wizard = Object.assign(Object.create(Wizard.prototype) as {
     alive: boolean; closing: boolean; authorityInitialized: boolean; authorityRoot: boolean;
     prepareAuthority(root: boolean): Promise<void>; unlockAuthority(): Promise<void>;
   }, {
-    alive: true, closing: false, busy: false, deps: { service },
+    alive: true, closing: false, busy: false, deps: { service, sink: { unlocked() { observed.unlocked++; } } },
     setBusy() {}, go(page: string) { observed.page = page; },
     beginBatch(root: boolean) { observed.batches.push(root); },
     showError() { throw new Error("unexpected authority refusal"); },
@@ -67,6 +71,14 @@ test("closing during CA confirmation never starts an SSH attempt", async () => {
   finish();
   await work;
   expect(observed.batches).toEqual([]);
+  expect(observed.unlocked).toBe(0);
+});
+
+test("the card's own unlock tells the page, so no later toast offers the same unlock again (#807)", async () => {
+  const { wizard, observed } = authorityWizard({ unlockAuthority: async () => undefined });
+  await wizard.unlockAuthority();
+  expect(observed.unlocked).toBe(1);
+  expect(observed.batches.length).toBe(1);
 });
 
 
@@ -80,4 +92,37 @@ test("a typed root login requires explicit consent before any installation", () 
   wizard.proceed();
   expect(pages).toEqual(["root"]);
   expect(batches).toEqual([]);
+});
+
+/** A wizard stub that records whether a stopped host was retried or sent to the sign-in page, and with which words. */
+function retryWizard(method: string | undefined) {
+  const observed: { pages: string[]; retried: number } = { pages: [], retried: 0 };
+  const job = { target: "one", entry: { label: "box" }, view: { state: "failed", authentication: method ? { method } : undefined } };
+  const wizard = Object.assign(Object.create(Wizard.prototype) as { chooseLede?: string; fixing?: unknown; retryOrSignInAgain(job: unknown, before?: string): void }, {
+    go(page: string) { observed.pages.push(page); },
+    retryJob() { observed.retried++; },
+  });
+  return { wizard, job, observed };
+}
+
+test("a retry after a one-off key asks for the key again and says why (#807)", () => {
+  const { wizard, job, observed } = retryWizard("user-key");
+  wizard.retryOrSignInAgain(job);
+  expect(observed).toEqual({ pages: ["choose"], retried: 0 });
+  expect(wizard.fixing).toBe(job);
+  expect(wizard.chooseLede).toBe("Your key was used once and isn't kept, so sign in to box again.");
+});
+
+test("a retry after a one-off password says password, after the unlock line (#807)", () => {
+  const { wizard, job } = retryWizard("password");
+  wizard.retryOrSignInAgain(job, "Host connections are unlocked. ");
+  expect(wizard.chooseLede).toBe("Host connections are unlocked. Your password was used once and isn't kept, so sign in to box again.");
+});
+
+test("a host the server signs in to by itself is simply retried (#807)", () => {
+  for (const method of ["server-key", "network", undefined]) {
+    const { wizard, job, observed } = retryWizard(method);
+    wizard.retryOrSignInAgain(job);
+    expect(observed).toEqual({ pages: [], retried: 1 });
+  }
 });

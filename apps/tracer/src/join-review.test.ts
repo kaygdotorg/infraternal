@@ -106,7 +106,7 @@ test("a phone is read with its words and account, by its code or by its waiting-
   expect(seen).toEqual([{ url: "/auth/device-inspect", body: { request: ENTRY } }]);
 });
 
-test("a phone answer without its words or account, and a machine behind a waiting-list entry, are refused", async () => {
+test("a phone answer without its words or account, and a host behind a waiting-list entry, are refused", async () => {
   for (const bad of [
     { ...phone, match_words: ["unit", "shock"] },
     { ...phone, match_words: ["unit", "shock", "Unhappy"] },

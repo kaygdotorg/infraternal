@@ -42,7 +42,7 @@ function takeoverStopped(failure: FailureDetail): boolean {
 /** One plain sentence for a failure. An unknown or missing failure gets the generic one; the raw text stays in the details. */
 export function failureLine(failure: FailureDetail | undefined): string {
   if (failure?.ssh_server === "netbird") return "This address uses NetBird SSH";
-  if (failure?.join_locally === "macos") return "Add this Mac from the machine itself";
+  if (failure?.join_locally === "macos") return "Add this Mac from the host itself";
   switch (failure?.kind) {
     case "unreachable": return "Couldn't reach this host";
     case "mesh-policy": return "This server can't connect to this host";
@@ -215,7 +215,7 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
   if (failure?.ssh_server === "netbird") return {
     title: `Couldn't add ${name} over SSH`,
     happened: "This address answers with NetBird's SSH server, which only accepts NetBird sign-ins.",
-    next: "Use the machine's own SSH (on macOS: Remote Login) at its LAN address, or run the app or CLI on that machine.",
+    next: "Use the host's own SSH (on macOS: Remote Login) at its LAN address, or run the app or CLI on that host.",
     fix: "none", tone: "danger",
   };
   if (failure?.join_locally === "macos") return {
@@ -292,7 +292,7 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
           title: lock.enrolled_with ? `${name} is enrolled with another server` : `${name} has an install this server did not enroll`,
           happened: lock.live
             ? `Its infraternal agent is running and may be connected to ${lock.enrolled_with || "the server that enrolled it"} now. Joining it here disconnects it from that server; remove it there afterwards. It joins this server as a new host with a new key, and its old infraternal agent and key are deleted once it has joined.`
-            : `${lock.enrolled_with ? `It belongs to ${lock.enrolled_with}. ` : ""}Join it to this server as a new host with a new key. Its old infraternal agent is stopped, and deleted with its key once the machine has joined.`,
+            : `${lock.enrolled_with ? `It belongs to ${lock.enrolled_with}. ` : ""}Join it to this server as a new host with a new key. Its old infraternal agent is stopped, and deleted with its key once the host has joined.`,
           next: sessionsLine(lock),
           fix: "replace-stuck-install",
           tone: "info",
@@ -315,7 +315,7 @@ export function guideFor(name: string, failure: FailureDetail | undefined, canOp
     case "setup_running": return {
       title: failure.setup_lock ? "Setup is running on " + failure.setup_lock.machine : "Setup is already running on this host",
       happened: failure.setup_lock ? setupLockLine(failure.setup_lock, true) : failure.message,
-      next: failure.setup_lock ? "Wait for it to finish, then try again. A setup that stopped releases the lock within 3 minutes." : "Another setup for this host hasn't finished. Wait for it, or try again in a moment.",
+      next: failure.setup_lock ? "Wait for it to finish, then try again. A setup that stopped releases the lock within 4 minutes." : "Another setup for this host hasn't finished. Wait for it, or try again in a moment.",
       fix: "retry",
       tone: "info",
     };

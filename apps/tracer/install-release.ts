@@ -198,7 +198,7 @@ export function buildInstallCommand(siteOrigin: string, state: InstallWizardStat
     // refuses options it does not know (#799).
     // A Mac joined as root runs no person logins (D354: no systemd to prove a revoked login is gone), so the wizard,
     // whose job is a host you can open shells on, never asks for root on a Mac (#799). `up --system` stays for a
-    // headless, mesh-only Mac (docs: Joining machines).
+    // headless, mesh-only Mac (docs: Joining a host).
     if (state.root && state.platform !== "macos") args.push("--root");
   }
   const base = `curl -qfsSL --proto-redir '=https' ${cleanOrigin}/install`;

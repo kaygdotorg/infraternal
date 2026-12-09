@@ -187,7 +187,7 @@ test("a lie-fi cold start shows Connecting at once, then says the server is not 
     const page = await coldStart(context);
     await expect(page.getByRole("heading", { name: "Connecting" })).toBeVisible({ timeout: 2_000 });
     await expect(page.getByRole("heading", { name: "Connect to load your layout" })).toBeVisible({ timeout: 5_000 });
-    await expect(page.getByText("Needs the server, which is not reachable. Your machines keep working.")).toBeVisible();
+    await expect(page.getByText("Needs the server, which is not reachable. Your hosts keep working.")).toBeVisible();
     const seen = await cards(page);
     console.log(`offline-start lie-fi: connecting ${Math.round(seen["connecting-title"] ?? -1)} ms, unreachable ${Math.round(seen["unavailable-title"] ?? -1)} ms`);
     expect(seen["connecting-title"]).toBeLessThan(1_500);
@@ -258,7 +258,7 @@ test("a cold start with the server down says the server is not reachable at once
     await installShell(context);
     await server.switch("down");
     const page = await coldStart(context);
-    await expect(page.getByText("Needs the server, which is not reachable. Your machines keep working.")).toBeVisible({ timeout: 3_000 });
+    await expect(page.getByText("Needs the server, which is not reachable. Your hosts keep working.")).toBeVisible({ timeout: 3_000 });
     const seen = await cards(page);
     console.log(`offline-start down: card ${Math.round(seen["unavailable-title"] ?? -1)} ms`);
     // A refused connection fails at once, so the start-up never needs its "Connecting" card.

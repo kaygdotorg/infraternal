@@ -1,4 +1,5 @@
 /** Draws desktop window columns and compact pages using the same stable frame elements. */
+import { EASE_OUT } from "../../../../packages/ui/src/motion";
 import { createSplitHandle, type SplitHandle } from "../../../../packages/ui/src/split-handle";
 import { createFlip } from "../canvas/layout/flip";
 import { samePlace, type LayoutOperation, type ShellDestination, type ShellArrangement, type ShellDivider, type ShellLayout, type ShellPlace, type ShellTarget, type ShellWindow } from "./layout";
@@ -17,8 +18,6 @@ export interface StripHost {
   readonly layout: ShellLayout;
   compact(): boolean;
   window(item: ShellWindow): HTMLElement | undefined;
-  gap(): number;
-  inset(): number;
   minWidth(item: ShellWindow): number;
   minHeight(): number;
   /** The width of a list: a dragged window and the place of a new column are drawn at it. */
@@ -29,6 +28,12 @@ export interface StripHost {
   workspaceRows?(): { id: string; rect: DOMRect; label: string }[];
   addToWorkspace?(target: ShellTarget, id: string): void;
   refuse?(message: string): void;
+  /**
+   * Says, after each placement, whether a window has room to split: half its drawn width (or height) is still at least the least
+   * width of its kind (or the least height). The shell hides the split controls that would do nothing (window-controls.ts). It is the
+   * drawn size, not the column's saved fraction: a lone window fills the row whatever its fraction says (#691).
+   */
+  fitted?(item: ShellWindow, room: { readonly right: boolean; readonly down: boolean }): void;
 }
 
 /** One strip mount can be updated in place until the signed-in shell ends. */
@@ -116,6 +121,8 @@ export function mountShellStrip(host: StripHost): ShellStrip {
   let cancelDrag: (() => void) | undefined;
   let suppressClick = false;
   let parted: number | undefined;
+  /** How far from the row's left edge, in pixels, the closed sidebar's "Show sidebar" button reaches; set in `update`. */
+  let reach = 0;
 
   /** Apply a stable-ID action and keep the generated slot IDs separate from resource IDs. */
   function apply(operation: LayoutOperation, place = host.layout.current().current): boolean {
@@ -187,8 +194,13 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     drawn.handle.sync();
   }
 
+  /** Ends the flight of a window going back to its place, if one runs (see `glide`). */
+  let flight: (() => void) | undefined;
+
   /** Place frames without rebuilding their bodies when they become hidden or move to another stack. */
   function update(): void {
+    // A window still flying back is screen-fixed with a box of its own; it takes its place in the column again before anything is placed.
+    flight?.();
     const layout = host.layout.active();
     const place = host.layout.current().current;
     const placeChanged = !lastPlace || !samePlace(place, lastPlace);
@@ -201,7 +213,6 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       && lastLayout && lastLayout !== layout && divides(lastLayout, layout)
       ? flip.measure(track.querySelectorAll<HTMLElement>(".sh-column > .ui-window")) : undefined;
     lastLayout = layout;
-    const gap = host.gap();
     const minHeight = host.minHeight();
     // A window's minimum width depends on what it shows (its section and kind), not on which window it is: read once per kind. Each read
     // resolves a style property, and a row of same-kind windows asked for it once each, on every update.
@@ -215,11 +226,14 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     }
     const minWidth = (item: ShellWindow): number => minimums.get(item.id) ?? 0;
     frame = projectStrip(layout, {
-      width: root.clientWidth, height: root.clientHeight, gap, inset: host.inset(),
+      width: root.clientWidth, height: root.clientHeight,
       minHeight, compact: host.compact(), minWidth,
     }, sizing?.resize);
     const previousCover = !covering.hidden;
     covering.hidden = !frame.covering;
+    // The reach of the "Show sidebar" button over the row's left edge: a 2 rem button and a little room (the row has no inset since
+    // windows always use the Lines edges, #803). Read once per update.
+    reach = 2.5 * (Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16);
     track.toggleAttribute("data-lone", layout.columns.length === 1 && layout.columns[0]!.windows.length === 1);
     track.style.width = `${frame.surface.width + frame.overflow}px`;
     const usedColumns = new Set<string>();
@@ -235,22 +249,23 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       }
       if (element !== nextElement) track.insertBefore(element, nextElement);
       nextElement = element.nextElementSibling;
-      element.toggleAttribute("data-first", index === 0);
       const box = frame.columns[index];
       element.hidden = !box;
       if (box) position(element, box.rect);
       for (const [row, window] of column.windows.entries()) {
         const node = host.window(window);
         if (!node) continue;
+        let drawn: StripRect | undefined;
         if (frame.covering?.window.id === window.id) {
           position(covering, frame.covering.rect);
           parent(node, covering);
-          position(node, frame.covering.rect);
+          position(node, drawn = frame.covering.rect);
         } else {
           parent(node, element);
           const item = box?.windows[row];
-          if (item && box) position(node, { ...item.rect, x: 0, y: item.rect.y - box.rect.y });
+          if (item && box) position(node, drawn = { ...item.rect, x: 0, y: item.rect.y - box.rect.y });
         }
+        if (drawn) host.fitted?.(window, { right: drawn.width / 2 >= minWidth(window), down: drawn.height / 2 >= minHeight });
       }
       if (!box || column.windows.some(({ provisional }) => provisional)) continue;
       const next = frame.columns[index + 1];
@@ -259,8 +274,8 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       const nextColumn = layout.columns[index + 1];
       if (next || frame.overflow >= 1) divider(`col:${column.id}${pair ? `:${next.id}` : ""}`, {
         divider: pair ? { type: "columns", first: column.id, second: next.id } : { type: "column", first: column.id },
-        axis: "x", parent: track, x: box.rect.x + box.rect.width + gap / 2, y: box.rect.y, length: box.rect.height,
-        value: box.rect.width, total: pair ? box.rect.width + next.rect.width : frame.inner.width,
+        axis: "x", parent: track, x: box.rect.x + box.rect.width, y: box.rect.y, length: box.rect.height,
+        value: box.rect.width, total: pair ? box.rect.width + next.rect.width : frame.surface.width,
         weight: pair ? column.width + nextColumn!.width : 1, minimum,
         nextMinimum: pair ? Math.max(...nextColumn!.windows.map(minWidth)) : 0,
       }, usedHandles);
@@ -269,7 +284,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
         const bottom = box.windows[row + 1]!;
         divider(`row:${top.window.id}:${bottom.window.id}`, {
           divider: { type: "stack", first: top.window.id, second: bottom.window.id },
-          axis: "y", parent: element, x: 0, y: top.rect.y - box.rect.y + top.rect.height + gap / 2, length: box.rect.width,
+          axis: "y", parent: element, x: 0, y: top.rect.y - box.rect.y + top.rect.height, length: box.rect.width,
           value: top.rect.height, total: top.rect.height + bottom.rect.height, weight: top.window.share + bottom.window.share,
           minimum: minHeight, nextMinimum: minHeight,
         }, usedHandles);
@@ -282,14 +297,27 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     if (animate) flip.play(animate, true, { visualDuration: 0.2 });
   }
 
-  /** Fades the content of the columns that the row's edges cut. The positions come from the layout, so nothing is measured. */
+  /**
+   * Fades the content of the columns that the row's edges cut, and marks every column under the closed sidebar's "Show sidebar"
+   * button (`data-first`), whose top window's header makes room for it (shell.css). Those are the columns that reach into the button's
+   * span at the row's visible left edge, wherever the row is scrolled to: never simply the first column, which can be scrolled out of
+   * view (#691, owner 2026-12-08: the button was drawn over the title pill). When the row is scrolled so that one column shows only a
+   * sliver, the next one also starts under the button, so both are marked. A maximised window marks none: the button is hidden while one
+   * covers the row (`data-covered`). The positions come from the layout, so nothing is measured.
+   */
   function fadeSides(): void {
+    // A maximised window covers the app and is cut by nothing: a mask written while it stood at the row's edge must not stay on it (#691).
+    if (frame.covering) paintSideFade(covering, 0, 0);
     const scrolls = frame.overflow >= 1 && !frame.covering && !host.compact();
     const at = scrolls ? root.scrollLeft : 0;
+    const under = new Set<string>();
     for (const box of frame.columns) {
       const element = columns.get(box.id);
       if (element) paintSideFade(element, scrolls ? at - box.rect.x : 0, scrolls ? box.rect.x + box.rect.width - at - frame.surface.width : 0);
+      const left = box.rect.x - at;
+      if (!frame.covering && left < reach && left + box.rect.width > 0) under.add(box.id);
     }
+    for (const [id, element] of columns) if (element.hasAttribute("data-first") !== under.has(id)) element.toggleAttribute("data-first", under.has(id));
   }
 
   /** Saving scroll once at a snap avoids a write or render for every native scroll event. */
@@ -332,12 +360,12 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       if (column) column.style.translate = first && at >= index! ? `${insertWidth()}px 0` : "";
     }
     for (const { box, handle } of handles.values()) if (box.parent === track) {
-      handle.root.style.translate = first && box.x >= first.rect.x + host.gap() ? `${insertWidth()}px 0` : "";
+      handle.root.style.translate = first && box.x >= first.rect.x ? `${insertWidth()}px 0` : "";
     }
   }
 
   /** How wide a new column's place is drawn. */
-  function insertWidth(): number { return Math.min(host.listWidth(), frame.inner.width / 4); }
+  function insertWidth(): number { return Math.min(host.listWidth(), frame.surface.width / 4); }
 
   /** Perform a real drop after confirming it still has a usable destination. */
   function commitDrop(drop: StripDrop, place: ShellPlace, window?: ShellWindow, target?: ShellTarget): void {
@@ -394,7 +422,8 @@ export function mountShellStrip(host: StripHost): ShellStrip {
         const at = previewStrip(frame, x - area.left, y - area.top, scroll, (id) => tops.get(id) ?? 0, moving?.id, insert, card && CARD_EDGE_PX);
         part(at?.part);
         drop = at?.drop;
-        return at && { rect: { ...at.rect, x: area.left + at.rect.x, y: area.top + at.rect.y }, label: words(at.drop, Boolean(moving)) };
+        // Every place in the row is one the window would fill, so the dragged window docks in its box (window-drag.ts).
+        return at && { rect: { ...at.rect, x: area.left + at.rect.x, y: area.top + at.rect.y }, label: words(at.drop, Boolean(moving)), dock: true };
       },
       nudge(x) {
         const g = geometry();
@@ -470,11 +499,49 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     },
     dragTarget(event, target, label) { drag(event, undefined, target, label); },
     dragCard(event, drop) { drag(event, undefined, undefined, undefined, drop); },
+    /**
+     * Moves every window from its old place to its new one: one FLIP for every change a pointer makes, Maximise and Restore included
+     * (ease-out, 280 ms, interruptible: a new glide measures each window where it is now). Two things make Maximise and Restore read as one
+     * motion of one window (owner, 2026-12-06, #691; ported from j1752 151f223a5):
+     * - the corners move with it: a maximised window is square, so the radius is animated and no corner pops at either end;
+     * - a window going back keeps a screen-fixed box above the sidebar until it lands, because a window in its column is clipped by the
+     *   column, which chopped everything outside it on the first frames.
+     * Only `transform` and the radius move. Keys do not animate (the caller skips the glide) and reduced motion is instant.
+     */
     glide(change) {
       if (reduced.matches || host.compact()) { change(); return; }
-      const rects = flip.measure(track.querySelectorAll<HTMLElement>(".sh-column > .ui-window"));
+      const nodes = [...track.querySelectorAll<HTMLElement>(".sh-column > .ui-window")];
+      const rects = flip.measure(nodes);
+      // A flight still running ends here, where the window is: it is back in its column before the layout changes.
+      flight?.();
+      const radius = new Map(nodes.map((node) => [node, getComputedStyle(node).borderTopLeftRadius] as const));
+      const was = nodes.find((node) => node.hasAttribute("data-maximised"));
       change();
+      const back = was && !was.hasAttribute("data-maximised") && was.isConnected && !was.hidden ? was : undefined;
+      if (back) {
+        const box = back.getBoundingClientRect();
+        const rest = { left: back.style.left, top: back.style.top, width: back.style.width, height: back.style.height };
+        back.dataset.flying = "";
+        position(back, { x: box.left, y: box.top, width: box.width, height: box.height });
+        const end = (): void => {
+          if (flight !== end) return;
+          flight = undefined;
+          delete back.dataset.flying;
+          Object.assign(back.style, rest);
+        };
+        flight = end;
+      }
       flip.play(rects, true);
+      for (const node of nodes) {
+        const from = radius.get(node)!, to = node.isConnected ? getComputedStyle(node).borderTopLeftRadius : from;
+        if (from !== to) node.animate([{ borderRadius: from }, { borderRadius: to }], { duration: 280, easing: EASE_OUT });
+      }
+      if (back) {
+        const end = flight;
+        const moving = back.getAnimations();
+        if (moving.length) void Promise.allSettled(moving.map((animation) => animation.finished)).then(() => { if (flight === end) end?.(); });
+        else end?.();
+      }
     },
     dispose() {
       events.abort();

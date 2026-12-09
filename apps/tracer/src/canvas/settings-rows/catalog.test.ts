@@ -14,7 +14,7 @@ test("ids are unique: a window, a component and a setting each have one place", 
   const windows = spots(SETTINGS_MAP).map((s) => winId(s.comp.id, s.group.id));
   expect(new Set(windows).size).toBe(windows.length);
   expect(new Set(SETTINGS_MAP.map((c) => c.id)).size).toBe(SETTINGS_MAP.length);
-  const settings = spots(SETTINGS_MAP).flatMap((s) => s.group.settings ?? []);
+  const settings = spots(SETTINGS_MAP).flatMap((s) => [...(s.group.settings ?? []), ...(s.group.embedded ?? [])]);
   expect(new Set(settings).size).toBe(settings.length);
 });
 
@@ -29,7 +29,7 @@ test("the numbers the owner gave are in the table", () => {
   const get = (id: string) => SETTING_DEFS[id]!.spec;
   const text = (id: string) => formatValue(get(id), defaultValue(get(id)));
   expect(text("connection-keys")).toBe("7 d");
-  expect(text("machine-identity")).toBe("7 d");
+  expect(text("host-identity")).toBe("7 d");
   expect(text("name-suffix")).toBe(".internal");
   expect(text("renewal-window")).toBe("90 d");
   expect(text("add-link")).toBe("15 min");
@@ -52,7 +52,7 @@ test("an administrator sees every row; others only the personal ones, and no row
 
 test("a window's docs link points at a page, and only the windows the owner named have one", () => {
   const linked = spots(SETTINGS_MAP).filter((s) => s.group.docs).map((s) => `${s.comp.id}.${s.group.id}`);
-  expect(linked).toEqual(["terminal.multiplexer", "you.passkeys", "you.admin-window", "you.recovery", "you.apps", "you.devices", "machines.new-machines", "mesh.keys"]);
+  expect(linked).toEqual(["terminal.multiplexer", "you.passkeys", "you.admin-window", "you.recovery", "you.apps", "you.devices", "hosts.new-hosts", "mesh.keys"]);
   for (const { group } of spots(SETTINGS_MAP)) if (group.docs) expect(["reference/keys", "terminal/multiplexer"]).toContain(group.docs.page);
 });
 
@@ -95,11 +95,11 @@ test("the table holds no invented data: no lists of facts or keys, and every pan
 test("the owner's map: rows, windows and their order", () => {
   expect(SETTINGS_MAP.map((c) => `${c.title}: ${c.groups.map((g) => g.title).join(", ")}`)).toEqual([
     "Appearance: Presets, Layout",
-    "Terminal: Typing, Hosts, Display, Scrollback, Multiplexer",
+    "Terminal: Typing, Hosts, Scrollback, Multiplexer",
     "You: Profile, Passkeys, Admin Window, Recovery, Apps, Browser Extension, Devices",
     "People: Everyone",
     // Screen sharing: the server switch for Mac app windows (#146, D349).
-    "Machines: New Machines, Updates, Screen Sharing",
+    "Hosts: New Hosts, Updates, Screen Sharing",
     "Mesh: Keys, Names, Access, Networks, Connections",
     "Sharing: Published Services, Certificates",
     "About: Version, Licences",
@@ -118,21 +118,22 @@ test("every section of the old Settings still opens somewhere, and a setting is 
 
 test("⌘K has one row per group and one per setting, and a setting is findable by its technical name", () => {
   const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), () => true);
-  const groups = spots(SETTINGS_MAP).length, settings = spots(SETTINGS_MAP).reduce((n, s) => n + (s.group.settings?.length ?? 0), 0);
+  const groups = spots(SETTINGS_MAP).length, settings = spots(SETTINGS_MAP).reduce((n, s) => n + (s.group.settings?.length ?? 0) + (s.group.embedded?.length ?? 0), 0);
   expect(entries.length).toBe(groups + settings + 1);
   expect(entries.find((e) => e.label === "Invite someone")?.action).toBe("canvas:settings:people.everyone.invite");
   expect(entries.find((e) => e.hint.includes("wireguard"))?.label).toBe("Connection keys");
   expect(entries.find((e) => e.action === "canvas:settings:mesh.keys")?.label).toBe("Mesh › Keys");
 });
 
+// An embedded setting (Ligatures, drawn by the Themes editor) is always there, so it is always offered.
 test("⌘K offers a setting only when something stores it", () => {
   const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), (id) => id === "app-key");
-  expect(entries.filter((e) => e.action.split(".").length === 3).map((e) => e.label)).toEqual(["Keys last", "Invite someone"]);
-  expect(entries.length).toBe(spots(SETTINGS_MAP).length + 2);
+  expect(entries.filter((e) => e.action.split(".").length === 3).map((e) => e.label)).toEqual(["Ligatures", "Keys last", "Invite someone"]);
+  expect(entries.length).toBe(spots(SETTINGS_MAP).length + 3);
 });
 
 test("the table and the definitions agree: every id in a window is defined, and every definition is in a window", () => {
-  const placed = spots(SETTINGS_MAP).flatMap((s) => s.group.settings ?? []);
+  const placed = spots(SETTINGS_MAP).flatMap((s) => [...(s.group.settings ?? []), ...(s.group.embedded ?? [])]);
   for (const id of placed) expect(SETTING_DEFS[id], id).toBeDefined();
   expect(Object.keys(SETTING_DEFS).sort()).toEqual([...placed].sort());
 });
@@ -149,9 +150,9 @@ test("a window with nothing to show is hidden, and shows again once its source h
   expect(bare).toContain("appearance.themes");
   expect(bare).toContain("terminal.hosts");
   expect(bare).not.toContain("mesh.keys");
-  expect(bare).not.toContain("machines.updates");
-  expect(ids(showing({ updates: true }))).toContain("machines.updates");
-  expect(ids(showing({ updates: true }), false)).not.toContain("machines.updates");
+  expect(bare).not.toContain("hosts.updates");
+  expect(ids(showing({ updates: true }))).toContain("hosts.updates");
+  expect(ids(showing({ updates: true }), false)).not.toContain("hosts.updates");
   expect(bare).not.toContain("you.devices");
   expect(bare).not.toContain("people.everyone");
   expect(ids(showing({ people: true }))).toContain("people.everyone");

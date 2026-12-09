@@ -63,7 +63,7 @@ fn network_examples_preserve_protocol_direction_membership_and_identity() {
             false,
             &web,
             true,
-            "2 machines with tag ci can start HTTPS connections to nix-cache on TCP 443.",
+            "2 hosts with tag ci can start HTTPS connections to nix-cache on TCP 443.",
         ),
         (
             Scope::Entity(&build),
@@ -106,7 +106,7 @@ fn network_examples_preserve_protocol_direction_membership_and_identity() {
             false,
             &web,
             false,
-            "No machines currently have the ci tag.",
+            "No hosts currently have the ci tag.",
         ),
         (
             Scope::Tag {
@@ -117,7 +117,7 @@ fn network_examples_preserve_protocol_direction_membership_and_identity() {
             false,
             &web,
             false,
-            "128 machines with tag overnight-builds-for-release-candidate-verification can reach package-cache-for-signed-release-dependencies on TCP 443.",
+            "128 hosts with tag overnight-builds-for-release-candidate-verification can reach package-cache-for-signed-release-dependencies on TCP 443.",
         ),
         (
             Scope::Entity(&build),
@@ -156,10 +156,10 @@ fn network_examples_preserve_protocol_direction_membership_and_identity() {
             target.id
         );
         if matches!(from, Scope::Tag { count: 2, .. }) {
-            assert_eq!(points[1].text, "Machines added to ci will match too.");
+            assert_eq!(points[1].text, "Hosts added to ci will match too.");
             assert_eq!(
                 points[2].text,
-                "Replies can return to the machine that connected."
+                "Replies can return to the host that connected."
             );
         }
         if both_ways {
@@ -191,13 +191,13 @@ fn login_examples_keep_limits_and_literal_names() {
         ),
         (
             Account::OwnUsername,
-            Scope::All("any machine"),
-            "kayg can log in to any machine under their own login name.",
+            Scope::All("any host"),
+            "kayg can log in to any host under their own login name.",
         ),
         (
             Account::Any,
-            Scope::All("any machine"),
-            "kayg can log in to any machine as any account the machine offers.",
+            Scope::All("any host"),
+            "kayg can log in to any host as any account the host offers.",
         ),
     ] {
         let points = explain_rule(RuleFacts::Login {

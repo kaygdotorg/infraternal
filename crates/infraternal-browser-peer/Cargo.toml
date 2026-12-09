@@ -15,7 +15,7 @@ bytes.workspace = true
 # 2026-12-05: remove ring everywhere). It must be the same revision as the workspace pin, or the
 # Nix vendor directory sees two copies of gotatun-crypto 0.1.0. Not `workspace = true`, because the
 # workspace entry enables `device` and a C backend.
-gotatun = { version = "0.11.0", git = "https://github.com/kaygdotorg/gotatun", rev = "e9fc584a298fc283f25847f80a38c9122abc9662", default-features = false, features = ["rustcrypto"] }
+gotatun = { version = "0.11.0", git = "https://github.com/kaygdotorg/gotatun", rev = "e475e3726a2ce9b6a6e00c673e8fd681579c5ce7", default-features = false, features = ["rustcrypto"] }
 # Post-quantum exchange (D434; providers chosen by the owner 2026-12-05, J1843 option e):
 # libcrux ML-KEM-1024, the shared composite signatures, and SHA-256/HKDF for the transcript and
 # preshared key. All pure Rust.

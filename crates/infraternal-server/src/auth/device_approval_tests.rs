@@ -103,7 +103,6 @@ async fn demote(f: &Fixture) {
 /// itself, and reading it spends none of a request's inspections.
 #[tokio::test]
 async fn a_waiting_phone_is_listed_with_the_words_it_shows() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let waiting = phone(&f).await;
     join(&f, "build-01", "system", Some(0)).await;
@@ -182,7 +181,6 @@ async fn a_waiting_phone_is_listed_with_the_words_it_shows() {
 /// refuses an approved request, whatever an earlier read saw (J1427 P2).
 #[tokio::test]
 async fn an_approved_request_has_no_look_left_to_spend() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let waiting = phone(&f).await;
     let mut transaction = f.auth.pool.begin().await.unwrap();
@@ -212,7 +210,6 @@ async fn an_approved_request_has_no_look_left_to_spend() {
 /// approval is recorded with it. A failed proof records nothing.
 #[tokio::test]
 async fn an_approval_from_the_list_needs_a_passkey_and_is_recorded_once() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let waiting = phone(&f).await;
     let entry = waiting.entry();
@@ -319,7 +316,6 @@ async fn an_approval_from_the_list_needs_a_passkey_and_is_recorded_once() {
 /// recorded as well.
 #[tokio::test]
 async fn a_list_entry_stands_only_for_a_phone() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let machine = join(&f, "build-01", "system", Some(0)).await;
     let sign_in = f
@@ -371,7 +367,6 @@ async fn a_list_entry_stands_only_for_a_phone() {
 /// right.
 #[tokio::test]
 async fn only_a_person_who_may_approve_sees_or_approves_a_waiting_device() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     assert!(f.auth.device_waiting("signed-out", NOW).await.is_err());
     let waiting = phone(&f).await;
@@ -425,7 +420,6 @@ async fn only_a_person_who_may_approve_sees_or_approves_a_waiting_device() {
 /// session and origin.
 #[tokio::test]
 async fn the_http_routes_take_one_name_and_a_browser_session() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     f.auth.set_test_http_time(NOW);
     let app = router(f.auth.clone());

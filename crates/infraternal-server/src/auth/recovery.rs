@@ -547,13 +547,13 @@ async fn verify_credential(
     match credential {
         #[cfg(test)]
         RecoveryCredential::Legacy(words) => {
-            super::crypto::verify_recovery(words, stored.clone()).await?;
+            auth.kdf.verify_recovery(words, stored.clone()).await?;
             if version != 1 {
                 return Err(Error::Denied);
             }
         }
         RecoveryCredential::Verifier(secret) => {
-            super::crypto::verify_secret(secret, stored.clone()).await?;
+            auth.kdf.verify_secret(secret, stored.clone()).await?;
             if version != 2 {
                 return Err(Error::Denied);
             }

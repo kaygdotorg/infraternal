@@ -1460,7 +1460,7 @@ mod tests {
         let result = CommandResult::new(
             "mesh peers",
             CommandState::Failed,
-            "The infraternal agent on this machine is not answering.",
+            "The infraternal agent on this host is not answering.",
             json!({}),
         )
         .with_details("No socket in the runtime directory.")
@@ -1468,7 +1468,7 @@ mod tests {
         assert_eq!(
             render_pretty(&result, PLAIN).expect("render failure"),
             concat!(
-                "The infraternal agent on this machine is not answering.\n\n",
+                "The infraternal agent on this host is not answering.\n\n",
                 "Details  No socket in the runtime directory.\n\n",
                 "-> Run infraternal agent run\n"
             )

@@ -111,7 +111,7 @@ pub const ACTIONS: &[ActionDef] = &[
         summary: "List subnet routes",
         instructions: &[
             "Sign in as the server owner.",
-            "Read every network a machine advertises, whether it is approved, and why a waiting one would be refused.",
+            "Read every network a host advertises, whether it is approved, and why a waiting one would be refused.",
         ],
         input: infraternal_plugin_api::SchemaRef("Empty"),
         output: infraternal_plugin_api::SchemaRef("MeshRoutes"),
@@ -128,7 +128,7 @@ pub const ACTIONS: &[ActionDef] = &[
         summary: "Approve a subnet route",
         instructions: &[
             "Sign in as the server owner.",
-            "Pick a network a machine advertises from mesh.route.list.",
+            "Pick a network a host advertises from mesh.route.list.",
             "Confirm with your passkey; overlapping and unroutable networks are refused with the reason.",
             "Forwarded traffic is masqueraded unless masquerade is false.",
         ],
@@ -169,7 +169,7 @@ pub const ACTIONS: &[ActionDef] = &[
         instructions: &[
             "Sign in as the server owner.",
             "Pick a network waiting for approval from mesh.route.list.",
-            "It stops waiting and stays declined when the machine advertises it again; approving it later still works.",
+            "It stops waiting and stays declined when the host advertises it again; approving it later still works.",
         ],
         input: infraternal_plugin_api::SchemaRef(
             r#"{"type":"object","properties":{"route_id":{"type":"integer","minimum":1}},"required":["route_id"],"additionalProperties":false}"#,
@@ -484,7 +484,7 @@ pub const ACTIONS: &[ActionDef] = &[
 ];
 
 /// Who may use the publish node actions, said the same way on every surface.
-const PUBLISH_WHO: &str = "You need to be the owner or an administrator, or hold a Mesh role with mesh.manage_nodes that covers every tag of the node. An untagged node needs a role with no tag limit. The web app uses the server's browser admin window. A key needs the mesh:write scope. On the server machine, root or the server's account can run it directly.";
+const PUBLISH_WHO: &str = "You need to be the owner or an administrator, or hold a Mesh role with mesh.manage_nodes that covers every tag of the node. An untagged node needs a role with no tag limit. The web app uses the server's browser admin window. A key needs the mesh:write scope. On the server host, root or the server's account can run it directly.";
 /// The input that names one node for a publish assignment.
 const PUBLISH_NODE_INPUT: infraternal_plugin_api::SchemaRef = infraternal_plugin_api::SchemaRef(
     r#"{"type":"object","properties":{"node":{"type":"string","minLength":1,"maxLength":253,"description":"Mesh name or node number."}},"required":["node"],"additionalProperties":false}"#,
@@ -610,7 +610,7 @@ pub fn cli_plugin() -> infraternal_plugin_api::PluginDefinition {
     } else {
         infraternal_plugin_api::PluginDefinition::new(DESCRIPTOR.id, "", [])
     };
-    "Link your machines privately and see how they reach each other."
+    "Link your hosts privately and see how they reach each other."
         .clone_into(&mut plugin.description);
     #[cfg(all(feature = "agent", target_os = "linux"))]
     for mut action in crate::node_actions::DESCRIPTOR

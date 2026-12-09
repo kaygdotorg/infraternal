@@ -1479,7 +1479,7 @@ impl NodeStatus {
         if self.role == Role::None {
             return (
                 Activity::Inactive,
-                "This machine is not set up yet.".to_owned(),
+                "This host is not set up yet.".to_owned(),
                 vec!["infraternal up <server>".to_owned()],
             );
         }
@@ -1498,17 +1498,17 @@ impl NodeStatus {
         let plural = self.role == Role::Both;
         let message = if down == 0 && (overall == Activity::Active || has_unknown) {
             if has_unknown {
-                "The status of part of this machine's setup is unknown.".to_owned()
+                "The status of part of this host's setup is unknown.".to_owned()
             } else {
                 format!(
-                    "{who} {} running on this machine.",
+                    "{who} {} running on this host.",
                     if plural { "are" } else { "is" }
                 )
             }
         } else if active {
-            "Part of this machine's setup is not running.".to_owned()
+            "Part of this host's setup is not running.".to_owned()
         } else if has_unknown {
-            "Part of this machine's setup is not running; another status is unknown.".to_owned()
+            "Part of this host's setup is not running; another status is unknown.".to_owned()
         } else if plural
             && matches!(overall, Activity::Restarting { .. })
             && self
@@ -1517,12 +1517,12 @@ impl NodeStatus {
         {
             // A grouped headline must not turn another stopped/failed role
             // into a second restart loop; component rows keep their own facts.
-            "Part of this machine's setup is restarting repeatedly.".to_owned()
+            "Part of this host's setup is restarting repeatedly.".to_owned()
         } else if plural
             && !matches!(overall, Activity::Restarting { .. })
             && self.activities().any(|state| state != overall)
         {
-            "Part of this machine's setup is not running.".to_owned()
+            "Part of this host's setup is not running.".to_owned()
         } else {
             let state = match (overall, plural) {
                 (Activity::Restarting { .. }, false) => "is restarting repeatedly",
@@ -1534,7 +1534,7 @@ impl NodeStatus {
                 (_, false) => "is not running",
                 (_, true) => "are not running",
             };
-            format!("{who} {state} on this machine.")
+            format!("{who} {state} on this host.")
         };
         let mut next: Vec<_> = self
             .down()

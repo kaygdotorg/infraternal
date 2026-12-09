@@ -16,3 +16,6 @@ pub mod usage;
 
 #[cfg(all(feature = "plugin-agent", target_os = "linux"))]
 pub mod sessions;
+/// The tmux-compatible subset, run as `sessions` and `windows` verbs (D311, D493).
+#[cfg(all(feature = "plugin-agent", target_os = "linux"))]
+pub mod tmux;

@@ -226,7 +226,7 @@ test("viewing never sends controller-only resize before acquisition", async () =
   } finally { f.stream.dispose(); }
 });
 
-test("resizing the card follows on the machine but never shows control (D208 A2, A3)", async () => {
+test("resizing the card follows on the host but never shows control (D208 A2, A3)", async () => {
   const seen: ControlState["kind"][] = [];
   const f = await fixture(false, (control) => seen.push(control.kind));
   try {
@@ -275,7 +275,7 @@ test("a refused size-only lease never delays the person's own control", async ()
   } finally { f.stream.dispose(); }
 });
 
-test("a drag's looking sizes do not hide its final size: the settle is compared with what the machine was told", async () => {
+test("a drag's looking sizes do not hide its final size: the settle is compared with what the host was told", async () => {
   const f = await fixture();
   try {
     // The box passes through sizes while the person drags (the observer only looks) ...
@@ -306,7 +306,7 @@ test("a size-only lease that lands after the window was let go of is withdrawn, 
   } finally { f.stream.dispose(); }
 });
 
-test("a size the box took while the start waited for the connection counts as told to the machine", async () => {
+test("a size the box took while the start waited for the connection counts as told to the host", async () => {
   const frames: string[] = [];
   const connection: StreamOptions["connection"] = {
     isWelcomed: true, onWelcome: () => () => undefined,
@@ -332,7 +332,7 @@ test("a size the box took while the start waited for the connection counts as to
   } finally { stream.dispose(); }
 });
 
-test("following the machine's own shape sends no size at all (looking never moves it)", async () => {
+test("following the host's own shape sends no size at all (looking never moves it)", async () => {
   const f = await fixture();
   try {
     f.stream.resize({ width: 1000, height: 600, density: 1 }, false);
@@ -342,7 +342,7 @@ test("following the machine's own shape sends no size at all (looking never move
   } finally { f.stream.dispose(); }
 });
 
-test("a resize queued during control confirmation reaches the machine before pending input", async () => {
+test("a resize queued during control confirmation reaches the host before pending input", async () => {
   let binding: BindingProbe | undefined;
   let resize: (() => void) | undefined;
   const f = await fixture(true, (control) => {
@@ -536,7 +536,7 @@ test("control given back by the person is not taken again on reconnect", async (
   } finally { f.stream.dispose(); }
 });
 
-test("the machine's window shape is read from its capture rectangle", () => {
+test("the host's window shape is read from its capture rectangle", () => {
   expect(parseStatus({ capture_rect: { x: 41, y: 46, width: 2502, height: 1378 } }).shape).toBeCloseTo(2502 / 1378, 6);
   expect(parseStatus({ capture_rect: { width: 0, height: 10 } }).shape).toBeUndefined();
   expect(parseStatus({ capture_rect: { width: "wide", height: 10 } }).shape).toBeUndefined();
@@ -558,7 +558,7 @@ test("a live picture learns the remote window's shape without control, and again
   } finally { f.stream.dispose(); }
 });
 
-test("the machine's pointer shape reaches the window once per change and is reset when control is given back", async () => {
+test("the host's pointer shape reaches the window once per change and is reset when control is given back", async () => {
   const f = await fixture();
   try {
     await f.stream.takeControl();
@@ -578,7 +578,7 @@ test("the machine's pointer shape reaches the window once per change and is rese
 });
 
 /** The machine's agent restarted: the server never said so, so the page asks again and gives up after one short wait (J1814). */
-test("a machine that comes back with no picture ends the session and offers Reconnect, with no timer before it", async () => {
+test("a host that comes back with no picture ends the session and offers Reconnect, with no timer before it", async () => {
   const f = await fixture(false, () => undefined, 20);
   try {
     f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
@@ -601,7 +601,7 @@ test("a machine that comes back with no picture ends the session and offers Reco
   } finally { f.stream.dispose(); }
 });
 
-test("a machine that comes back and still serves the session returns to live without an ended card", async () => {
+test("a host that comes back and still serves the session returns to live without an ended card", async () => {
   const f = await fixture(false, () => undefined, 40);
   try {
     f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
@@ -648,7 +648,7 @@ test("hide and show during recovery still ends the session after the wait that s
 });
 
 /** J1824: showing a window while the host is still offline arms no wait: nothing can answer yet. */
-test("showing a window while the machine is still offline waits for the machine, not a timer", async () => {
+test("showing a window while the host is still offline waits for the host, not a timer", async () => {
   const f = await fixture(false, () => undefined, 20);
   try {
     f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
@@ -666,7 +666,7 @@ test("showing a window while the machine is still offline waits for the machine,
 });
 
 /** J1824: a machine that goes offline and comes back while the window is hidden still gets its recovery wait, from the attach when it is shown. */
-test("a machine that returns while the window is hidden is waited for from the attach on show", async () => {
+test("a host that returns while the window is hidden is waited for from the attach on show", async () => {
   const f = await fixture(false, () => undefined, 30);
   try {
     f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
@@ -688,7 +688,7 @@ test("a machine that returns while the window is hidden is waited for from the a
  * the machine's inventory is awaited: a restarting machine may never answer it (J1807, Chromium stayed live for 35 s). The window
  * stops saying "live" at once, and a silent machine ends as unreachable with a Try again card.
  */
-test("a Close without a reason leaves live at once, and a silent machine ends as unreachable", async () => {
+test("a Close without a reason leaves live at once, and a silent host ends as unreachable", async () => {
   const f = await fixture(false, () => undefined, undefined, { inventory: () => new Promise<Record<string, unknown>>(() => undefined), diagnoseMs: 30 });
   try {
     f.worker.onmessage?.({ data: { t: "first", width: 64, height: 48 } });
@@ -701,7 +701,7 @@ test("a Close without a reason leaves live at once, and a silent machine ends as
   } finally { f.stream.dispose(); }
 });
 
-test("a Close without a reason from a machine that answers and still lists the screen says the session ended", async () => {
+test("a Close without a reason from a host that answers and still lists the screen says the session ended", async () => {
   const f = await fixture(false, () => undefined, undefined, { inventory: async () => ({ windows: [], displays: [{ display_id: 1, backing_scale: 2, pixel_width: 2880, pixel_height: 1800 }], permission_state: { screen_recording: true } }), diagnoseMs: 30 });
   try {
     f.handlers.get(1)!.onFrame({ type: "Close", code: 4404, reason: "viewer ended" }, new Uint8Array(), 0);
@@ -711,7 +711,7 @@ test("a Close without a reason from a machine that answers and still lists the s
   } finally { f.stream.dispose(); }
 });
 
-test("a Close without a reason from a machine that answers still names the cause", async () => {
+test("a Close without a reason from a host that answers still names the cause", async () => {
   const f = await fixture(false, () => undefined, undefined, { inventory: async () => ({ windows: [], screens: [], permissions: {} }), diagnoseMs: 30 });
   try {
     f.handlers.get(1)!.onFrame({ type: "Close", code: 4404, reason: "viewer ended" }, new Uint8Array(), 0);

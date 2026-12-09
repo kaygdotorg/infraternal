@@ -1517,7 +1517,7 @@ async fn redeem_machine_join(
             host_id = %approval.request.host_id,
             reason = crate::remote_http::JoinRefusalReason::RemoteUnavailable.as_str(),
             check = "invitation_issuer_configured",
-            "Machine join refused"
+            "Host join refused"
         );
         return Ok((
             StatusCode::SERVICE_UNAVAILABLE,

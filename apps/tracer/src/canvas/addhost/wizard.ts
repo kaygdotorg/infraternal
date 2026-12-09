@@ -89,6 +89,15 @@ const REASK_TRIES = 15;
 
 /** What the person sees for a host: an attempt paused on leftovers reads as needing attention, like a failure. */
 const shownState = (job: Job): TargetView["state"] => awaitingFresh(job.view) ? "failed" : awaitingKey(job.view) ? "running" : job.view.state;
+/**
+ * The one-off sign-in a stopped host's attempt used, in the person's words ("password" or "key"), or nothing when the
+ * server signs in by itself (its own key, network access). One-off secrets are sent once and not kept (D274), so a new
+ * attempt needs them again (#807).
+ */
+const usedOnce = (job: Job): "password" | "key" | undefined => {
+  const method = job.view.authentication?.method;
+  return method === "password" ? "password" : method === "user-key" ? "key" : undefined;
+};
 /** Still working without the person: not done, not failed, not paused on a new host key (a question, not a fault). */
 const working = (job: Job): boolean => { const state = shownState(job); return (state === "pending" || state === "running") && !awaitingKey(job.view); };
 
@@ -345,13 +354,13 @@ export class Wizard {
   }
 
   /**
-   * Quiet pointer to Way 2 (CLI or app on the machine) and Way 3 (web install wizard), with no copyable command. The
+   * Quiet pointer to Way 2 (CLI or app on the host) and Way 3 (web install wizard), with no copyable command. The
    * wizard link carries this server's release channel, and `platform` when the host the person tried is known to be a
    * Mac, so the command it builds installs a release that exists (#799).
    */
   private otherWaysLine(platform?: "macos"): string {
     const href = escapeHtml(webInstallWizardUrl(location.origin, { channel: releaseChannel(), platform }));
-    return `<p class="ah-other-ways" data-ah-other-ways>Other ways: run the app or CLI on that machine, or use the <a class="ah-link" href="${href}" target="_blank" rel="noopener noreferrer" data-ah-web-wizard>web install wizard</a>.</p>`;
+    return `<p class="ah-other-ways" data-ah-other-ways>Other ways: run the app or CLI on that host, or use the <a class="ah-link" href="${href}" target="_blank" rel="noopener noreferrer" data-ah-web-wizard>web install wizard</a>.</p>`;
   }
 
   /** Offer SSH discovery and a quiet pointer to other ways from the first card. */
@@ -598,6 +607,10 @@ export class Wizard {
     this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back">Back</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="unlock-authority">${svg(ICON.shieldCheck)}<span>Confirm with passkey</span></button>`);
   }
 
+  /**
+   * Confirms the administrator passkey to unlock (or first create) host connections, then resumes the batch. A
+   * successful unlock also tells the page (`sink.unlocked`), so its shared lock view stops offering one (#807).
+   */
   private async unlockAuthority(): Promise<void> {
     if (this.busy || !this.deps.service.unlockAuthority) return;
     this.setBusy(true);
@@ -607,6 +620,7 @@ export class Wizard {
       if (!this.alive || this.closing) return;
       if (!result.ok) { this.showError(result.message); return; }
       this.authorityReady = true;
+      this.deps.sink.unlocked?.();
       this.beginBatch(this.authorityRoot);
     } finally { this.setBusy(false); }
   }
@@ -623,14 +637,23 @@ export class Wizard {
       if (!this.alive || this.closing) return;
       if (!result.ok) { this.showError(result.message); return; }
       this.authorityReady = true;
-      // A password or key is sent once and is gone after the attempt that used it (D274), so trying the host again
-      // would only fail to sign in. Ask for it again, saying why, instead of a retry that cannot work.
-      const method = job.view.authentication?.method;
-      if (method === "password" || method === "user-key") {
-        this.chooseLede = `Host connections are unlocked. Your ${method === "password" ? "password" : "key"} was used once and isn't kept, so sign in to ${job.entry.label} again.`;
-        this.go("choose");
-      } else this.retryJob(job);
+      this.deps.sink.unlocked?.();
+      this.retryOrSignInAgain(job, "Host connections are unlocked. ");
     } finally { this.setBusy(false); }
+  }
+
+  /**
+   * Tries a stopped host again, or first asks for its sign-in when that can't work. A password or key typed here is sent
+   * once and is gone after the attempt that used it (D274): the server keeps nothing to sign in with, so a plain retry
+   * would only end in a sign-in failure that blames the wrong thing (#807). The sign-in page says why in plain words, and
+   * its Sign in starts the new attempt with what the person gives.
+   */
+  private retryOrSignInAgain(job: Job, before = ""): void {
+    const used = usedOnce(job);
+    if (!used) { this.retryJob(job); return; }
+    this.fixing = job;
+    this.chooseLede = `${before}Your ${used} was used once and isn't kept, so sign in to ${job.entry.label} again.`;
+    this.go("choose");
   }
 
   /** Replaces the sign-in page's first sentence once (set after an unlock that used up a one-off password or key). */
@@ -896,7 +919,7 @@ export class Wizard {
   /** Explain the fixed reason the host stopped without repeating the card's summary. */
   private detailsOf(job: Job): string {
     const failure = job.view.failure;
-    if (failure?.join_locally === "macos") return `Step: checking the system. ${job.entry.label} runs macOS; adding over SSH works for Linux machines.`;
+    if (failure?.join_locally === "macos") return `Step: checking the system. ${job.entry.label} runs macOS; adding over SSH works for Linux hosts.`;
     const lines = [...(job.view.leftovers?.findings ?? []), failure?.failed_step ? `Step: ${FAILED_STEP_LABELS[failure.failed_step]}.` : "", ...failureDiagnostics(failure, guideFor(job.entry.label, failure))].filter(Boolean);
     return lines.join("\n");
   }
@@ -917,6 +940,9 @@ export class Wizard {
     const showOtherWays = job.view.failure?.join_locally === "macos"
       || job.view.failure?.ssh_server === "netbird"
       || job.view.failure?.kind === "unreachable";
+    // A retry needs the one-off password or key again (#807): the page says so plainly, and its button asks for it.
+    const used = guide.fix === "retry" ? usedOnce(job) : undefined;
+    if (used) guide.next = `Your ${used} was sent once and isn't kept, so sign in again to try once more.`;
     const replaceStuck = guide.fix === "replace-stuck-install";
     if (replaceStuck) guide.fix = "start-fresh";
     // Leftovers and a running setup are news to act on, not errors: a neutral icon, no red. Only a running
@@ -947,7 +973,7 @@ export class Wizard {
     const secondary = retirement?.skip_challenge
       ? `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="keep-install">${retirement.install ? "Keep earlier installation" : "Continue setup"}</button>`
       : `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back-progress">Back</button>`;
-    this.setFoot(`${secondary}${open}${takeOver}${unlock}${retire}${retirement || guide.fix === "none" || guide.fix === "take-over" || guide.fix === "unlock" ? "" : guide.fix === "start-fresh" ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="start-fresh"><span>Start fresh</span></button>` : `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="retry">${svg(ICON.retry)}<span>${guide.tone === "info" ? "Try again" : "Retry"}</span></button>`}`);
+    this.setFoot(`${secondary}${open}${takeOver}${unlock}${retire}${retirement || guide.fix === "none" || guide.fix === "take-over" || guide.fix === "unlock" ? "" : guide.fix === "start-fresh" ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="start-fresh"><span>Start fresh</span></button>` : (used ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="retry">${svg(ICON.key)}<span>Sign in again</span></button>` : `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="retry">${svg(ICON.retry)}<span>${guide.tone === "info" ? "Try again" : "Retry"}</span></button>`)}`);
     if (closing.length) {
       const label = this.foot.querySelector<HTMLElement>('[data-ah="start-fresh"] span');
       if (label) label.textContent = closing.length === 1 ? "Close it and start fresh" : "Close them and start fresh";
@@ -1240,7 +1266,7 @@ export class Wizard {
     else if (action === "keep") this.footForProgress();
     else if (action === "cancel-install") this.dismiss();
     else if (action === "reload") void this.loadDiscovery();
-    else if (action === "retry") { if (this.fixing) this.retryJob(this.fixing); }
+    else if (action === "retry") { if (this.fixing) this.retryOrSignInAgain(this.fixing); }
     else if (action === "unlock-retry") { if (this.fixing) void this.unlockAndRetry(this.fixing); }
     else if (action === "start-fresh") { if (this.fixing) this.startFresh(this.fixing, this.fixing.view.failure?.closes?.close_challenge); }
     else if (action === "retire-install" || action === "keep-install") {
@@ -1253,7 +1279,7 @@ export class Wizard {
     else if (action === "back-failure") this.go("failure", -1);
     else if (action === "trust-key") void this.trustKey();
     else if (action === "submit-method") void this.submitMethod();
-    else if (action === "retry-job") { const job = jobOf(); if (job) this.retryJob(job); }
+    else if (action === "retry-job") { const job = jobOf(); if (job) this.retryOrSignInAgain(job); }
     else if (action === "fix-job") {
       const job = jobOf();
       // Leftovers are cleared right from the row; every other fix opens its own page. A Take over always asks

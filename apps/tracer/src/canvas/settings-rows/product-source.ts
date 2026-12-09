@@ -5,7 +5,7 @@
  * App Windows feature (`server-features.ts`, owner only, #146), plus the
  * client-side panels (Appearance, Window sizes, Shortcuts, ...), which the table reuses and which need no backing here.
  *
- * The settings that wait for a server setting, each to be an issue of its own: connection-keys, machine-identity, renewal-window,
+ * The settings that wait for a server setting, each to be an issue of its own: connection-keys, host-identity, renewal-window,
  * name-suffix, browser-session, add-link, join-code, install-mode, sign-in-account, join-mesh, renew-early, scrollback-lines,
  * multiplexer-offer; and the lists behind Access, Connections, Published Services and the Devices window. (The Updates window
  * is filled by the live update source, `../updates/source.ts`, and appears with it.)
@@ -45,18 +45,6 @@ const adminWindow: typeof keyLifetime = {
   },
 };
 
-/**
- * The Ligatures row: the account look's switch (J1854). It is read and saved through the look bridge, so it follows the account to every device
- * and applies at once to every open terminal. Nothing remote is needed, so a write never fails; before the look has started the row has no value.
- */
-export const ligaturesBacking: typeof keyLifetime = {
-  read: async () => lookBridge()?.ligatures(),
-  write: async (value) => {
-    if (typeof value !== "boolean") return "Choose on or off. Still using the old value.";
-    lookBridge()?.setLigatures(value);
-  },
-};
-
 /** The open-source licence applies to the software. */
 const data: NonNullable<SettingsSource["data"]> = (component, group) => component === "about" && group === "licences"
   ? { facts: [{ title: "infraternal", rows: [{ key: "Licence", value: "AGPL-3.0-only" }] }] }
@@ -68,9 +56,16 @@ const data: NonNullable<SettingsSource["data"]> = (component, group) => componen
  */
 export const createProductRows = (admin: () => boolean, features?: FeatureLink, people = false) => {
   const appWindows = features ? appWindowsBacking(features) : undefined;
-  const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : id === "app-windows" ? appWindows : id === "ligatures" ? ligaturesBacking : undefined;
-  return createRowsSource({ admin, backing, data, ...(people ? { people: renderPeople } : {}) });
+  const backing: NonNullable<SettingsSource["backing"]> = (id) => id === "app-key" ? keyLifetime : id === "admin-window" ? adminWindow : id === "app-windows" ? appWindows : undefined;
+  return createRowsSource({ admin, backing, data, value: liveValue, ...(people ? { people: renderPeople } : {}) });
 };
+
+/**
+ * The value ⌘K shows beside a setting that a panel saves rather than a backing: Ligatures is the account look's switch (J1854), so its
+ * hint reads the look. Before the look has started, and for every other setting, the hint shows the default.
+ */
+const liveValue: NonNullable<Parameters<typeof createRowsSource>[0]["value"]> = (setting, standard) =>
+  setting.id === "ligatures" ? lookBridge()?.ligatures() ?? standard : standard;
 
 /** Load the roster and its panel only when the administrator opens People. */
 const renderPeople: SettingsSource["render"] = (_section, pane, cx) => {

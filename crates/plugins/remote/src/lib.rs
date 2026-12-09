@@ -100,7 +100,7 @@ pub const FORGET: ActionDef = ActionDef {
     instructions: &[
         "Select an owned host with pending cleanup using its ID from the server inventory.",
         "Run with dry_run first, then confirm with the review token to forget the host.",
-        "Forget removes the list entry and pending cleanup, keeps the audit record, and does not touch the machine or uninstall infraternal from it.",
+        "Forget removes the list entry and pending cleanup, keeps the audit record, and does not touch the host or uninstall infraternal from it.",
     ],
     input: SchemaRef("remote.host.forget"),
     output: SchemaRef("remote.host.forgotten"),
@@ -150,13 +150,13 @@ pub fn left_line(name: &str) -> String {
 /// Enroll one node; this action cannot create a server.
 pub const JOIN: ActionDef = ActionDef {
     id: "remote.host.join",
-    summary: "Enroll this machine with a server, then stay connected to it.",
+    summary: "Enroll this host with a server, then stay connected to it.",
     instructions: &[
         "Get an invitation from your server in the app.",
         "Pipe the invitation into standard input; it is never taken from the arguments.",
         "Run infraternal agent join with the server's enrollment address.",
         "To install a service, add --enroll-only, then start the service with infraternal agent run.",
-        "Keep the identity this saves; it is how the machine reconnects later.",
+        "Keep the identity this saves; it is how the host reconnects later.",
     ],
     input: SchemaRef("remote.host.join"),
     output: SchemaRef("remote.identity"),
@@ -171,10 +171,10 @@ pub const JOIN: ActionDef = ActionDef {
 /// Reconnect a node with its existing private identity.
 pub const RUN: ActionDef = ActionDef {
     id: "remote.host.run",
-    summary: "Reconnect this machine to its server. This is what its service runs.",
+    summary: "Reconnect this host to its server. This is what its service runs.",
     instructions: &[
-        "Run infraternal agent run on a machine that is already enrolled.",
-        "Leave it running: while it runs the machine stays connected, and stopping it disconnects the machine.",
+        "Run infraternal agent run on a host that is already enrolled.",
+        "Leave it running: while it runs the host stays connected, and stopping it disconnects the host.",
     ],
     input: SchemaRef("remote.identity"),
     output: SchemaRef("remote.status"),
@@ -192,7 +192,7 @@ pub const SERVE: ActionDef = ActionDef {
     summary: "Accept enrolled infraternal agents on a configured server",
     instructions: &[
         "Initialize and confirm the server separately.",
-        "Configure private machine certificate storage; first setup requires a fresh administrator passkey.",
+        "Configure private host certificate storage; first setup requires a fresh administrator passkey.",
         "Configure the remote listener and public server trust.",
         "Start the server; call remote.ca.bootstrap from an administrator session before enrolling a host.",
     ],
@@ -224,7 +224,7 @@ pub const BOOTSTRAP_CA: ActionDef = ActionDef {
     permission: Permission::One("remote.manage"),
     effect: Effect::Write,
     id: "remote.ca.bootstrap",
-    summary: "Set up machine certificates",
+    summary: "Set up host certificates",
     instructions: &[
         "Use an administrator session on the existing server.",
         "POST /remote/ca/bootstrap/start with the exact Origin and session cookie.",
@@ -246,7 +246,7 @@ pub const CA_ADMINISTRATORS: ActionDef = ActionDef {
     permission: Permission::One("remote.manage"),
     effect: Effect::Write,
     id: "remote.ca.administrators",
-    summary: "Manage machine certificate administrators",
+    summary: "Manage host certificate administrators",
     instructions: &[
         "Sign in as the server owner.",
         "POST user_id and administrator to /remote/ca/administrators/start.",

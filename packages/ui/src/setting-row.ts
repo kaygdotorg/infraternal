@@ -53,6 +53,13 @@ export interface SettingRowOptions {
   /** Keeps the label and value control on one row and exposes help/range as `note` for placement below a grouped card. */
   layout?: "inline";
   /**
+   * With `layout: "inline"`, `"inside"` keeps the help under the title inside the row: title and help on the left, the control on
+   * the right, centred on them. When the row is too narrow for that, the control stays on the title's line and the help runs the
+   * whole width under both: a control is never put below its help (owner, 2026-12-08). The range caption still goes in `note`.
+   * A switch row that is not inline takes this layout by itself (see `createSettingRow`). From J1752c's shared row (6b0a8cf71).
+   */
+  help?: "inside";
+  /**
    * Called with a valid new value after it is saved. A store that can say no (a server) returns a promise: when it resolves to a
    * sentence, or fails, the row puts the previous value back and shows the sentence as a refusal, so the screen never keeps a
    * value that was not stored.
@@ -73,10 +80,18 @@ export interface SettingRow {
   dispose(): void;
 }
 
-/** Stacks an inline row's control only when its label and control cannot fit across the card. */
+/** The narrowest the words beside a control may be, in `em` of the row, before a help-inside row runs its help under both. */
+const HELP_COLUMN_EM = 14;
+
+/**
+ * Fits an inline row to its width. A plain inline row stacks its control under its label only when the two cannot fit across the
+ * card. A help-inside row never does that: when the words beside the control would be narrower than {@link HELP_COLUMN_EM}, it
+ * marks itself `data-stacked`, which keeps the control on the title's line and runs the help under both (styles.css).
+ */
 function fitInlineRow(root: HTMLElement): () => void {
   const title = root.querySelector<HTMLElement>(".ui-setting-title")!;
   const control = root.querySelector<HTMLElement>(".ui-setting-control")!;
+  const inside = root.dataset.help === "inside";
   const fit = (): void => {
     if (!root.isConnected) return;
     root.removeAttribute("data-stacked");
@@ -84,7 +99,8 @@ function fitInlineRow(root: HTMLElement): () => void {
     const inset = (Number.parseFloat(style.paddingInlineStart) || 0) + (Number.parseFloat(style.paddingInlineEnd) || 0);
     const gap = Number.parseFloat(style.columnGap) || 0;
     const available = root.clientWidth - inset;
-    const needsStack = title.scrollWidth + gap + control.scrollWidth > available + 1;
+    const words = inside ? HELP_COLUMN_EM * (Number.parseFloat(style.fontSize) || 16) : title.scrollWidth;
+    const needsStack = words + gap + control.scrollWidth > available + 1;
     root.toggleAttribute("data-stacked", needsStack);
   };
   const observer = new ResizeObserver(fit);
@@ -98,6 +114,12 @@ function fitInlineRow(root: HTMLElement): () => void {
 
 /** Counter-clockwise arrow: back to the default. */
 export const RESET_ICON = '<path d="M4.5 12a7.5 7.5 0 1 0 2.4-5.5"/><path d="M4.5 4.5v4h4"/>';
+
+/**
+ * The event that asks a row on screen to show its "found" highlight. A page that reaches a row only through the DOM (a deep link
+ * that lands on a row drawn by another module) dispatches it on the row's root instead of holding the row's handle.
+ */
+export const SETTING_FOUND_EVENT = "ui-setting-found";
 
 /** Gives each row its own element ids, so its label and help can be read out with its field. */
 let serial = 0;
@@ -129,11 +151,16 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
   if (options.caption ?? isTyped(spec)) caption.textContent = captionFor(spec);
   else caption.remove();
   let note: HTMLElement | undefined;
-  if (options.layout === "inline") {
+  // A switch is small, so a switch row always has its help beside the switch rather than the switch under its help (owner, 2026-12-08:
+  // "look at how row descriptions look when on a narrower layout"). Typed and choice rows keep the stacked layout unless asked.
+  const inline = options.layout === "inline" || spec.kind === "switch";
+  const inside = options.help === "inside" || (options.layout !== "inline" && spec.kind === "switch");
+  if (inline) {
     root.dataset.layout = "inline";
     note = document.createElement("div");
     note.className = "ui-setting-note";
-    note.append(explain);
+    if (inside) root.dataset.help = "inside";
+    else note.append(explain);
     if (caption.parentElement) note.append(caption);
   }
   const reset = q<HTMLButtonElement>(".ui-setting-reset");
@@ -228,21 +255,25 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
   const onReset = (): void => save(defaultValue(spec));
   reset.addEventListener("click", onReset);
   show();
-  const stopFit = options.layout === "inline" ? fitInlineRow(root) : undefined;
+  const stopFit = inline ? fitInlineRow(root) : undefined;
 
   let foundTimer = 0;
+  /** Restarts the fading fill; both `found()` and `SETTING_FOUND_EVENT` land here. */
+  const found = (): void => {
+    root.removeAttribute("data-found");
+    void root.offsetWidth; // restart the fade when ⌘K jumps to the same row twice
+    root.setAttribute("data-found", "");
+    window.clearTimeout(foundTimer);
+    foundTimer = window.setTimeout(() => root.removeAttribute("data-found"), 1800);
+  };
+  root.addEventListener(SETTING_FOUND_EVENT, found);
+  cleanups.push(() => root.removeEventListener(SETTING_FOUND_EVENT, found));
   return {
     root,
-    ...(note ? { note } : {}),
+    ...(note?.childElementCount ? { note } : {}),
     value: () => saved,
     set(value) { saved = value; show(); },
-    found() {
-      root.removeAttribute("data-found");
-      void root.offsetWidth; // restart the fade when ⌘K jumps to the same row twice
-      root.setAttribute("data-found", "");
-      window.clearTimeout(foundTimer);
-      foundTimer = window.setTimeout(() => root.removeAttribute("data-found"), 1800);
-    },
+    found,
     dispose() {
       window.clearTimeout(foundTimer);
       stopFit?.();

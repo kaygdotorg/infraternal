@@ -54,13 +54,17 @@ async fn node(
     )
 }
 
+/// A complete desktop lane opening. Native lanes open with `NativeAttach`
+/// since 28ac8e2949 (#580): `open` refuses a plain `Attach` before it reaches
+/// the ownership check or the writer reservation these tests measure.
 #[cfg(feature = "desktop")]
 fn opening() -> Vec<u8> {
     let mut opening = Vec::new();
     encode_frame_into(
-        &Frame::Desktop(Message::Attach {
+        &Frame::Desktop(Message::NativeAttach {
             session_id: &[7; 16],
             delivery: Delivery::Reliable,
+            attachment_id: &[1; 16],
         }),
         &mut opening,
     )

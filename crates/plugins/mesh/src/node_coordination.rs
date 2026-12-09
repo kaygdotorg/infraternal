@@ -2078,29 +2078,31 @@ mod tests {
         // Attach probe: IPv6 off is known before the node's first snapshot reaches anyone.
         wait_for_mark(&service, node, true).await;
 
-        // IPv6 comes back. The node says so in its reply to the next snapshot it applies; a rename of
-        // another node is such a snapshot.
+        // IPv6 comes back. The node says so in its reply to the next snapshot it applies, so the test
+        // needs some unrelated change that lands in the node's snapshot in every build. The server's
+        // own node flipping its IPv6 state is one: it adds or drops the mark on peer 1 in node 2's
+        // snapshot. A rename is not: peer names ride in the snapshot only with `mesh-dns`, so without
+        // that feature node 2 never got a new snapshot and the mark never moved.
         *channel.ipv4_only.lock().unwrap() = Some(false);
-        let rename = |name: &'static str| {
+        let server_reports = |ipv4_only: bool| {
             let service = service.clone();
             async move {
-                service
-                    .execute(
-                        "owner",
-                        "mesh.node.rename",
-                        &serde_json::to_vec(&serde_json::json!({"node_id":1,"name":name})).unwrap(),
-                        1,
-                    )
-                    .await
-                    .unwrap();
+                assert!(
+                    service
+                        .dataplane()
+                        .record_ipv6_state(NodeId(1), Some(ipv4_only))
+                        .await
+                        .unwrap()
+                );
+                service.invalidate_dataplane().await;
             }
         };
-        rename("lab-one").await;
+        server_reports(true).await;
         wait_for_mark(&service, node, false).await;
 
         // And IPv6 goes away again.
         *channel.ipv4_only.lock().unwrap() = Some(true);
-        rename("lab-two").await;
+        server_reports(false).await;
         wait_for_mark(&service, node, true).await;
         worker.abort();
         let _ = worker.await;

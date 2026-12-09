@@ -39,7 +39,7 @@ fn unsupported_init_says_what_to_try_next() {
     assert!(
         refusal
             .message
-            .contains("Add a supported Linux machine instead."),
+            .contains("Add a supported Linux host instead."),
         "a canonical unsupported host should name the next step: {}",
         refusal.message
     );
