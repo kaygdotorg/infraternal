@@ -13,12 +13,68 @@ const feed = "https://infraternal.com/releases/browser-extension/firefox/updates
 /** The build entry point expects the extension directory as its working directory. */
 const root = import.meta.dir;
 
-/** Build exactly the release input command in a private directory. */
-async function build(output: string, version: string): Promise<void> {
-  const child = Bun.spawn([process.execPath, "run", "build.ts", "--release", output, version], { cwd: root, stderr: "pipe" });
+/** Run build.ts with `args` from the extension directory and fail with its error output. */
+async function run(args: string[]): Promise<void> {
+  const child = Bun.spawn([process.execPath, "run", "build.ts", ...args], { cwd: root, stderr: "pipe" });
   const [result, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
   if (result !== 0) throw new Error(stderr);
 }
+
+/** Build exactly the release input command in a private directory. */
+async function build(output: string, version: string): Promise<void> {
+  await run(["--release", output, version]);
+}
+
+/**
+ * List the entry names of a ZIP from its central directory. The test has no unzip tool, and the packages are
+ * stored (`zip -0`) with no ZIP64 or comment, so the end record is the last 22 bytes.
+ */
+function zipNames(bytes: Uint8Array): string[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const end = bytes.length - 22;
+  if (view.getUint32(end, true) !== 0x06054b50) throw new Error("not a plain ZIP");
+  const count = view.getUint16(end + 10, true);
+  let at = view.getUint32(end + 16, true);
+  const names: string[] = [];
+  for (let i = 0; i < count; i++) {
+    if (view.getUint32(at, true) !== 0x02014b50) throw new Error("bad central directory");
+    const name = view.getUint16(at + 28, true), extra = view.getUint16(at + 30, true), note = view.getUint16(at + 32, true);
+    names.push(new TextDecoder().decode(bytes.subarray(at + 46, at + 46 + name)));
+    at += 46 + name + extra + note;
+  }
+  return names;
+}
+
+// The server download (#784): the packages a server offers at /downloads/ for loading by hand. They are the plain
+// preview build zipped, with no Firefox update feed (a hand-loaded add-on is never updated from it) and the fixed
+// preview version, which is never shown to people.
+test("the server download is one reproducible, loadable zip per browser with no update feed", async () => {
+  const temporary = await mkdtemp(join(tmpdir(), "extension-download-"));
+  try {
+    const first = join(temporary, "first");
+    const again = join(temporary, "again");
+    await Promise.all([run(["--server", first]), run(["--server", again])]);
+    for (const browser of ["chromium", "firefox"]) {
+      const name = `infraternal-browser-extension-${browser}.zip`;
+      const bytes = await Bun.file(join(first, name)).bytes();
+      expect(bytes).toEqual(await Bun.file(join(again, name)).bytes());
+      const names = zipNames(bytes);
+      // Every file sits at the zip's root, so the unzipped folder is the one the browser loads.
+      for (const entry of ["manifest.json", "background.js", "content.js", "setup.html", "setup.js", "signature-core_bg.wasm"]) {
+        expect(names).toContain(entry);
+      }
+      const manifest = JSON.parse(await Bun.file(join(first, browser, "manifest.json")).text());
+      expect(manifest.version).toBe("0.1.0");
+      expect(manifest.browser_specific_settings?.gecko?.update_url).toBeUndefined();
+    }
+    // Only the two packages and the two unpacked folders: nothing else for the web build to copy by mistake.
+    expect((await readdir(first)).sort()).toEqual([
+      "chromium", "firefox", "infraternal-browser-extension-chromium.zip", "infraternal-browser-extension-firefox.zip",
+    ]);
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+}, 120_000);
 
 test("both unsigned inputs are reproducible and the Firefox website feed can advance N to N+1", async () => {
   const temporary = await mkdtemp(join(tmpdir(), "extension-build-"));
