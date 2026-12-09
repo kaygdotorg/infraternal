@@ -4,8 +4,9 @@
  * sidebar at run time, so a page added later is checked without touching this file ("make sure newer pages automatically follow them").
  *
  * On a desktop (1440 x 900), a phone (393 x 852, touch) and a narrow desktop window in the phone layout (560 x 900, mouse):
- * - every page that is read has exactly one visible H1, the shell's, at the same place and size as every other page's
- *   (owner: "there is no console heading here?", "why is the screen sharing header incorrectly placed?");
+ * - every page that is read has exactly one visible H1, the shell's, at the same place and size as every other page's, its first
+ *   glyph on the cards' left edge and the same gap under it on every page (owner: "there is no console heading here?", "why is the
+ *   screen sharing header incorrectly placed?", "why is test host and connection headings differ in spacing?");
  * - no page has a bare button standing on its own in the page, and no button says Refresh or Reload
  *   (owner: "why is the refresh button there? refresh is anti-UX. anyways a lone butotn like that beolgs in a pill?");
  * - in the phone layout the sticky row's blur band is the row plus a short tail that scales with the viewport, and the row is only as
@@ -50,7 +51,16 @@ async function sidebarPages(browser: Browser): Promise<string[]> {
 
 /** What one page shows: for each window on screen, its H1s and whether it is interactive or a document, plus its page buttons. */
 interface Seen {
-  windows: { interactive: boolean; document: boolean; headings: { top: number; left: number; size: string; height: number; shell: boolean; clipped: boolean }[] }[];
+  windows: {
+    interactive: boolean;
+    document: boolean;
+    headings: { top: number; left: number; size: string; height: number; shell: boolean; clipped: boolean }[];
+    /** The title's first glyph from the window's left, and the first card's left: one inset on ink (owner, 2026-12-09). */
+    inkLeft?: number;
+    cardLeft?: number;
+    /** From the title's bottom to the top of the page's first content. */
+    gap?: number;
+  }[];
   /** Buttons that stand directly in a page's content, outside any list, card or toolbar. */
   bare: string[];
   /** Buttons whose words are Refresh or Reload. */
@@ -72,7 +82,19 @@ async function visit(page: Page, hash: string): Promise<Seen> {
         const style = getComputedStyle(h);
         return { top: Math.round(r.top - box.top), left: Math.round(r.left - box.left), size: style.fontSize, height: r.height, shell: h.matches(".sh-body > .sh-h1"), clipped: style.clipPath.startsWith("inset(50%") };
       });
-      seen.windows.push({ interactive: win.hasAttribute("data-interactive"), document: Boolean(win.querySelector(".sh-body > .sh-h1[hidden]")), headings });
+      const title = win.querySelector<HTMLElement>(".sh-body > .sh-h1");
+      const first = [...win.querySelectorAll<HTMLElement>(".sh-content > *")].find((n) => n.getClientRects().length && n.getBoundingClientRect().height > 0);
+      const card = win.querySelector<HTMLElement>(".sh-content :is(.ui-row-card, .ui-kv)");
+      const measures: { inkLeft?: number; cardLeft?: number; gap?: number } = {};
+      if (title?.getClientRects().length && title.textContent?.trim()) {
+        const range = document.createRange();
+        range.selectNodeContents(title);
+        const ink = range.getClientRects()[0];
+        if (ink) measures.inkLeft = Math.round((ink.left - box.left) * 10) / 10;
+        if (card?.getClientRects().length) measures.cardLeft = Math.round((card.getBoundingClientRect().left - box.left) * 10) / 10;
+        if (first) measures.gap = Math.round((first.getBoundingClientRect().top - title.getBoundingClientRect().bottom) * 10) / 10;
+      }
+      seen.windows.push({ interactive: win.hasAttribute("data-interactive"), document: Boolean(win.querySelector(".sh-body > .sh-h1[hidden]")), headings, ...measures });
       for (const b of win.querySelectorAll<HTMLElement>(".sh-content > button, .sh-content > :not([class]) > button")) if (b.getClientRects().length) seen.bare.push((b.textContent ?? "").trim());
     }
     for (const b of document.querySelectorAll<HTMLElement>(".sh-root button")) {
@@ -90,6 +112,7 @@ for (const [label, width, height, touch] of [["desktop", 1440, 900, false], ["ph
     const page = await pageFor(browser, touch);
     await open(page, width, height, hashes[0]!);
     let reference: { hash: string; top: number; left: number; size: string } | undefined;
+    let spacing: { hash: string; gap: number } | undefined;
     for (const hash of hashes) {
       const seen = await visit(page, hash);
       expect.soft(seen.refresh, `${hash}: no Refresh or Reload button`).toEqual([]);
@@ -105,6 +128,14 @@ for (const [label, width, height, touch] of [["desktop", 1440, 900, false], ["ph
         expect.soft(Math.abs(h.top - reference.top), `${hash}: the H1 stands where ${reference.hash}'s does (top ${h.top} vs ${reference.top})`).toBeLessThanOrEqual(1);
         expect.soft(Math.abs(h.left - reference.left), `${hash}: the H1 starts where ${reference.hash}'s does (left ${h.left} vs ${reference.left})`).toBeLessThanOrEqual(1);
         expect.soft(h.size, `${hash}: the H1 has ${reference.hash}'s size`).toBe(reference.size);
+        // Owner, 2026-12-09 (#691, Console beside Connection on a phone): "why is test host and connection headings differ in spacing?"
+        // One inset on ink: the title's first glyph starts where the page's cards start.
+        if (win.inkLeft !== undefined && win.cardLeft !== undefined) expect.soft(Math.abs(win.inkLeft - win.cardLeft), `${hash}: the title's ink starts at the cards' left (${win.inkLeft} vs ${win.cardLeft})`).toBeLessThanOrEqual(1);
+        // One gap from the title to the page's first content, the same on every page.
+        if (win.gap !== undefined) {
+          spacing ??= { hash, gap: win.gap };
+          expect.soft(Math.abs(win.gap - spacing.gap), `${hash}: the gap under the title is ${spacing.hash}'s (${win.gap} vs ${spacing.gap})`).toBeLessThanOrEqual(1);
+        }
       }
     }
     await page.context().close();
