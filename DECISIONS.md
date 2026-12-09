@@ -5870,6 +5870,24 @@ access (#341 B19).
        and it should run relays in the same fashion as any other relay node".
      - **Schedule.** The backend work starts now, independent of the new UI
        (owner, 2026-12-01).
+     - **Relay amendment (owner, 2026-12-09, #580; extends D402 Q4, follows
+       D436):** "It's another process that runs with the server role,
+       right? And not in the same process, because we just meant that the
+       server, wherever the server is deployed, there should also be a relay
+       deployed, which should have the option to be disabled if needed."
+       Meaning: wherever a server is deployed, its machine runs a relay by
+       default. The relay runs in that machine's infraternal agent process,
+       never in the server process. The operator can turn it off.
+     - **UI role amendment (owner, 2026-12-09, #580):** "Let's not call it
+       Canvas, and does the UI not live in the client? It should live in the
+       client, right? It should be served by basically any client, and it
+       should be what's served via the default HTTPS port, and is that not
+       the case? And if so, why? And of course, let's not call it Canvas and
+       let's just call it the UI role." Meaning: the role this decision
+       called "canvas" is the **UI role**. The UI is client code, and any
+       node with the UI role should be able to serve it on the default HTTPS
+       port. How that fits the signed web app and passkey origins comes back
+       to the owner as a recommendation on #580; nothing is built yet.
 
 417. **Design foundations for the new app shell (owner, 2026-12-01, #691;
      amends D372):** owner replied "agreed" to all 8 recommendations in
