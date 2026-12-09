@@ -216,3 +216,55 @@ describe("a try whose pane closed before it finished", () => {
     expect(t.calls).toEqual(["begin", "cancel"]);
   });
 });
+
+describe("an attempt given back", () => {
+  test("by release(): the next begin waits for the server to let go of it", async () => {
+    const held = gate();
+    const { live, calls } = service({}, held.promise);
+    await live.prepare!(HOST);
+    live.release!(HOST);
+    const outcome = live.attempt(HOST, "sudo", "");
+    await settle();
+    expect(calls).toEqual(["begin", "cancel"]);
+    held.open();
+    expect(await outcome).toEqual({ ok: true });
+    expect(calls.slice(0, 4)).toEqual(["begin", "cancel", "cancel-done", "begin"]);
+  });
+
+  test("by release() while it was still opening: the next begin waits for it to open and go back", async () => {
+    const beginGate = gate();
+    const calls: string[] = [];
+    let begun = 0;
+    const { live } = service({
+      async post(path: string): Promise<Answer> {
+        calls.push(path);
+        if (path === "begin") { if (++begun === 1) await beginGate.promise; return ready(`a${begun}`); }
+        if (path === "finish") return { status: 200, body: { outcome: "started" } };
+        if (path === "status") return { status: 200, body: { step: "done" } };
+        return { status: 204, body: {} };
+      },
+    });
+    void live.prepare!(HOST);
+    await settle();
+    live.release!(HOST);
+    const second = live.prepare!(HOST);
+    await settle();
+    expect(calls).toEqual(["begin"]);
+    beginGate.open();
+    await second;
+    expect(calls).toEqual(["begin", "cancel", "begin"]);
+  });
+
+  test("after a dismissed passkey: the try ends only once the server let go of it", async () => {
+    const held = gate();
+    const { live, calls } = service({ proof: () => undefined }, held.promise);
+    let done = false;
+    const outcome = live.attempt(HOST, "sudo", "").then((value) => { done = true; return value; });
+    await settle();
+    expect(calls).toEqual(["begin", "cancel"]);
+    expect(done).toBe(false);
+    held.open();
+    expect((await outcome).ok).toBe(false);
+    expect(calls).toEqual(["begin", "cancel", "cancel-done"]);
+  });
+});
