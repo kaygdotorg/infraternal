@@ -1637,6 +1637,41 @@ impl StreamAcceptor {
         source: IpAddr,
         verifier: &crate::browser_lease::BrowserLeaseVerifier,
         scope: BrowserAdmissionScope,
+        revoked: watch::Receiver<bool>,
+        on_admitted: impl FnOnce(),
+    ) -> Result<(), crate::browser_lease::LeaseError> {
+        self.serve_browser_admitting(
+            carrier,
+            source,
+            verifier,
+            move |leased| leased == scope,
+            revoked,
+            on_admitted,
+        )
+        .await
+    }
+
+    /// Admit one browser mesh peer as [`Self::serve_browser`] does, but let `admit` decide
+    /// whether the scope in the verified lease may use this stream, instead of comparing it
+    /// with one scope known before the upgrade.
+    ///
+    /// For an entrance that cannot know the caller before it reads the lease: a browser
+    /// extension's WebSocket carries no cookie and no header, so the scope its signed lease
+    /// names is all there is. `admit` runs once, only after the lease's signature, expiry,
+    /// one-time use and connection proof all verified, and before the stream is registered.
+    /// It must answer `false` for any scope it does not know to be live (fail closed). It may
+    /// keep what it needs from the scope, for example to watch that scope's revocation and
+    /// flip `revoked`, which this method keeps watching for the stream's whole life.
+    ///
+    /// # Errors
+    /// As [`Self::serve_browser`]; a scope `admit` refuses is
+    /// [`crate::browser_lease::LeaseError::ScopeMismatch`].
+    pub async fn serve_browser_admitting(
+        &self,
+        carrier: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        source: IpAddr,
+        verifier: &crate::browser_lease::BrowserLeaseVerifier,
+        admit: impl FnOnce(BrowserAdmissionScope) -> bool,
         mut revoked: watch::Receiver<bool>,
         on_admitted: impl FnOnce(),
     ) -> Result<(), crate::browser_lease::LeaseError> {
@@ -1685,8 +1720,11 @@ impl StreamAcceptor {
             Err(_) => return Err(LeaseError::Expired),
         };
         if *revoked.borrow()
-            || payload.account_id != scope.account_id
-            || payload.session_id != scope.session_id
+            || !admit(BrowserAdmissionScope {
+                account_id: payload.account_id,
+                session_id: payload.session_id,
+            })
+            || *revoked.borrow()
             || !(shared.admission)(payload.peer_id)
         {
             return Err(LeaseError::ScopeMismatch);
@@ -2561,6 +2599,102 @@ mod browser_relay_tests {
             .unwrap()
             .unwrap();
         assert_eq!(acceptor.stats().hosts, 1);
+    }
+
+    /// An entrance that learns its caller from the lease asks `admit` with the lease's own scope,
+    /// only after the lease verified; a scope it refuses never reaches the relay table, one it
+    /// admits links as usual, and a forged lease never reaches `admit` at all.
+    #[tokio::test]
+    async fn browser_relay_admitting_decides_from_the_verified_lease_scope() {
+        let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let issuer = BrowserLeaseIssuer::generate([4; 16], "relay.test".to_owned()).unwrap();
+        let verifier = Arc::new(issuer.verifier());
+        let leased = BrowserAdmissionScope {
+            account_id: [0x14; 16],
+            session_id: [0x1e; 16],
+        };
+        let node = acceptor.attach_local_peer(HostId([0x25; 16])).unwrap();
+        for (answer, pair_token) in [(false, [0x67; 16]), (true, [0x68; 16])] {
+            let secret = random_connection_secret().unwrap();
+            assert!(node.link(Token(pair_token)));
+            let (_, lease_wire) = issuer
+                .issue(
+                    leased.account_id,
+                    leased.session_id,
+                    HostId([0x25; 16]),
+                    pair_token,
+                    HostId([0x36; 16]),
+                    [0x47; 32],
+                    proof_commitment(&secret),
+                    60,
+                )
+                .unwrap();
+            let (mut client, mut server_carrier) = tokio::io::duplex(4 * 1024);
+            let (_revoked_tx, revoked_rx) = watch::channel(false);
+            let (seen_tx, seen_rx) = std::sync::mpsc::sync_channel(1);
+            let server_acceptor = acceptor.clone();
+            let server_verifier = verifier.clone();
+            let server_task = tokio::spawn(async move {
+                server_acceptor
+                    .serve_browser_admitting(
+                        &mut server_carrier,
+                        "192.0.2.13".parse().unwrap(),
+                        &server_verifier,
+                        move |scope| {
+                            seen_tx.send(scope).unwrap();
+                            answer
+                        },
+                        revoked_rx,
+                        || {},
+                    )
+                    .await
+            });
+            if answer {
+                admit_and_link(&mut client, &lease_wire, &secret, Token(pair_token)).await;
+                drop(client);
+                server_task.await.unwrap().unwrap();
+            } else {
+                send_lease(&mut client, &lease_wire, &secret).await;
+                assert_eq!(
+                    server_task.await.unwrap(),
+                    Err(crate::browser_lease::LeaseError::ScopeMismatch)
+                );
+            }
+            assert_eq!(seen_rx.recv().unwrap(), leased);
+        }
+
+        // A lease from another signer fails verification before `admit` is ever asked.
+        let stranger = BrowserLeaseIssuer::generate([5; 16], "relay.test".to_owned()).unwrap();
+        let secret = random_connection_secret().unwrap();
+        let (_, forged) = stranger
+            .issue(
+                leased.account_id,
+                leased.session_id,
+                HostId([0x25; 16]),
+                [0x69; 16],
+                HostId([0x36; 16]),
+                [0x47; 32],
+                proof_commitment(&secret),
+                60,
+            )
+            .unwrap();
+        let (mut client, mut server_carrier) = tokio::io::duplex(4 * 1024);
+        let (_revoked_tx, revoked_rx) = watch::channel(false);
+        let server_acceptor = acceptor.clone();
+        let server_task = tokio::spawn(async move {
+            server_acceptor
+                .serve_browser_admitting(
+                    &mut server_carrier,
+                    "192.0.2.13".parse().unwrap(),
+                    &verifier,
+                    |_| panic!("an unverified lease reached admission"),
+                    revoked_rx,
+                    || {},
+                )
+                .await
+        });
+        send_lease(&mut client, &forged, &secret).await;
+        assert!(server_task.await.unwrap().is_err());
     }
 
     /// Verify the relay enforces `account_id`, `session_id`, `target_host_id`, and `pair_token` binding.
