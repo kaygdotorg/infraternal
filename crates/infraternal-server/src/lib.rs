@@ -50,6 +50,8 @@ pub mod embedded_mesh_state;
 mod node_bridge;
 /// The bounded run-and-wait queue of one socket's plugin calls (#556).
 mod plugin_calls;
+/// Web Push notifications for approvals and finished commands (#770).
+mod push;
 /// The server node's relay role: its relay leaf and the coordinator's serve source (D402).
 #[cfg(all(feature = "remote", feature = "mesh"))]
 pub mod relay_role;
@@ -126,6 +128,9 @@ mod host_privilege_http;
 /// Drives one root upgrade from begin to handover (D376, #399).
 #[cfg(all(feature = "ssh", feature = "remote"))]
 mod host_promotion;
+/// The terminal's side of a root upgrade: `infraternal agent move-to-system` (#795).
+#[cfg(all(feature = "ssh", feature = "remote"))]
+mod host_promotion_cli;
 #[cfg(feature = "remote")]
 /// The identity key algorithms (Ed25519 for hosts, P-256 for devices) and their stored form (#580).
 pub mod identity_key;

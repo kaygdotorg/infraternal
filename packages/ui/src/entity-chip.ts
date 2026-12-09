@@ -9,7 +9,8 @@
  * - user: a radial gradient of its groups' colours from the centre out (one: solid; none: neutral), with its initial.
  * - route, exit node, domain: neutral, with the kind's icon.
  * A colour a person chose (`EntityRef.color`) overrides the derived one. Chips are text-height, sit on the baseline,
- * wrap as one unit and never animate. Colours are CSS variables, so a theme switch recolours them with no script.
+ * wrap as one unit and never animate. A chip writes in the Interface font at the size and weight of its sentence, and its
+ * icon is drawn as tall as the sentence's capitals, centred on them (styles.css). Colours are CSS variables, so a theme switch recolours them with no script.
  *
  * `entityText` turns a plain-language template with `{placeholders}` into text and chips, so copy stays an ordinary
  * string; `entityPlain` gives the same sentence as plain text for labels and tests.
@@ -31,6 +32,8 @@ export interface EntityRef {
   platform?: HostPlatform;
 }
 
+/** The stroked glyphs on a 24-unit grid. Each fits an 18-unit square, stroke included (3 to 21), so the stylesheet's one
+ * size rule makes every kind as big as the text's capitals. A new glyph keeps that square. */
 const GLYPH: Record<Exclude<EntityKind, "host" | "user">, string> = {
   tag: `<path d="M9.5 4 8 20M16 4l-1.5 16M5 9h15M4 15h15"/>`,
   group: `<circle cx="9" cy="8.5" r="3"/><path d="M3.5 19c0-3 2.5-5 5.5-5s5.5 2 5.5 5"/><path d="M16 5.8a3 3 0 0 1 0 5.4M18 14.4c1.8.6 3 2.3 3 4.6"/>`,
@@ -58,8 +61,14 @@ function paint(ref: EntityRef): { background: string; color: string } {
   return NEUTRAL;
 }
 
+/** The markup of a chip's leading icon: a host's system mark, a person's initial, or the kind's stroked glyph. */
 function glyph(ref: EntityRef): string {
-  if (ref.kind === "host") return hostIconMarkup(ref.platform ?? "unknown", "ui-entity-glyph ui-entity-fill");
+  // An operating system's mark fills its whole box where the stroked glyphs leave a margin; `ui-entity-mark` insets it so
+  // every kind draws the same height (styles.css, "Icon, one rule for every kind"). The machine glyph has its own margin.
+  if (ref.kind === "host") {
+    const platform = ref.platform ?? "unknown";
+    return hostIconMarkup(platform, platform === "unknown" ? "ui-entity-glyph ui-entity-fill" : "ui-entity-glyph ui-entity-fill ui-entity-mark");
+  }
   if (ref.kind === "user") return `<span class="ui-entity-initial" aria-hidden="true">${ref.name.trim().charAt(0).toUpperCase().replace(/[<>&]/g, "")}</span>`;
   return `<svg class="ui-entity-glyph" viewBox="0 0 24 24" aria-hidden="true">${GLYPH[ref.kind]}</svg>`;
 }

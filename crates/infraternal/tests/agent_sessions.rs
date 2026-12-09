@@ -30,10 +30,12 @@ impl Drop for Cleanup {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct CleanupMany {
     state: PathBuf,
     pids: Vec<u32>,
 }
+#[cfg(target_os = "linux")]
 impl Drop for CleanupMany {
     fn drop(&mut self) {
         for pid in self.pids.iter().copied().filter(|pid| *pid != 0) {
@@ -245,6 +247,7 @@ async fn detached_shim_is_discovered_and_replays_from_the_last_observed_offset()
     until(&mut session.peer, &mut cursor, b"31 91\r\n").await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "current_thread")]
 async fn restart_discovery_keeps_a_live_shim_and_drops_clean_exit_and_sigkill() {
     let fixture = fixture_state::fixture_state();

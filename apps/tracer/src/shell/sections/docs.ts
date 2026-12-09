@@ -9,7 +9,7 @@ import type { WindowRegistry, WindowTarget } from "../registry";
 const PAGE = /^[a-z0-9]+(?:[-/][a-z0-9]+)*$/;
 
 /** Returns the canonical target for a page or a heading in that page. */
-function pageTarget(page: string, heading = ""): WindowTarget {
+export function docsPageTarget(page: string, heading = ""): WindowTarget {
   return { section: "docs", kind: "page", ref: heading ? `${page}#${heading}` : page === "index" ? "" : page };
 }
 
@@ -44,7 +44,7 @@ export function registerDocs(registry: WindowRegistry, toast: ToastController): 
         scroller: context.body,
         open(next, id) {
           if (!PAGE.test(next)) return false;
-          context.open(pageTarget(next, id));
+          context.open(docsPageTarget(next, id));
           return true;
         },
         failed() { toast.show({ message: "The page couldn't load. Check your connection and try again.", tone: "error" }); },

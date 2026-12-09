@@ -111,9 +111,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         vault.forget(keyHandle: keyHandle)
     }
 
-    /// Extract the device's `host_id` from a saved enrollment JSON payload.
-    private static func extractHostId(from enrolment: String) -> String? {
-        guard let json = try? JSONSerialization.jsonObject(with: Data(enrolment.utf8)) as? [String: Any] else {
+    /// Extract the device's `host_id` from a saved enrollment JSON payload, the
+    /// bytes Rust's `stored_enrolment` returned.
+    private static func extractHostId(from enrolment: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: enrolment) as? [String: Any] else {
             return nil
         }
         return json["host_id"] as? String
@@ -457,7 +458,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // followed by a save of it.
             try sessionLock.withLock {
                 guard !stopping, enrolled === attempt, !profile.isEmpty else { return }
-                let enrolment = attempt.join.storedEnrolment()
+                let enrolment = try attempt.join.storedEnrolment()
                 try vault.save(SavedEnrolment(
                     profile: profile,
                     keyHandle: attempt.keyHandle,

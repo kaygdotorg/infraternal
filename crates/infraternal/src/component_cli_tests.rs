@@ -3,7 +3,9 @@
 use crate::{
     cli::command_tree::{build, selected},
     cli::output::{CommandState, Exit},
-    component_cli::{add_cli_values, component_error_exit, component_error_result, state_of},
+    component_cli::{
+        add_cli_values, component_error_exit, component_error_result, refusal, state_of,
+    },
 };
 use infraternal_plugin_api::{
     ActionContract, ActionDefinition, ActionEffect, ActionRegistry, ActionTarget,
@@ -296,4 +298,27 @@ fn root_add_host_refuses_a_writable_unit_path_chain() {
         result.unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
     );
+}
+
+/// A refused `mesh up` on a Linux user service names the permission limit and the move
+/// command; it no longer blames the account (#795).
+#[test]
+fn a_user_service_mesh_up_refusal_points_to_the_system_service() {
+    let (message, why, next, exit) = refusal("mesh up", true);
+    assert!(message.contains("needs the system service"), "{message}");
+    assert!(why.contains("network interface"), "{why}");
+    assert_eq!(next, infraternal_plugin_api::install_scope::MOVE_TO_SYSTEM);
+    assert_eq!(exit, Exit::NotAllowed);
+}
+
+/// Any other refusal says the infraternal agent refused it, not that the account is wrong (#795).
+#[test]
+fn other_refusals_are_not_reported_as_an_account_problem() {
+    for (command, user_service) in [("mesh up", false), ("publish", true), ("mesh down", true)] {
+        let (message, _, next, exit) = refusal(command, user_service);
+        assert_eq!(message, "The infraternal agent refused this request.");
+        assert!(!message.contains("account"));
+        assert_eq!(next, "infraternal status");
+        assert_eq!(exit, Exit::Failed);
+    }
 }

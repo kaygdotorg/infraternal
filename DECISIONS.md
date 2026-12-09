@@ -1978,6 +1978,7 @@ access (#341 B19).
        following is wrong: an app that refuses the size (sized as close as it
        allows), or local input on the machine in the last minute (it snaps to
        size once the machine is idle).
+       *Amended by D494: the window no longer returns to its original size.*
 209. **Mesh pages and Access (owner, 2026-10-09, grill round 1):**
      - **Pages:** Machines (landing list), Map (the canvas view), Names &
        routes; Mesh settings live in the global Settings (round 2).
@@ -7137,3 +7138,56 @@ access (#341 B19).
        small badge on that edge points at the window. A click on the badge
        brings the window into view and does not move the keys. Motion is
        ease-out, at most 300 ms (TASTE).
+494. **Screen windows, round 3: each window does what it can, and an app
+     window keeps its size (owner, 2026-12-09, #580; amends D208 A2,
+     extends D294, D343, D349, D351 and D452):** the JSCREEN-UX grill
+     (Q-S1 to Q-S13 on #580) followed kayg's review of the J1967b mockup:
+     "why does it need to go back to its original size? Like, why is that a
+     thing?" Everything below is approved for building except Q-S11, which
+     is still open.
+     - **An app window keeps its size on close (Q-S4, amends D208 A2):**
+       "agreed". When the stream closes, the Mac window keeps the size the
+       viewer last gave it. It is moved back onto the visible screen only if
+       it would otherwise be off screen, and it is never resized back. The
+       failure toast for a refused restore goes away. Rejected: restoring
+       every time, and restoring only when our size is far from usable.
+     - **The screen window's row (Q-S1):** "agreed". Display, Size,
+       Quality, Send keys, Files, Watch only and More, then maximise and
+       close. More holds Screenshot, Lock and Settings for this host. kayg
+       added: "we need to make a screenshot prettifying feature later called
+       infraternal-studio (we called it share studio during the beginning of
+       the project i think with infrafetch for system info only)" (#94,
+       #95).
+     - **No split on windows that show a picture (Q-S2):** "yes!". Screen,
+       VNC and app windows have no split. Their real "another window" is
+       another display beside (D294 Q17) or another window of the same app.
+     - **Split on pages (Q-S3):** "agreed". Split stays only where it opens
+       something different (Docs: another page; lists: the chosen item) and
+       goes where it would only make a copy.
+     - **A new app window (Q-S5):** "agreed". Only through the app's own
+       New Window menu item, pressed through Accessibility. The row is
+       hidden when the app has none. ⌘N is never sent as a fallback.
+     - **Quality in the row (Q-S6):** "agreed". Automatic, Sharp or
+       Smooth, marked when not Automatic (D294 Q11).
+     - **Files is infradrop (Q-S7):** "agreed: infradrop". The file-sending
+       feature (D294 Q19's "infraternal Drop") is named infradrop. The Files
+       button is its place until infradrop is designed.
+     - **Curtain later (Q-S8):** "agered, let's get the basics first. i
+       still haven't been able to test one end to end sceren sharing sessino
+       from my own mac". D293 Q16 stands.
+     - **The whole screen does not follow the window yet (Q-S9):**
+       "agreed". Fit, 1:1 and snap now. A virtual display is measured in a
+       later job and comes back as a choice.
+     - **Host chips (Q-S10, Q-S12):** a host name in a sentence is the
+       shared host chip. Its card shows a host in the mesh with a live
+       picture (about one frame a second, only while the card is open, and
+       only for people allowed to view that screen) and CPU, memory, disk,
+       load and uptime: "agreed, that would be sick!". A host outside the
+       mesh shows what is known from outside and "Add to the mesh". On
+       where chips appear (Q-S12), kayg asked "screenshot?" and was shown
+       the captures.
+     - **Phone extras (Q-S13):** "agreed". Quality, Files, Watch only and
+       More go in the machine pill's menu, which needs the shell to accept a
+       window's own rows.
+     - **Open (Q-S11):** what clicking a host chip opens. kayg asked
+       "where would it take us?". Not built until answered.
