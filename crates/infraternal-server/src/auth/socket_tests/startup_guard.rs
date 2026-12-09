@@ -1,9 +1,9 @@
 //! A browser may change only its own startup hints and must confirm every file change [D315].
 use super::*;
 
+/// Startup guard refuses unowned sessions and unconfirmed edits.
 #[tokio::test]
 async fn startup_guard_refuses_unowned_sessions_and_unconfirmed_edits() {
-    let _serial = SERIAL.lock().await;
     let (f, address, server) = socket_fixture().await;
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES('startup-other','startup-other',0,'fixture')").execute(&f.auth.pool).await.unwrap();
     let own = uuid::Uuid::new_v4();

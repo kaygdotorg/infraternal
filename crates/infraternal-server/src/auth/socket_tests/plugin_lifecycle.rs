@@ -44,7 +44,6 @@ where
 /// Mesh plugin discovery, disable and restart keep the control socket working.
 #[tokio::test(start_paused = true)]
 async fn mesh_plugin_discovery_disable_and_restart_preserve_control_socket() {
-    let _guard = SERIAL.lock().await;
     // Functional discovery/lifecycle checks must not spend their authority-read
     // deadline while real SQLite and socket I/O await the shared build host.
     let _clock = FrozenSocketTime::new().await;
@@ -265,7 +264,6 @@ async fn mesh_plugin_discovery_disable_and_restart_preserve_control_socket() {
 /// Disabling Mesh retires a held writer while preserving owner-only admission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disabling_mesh_joins_pending_writer_and_refuses_nonowner_switches() {
-    let _guard = SERIAL.lock().await;
     // Live SQLite data must not contend with compiler artifacts on the build disk.
     let root = std::env::temp_dir();
     let path = root.join(format!("mesh-plugin-pending-{}.sqlite", Uuid::new_v4()));
@@ -470,7 +468,6 @@ async fn next_hosted(hub: &mut crate::plugins::SocketPlugins) -> bytes::Bytes {
 #[tokio::test]
 /// Withdrawing an old Mesh worker cannot end the replacement worker.
 async fn mesh_lifecycle_withdrawals_survive_calls_but_never_end_a_replacement() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let owner: String = sqlx::query_scalar("SELECT id FROM users WHERE owner=1")
         .fetch_one(&f.auth.pool)
@@ -559,9 +556,9 @@ async fn mesh_lifecycle_withdrawals_survive_calls_but_never_end_a_replacement() 
     );
 }
 
+/// Mesh coordinator requires an existing server role.
 #[tokio::test]
 async fn mesh_coordinator_requires_an_existing_server_role() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let plugin: std::sync::Arc<dyn infraternal_plugin_api::Plugin> = std::sync::Arc::new(
         infraternal_plugin_mesh::MeshPlugin::new(f.auth.pool.clone()),

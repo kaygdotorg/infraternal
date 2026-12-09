@@ -5,7 +5,6 @@ use super::*;
 /// A committed device join wakes an admitted owner. A fresh subscription reads a list changed while offline.
 #[tokio::test(start_paused = true)]
 async fn waiting_device_changes_and_reconnect_use_the_control_stream() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let now = crate::websocket::now_seconds().unwrap();
@@ -52,7 +51,6 @@ async fn waiting_device_changes_and_reconnect_use_the_control_stream() {
 /// One signed-in socket acquires, loses and rechecks its approval authority.
 #[tokio::test]
 async fn a_waiting_device_watch_follows_the_signed_in_accounts_role() {
-    let _guard = SERIAL.lock().await;
     let (f, address, server) =
         socket_fixture_from_fixture(fixture().await, Some(Duration::from_secs(5))).await;
     let now = crate::websocket::now_seconds().unwrap();

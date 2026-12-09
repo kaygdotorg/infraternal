@@ -61,9 +61,9 @@ async fn next_reply(
     }
 }
 
+/// Authority read stall shorter than the wait keeps the socket and its order.
 #[tokio::test]
 async fn authority_read_stall_shorter_than_the_wait_keeps_the_socket_and_its_order() {
-    let _guard = SERIAL.lock().await;
     let (f, server, mut socket) = welcomed_with_short_reads("transient stall").await;
     let held = f.auth.pool.acquire().await.unwrap();
     for call_id in 1..=3_u32 {
@@ -82,9 +82,9 @@ async fn authority_read_stall_shorter_than_the_wait_keeps_the_socket_and_its_ord
     server.abort();
 }
 
+/// Authority read stall beyond the wait still fails closed.
 #[tokio::test]
 async fn authority_read_stall_beyond_the_wait_still_fails_closed() {
-    let _guard = SERIAL.lock().await;
     let (f, server, mut socket) = welcomed_with_short_reads("lasting stall").await;
     let _held = f.auth.pool.acquire().await.unwrap();
     client_ws_send(&mut socket, 0, &call(9)).await;
@@ -119,7 +119,6 @@ async fn authority_read_stall_beyond_the_wait_still_fails_closed() {
 async fn terminal_stream_survives_authority_stalls_without_loss_or_reorder() {
     use futures_util::FutureExt;
 
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let session = [83_u8; 16];
@@ -473,7 +472,6 @@ async fn closed_after(
 /// while it holds the transport (#240, review P2).
 #[tokio::test]
 async fn teardown_with_a_busy_store_does_not_wait_for_authority() {
-    let _guard = SERIAL.lock().await;
     let (f, server, mut socket) = welcomed_with_short_reads("teardown busy").await;
     let held = f.auth.pool.acquire().await.unwrap();
     socket
@@ -493,7 +491,6 @@ async fn teardown_with_a_busy_store_does_not_wait_for_authority() {
 /// the session, even when the session is due for its renewal (#240, review P2).
 #[tokio::test]
 async fn teardown_does_not_renew_the_session() {
-    let _guard = SERIAL.lock().await;
     let (f, server, mut socket) = welcomed_with_short_reads("teardown renew").await;
     let due = crate::websocket::now_seconds().unwrap() + 600;
     sqlx::query("UPDATE sessions SET expires=? WHERE user_id=?")

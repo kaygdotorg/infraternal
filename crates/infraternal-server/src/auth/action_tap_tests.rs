@@ -113,7 +113,6 @@ async fn action_tap(f: &mut Fixture, action: Option<&TapAction>, now: i64) -> St
 /// A tap for one join-key settings digest cannot create a different key or be spent twice.
 #[tokio::test]
 async fn join_key_tap_spends_only_the_reviewed_settings() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let action = TapAction::CreateJoinKey {
         settings_digest: hash("one-use"),
@@ -142,9 +141,9 @@ fn denied(result: &Result<()>, why: &str) {
     assert!(matches!(result, Err(Error::Denied)), "{why}: {result:?}");
 }
 
+/// A tap for one action cannot authorize another.
 #[tokio::test]
 async fn a_tap_for_one_action_cannot_authorize_another() {
-    let _guard = SERIAL.lock().await;
     for a in CHANGES {
         for b in CHANGES.into_iter().filter(|b| *b != a) {
             let mut f = fixture().await;
@@ -166,7 +165,6 @@ async fn a_tap_for_one_action_cannot_authorize_another() {
 /// Neither security setting accepts a tap for a different value.
 #[tokio::test]
 async fn a_tap_is_bound_to_the_parameters_shown() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     for change in [Change::SecuritySettings, Change::AdminWindow] {
         let seven = shown(change, 7);
@@ -180,9 +178,9 @@ async fn a_tap_is_bound_to_the_parameters_shown() {
     }
 }
 
+/// A plain sign-in authorizes no per-action change.
 #[tokio::test]
 async fn a_plain_sign_in_authorizes_no_per_action_change() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     for change in CHANGES {
         let action = shown(change, 7);
@@ -199,9 +197,9 @@ async fn a_plain_sign_in_authorizes_no_per_action_change() {
     }
 }
 
+/// A replayed tap is refused.
 #[tokio::test]
 async fn a_replayed_tap_is_refused() {
-    let _guard = SERIAL.lock().await;
     for change in CHANGES {
         let mut f = fixture().await;
         let action = shown(change, 7);
@@ -215,9 +213,9 @@ async fn a_replayed_tap_is_refused() {
     }
 }
 
+/// An expired tap is refused.
 #[tokio::test]
 async fn an_expired_tap_is_refused() {
-    let _guard = SERIAL.lock().await;
     for change in CHANGES {
         let mut f = fixture().await;
         let late = shown(change, 7);
@@ -236,9 +234,9 @@ async fn an_expired_tap_is_refused() {
     }
 }
 
+/// A bound tap still starts the admin window.
 #[tokio::test]
 async fn a_bound_tap_still_starts_the_admin_window() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let action = shown(Change::SecuritySettings, 7);
     let token = tap(&mut f, Some(&action), NOW).await;
@@ -275,7 +273,6 @@ async fn approval_tap(f: &mut Fixture, session: &str, code: &str, now: i64) -> (
 /// expires, and no other tap (a plain sign-in, or one bound to another action) stands in for it.
 #[tokio::test]
 async fn a_key_approval_tap_is_bound_to_its_code_and_session_once_and_expires() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let session = f.session.clone();
     let (x, y) = (key_request(&f, NOW).await, key_request(&f, NOW).await);

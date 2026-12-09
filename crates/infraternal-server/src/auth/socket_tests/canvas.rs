@@ -1,6 +1,7 @@
 //! Exercises canvas discovery, canonical events and runtime withdrawal on the real authenticated WebSocket [16,183,198,202,248].
 use super::*;
 
+/// Canvas real socket commits and runtime disable preserve control.
 #[tokio::test(start_paused = true)]
 async fn canvas_real_socket_commits_and_runtime_disable_preserve_control() {
     assert!(
@@ -9,7 +10,6 @@ async fn canvas_real_socket_commits_and_runtime_disable_preserve_control() {
             .any(|descriptor| descriptor.id == "canvas"),
         "canvas is missing from the compiled action catalog"
     );
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let (pipe, _peer) = UnixStream::pair().unwrap();

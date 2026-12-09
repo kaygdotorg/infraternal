@@ -1,7 +1,5 @@
 //! Replace legacy recovery metadata from a signed-in device without receiving wrapping material.
-use super::{
-    Auth, Error, Result, TapAction, Wrap, action_tap, hash, put_wrap, recovery_hash, require_tap_tx,
-};
+use super::{Auth, Error, Result, TapAction, Wrap, action_tap, hash, put_wrap, require_tap_tx};
 
 impl Auth {
     /// Install browser-generated recovery ciphertext and its independent verifier [23,28,#45].
@@ -20,6 +18,7 @@ impl Auth {
             .await
     }
 
+    /// Run the signed-in recovery rotation with `clock` as the server's time source, so tests can move time.
     // A live HTTP clock covers both KDF work and waiting for the SQLite writer.
     pub(super) async fn recovery_rotate_clock(
         &self,
@@ -48,7 +47,7 @@ impl Auth {
         {
             return Err(Error::Denied);
         }
-        let verifier_hash = recovery_hash(verifier).await?;
+        let verifier_hash = self.kdf.recovery_hash(verifier).await?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE users SET name=name WHERE id=?")
             .bind(user)

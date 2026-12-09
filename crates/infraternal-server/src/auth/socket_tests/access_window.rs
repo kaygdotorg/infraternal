@@ -109,7 +109,6 @@ async fn tapped(pool: &sqlx::SqlitePool, age: i64) {
 /// leave nothing behind, and work again right after a new tap.
 #[tokio::test]
 async fn widening_the_mesh_needs_the_admin_window() {
-    let _guard = SERIAL.lock().await;
     let (f, address, server) = socket_fixture().await;
     mesh_inventory(&f.auth.pool).await;
     tapped(&f.auth.pool, f.auth.admin_window.seconds() + 1).await;
@@ -154,7 +153,6 @@ async fn widening_the_mesh_needs_the_admin_window() {
 #[cfg(all(feature = "ssh", feature = "remote"))]
 #[tokio::test]
 async fn widening_login_access_needs_the_admin_window() {
-    let _guard = SERIAL.lock().await;
     let (f, address, server) = socket_fixture().await;
     tapped(&f.auth.pool, f.auth.admin_window.seconds() + 1).await;
     let mut socket = browser(&f, address).await;
@@ -234,7 +232,6 @@ async fn widening_login_access_needs_the_admin_window() {
 /// The same socket keeps the sign-in tap but sees a policy edit before the next write.
 #[tokio::test]
 async fn mesh_rotation_reads_the_live_window_on_the_same_socket() {
-    let _guard = SERIAL.lock().await;
     let (f, address, server) = socket_fixture().await;
     let revision: i64 = sqlx::query_scalar("SELECT revision FROM mesh_state WHERE singleton=1")
         .fetch_one(&f.auth.pool)

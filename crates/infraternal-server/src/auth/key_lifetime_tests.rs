@@ -26,9 +26,9 @@ async fn approve(f: &Fixture, lifetime: Option<i64>) -> String {
         .unwrap()
 }
 
+/// A key request defaults to 24 hours and the review shows it.
 #[tokio::test]
 async fn a_key_request_defaults_to_24_hours_and_the_review_shows_it() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let approval = f
         .auth
@@ -67,9 +67,9 @@ async fn a_key_request_defaults_to_24_hours_and_the_review_shows_it() {
     assert_eq!(expires_at, renewed_at + 86_400);
 }
 
+/// A requested lifetime stays between one hour and the owner policy.
 #[tokio::test]
 async fn a_requested_lifetime_stays_between_one_hour_and_the_owner_policy() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     for lifetime in [0, 3_599, 30 * 86_400 + 1] {
         assert!(
@@ -108,7 +108,6 @@ async fn a_requested_lifetime_stays_between_one_hour_and_the_owner_policy() {
 /// Renewal stays within the lifetime approved for an API key.
 #[tokio::test]
 async fn renewal_never_carries_a_key_past_its_approved_lifetime() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let key = approve(&f, Some(7_200)).await;
     let key_hash = hash(&key);
