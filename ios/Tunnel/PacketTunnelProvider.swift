@@ -658,7 +658,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         do {
-            try mesh.startRelay(platform: PlatformRelayWebSocket(session: httpSession))
+            try mesh.startRelay(platform: PlatformRelayWebSocket(session: httpSession, note: { [journal] in
+                journal.note($0)
+            }))
             journal.note("relay worker started")
         } catch {
             logger.error("The relay worker could not start.")
@@ -992,23 +994,65 @@ private final class HTTPSDeviceControl: ControlConnection {
 private final class PlatformRelayWebSocket: DeviceRelayWebSocket, @unchecked Sendable {
     /// The provider's HTTPS session, with its existing trust and cookie policy.
     private let session: URLSession
+    /// Adds a line to the extension's diagnostic journal.
+    private let note: @Sendable (String) -> Void
 
-    /// Use the same session as the device control carrier.
-    init(session: URLSession) { self.session = session }
+    /// Use the same session as the device control carrier, and log each dial's outcome.
+    init(session: URLSession, note: @escaping @Sendable (String) -> Void) {
+        self.session = session
+        self.note = note
+    }
 
     /// Start a bounded byte pump for one dial. Rust owns the inner TLS session.
+    ///
+    /// When the dial ends, its outcome goes to both diagnostic records, read before
+    /// this side closes the socket so our own cancel never hides the server's answer.
     func openRelaySocket(carrier: RelayHttpsCarrier) throws {
         guard let address = URL(string: carrier.websocketUrl()) else {
             throw TunnelError.Network
         }
         let socket = session.webSocketTask(with: address)
         socket.maximumMessageSize = 64 * 1024
+        let started = ContinuousClock.now
         socket.resume()
-        Task {
+        Task { [note] in
             let connection = RelaySocketKeeper(socket: socket, carrier: carrier)
             await carrier.waitForEnd()
+            let outcome = Self.outcome(of: socket, after: started)
+            carrier.noteOutcome(outcome: outcome)
+            note("relay dial \(carrier.dialNumber()) \(outcome)")
             connection.close()
         }
+    }
+
+    /// Describes how far one relay WebSocket got: the HTTP status of the upgrade, the
+    /// close code and the server's reason if it closed, and the network error if any.
+    /// A status of 101 with no close and no error means the WebSocket was up and Rust
+    /// ended the dial, so the failure is in the relay's own handshake.
+    static func outcome(of socket: URLSessionWebSocketTask, after started: ContinuousClock.Instant) -> String {
+        let elapsed = started.duration(to: .now).components
+        let milliseconds = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+        var parts = ["after \(milliseconds) ms"]
+        if let status = (socket.response as? HTTPURLResponse)?.statusCode {
+            parts.append("HTTP \(status)")
+        } else {
+            parts.append("no HTTP response")
+        }
+        if socket.closeCode != .invalid {
+            var close = "closed with code \(socket.closeCode.rawValue)"
+            if let reason = socket.closeReason, let words = String(data: reason.prefix(120), encoding: .utf8),
+               !words.isEmpty {
+                close += " (\(Redaction.scrub(words)))"
+            }
+            parts.append(close)
+        }
+        if let error = socket.error {
+            let failure = error as NSError
+            parts.append("error \(failure.domain) \(failure.code)")
+        } else {
+            parts.append("no socket error")
+        }
+        return parts.joined(separator: ", ")
     }
 }
 
