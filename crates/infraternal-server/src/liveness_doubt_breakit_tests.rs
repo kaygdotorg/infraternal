@@ -94,6 +94,8 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
     let (inventory, _snapshot) = watch::channel(SessionInventoryState::Pending);
     #[cfg(feature = "mesh")]
     let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
+    #[cfg(feature = "remote")]
+    let browser_links = crate::embedded::BrowserLinks::default();
     tokio::spawn(run_actor(
         Source::Fixture {
             connections: std::collections::VecDeque::from([link_a, link_b]),
@@ -108,6 +110,8 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
         #[cfg(feature = "mesh")]
         relay_wakes.clone(),
         tokio::sync::broadcast::channel(8).0,
+        #[cfg(feature = "remote")]
+        browser_links.clone(),
     ));
     let agent = EmbeddedAgent {
         commands,
@@ -121,6 +125,8 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
         reported_os: tokio::sync::watch::channel(None).0,
         #[cfg(feature = "mesh")]
         relay_wakes,
+        #[cfg(feature = "remote")]
+        browser_links,
     };
     let attachment = agent.attach(SESSION, 0, 0, STREAM).await.unwrap();
     let (_input, mut output) = attachment.split();

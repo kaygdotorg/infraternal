@@ -20,7 +20,8 @@
  * The relay proof is a hash preimage, the lease signature is ML-DSA-65 + Ed25519 (checked by the
  * relay), and the tunnel always mixes in the KEM-derived preshared key. The node identity key must
  * come from the passkey-signed roster (D449), never from the lease response; without it this
- * module refuses before any network request, and the caller falls back to the server path.
+ * module refuses before any network request, and the caller falls back to the server path. Until
+ * the roster reaches the tab, {@link fetchNodePin} reads it apart from the lease (#580 U6).
  */
 import initWasm, {
   BrowserPeer,
@@ -95,6 +96,12 @@ export const MAX_RELAY_DATAGRAM_BYTES = 1_504;
 export const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
 /** Maximum outbound WebSocket `bufferedAmount` before closing cleanly for backpressure resume. */
 export const MAX_BUFFERED_AMOUNT_BYTES = 4 * 1024 * 1024;
+/**
+ * Queued leg-A bytes that leave at once instead of waiting for the end of the task: one tunnel
+ * segment's payload (`MAX_SEGMENT_PAYLOAD` in `infraternal-browser-peer`), so a joined message
+ * still fits one WireGuard datagram and the queue stays small.
+ */
+export const OUTBOX_FLUSH_BYTES = 1_024;
 /** Maximum UTF-8 byte length permitted by the WebSocket spec for a close reason string. */
 const MAX_CLOSE_REASON_BYTES = 123;
 
@@ -119,6 +126,53 @@ export interface BrowserLeaseResponse {
   relay_path: string;
   /** Unix timestamp in seconds when the lease expires. */
   expires_at: number;
+  /** The terminal session the lease lets the node serve (a new shell, or the one asked to attach). */
+  session_id?: string;
+}
+
+/** Response shape returned by `GET /v1/mesh/browser-pin`. */
+export interface BrowserPinResponse {
+  /** Base64-encoded 16-byte host identifier the identity key belongs to. */
+  host_id: string;
+  /** Base64-encoded raw composite ML-DSA-65 + Ed25519 public key of the node (1,984 bytes). */
+  identity: string;
+}
+
+/** A node identity pin ready for {@link MeshPeerOptions}. */
+export interface NodePin {
+  /** The 16-byte host identifier. */
+  nodeHostId: Uint8Array;
+  /** The raw composite identity key. */
+  nodeIdentity: Uint8Array;
+}
+
+/**
+ * Read the node identity pin for `hostId` from `GET /v1/mesh/browser-pin` on the same origin.
+ *
+ * Interim source (#580 U6): the server relays the key the node reported over its authenticated
+ * connection, until the passkey-signed roster (D449) reaches the tab. It is fetched apart from the
+ * lease, so a lease response can never name a node key, and callers keep the first pin they get
+ * for the life of the tab. Rejects on any refusal or a malformed key.
+ */
+export async function fetchNodePin(
+  hostId: string,
+  options: { serverOrigin?: string; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+): Promise<NodePin> {
+  const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const origin = options.serverOrigin ?? (typeof location !== "undefined" ? location.origin : "");
+  const path = `/v1/mesh/browser-pin?host_id=${encodeURIComponent(hostId)}`;
+  const response = await fetchFn(origin ? new URL(path, origin).toString() : path, {
+    credentials: options.serverOrigin ? "include" : "same-origin",
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  if (!response.ok) throw new Error(`Browser mesh pin refused (${response.status})`);
+  const body = (await response.json()) as BrowserPinResponse;
+  const nodeHostId = fromBase64(body.host_id);
+  const nodeIdentity = fromBase64(body.identity);
+  if (nodeHostId.length !== NODE_HOST_ID_BYTES || nodeIdentity.length !== NODE_IDENTITY_BYTES) {
+    throw new Error("Browser mesh pin is malformed");
+  }
+  return { nodeHostId, nodeIdentity };
 }
 
 /** Non-secret performance and memory telemetry for an active browser mesh peer tunnel. */
@@ -165,6 +219,11 @@ export interface MeshPeerOptions {
   timeoutMs?: number;
   /** Host the terminal runs on; sent in the lease request (the server refuses a request without one). */
   targetHostId?: string;
+  /**
+   * An existing terminal session on that host to attach (a tab waking or reconnecting). Without
+   * it the lease grants one new shell.
+   */
+  sessionId?: string;
   /**
    * The target node's raw composite identity key (1,984 bytes), pinned from the D449 roster. The
    * node must prove this key over the post-quantum exchange. Without it the attempt refuses at once.
@@ -442,6 +501,10 @@ export class MeshPeerSocket {
   }
 
   private timerId: ReturnType<typeof setTimeout> | undefined;
+  /** Leg-A messages sent in the current task, not yet encrypted (see {@link MeshPeerSocket.send}). */
+  private outbox: Uint8Array[] = [];
+  private outboxBytes = 0;
+  private flushQueued = false;
   private rxBuf: Uint8Array<ArrayBuffer> = new Uint8Array(0);
   private closed = false;
   private sleeping = false;
@@ -515,6 +578,8 @@ export class MeshPeerSocket {
       this.timerId = undefined;
     }
     this.rxBuf = new Uint8Array(0);
+    this.outbox = [];
+    this.outboxBytes = 0;
     try {
       this.relayWs.close(1000, "tab hidden");
     } catch {
@@ -568,7 +633,22 @@ export class MeshPeerSocket {
     }, delayMs);
   }
 
-  /** Encrypt one leg-A wire message via GotaTun and forward every WireGuard datagram over the relay. */
+  /**
+   * Queue one leg-A wire message; every message sent in the same task leaves together.
+   *
+   * A keystroke sends its Input and a Ping from one handler. Each message encrypted alone costs a
+   * WireGuard datagram, a relay message and a leg-B frame of its own, and the node reads the Ping
+   * only after the Input's datagram. So messages queue here and leave in one encrypted message
+   * from a microtask: that runs before the browser does anything else, so nothing waits for a
+   * timer or for later input. Leg A is a byte stream of whole frames, so the node reads the
+   * joined message exactly as the separate ones.
+   *
+   * A joined message never passes one tunnel segment ({@link OUTBOX_FLUSH_BYTES}): a message
+   * that would push the queue past it sends the queue first, and the queue leaves at once when it
+   * fills a segment. So a message that is a segment or larger on its own goes alone, exactly as
+   * it did before joining, and joining never makes a valid message too large or splits a joined
+   * one across datagrams.
+   */
   send(data: ArrayBufferLike | ArrayBufferView | string): void {
     if (this.closed || this.sleeping) return;
     if (this.relayWs.bufferedAmount >= MAX_BUFFERED_AMOUNT_BYTES) {
@@ -579,22 +659,64 @@ export class MeshPeerSocket {
     if (typeof data === "string") {
       bytes = new TextEncoder().encode(data);
     } else if (ArrayBuffer.isView(data)) {
-      bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      // A copy: callers reuse their encode buffers as soon as send() returns.
+      bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
     } else {
-      bytes = new Uint8Array(data);
+      bytes = new Uint8Array(data).slice();
     }
-    const batch = this.peer.send_message(bytes);
-    let offset = 0;
-    while (offset + 2 <= batch.length) {
-      const len = (batch[offset]! << 8) | batch[offset + 1]!;
-      offset += 2;
-      if (offset + len > batch.length) break;
-      if (this.relayWs.bufferedAmount >= MAX_BUFFERED_AMOUNT_BYTES) {
-        this.close(4008, "relay backpressure exceeded");
-        return;
+    if (this.outboxBytes > 0 && this.outboxBytes + bytes.length > OUTBOX_FLUSH_BYTES) {
+      this.flushOutbox();
+      if (this.closed) return;
+    }
+    this.outbox.push(bytes);
+    this.outboxBytes += bytes.length;
+    if (this.outboxBytes >= OUTBOX_FLUSH_BYTES) {
+      this.flushOutbox();
+      return;
+    }
+    if (!this.flushQueued) {
+      this.flushQueued = true;
+      // Only this callback clears the flag: a flush that runs earlier (the queue filled a
+      // segment) leaves the pending microtask to take whatever is queued after it.
+      queueMicrotask(() => {
+        this.flushQueued = false;
+        this.flushOutbox();
+      });
+    }
+  }
+
+  /**
+   * Encrypt every queued leg-A message as one and forward its WireGuard datagrams over the relay.
+   * It runs from a microtask or from send() and close(), so it never throws: a tunnel or relay
+   * failure closes the socket (code 4011), which frees the WASM peer and tells the caller once.
+   */
+  private flushOutbox(): void {
+    if (this.outbox.length === 0) return;
+    const bytes = this.outbox.length === 1 ? this.outbox[0]! : concat(...this.outbox);
+    this.outbox = [];
+    this.outboxBytes = 0;
+    if (this.closed || this.sleeping) return;
+    if (this.relayWs.bufferedAmount >= MAX_BUFFERED_AMOUNT_BYTES) {
+      this.close(4008, "relay backpressure exceeded");
+      return;
+    }
+    try {
+      const batch = this.peer.send_message(bytes);
+      let offset = 0;
+      while (offset + 2 <= batch.length) {
+        const len = (batch[offset]! << 8) | batch[offset + 1]!;
+        offset += 2;
+        if (offset + len > batch.length) break;
+        if (this.relayWs.bufferedAmount >= MAX_BUFFERED_AMOUNT_BYTES) {
+          this.close(4008, "relay backpressure exceeded");
+          return;
+        }
+        this.sendWgDatagram(batch.subarray(offset, offset + len));
+        offset += len;
       }
-      this.sendWgDatagram(batch.subarray(offset, offset + len));
-      offset += len;
+    } catch {
+      this.close(4011, "wireguard send failure");
+      return;
     }
     // Schedule a single rekey check only after outbound traffic; stays disarmed while idle.
     this.armOneShotTimer(REKEY_CHECK_MS);
@@ -603,20 +725,28 @@ export class MeshPeerSocket {
   /** Close the relay WebSocket using a valid browser close code and safe <=123-byte reason, and free WASM memory. */
   close(code = 1000, reason = ""): void {
     if (this.closed) return;
-    this.readyState = MeshPeerSocket.CLOSING;
     const wireCode = safeCloseCode(code);
     const wireReason = safeCloseReason(reason);
+    // Whatever happens below, teardown runs: WASM objects are freed and `onclose` fires once.
     try {
-      this.relayWs.close(wireCode, wireReason);
-    } catch {
-      // Fallback to 1000 with empty reason if the host WebSocket rejects even normalized args.
+      // Messages sent before close() leave first, as a WebSocket sends its queue before closing.
+      // A flush that fails closes the socket itself (4011), and that close is the one reported.
+      if (!this.sleeping && this.outbox.length > 0) this.flushOutbox();
+      if (this.closed) return;
+      this.readyState = MeshPeerSocket.CLOSING;
       try {
-        this.relayWs.close(1000);
+        this.relayWs.close(wireCode, wireReason);
       } catch {
-        // Ignore teardown errors.
+        // Fallback to 1000 with empty reason if the host WebSocket rejects even normalized args.
+        try {
+          this.relayWs.close(1000);
+        } catch {
+          // Ignore teardown errors.
+        }
       }
+    } finally {
+      this.finishClose(wireCode, wireReason);
     }
-    this.finishClose(wireCode, wireReason);
   }
 
   /** Wrap one WireGuard datagram with the 4-byte relay `linkId` and send as a relay Datagram frame. */
@@ -703,6 +833,9 @@ export class MeshPeerSocket {
     if (this.closed) return;
     this.closed = true;
     this.readyState = MeshPeerSocket.CLOSED;
+    // Messages still queued can never leave now; do not hold them until the socket is collected.
+    this.outbox = [];
+    this.outboxBytes = 0;
     if (this.timerId !== undefined) {
       globalThis.clearTimeout(this.timerId);
       this.timerId = undefined;
@@ -785,6 +918,7 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
         wg_public_key: toBase64(wgPubRaw),
         proof_commitment: toBase64(commitment),
         target_host_id: options.targetHostId,
+        ...(options.sessionId ? { session_id: options.sessionId } : {}),
       }),
       signal,
     });

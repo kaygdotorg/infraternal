@@ -187,7 +187,24 @@ pub enum Frame<'a> {
     },
     /// A private mesh relay wake, admitted only on an authenticated node's control stream.
     MeshRelayWake(RelayWake),
+    /// One browser mesh peer datagram carried between the coordinator and a node (#580).
+    ///
+    /// Leg B only, control stream 0, both directions. `link` names one browser peer the node
+    /// accepted with the `browser_peer.open` call; `bytes` is opaque to the coordinator: a
+    /// post-quantum handshake fragment or `WireGuard` ciphertext. At most
+    /// [`MAX_BROWSER_PEER_DATAGRAM`] bytes, the largest datagram the browser relay forwards.
+    /// An empty `bytes` says the sender ended the link, so the other side lets it go at once
+    /// instead of waiting for a datagram that never comes.
+    BrowserPeer {
+        /// The node-assigned link of one accepted browser peer.
+        link: u32,
+        /// One opaque datagram (never plaintext terminal bytes), or empty for "link ended".
+        bytes: &'a [u8],
+    },
 }
+
+/// Largest datagram a [`Frame::BrowserPeer`] carries: the browser relay's 1,500-byte link MTU.
+pub const MAX_BROWSER_PEER_DATAGRAM: usize = 1_500;
 
 /// Opaque routing and rendezvous values for a relay wake (D313, D402 Q8).
 ///
@@ -734,7 +751,7 @@ fn decode_body(frame_type: u8, body: &[u8]) -> Result<Frame<'_>, DecodeError> {
     match frame_type {
         0x00 | 0x01 | 0x02 | 0x08 | 0x09 | 0x0f => decode_connection_body(frame_type, body),
         0x10..=0x17 => decode_terminal_body(frame_type, body),
-        0x30..=0x34 => decode_control_body(frame_type, body),
+        0x30..=0x35 => decode_control_body(frame_type, body),
         #[cfg(any(test, feature = "desktop"))]
         0x40..=0x48 => desktop::decode(frame_type, body).map(Frame::Desktop),
         _ => Err(DecodeError::UnknownType(frame_type)),
@@ -928,6 +945,19 @@ fn decode_control_body(frame_type: u8, body: &[u8]) -> Result<Frame<'_>, DecodeE
                 session: *body_array(frame_type, body, 16)?,
             }))
         }
+        0x35 => {
+            let link = body_u32(frame_type, body, 0)?;
+            let bytes = body
+                .get(4..)
+                .ok_or_else(|| invalid_body(frame_type, "missing browser peer link"))?;
+            if bytes.len() > MAX_BROWSER_PEER_DATAGRAM {
+                return Err(invalid_body(
+                    frame_type,
+                    "browser peer datagram must be at most 1500 bytes",
+                ));
+            }
+            Ok(Frame::BrowserPeer { link, bytes })
+        }
         _ => Err(DecodeError::UnknownType(frame_type)),
     }
 }
@@ -1071,6 +1101,12 @@ fn body_len(frame: &Frame<'_>) -> Result<usize, EncodeError> {
             .checked_add(event_json.len())
             .ok_or(EncodeError::LengthOverflow),
         Frame::MeshRelayWake(_) => Ok(32),
+        Frame::BrowserPeer { bytes, .. } => {
+            if bytes.len() > MAX_BROWSER_PEER_DATAGRAM {
+                return Err(EncodeError::LengthOverflow);
+            }
+            Ok(4 + bytes.len())
+        }
     }
 }
 
@@ -1124,6 +1160,7 @@ pub fn frame_type(frame: &Frame<'_>) -> u8 {
         Frame::Subscribe { .. } => 0x32,
         Frame::Event { .. } => 0x33,
         Frame::MeshRelayWake(_) => 0x34,
+        Frame::BrowserPeer { .. } => 0x35,
     }
 }
 
@@ -1153,7 +1190,8 @@ fn append_frame_body(frame: &Frame<'_>, output: &mut Vec<u8>) -> Result<(), Enco
         | Frame::Result { .. }
         | Frame::Subscribe { .. }
         | Frame::Event { .. }
-        | Frame::MeshRelayWake(_) => append_control_body(frame, output),
+        | Frame::MeshRelayWake(_)
+        | Frame::BrowserPeer { .. } => append_control_body(frame, output),
     }
 }
 
@@ -1277,6 +1315,10 @@ fn append_control_body(frame: &Frame<'_>, output: &mut Vec<u8>) -> Result<(), En
         Frame::MeshRelayWake(wake) => {
             output.extend_from_slice(&wake.pair);
             output.extend_from_slice(&wake.session);
+        }
+        Frame::BrowserPeer { link, bytes } => {
+            output.extend_from_slice(&link.to_le_bytes());
+            output.extend_from_slice(bytes);
         }
         _ => return Err(EncodeError::LengthOverflow),
     }

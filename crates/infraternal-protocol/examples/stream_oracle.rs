@@ -181,6 +181,8 @@ fn fields(frame: &Frame<'_>) -> Value {
         }
         // The browser never receives this private control frame. Keep its tokens out of the JSON.
         Frame::MeshRelayWake(_) => json!({ "type": "MeshRelayWake" }),
+        // Leg B only, like the wake: the browser never receives it, so only its kind is shown.
+        Frame::BrowserPeer { .. } => json!({ "type": "BrowserPeer" }),
     }
 }
 
