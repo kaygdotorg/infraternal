@@ -72,7 +72,7 @@ impl Facts {
         };
         let nixos = if !std::path::Path::new("/etc/NIXOS").exists() {
             Nixos::No
-        } else if module_unit_declared() {
+        } else if module_units_declared(std::path::Path::new("/etc/systemd/system")) {
             Nixos::WithModule
         } else {
             Nixos::WithoutModule
@@ -92,20 +92,35 @@ impl Facts {
     }
 }
 
-/// Whether the system unit is the infraternal NixOS module's: its first line is the module's
-/// marker. Reading follows the link into the store; the root install checks the same line and
-/// that the link really ends in `/nix/store` before it relies on it.
-fn module_unit_declared() -> bool {
+/// Whether the configuration declares both units of the infraternal NixOS module in `units`
+/// (the system unit directory): the agent's service and the boot-time undo that a cut-off
+/// move relies on. Each must be a regular file (following the link into the store) whose
+/// first line is the module's marker. Checking the undo unit here refuses an edited or
+/// partial module in the dry run, before the passkey and password prompts; the root
+/// install and the relay guard check the links into `/nix/store` again before relying on
+/// them.
+fn module_units_declared(units: &std::path::Path) -> bool {
     use std::io::{BufRead as _, Read as _};
-    let Ok(file) = std::fs::File::open("/etc/systemd/system/infraternal-agent.service") else {
-        return false;
-    };
-    let mut first = String::new();
-    std::io::BufReader::new(file.take(256))
-        .read_line(&mut first)
-        .is_ok_and(|_| {
-            first.trim_end() == infraternal_plugin_api::install_scope::NIXOS_MODULE_MARKER
-        })
+    [
+        "infraternal-agent.service",
+        "infraternal-agent-undo.service",
+    ]
+    .iter()
+    .all(|name| {
+        let path = units.join(name);
+        if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            return false;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            return false;
+        };
+        let mut first = String::new();
+        std::io::BufReader::new(file.take(256))
+            .read_line(&mut first)
+            .is_ok_and(|_| {
+                first.trim_end() == infraternal_plugin_api::install_scope::NIXOS_MODULE_MARKER
+            })
+    })
 }
 
 /// Why the move cannot start here, with the one next step that helps.
@@ -798,7 +813,7 @@ mod drive {
 mod tests {
     use super::{
         AfterLost, Begun, Ended, Facts, Nixos, Progress, after_lost, begun, check, finish_unknown,
-        finished, handed_over, progress, rolled_back, step_words,
+        finished, handed_over, module_units_declared, progress, rolled_back, step_words,
     };
     use crate::cli::output::Exit;
     use serde_json::json;
@@ -915,6 +930,35 @@ mod tests {
             plan.iter()
                 .any(|step| step.contains("NixOS configuration declares"))
         );
+    }
+
+    /// The module counts only when both of its units are there and marked: an agent unit
+    /// without the boot-time undo (an edited or partial module) is refused in the dry run.
+    #[test]
+    fn the_module_needs_both_marked_units() {
+        let units =
+            std::env::temp_dir().join(format!("infraternal-move-units-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&units);
+        std::fs::create_dir_all(&units).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(units.join(name), text).unwrap();
+        assert!(!module_units_declared(&units));
+        write(
+            "infraternal-agent.service",
+            "# infraternal nixos module\n[Unit]\n",
+        );
+        assert!(!module_units_declared(&units), "agent unit alone");
+        write("infraternal-agent-undo.service", "[Unit]\n");
+        assert!(!module_units_declared(&units), "unmarked undo unit");
+        write(
+            "infraternal-agent-undo.service",
+            "# infraternal nixos module\n[Unit]\n",
+        );
+        assert!(module_units_declared(&units));
+        std::fs::remove_file(units.join("infraternal-agent-undo.service")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", units.join("infraternal-agent-undo.service"))
+            .unwrap();
+        assert!(!module_units_declared(&units), "masked undo unit");
+        std::fs::remove_dir_all(&units).unwrap();
     }
 
     /// The approval receipt either carries an attempt to seal for, or the reason nothing began.
