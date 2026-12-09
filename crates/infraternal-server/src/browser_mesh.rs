@@ -409,6 +409,8 @@ async fn issue_for_node(
     let grant = serde_json::to_vec(&json!({
         "person": terminal.person,
         "session": terminal.session,
+        // An attach lease must not start a shell: the node enforces this flag.
+        "opens": terminal.opens,
         "account": terminal.account,
         "login": terminal.login,
         "browser_wg": BASE64.encode(lease.wg_public_key),

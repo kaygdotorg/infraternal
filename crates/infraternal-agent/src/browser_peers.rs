@@ -112,8 +112,11 @@ pub static DATAGRAMS: AtomicU64 = AtomicU64::new(0);
 struct OpenRequest {
     /// The signed-in person the terminal belongs to.
     person: Uuid,
-    /// The one new session this link may open and attach.
+    /// The one session this link may attach, and open first when `opens` says so.
     session: Uuid,
+    /// Whether the coordinator granted a new shell. `false` is an attach: the link reaches only
+    /// a shell that already runs here and has not ended, and never starts one.
+    opens: bool,
     /// The account the shell runs as; `None` is this node's execution account.
     #[serde(default)]
     account: Option<String>,
@@ -136,6 +139,7 @@ struct OpenRequest {
 struct Grant {
     person: Uuid,
     session: Uuid,
+    opens: bool,
     account: Option<String>,
     login: LoginGrant,
     browser_wg: [u8; 32],
@@ -227,6 +231,7 @@ impl Peers {
         let grant = Grant {
             person: request.person,
             session: request.session,
+            opens: request.opens,
             account: request.account,
             login: request.login,
             browser_wg,
@@ -716,13 +721,16 @@ impl Tunnel {
     }
 
     /// Answer one action call: only `ssh.session.open` for this host, once, with the grant's
-    /// session. The reply never says why a call was refused beyond "unavailable".
+    /// session. An open grant starts the shell; an attach grant only finds it running (as a
+    /// signed `TerminalAttach` permission does), so an attach lease can never start a shell.
+    /// The reply never says why a call was refused beyond "unavailable".
     ///
     /// # Errors
     /// When this node cannot open the granted shell (for example the account it must run as does
-    /// not exist here, and a direct open never falls back to another account), the link ends
-    /// instead of answering: the browser's connection then falls back to the server path, which
-    /// opens the shell its own way (D422). An answer would show the person a refusal instead.
+    /// not exist here, and a direct open never falls back to another account), or an attach finds
+    /// no live shell, the link ends instead of answering: the browser's connection then falls
+    /// back to the server path, which handles the shell its own way (D422). An answer would show
+    /// the person a refusal instead.
     async fn call(&mut self, action: &str, input: &[u8]) -> io::Result<(bool, Vec<u8>)> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -746,20 +754,22 @@ impl Tunnel {
         }
         if !self.opened {
             let (cols, rows) = DEFAULT_SIZE;
-            if self
-                .host
-                .terminals
-                .open_for_browser(
-                    self.grant.person,
-                    self.grant.session,
-                    self.grant.account.clone(),
-                    self.grant.login.clone(),
-                    cols,
-                    rows,
-                )
-                .await
-                .is_err()
-            {
+            let ready = if self.grant.opens {
+                self.host
+                    .terminals
+                    .open_for_browser(
+                        self.grant.person,
+                        self.grant.session,
+                        self.grant.account.clone(),
+                        self.grant.login.clone(),
+                        cols,
+                        rows,
+                    )
+                    .await
+            } else {
+                self.host.terminals.attach_for_browser(self.grant.session)
+            };
+            if ready.is_err() {
                 return Err(io::Error::other(
                     "this node cannot open the granted shell; the browser uses the server path",
                 ));
@@ -853,10 +863,13 @@ impl Tunnel {
         Ok(())
     }
 
-    /// Whether the grant's shell already runs here (a reattach on a fresh link, after a drop).
+    /// Whether the grant's shell already runs here and has not ended (a reattach on a fresh
+    /// link, after a drop).
     fn attachable(&self) -> bool {
-        let socket = crate::sessions::rendezvous(&self.host.state, self.grant.session.into_bytes());
-        socket.try_exists().unwrap_or(false)
+        self.host
+            .terminals
+            .attach_for_browser(self.grant.session)
+            .is_ok()
     }
 
     /// Send one control-stream frame to the browser.

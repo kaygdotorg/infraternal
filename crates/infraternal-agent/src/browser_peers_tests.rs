@@ -39,6 +39,8 @@ struct Browser {
     key: LocalKey,
     host: Uuid,
     pair_token: [u8; 16],
+    /// Whether the coordinator granted a new shell (`false`: attach an existing one only).
+    opens: bool,
 }
 
 impl Browser {
@@ -48,6 +50,15 @@ impl Browser {
             key: LocalKey::generate_native().unwrap(),
             host,
             pair_token: [0x5a; 16],
+            opens: true,
+        }
+    }
+
+    /// A browser whose grant only attaches the granted session and never starts it.
+    fn attaching(host: Uuid) -> Self {
+        Self {
+            opens: false,
+            ..Self::new(host)
         }
     }
 
@@ -56,6 +67,7 @@ impl Browser {
         serde_json::to_vec(&serde_json::json!({
             "person": Uuid::from_bytes([1; 16]),
             "session": Uuid::from_bytes([2; 16]),
+            "opens": self.opens,
             "account": null,
             "login": { "any_account": true },
             "browser_wg": BASE64.encode(self.key.public_key_array()),
@@ -299,10 +311,18 @@ async fn a_shell_the_node_cannot_open_ends_the_link_unanswered() {
     let host = Uuid::from_bytes([9; 16]);
     let browser = Browser::new(host);
     let (link, mut tunnel) = welcomed(&mut peers, &browser).await;
+    // The coordinator hears "link ended" (an empty datagram) and nothing that decrypts to an answer.
+    open_call_ends_link(&mut peers, &mut tunnel, link, host).await;
+    assert_eq!(peers.host.terminals.attempted_opens(), 1);
+}
+
+/// Send `ssh.session.open` for `host` on `link` and wait until the node ends the link, checking
+/// that nothing it sent decrypts to an answer.
+async fn open_call_ends_link(peers: &mut Peers, tunnel: &mut BrowserPeer, link: u32, host: Uuid) {
     let input = serde_json::to_vec(&serde_json::json!({ "host_id": host })).unwrap();
     send_frame(
-        &mut peers,
-        &mut tunnel,
+        peers,
+        tunnel,
         link,
         0,
         &Frame::Call {
@@ -311,7 +331,6 @@ async fn a_shell_the_node_cannot_open_ends_the_link_unanswered() {
             input_json: &input,
         },
     );
-    // The coordinator hears "link ended" (an empty datagram) and nothing that decrypts to an answer.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let (from, datagram) = peers.next_outbound().await.unwrap();
@@ -322,13 +341,49 @@ async fn a_shell_the_node_cannot_open_ends_the_link_unanswered() {
             for event in tunnel.receive_datagram_events(&datagram).unwrap() {
                 assert!(
                     !matches!(event, PeerEvent::Message(_)),
-                    "a refused open must not be answered"
+                    "a refused call must not be answered"
                 );
             }
         }
     })
     .await
     .expect("the node tells the coordinator the link ended");
+}
+
+/// An attach-only grant never starts a shell: with no live shell for the granted session the
+/// node refuses the open (the link ends unanswered, so the browser falls back, D422) without
+/// trying to create one. Before the fix the node opened a new shell for any lease.
+#[tokio::test]
+async fn an_attach_grant_never_starts_a_shell() {
+    let scratch = Scratch::new();
+    let mut peers = peers(&scratch);
+    let host = Uuid::from_bytes([9; 16]);
+    let browser = Browser::attaching(host);
+    let (link, mut tunnel) = welcomed(&mut peers, &browser).await;
+    open_call_ends_link(&mut peers, &mut tunnel, link, host).await;
+    assert_eq!(
+        peers.host.terminals.attempted_opens(),
+        0,
+        "an attach grant must not try to open a shell"
+    );
+}
+
+/// A grant that does not say whether it opens a shell is refused, so a coordinator that leaves
+/// the flag out can never be read as granting a new shell.
+#[test]
+fn a_grant_without_the_open_flag_is_refused() {
+    let scratch = Scratch::new();
+    let mut peers = peers(&scratch);
+    let mut grant: serde_json::Value =
+        serde_json::from_slice(&Browser::new(Uuid::from_bytes([9; 16])).grant()).unwrap();
+    grant.as_object_mut().unwrap().remove("opens");
+    assert_eq!(
+        peers
+            .open(&serde_json::to_vec(&grant).unwrap())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
 }
 
 /// A browser that pinned another key refuses the node's reply: the coordinator cannot swap

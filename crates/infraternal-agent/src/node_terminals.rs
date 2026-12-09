@@ -234,6 +234,17 @@ impl Terminals {
         .await
     }
 
+    /// Check an attach-only browser mesh grant (`crate::browser_peers`): the shell of `session`
+    /// must already run here and not have ended, as for a signed `TerminalAttach` permission.
+    /// It never starts a shell.
+    ///
+    /// # Errors
+    /// Refuses as a direct attach does.
+    #[cfg(feature = "remote")]
+    pub(crate) fn attach_for_browser(&self, session: Uuid) -> io::Result<()> {
+        self.require_live(session)
+    }
+
     /// Refuse unless the shell of `session` is running on this host and has not ended.
     fn require_live(&self, session: Uuid) -> io::Result<()> {
         let socket = sessions::rendezvous(&self.state, session.into_bytes());
