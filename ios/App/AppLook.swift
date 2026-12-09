@@ -216,6 +216,16 @@ extension View {
 
     /// Gives a list row the web's default card material and separator colour.
     func appRow() -> some View { modifier(AppRow()) }
+
+    /// The room around a terminal's text, from the web's phone terminal (apps/tracer/shell.css):
+    /// 16 pt at the sides (`--sh-inset`), 8 pt at the foot, and the web's 12 pt content gap at
+    /// the top, where the native navigation bar stands in for the web's 32 pt clearance of
+    /// Safari's own edge. The padding sits inside the safe area, so in landscape the text
+    /// also clears the notch and the home indicator; the page colour behind it still fills
+    /// the screen.
+    func terminalInsets() -> some View {
+        padding(EdgeInsets(top: 12, leading: 16, bottom: 8, trailing: 16))
+    }
 }
 
 /// The web's default card material behind one list row.

@@ -15,7 +15,12 @@ import SwiftUI
 struct TerminalSampleRoot: View {
     @Environment(\.colorScheme) private var colorScheme
 
-    var body: some View { TerminalSample().appLook(for: colorScheme) }
+    /// Inside a navigation stack with a title, as the Console's terminal is, so the top
+    /// inset is checked under a real navigation bar.
+    var body: some View {
+        NavigationStack { TerminalSample().canvasTitle("Terminal sample") }
+            .appLook(for: colorScheme)
+    }
 }
 
 /// The sample terminal, full screen, in the launch theme's colours.
@@ -33,6 +38,7 @@ struct TerminalSample: View {
             view.colours = TerminalColours(ink: AppLook.inkColour(theme.fg), page: AppLook.inkColour(theme.bg),
                                            ansi: (theme.ansi + theme.bright).map(AppLook.inkColour))
         }
+        .terminalInsets()
         .background(Color(web: theme.bg))
         .accessibilityLabel("Terminal sample")
     }

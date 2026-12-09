@@ -228,6 +228,7 @@ struct PhoneTerminal: View {
             view.colours = TerminalColours(ink: AppLook.inkColour(theme.fg), page: AppLook.inkColour(theme.bg),
                                            ansi: (theme.ansi + theme.bright).map(AppLook.inkColour))
         }
+            .terminalInsets()
             .accessibilityLabel("Terminal")
             .background(Color(web: theme.bg))
             .safeAreaInset(edge: .top, spacing: 0) {
