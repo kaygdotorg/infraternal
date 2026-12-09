@@ -184,35 +184,99 @@ pub struct ServeIdentity {
     pub roots: Vec<String>,
 }
 
-/// The serve source set once by the server; read by its own node's worker.
+/// The serve source and the signal that it was set, kept together so the server node's worker
+/// can never miss the moment the source appears (see [`ServeCell::follow`]).
+///
+/// A server whose CA is bootstrapped on its first run sets the source after its own node's
+/// worker started; the worker waits on the signal to pick the source up instead of missing the
+/// relay until a restart.
 #[cfg(feature = "server")]
-static SERVE_SOURCE: std::sync::OnceLock<ServeSource> = std::sync::OnceLock::new();
+pub(crate) struct ServeCell {
+    /// The source, set once.
+    source: std::sync::OnceLock<ServeSource>,
+    /// Flips to `true` right after `source` is set.
+    set: tokio::sync::watch::Sender<bool>,
+}
 
-/// Flips to `true` when [`set_serve_source`] runs. A server whose CA is bootstrapped on its
-/// first run sets the source after its own node's worker started; the worker waits on this
-/// to pick the source up instead of missing the relay until a restart.
+/// What the server node's worker watches for its relay role: the source's rotation changes
+/// once the source exists, or until then a receiver that wakes when it is set.
 #[cfg(feature = "server")]
-static SERVE_SOURCE_SET: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
-    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+pub(crate) struct Following {
+    /// The source's rotation changes, when the source exists.
+    pub updates: Option<tokio::sync::watch::Receiver<u64>>,
+    /// Wakes once when the source is set, while `updates` is `None`.
+    pub set: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+#[cfg(feature = "server")]
+impl ServeCell {
+    /// An empty cell.
+    fn new() -> Self {
+        Self {
+            source: std::sync::OnceLock::new(),
+            set: tokio::sync::watch::Sender::new(false),
+        }
+    }
+
+    /// Set the source; later calls are ignored.
+    fn set(&self, source: ServeSource) {
+        if self.source.set(source).is_ok() {
+            self.set.send_replace(true);
+        }
+    }
+
+    /// The source, if it was set.
+    fn get(&self) -> Option<&ServeSource> {
+        self.source.get()
+    }
+
+    /// Start following the source.
+    ///
+    /// Subscribing marks the signal's current value seen, so the worker subscribes *before* it
+    /// reads the source: a source set in between is then either read now or reported by the
+    /// receiver. Reading first would lose it, and with it every later rotation.
+    pub(crate) fn follow(&self) -> Following {
+        self.follow_with(|| {})
+    }
+
+    /// [`Self::follow`] with `between` run after subscribing and before reading, so a test can
+    /// set the source at the one moment that matters.
+    fn follow_with(&self, between: impl FnOnce()) -> Following {
+        let set = self.set.subscribe();
+        between();
+        match self.get() {
+            Some(source) => Following {
+                updates: Some(source.changes.clone()),
+                set: None,
+            },
+            None => Following {
+                updates: None,
+                set: Some(set),
+            },
+        }
+    }
+}
+
+/// The server's one serve source; read by its own node's worker.
+#[cfg(feature = "server")]
+static SERVE: std::sync::LazyLock<ServeCell> = std::sync::LazyLock::new(ServeCell::new);
 
 /// Tell the coordinator how its own node runs the relay role. Without it no node relays.
 #[cfg(feature = "server")]
 pub fn set_serve_source(source: ServeSource) {
-    if SERVE_SOURCE.set(source).is_ok() {
-        SERVE_SOURCE_SET.send_replace(true);
-    }
+    SERVE.set(source);
 }
 
-/// Wakes once the serve source exists; see [`SERVE_SOURCE_SET`].
+/// Start following the serve source from the server node's worker; see [`ServeCell::follow`].
 #[cfg(feature = "server")]
-pub(crate) fn serve_source_set() -> tokio::sync::watch::Receiver<bool> {
-    SERVE_SOURCE_SET.subscribe()
+pub(crate) fn follow_serve_source() -> Following {
+    SERVE.follow()
 }
 
 /// The source set by [`set_serve_source`], if any.
 #[cfg(feature = "server")]
 pub(crate) fn serve_source() -> Option<&'static ServeSource> {
-    SERVE_SOURCE.get()
+    SERVE.get()
 }
 
 /// Send `channel`'s node the list it should have now, if it differs from what it has.
@@ -760,6 +824,59 @@ mod push_tests {
         assert_eq!(sent[0]["relays"][0]["websocket"], true);
         assert!(sent[1]["relays"][0].get("websocket").is_none());
         assert_eq!(sent[1]["relays"][0]["port"], 443);
+    }
+
+    /// A serve source with no leaf yet, for the cell tests.
+    #[cfg(feature = "server")]
+    fn bare_source() -> (tokio::sync::watch::Sender<u64>, ServeSource) {
+        let (changes, receiver) = tokio::sync::watch::channel(0);
+        let source = ServeSource {
+            websocket: false,
+            identity: Arc::new(|| None),
+            changes: receiver,
+            port: 443,
+        };
+        (changes, source)
+    }
+
+    /// A source set between the worker's subscribe and read is still seen: the worker either
+    /// holds the source or is woken for it (the lost wakeup the review found on #580).
+    #[cfg(feature = "server")]
+    #[test]
+    fn a_source_set_while_the_worker_starts_is_never_missed() {
+        let cell = ServeCell::new();
+        let (changes, source) = bare_source();
+        let following = cell.follow_with(|| cell.set(source));
+        let woken = following
+            .set
+            .as_ref()
+            .is_some_and(|set| set.has_changed().unwrap_or(false));
+        assert!(
+            following.updates.is_some() || woken,
+            "the worker neither has the source nor will be woken for it"
+        );
+        // And the rotations that follow reach it.
+        let mut updates = following
+            .updates
+            .unwrap_or_else(|| cell.get().unwrap().changes.clone());
+        changes.send_replace(1);
+        assert!(updates.has_changed().unwrap());
+        assert_eq!(*updates.borrow_and_update(), 1);
+    }
+
+    /// A worker that starts before the source exists is woken when it is set.
+    #[cfg(feature = "server")]
+    #[test]
+    fn a_worker_started_before_the_source_is_woken_when_it_is_set() {
+        let cell = ServeCell::new();
+        let following = cell.follow();
+        assert!(following.updates.is_none());
+        let set = following.set.unwrap();
+        assert!(!set.has_changed().unwrap());
+        let (_changes, source) = bare_source();
+        cell.set(source);
+        assert!(set.has_changed().unwrap());
+        assert!(cell.get().is_some());
     }
 
     /// The server keeps newest revocations while trimming the oldest to fit an 8 KiB action.
