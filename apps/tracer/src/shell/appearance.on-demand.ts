@@ -51,21 +51,29 @@ export function mountShellAppearance(stage: HTMLElement): () => void {
   const fontStyles = ROLES.flatMap(({ property }) => property ? [[property, rootStyle.getPropertyValue(property)] as const] : []);
   const store = themeStore();
   const look = lookBridge();
-  /** Repairs the selected accent over the shell's plain surface. Its glass surfaces use the theme solver. */
+  /** Takes the person's accent off the root: every surface draws the theme's accent again. */
+  const clearAccent = (): void => {
+    document.documentElement.removeAttribute("data-accent-user");
+    for (const name of ["--accent-user", "--accent-user-soft", "--accent-user-fg"]) rootStyle.removeProperty(name);
+  };
+  /**
+   * Puts the person's accent everywhere the accent is drawn (owner, 2026-12-08: "make sure accent colour is the same throughout!").
+   * It is repaired to 4.5:1 over the theme's page colour and written once, on the root, as `--accent-user` (and its soft fill and text
+   * colour) with `data-accent-user`. The style sheet (styles.css, "The person's accent") then makes every element's `--accent` that
+   * colour, so a window, a floating card or a popover that sets its own `--accent` from the theme (the glass and gradient answers)
+   * cannot bring the theme's accent back. Without a choice of their own, nothing is written and each surface keeps the theme's.
+   */
   const applyAccent = (): void => {
     const accent = look?.shellAppearance().accent ?? DEFAULT_SHELL_APPEARANCE.accent;
     const theme = THEMES[store?.selected().colors ?? "ink"] ?? THEMES.ink!;
     if (isAccent(accent)) {
       const colour = glassColours.repair(accent, theme.bg, 4.5);
       const text = glassColours.contrast(colour, "#000000") >= 4.5 ? "#000000" : "#ffffff";
-      stage.style.setProperty("--accent", colour);
-      stage.style.setProperty("--accent-soft", `color-mix(in oklab, ${colour} 16%, transparent)`);
-      stage.style.setProperty("--accent-fg", text);
-    } else {
-      stage.style.removeProperty("--accent");
-      stage.style.removeProperty("--accent-soft");
-      stage.style.removeProperty("--accent-fg");
-    }
+      rootStyle.setProperty("--accent-user", colour);
+      rootStyle.setProperty("--accent-user-soft", `color-mix(in oklab, ${colour} 16%, transparent)`);
+      rootStyle.setProperty("--accent-user-fg", text);
+      document.documentElement.setAttribute("data-accent-user", "");
+    } else clearAccent();
   };
   /** Applies a saved font using the same stack and font loader as the product. */
   const apply = (): void => {
@@ -89,8 +97,6 @@ export function mountShellAppearance(stage: HTMLElement): () => void {
       if (value) rootStyle.setProperty(property, value);
       else rootStyle.removeProperty(property);
     }
-    stage.style.removeProperty("--accent");
-    stage.style.removeProperty("--accent-soft");
-    stage.style.removeProperty("--accent-fg");
+    clearAccent();
   };
 }
