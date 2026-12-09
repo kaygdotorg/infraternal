@@ -28,7 +28,16 @@ struct InfraternalApp: App {
     /// Opens the app's one tab bar: Console, Mesh and Settings (D487).
     var body: some Scene {
         WindowGroup {
+            #if DEBUG
+            // Debug builds can open the renderer's colour sample instead (TerminalSample.swift).
+            if TerminalSample.requested {
+                TerminalSampleRoot()
+            } else {
+                ContentView(model: model)
+            }
+            #else
             ContentView(model: model)
+            #endif
         }
     }
 }
