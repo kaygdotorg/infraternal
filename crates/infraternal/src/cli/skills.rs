@@ -211,6 +211,10 @@ fn schema_type(schema: &JsonSchema) -> String {
 /// This used to be the action's raw definition as JSON, with Rust names such as
 /// `{"One": "mesh.node"}`, `"target": "Node"` and schema type names an AI tool cannot use.
 /// The API's own steps are kept at the end, because they differ from the terminal steps.
+///
+/// The input and output schema names stay in the list: they are the contract type names the
+/// API publishes, so an AI tool that calls the action over the API knows which request body to
+/// build and which response to expect. They were part of the raw JSON this list replaced.
 fn server_action(output: &mut String, hosted: &infraternal_plugin_api::ActionDef) {
     use infraternal_plugin_api::{DryRun, Effect, Permission, Target};
 
@@ -249,8 +253,8 @@ fn server_action(output: &mut String, hosted: &infraternal_plugin_api::ActionDef
     };
     let _ = write!(
         output,
-        "\n## Server action\n\n- Action: `{}`\n- Permission: {permission}\n- Effect: {effect}, on {target}\n- API key scope: {scope}\n- Passkey: {passkey}\n- Dry run: {dry_run}\n",
-        hosted.id
+        "\n## Server action\n\n- Action: `{}`\n- Input schema: `{}`\n- Output schema: `{}`\n- Permission: {permission}\n- Effect: {effect}, on {target}\n- API key scope: {scope}\n- Passkey: {passkey}\n- Dry run: {dry_run}\n",
+        hosted.id, hosted.input.0, hosted.output.0
     );
     if !hosted.instructions.is_empty() {
         output.push_str("\nSteps for API callers:\n");
@@ -333,6 +337,15 @@ mod tests {
         assert!(skill.contains("## Server action"), "{skill}");
         assert!(skill.contains("- Action: `remote.host.list`"), "{skill}");
         assert!(skill.contains("- API key scope: `hosts:read`"), "{skill}");
+        let hosted = hosts.hosted.expect("hosts list is a server action");
+        assert!(
+            skill.contains(&format!("- Input schema: `{}`", hosted.input.0)),
+            "{skill}"
+        );
+        assert!(
+            skill.contains(&format!("- Output schema: `{}`", hosted.output.0)),
+            "{skill}"
+        );
         assert!(
             skill.contains("- Effect: reads only, on the server"),
             "{skill}"
