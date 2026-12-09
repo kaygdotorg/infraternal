@@ -19,6 +19,19 @@ import { fromBase64, rosterRefusal, RosterRefusedError, sameRoster } from "./anc
 /** Changes per server page (`ROSTER_PAGE` in crates/infraternal-server/src/auth/roster.rs). */
 export const ROSTER_PAGE_CHANGES = 256;
 
+/**
+ * Most changes one verification reads from the server before giving up (256 pages).
+ *
+ * The server is untrusted: without a cap, a server that answered every page in full forever would
+ * grow this tab's memory until it died. A real roster changes once per host join or removal, so a
+ * deployment needs years to reach this; one that does must be re-anchored (a new pin code), which
+ * also bounds the work a fresh browser does.
+ */
+export const ROSTER_MAX_CHANGES = ROSTER_PAGE_CHANGES * 256;
+
+/** Most decoded roster bytes (genesis and changes) one verification holds, for the same reason. */
+export const ROSTER_MAX_BYTES = 16 * 1024 * 1024;
+
 export {
   ANCHOR_BYTES,
   ANCHOR_CODE_PREFIX,
@@ -99,7 +112,10 @@ export interface VerifyRosterOptions {
  *
  * @throws {@link RosterRefusedError} when nothing can be verified (`missing`), when the server's
  * bytes fail a check (`tampered`), or when the result is older than the anchor or the saved copy
- * (`rollback`). A saved copy of another roster is `tampered`: the browser trusted it first.
+ * (`rollback`). A saved copy of another roster is `tampered`: the browser trusted it first. Bytes
+ * that are not base64, a page longer than {@link ROSTER_PAGE_CHANGES}, and a roster past
+ * {@link ROSTER_MAX_CHANGES} changes or {@link ROSTER_MAX_BYTES} bytes are `malformed`; the caps
+ * keep a hostile server from exhausting the tab's memory.
  */
 export async function verifyRoster(options: VerifyRosterOptions): Promise<VerifiedRoster> {
   const { anchor, saved } = options;
@@ -109,14 +125,30 @@ export async function verifyRoster(options: VerifyRosterOptions): Promise<Verifi
   let after = saved?.generation;
   let genesis: Uint8Array | undefined;
   const changes: Uint8Array[] = [];
+  let bytes = 0;
   for (;;) {
     const page = await options.fetchPage(after);
     if (!page.available) break;
-    if (after === undefined && page.genesis) genesis = fromBase64(page.genesis);
-    const batch = (page.changes ?? []).map(fromBase64);
-    changes.push(...batch);
-    after = (after ?? 0) + batch.length;
-    if (batch.length < ROSTER_PAGE_CHANGES) break;
+    if (after === undefined && page.genesis) {
+      genesis = fromBase64(page.genesis);
+      bytes += genesis.length;
+      if (bytes > ROSTER_MAX_BYTES) throw new RosterRefusedError("malformed", "the server's roster is larger than this browser verifies");
+    }
+    const listed = page.changes ?? [];
+    if (!Array.isArray(listed) || listed.length > ROSTER_PAGE_CHANGES) {
+      throw new RosterRefusedError("malformed", "the server's roster page is not a list of at most one page of changes");
+    }
+    if (changes.length + listed.length > ROSTER_MAX_CHANGES) {
+      throw new RosterRefusedError("malformed", "the server's roster is longer than this browser verifies");
+    }
+    for (const text of listed) {
+      const change = fromBase64(text);
+      bytes += change.length;
+      if (bytes > ROSTER_MAX_BYTES) throw new RosterRefusedError("malformed", "the server's roster is larger than this browser verifies");
+      changes.push(change);
+    }
+    after = (after ?? 0) + listed.length;
+    if (listed.length < ROSTER_PAGE_CHANGES) break;
   }
   const Impl = options.RosterPinImpl ?? RosterPin;
   let roster: RosterPin;

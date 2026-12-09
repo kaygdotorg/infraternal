@@ -11,6 +11,8 @@ import {
   decodeAnchorCode,
   encodeAnchorCode,
   higherAnchor,
+  ROSTER_MAX_CHANGES,
+  ROSTER_PAGE_CHANGES,
   RosterRefusedError,
   type RosterPage,
   verifyRoster,
@@ -115,5 +117,66 @@ describe("tab roster pin (#580 JPIN)", () => {
     const other = anchor.slice();
     other[10] ^= 1;
     expect(higherAnchor(anchor, other)).toBeUndefined();
+  });
+
+  test("a server that pages forever is refused at the change cap without reading more", async () => {
+    let pages = 0;
+    const endless = async (): Promise<RosterPage> => {
+      pages += 1;
+      return { available: true, genesis: vector.genesis, changes: Array(ROSTER_PAGE_CHANGES).fill("AA") };
+    };
+    const error = await verifyRoster({ anchor: bytes(vector.anchor), fetchPage: endless }).catch((e) => e);
+    expect((error as RosterRefusedError).kind).toBe("malformed");
+    expect(pages).toBe(ROSTER_MAX_CHANGES / ROSTER_PAGE_CHANGES + 1);
+  });
+
+  test("a page longer than one server page is refused", async () => {
+    const long = Array(ROSTER_PAGE_CHANGES + 1).fill(vector.changes[0]);
+    const error = await verifyRoster({ anchor: bytes(vector.anchor), fetchPage: async () => ({ available: true, genesis: vector.genesis, changes: long }) })
+      .catch((e) => e);
+    expect((error as RosterRefusedError).kind).toBe("malformed");
+  });
+
+  test("a roster past the byte cap is refused", async () => {
+    const huge = btoa("x".repeat(3 * 1024 * 1024));
+    const error = await verifyRoster({
+      anchor: bytes(vector.anchor),
+      fetchPage: async () => ({ available: true, genesis: vector.genesis, changes: Array(ROSTER_PAGE_CHANGES).fill(huge) }),
+    }).catch((e) => e);
+    expect((error as RosterRefusedError).kind).toBe("malformed");
+  });
+
+  test("bytes that are not base64 are a malformed refusal, not a stray exception", async () => {
+    const error = await verifyRoster({ anchor: bytes(vector.anchor), fetchPage: async () => ({ available: true, genesis: "!!not base64!!", changes: [] }) })
+      .catch((e) => e);
+    expect(error).toBeInstanceOf(RosterRefusedError);
+    expect((error as RosterRefusedError).kind).toBe("malformed");
+  });
+
+  test("pin codes are strict: one anchor has exactly one code", () => {
+    const anchor = withFloor(bytes(vector.anchor), 7);
+    const code = encodeAnchorCode(anchor);
+    expect(code.length).toBe(149);
+    const body = code.slice(ANCHOR_CODE_PREFIX.length);
+    expect(() => decodeAnchorCode(`${code}=`)).toThrow(RosterRefusedError);
+    expect(() => decodeAnchorCode(`${ANCHOR_CODE_PREFIX}+${body.slice(1)}`)).toThrow(RosterRefusedError);
+    expect(() => decodeAnchorCode(`${code}A`)).toThrow(RosterRefusedError);
+    const wrongMarker = anchor.slice();
+    wrongMarker[0] = 0x58;
+    expect(() => encodeAnchorCode(wrongMarker)).toThrow(RosterRefusedError);
+    expect(() => anchorFloor(wrongMarker)).toThrow(RosterRefusedError);
+    expect(higherAnchor(wrongMarker, wrongMarker)).toBeUndefined();
+  });
+
+  test("floors compare as exact 64-bit values, and an unsafe floor is malformed", () => {
+    const anchor = bytes(vector.anchor);
+    const low = anchor.slice();
+    const high = anchor.slice();
+    // 2^53 and 2^53 + 1 round to the same number; the exact comparison must still pick the higher.
+    new DataView(low.buffer).setBigUint64(100, 2n ** 53n);
+    new DataView(high.buffer).setBigUint64(100, 2n ** 53n + 1n);
+    expect(higherAnchor(low, high)).toBe(high);
+    expect(higherAnchor(high, low)).toBe(high);
+    expect(() => anchorFloor(high)).toThrow(RosterRefusedError);
   });
 });
