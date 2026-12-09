@@ -1,8 +1,8 @@
 //! Words every part of the product uses for an install's scope: a user service or the system service (#795).
 //!
-//! A Linux machine runs the infraternal agent either as a user service (the account's own systemd manager,
+//! A Linux host runs the infraternal agent either as a user service (the account's own systemd manager,
 //! `~/.local/share/infraternal`) or as the system service (root, `/var/lib/infraternal`). Some features need
-//! root, so a user service reports them as limited and names the one command that moves this machine to the
+//! root, so a user service reports them as limited and names the one command that moves this host to the
 //! system service. That command's words live here, once: the CLI registers it under these words and every
 //! hint prints them, so renaming it is a change to [`MOVE_TO_SYSTEM`] alone.
 
@@ -21,7 +21,7 @@ pub fn move_to_system_word() -> &'static str {
 #[must_use]
 pub fn needs_system_service(what: &str) -> String {
     format!(
-        "{what} needs the system service. This machine runs infraternal as a user service, which cannot change the network. Run {MOVE_TO_SYSTEM} to move it."
+        "{what} needs the system service. This host runs infraternal as a user service, which cannot change the network. Run {MOVE_TO_SYSTEM} to move it."
     )
 }
 

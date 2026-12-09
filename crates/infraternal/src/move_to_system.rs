@@ -97,7 +97,7 @@ pub(crate) fn check(facts: &Facts) -> Result<Vec<String>, Refusal> {
     };
     if facts.system_unit {
         return Err(Refusal {
-            message: "This machine already has the infraternal agent system service.",
+            message: "This host already has the infraternal agent system service.",
             next: "Remove one of the two installs: infraternal uninstall, or infraternal uninstall --system.",
         });
     }
@@ -278,7 +278,7 @@ pub(crate) fn finished(value: &serde_json::Value) -> Option<Ended> {
         ),
         Some("denied") => (
             "This account may not become root this way.",
-            "Ask for sudo, doas or the root password on this machine, then run this command again.",
+            "Ask for sudo, doas or the root password on this host, then run this command again.",
             Exit::NotAllowed,
         ),
         Some("offline") => (
@@ -384,7 +384,7 @@ pub(crate) fn step_words(step: &str) -> &'static str {
         "installing" => "Installing the system service.",
         "starting" => "Starting the system service.",
         "handover" => "Handing the host over to the system service.",
-        _ => "Checking this machine.",
+        _ => "Checking this host.",
     }
 }
 
@@ -634,8 +634,8 @@ mod drive {
             .ok_or_else(invalid)?;
         let prompt = match method {
             privilege_seal::Method::Su => "Root password: ",
-            privilege_seal::Method::Doas => "Your password for doas on this machine: ",
-            privilege_seal::Method::Sudo => "Your password for sudo on this machine: ",
+            privilege_seal::Method::Doas => "Your password for doas on this host: ",
+            privilege_seal::Method::Sudo => "Your password for sudo on this host: ",
         };
         let Some(password) = prompt_tty(prompt, true, json_output).await else {
             return Err(Ended::plain(
