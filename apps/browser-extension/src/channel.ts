@@ -44,7 +44,7 @@ export type Request =
   | { type: "signed-out"; ids: readonly string[]; id?: never }
   | { type: "resume"; id: string }
   /** Disconnect this browser: forget the link key and give back the server's host access (#784). */
-  | { type: "disconnect"; id: string }
+  | { type: "disconnect"; id: string; ids?: never }
   | { type: "redeem"; ticket: string }
   | { type: "open"; id: string; ticket: string };
 
