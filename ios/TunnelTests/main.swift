@@ -1705,7 +1705,72 @@ func terminalColoursResolveTheEnginesCodes() async {
     report.expect(TerminalColours.fallback.palette.count == 256, "the fallback has a full palette")
 }
 
+/// Diagnostics never carry a key, token, invitation or certificate, and keep the facts
+/// that explain a stall: step names, times, addresses, host ids and relay names (#726).
+func diagnosticsRedactSecrets() async {
+    let wireGuardKey = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk="
+    let token = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlLWJ5dGVz"
+    let pem = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUX1\n-----END CERTIFICATE-----"
+    let secrets = [
+        "peer key \(wireGuardKey) installed",
+        "Authorization: Bearer \(token)",
+        "{\"invitation\":\"{\\\"code\\\":\\\"hunter2\\\"}\",\"status\":\"ok\"}",
+        "open https://test.ssh.kayg.org/remote/approve?request=Zm9vYmFy&match=apple#later",
+        "saved keyHandle=AQIDBAUGBwgJ",
+        "server sent \(pem) then closed",
+        "session_token: abc123 next",
+        "fingerprint 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    ]
+    let leaked = ["hunter2", "Zm9vYmFy", "AQIDBAUGBwgJ", "MIIBszCCAVmgAwIBAgIUX1", "abc123", "9f86d081", "apple", "later",
+                  String(wireGuardKey.prefix(12)), String(token.prefix(12))]
+    for line in secrets {
+        let clean = Redaction.scrub(line)
+        for secret in leaked where clean.contains(secret) {
+            report.expect(false, "a secret survived: \(clean)")
+        }
+        report.expect(clean.contains(Redaction.mark), "a secret is marked as removed: \(clean)")
+    }
+    let kept = [
+        "end join.server 812 ms ok",
+        "peer 7f1c2a9e-4b3d-4c2a-9d1e-0a1b2c3d4e5f endpoint 203.0.113.7:443 handshake 12 s",
+        "relay chosen relay-ssh-kayg-org over infraternal-device-relay",
+        "control open failed after 30012 ms: Network",
+        "https://test.ssh.kayg.org/remote/device",
+    ]
+    for line in kept {
+        report.expect(Redaction.scrub(line) == line, "a plain fact is kept whole: \(Redaction.scrub(line))")
+    }
+}
+
+/// The journal stores redacted, timestamped lines, times each step once and keeps its
+/// newest half when it grows past its limit (#726).
+func diagnosticJournalKeepsTimedRedactedLines() async {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "journal-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    var echoed: [String] = []
+    let journal = DiagnosticJournal(file: directory.appending(path: "tunnel.log"), limit: 4096) { echoed.append($0) }
+    let phase = journal.begin("join.server", "attempt 1")
+    phase.end("refused 403")
+    phase.end("again")
+    journal.note("token=s3cr3t-value")
+    let text = journal.contents()
+    report.expect(text.contains("begin join.server attempt 1"), "a step's start is logged")
+    report.expect(text.contains("end join.server ") && text.contains(" ms refused 403"), "a step's end has its time and outcome")
+    report.expect(!text.contains("again"), "a step ends once")
+    report.expect(!text.contains("s3cr3t") && !echoed.joined().contains("s3cr3t"), "a secret never reaches the file or the system log")
+    report.expect(text.split(separator: "\n").allSatisfy { $0.first?.isNumber == true }, "every line starts with its time")
+    for index in 0..<200 { journal.note("line \(index) of filler to pass the limit") }
+    let size = (try? FileManager.default.attributesOfItem(atPath: journal.file.path)[.size] as? Int) ?? 0
+    report.expect(size <= 4096, "the journal stays under its limit, at \(size) bytes")
+    let after = journal.contents()
+    report.expect(after.contains("line 199 "), "the newest lines are kept")
+    report.expect(!after.contains("begin join.server"), "the oldest lines are dropped")
+    report.expect(after.first?.isNumber == true, "the cut falls on a line boundary")
+}
+
 let tests: [(String, () async -> Void)] = [
+    ("diagnostics redact secrets", diagnosticsRedactSecrets),
+    ("the diagnostic journal keeps timed, redacted lines", diagnosticJournalKeepsTimedRedactedLines),
     ("terminal keys send shell bytes", terminalKeysSendShellBytes),
     ("terminal colours resolve the engine's codes", terminalColoursResolveTheEnginesCodes),
     ("terminal modifiers arm, lock and release", terminalModifiersArmLockAndRelease),
