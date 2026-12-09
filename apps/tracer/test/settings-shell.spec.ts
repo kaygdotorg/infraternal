@@ -9,7 +9,7 @@
  *   above its list.
  * - Every row of every page shares two edges: the card spans the content edges, and a row's first and last marks sit on the
  *   card's inner edges. No page scrolls sideways at a phone's width.
- * - Setting rows in a grouped card (Admin Window, Apps, Window edges): inline, one-line names, one centre line for the control
+ * - Setting rows in a grouped card (Admin Window, Apps): inline, one-line names, one centre line for the control
  *   and its Reset, help and range as one footer below the card, a typed value refused inline and put back by Escape, a changed
  *   value reset to its default.
  * - A short fact stays together in the shared list, and stacks under its key when its row is narrow.
@@ -179,7 +179,6 @@ test("every section heading style the pages use has the shell's one heading padd
 /** The pages the shell shows with the rows each must have, so a page that renders nothing cannot pass. */
 const EDGE_PAGES = [
   { path: "themes", types: ["slider"] },
-  { path: "layout", types: [] },
   { path: "terminal/hosts", types: ["switch"] },
   { path: "shortcuts", types: ["shortcut"] },
   { path: "you/profile", types: [] },
@@ -308,7 +307,7 @@ for (const theme of ["ink", "paper"]) for (const { w, h, touch, dpr } of [SIZES[
 });
 
 /** Every page keeps its own width at phone sizes, including Version with a full build hash. */
-const ALL_PAGES = ["themes", "layout", "shortcuts", "terminal/hosts", "you/profile", "you/passkeys", "you/admin-window", "you/recovery", "you/apps", "machines/app-windows", "developer", "connection", "about", "about/licences"] as const;
+const ALL_PAGES = ["themes", "shortcuts", "terminal/hosts", "you/profile", "you/passkeys", "you/admin-window", "you/recovery", "you/apps", "machines/app-windows", "developer", "connection", "about", "about/licences"] as const;
 for (const viewport of PHONE_SIZES) {
   test(`no Settings page scrolls sideways at ${viewport.w}px`, async ({ browser }) => {
     test.setTimeout(240_000);
@@ -403,11 +402,11 @@ for (const theme of ["ink", "paper"]) for (const size of [SIZES[2], SIZES[1]]) {
     const page = await context.newPage();
     try {
       await openPage(page, "you/admin-window", theme);
-      for (const path of ["you/admin-window", "you/apps", "layout"]) {
+      for (const path of ["you/admin-window", "you/apps"]) {
         await goTo(page, path);
         const card = current(page).locator(".ui-row-card:has(> .ui-setting)").first();
         await expect(card, `${path}: the setting rows sit in one grouped card`).toBeVisible({ timeout: 15_000 });
-        await expectInlineSettingCard(card, { note: path !== "layout" });
+        await expectInlineSettingCard(card, { note: true });
         const metrics = await card.evaluate((element) => {
           const cardBounds = element.getBoundingClientRect(), cardStyle = getComputedStyle(element);
           return {
@@ -455,17 +454,16 @@ test("a typed setting refuses a value out of range inline and takes another unit
   expect(await checkRows(page)).toBeGreaterThan(0);
 });
 
-test("a choice row is picked and saved at once", async ({ page }) => {
+// Windows always use the Lines edges, so Settings offers no Layout page (owner, 2026-12-08, #803).
+test("Settings has no Layout page", async ({ page }) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1440, height: 900 });
-  await openPage(page, "layout");
-  const edges = current(page).locator('.ui-setting[data-setting="window-edges"]');
-  await expect(edges).toBeVisible({ timeout: 15_000 });
-  await edges.locator(".ui-tab", { hasText: "Cards" }).click();
-  await expect(edges.locator(".ui-tab[aria-selected='true']")).toHaveText("Cards");
-  expect(await checkRows(page)).toBeGreaterThan(0);
-  await edges.locator(".ui-tab", { hasText: "Lines" }).click();
-  await expect(edges.locator(".ui-tab[aria-selected='true']")).toHaveText("Lines");
+  await openPage(page, "themes");
+  await page.evaluate(() => { location.hash = "#/settings"; });
+  const index = current(page);
+  // The index lists Presets, so an index that drew nothing cannot pass.
+  await expect(index.getByText("Presets", { exact: true }).first()).toBeVisible({ timeout: 15_000 });
+  await expect(index.getByText("Layout", { exact: true })).toHaveCount(0);
 });
 
 // The opt-in browser mesh peer switch (D163, #580) lives on the Developer page: off by default, and stored per browser

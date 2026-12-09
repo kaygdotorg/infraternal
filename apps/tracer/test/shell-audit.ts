@@ -88,13 +88,15 @@ const NO_SECTION = "D418: Console ships first; the product has no such section o
 const NO_WORKSPACES = "D418: saved workspaces are a later slice";
 /** Reports a preview state absent from the test server. */
 const NO_SERVER = "#686: the server reports no such state";
+/** The owner removed the Layout page and the Cards edges (2026-12-08): windows always use the Lines edges. */
+const LINES_ONLY = "#803: no Layout page; windows always use the Lines edges";
 
 /** Every state of the mockup's list, in its order. */
 const ROWS: Row[] = [
   { name: "console", query: "state=console", hash: "#/console", port: terminals },
   { name: "console-end", query: "state=console&at=console/terminal:studio-mac/release", hash: "#/console", port: terminals },
   { name: "console-110", query: "state=console&size=110", hash: "#/console", port: terminals, size: 110 },
-  { name: "console-cards", query: "state=console&flat=cards", hash: "#/console", async port(page) { await cards(page); await terminals(page); } },
+  { name: "console-cards", query: "state=console&flat=cards", missing: LINES_ONLY },
   { name: "console-preview", query: "state=console-preview", missing: "D427: a keyboard preview of a moment; held by the layout unit tests" },
   { name: "console-maximised", query: "state=maximised", hash: "#/console", async port(page) { await terminal(page); await page.locator(".ui-window:visible [data-action='maximise']").last().click(); } },
   { name: "console-all-keys", query: "state=all-keys", hash: "#/console", async port(page) { await terminal(page); await page.locator(".ui-window:visible [data-action='all-keys']").last().click(); } },
@@ -119,7 +121,7 @@ const ROWS: Row[] = [
   { name: "palette-long", query: "state=mesh&palette=1", hash: "#/mesh", port: search },
   { name: "follow-dock-drag", query: "state=console&follow=1", missing: "D428: a drag in progress; measured by the drag-swap and drag-column rows" },
   { name: "themes-110", query: "state=themes&size=110", hash: "#/settings/themes", size: 110 },
-  { name: "layout", query: "state=layout", hash: "#/settings/layout" },
+  { name: "layout", query: "state=layout", missing: LINES_ONLY },
   { name: "secrets", query: "state=secrets", missing: NO_SECTION },
   { name: "secrets-110", query: "state=secrets&size=110", missing: NO_SECTION },
   { name: "mesh", query: "state=mesh", hash: "#/mesh", port: node },
@@ -193,13 +195,6 @@ const ROWS: Row[] = [
   ...["phone-transfer-choose", "phone-transfer-recipient"].map((name): Row => ({ name, query: `state=${name.slice(6)}`, missing: "no Owner transfer in the product yet (#740)", phone: true })),
 ];
 
-/** Puts the product's windows in flat cards. */
-async function cards(page: Page): Promise<void> {
-  const back = new URL(page.url()).hash;
-  await go(page, "#/settings/layout");
-  await page.getByRole("tab", { name: "Cards" }).click();
-  await go(page, back);
-}
 /** Drags the sidebar's edge as far as it goes one way. */
 async function sidebar(page: Page, way: -1 | 1): Promise<void> {
   const edge = (await page.locator(".sh-sidebar-edge").boundingBox())!;
