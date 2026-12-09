@@ -268,3 +268,66 @@ describe("an attempt given back", () => {
     expect(calls).toEqual(["begin", "cancel", "cancel-done"]);
   });
 });
+
+describe("the wait for an attempt being given back", () => {
+  /** The second host, for checking that one host's wait never holds another's. */
+  const OTHER = "55555555-5555-4555-8555-555555555555";
+
+  /** A service whose `cancel` never answers, or rejects when `rejects` is set; it records each call with its host. */
+  function stuck(rejects = false, cancelWaitMs = 30) {
+    const calls: string[] = [];
+    let begun = 0;
+    const { live } = service({
+      cancelWaitMs,
+      async post(path: string, body: unknown): Promise<Answer> {
+        const host = (body as { host?: string }).host;
+        calls.push(host ? `${path}:${host === OTHER ? "B" : "A"}` : path);
+        if (path === "begin") return ready(`a${++begun}`);
+        if (path === "cancel") return rejects ? Promise.reject(new Error("link dropped")) : new Promise<Answer>(() => undefined);
+        if (path === "finish") return { status: 200, body: { outcome: "started" } };
+        if (path === "status") return { status: 200, body: { step: "done" } };
+        return { status: 204, body: {} };
+      },
+    });
+    return { live, calls };
+  }
+
+  test("a cancel that never answers stops holding begin once the bound has passed", async () => {
+    const { live, calls } = stuck();
+    await live.prepare!(HOST);
+    live.release!(HOST);
+    const next = live.prepare!(HOST);
+    await settle();
+    expect(calls).toEqual(["begin:A", "cancel"]);
+    await next;
+    expect(calls).toEqual(["begin:A", "cancel", "begin:A"]);
+  });
+
+  test("a try's own cancel that never answers doesn't hold the try for ever", async () => {
+    const { live } = service({ cancelWaitMs: 30, proof: () => undefined, async post(path: string): Promise<Answer> {
+      if (path === "begin") return ready("a1");
+      if (path === "cancel") return new Promise<Answer>(() => undefined);
+      return { status: 204, body: {} };
+    } });
+    expect((await live.attempt(HOST, "sudo", "")).ok).toBe(false);
+  });
+
+  test("a pending cancel on one host never holds begin on another", async () => {
+    const { live, calls } = stuck();
+    await live.prepare!(HOST);
+    live.release!(HOST);
+    await live.prepare!(OTHER);
+    expect(calls).toEqual(["begin:A", "cancel", "begin:B"]);
+  });
+
+  test("a cancel that fails doesn't keep the host's slot", async () => {
+    // The bound is far beyond the test's own limit, so only the failure itself can free the slot in time.
+    const { live, calls } = stuck(true, 60_000);
+    await live.prepare!(HOST);
+    live.release!(HOST);
+    await settle();
+    // Well before the bound: the failed cancel freed the slot at once.
+    await live.prepare!(HOST);
+    expect(calls).toEqual(["begin:A", "cancel", "begin:A"]);
+  });
+});

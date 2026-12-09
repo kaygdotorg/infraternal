@@ -28,6 +28,12 @@ import type { Method, Outcome, PrivilegeService, Probe, Stage } from "./privileg
 const PREPARED_FOR_MS = 90_000;
 /** How often the running upgrade is checked. */
 const POLL_MS = 1_000;
+/**
+ * The longest a `begin` waits for an attempt being given back, and a try for its own `cancel`. A cancel the network swallows
+ * (a phone moving between networks) must not hold the host for ever; past this the server's attempt lifetime frees it anyway,
+ * and a `begin` that is early only gets a "busy" the person can retry.
+ */
+const CANCEL_WAIT_MS = 5_000;
 /** The longest an upgrade is followed after the host became root: the payload upload, the start and the handover. */
 const FOLLOW_FOR_MS = 10 * 60_000;
 
@@ -63,6 +69,8 @@ export interface LivePrivilegePorts {
   proof?(credential: unknown): Record<string, unknown> | undefined;
   /** How often a running upgrade is checked, in milliseconds. */
   pollMs?: number;
+  /** The longest a cancel is waited for, in milliseconds. */
+  cancelWaitMs?: number;
 }
 
 /** The live service, plus whether a host is one this person could raise from here at all. */
@@ -108,6 +116,7 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     : navigator.credentials.get({ publicKey: requestOptions(ready.approval.options.publicKey) });
   const proofOf = deps.ports?.proof ?? ((credential: unknown) => credential instanceof PublicKeyCredential ? credentialProof(credential) : undefined);
   const pollMs = deps.ports?.pollMs ?? POLL_MS;
+  const cancelWaitMs = deps.ports?.cancelWaitMs ?? CANCEL_WAIT_MS;
   const prepared = new Map<string, Prepared>();
   const entry = (id: string): HostEntry | undefined => deps.hosts().find((host) => host.id === id);
   const nameOf = (id: string): string => entry(id)?.name ?? id;
@@ -170,16 +179,31 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     return { refusal: refusalFor(id, answer.body) ?? refused(`The server couldn't start this for ${nameOf(id)}. Nothing was changed.`) };
   };
   /**
-   * Gives back an attempt of `id` that will not be used. The promise settles once the server has answered; until then the
-   * cancel is in `givingBack`, so the next `begin` for the host waits for it even when the caller doesn't.
+   * Gives back an attempt of `id` that will not be used. The promise settles once the server has answered, or after
+   * `cancelWaitMs` when it doesn't; until then the cancel is in `givingBack`, so the next `begin` for the host waits for it
+   * even when the caller doesn't.
    */
-  const cancel = (id: string, ready: Ready): Promise<void> => holdBegin(id, post("cancel", { attempt: ready.attempt }).then(() => undefined));
-  /** Makes the next `begin` for `id` wait for `work` too (on top of what it already waits for); returns `work`. */
-  const holdBegin = (id: string, work: Promise<void>): Promise<void> => {
-    const all = Promise.all([givingBack.get(id), work]).then(() => undefined);
+  const cancel = (id: string, ready: Ready): Promise<void> => holdBegin(id, post("cancel", { attempt: ready.attempt }));
+  /**
+   * Settles when `work` does, whether it worked or failed, or after `cancelWaitMs` when it hangs; never rejects. The timer is
+   * cleared as soon as `work` settles, so nothing is left pending.
+   */
+  const bounded = (work: Promise<unknown>): Promise<void> => new Promise((resolve) => {
+    const timer = setTimeout(resolve, cancelWaitMs);
+    const done = (): void => { clearTimeout(timer); resolve(); };
+    work.then(done, done);
+  });
+  /**
+   * Makes the next `begin` for `id` wait for `work` too (on top of what it already waits for), for at most `cancelWaitMs`.
+   * Returns the same bounded wait, which never rejects: a failed or hung `work` can't keep the host's slot, and the slot is
+   * always removed once its last wait has settled.
+   */
+  const holdBegin = (id: string, work: Promise<unknown>): Promise<void> => {
+    const mine = bounded(work);
+    const all = Promise.all([givingBack.get(id), mine]).then(() => undefined);
     givingBack.set(id, all);
     void all.then(() => { if (givingBack.get(id) === all) givingBack.delete(id); });
-    return work;
+    return mine;
   };
   const isReady = (value: Ready | Refusal | undefined): value is Ready => value !== undefined && "attempt" in value;
 
