@@ -360,7 +360,7 @@ test("a setup chunk that fails to load shows a retry card, never a blank screen 
   // Fail only the setup chunk: the one whose text holds the first step's lede.
   const blocked = async (route: Route) => {
     const response = await route.fetch();
-    if ((await response.text()).includes("Claim it with a one-time token")) await route.abort(); else await route.fulfill({ response });
+    if ((await response.text()).includes("Enter the one-time token shown on the server")) await route.abort(); else await route.fulfill({ response });
   };
   await page.route(/\/chunk-[0-9a-z]{8}\.js$/, blocked);
   for (const viewport of viewports) {

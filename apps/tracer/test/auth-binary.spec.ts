@@ -70,7 +70,7 @@ for (const shape of ["buffer", "view", "data-view", "wide-view", "array", "realm
     expect(result.independent).toBe(true);
     if (shape === "invalid") {
       expect(result.invalidProofs).toHaveLength(6);
-      expect(result.errors.every(message => message === "Your passkey could not unlock your account key. Try again.")).toBe(true);
+      expect(result.errors.every(message => message === "Your passkey could not open your account. Try again.")).toBe(true);
       expect(result.logs).toHaveLength(19); expect(JSON.stringify(result.logs)).not.toContain("secret");
     }
   });

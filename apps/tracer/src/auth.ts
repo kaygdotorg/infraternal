@@ -493,7 +493,7 @@ async function registerNewAccount(
     if (!(created instanceof PublicKeyCredential)) throw new AuthError("Passkey registration was cancelled.");
     const creationOutputs = credentialOutputs(created);
     if (creationOutputs.prf?.enabled !== true) {
-      throw new AuthError("This passkey cannot protect your account key. Choose another passkey.");
+      throw new AuthError("This passkey cannot be used here. Choose another passkey.");
     }
 
     prf = prfFrom(created);
@@ -684,7 +684,7 @@ export async function addSecondPasskey(userId: string): Promise<void> {
     try {
       const created = await navigator.credentials.create({ publicKey });
       if (!(created instanceof PublicKeyCredential)) throw new AuthError("Passkey registration was cancelled.");
-      if (credentialOutputs(created).prf?.enabled !== true) throw new AuthError("This passkey cannot protect your account key. Choose another passkey.");
+      if (credentialOutputs(created).prf?.enabled !== true) throw new AuthError("This passkey cannot be used here. Choose another passkey.");
       prf = prfFrom(created) ?? await credentialPrf(created, publicKey.rp.id, input);
       const wrap = await wrapDek(prf, dek, userId, "passkey");
       await post("registration-finish", { ceremony: requiredString(start.ceremony, "registration ceremony"), proof: credentialProof(created), passkey_wrap: wrap });
@@ -732,7 +732,7 @@ async function unlockWithPasskey(
       const keyId = base64url(copyBytes(assertion.rawId, "rawId"));
       const entry = stored.find((entry) => entry.kind === "passkey" && entry.key_id === keyId);
       const envelope = entry?.wrap;
-      if (!envelope) throw new AuthError("Your account key is unavailable on the server. Try again.");
+      if (!envelope) throw new AuthError("Could not load your account. Try again.");
       const first = decodeBase64url(requiredString(entry?.prf_input, "passkey input"));
       try {
         // Stored v1/v2 envelopes keep their input and require the local fallback.
@@ -895,7 +895,7 @@ function prfInputFrom(options: PublicKeyCredentialCreationOptions | PublicKeyCre
     prf?: { eval?: { first?: BufferSource } };
   }) | undefined;
   const first = extensions?.prf?.eval?.first;
-  if (!first) throw new AuthError("The server could not prepare your account key. Try again.");
+  if (!first) throw new AuthError("Could not finish signing in. Try again.");
   return first instanceof ArrayBuffer
     ? new Uint8Array(first)
     : new Uint8Array(first.buffer, first.byteOffset, first.byteLength);
@@ -919,7 +919,7 @@ async function credentialPrf(
   const prf = prfFrom(result);
   if (!prf) {
     binaryDiagnostic(undefined, "prf.first");
-    throw new AuthError("This passkey could not unlock your account key. Try again or choose another passkey.");
+    throw new AuthError("This passkey could not open your account. Try again or choose another passkey.");
   }
   return prf;
 }
@@ -940,7 +940,7 @@ function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
       bytes.fill(0);
       if (length !== 32) {
         binaryDiagnostic(second, "prf.second");
-        throw new AuthError("Your passkey could not unlock your account key. Try again.");
+        throw new AuthError("Your passkey could not open your account. Try again.");
       }
     }
     if (first === undefined) return undefined;
@@ -950,7 +950,7 @@ function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
   } catch (error: unknown) {
     result?.fill(0);
     if (!(error instanceof AuthError)) binaryDiagnostic(first, "prf.first");
-    throw new AuthError("Your passkey could not unlock your account key. Try again.");
+    throw new AuthError("Your passkey could not open your account. Try again.");
   }
 }
 
@@ -1037,7 +1037,7 @@ async function unwrapDek(ikm: Uint8Array, wrap: Wrap, userId: string, kind: "pas
   const nonce = decodeBase64url(wrap.nonce);
   const ciphertext = decodeBase64url(wrap.ciphertext);
   if (salt.byteLength !== 32 || nonce.byteLength !== 12 || ciphertext.byteLength !== 48) {
-    throw new AuthError("The server sent an unusable account key. Try again.");
+    throw new AuthError("Could not open your account. Try again.");
   }
   const aad = encoder.encode(`${KEY_CONTEXT}|${userId}|${kind}`);
   const key = await deriveWrappingKey(ikm, salt, aad);
@@ -1049,7 +1049,7 @@ async function unwrapDek(ikm: Uint8Array, wrap: Wrap, userId: string, kind: "pas
       tagLength: 128,
     }, key, toArrayBuffer(ciphertext)));
   } catch {
-    throw new AuthError("The passkey could not unlock this account key.");
+    throw new AuthError("This passkey could not open your account.");
   }
 }
 

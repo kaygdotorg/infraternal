@@ -52,13 +52,13 @@ export async function replacePasskey(token: string, words: string,
     if (oldEntropy.byteLength !== 32) throw new AuthError("Enter all 24 recovery words.");
     // Authenticate the old envelope before creating anything: replacement must retain the DEK.
     dek = await auth.unwrapRecoveryDek(words, start.old_recovery_wrap, userId, start.old_recovery_wrap_version ?? 1);
-    if (dek.byteLength !== 32) throw new AuthError("The account key is invalid.");
+    if (dek.byteLength !== 32) throw new AuthError("Could not open your account. Try again.");
     const options = auth.creationOptions(start.options.publicKey);
     input = auth.prfInputFrom(options);
     const created = await navigator.credentials.create({ publicKey: options });
     if (!(created instanceof PublicKeyCredential)) throw new AuthError("Passkey registration was cancelled.");
     if (auth.credentialOutputs(created).prf?.enabled !== true) {
-      throw new AuthError("This passkey cannot protect your account key. Choose another passkey.");
+      throw new AuthError("This passkey cannot be used here. Choose another passkey.");
     }
     prf = auth.prfFrom(created) ?? await auth.credentialPrf(created, options.rp.id, input);
     nextEntropy = mnemonicToEntropy(nextWords, wordlist);
@@ -93,7 +93,7 @@ export async function rotateRecoveryWords(userId: string, dataKey: Uint8Array,
   showWords: (words: string, finish: () => Promise<void>) => Promise<void>,
 ): Promise<void> {
   auth.canonicalUuid(userId, "recovery user id");
-  if (dataKey.byteLength !== 32) throw new AuthError("The account key is invalid.");
+  if (dataKey.byteLength !== 32) throw new AuthError("Could not open your account. Try again.");
   const dek = dataKey.slice();
   try {
     const words = await auth.generateRecoveryWords();
