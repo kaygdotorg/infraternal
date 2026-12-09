@@ -53,6 +53,11 @@ const DOCS_ICON = '<path d="M6 4h12v13H8a2 2 0 0 0-2 2z"/><path d="M6 19a2 2 0 0
 export const VIEW_ICON: Record<string, string> = { docs: DOCS_ICON, secrets: ICONS.secrets, publish: ICONS.publish, console: ICON.console, containers: ICON.containers, mesh: ICON.node, settings: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/>' };
 /** A shared or custom view has the generic layout icon. */
 export const viewIcon = (id: string): string => VIEW_ICON[id] ?? ICON.views;
+/**
+ * The line marks of the Settings sections and pages by name, on the shared 24 px grid: the canvas reads them by section id
+ * (`iconFor` below), and the shell's Settings sidebar picks its pages' own marks from here (shell/sections/settings.on-demand.ts
+ * `PAGE_ICON`). Names that are not a canvas section (palette, plug, extension, certificate) exist only for those pages.
+ */
 export const SECTION_ICON: Record<string, string> = {
   windows: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M8 9v6M16 9v6M8 12h8"/>',
   appearance: '<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/>',
