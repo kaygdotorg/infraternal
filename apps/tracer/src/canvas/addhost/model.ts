@@ -165,16 +165,27 @@ export function stagesOf(view: TargetView): StageView[] {
 /** What fixes a failure; the wizard shows the matching page or button. */
 export type FixAction = "choose-method" | "host-key" | "retry" | "start-fresh" | "replace-stuck-install" | "take-over" | "retire-install" | "unlock" | "none";
 
+/** What the Add hosts page already knows when it points at the web install wizard. */
+export interface WizardHints {
+  /** The release channel this server follows, so the new host installs a release that exists and matches (#799). */
+  channel?: "stable" | "edge" | undefined;
+  /** The platform of the host the person tried, when the server found out (a Mac answers SSH but joins from itself). */
+  platform?: "linux" | "macos" | undefined;
+}
+
 /**
  * Builds the public web install wizard URL for Way 3 (`infraternal.com/install/`), pre-filling
- * `server` only when `origin` is a valid `https://` origin (#720).
+ * `server` only when `origin` is a valid `https://` origin (#720). `hints` pre-select the channel
+ * and platform: without the channel the wizard starts on stable, which has no release while a
+ * server follows edge, and its command then fails on the Mac (#799).
  */
-export function webInstallWizardUrl(origin: string): string {
+export function webInstallWizardUrl(origin: string, hints: WizardHints = {}): string {
+  const params = new URLSearchParams({ mode: "join" });
+  if (hints.platform) params.set("platform", hints.platform);
+  if (hints.channel) params.set("channel", hints.channel);
   const trimmed = origin.trim();
-  if (/^https:\/\/[^\s/]+$/.test(trimmed)) {
-    return `https://infraternal.com/install/?mode=join&server=${encodeURIComponent(trimmed)}`;
-  }
-  return "https://infraternal.com/install/?mode=join";
+  if (/^https:\/\/[^\s/]+$/.test(trimmed)) params.set("server", trimmed);
+  return `https://infraternal.com/install/?${params.toString()}`;
 }
 
 /**
