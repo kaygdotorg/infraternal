@@ -466,9 +466,11 @@ function mountRevoke(context: ViewContext): MountedView {
         { title: "Key ID", points: [{ text: key.id }] },
       ],
       actions: [
-        { label: "Keep key", tone: "secondary", run: () => context.open(keyTarget("api-key", target.ref)) },
+        { label: "Keep key", tone: "secondary", run: () => { key.token = ""; context.open(keyTarget("api-key", target.ref)); } },
         { label: "Revoke key", tone: "danger", run() {
+          // The review's buttons leave with it: after a refused commit only the reason and the way back remain.
           review?.dispose();
+          review?.root.remove();
           status.textContent = "Revoking this key…";
           void commitRevoke(signal, key).then(() => {
             if (!signal.aborted) context.replaceTarget(keyTarget("api-keys"));
