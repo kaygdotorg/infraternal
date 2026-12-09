@@ -281,8 +281,8 @@ async function openPort(page: Page, row: Row): Promise<void> {
   }
   await page.request.post(`${PORT}/__mock/reset`);
   await page.request.post(`${PORT}/__mock/mesh`, { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }], rules: true } });
-  const key = { id: "key_8f12", device: "Build runner", scopes: ["mesh:read"], expires_at: 2_000_000_000, active: true };
-  await page.route("**/auth/api-list", (route) => row.name.endsWith("keys-error") ? route.fulfill({ status: 500, json: {} }) : route.fulfill({ json: row.name.endsWith("keys-empty") ? [] : [key] }));
+  const key = { id: "key_8f12", device: "Build runner", scopes: ["mesh:read"], state: "active", expires_at: 2_000_000_000 };
+  await page.route("**/auth/api-list", (route) => row.name.endsWith("keys-error") ? route.fulfill({ status: 500, json: {} }) : route.fulfill({ json: { keys: row.name.endsWith("keys-empty") ? [] : [key], next_cursor: null } }));
   await page.route("**/auth/people-list", (route) => route.fulfill({ json: { caller: "u1", can_remove: true, max: 6, invites: [], people: [
     { id: "u1", username: "owner", display_name: "Owner", owner: true, admin: true },
     { id: "u2", username: "morgan", display_name: "Morgan", owner: false, admin: true },
