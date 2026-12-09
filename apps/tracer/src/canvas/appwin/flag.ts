@@ -3,7 +3,7 @@
  * demand (`appwin.on-demand.ts`); this file is the only part on the first-screen path, and it is a few lines.
  *
  * The feature is on by default (#580, JSCREEN-FIX): a person who never visits Settings still finds the Screen sharing
- * section in the sidebar. It is wanted unless the person turned off "Stream app windows" in Settings, Hosts, on this
+ * section in the sidebar. It is wanted unless the person turned off "Show Screen sharing" in Settings, Hosts, on this
  * browser; a preview build opened with `?appwin=1` (the testing door; production builds ignore the parameter) always
  * wants it. That row is shown only when the server says it can stream (the desktop video bit of its Hello), so a server
  * without the feature never offers a switch that does nothing.
