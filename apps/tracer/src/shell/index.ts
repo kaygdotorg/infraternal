@@ -108,6 +108,8 @@ export interface Shell {
   insert(target: WindowTarget, to: ShellDestination): string | undefined;
   /** A window's element. */
   tile(id: string): HTMLElement | undefined;
+  /** Scrolls the row until a window is in view; the keys stay where they are. */
+  reveal(id: string): void;
   /** What the palette offers for the window with the keys: its menu, and the splits of its header. */
   commands(): { id: string; label: string; icon: string; run(): void }[];
   activeSection(): string | undefined;
@@ -789,6 +791,7 @@ export function mountShell(options: ShellOptions): Shell {
       return id;
     },
     tile: (id) => slots.get(id)?.frame.root,
+    reveal: (id) => { strip.reveal(id, true); },
     commands() {
       const id = layout.active().focus;
       const frame = id ? slots.get(id)?.frame : undefined;

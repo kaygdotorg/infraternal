@@ -11,9 +11,10 @@ import { join } from "node:path";
 import { buildDocs, renderDoc } from "./docs-build";
 import { figureFile, figures, FIGURE_SCHEMES, FIGURE_SIZES, type FigureManifest } from "./docs-figure";
 
+/** Two figures with their desktop and phone sizes, one of them clipped. */
 const manifest: FigureManifest = {
   "startup-question": { desktop: { width: 640, height: 360 }, phone: { width: 393, height: 520 } },
-  "add-machine": { desktop: { width: 640, height: 400 }, phone: { width: 393, height: 600 }, clip: true },
+  "add-host": { desktop: { width: 640, height: 400 }, phone: { width: 393, height: 600 }, clip: true },
 };
 const markdown = (figure: string): string => `# Demo\n\nA demo page.\n\n## One\n\ntext\n\n${figure}\n`;
 const render = (figure: string, extra: Partial<Parameters<typeof renderDoc>[3]> = {}) => renderDoc("demo", markdown(figure), undefined, { manifest, ...extra });
@@ -35,11 +36,11 @@ test("an image written as figure:name becomes a lazy picture that picks its size
 });
 
 test("+clip adds the address of the clip for the script, with the poster being the still", () => {
-  const doc = render('![Adding a machine, step by step.](figure:add-machine+clip "Adding a machine takes a minute.")');
-  expect(doc.html).toContain('data-clip="/docs/figures/add-machine.{size}.{scheme}.webm"');
+  const doc = render('![Adding a host, step by step.](figure:add-host+clip "Adding a host takes a minute.")');
+  expect(doc.html).toContain('data-clip="/docs/figures/add-host.{size}.{scheme}.webm"');
   expect(doc.html).not.toContain("<video");
-  expect(doc.figureFiles).toContain("add-machine.phone.ink.webm");
-  expect(doc.figureFiles).toContain("add-machine.desktop.paper.webp");
+  expect(doc.figureFiles).toContain("add-host.phone.ink.webm");
+  expect(doc.figureFiles).toContain("add-host.desktop.paper.webp");
   expect(doc.figureFiles).toHaveLength(8);
 });
 

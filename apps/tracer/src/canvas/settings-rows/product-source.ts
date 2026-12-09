@@ -5,7 +5,7 @@
  * App Windows feature (`server-features.ts`, owner only, #146), plus the
  * client-side panels (Appearance, Window sizes, Shortcuts, ...), which the table reuses and which need no backing here.
  *
- * The settings that wait for a server setting, each to be an issue of its own: connection-keys, machine-identity, renewal-window,
+ * The settings that wait for a server setting, each to be an issue of its own: connection-keys, host-identity, renewal-window,
  * name-suffix, browser-session, add-link, join-code, install-mode, sign-in-account, join-mesh, renew-early, scrollback-lines,
  * multiplexer-offer; and the lists behind Access, Connections, Published Services and the Devices window. (The Updates window
  * is filled by the live update source, `../updates/source.ts`, and appears with it.)

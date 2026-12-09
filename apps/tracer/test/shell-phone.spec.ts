@@ -212,7 +212,7 @@ test("with the keyboard up only the page bar is left, sitting on the keyboard", 
   expect(state.bottom, "it sits at the bottom of the page, which ends at the keyboard").toBeLessThanOrEqual(state.view + 1);
 });
 
-test("the machine pill opens the one window menu, and the strip holds only ways to move and input toggles", async ({ browser }) => {
+test("the host pill opens the one window menu, and the strip holds only ways to move and input toggles", async ({ browser }) => {
   const page = await phone(browser);
   await open(page, 390, "#/mesh/access-rules");
   const strip = await page.evaluate(() => [...document.querySelectorAll(".sh-dock .sh-actions-strip button")].map((b) => b.getAttribute("aria-label") ?? b.getAttribute("data-action") ?? ""));

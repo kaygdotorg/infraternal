@@ -109,7 +109,7 @@ pub(crate) fn run(
             &command,
             json_output,
             "The command could not start its async runtime.",
-            "Free some memory or threads on this machine, then run it again.",
+            "Free some memory or threads on this host, then run it again.",
             Exit::Failed,
         );
     };

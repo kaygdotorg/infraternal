@@ -260,7 +260,7 @@ export async function inspectDeviceApproval(code: string, expected: ApprovalRevi
         return { ...facts, matchWords: [...words] as string[], account: review.account };
       }
     }
-    throw new AuthError("Couldn't review the request to add this machine. Check that the server is up to date, then start the join again.");
+    throw new AuthError("Couldn't review the request to add this host. Check that the server is up to date, then start the join again.");
   }
   const scopes = review?.scopes;
   if ((review?.kind !== undefined && review.kind !== "sign_in")
@@ -305,7 +305,7 @@ export async function approveDeviceApproval(code: string, kind: ApprovalReview["
 /** The sentence for a link whose code or entry is not whole, which never reaches the server. */
 function invalidDeviceApprovalLink(kind: ApprovalReview["kind"]): AuthError {
   return new AuthError(kind === "join_machine"
-    ? "This link is incomplete. Run infraternal up again on the machine, or tap Join device again on the phone."
+    ? "This link is incomplete. Run infraternal up again on the host, or tap Join device again on the phone."
     : "This sign-in link is incomplete. Ask the person who started it to run infraternal sign-in again.");
 }
 
@@ -314,12 +314,12 @@ function deviceApprovalError(error: unknown, kind: ApprovalReview["kind"]): unkn
   const join = kind === "join_machine";
   if (error instanceof AuthError && error.status === 401) {
     return new AuthError(join
-      ? "This request expired or was already used. Run infraternal up again on the machine, or tap Join device again on the phone."
+      ? "This request expired or was already used. Run infraternal up again on the host, or tap Join device again on the phone."
       : "This sign-in request expired or was already used. Ask the person who started it to run infraternal sign-in again.", 401);
   }
   if (error instanceof AuthError && error.status === 404) {
     return new AuthError(join
-      ? "This server cannot add machines this way yet. Upgrade the server, then run infraternal up again."
+      ? "This server cannot add hosts this way yet. Upgrade the server, then run infraternal up again."
       : "This server does not support device sign-in yet. Upgrade the server, then ask for a new link.", 404);
   }
   return error;

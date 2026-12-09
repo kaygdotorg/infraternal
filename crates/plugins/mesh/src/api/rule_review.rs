@@ -278,7 +278,7 @@ fn reach_change(
     let mut explicit = match to {
         Endpoint::Node(id) => coordinator.granted_with(from, *id, exclude),
         Endpoint::Network(id) => coordinator.network_granted_with(from, *id, exclude),
-        _ => unreachable!("preview expands targets to machines or routed networks"),
+        _ => unreachable!("preview expands targets to hosts or routed networks"),
     };
     let control_plane = if *to == Endpoint::Node(coordinator.server()) {
         control_plane
@@ -908,7 +908,7 @@ async fn login_points(
         Some([]) => Some(entity(
             EntityKind::Machine,
             "server".into(),
-            "the server machine".into(),
+            "the server host".into(),
         )),
         Some(bytes) => {
             let id = uuid::Uuid::from_slice(bytes)
@@ -920,7 +920,7 @@ async fn login_points(
                 entity(
                     EntityKind::Machine,
                     id,
-                    name.unwrap_or_else(|| "the unnamed machine".to_owned()),
+                    name.unwrap_or_else(|| "the unnamed host".to_owned()),
                 )
             })
         }
@@ -929,7 +929,7 @@ async fn login_points(
     let where_ = match (target.as_ref(), host.as_ref()) {
         (Some(target), _) => Scope::Entity(target),
         (None, Some(_)) => Scope::Deleted,
-        (None, None) => Scope::All("any machine"),
+        (None, None) => Scope::All("any host"),
     };
     let account = match (kind.as_str(), account) {
         ("own", None) => Account::OwnUsername,

@@ -55,7 +55,7 @@ fn engine_health(
         rows.push((
             "Dropped",
             format!(
-                "{} this machine sent that the mesh could not read",
+                "{} this host sent that the mesh could not read",
                 plural(health.refused_frames, "packet", "packets")
             ),
         ));
@@ -146,7 +146,7 @@ mod tests {
             shown.body
         );
         assert!(
-            shown.body.contains("1 packet this machine sent"),
+            shown.body.contains("1 packet this host sent"),
             "{}",
             shown.body
         );

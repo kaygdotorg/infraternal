@@ -190,7 +190,7 @@ struct Standing: Equatable {
         } else if mesh.answering == 0 {
             self.init(
                 "Signed in · no peer path yet",
-                "The server accepted this Mac. No other machine has answered yet.",
+                "The server accepted this Mac. No other host has answered yet.",
                 .waiting
             )
         } else {
