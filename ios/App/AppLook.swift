@@ -13,7 +13,9 @@
 /// For review captures, `-AppearanceTheme <id>` and `-AppearanceBackground <id>` pick
 /// any other look at launch.
 
+import MetalKit
 import SwiftUI
+import UIKit
 
 /// The decoded web Appearance tokens: every theme with its backgrounds.
 struct AppLook: Decodable {
@@ -114,6 +116,28 @@ struct AppLook: Decodable {
     func background(in theme: Theme) -> Background? {
         let id = Self.argument("-AppearanceBackground") ?? defaultBackground
         return theme.backgrounds.first { $0.id == id } ?? theme.backgrounds.first
+    }
+}
+
+extension AppLook {
+    /// A web token's red, green and blue in 0...1; alpha is dropped.
+    static func components(_ web: String) -> SIMD3<Double> {
+        let resolved = UIColor(Color(web: web))
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return SIMD3(Double(r), Double(g), Double(b))
+    }
+
+    /// A web token as a Metal clear colour.
+    static func metalColour(_ web: String) -> MTLClearColor {
+        let c = components(web)
+        return MTLClearColorMake(c.x, c.y, c.z, 1)
+    }
+
+    /// A web token as the terminal renderer's glyph colour.
+    static func inkColour(_ web: String) -> SIMD4<Float> {
+        let c = components(web)
+        return SIMD4(Float(c.x), Float(c.y), Float(c.z), 1)
     }
 }
 

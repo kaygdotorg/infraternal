@@ -298,6 +298,8 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
             encoder.setVertexBuffer(glyphs, offset: 0, index: 0)
             encoder.setVertexBytes(&metrics, length: MemoryLayout.size(ofValue: metrics), index: 1)
             encoder.setFragmentTexture(atlas.texture, index: 0)
+            var ink = (view as? TerminalInputView)?.ink ?? TerminalInputView.defaultInk
+            encoder.setFragmentBytes(&ink, length: MemoryLayout.size(ofValue: ink), index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: count)
         }
         encoder.endEncoding()
@@ -344,11 +346,12 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
             float2 uv = (float2(g.index % 32, g.index / 32) + corners[v]) / 32;
             return {float4(p.x, -p.y, 0, 1), uv, corners[v], g.cursor, g.index};
         }
-        fragment half4 terminal_fragment(Vertex in [[stage_in]], texture2d<half> atlas [[texture(0)]]) {
+        fragment half4 terminal_fragment(Vertex in [[stage_in]], texture2d<half> atlas [[texture(0)]],
+                                         constant float4 &ink [[buffer(0)]]) {
             constexpr sampler sampleAtlas(address::clamp_to_edge, filter::nearest);
             half coverage = in.index == 0xffffffff ? 0 : atlas.sample(sampleAtlas, in.uv).r;
             if (in.cursor && in.cell.y > .91) coverage = 1;
-            return half4(.82h, .88h, .92h, coverage);
+            return half4(half3(ink.rgb), coverage);
         }
         """
 }
@@ -356,6 +359,10 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
 #if os(macOS)
 /// The AppKit keyboard responder uses the shared terminal renderer.
 final class TerminalInputView: MTKView {
+    /// The glyph and cursor colour; the background is the view's `clearColor`.
+    var ink = TerminalInputView.defaultInk
+    /// The colour the terminal draws in until the app sets its theme.
+    static let defaultInk = SIMD4<Float>(0.82, 0.88, 0.92, 1)
     /// User input and scroll are forwarded without terminal state in AppKit.
     var input: ((Data) -> Void)?
     /// Moves within the renderer's scrollback.
@@ -399,6 +406,10 @@ final class TerminalInputView: MTKView {
 #else
 /// The UIKit keyboard responder uses the shared terminal renderer.
 final class TerminalInputView: MTKView, UIKeyInput {
+    /// The glyph and cursor colour; the background is the view's `clearColor`.
+    var ink = TerminalInputView.defaultInk
+    /// The colour the terminal draws in until the app sets its theme.
+    static let defaultInk = SIMD4<Float>(0.82, 0.88, 0.92, 1)
     /// User input and scroll are forwarded without terminal state in UIKit.
     var input: ((Data) -> Void)?
     /// Moves within the renderer's scrollback.
