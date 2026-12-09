@@ -356,6 +356,15 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
     def test_provider_error_mid_upload_then_rerun_completes(self):
         self.local_publication('edge-20261209T101610Z', scenario='fail-midway')
 
+    def test_multi_page_listing_resumes(self):
+        self.local_publication('edge-20261209T101610Z', scenario='pages')
+
+    def test_listing_longer_than_ten_pages_refuses(self):
+        self.local_publication('edge-20261209T101610Z', scenario='page-cap')
+
+    def test_key_repeated_across_pages_refuses(self):
+        self.local_publication('edge-20261209T101610Z', scenario='page-duplicate')
+
     def test_final_error_before_any_write_is_not_partial(self):
         self.local_publication('edge-20261209T101610Z', scenario='not-started')
 
@@ -463,6 +472,9 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             faults = []
             # Objects whose listed ETag is a multipart one, which proves nothing about content.
             multipart = set()
+            # Listing shape: the provider may return fewer keys than max-keys per page
+            # ("page_size"), and "duplicate" repeats a page's last key on the next page.
+            listing = {'page_size': None, 'duplicate': False}
             def sign_store():
                 # Hash the uploaded objects, matching the real signer rather than
                 # assuming the publisher included every locally built artifact.
@@ -559,15 +571,17 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                         prefix = query['prefix'][0].removeprefix('releases/')
                         keys = sorted(name for name in store if name.startswith(prefix))
                         token = query.get('continuation-token', [None])[0]
-                        if truncated_empty_pages[0] and token not in (None, 'tok1') and not token.startswith('after:'):
+                        if truncated_empty_pages[0] and token not in (None, 'tok1') and not token.startswith('after-'):
                             self.respond(403)
                             return
                         if truncated_empty_pages[0] and token is None:
                             keys, token, more = [], None, 'tok1'
                         else:
-                            start = int(token.removeprefix('after:')) if token and token.startswith('after:') else 0
-                            limit = int(query['max-keys'][0])
-                            keys, more = keys[start:start + limit], (f'after:{start + limit}' if len(keys) > start + limit else None)
+                            # The token uses only bytes the publisher accepts in a real token.
+                            start = int(token.removeprefix('after-')) if token and token.startswith('after-') else 0
+                            limit = min(int(query['max-keys'][0]), listing['page_size'] or 1000)
+                            first = max(start - 1, 0) if listing['duplicate'] and start else start
+                            keys, more = keys[first:start + limit], (f'after-{start + limit}' if len(keys) > start + limit else None)
                         page = f'<NextContinuationToken>{more}</NextContinuationToken>' if more else ''
                         def etag(key):
                             return '"' + (hashlib.md5(b'x' + store[key]).hexdigest() + '-2' if key in multipart else hashlib.md5(store[key]).hexdigest()) + '"'
@@ -639,7 +653,7 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                     self.assertIn('is in conflict and cannot be resumed', result.stderr)
                     return
                 if scenario:
-                    self.publication_scenario(scenario, version, run, store, requests, faults, multipart,
+                    self.publication_scenario(scenario, version, run, store, requests, faults, multipart, listing,
                                               {**files, **component_archives}, signature_problems)
                     return
                 for name in ('R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY'):
@@ -712,7 +726,7 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                 worker.join()
             self.assertNotEqual(run('verify').returncode, 0)
 
-    def publication_scenario(self, scenario, version, run, store, requests, faults, multipart, bundle, signature_problems):
+    def publication_scenario(self, scenario, version, run, store, requests, faults, multipart, listing, bundle, signature_problems):
         """Drive one re-run case of publish against the loopback bucket (#820).
 
         `bundle` maps every upload name to its bytes. Each case checks the exit status,
@@ -794,6 +808,27 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             published(third)
             self.assertIn(f'{len(bundle)} of {len(bundle)} objects already stored', third.stderr)
             self.assertEqual(puts(before), [])
+        elif scenario == 'pages':
+            # Five stored objects over pages of 2: every page is read and the run resumes.
+            listing['page_size'] = 2
+            kept = sorted(bundle)[:5]
+            keep(*kept)
+            result = run('publish')
+            published(result)
+            self.assertIn('is partial but resumable: 5 of', result.stderr)
+            self.assertEqual(sorted(puts()), sorted(set(bundle) - set(kept)))
+            self.assertGreaterEqual(sum(1 for m, p in requests if m == 'GET' and p.startswith('/s3/infraternal-builds?')), 3)
+        elif scenario == 'page-cap':
+            # Eleven pages of one key: the listing is too long to be a bundle prefix.
+            listing['page_size'] = 1
+            keep(*sorted(bundle)[:11])
+            refused(run('publish'), f'release {version} cannot be verified: its object listing has too many pages')
+        elif scenario == 'page-duplicate':
+            # A key repeated across pages is ambiguous.
+            listing['page_size'] = 2
+            listing['duplicate'] = True
+            keep(*sorted(bundle)[:4])
+            refused(run('publish'), 'the release state cannot be verified')
         elif scenario == 'not-started':
             faults.append(('PUT', 'VERSION', 'forbidden'))
             result = run('publish')
