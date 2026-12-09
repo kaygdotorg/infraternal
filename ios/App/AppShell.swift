@@ -159,6 +159,10 @@ struct AppShell<Page: View>: View {
             }
         }
         .listStyle(.insetGrouped)
+        // The card sits the same 16 pt from the screen edge and from the page card's
+        // edge. Left to itself the list measured 16 and 16 in the Simulator but about
+        // 18 and 8 on kayg's iPhone (#726), so both sides are set rather than inherited.
+        .contentMargins(.horizontal, 16, for: .scrollContent)
         .scrollContentBackground(.hidden)
         .frame(width: width)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
