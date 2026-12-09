@@ -11,6 +11,12 @@ Run `bun test` from this directory. For an unsigned developer preview, run
 Chromium, load the first directory unpacked. In Firefox, load the second
 directory's manifest through `about:debugging`.
 
+`bun run build.ts --server <output>` makes the same build plus one zip
+per browser, `infraternal-browser-extension-chromium.zip` and
+`-firefox.zip`, with no update feed. The release's web payload carries
+them (`scripts/release/web-archive`), so every server offers its own
+build at `/downloads/` and the install steps page links there (#784).
+
 One package works with any server (#580, owner 2026-12-08). It installs
 with no host access. The first toolbar press opens the setup page
 (`src/setup.ts`), which fills in the address of the tab the person was on
