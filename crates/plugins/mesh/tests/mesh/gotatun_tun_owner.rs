@@ -60,7 +60,12 @@ fn an_unprivileged_user_cannot_attach_the_persisted_tun() {
         // Stopping the agent closes its queue; the TUN stays (D332).
         drop(node);
         let child = Command::new(std::env::current_exe()?)
-            .args(["--ignored", "--exact", "attach_child", "--nocapture"])
+            .args([
+                "--ignored",
+                "--exact",
+                crate::own_test(module_path!(), "attach_child").as_str(),
+                "--nocapture",
+            ])
             .env(CHILD, "1")
             .gid(NOBODY)
             .uid(NOBODY)

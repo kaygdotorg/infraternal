@@ -1,10 +1,7 @@
 //! Public allocation, restart and removed-host regressions against the production SQLite schema [165,166,216].
 #![cfg(feature = "server")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use infraternal_plugin_mesh::api as mesh_approval_fixture_api;
-/// Shared proof for exact removal in this fixture.
-#[path = "../fixtures/member_approval.rs"]
-mod member_approval;
+use crate::member_approval;
 
 use infraternal_plugin_mesh::{
     api::{MeshApiError, MeshCursor, MeshService},

@@ -20,9 +20,7 @@ use std::{
     process::Command,
 };
 
-/// Shared socket ownership fixture for parallel DNS tests.
-#[path = "support/dns.rs"]
-mod dns_support;
+use crate::dns_support;
 
 fn query(name: &str, qtype: u16) -> Vec<u8> {
     let mut wire = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
