@@ -66,6 +66,11 @@ export const SECTION_ICON: Record<string, string> = {
   grants: '<circle cx="8" cy="12" r="3.5"/><path d="M11.5 12H21M18 12v3M15 12v2"/>',
   discovery: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4M11 8v3l2 1.5"/>',
   /**
+   * A painter's palette with three dabs of paint: Settings → Appearance in the shell's sidebar. The sun stays the canvas's
+   * Appearance mark; in the sidebar it sat right under the Settings head's own sun-like mark and read as a repeat.
+   */
+  palette: '<path d="M12 3.5a8.5 8.5 0 0 0 0 17c1.1 0 1.8-.8 1.8-1.8 0-.5-.2-.9-.5-1.2-.3-.3-.5-.8-.5-1.2 0-1 .8-1.8 1.8-1.8h2.1a3.8 3.8 0 0 0 3.8-3.8c0-4-3.8-7.2-8.5-7.2z"/><path d="M7.5 11.5h.01M9.5 7.5h.01M14.5 7.5h.01"/>',
+  /**
    * A puzzle piece, the usual picture of something a browser adds on: Settings → Browser Extension. Round tabs on narrow necks
    * in the middle of the top and right edges, so it still reads as a piece at 16 px. The body and tabs span 3.7 to 20.3 both ways.
    */
