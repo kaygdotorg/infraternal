@@ -143,6 +143,10 @@
 .sh-root .sh-content > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.ui-kv-group, .ui-ts-title):first-child,
 .sh-root .sh-content > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
 .sh-root .ui-grouped-section + .ui-grouped-section { margin-top: 0; }
+/* A group after another group already stands one group gap below it (the list rules further down), so its heading adds no space of its
+   own (design-foundations 3.4, rule 1: a heading owns no space above itself). Without this a labelled inset group, as on Developer,
+   stood 48 px plus its heading under the card before it (owner, 2026-12-08, J691a). */
+.sh-root .sh-content > :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + .ui-grouped-section > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
 .sh-root .sh-content > .sh-approval-banner { margin: 0 0 var(--sh-space-12); padding: var(--sh-space-12) var(--sh-space-16); border-radius: var(--sh-radius, 0.75rem); background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); font-size: var(--text-body); line-height: 1.45; }
 .sh-root .sh-content > .sh-approval-banner[data-state="approved"] { background: color-mix(in oklab, var(--ok) 14%, transparent); }
 .sh-root .sh-content > .sh-approval-banner:is([data-state="refused"], [data-state="unavailable"]) { background: color-mix(in oklab, var(--danger) 12%, transparent); }
@@ -212,6 +216,12 @@
 .sh-root .ui-window .ui-window-pill[data-heading] { border-color: transparent !important; background: transparent !important; box-shadow: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
 .sh-root .ui-window-pill[data-heading] > .sh-pill-heading { opacity: 1; }
 .sh-root .ui-window-pill[data-heading] > :not(.sh-pill-heading) { opacity: 0; }
+/* The pill hugs the words it shows (title-pill.ts): at rest the heading is out of the flow (absolute, above); while a heading stands in
+   the pill's place it is in the flow and the pill's own words step out of it, keeping their place, so the pill is exactly as wide as
+   the heading. It starts on the pill's own left edge, where the heading stood before. */
+.sh-root .ui-window-pill[data-heading] { padding-inline-start: 0; }
+.sh-root .ui-window-pill[data-heading] > .sh-pill-heading { position: relative; inset-inline-start: auto; top: auto; translate: none; }
+.sh-root .ui-window-pill[data-heading] > :not(.sh-pill-heading) { position: absolute; }
 /* The heading whose words are in the pill's place is not drawn, but stays for assistive technology (frame.ts). */
 .sh-root [data-handed] { opacity: 0 !important; }
 /* No mask or fade lies over a page's content: the only thing under a header is the light blur of its edge (owner, 2026-12-04: "remove the fade, keep only the progressive blur"; 2026-12-06: "why is there a fade at the top again"). */
