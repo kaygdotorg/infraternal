@@ -13,7 +13,7 @@ pub(crate) struct Options {
     /// Private directory containing retained public issuer.pem (XDG default).
     #[arg(long, global = true, requires = "remote_listen")]
     pub remote_ca_dir: Option<PathBuf>,
-    /// UDP port for the relay on the server's machine instead of the default 443 (D402, D416).
+    /// UDP port for the relay on the server's host instead of the default 443 (D402, D416).
     #[arg(
         long,
         global = true,
@@ -21,12 +21,12 @@ pub(crate) struct Options {
         conflicts_with = "no_relay"
     )]
     pub relay_port: Option<u16>,
-    /// Turn off the relay that runs on the server's machine by default (D416, 2026-12-09).
+    /// Turn off the relay that runs on the server's host by default (D416, 2026-12-09).
     #[arg(long, global = true)]
     pub no_relay: bool,
 }
 
-/// The UDP port the server machine's relay binds when the operator names none.
+/// The UDP port the server host's relay binds when the operator names none.
 ///
 /// D391 puts the first relays on port 443 so they look like ordinary HTTPS/QUIC traffic and
 /// pass networks that only allow web ports; D402 Q1 ships the QUIC relay first, which is UDP.
@@ -36,9 +36,9 @@ pub(crate) struct Options {
 pub(crate) const DEFAULT_RELAY_PORT: u16 = 443;
 
 impl Options {
-    /// The UDP port the server machine's relay runs on, or `None` when it is off.
+    /// The UDP port the server host's relay runs on, or `None` when it is off.
     ///
-    /// Wherever a server serves enrolled hosts (`--remote-listen`), its machine runs a relay by
+    /// Wherever a server serves enrolled hosts (`--remote-listen`), its host runs a relay by
     /// default (owner, 2026-12-09, D416). `--no-relay` turns it off; `--relay-port` moves it.
     /// Without `--remote-listen` there is no deployment CA to issue the relay leaf, so no relay.
     pub(crate) fn relay_port_in_effect(&self) -> Option<u16> {
@@ -78,7 +78,7 @@ pub(crate) async fn serve(
 ) -> Result<Outcome, infraternal_server::ServerError> {
     #[cfg(feature = "remote")]
     {
-        // The relay runs in the server machine's infraternal agent, never in this process, with
+        // The relay runs in the server host's infraternal agent, never in this process, with
         // a leaf this server keeps (D402 Q4, D416, D436). It is on unless `--no-relay`.
         #[cfg(feature = "plugin-mesh")]
         if let Some(port) = options.relay_port_in_effect() {

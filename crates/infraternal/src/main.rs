@@ -1756,7 +1756,7 @@ fn host_firewall_policy(args: &ServerArgs) -> Result<Policy, String> {
             protocol: Protocol::Udp,
             sources: sources.clone(),
         });
-        // The server machine's relay answers the same hosts on its own UDP port (D402, D416).
+        // The server host's relay answers the same hosts on its own UDP port (D402, D416).
         if let Some(port) = args.remote.relay_port_in_effect() {
             listeners.push(Listener {
                 interface: args.host_firewall_remote_interface.clone(),

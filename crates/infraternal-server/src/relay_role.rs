@@ -10,7 +10,7 @@
 //! other node's relay list names this relay.
 //!
 //! On by default (owner, 2026-12-09, D416): wherever a server serves enrolled hosts, its
-//! machine runs a relay on UDP 443 (D391), in the infraternal agent process and never in the
+//! host runs a relay on UDP 443 (D391), in the infraternal agent process and never in the
 //! server process (D436). `--relay-port` moves it and `--no-relay` turns it off; the command line
 //! decides the port and calls [`enable`]. A taken port does not stop the server: the node logs
 //! why it could not bind, and the coordinator logs which flag fixes it.

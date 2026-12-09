@@ -371,7 +371,7 @@ pub(crate) async fn push(
                     // the operator frees the port or picks another. The node logged the cause.
                     tracing::error!(
                         port = serve.port,
-                        "relay: the relay on this server's machine is not running on UDP {}; \
+                        "relay: the relay on this server's host is not running on UDP {}; \
                          other nodes get no relay. Start the server with --relay-port <port> \
                          or --no-relay",
                         serve.port

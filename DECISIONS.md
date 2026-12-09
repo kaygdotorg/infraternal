@@ -5877,8 +5877,8 @@ access (#341 B19).
        right? And not in the same process, because we just meant that the
        server, wherever the server is deployed, there should also be a relay
        deployed, which should have the option to be disabled if needed."
-       Meaning: wherever a server is deployed, its machine runs a relay by
-       default. The relay runs in that machine's infraternal agent process,
+       Meaning: wherever a server is deployed, its host runs a relay by
+       default. The relay runs in that host's infraternal agent process,
        never in the server process. The operator can turn it off.
      - **UI role amendment (owner, 2026-12-09, #580):** "Let's not call it
        Canvas, and does the UI not live in the client? It should live in the

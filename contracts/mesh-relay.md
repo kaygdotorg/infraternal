@@ -121,7 +121,7 @@ keep the leaf they were made with. The server keeps the relay leaf in its CA's
 days from `notBefore`, renewed at half-life while the CA is unlocked, so a
 locked cold start still serves the retained leaf. The relay role is on by
 default wherever the server serves enrolled hosts (`--remote-listen`; owner,
-2026-12-09, D416). It runs in the server machine's infraternal agent process,
+2026-12-09, D416). It runs in the server host's infraternal agent process,
 not in the server process (D436), on UDP 443 (D391). `--relay-port <udp-port>`
 moves it; `--no-relay` turns it off. A relay port equal to the
 `--remote-listen` port is refused at start. A port that cannot be bound does

@@ -99,8 +99,8 @@ lists `server init` as the first server-setup command. The legacy
 `infraternal server install` path remains hidden from help and only prints
 migration guidance; it does not create or change a service.
 
-A server started with `--remote-listen` also runs a relay on its machine, on
-IPv4 UDP port 443. The relay runs in the machine's infraternal agent, not in
+A server started with `--remote-listen` also runs a relay on its host, on
+IPv4 UDP port 443. The relay runs in the host's infraternal agent, not in
 the server process. `--relay-port <port>` moves it to another UDP port and
 `--no-relay` turns it off. A relay port equal to the `--remote-listen` port is
 refused at start. When the port is taken or not allowed, the server keeps

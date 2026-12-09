@@ -186,7 +186,7 @@ fn server_flags_render_the_prod_host_policy() {
             "        iifname \"eth0\" ip saddr 10.69.0.99 ip daddr 10.69.0.89 tcp dport 7011 accept\n",
             "        iifname \"wt0\" ip saddr 10.69.69.0/24 ip daddr 10.69.69.89 tcp dport 7443 accept\n",
             "        iifname \"wt0\" ip saddr 10.69.69.0/24 ip daddr 10.69.69.89 udp dport 7443 accept\n",
-            // The relay that runs by default on the server's machine (D416, 2026-12-09).
+            // The relay that runs by default on the server's host (D416, 2026-12-09).
             "        iifname \"wt0\" ip saddr 10.69.69.0/24 udp dport 443 accept\n",
             "    }\n",
             "}\n",
@@ -247,7 +247,7 @@ fn relay_firewall_rule_matches_its_ipv4_listener() {
     );
 }
 
-/// Wherever a server serves hosts, its machine runs a relay on UDP 443 unless told not to
+/// Wherever a server serves hosts, its host runs a relay on UDP 443 unless told not to
 /// (owner, 2026-12-09, D416); without `--remote-listen` there is no CA for it, so no relay.
 #[test]
 fn the_relay_is_on_by_default_and_no_relay_turns_it_off() {
