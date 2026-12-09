@@ -2409,6 +2409,58 @@ mod tests {
         drop(local);
         assert!(!directory.join("plugins.sock").exists());
     }
+    /// #835, D333: a same-uid process on `plugins.sock` cannot run a `fresh_passkey` action, and
+    /// neither can the admitted server link, because neither carries a tap proof. The handler is
+    /// never entered on either path.
+    #[tokio::test]
+    async fn fresh_actions_never_run_over_plugins_sock_or_the_server_link() {
+        /// A public action on D333's tap-each-time list.
+        const FRESH: &[ActionDef] = &[ActionDef {
+            id: "fixture.wipe",
+            effect: Effect::Write,
+            fresh_passkey: true,
+            ..READ[0]
+        }];
+        /// The same plugin id as [`DESCRIPTOR`], declaring only the fresh action.
+        const FRESH_DESCRIPTOR: PluginDescriptor = PluginDescriptor {
+            actions: FRESH,
+            ..DESCRIPTOR
+        };
+        /// Counts every handler entry.
+        struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl AgentPlugin for Counting {
+            fn descriptor(&self) -> &'static PluginDescriptor {
+                &FRESH_DESCRIPTOR
+            }
+            fn call(&mut self, _: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(input.to_vec())
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut plugins = PluginRegistry::default();
+        plugins.register(Box::new(Counting(calls.clone()))).unwrap();
+        let registry = Registry::new(plugins);
+        let directory = crate::socket_test_dir("plugins.sock");
+        let local = Local::bind(directory.path(), registry.clone())
+            .await
+            .unwrap();
+        assert!(
+            call(directory.path(), "fixture.wipe", b"{}").await.is_err(),
+            "plugins.sock ran a fresh action"
+        );
+        assert_eq!(
+            registry.call("fixture.wipe".into(), b"{}".to_vec()).await,
+            Err(PluginError::TapRequired),
+            "the server link ran a fresh action without a tap"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a fresh handler ran"
+        );
+        drop(local);
+    }
     #[tokio::test]
     async fn local_frame_reader_retains_fragmentation_and_refuses_trailing_frames() {
         let (mut send, mut receive) = UnixStream::pair().unwrap();
