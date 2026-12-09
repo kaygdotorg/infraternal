@@ -24,12 +24,20 @@ final class BackSwipeTests: XCTestCase {
 
     /// Opens Settings from the sidebar and pushes its Font licence page.
     private func openFontLicence() {
-        app.buttons["Sections"].tap()
-        app.buttons["Settings"].tap()
+        tap(app.buttons["Sections"])
+        tap(app.buttons["Settings"])
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
-        XCTAssertFalse(wordmark.exists, "the sidebar should close after choosing a section")
-        app.buttons["Font licence"].tap()
+        XCTAssertTrue(
+            wordmark.waitForNonExistence(timeout: 2),
+            "the sidebar should close after choosing a section")
+        tap(app.buttons["Font licence"])
         XCTAssertTrue(app.navigationBars["Font licence"].waitForExistence(timeout: 5))
+    }
+
+    /// Taps `element` once it exists, so a slow first render fails with a clear message.
+    private func tap(_ element: XCUIElement) {
+        XCTAssertTrue(element.waitForExistence(timeout: 5), "\(element) never appeared")
+        element.tap()
     }
 
     /// The sidebar's wordmark; it exists only while the sidebar is shown.

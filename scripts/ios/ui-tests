@@ -16,8 +16,17 @@ fi
 udid="${1:?usage: ui-tests <simulator-udid> [derived-data-dir]}"
 derived="${2:-${TMPDIR:-/tmp}/infraternal-ui-tests}"
 
-# An unsigned Simulator build, the same settings the app's own Simulator build uses.
-xcodebuild test \
+for framework in InfraternalClientFFI InfraternalTunnelFFI; do
+    if [[ ! -d "$repo/ios/Frameworks/$framework.xcframework" ]]; then
+        printf 'ui-tests: ios/Frameworks/%s.xcframework is missing; run scripts/ios/build-xcframework first\n' "$framework" >&2
+        exit 1
+    fi
+done
+
+# Ad hoc signed (identity "-"), not CODE_SIGNING_ALLOWED=NO: the Simulator refuses to
+# launch an unsigned XCUITest runner. The lock keeps this run off the Simulator while
+# build-xcframework or ship-iphone holds it.
+lockf -k /tmp/infraternal-std-sim.lock xcodebuild test \
     -project "$repo/ios/Infraternal.xcodeproj" \
     -scheme InfraternalUITests \
     -destination "platform=iOS Simulator,id=$udid" \
