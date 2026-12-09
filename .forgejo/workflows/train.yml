@@ -46,7 +46,8 @@ concurrency:
 
 jobs:
   train:
-    runs-on: x86_64
+    # The train is a gate run: it takes the gate runner, never a branch slot (#798).
+    runs-on: x86-gate
     # Below the runner's 3 h job limit. The train itself starts no gate that
     # might not finish inside its 160-minute budget (the estimate is the
     # latest warm gate), so this is the backstop. The 15 minutes between them
