@@ -81,14 +81,19 @@ stop_hold() {
 }
 
 # Watchdog body, run in a forked copy of this script. Blocks until the cap says "done" (normal
-# end: nothing to do) or its end of the pipe closes without it (the cap died: stop the hold).
+# end: nothing to do) or its end of the pipe closes without it (the cap died: stop the hold and
+# the cap's timer). The timer is the cap's own `sleep`: with the cap gone nothing else would end
+# it, and it would run out the whole cap (#798: a gate's leftover check found it). It is stopped
+# by pid: the pid stays the timer's until the full cap elapses, so a reused pid would need the cap
+# to die in the very moment its time ran out.
 # Ignores the signals the cap handles, so a terminal ^C cannot take the watchdog down first.
 watch_for_cap_death() {
-    local hold=$1 message=
+    local hold=$1 timer=$2 message=
     trap '' TERM INT HUP
     read -r message
     if [[ $message != done ]]; then
         echo "hold-cap: the cap died; stopping the hold's process group $hold" >&2
+        kill "$timer" 2>/dev/null || true
         stop_hold "$hold"
     fi
 }
@@ -107,10 +112,11 @@ for _ in $(seq 50); do
     sleep 0.1  # sleep: the child becomes a session leader right after the fork
 done
 # The pipe's write end (fd $watch) must stay out of the hold and the timer: any holder would keep
-# it open after the cap dies and hide the end-of-file. The hold started before the pipe exists.
-exec {watch}> >(watch_for_cap_death "$hold")
-sleep "$seconds" {watch}>&- &
+# it open after the cap dies and hide the end-of-file. Both start before the pipe exists, and the
+# watchdog gets both pids.
+sleep "$seconds" &
 timer=$!
+exec {watch}> >(watch_for_cap_death "$hold" "$timer")
 
 done_pid=
 wait -n -p done_pid "$hold" "$timer"

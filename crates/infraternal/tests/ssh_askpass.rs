@@ -242,6 +242,87 @@ async fn real_cli_unlocks_an_encrypted_synthetic_key_on_private_pipes() {
     std::fs::remove_dir(root).unwrap();
 }
 
+/// A passphrase reply that the server sends late still unlocks the key (#798).
+///
+/// On a starved host the server answered the askpass helper after the helper's
+/// old fixed 3 s read bound. The helper then gave up with no reply, and a
+/// correct passphrase was reported as "refused". Here the server is starved on
+/// purpose: this test's single runtime thread, which also runs the prompt
+/// server, is blocked for 4 s while the helper waits. A stand-in ssh-add runs
+/// the real helper as its child (the server's identity checks pass) and
+/// succeeds only if it received the right passphrase.
+///
+/// Ordering is by handshake, not timing: the stand-in writes `asking` and waits
+/// for `stalled`, which the blocker writes just before it blocks the thread.
+/// So the helper connects only while the server cannot answer.
+#[tokio::test]
+async fn a_late_passphrase_reply_still_unlocks_the_key() {
+    let scratch = common::scratch();
+    let root = scratch.join(format!("t-{}", std::process::id()));
+    let askpass_image = askpass_image();
+    let directory = scratch.join(format!("ssh-add-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let ssh_add = directory.join("ssh-add");
+    let (asking, stalled) = (directory.join("asking"), directory.join("stalled"));
+    // A child writes the stand-in, so no writable descriptor for it ever
+    // exists in this process for a sibling test's fork to inherit (ETXTBSY).
+    let script = format!(
+        "#!/bin/sh\ncat >/dev/null\n: > '{asking}'\n\
+         while [ ! -e '{stalled}' ]; do sleep 0.01; done\n\
+         \"$SSH_ASKPASS\" 'Enter passphrase for key: ' > '{reply}' || exit 1\n\
+         [ \"$(cat '{reply}')\" = synthetic-key-unlock ]\n",
+        asking = asking.display(),
+        stalled = stalled.display(),
+        reply = directory.join("reply").display(),
+    );
+    let written = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf '%s' \"$2\" > \"$1\" && chmod 0700 \"$1\"")
+        .arg("sh")
+        .arg(&ssh_add)
+        .arg(&script)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let blocker = tokio::spawn(async move {
+        while !asking.exists() {
+            // sleep: polls for the stand-in's file; a child process cannot wake this task.
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::write(&stalled, b"").unwrap();
+        // Blocks this runtime's only thread, so the prompt server cannot reply.
+        // sleep: the starved server is the condition under test; it must outlast the old 3 s bound.
+        std::thread::sleep(std::time::Duration::from_secs(4));
+    });
+    let result = CredentialSession::prepare(
+        &CredentialConfig {
+            scratch: root.clone(),
+            ssh_agent: "/usr/bin/ssh-agent".into(),
+            ssh_add: ssh_add.clone(),
+            askpass_binary: askpass_image.path.clone(),
+        },
+        Credentials::PrivateKey {
+            key: Secret::new(b"read and discarded by the stand-in".to_vec()),
+            passphrase: Some(Secret::new(b"synthetic-key-unlock".to_vec())),
+        },
+    )
+    .await;
+    // The blocker waits for the stand-in's first prompt; when prepare fails before
+    // that, it would wait forever, so stop it and report the real failure.
+    if result.is_err() {
+        blocker.abort();
+    } else {
+        blocker.await.unwrap();
+    }
+    let session = result.expect("a late but correct passphrase reply must unlock the key");
+    drop(session);
+    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
 #[tokio::test]
 #[ignore = "run under the disposable controlling-terminal harness"]
 async fn encrypted_key_without_passphrase_never_prompts_on_a_controlling_terminal() {

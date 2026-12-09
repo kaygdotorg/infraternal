@@ -528,19 +528,39 @@ impl Drop for CredentialSession {
 
 /// Hidden CLI mode invoked only by SSH's askpass protocol; stdout is its private reply pipe.
 ///
-/// Connects to the socket named by `INFRATERNAL_SSH_ASKPASS_SOCKET` (3 second
-/// read timeout), reads at most 16 KiB and writes the secret to stdout for
-/// OpenSSH. Prints nothing else, and nothing on failure.
+/// Connects to the socket named by `INFRATERNAL_SSH_ASKPASS_SOCKET`, reads at
+/// most 16 KiB and writes the secret to stdout for OpenSSH. Prints nothing
+/// else, and nothing on failure. See [`receive_reply`] for why the read has no
+/// deadline of its own.
 /// # Errors
 /// Refuses missing/oversized socket paths, unavailable helpers or oversized replies.
 pub fn askpass_reply() -> std::io::Result<()> {
     let path = std::env::var_os("INFRATERNAL_SSH_ASKPASS_SOCKET")
         .ok_or_else(|| std::io::Error::other("SSH prompt unavailable"))?;
-    if path.len() > 108 {
+    let secret = receive_reply(std::path::Path::new(&path))?;
+    std::io::stdout().write_all(secret.expose())
+}
+
+/// Reads the one reply the server serves on the prompt socket at `path`.
+///
+/// There is no read deadline here, on purpose (#798). Every caller that runs
+/// this helper already bounds the whole OpenSSH run and kills its process
+/// group, this helper included, when that bound passes: `execute_prompt`'s
+/// 10 s around ssh-add, and the master's command timeout. Before replying,
+/// the server checks the helper's identity, which hashes its executable; on a
+/// starved host that took longer than the 3 s this read used to allow. The
+/// helper then gave up, and ssh-add reported a correct passphrase as
+/// "refused". Now a late reply still arrives, and one that never comes ends as
+/// the caller's "timed out".
+///
+/// # Errors
+/// Refuses paths too long for a socket address, failed reads, and empty or
+/// oversized replies.
+fn receive_reply(path: &std::path::Path) -> std::io::Result<Secret> {
+    if path.as_os_str().len() > 108 {
         return Err(std::io::Error::other("SSH prompt unavailable"));
     }
     let stream = std::os::unix::net::UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     // Read into one wiped buffer sized for the largest accepted reply, so no
     // reallocation leaves part of the secret in freed memory, and an error
     // part-way through still wipes what arrived (#559 L2).
@@ -550,7 +570,7 @@ pub fn askpass_reply() -> std::io::Result<()> {
     if secret.expose().is_empty() || secret.expose().len() > 16 * 1024 {
         return Err(std::io::Error::other("SSH prompt unavailable"));
     }
-    std::io::stdout().write_all(secret.expose())
+    Ok(secret)
 }
 
 /// Use a short runtime root for sockets; persistent data paths never enter `sun_path`.
@@ -683,5 +703,34 @@ mod tests {
             !status.success(),
             "the password was served without approval"
         );
+    }
+
+    /// A reply that arrives after the old 3 s read bound is still delivered,
+    /// not dropped (#798). Dropping it made ssh-add report a correct
+    /// passphrase as refused whenever the server was slow to answer.
+    #[test]
+    fn a_late_reply_is_still_delivered() {
+        let root = std::env::temp_dir().join(format!(
+            "l-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let root = Root(root);
+        let path = root.0.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // The defect is a fixed read bound in the reader: only a reply
+            // later than that bound shows it, and nothing can signal "late".
+            // sleep: outlasts the old 3 s read bound; nothing signals lateness.
+            std::thread::sleep(Duration::from_millis(3_500));
+            stream.write_all(b"late-secret").unwrap();
+        });
+        let reply = receive_reply(&path).expect("a late reply must still be read");
+        assert_eq!(reply.expose(), b"late-secret");
+        server.join().unwrap();
     }
 }
