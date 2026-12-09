@@ -49,8 +49,9 @@
 # Options:
 #   --apply                  act; without it the script only prints what it would do.
 #   --only PART              run only this part (repeatable): branches, worktrees, targets.
-#   --repo DIR               the infraternal checkout whose remote and worktrees to sweep
-#                            (default: the main worktree of the repository holding this script).
+#   --repo DIR               any worktree of the infraternal checkout to sweep; its main worktree
+#                            is used (default: the repository holding this script). A checkout
+#                            whose origin is not infraternal is refused.
 #   --host USER@HOST         a build host to sweep targets on and to read processes from
 #                            (repeatable; default: infraternal@build-std and
 #                            infraternal@build-compute01.vpn.kayg.org). Reached with
@@ -119,11 +120,15 @@ done
 
 # The main worktree is the first entry of `git worktree list`; sweeping from inside a linked
 # worktree must still see all of them.
-if [ -z "$repo" ]; then
-  here=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
-  repo=$(git -C "$here" worktree list --porcelain | awk '/^worktree / && !n++ {print substr($0,10)}')
-fi
+# Whatever --repo names (a linked worktree, a symlink, a trailing slash), repo becomes the main
+# worktree path exactly as git prints it, so comparing it with the other entries is exact.
+[ -n "$repo" ] || repo=$(dirname "$0")
 git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || die "not a git checkout: $repo"
+repo=$(git -C "$repo" worktree list --porcelain | awk '/^worktree / && !n++ {print substr($0,10)}')
+[ -d "$repo" ] || die "cannot find the main worktree"
+# Only infraternal is swept; another project's checkout is refused even when named explicitly.
+origin_url=$(git -C "$repo" remote get-url origin 2>/dev/null) || die "no origin remote in $repo"
+[[ $origin_url =~ (^|[/:])infraternal(\.git)?/?$ ]] || die "origin is not infraternal: $origin_url"
 
 mkdir -p "$log_dir"
 log="$log_dir/sweep-$(date -u +%Y%m%dT%H%M%SZ).log"
@@ -184,11 +189,16 @@ if wants branches || wants worktrees; then
   [ $procs_ok -eq 1 ] || failed=1
 fi
 
-# worktree_rows: path<TAB>branch<TAB>head for every linked worktree (main checkout excluded).
+# worktree_rows: path, head and branch (empty when detached) for every linked worktree, joined
+# by the unit separator \x1f. A tab would not do: it is IFS whitespace, so `read` would merge
+# the empty branch field of a detached worktree into its neighbour. Read rows with
+# `IFS=$'\x1f' read -r p h b`. The main checkout, locked and prunable worktrees are left out:
+# git refuses to remove the first two, and the last has no directory.
 worktree_rows() {
   git -C "$repo" worktree list --porcelain | awk -v main="$repo" '
     /^worktree /{p=substr($0,10)} /^HEAD /{h=$2} /^branch /{b=substr($2,12)}
-    /^detached/{b=""} /^$/{if (p != main) print p "\t" b "\t" h; p=""; b=""; h=""}'
+    /^locked/ || /^prunable/{skip=1}
+    /^$/{if (p != "" && p != main && !skip) printf "%s\x1f%s\x1f%s\n", p, h, b; p=""; b=""; h=""; skip=0}'
 }
 
 # worktree_busy PATH: true when a process holds the worktree or it changed within the idle
@@ -212,7 +222,7 @@ if wants branches && [ $procs_ok -eq 0 ]; then
   say "== branches: skipped, a host's processes could not be read"
 elif wants branches; then
   say "== branches merged into origin/dev"
-  busy_branches=$(worktree_rows | while IFS=$'\t' read -r p b _; do
+  busy_branches=$(worktree_rows | while IFS=$'\x1f' read -r p _ b; do
     [ -n "$b" ] && worktree_busy "$p" && echo "$b"; done || true)
   recent=$(( $(date +%s) - wt_idle * 3600 ))
   # Process substitution, not a pipe: the loop must run in this shell so `failed=1` survives.
@@ -235,7 +245,7 @@ fi
 
 if wants worktrees; then
   say "== worktrees"
-  while IFS=$'\t' read -r p b h; do
+  while IFS=$'\x1f' read -r p h b; do
     [ -d "$p" ] || continue
     if [ $include_bb -eq 0 ] && [[ $p == "$HOME"/.bb/* ]]; then continue; fi
     git -C "$repo" merge-base --is-ancestor "$h" origin/dev 2>/dev/null || continue
