@@ -423,3 +423,133 @@ fn every_later_window_list_passes_the_helpers_validator() {
     );
     crate::protocol::validate_command(Kind::List, &later).unwrap();
 }
+
+/// While a session's input is refused, a fresh helper is asked at once, then, while each question
+/// is answered, after 2, 4, 8, 16 and at most 30 s; clearing the refusal (an accepted input or the
+/// live helper's yes) starts the pace over (#580). Time is passed in, so nothing here waits.
+#[test]
+fn the_fresh_accessibility_check_is_paced_and_resets_with_the_refusal() {
+    let metadata = Metadata::new(start(), 0);
+    let t0 = tokio::time::Instant::now();
+    let at = |seconds: u64| t0 + std::time::Duration::from_secs(seconds);
+    let mut asked = Vec::new();
+    for second in 0..=90 {
+        if metadata.fresh_check_due(at(second)) {
+            metadata.fresh_check_answered(at(second));
+            asked.push(second);
+        }
+    }
+    assert_eq!(asked, [0, 2, 6, 14, 30, 60, 90]);
+    // A cleared refusal resets the pace only when there was one to clear.
+    metadata.clear_input_refusal();
+    assert!(
+        !metadata.fresh_check_due(at(91)),
+        "nothing was refused, so the pace stays"
+    );
+    metadata.latch_missing_permission("accessibility");
+    metadata.clear_input_refusal();
+    assert!(
+        metadata.fresh_check_due(at(91)),
+        "a cleared refusal starts the pace over"
+    );
+    assert!(!metadata.fresh_check_due(at(92)));
+    assert!(metadata.fresh_check_due(at(93)));
+}
+
+/// Only a live no beside a fresh yes means the live helper cannot see the grant (#580): a fresh
+/// no (nothing granted yet) or an unreadable reply never retires the live helper.
+#[test]
+fn only_a_fresh_yes_against_a_live_no_marks_the_helper_stale() {
+    let status = |allowed: Value| json!({"state": "on", "input": {"accessibility": allowed}});
+    assert!(stale_helper(&status(json!(false)), &status(json!(true))));
+    assert!(!stale_helper(&status(json!(false)), &status(json!(false))));
+    assert!(!stale_helper(&status(json!(true)), &status(json!(true))));
+    assert!(!stale_helper(
+        &status(json!(false)),
+        &json!({"state": "off"})
+    ));
+    assert!(!stale_helper(&status(json!(false)), &status(json!("yes"))));
+}
+
+/// A session whose input was refused for want of Accessibility, with its metadata.
+fn refused_metadata() -> Metadata {
+    let metadata = Metadata::new(start(), 0);
+    metadata.latch_missing_permission("accessibility");
+    assert!(metadata.input_refused());
+    metadata
+}
+
+/// A helper status that reports Accessibility as `allowed`.
+fn accessibility(allowed: bool) -> Value {
+    json!({"state": "on", "input": {"accessibility": allowed}})
+}
+
+/// The clock's recheck while input is refused (#580): a live yes clears the refusal without
+/// asking a fresh helper; a live no asks a fresh helper when one is due, and only its yes retires
+/// the live helper; the next question waits for the pace.
+#[tokio::test]
+async fn a_live_no_asks_a_fresh_helper_and_its_yes_retires_the_live_one() {
+    let t0 = tokio::time::Instant::now();
+    let asked = std::cell::Cell::new(0);
+    let fresh = |allowed: bool| {
+        asked.set(asked.get() + 1);
+        std::future::ready(Ok(accessibility(allowed)))
+    };
+
+    let metadata = refused_metadata();
+    let decision = recheck_refused(&metadata, accessibility(true), t0, || fresh(true)).await;
+    assert_eq!(decision, Recheck::Allowed(accessibility(true)));
+    assert_eq!(asked.get(), 0, "a live yes needs no fresh helper");
+    assert!(!metadata.input_refused(), "a live yes clears the refusal");
+
+    let metadata = refused_metadata();
+    let decision = recheck_refused(&metadata, accessibility(false), t0, || fresh(false)).await;
+    assert_eq!(
+        decision,
+        Recheck::Refused,
+        "a fresh no keeps the live helper"
+    );
+    assert_eq!(asked.get(), 1);
+
+    let metadata = refused_metadata();
+    let decision = recheck_refused(&metadata, accessibility(false), t0, || fresh(true)).await;
+    assert_eq!(decision, Recheck::RetireHelper);
+    assert_eq!(asked.get(), 2);
+    let decision = recheck_refused(&metadata, accessibility(false), t0, || fresh(true)).await;
+    assert_eq!(
+        decision,
+        Recheck::Refused,
+        "the next question waits for the pace"
+    );
+    assert_eq!(asked.get(), 2);
+    assert!(
+        metadata.input_refused(),
+        "only an accepted input or a live yes clears it"
+    );
+}
+
+/// A fresh helper that could not answer does not grow the pace (#580): the question is due again
+/// two seconds later, and the pace grows only from the first answered question.
+#[tokio::test]
+async fn a_failed_fresh_question_retries_without_growing_the_pace() {
+    let t0 = tokio::time::Instant::now();
+    let at = |seconds: u64| t0 + std::time::Duration::from_secs(seconds);
+    let metadata = refused_metadata();
+    let failed = || std::future::ready(Err(PluginError::Rejected));
+    let decision = recheck_refused(&metadata, accessibility(false), at(0), failed).await;
+    assert_eq!(decision, Recheck::Refused);
+    assert!(
+        !metadata.fresh_check_due(at(1)),
+        "a failed question still waits"
+    );
+    let answered = || std::future::ready(Ok(accessibility(false)));
+    assert_eq!(
+        recheck_refused(&metadata, accessibility(false), at(2), answered).await,
+        Recheck::Refused
+    );
+    assert!(!metadata.fresh_check_due(at(3)));
+    assert!(
+        metadata.fresh_check_due(at(4)),
+        "the first answered question waits two seconds: the failure did not grow the gap"
+    );
+}

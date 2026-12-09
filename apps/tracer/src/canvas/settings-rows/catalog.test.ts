@@ -169,3 +169,11 @@ test("a window with nothing to show is hidden, and shows again once its source h
   // Hidden windows cannot be reached by name either (⌘K, deep links).
   expect(locate(visibleMap(true, showing()), "mesh.keys")).toBeUndefined();
 });
+
+test("the server's Screen sharing switch says it is for everyone, not for this browser (#580)", () => {
+  // The row is the server's `desktop` feature switch; the per-browser one lives in Terminal › Hosts. JSCREEN-E2E found the
+  // old wording ("in this browser") sent the owner to the wrong switch.
+  const explain = SETTING_DEFS["app-windows"]!.explain;
+  expect(explain).not.toContain("browser");
+  expect(explain).toContain("everyone on this server");
+});

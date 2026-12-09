@@ -34,6 +34,9 @@ mod user_host_cli;
 /// Whether an installed release set is the one `up` would install now: bytes, type, owner, modes.
 #[cfg(any(test, all(machine_up, target_os = "macos")))]
 mod install_check;
+/// The macOS permission guide's flow and words (D238, #580).
+#[cfg(any(test, all(machine_up, target_os = "macos")))]
+mod macos_permissions;
 /// Checks and plans moving a user service to the system service (#795).
 #[cfg(feature = "remote")]
 mod move_to_system;
@@ -491,6 +494,16 @@ fn dispatch_action(
             }
         }
         CliHandler::Up | CliHandler::UpSystem => dispatch_up_action(action, matches, json_output),
+        CliHandler::Permissions => {
+            #[cfg(all(machine_up, target_os = "macos"))]
+            {
+                up::macos_user::permissions::run_command(json_output)
+            }
+            #[cfg(not(all(machine_up, target_os = "macos")))]
+            {
+                run_unavailable(action, json_output)
+            }
+        }
         CliHandler::ServerPlugin => {
             #[cfg(feature = "release")]
             {

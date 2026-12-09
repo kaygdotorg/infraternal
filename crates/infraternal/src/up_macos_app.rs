@@ -673,7 +673,7 @@ fn restart_agent(paths: &Paths, uid: u32) -> io::Result<()> {
 
 /// The installed capture app's program, if this install has app windows.
 #[cfg(feature = "desktop")]
-fn capture_executable(paths: &Paths) -> Option<std::path::PathBuf> {
+pub(super) fn capture_executable(paths: &Paths) -> Option<std::path::PathBuf> {
     Some(
         paths
             .capture_app
@@ -684,7 +684,7 @@ fn capture_executable(paths: &Paths) -> Option<std::path::PathBuf> {
 
 /// A build without app windows installs no capture app.
 #[cfg(not(feature = "desktop"))]
-fn capture_executable(_paths: &Paths) -> Option<std::path::PathBuf> {
+pub(super) fn capture_executable(_paths: &Paths) -> Option<std::path::PathBuf> {
     None
 }
 

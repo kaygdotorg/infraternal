@@ -53,6 +53,7 @@ flags and wording. This is the map:
 | `sessions` | saved-session automation on this host (below) |
 | `up <server>` | join this Linux host or Mac to a server |
 | `uninstall` | review and remove the local install, with `--system` for system installs in scripts |
+| `permissions` | on a Mac: check Local Network, Screen Recording and Accessibility, and on a terminal guide each one that is off |
 | `agent join`, `agent run` | enrol this host and keep the infraternal agent connected |
 | `agent move-to-system` | move this account's Linux user service to the system service, keeping the host: approve the printed link with your passkey, then type the password for sudo, doas or su (sealed in the terminal, never sent readable). Needs a `hosts:write` sign-in and closed terminals; the session directory is kept, not moved. `--dry-run` only checks and shows the steps (#795) |
 | `mesh status`, `mesh up`, `mesh down` | this host's Mesh node |
@@ -239,6 +240,17 @@ default. Run it as the person who uses the Mac, without `sudo`:
   identity. macOS may ask about Local Network access again, because it tracks
   the program by its new identifier (`kayg.infraternal`); click Allow.
   Removal takes both the old and the new pieces.
+- Permissions (D238, #580): on a terminal, `up` names each macOS permission
+  that is off in one line, opens its System Settings pane and waits for it,
+  and says it is granted only when the process that uses it sees the grant.
+  Local Network comes first. If the release includes screen sharing, `up`
+  then asks whether to set up Screen Recording and Accessibility for
+  `InfraternalCaptureHelper`. `infraternal permissions` runs the same check
+  later. With `--json`, a pipe or CI, both only report: nothing is opened and
+  macOS shows no prompt. `infraternal permissions` exits 5 while a permission
+  is off. macOS also asks, the first time a window is shared, whether the
+  capture app may skip its window picker. That question has no Settings pane
+  and no way to check it in advance, so the CLI only says to choose Allow.
 - To remove it, run
   `infraternal uninstall`
   as the same person. It stops the agent, which drops the mesh interface and
