@@ -48,14 +48,13 @@ pub const STALE_ABANDON_EXIT_CODE: u8 = 75;
 /// does what `setpriv --reuid --regid --init-groups` did, without depending
 /// on a tool at a fixed path. Groups go first, because only root may set
 /// them, and the user goes last, because after it nothing can be undone. The
-/// result is then checked: no id may still be root.
+/// result is then checked ([`became_exactly`]): every user id is the account's
+/// and every group id is the account's group.
 ///
 /// # Errors
 /// Not root, `uid` is root or unknown, or one of the calls failed.
 pub fn become_account(uid: u32) -> io::Result<nix::unistd::User> {
-    use nix::unistd::{
-        Gid, Uid, User, getgrouplist, getresgid, getresuid, setgid, setgroups, setuid,
-    };
+    use nix::unistd::{Uid, User, getgrouplist, getresgid, getresuid, setgid, setgroups, setuid};
     if !Uid::effective().is_root() || uid == 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -68,16 +67,26 @@ pub fn become_account(uid: u32) -> io::Result<nix::unistd::User> {
     setuid(account.uid)?;
     let users = getresuid()?;
     let group_ids = getresgid()?;
-    let root_group = Gid::from_raw(0);
-    if [users.real, users.effective, users.saved]
-        .iter()
-        .any(|id| id.is_root())
-        || (account.gid != root_group
-            && [group_ids.real, group_ids.effective, group_ids.saved].contains(&root_group))
-    {
+    if !became_exactly(
+        &account,
+        [users.real, users.effective, users.saved],
+        [group_ids.real, group_ids.effective, group_ids.saved],
+    ) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(account)
+}
+
+/// Whether the real, effective and saved user ids are all `account`'s uid and
+/// the three group ids all its primary group. Comparing with the account,
+/// rather than only ruling out root, also catches a drop that left any other
+/// id behind.
+fn became_exactly(
+    account: &nix::unistd::User,
+    users: [nix::unistd::Uid; 3],
+    groups: [nix::unistd::Gid; 3],
+) -> bool {
+    users.iter().all(|id| *id == account.uid) && groups.iter().all(|id| *id == account.gid)
 }
 
 /// The result of a completed abandonment unit.
@@ -331,6 +340,39 @@ mod tests {
             assert_eq!(
                 become_account(me).unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    /// The drop counts only when every id is exactly the account's: a root id, another
+    /// account's id or a left-over group in any of the three slots fails.
+    #[test]
+    fn the_drop_must_land_on_exactly_the_account() {
+        use nix::unistd::{Gid, Uid};
+        let mut account = nix::unistd::User::from_uid(Uid::current())
+            .unwrap()
+            .expect("the test's own account");
+        account.uid = Uid::from_raw(1000);
+        account.gid = Gid::from_raw(100);
+        let u = Uid::from_raw;
+        let g = Gid::from_raw;
+        assert!(became_exactly(&account, [u(1000); 3], [g(100); 3]));
+        for users in [
+            [u(0), u(1000), u(1000)],
+            [u(1000), u(0), u(1000)],
+            [u(1000), u(1000), u(0)],
+            [u(1000), u(1000), u(1001)],
+        ] {
+            assert!(!became_exactly(&account, users, [g(100); 3]), "{users:?}");
+        }
+        for groups in [
+            [g(0), g(100), g(100)],
+            [g(100), g(100), g(0)],
+            [g(100), g(101), g(100)],
+        ] {
+            assert!(
+                !became_exactly(&account, [u(1000); 3], groups),
+                "{groups:?}"
             );
         }
     }
