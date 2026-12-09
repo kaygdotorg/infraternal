@@ -49,6 +49,20 @@ export interface LivePrivilegeDeps {
   onHostsChange(listener: () => void): () => void;
   /** The signed-in account may manage hosts (the server still decides). */
   canManage(): boolean;
+  /** Replacements for the network, the passkey prompt and the poll interval, for unit tests only. The product leaves them out. */
+  ports?: LivePrivilegePorts;
+}
+
+/** The outside world the service talks to; each member defaults to the real one. */
+export interface LivePrivilegePorts {
+  /** One POST to `/remote/hosts/privilege/<path>`. */
+  post?(path: string, body: unknown): Promise<Answer>;
+  /** The passkey prompt for the attempt's request. */
+  passkey?(publicKey: Record<string, unknown>): Promise<unknown>;
+  /** The proof `finish` takes for a passkey answer, or undefined when the answer isn't a passkey assertion. */
+  proof?(credential: unknown): Record<string, unknown> | undefined;
+  /** How often a running upgrade is checked, in milliseconds. */
+  pollMs?: number;
 }
 
 /** The live service, plus whether a host is one this person could raise from here at all. */
@@ -58,10 +72,10 @@ export interface LivePrivilege extends PrivilegeService {
 }
 
 /** A server answer: its status and its JSON body when there is one. */
-interface Answer { status: number; body: Record<string, unknown> }
+export interface Answer { status: number; body: Record<string, unknown> }
 
 /** One same-origin POST with the session cookie. Never throws for an HTTP status; a network failure is status 0. */
-async function post(path: string, body: unknown): Promise<Answer> {
+async function postToServer(path: string, body: unknown): Promise<Answer> {
   try {
     const response = await fetch(`/remote/hosts/privilege/${path}`, {
       method: "POST", credentials: "same-origin", cache: "no-store", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
@@ -88,6 +102,12 @@ const clock = (unixSeconds: number): string => new Date(unixSeconds * 1000).toLo
 
 /** Builds the product's privilege service over the server's endpoints. */
 export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
+  const post = deps.ports?.post ?? postToServer;
+  const passkey = (ready: Ready): Promise<unknown> => deps.ports?.passkey
+    ? deps.ports.passkey(ready.approval.options.publicKey)
+    : navigator.credentials.get({ publicKey: requestOptions(ready.approval.options.publicKey) });
+  const proofOf = deps.ports?.proof ?? ((credential: unknown) => credential instanceof PublicKeyCredential ? credentialProof(credential) : undefined);
+  const pollMs = deps.ports?.pollMs ?? POLL_MS;
   const prepared = new Map<string, Prepared>();
   const entry = (id: string): HostEntry | undefined => deps.hosts().find((host) => host.id === id);
   const nameOf = (id: string): string => entry(id)?.name ?? id;
@@ -141,8 +161,11 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     }
     return { refusal: refusalFor(id, answer.body) ?? refused(`The server couldn't start this for ${nameOf(id)}. Nothing was changed.`) };
   };
-  /** Gives back an attempt that will not be used. */
-  const cancel = (ready: Ready): void => { void post("cancel", { attempt: ready.attempt }); };
+  /**
+   * Gives back an attempt that will not be used. The promise settles once the server has answered: a `begin` for the same
+   * host must wait for it, or the server still holds the old attempt and refuses the new one as busy (409).
+   */
+  const cancel = (ready: Ready): Promise<void> => post("cancel", { attempt: ready.attempt }).then(() => undefined);
   const isReady = (value: Ready | Refusal | undefined): value is Ready => value !== undefined && "attempt" in value;
 
   /** Opens (or reuses a fresh) attempt for `id`; resolves with the refusal when the host can't go on now. */
@@ -150,8 +173,9 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     const held = prepared.get(id);
     const fresh = held && (!held.value || (isReady(held.value) && Date.now() - held.value.at < PREPARED_FOR_MS));
     if (!fresh) {
-      if (held?.value && isReady(held.value)) cancel(held.value);
-      const next: Prepared = { promise: begin(id) };
+      // A stale attempt is given back first, and the new one opened only once the server has let go of it.
+      const gaveBack = held?.value && isReady(held.value) ? cancel(held.value) : Promise.resolve();
+      const next: Prepared = { promise: gaveBack.then(() => begin(id)) };
       next.promise = next.promise.then((value) => { next.value = value; return value; });
       prepared.set(id, next);
     }
@@ -163,7 +187,7 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     const until = Date.now() + FOLLOW_FOR_MS;
     let misses = 0;
     while (Date.now() < until) {
-      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
       const answer = await post("status", { attempt });
       if (answer.status !== 200) {
         // The server restarting or the link dropping is not an answer: keep asking for a while.
@@ -183,24 +207,26 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
   };
 
   /** A try whose password, if any, is already sealed: from here on no plaintext is held. */
-  interface SealedTry { ready: Ready; sealed: string | undefined; assertion: Promise<Credential | null> }
+  interface SealedTry { ready: Ready; sealed: string | undefined; assertion: Promise<unknown> }
 
   /**
    * Opens the attempt if it isn't open yet, then seals the password to the host's one-use key. This is the only frame that
    * holds the password after `attempt` returns, and it lets go of it (`secret = ""`) as soon as the sealed bytes exist or
    * sealing failed, so the plaintext never waits through the passkey prompt, `finish` or the minutes of `follow`.
    */
-  const sealTry = async (id: string, secret: string, ready: Ready | undefined, assertion: Promise<Credential | null> | undefined): Promise<SealedTry | Outcome> => {
+  const sealTry = async (id: string, secret: string, ready: Ready | undefined, assertion: Promise<unknown> | undefined, gaveBack?: Promise<void>): Promise<SealedTry | Outcome> => {
     if (!ready) {
+      // A stale attempt that was given back must be gone on the server before a new one is opened.
+      await gaveBack;
       const opened = await (prepared.get(id)?.promise ?? begin(id));
       prepared.delete(id);
       if (!isReady(opened)) { secret = ""; return opened.refusal; }
       ready = opened;
-      assertion = navigator.credentials.get({ publicKey: requestOptions(ready.approval.options.publicKey) });
+      assertion = passkey(ready);
     }
     const method = sealOf(ready.word);
     if (!method) { secret = ""; return { ready, sealed: undefined, assertion: assertion! }; }
-    if (!secret) { cancel(ready); return refused("Type the password first."); }
+    if (!secret) { void cancel(ready); return refused("Type the password first."); }
     let sealed: string;
     try {
       sealed = await sealPassword(ready.sealKey ?? "", { host: id, attempt: ready.attempt, method }, secret);
@@ -208,7 +234,7 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
       secret = "";
       // The passkey prompt may still be showing: let it end before saying why nothing was sent.
       await assertion!.catch(() => null);
-      cancel(ready);
+      void cancel(ready);
       return refused("This browser can't seal the password for the host (it needs X25519). Nothing was sent.");
     }
     secret = "";
@@ -217,18 +243,18 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
 
   /** The rest of a sealed try: the passkey's answer, `finish`, then following the upgrade. It never sees the password. */
   const completeTry = async (id: string, { ready, sealed, assertion }: SealedTry, stage: ((stage: Stage) => void) | undefined): Promise<Outcome> => {
-    let credential: Credential | null;
+    let proof: Record<string, unknown> | undefined;
     try {
-      credential = await assertion;
+      proof = proofOf(await assertion);
     } catch {
-      credential = null;
+      proof = undefined;
     }
-    if (!(credential instanceof PublicKeyCredential)) {
-      cancel(ready);
+    if (!proof) {
+      void cancel(ready);
       return refused("The passkey wasn't confirmed, so nothing was changed. Try again and confirm with your passkey.");
     }
     stage?.("checking");
-    const answer = await post("finish", { attempt: ready.attempt, ceremony: ready.approval.ceremony, proof: credentialProof(credential), ...(sealed ? { sealed } : {}) });
+    const answer = await post("finish", { attempt: ready.attempt, ceremony: ready.approval.ceremony, proof, ...(sealed ? { sealed } : {}) });
     if (answer.status !== 200) return statusRefusal(id, answer.status);
     if (answer.body.outcome === "started") return follow(id, ready.attempt, stage);
     return refusalFor(id, answer.body) ?? refused(`That didn't work, and nothing was changed on ${nameOf(id)}. Try again.`);
@@ -262,25 +288,26 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
       const held = prepared.get(id);
       prepared.delete(id);
       if (!held) return;
-      if (held.value) { if (isReady(held.value)) cancel(held.value); }
-      else void held.promise.then((value) => { if (isReady(value)) cancel(value); });
+      if (held.value) { if (isReady(held.value)) void cancel(held.value); }
+      else void held.promise.then((value) => isReady(value) ? cancel(value) : undefined);
     },
     attempt(id, _method, secret, stage) {
       // Start the passkey prompt now, inside the person's tap, when the attempt is ready; otherwise after it is.
       const held = prepared.get(id);
       let ready: Ready | undefined;
-      let assertion: Promise<Credential | null> | undefined;
+      let assertion: Promise<unknown> | undefined;
+      let gaveBack: Promise<void> | undefined;
       if (held?.value && isReady(held.value) && Date.now() - held.value.at < PREPARED_FOR_MS) {
         ready = held.value;
         prepared.delete(id);
-        assertion = navigator.credentials.get({ publicKey: requestOptions(ready.approval.options.publicKey) });
+        assertion = passkey(ready);
       } else if (held?.value) {
         prepared.delete(id);
-        if (isReady(held.value)) cancel(held.value);
+        if (isReady(held.value)) gaveBack = cancel(held.value);
         else return Promise.resolve(held.value.refusal);
       }
       // `secret` goes straight into the sealing frame; the continuation below doesn't capture it.
-      return sealTry(id, secret, ready, assertion).then((result) => "ok" in result ? result : completeTry(id, result, stage));
+      return sealTry(id, secret, ready, assertion, gaveBack).then((result) => "ok" in result ? result : completeTry(id, result, stage));
     },
     onChange: (listener) => deps.onHostsChange(listener),
   };

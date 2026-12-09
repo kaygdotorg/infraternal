@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * Unit tests for the live privilege service (`privilege-live.on-demand.ts`, #824). They swap the network and the passkey
+ * prompt for test ports, so the order of the server calls can be checked without a browser or a server.
+ */
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
+import type { HostEntry } from "./adapter";
+import { createLivePrivilege, type Answer, type LivePrivilegePorts } from "./privilege-live.on-demand";
+
+/** The routed host's id. */
+const HOST = "33333333-3333-4333-8333-333333333333";
+/** The routed host: a rootless Linux machine this account manages. */
+const host = { id: HOST, name: "build-07", mode: "rootless", platform: "linux", online: true } as unknown as HostEntry;
+
+/** A `begin` answer for a passwordless host, so no seal key is needed. */
+const ready = (attempt: string): Answer => ({
+  status: 200,
+  body: { attempt, method: "sudo-nopasswd", sealKey: null, approval: { ceremony: `c-${attempt}`, options: { publicKey: {} } } },
+});
+
+/** A gate the test opens by hand, to hold one server call pending. */
+function gate(): { promise: Promise<void>; open(): void } {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => { open = resolve; });
+  return { promise, open };
+}
+
+/** Lets every already-settled continuation run. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/** A service over recorded test ports; `cancelGate` holds every `cancel` until it is opened. */
+function service(ports: Partial<LivePrivilegePorts> = {}, cancelGate?: Promise<void>) {
+  const calls: string[] = [];
+  let begun = 0;
+  const live = createLivePrivilege({
+    hosts: () => [host],
+    onHostsChange: () => () => undefined,
+    canManage: () => true,
+    ports: {
+      async post(path: string): Promise<Answer> {
+        calls.push(path);
+        if (path === "begin") return ready(`a${++begun}`);
+        if (path === "cancel") { await cancelGate; calls.push("cancel-done"); return { status: 204, body: {} }; }
+        if (path === "finish") return { status: 200, body: { outcome: "started" } };
+        if (path === "status") return { status: 200, body: { step: "done" } };
+        return { status: 200, body: {} };
+      },
+      passkey: async () => ({}),
+      proof: () => ({ id: "proof" }),
+      pollMs: 1,
+      ...ports,
+    },
+  });
+  return { live, calls };
+}
+
+describe("a stale prepared attempt", () => {
+  let now = 1_000_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  afterEach(() => { now = 1_000_000; });
+  afterAll(() => { clock.mockRestore(); });
+
+  test("prepare opens the new attempt only after the server let go of the old one", async () => {
+    const held = gate();
+    const { live, calls } = service({}, held.promise);
+    await live.prepare!(HOST);
+    expect(calls).toEqual(["begin"]);
+    now += 91_000;
+    const second = live.prepare!(HOST);
+    await settle();
+    expect(calls).toEqual(["begin", "cancel"]);
+    held.open();
+    await second;
+    expect(calls).toEqual(["begin", "cancel", "cancel-done", "begin"]);
+  });
+
+  test("attempt opens the new attempt only after the server let go of the old one", async () => {
+    const held = gate();
+    const { live, calls } = service({}, held.promise);
+    await live.prepare!(HOST);
+    now += 91_000;
+    const outcome = live.attempt(HOST, "sudo", "");
+    await settle();
+    expect(calls).toEqual(["begin", "cancel"]);
+    held.open();
+    expect(await outcome).toEqual({ ok: true });
+    expect(calls.slice(0, 4)).toEqual(["begin", "cancel", "cancel-done", "begin"]);
+  });
+});
