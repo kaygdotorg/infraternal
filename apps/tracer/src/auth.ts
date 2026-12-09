@@ -604,7 +604,7 @@ export interface ActionApprovalReview {
   user_code: string;
   expires: number;
   action: {
-    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "mesh.node.delete" | "security.admin-window.update";
+    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "remote.host.promote" | "mesh.node.delete" | "security.admin-window.update";
     username?: string;
     role?: "admin" | "member";
     host?: string;

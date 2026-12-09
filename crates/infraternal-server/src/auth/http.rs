@@ -43,6 +43,8 @@ pub(crate) fn router_with_invitation_issuer(
         invitation_issuer,
         people_removal: None,
         host_removal: None,
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        host_promotion: None,
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -57,6 +59,9 @@ pub(crate) fn runtime_router(
     agent: crate::embedded::EmbeddedAgent,
     hosts: crate::remote_runtime::RemoteHosts,
     host_removal: Option<crate::remote_removal::Removal>,
+    #[cfg(all(feature = "ssh", feature = "remote"))] host_promotion: Option<
+        crate::host_promotion_cli::CliPromotions,
+    >,
 ) -> Router {
     router_with_state(HttpState {
         auth,
@@ -65,6 +70,8 @@ pub(crate) fn runtime_router(
             store, agent, hosts,
         )),
         host_removal,
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        host_promotion,
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -81,6 +88,9 @@ struct HttpState {
     /// Executes the exact host removal claimed during the shared approval finish.
     #[cfg(feature = "remote")]
     host_removal: Option<crate::remote_removal::Removal>,
+    /// Begins and finishes the promotions a host's terminal asked for (#795).
+    #[cfg(all(feature = "ssh", feature = "remote"))]
+    host_promotion: Option<crate::host_promotion_cli::CliPromotions>,
     /// Open QR unlock requests (#609).
     #[cfg(feature = "secrets")]
     unlock: SecretsUnlock,
@@ -97,6 +107,8 @@ impl HttpState {
             people_removal: None,
             #[cfg(feature = "remote")]
             host_removal: None,
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            host_promotion: None,
             #[cfg(feature = "secrets")]
             unlock: SecretsUnlock::default(),
         }
@@ -212,6 +224,26 @@ struct ApprovalPoll {
     token: String,
     #[serde(default)]
     wait: bool,
+}
+
+/// The host a terminal asks to move to the system service (#795).
+#[cfg(all(feature = "ssh", feature = "remote"))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostPromoteStart {
+    host_id: uuid::Uuid,
+}
+
+/// The terminal's next step of an approved move: the request and, for `finish`, the password
+/// sealed to the attempt's one-use key (absent for passwordless sudo). Deliberately without
+/// Debug, so the sealed bytes cannot be logged by accident (#795).
+#[cfg(all(feature = "ssh", feature = "remote"))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostPromoteStep {
+    token: String,
+    #[serde(default)]
+    sealed: Option<String>,
 }
 
 /// Passkey proof for the shared ceremony started for one action request.
@@ -737,6 +769,41 @@ async fn execute(
                 .await?;
             return Ok((StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response());
         }
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        "host-promote-start" => {
+            let b: HostPromoteStart = body(value)?;
+            let key = command_bearer(headers)?;
+            let challenge = auth
+                .action_approvals
+                .start_host_promote(auth, key, b.host_id, approval_source(headers, source), now)
+                .await?;
+            return Ok((StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response());
+        }
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        "host-promote-finish" | "host-promote-status" => {
+            let cli = state
+                .host_promotion
+                .as_ref()
+                .ok_or(Error::RemoteUnavailable)?;
+            let key = super::hash(command_bearer(headers)?);
+            let (person, _) = auth.api_authorize_context(&key, "hosts:write").await?;
+            let b: HostPromoteStep = body(value)?;
+            // The same bound as the browser's finish: a seal is far smaller.
+            if b.sealed.as_ref().is_some_and(|sealed| sealed.len() > 4096) {
+                return Err(Error::Invalid);
+            }
+            let request = super::hash(&b.token);
+            let step = if action == "host-promote-finish" {
+                cli.finish(&request, &key, &person, b.sealed, now).await
+            } else {
+                cli.status(&request, &key, &person, now).await
+            };
+            step.map_err(|refused| match refused {
+                crate::host_promotion::Refused::Forbidden => Error::Denied,
+                crate::host_promotion::Refused::Busy => Error::Conflict,
+                crate::host_promotion::Refused::Unavailable => Error::RemoteUnavailable,
+            })?
+        }
         #[cfg(feature = "remote")]
         "people-command-result" => {
             let key = command_bearer(headers)?;
@@ -823,6 +890,8 @@ async fn execute(
                     auth,
                     removal,
                     state.host_removal.as_ref(),
+                    #[cfg(all(feature = "ssh", feature = "remote"))]
+                    state.host_promotion.as_ref(),
                     cookie(headers)?,
                     &b.token,
                     &b.ceremony,
@@ -1630,6 +1699,9 @@ async fn ingress(
                 | "admin-window-cli-read"
                 | "admin-window-cli-update"
                 | "admin-window-cli-result"
+                | "host-promote-start"
+                | "host-promote-finish"
+                | "host-promote-status"
         )
         && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
     {

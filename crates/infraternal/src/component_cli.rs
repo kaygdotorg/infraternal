@@ -131,7 +131,11 @@ pub(crate) fn agent_state(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
 }
 
 /// Resolve the local control runtime, keeping an explicit operator selection authoritative.
-fn action_state(
+///
+/// Every local command that talks to the running infraternal agent uses this, so a user
+/// service installed with its own `--state` directory is found the same way for every
+/// command (#795: `sessions` used to look only in the default runtime directory).
+pub(crate) fn action_state(
     explicit: Option<PathBuf>,
     roots: &infraternal_status::Roots,
     root: bool,
@@ -203,6 +207,13 @@ pub(crate) fn refuse(
     accepts_state: bool,
     error: &io::Error,
 ) -> ExitCode {
+    if error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<infraternal_agent::plugin_control::ActionRefused>())
+        .is_some()
+    {
+        return refused_action(json_output, command, user_service());
+    }
     let cause = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<Cause>());
@@ -279,6 +290,50 @@ pub(crate) fn refuse(
         exit,
     )
 }
+/// Whether the infraternal agent this command talks to is a user service on Linux.
+///
+/// A non-root caller on Linux only ever reaches its own account's agent (see [`action_state`]),
+/// and that agent cannot create network interfaces or change system policy (#795).
+fn user_service() -> bool {
+    cfg!(target_os = "linux") && !nix::unistd::Uid::effective().is_root()
+}
+
+/// Report a component action the running infraternal agent refused.
+///
+/// The control socket carries no reason, so this says what is known. On a Linux user service
+/// `mesh up` fails because a user service cannot create the mesh interface; say so and name
+/// the command that moves the install to the system service (#795). Anything else is a plain
+/// refusal, not an account problem: the account check happens before the call.
+fn refused_action(json_output: bool, command: &str, user_service: bool) -> ExitCode {
+    let (message, why, next, exit) = refusal(command, user_service);
+    emit(
+        CommandResult::new(command, CommandState::Failed, message, json!({}))
+            .with_details(why)
+            .with_next_step(next),
+        json_output,
+        exit,
+    )
+}
+
+/// The message, reason, next step and exit status for [`refused_action`].
+fn refusal(command: &str, user_service: bool) -> (String, &'static str, String, Exit) {
+    if user_service && command == "mesh up" {
+        (
+            infraternal_plugin_api::install_scope::needs_system_service("The mesh"),
+            "Turning the mesh on creates a network interface, which needs root.",
+            infraternal_plugin_api::install_scope::MOVE_TO_SYSTEM.to_owned(),
+            Exit::NotAllowed,
+        )
+    } else {
+        (
+            "The infraternal agent refused this request.".to_owned(),
+            "The component could not complete it; the infraternal agent's log has the reason.",
+            "infraternal status".to_owned(),
+            Exit::Failed,
+        )
+    }
+}
+
 async fn call(state: &std::path::Path, action: &str, input: &Value) -> io::Result<Vec<u8>> {
     let input = serde_json::to_vec(input).map_err(io::Error::other)?;
     infraternal_agent::plugin_control::call(state, action, &input).await
@@ -429,10 +484,22 @@ async fn execute(
     // A presenter's message and body are its whole text answer: an empty body means the
     // headline said it all, not "print `data` field by field" (#794).
     .with_exact_panel(presented.body.clone());
+    let mesh_status = presentation.unwrap_or(action) == "mesh.status";
+    let mesh_off = mesh_status && presented.data["state"].as_str() == Some("Off");
+    // `mesh up` cannot succeed on a Linux user service, so its next step is the move (#795).
+    if mesh_off && user_service() {
+        let hint = infraternal_plugin_api::install_scope::needs_system_service("The mesh");
+        let result = result
+            .with_next_step(infraternal_plugin_api::install_scope::MOVE_TO_SYSTEM)
+            .with_text_message("Mesh is off.")
+            .with_text_next(vec![hint]);
+        print(&result, json_output, false);
+        return Ok(Exit::Ok);
+    }
     for next in &presented.next {
         result = result.with_next_step(next.clone());
     }
-    if presentation.unwrap_or(action) == "mesh.status" {
+    if mesh_status {
         result = match presented.data["state"].as_str() {
             Some("Off") => result
                 .with_text_message("Mesh is off.")
