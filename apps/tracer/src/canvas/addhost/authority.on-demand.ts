@@ -71,7 +71,7 @@ export async function unlockAuthority(): Promise<void> {
     const wraps = await auth.post<StoredWrap[]>("wraps", {});
     const keyId = auth.base64url(auth.copyBytes(assertion.rawId, "rawId"));
     const entry = wraps.find((wrap) => wrap.kind === "passkey" && wrap.key_id === keyId);
-    if (!entry?.prf_input || !entry.wrap) throw new ServiceError("This passkey cannot do this. Sign in with an administrator passkey and try again.");
+    if (!entry?.prf_input || !entry.wrap) throw new ServiceError("This passkey cannot unlock host connections. Sign in with an administrator passkey and try again.");
     input = auth.decodeBase64url(entry.prf_input);
     prf = auth.prfFrom(assertion);
     const requested = publicKey.extensions && (publicKey.extensions as { prf?: unknown }).prf;
