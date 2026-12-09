@@ -10,6 +10,7 @@ import { forgetAccountWork, sessionNotifications } from "./account-lifetime";
 import { clearAccountStorage } from "./account-storage";
 import { recordSignIn } from "./hints";
 import type { FaultyTerminal } from "../../../packages/ui/src/faulty-terminal";
+import { BACKDROP_START_MS } from "../../../packages/ui/src/backdrop-start";
 import { glitchText } from "../../../packages/ui/src/glitch";
 import { installTooltips } from "../../../packages/ui/src/tooltip";
 import { installFocusRing } from "../../../packages/ui/src/focus-ring";
@@ -643,14 +644,17 @@ function startBackdrop(): void {
   }).catch(() => undefined);
 }
 
+/**
+ * Starts the sign-in backdrop BACKDROP_START_MS after an auth screen appears, once; does nothing when one is
+ * running or already scheduled. The wait keeps WebGL shader compilation off the first paint, and the field's 1.2 s
+ * intro reveal runs while the card is already readable.
+ */
 function scheduleBackdrop(): void {
   if (backdrop || backdropTimer) return;
-  // Keep WebGL shader compilation off the auth screenshot/first-paint path. The field
-  // begins its 1.2 s intro reveal after 600 ms, while setup is still in progress.
   backdropTimer = window.setTimeout(() => {
     backdropTimer = 0;
     if (app.querySelector(".auth-screen")) startBackdrop();
-  }, 600);
+  }, BACKDROP_START_MS);
 }
 
 /** Cancels any pending or active sign-in backdrop and fades out its canvas (immediately when `instant` is true). */

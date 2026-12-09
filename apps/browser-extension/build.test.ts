@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Verify the unsigned release inputs and exercise a versioned feed with throwaway release keys. */
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onRequest } from "../website/functions/releases/[[path]].js";
@@ -30,6 +30,14 @@ test("both unsigned inputs are reproducible and the Firefox website feed can adv
     for (const channel of ["chrome-private", "firefox-signing"]) {
       const name = `infraternal-${channel}-0.1.0.zip`;
       expect(await Bun.file(join(n, name)).bytes()).toEqual(await Bun.file(join(repeat, name)).bytes());
+    }
+    // The setup page and its backdrop worker share one renderer chunk instead of each bundling a copy (#784).
+    for (const browser of ["chromium", "firefox"]) {
+      const shared = (await readdir(join(n, browser))).filter((file) => /^shared-[\w-]+\.js$/.test(file));
+      expect(shared).toHaveLength(1);
+      for (const entry of ["setup.js", "faulty-terminal.worker.js"]) {
+        expect(await Bun.file(join(n, browser, entry)).text()).toContain(`"./${shared[0]}"`);
+      }
     }
     const wasm = (directory: string, browser: string) => Bun.file(join(directory, browser, "signature-core_bg.wasm")).bytes();
     const chromium = await wasm(n, "chromium");
