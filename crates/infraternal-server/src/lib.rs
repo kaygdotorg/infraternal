@@ -126,6 +126,9 @@ mod host_privilege_http;
 /// Drives one root upgrade from begin to handover (D376, #399).
 #[cfg(all(feature = "ssh", feature = "remote"))]
 mod host_promotion;
+/// The terminal's side of a root upgrade: `infraternal agent move-to-system` (#795).
+#[cfg(all(feature = "ssh", feature = "remote"))]
+mod host_promotion_cli;
 #[cfg(feature = "remote")]
 /// The identity key algorithms (Ed25519 for hosts, P-256 for devices) and their stored form (#580).
 pub mod identity_key;
