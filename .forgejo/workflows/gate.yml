@@ -69,7 +69,12 @@ jobs:
           - {lane: host, runner: x86_64}
           - {lane: cross, runner: x86_64}
           - {lane: scripts, runner: gate-any}
-    runs-on: ${{ matrix.runner }}
+    # Gate runs (dev, main, the merge train's train/* branches) take the x86 lanes on
+    # `x86-gate`, a runner of capacity 1 on each x86 host that branch pushes never use,
+    # so a gate never waits behind a queue of branch pushes (Forgejo's queue is
+    # first-in, first-out; gate jobs waited p50 41 min, #798 comment 132772). Branch
+    # pushes keep `x86_64`. The scripts lane stays on `gate-any` either way.
+    runs-on: ${{ (matrix.runner == 'x86_64' && (forgejo.ref == 'refs/heads/dev' || forgejo.ref == 'refs/heads/main' || startsWith(forgejo.ref, 'refs/heads/train/'))) && 'x86-gate' || matrix.runner }}
     # The rows have their own timeouts; this is the backstop for a hung run, and
     # sits below the runner's own 3 h job limit. A cold lane takes under an hour.
     timeout-minutes: 150
