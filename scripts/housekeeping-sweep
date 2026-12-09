@@ -67,6 +67,9 @@
 # Secrets: none. Git uses the checkout's own remotes and credentials; ssh uses netbird's
 # network authentication. Nothing is read from or written to argv beyond paths and names.
 set -euo pipefail
+# Under pipefail, `producer | grep -q` is false when grep exits early and the producer dies of
+# SIGPIPE, which would turn a "keep" guard into a delete. Guards therefore read in-memory text
+# with here-strings (`grep -q ... <<< "$text"`) and never put `grep -q` at the end of a pipe.
 
 usage() { sed -n '4,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; }
 die() { echo "housekeeping-sweep: $*" >&2; exit 2; }
@@ -198,22 +201,22 @@ if wants branches; then
   busy_branches=$(worktree_rows | while IFS=$'\t' read -r p b _; do
     [ -n "$b" ] && worktree_busy "$p" && echo "$b"; done || true)
   recent=$(( $(date +%s) - wt_idle * 3600 ))
-  git -C "$repo" for-each-ref --format='%(refname:strip=3) %(objectname) %(committerdate:unix)' \
-      --merged origin/dev refs/remotes/origin |
+  # Process substitution, not a pipe: the loop must run in this shell so `failed=1` survives.
   while read -r b sha when; do
     protected_branch "$b" && continue
     if kept "$b"; then say "keep  branch $b (keep list)"; continue; fi
     # A merged branch that got a commit in the idle window is usually a merge train or a job
     # that just landed and may push again; give it the same grace as a worktree.
     if [ "$when" -gt "$recent" ]; then say "keep  branch $b (tip newer than ${wt_idle} h)"; continue; fi
-    if printf '%s\n' "$busy_branches" | grep -q -x -F -- "$b"; then say "keep  branch $b (worktree in use)"; continue; fi
-    if printf '%s\n' "$cmdlines" | grep -q -F -- "$b"; then say "keep  branch $b (named by a running process)"; continue; fi
+    if grep -q -x -F -- "$b" <<< "$busy_branches"; then say "keep  branch $b (worktree in use)"; continue; fi
+    if grep -q -F -- "$b" <<< "$cmdlines"; then say "keep  branch $b (named by a running process)"; continue; fi
     if [ $apply -eq 1 ]; then
       if git -C "$repo" push --quiet origin "--force-with-lease=refs/heads/$b:$sha" ":refs/heads/$b"; then
         say "DELETED branch $b $sha"
       else say "FAILED branch $b $sha"; failed=1; fi
     else say "would delete branch $b $sha"; fi
-  done
+  done < <(git -C "$repo" for-each-ref --format='%(refname:strip=3) %(objectname) %(committerdate:unix)' \
+             --merged origin/dev refs/remotes/origin)
 fi
 
 if wants worktrees; then
@@ -261,7 +264,7 @@ if wants targets; then
     say "== targets on $h (idle > ${tg_idle} h)"
     if out=$(ssh_host "$h" "APPLY=$apply IDLE=$tg_idle bash -s" <<< "$remote_sweep" 2>&1); then
       [ -n "$out" ] && printf '%s\n' "$out" | sed "s|^|$h: |" | tee -a "$log"
-      printf '%s\n' "$out" | grep -q '^FAILED' && failed=1
+      if grep -q '^FAILED' <<< "$out"; then failed=1; fi
     else say "FAILED host $h unreachable"; failed=1; fi
   done
 fi
