@@ -32,7 +32,6 @@ function targetOf(machine: HostEntry, entry: Entry): WindowTarget {
 export function registerDesktopWindows(registry: WindowRegistry, sessions: SessionService, adapter: AppWindowsAdapter): void {
   registry.register({
     section: "app-windows", kind: "inventory", title: "Screen sharing", icon: SECTION_ICON.windows!,
-    quietHeading: true,
     navigation: () => adapter.available() ? "" : undefined,
     route: suffixRoute([]),
     mount: (context) => mountDesktop(context, sessions, adapter),
@@ -69,10 +68,8 @@ async function mountDesktop(context: ViewContext, sessions: SessionService, adap
   return { ...view, dispose() { off(); view.dispose(); machines.dispose(); } };
 }
 
-/** Shows one real snapshot per user request. The desktop protocol has no change subscription for this list. */
+/** Shows one real snapshot per user request. The desktop protocol has no change subscription for this list. The heading is the page shell's own (frame.ts): this view draws none. */
 function mountInventory(context: ViewContext, machines: Machines, sessions: SessionService): MountedView {
-  const heading = document.createElement("h1");
-  heading.textContent = "Screen sharing";
   const refresh = document.createElement("button");
   refresh.className = "ui-button";
   refresh.type = "button";
@@ -92,7 +89,7 @@ function mountInventory(context: ViewContext, machines: Machines, sessions: Sess
     onExit: (direction) => { if (direction === "right") open(list.selected); },
     wheelSwipe: false,
   });
-  context.body.append(heading, refresh, notice, list.root);
+  context.body.append(refresh, notice, list.root);
   /** Paints host replies only when they arrive or availability changes. */
   const paint = (): void => {
     const hosts = machines.streamable();

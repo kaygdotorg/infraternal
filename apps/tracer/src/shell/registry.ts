@@ -73,11 +73,16 @@ export interface WindowDefinition {
   /** A page that only a phone offers (its tab bar's own choices). */
   readonly phoneOnly?: boolean;
   readonly persist?: boolean;
-  /** A terminal or remote desktop fills the body and owns its own scroll surface. */
+  /**
+   * A terminal or remote desktop fills the body and owns its own scroll surface. It is the only kind of page without a visible
+   * heading (D424: "in consoles/terminal style things it doesn't make sense"); its H1 is for assistive technology alone.
+   */
   readonly interactive?: boolean;
-  /** A page that is worked in, not read (D432): the pill names it, so its H1 is for assistive technology alone. */
-  readonly quietHeading?: boolean;
-  /** The view draws its own H1 (a document), so the frame shows none. */
+  /**
+   * The view is a document that draws its own H1 from its text (Docs), so the frame shows none. Nothing else sets this: every
+   * other page, lists included, gets the frame's one heading (TASTE "One page shell", owner 2026-12-09: "there is no console
+   * heading here?"). There is deliberately no flag that hides the heading of a list page; `page-rules.test.ts` guards that.
+   */
   readonly ownHeading?: boolean;
   /** What a split of this window opens. Without this, the split shows the same target again. */
   readonly splitTarget?: (ref: string) => WindowTarget;

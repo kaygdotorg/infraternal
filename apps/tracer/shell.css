@@ -205,9 +205,6 @@
 .sh-body:not([data-kind="live"]) > .sh-h1 { z-index: var(--z-content); pointer-events: none; }
 .sh-body > .sh-h1[hidden] { display: none; }
 .sh-body:has(> .sh-h1[hidden]) { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
-/* A page that is worked in has no heading: the pill names it, and the page starts under the header (D432). */
-.sh-body[data-quiet] { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
-.sh-body[data-quiet] > .sh-h1 { width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
 /* The heading that replaces the pill (title-pill.ts): the pill's shell and words step back and the heading stands in its place,
    with opacity only, so that it can be interrupted. It leaves room for the header's actions. */
 .sh-root .ui-window-pill { position: relative; }
@@ -644,7 +641,7 @@
    the header it fades and shrinks a little; the sticky words rise into place and the band blurs in, all from the scroll position itself. The work is on the
    compositor (opacity and transform) and zero at rest; nothing is timed, so it is reversible at every offset. The page's scroller declares one named scroll
    timeline; `--sh-travel` (written by frame.ts when the heading's height changes) is how far the heading goes before it is gone. A page with no heading of its
-   own (a terminal, a quiet page) has nothing to hand off. Where CSS scroll timelines are missing, frame.ts writes the same fraction as --handoff and the second
+   own (a terminal, a shared screen) has nothing to hand off. Where CSS scroll timelines are missing, frame.ts writes the same fraction as --handoff and the second
    block reads it. */
 @keyframes sh-h1-out { to { opacity: 0; transform: translateY(var(--sh-h1-shift, 0px)) scale(0.94); } }
 @keyframes sh-words-in { from { opacity: 0; transform: translateY(0.4rem); } to { opacity: 1; transform: none; } }
@@ -652,12 +649,12 @@
 @supports (animation-timeline: scroll()) {
   .sh-root[data-phone] .sh-body { timeline-scope: --sh-scroll; --sh-h1-shift: calc(-0.45 * var(--sh-travel, 0px)); }
   .sh-root[data-phone] .sh-body > .sh-content { scroll-timeline: --sh-scroll block; }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) > .sh-h1 { animation: sh-h1-out linear both; animation-timeline: --sh-scroll; animation-range: 0px calc(var(--sh-travel, 1px) * 0.45); }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; animation-timeline: --sh-scroll; animation-fill-mode: both; animation-timing-function: linear; }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) .sh-compact-text { animation-name: sh-words-in; animation-range: calc(var(--sh-travel, 1px) * 0.05) calc(var(--sh-travel, 1px) * 0.4); }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-band > i, .sh-compact-band::after) { animation-name: sh-band-in; animation-range: 0px calc(var(--sh-travel, 1px) * 0.45); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"]) > .sh-h1 { animation: sh-h1-out linear both; animation-timeline: --sh-scroll; animation-range: 0px calc(var(--sh-travel, 1px) * 0.45); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; animation-timeline: --sh-scroll; animation-fill-mode: both; animation-timing-function: linear; }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"]) .sh-compact-text { animation-name: sh-words-in; animation-range: calc(var(--sh-travel, 1px) * 0.05) calc(var(--sh-travel, 1px) * 0.4); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"]) :is(.sh-compact-band > i, .sh-compact-band::after) { animation-name: sh-band-in; animation-range: 0px calc(var(--sh-travel, 1px) * 0.45); }
 }
 @supports not (animation-timeline: scroll()) {
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) > .sh-h1 { opacity: max(0, calc(1 - var(--handoff, 0) * 2.2)); }
-  .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; opacity: clamp(0, calc((var(--handoff, 0) - 0.05) * 2.86), 1); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"]) > .sh-h1 { opacity: max(0, calc(1 - var(--handoff, 0) * 2.2)); }
+  .sh-root[data-phone] .sh-body:not([data-kind="live"]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; opacity: clamp(0, calc((var(--handoff, 0) - 0.05) * 2.86), 1); }
 }
