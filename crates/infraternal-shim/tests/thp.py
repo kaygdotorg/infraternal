@@ -14,6 +14,11 @@ import sys
 import tempfile
 import time
 
+# Hang guard only. Functional checks never assert speed: on a loaded host the
+# debug shim may take many seconds to start, so this bound exists only to turn
+# a shim that never comes up into a failure naming what never happened.
+HANG_GUARD_SECONDS = 180
+
 
 def thp_enabled(pid):
     status = Path(f'/proc/{pid}/status').read_text()
@@ -24,8 +29,12 @@ def thp_enabled(pid):
 def receive(peer, count):
     data = b''
     while len(data) < count:
-        chunk = peer.recv(count - len(data))
-        assert chunk, 'shim closed before Hello'
+        try:
+            chunk = peer.recv(count - len(data))
+        except TimeoutError:
+            raise AssertionError(
+                f'shim sent no Hello within the {HANG_GUARD_SECONDS} s hang guard') from None
+        assert chunk, 'shim closed its socket before sending Hello'
         data += chunk
     return data
 
@@ -49,16 +58,27 @@ def check(binary, inherited_disabled, detach):
         shim = process.pid
         children = []
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
+            path = Path(state) / 'sessions' / f'{session}.sock'
             with socket.socket(socket.AF_UNIX) as peer:
-                peer.settimeout(10)
+                peer.settimeout(HANG_GUARD_SECONDS)
+                # Wait for the real event: the shim's socket accepting. A shim
+                # that exits first fails at once with its own stderr. A
+                # detached shim's launcher exits 0 by design once it forks.
                 while True:
                     try:
-                        peer.connect(str(Path(state) / 'sessions' / f'{session}.sock'))
+                        peer.connect(str(path))
                         break
                     except (FileNotFoundError, ConnectionRefusedError):
+                        status = process.poll()
+                        if status is not None and (status != 0 or not detach):
+                            raise AssertionError(
+                                f'shim exited with {status} before its socket {path} '
+                                f'accepted: {process.stderr.read().decode(errors="replace")}')
                         if time.monotonic() >= deadline:
-                            raise AssertionError('shim socket startup timed out')
+                            raise AssertionError(
+                                f'shim socket {path} never accepted a connection '
+                                f'within the {HANG_GUARD_SECONDS} s hang guard')
                         time.sleep(.01)
                 # Cleanup trusts the kernel's peer identity, never a decoded PID.
                 shim, _, _ = struct.unpack('3i', peer.getsockopt(
@@ -84,7 +104,7 @@ def check(binary, inherited_disabled, detach):
                     pass
             if process.poll() is None:
                 process.kill()
-            process.communicate(timeout=5)
+            process.communicate(timeout=HANG_GUARD_SECONDS)
 
 
 if __name__ == '__main__':

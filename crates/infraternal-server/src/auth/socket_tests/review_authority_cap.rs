@@ -11,6 +11,17 @@ use super::*;
 use sqlx::Connection;
 use sqlx::sqlite::{SqliteConnection, SqliteJournalMode};
 
+/// Hang guard only. These tests never assert speed: on a loaded host every
+/// step may take seconds, so each wait is for an event, and this bound exists
+/// only to turn an event that never happens into a failure that names it.
+const HANG_GUARD: Duration = Duration::from_secs(180);
+
+/// A browser socket in these tests.
+type ClientSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// How one storm socket ended, or `TimedOut` if it never did within the hang
+/// guard. Only the first three are terminal, fail-closed outcomes.
 #[derive(Debug)]
 enum SocketOutcome {
     ExplicitClose,
@@ -18,6 +29,106 @@ enum SocketOutcome {
     ReadError,
     UnexpectedMessage,
     TimedOut,
+}
+
+/// The next binary frame that is not a liveness ping, or `None` once the
+/// server ends the socket (close, reset or end of stream). Pings are answered
+/// so liveness can never be why a socket ends.
+async fn next_binary(socket: &mut ClientSocket) -> Option<Bytes> {
+    loop {
+        match socket.next().await? {
+            Ok(Message::Binary(bytes)) => match decode_muxed_frame(&bytes) {
+                Ok(decoded) => {
+                    if let Frame::Ping { nonce, sent_us } = decoded.frame {
+                        let mut encoded = Vec::with_capacity(32);
+                        encode_muxed_frame_into(
+                            decoded.stream_id,
+                            &Frame::Pong { nonce, sent_us },
+                            &mut encoded,
+                        )
+                        .expect("encode pong");
+                        socket
+                            .send(Message::Binary(Bytes::from(encoded)))
+                            .await
+                            .ok()?;
+                    } else {
+                        return Some(bytes);
+                    }
+                }
+                Err(_) => return Some(bytes),
+            },
+            Ok(Message::Ping(bytes)) => socket.send(Message::Pong(bytes)).await.ok()?,
+            Ok(Message::Pong(_) | Message::Frame(_)) => {}
+            Ok(Message::Text(_)) => panic!("server sent a text websocket message"),
+            Ok(Message::Close(_)) | Err(_) => return None,
+        }
+    }
+}
+
+/// Runs the server Hello, client Hello and Welcome exchange on a fresh socket.
+/// Returns false when the server refused or ended the socket before welcoming it.
+async fn welcomed(socket: &mut ClientSocket, client_info: &str) -> bool {
+    let Some(hello) = next_binary(socket).await else {
+        return false;
+    };
+    let decoded = decode_muxed_frame(&hello).expect("server Hello frame");
+    assert_eq!(decoded.stream_id, 0);
+    assert!(matches!(decoded.frame, Frame::Hello { version: 1, .. }));
+    let mut encoded = Vec::with_capacity(128);
+    encode_muxed_frame_into(
+        0,
+        &Frame::Hello {
+            version: 1,
+            caps: 0,
+            client_info,
+        },
+        &mut encoded,
+    )
+    .expect("encode client Hello");
+    if socket
+        .send(Message::Binary(Bytes::from(encoded)))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let Some(welcome) = next_binary(socket).await else {
+        return false;
+    };
+    let decoded = decode_muxed_frame(&welcome).expect("Welcome frame");
+    assert_eq!(decoded.stream_id, 0);
+    match decoded.frame {
+        Frame::Welcome { .. } => true,
+        // The server's refusal of this handshake. Under load it is the same
+        // generic refusal a revoked session gets, so it cannot be told apart
+        // here; a session that is really refused is refused on every attempt
+        // and fails at the hang guard.
+        Frame::Close { .. } => false,
+        other => panic!("server answered Hello with {other:?} instead of Welcome"),
+    }
+}
+
+/// Opens a socket the server has welcomed.
+///
+/// Setup is not what these tests check. The handshake's authority read uses
+/// production's 25 ms attempt and 1 s wait, and a loaded host can miss both;
+/// the server then rightly refuses that socket, with a Close frame or a reset.
+/// A browser reconnects, and so does this helper, until a socket is welcomed.
+/// A server that never welcomes anyone still fails, at the hang guard, with a
+/// message saying so.
+async fn admitted_socket(address: SocketAddr, cookie: &str, client_info: &str) -> ClientSocket {
+    tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let (mut socket, _) = connect_async(test_ws_request(address, cookie))
+                .await
+                .expect("open websocket");
+            if welcomed(&mut socket, client_info).await {
+                return socket;
+            }
+        }
+    })
+    .await
+    .expect("the server welcomed no socket within the hang guard")
 }
 
 fn call(call_id: u32) -> Frame<'static> {
@@ -59,23 +170,17 @@ async fn retries_whose_select_waits_stay_within_the_authority_cap() {
     let (f, address, server) =
         socket_fixture_from_fixture(f, Some(Duration::from_millis(25))).await;
     let cookie = format!("__Host-infraternal={}", f.session);
-    let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
-        .await
-        .unwrap();
-    assert_server_hello(&mut socket).await;
-    client_ws_send(
-        &mut socket,
-        0,
-        &Frame::Hello {
-            version: 1,
-            caps: 0,
-            client_info: "select stall",
-        },
-    )
-    .await;
-    read_welcome(&mut socket).await;
-    // Let the pool settle at eight idle connections.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut socket = admitted_socket(address, &cookie, "select stall").await;
+    // Wait until the pool has settled at eight idle connections; a connection
+    // still opening would otherwise count as held by the retries below.
+    tokio::time::timeout(HANG_GUARD, async {
+        while f.auth.pool.size() != 8 || f.auth.pool.num_idle() != 8 {
+            // sleep: the pool publishes no event when a connection turns idle; poll for it.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the pool never settled at eight idle connections");
     let mut locker = SqliteConnection::connect_with(&options).await.unwrap();
     sqlx::query("BEGIN EXCLUSIVE")
         .execute(&mut locker)
@@ -106,31 +211,19 @@ async fn retries_whose_select_waits_stay_within_the_authority_cap() {
 async fn every_socket_in_a_full_place_storm_fails_closed_without_a_reply() {
     let (f, address, server) =
         socket_fixture_from_fixture(fixture().await, Some(Duration::from_millis(25))).await;
-    let browsers = futures_util::future::join_all((0..16).map(|_| async {
-        let cookie = format!("__Host-infraternal={}", f.session);
-        let (mut socket, _) = connect_async(test_ws_request(address, &cookie))
-            .await
-            .unwrap();
-        assert_server_hello(&mut socket).await;
-        client_ws_send(
-            &mut socket,
-            0,
-            &Frame::Hello {
-                version: 1,
-                caps: 0,
-                client_info: "access check storm",
-            },
-        )
-        .await;
-        read_welcome(&mut socket).await;
-        socket
-    }))
-    .await;
+    // Admit the sixteen sockets one at a time. The storm under test is the
+    // calls below, made while every place is stalled, not the handshakes.
+    let cookie = format!("__Host-infraternal={}", f.session);
+    let mut browsers = Vec::with_capacity(16);
+    for _ in 0..16 {
+        browsers.push(admitted_socket(address, &cookie, "access check storm").await);
+    }
     let held = f.auth.pool.acquire().await.unwrap();
     let outcomes = futures_util::future::join_all(browsers.into_iter().enumerate().map(
         |(index, mut socket)| async move {
             client_ws_send(&mut socket, 0, &call(1)).await;
-            let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+            // Waits for the socket to end; the bound is a hang guard only.
+            let outcome = tokio::time::timeout(HANG_GUARD, async {
                 loop {
                     match socket.next().await {
                         Some(Ok(Message::Close(_))) => break SocketOutcome::ExplicitClose,

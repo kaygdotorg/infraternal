@@ -67,11 +67,45 @@ fi
 # its full 120 s before failing (#798, T798-cli-agent). So the gate gives them a short, private
 # directory of its own unless the caller chose one, and removes it when it ends.
 # (Set after the `exec nix shell` above, so the re-executed gate makes and removes its own.)
+verify_owned_state_root=""
 if [[ -z "${INFRATERNAL_TEST_STATE_ROOT:-}" ]]; then
     INFRATERNAL_TEST_STATE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/s.XXXX")"
     export INFRATERNAL_TEST_STATE_ROOT
-    trap 'rm -rf -- "$INFRATERNAL_TEST_STATE_ROOT"' EXIT
+    verify_owned_state_root="$INFRATERNAL_TEST_STATE_ROOT"
 fi
+
+# No process may outlive the gate (#798). A row's tools can leave the run's process group and
+# even its session: Playwright starts its webServer detached, and when Playwright died without
+# stopping it, the tracer test double was reparented to init and held a CI job's cgroup open
+# for 8 h. So every process this run starts inherits INFRATERNAL_GATE_RUN, and on every exit
+# path (normal end, error, Ctrl-C, SIGTERM from the runner) verify.d/reap-run.py stops each
+# process still carrying it. On a normal end, a leftover is also a failure: the gate prints
+# what was left and exits non-zero, so a leak is fixed where it starts instead of piling up.
+# Only the outermost verify owns this; a nested call (a fixture running a mode) keeps the
+# marker it inherited and leaves reaping to the outer run, so it can never stop its siblings.
+verify_reaps=0
+if [[ -z "${INFRATERNAL_GATE_RUN:-}" ]]; then
+    INFRATERNAL_GATE_RUN="$$-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')"
+    export INFRATERNAL_GATE_RUN
+    verify_reaps=1
+fi
+verify_on_exit() {
+    local status=$?
+    trap - EXIT
+    # A second Ctrl-C or TERM during cleanup must not skip the reaper.
+    trap '' INT TERM
+    if ((verify_reaps)); then
+        if ! python3 "$repo_root/scripts/verify.d/reap-run.py" "$INFRATERNAL_GATE_RUN" && ((status == 0)); then
+            printf 'FAIL: processes were left running after the gate (listed above); stop them where they start\n' >&2
+            status=1
+        fi
+    fi
+    [[ -z "$verify_owned_state_root" ]] || rm -rf -- "$verify_owned_state_root"
+    exit "$status"
+}
+trap verify_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "${script_dir}/verify.d/rust.sh"
