@@ -12,6 +12,7 @@ import {
   fetchNodePin,
   MeshPeerSocket,
   openMeshPeerSocket,
+  OUTBOX_FLUSH_BYTES,
   parseRelayFrames,
   PROOF_DOMAIN_LABEL,
   proofCommitment,
@@ -257,6 +258,42 @@ describe("browser-peer hardening (#580)", () => {
     );
     sock.send(new Uint8Array([1, 2, 3]));
     expect(closedCodes).toEqual([4008]);
+  });
+
+  test("MeshPeerSocket joins the messages of one task into one encrypted message, in order (#580)", async () => {
+    const sent: number[][] = [];
+    const encrypted: number[][] = [];
+    const ws = {
+      readyState: 1, bufferedAmount: 0, onmessage: null, onclose: null, onerror: null,
+      send(data: Uint8Array) { sent.push([...data]); },
+      close() {},
+    } as unknown as WebSocket;
+    // The fake tunnel returns one length-prefixed "datagram" holding the plaintext it was given.
+    const fakePeer = {
+      free() {},
+      send_message(bytes: Uint8Array) {
+        encrypted.push([...bytes]);
+        return Uint8Array.from([0, bytes.length, ...bytes]);
+      },
+    } as never;
+    const sock = new MeshPeerSocket(ws, fakePeer, { free() {} } as never, 7, { memory: { buffer: new ArrayBuffer(8) } } as never,
+      { leaseMs: 1, relayConnectMs: 1, handshakeMs: 1 }, new Uint8Array(0));
+    // The caller reuses its buffer straight after send(), as MuxConnection does.
+    const scratch = new Uint8Array([1, 2]);
+    sock.send(scratch);
+    scratch.set([9, 9]);
+    sock.send(new Uint8Array([3]));
+    expect(encrypted).toEqual([]);
+    await Promise.resolve();
+    expect(encrypted).toEqual([[1, 2, 3]]);
+    expect(sent.length).toBe(1);
+    // A queue that reaches one segment leaves at once, without waiting for the microtask.
+    sock.send(new Uint8Array(OUTBOX_FLUSH_BYTES));
+    expect(encrypted.length).toBe(2);
+    // close() sends what was queued before closing.
+    sock.send(new Uint8Array([4]));
+    sock.close();
+    expect(encrypted[2]).toEqual([4]);
   });
 });
 
