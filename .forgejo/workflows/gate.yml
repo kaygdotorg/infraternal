@@ -122,6 +122,42 @@ jobs:
           mkdir -p "$src" "$target"
           echo "warm slot: $LANE/$slot on $(hostname)"
 
+          # Processes cancelled jobs left behind (#798). A cancel kills this
+          # step, but not what moved to a session of its own: each Playwright
+          # web server (build, latency proxy, test double) is started that
+          # way, and three of them per cancelled scripts run lived on for
+          # hours. The runner does not run `if: always()` steps after a cancel
+          # (measured on #6350), so the sweep happens here, when a job starts.
+          # Everything this step starts carries its slot in the environment
+          # (it survives setsid, unlike the process group or the parent). A
+          # slot whose lock we can take has no live job, so any process still
+          # marked with it is a leftover: sweep every such slot of every lane
+          # on this host, then let its lock go. Only this user's processes can
+          # be read, and only an exact marker match is killed.
+          reap() {
+            local marker="$1" environ pid
+            for environ in /proc/[0-9]*/environ; do
+              pid="${environ#/proc/}"
+              pid="${pid%/environ}"
+              [[ "$pid" != "$$" ]] || continue
+              if grep -qxzF -- "$marker" "$environ" 2>/dev/null; then
+                echo "killing leftover $pid: $(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | cut -c1-160)"
+                kill -KILL "$pid" 2>/dev/null || :
+              fi
+            done
+          }
+          reap "INFRATERNAL_GATE_SLOT=$LANE/$slot"
+          for lock in "$HOME/.cache/ci/warm"/*/[0-9].lock; do
+            [[ -e "$lock" && "$lock" != "$lane_root/$slot.lock" ]] || continue
+            exec 8<"$lock"
+            if flock -n 8; then
+              other="${lock#"$HOME/.cache/ci/warm/"}"
+              reap "INFRATERNAL_GATE_SLOT=${other%.lock}"
+            fi
+            exec 8<&-
+          done
+          export INFRATERNAL_GATE_SLOT="$LANE/$slot"
+
           # Check out the exact pushed commit in the lasting checkout. Safe after
           # an earlier run was killed halfway: init is a no-op on an existing
           # repository, the remote is set either way, and the forced checkout
