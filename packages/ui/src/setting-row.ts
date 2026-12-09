@@ -99,6 +99,12 @@ function fitInlineRow(root: HTMLElement): () => void {
 /** Counter-clockwise arrow: back to the default. */
 export const RESET_ICON = '<path d="M4.5 12a7.5 7.5 0 1 0 2.4-5.5"/><path d="M4.5 4.5v4h4"/>';
 
+/**
+ * The event that asks a row on screen to show its "found" highlight. A page that reaches a row only through the DOM (a deep link
+ * that lands on a row drawn by another module) dispatches it on the row's root instead of holding the row's handle.
+ */
+export const SETTING_FOUND_EVENT = "ui-setting-found";
+
 /** Gives each row its own element ids, so its label and help can be read out with its field. */
 let serial = 0;
 
@@ -231,18 +237,22 @@ export function createSettingRow(options: SettingRowOptions): SettingRow {
   const stopFit = options.layout === "inline" ? fitInlineRow(root) : undefined;
 
   let foundTimer = 0;
+  /** Restarts the fading fill; both `found()` and `SETTING_FOUND_EVENT` land here. */
+  const found = (): void => {
+    root.removeAttribute("data-found");
+    void root.offsetWidth; // restart the fade when ⌘K jumps to the same row twice
+    root.setAttribute("data-found", "");
+    window.clearTimeout(foundTimer);
+    foundTimer = window.setTimeout(() => root.removeAttribute("data-found"), 1800);
+  };
+  root.addEventListener(SETTING_FOUND_EVENT, found);
+  cleanups.push(() => root.removeEventListener(SETTING_FOUND_EVENT, found));
   return {
     root,
     ...(note ? { note } : {}),
     value: () => saved,
     set(value) { saved = value; show(); },
-    found() {
-      root.removeAttribute("data-found");
-      void root.offsetWidth; // restart the fade when ⌘K jumps to the same row twice
-      root.setAttribute("data-found", "");
-      window.clearTimeout(foundTimer);
-      foundTimer = window.setTimeout(() => root.removeAttribute("data-found"), 1800);
-    },
+    found,
     dispose() {
       window.clearTimeout(foundTimer);
       stopFit?.();

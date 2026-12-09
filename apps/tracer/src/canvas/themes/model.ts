@@ -18,7 +18,7 @@
  * checked by {@link restore}, so a damaged or hand-edited copy can never put a theme out of range.
  */
 import { CUSTOM_ID, DEFAULT_CUSTOM, DEFAULT_CUSTOM_SOLID, DEFAULT_GRADIENT, GRADIENT_IDS, MAX_STOPS, MIN_STOPS, PICTURE_ID, SOLID_CUSTOM_ID, SOLID_IDS, type CustomGradient } from "./backgrounds";
-import { fontById } from "../../../../../packages/ui/src/fonts";
+import { DEFAULT_TERMINAL_FONT_ID, PREVIOUS_DEFAULT_TERMINAL_FONT_ID, fontById } from "../../../../../packages/ui/src/fonts";
 import { THEMES } from "../../../../../packages/ui/src/themes";
 import { migratePreviousUiBase, UI_BASE } from "../../../../../packages/ui/src/ui-scale";
 import { MAX_THEMES } from "./limits";
@@ -135,6 +135,7 @@ const isBackground = (v: unknown): v is string => typeof v === "string" && (v ==
  * Reads a saved list back, field by field, so a damaged or edited copy can never put a theme out of range: a number outside its range is
  * moved into it, an unknown font, Colour or background falls back to the theme's base, and a built-in theme that is missing comes back
  * with its defaults. An absent size-base marker means the previous desktop base, so sizes migrate once; a new snapshot carries the current marker.
+ * A look still on the previous default terminal font moves to the current default once (see the note in the body).
  * Returns undefined only when there is nothing usable (not an object, or no version 1).
  */
 export function restore(saved: unknown): SavedThemes | undefined {
@@ -149,9 +150,15 @@ export function restore(saved: unknown): SavedThemes | undefined {
   };
   const basics: Basics = {
     colors: typeof b.colors === "string" && Object.hasOwn(THEMES, b.colors) ? b.colors : "mocha",
-    font: fontById(typeof b.font === "string" ? b.font : null) ? (b.font as string) : "maple-mono-nf",
+    font: fontById(typeof b.font === "string" ? b.font : null) ? (b.font as string) : DEFAULT_TERMINAL_FONT_ID,
     uiSize: savedSize(b.uiSize, 100),
   };
+  // The terminal default moved to Cascadia Code (owner, 2026-12-04, #691). A look whose starting font is still the old default never
+  // picked one, so it and every theme still on that font move with the default. This runs once: the next save carries the new starting
+  // font, after which a theme on the old default is a real pick and stays. (No look records whether its font was picked, so a pick of
+  // the old default made before the move is moved too.)
+  const movesWithDefault = basics.font === PREVIOUS_DEFAULT_TERMINAL_FONT_ID;
+  if (movesWithDefault) basics.font = DEFAULT_TERMINAL_FONT_ID;
   const themes: AppearanceTheme[] = [];
   for (const item of raw.themes.slice(0, MAX_THEMES) as Array<Partial<Record<keyof AppearanceTheme, unknown>>>) {
     if (typeof item !== "object" || item === null || typeof item.id !== "string" || !item.id || themes.some((t) => t.id === item.id)) continue;
@@ -165,7 +172,7 @@ export function restore(saved: unknown): SavedThemes | undefined {
       tint: clamp(item.tint, 0, 100, base.tint),
       blur: clamp(item.blur, 0, 100, base.blur),
       grain: clamp(item.grain, 0, 100, base.grain),
-      font: typeof item.font === "string" && fontById(item.font) ? item.font : base.font,
+      font: typeof item.font === "string" && fontById(item.font) && !(movesWithDefault && item.font === PREVIOUS_DEFAULT_TERMINAL_FONT_ID) ? item.font : base.font,
       colors: typeof item.colors === "string" && Object.hasOwn(THEMES, item.colors) ? item.colors : base.colors,
       uiSize: savedSize(item.uiSize, base.uiSize),
       background: isBackground(item.background) ? item.background : base.background,
