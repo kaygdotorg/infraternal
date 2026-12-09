@@ -186,8 +186,12 @@ struct AppLook: Decodable {
     /// Whether a theme was picked on purpose, by the account (D390) or by the review
     /// argument. Only then is the app held in that theme's light or dark mode; otherwise
     /// it follows the device.
+    /// An id this build doesn't know (a newer web theme) shows the D390 default and so
+    /// follows the device too.
     func themePinned(account: AccountAppearance?) -> Bool {
-        Self.argument("-AppearanceTheme") != nil || account?.themeChosen == true
+        let id = Self.argument("-AppearanceTheme") ?? account.flatMap { $0.themeChosen ? $0.colors : nil }
+        guard let id else { return false }
+        return themes.contains { $0.id == id }
     }
 }
 
