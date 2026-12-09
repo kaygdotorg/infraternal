@@ -23,7 +23,7 @@ export function entriesOf(map: readonly ComponentDef[], valueOf: (s: SettingDef,
     const icon = ICON_OF[comp.icon];
     out.push({ label: `${comp.title} › ${group.title}`, hint: "settings", icon, action: `canvas:settings:${comp.id}.${group.id}` });
     if (group.people) out.push({ label: "Invite someone", hint: "People", icon, action: "canvas:settings:people.everyone.invite" });
-    for (const s of (group.settings ?? []).filter(backed).map((id) => SETTING_DEFS[id]!)) {
+    for (const s of [...(group.settings ?? []).filter(backed), ...(group.embedded ?? [])].map((id) => SETTING_DEFS[id]!)) {
       out.push({ label: s.title, hint: `${comp.title} › ${group.title} · ${settingDisplay.formatValue(s.spec, valueOf(s, defaultOf(s)))} · ${s.explain} ${s.keywords ?? ""}`, icon, action: `canvas:settings:${comp.id}.${group.id}.${s.id}` });
     }
   }
