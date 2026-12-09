@@ -3,51 +3,117 @@
  * The preview build's Secrets source: three invented vaults held in memory, so the section can be seen and tried
  * without a server. Nothing here is a real credential, and a production build never imports this file
  * (`__CLUSTERS_PREVIEW__` is false there, so the import is cut). Saving changes memory only.
+ *
+ * Mail carries one field of each type (D455) and "API keys" is the worst case of every row (TASTE: worst-case data): a
+ * 64-character token with symbols, an address with no break point, a long URL, a note of several lines. The one-time-code
+ * setup keys are invented Base32 text, valid only so a code can be drawn.
  */
-import type { Vault, VaultItem, VaultSource } from "./secrets-source";
+import type { Vault, VaultField, VaultItem, VaultSource, VaultSourceStatus } from "./secrets-source";
 
-/** A sign-in item with the three usual fields. The password is an obvious placeholder. */
-const login = (id: string, name: string, user: string, site: string, changed: string): VaultItem => ({
+/**
+ * What a browser spec may change in the preview source, to drive the states a real source reaches on its own: exposed by
+ * the preview build only, as `window.__tracerSecretsPreviewDouble` (main.ts).
+ */
+export interface SecretsPreviewDouble {
+  /** Moves the source to another status and tells the listeners, as a vault that locks, fails or reloads would. */
+  setStatus(status: VaultSourceStatus): void;
+  /** While on, every save is refused and changes nothing, as a store that cannot be reached would. */
+  failSaves(on: boolean): void;
+  /**
+   * While on, a save waits instead of finishing, as one over a slow link would; turning it off lets every waiting save
+   * finish. A spec uses it to close a window while its save is still in flight.
+   */
+  holdSaves(on: boolean): void;
+}
+
+/** The preview source and its spec controls. */
+export type PreviewVaultSource = VaultSource & { readonly double: SecretsPreviewDouble };
+
+/** A sign-in item with the three usual fields, plus any extra ones. The password is an obvious placeholder. */
+const login = (id: string, name: string, user: string, site: string, changed: string, extra: VaultField[] = []): VaultItem => ({
   id, name, kind: "login", changed,
-  fields: [{ key: "Username", value: user }, { key: "Password", value: `example-${id}-9f2c`, secret: true }, { key: "Website", value: site }],
+  fields: [
+    { id: "user", key: "Username", type: "text", value: user },
+    { id: "password", key: "Password", type: "hidden", value: `example-${id}-9f2c` },
+    { id: "site", key: "Website", type: site.includes(":") ? "text" : "url", value: site },
+    ...extra,
+  ],
 });
 
 /** The invented vaults the preview starts with. */
 const seed = (): Vault[] => [
   { id: "personal", name: "Personal", items: [
-    login("mail", "Mail", "kayg", "mail.example.com", "Nov 30"),
+    login("mail", "Mail", "kayg", "mail.example.com", "Nov 30", [
+      { id: "totp", key: "One-time code", type: "otp", value: "EXAMPLESEEDJBSWY3DPEHPK3PXPMAILX" },
+      { id: "recovery-email", key: "Recovery email", type: "email", value: "recovery@example.com" },
+      { id: "recovery-phone", key: "Recovery phone", type: "phone", value: "+1 555 0100 123" },
+      { id: "renew", key: "Renew by", type: "date", value: "2027-03-12" },
+      { id: "recovery-key", key: "Recovery key", type: "hidden", value: "ex4m-ple0-R3c0-v3ry-K3y!-Oil1" },
+      { id: "notes", key: "Security notes", type: "note", value: "Changed after the provider's notice.\nThe recovery phone is the office line." },
+      { id: "backup", key: "Backup codes", type: "file", value: "mail-backup-codes.txt", size: "3.2 KB" },
+    ]),
     login("bank", "Bank", "kayg@example.com", "bank.example.com", "Nov 12"),
     login("forge", "Forge", "kayg", "git.example.com", "Oct 02"),
-    { id: "wifi", name: "Home Wi-Fi", kind: "note", changed: "Sep 18", fields: [{ key: "Network", value: "example-home" }, { key: "Passphrase", value: "example-wifi-passphrase", secret: true }] },
+    { id: "wifi", name: "Home Wi-Fi", kind: "note", changed: "Sep 18", fields: [
+      { id: "network", key: "Network", type: "text", value: "example-home" },
+      { id: "passphrase", key: "Passphrase", type: "hidden", value: "example-wifi-passphrase" },
+    ] },
   ] },
   { id: "team", name: "Team", shared: "Shared with 3 people", items: [
     login("registry", "Container registry", "ci", "registry.mesh.example.com", "Nov 27"),
     login("dns", "DNS account", "ops@example.com", "dns.example.com", "Nov 03"),
-    { id: "oncall", name: "On-call notes", kind: "note", changed: "Nov 29", fields: [{ key: "Note", value: "Restart the worker first. Then read the logs." }] },
+    { id: "oncall", name: "On-call notes", kind: "note", changed: "Nov 29", fields: [{ id: "note", key: "Note", type: "note", value: "Restart the worker first. Then read the logs." }] },
   ] },
   { id: "servers", name: "Servers", items: [
     login("database", "Database owner", "postgres", "build-01:5432", "Aug 21"),
     login("grafana", "Grafana admin", "admin", "grafana.example.com", "Jul 15"),
+    { id: "api-keys", name: "API keys", kind: "login", changed: "Dec 01", fields: [
+      { id: "token", key: "Production access token", type: "hidden", value: "ex_live-4eC39HqLyjWDarjtT1zdp7dc+Ab/CdEfGhIjKlMnOpQrStUvWxYz=0O1lI" },
+      { id: "address", key: "Billing contact", type: "email", value: "very.long.unbreakable.address.for.worst.case@subdomain.example-company-name.example.com" },
+      { id: "console", key: "Console", type: "url", value: "https://console.example.com/organisations/example-organisation/projects/example-project/settings/keys?view=all" },
+      { id: "totp", key: "One-time code", type: "otp", value: "EXAMPLESEEDKRSXG5CTMVRXEZLUAPIKX" },
+      { id: "notes", key: "Rotation", type: "note", value: "Rotate every 90 days.\nAsk the owner first.\nThe old token stays valid for one hour." },
+      { id: "key-file", key: "Signing key", type: "file", value: "signing-key-example-organisation-production.pem", size: "1.7 KB" },
+    ] },
   ] },
 ];
 
-/** A ready source over the invented vaults. A save replaces the item's field values and its `changed` words. */
-export function createPreviewVaultSource(): VaultSource {
+/**
+ * A source over the invented vaults, ready until a spec says otherwise (`double`). A save replaces the item's fields and its
+ * `changed` words. The vaults stay in memory whatever the status: a page must check the status itself, never rely on a
+ * source that empties its list.
+ */
+export function createPreviewVaultSource(): PreviewVaultSource {
   let vaults = seed();
+  let status: VaultSourceStatus = "ready";
+  let failing = false;
+  /** The saves held by `holdSaves`, each waiting for its release; undefined while saves run straight through. */
+  let held: (() => void)[] | undefined;
   const listeners = new Set<() => void>();
+  const tell = (): void => { for (const listener of [...listeners]) listener(); };
   return {
-    status: () => "ready",
+    double: {
+      setStatus(next) { status = next; tell(); },
+      failSaves(on) { failing = on; },
+      holdSaves(on) {
+        if (on) { held ??= []; return; }
+        const waiting = held ?? [];
+        held = undefined;
+        for (const release of waiting) release();
+      },
+    },
+    status: () => status,
     vaults: () => vaults,
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     retry() { /* the preview never fails */ },
-    async save(vaultId, itemId, values) {
+    async save(vaultId, itemId, fields) {
+      if (held) { const queue = held; await new Promise<void>((release) => { queue.push(release); }); }
+      if (failing) throw new Error("The preview refused this save.");
       vaults = vaults.map((vault) => vault.id !== vaultId ? vault : {
         ...vault,
-        items: vault.items.map((item) => item.id !== itemId ? item : {
-          ...item, changed: "Today", fields: item.fields.map((field, index) => ({ ...field, value: values[index] ?? field.value })),
-        }),
+        items: vault.items.map((item) => item.id !== itemId ? item : { ...item, changed: "Today", fields: fields.map((field) => ({ ...field })) }),
       });
-      for (const listener of [...listeners]) listener();
+      tell();
     },
   };
 }

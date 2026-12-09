@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The Secrets section of the shell (#691): vaults, a vault's items, one item with Reveal and Edit, on a wide screen and a phone.
+ * The Secrets section of the shell (#691): vaults, a vault's items, one item with Reveal and Edit, on a wide screen and a phone,
+ * and the item's field list (D455, D471): a menu per field, Show large and Show as QR behind a Reveal cover, the QR covering
+ * itself when the app loses focus, the one-time code, and the edit keys (Escape cancels, Return saves).
  * It runs against the preview build, whose double supplies three invented vaults. A production build has no source and so no Secrets
- * section; the unit test `secrets.test.ts` holds the `unavailable` rule.
+ * section; the unit test `secrets.test.ts` holds the `unavailable` rule. Every value on screen here is invented.
  */
 import { expect, test, type Page } from "playwright/test";
 
@@ -30,12 +32,12 @@ test("the vaults list opens a vault beside it and the item beside that", async (
 
 test("a secret field is masked until Reveal, and Hide masks it again", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await open(page, "#/secrets/vault/personal/mail");
+  await open(page, "#/secrets/vault/personal/bank");
   const item = shown(page).filter({ hasText: "Password" }).last();
   await expect(item.getByText("••••••••")).toBeVisible();
-  await expect(item.getByText("example-mail-9f2c")).toHaveCount(0);
+  await expect(item.getByText("example-bank-9f2c")).toHaveCount(0);
   await page.getByRole("button", { name: "Reveal", exact: true }).click();
-  await expect(item.getByText("example-mail-9f2c")).toBeVisible();
+  await expect(item.getByText("example-bank-9f2c")).toBeVisible();
   await page.getByRole("button", { name: "Hide", exact: true }).click();
   await expect(item.getByText("••••••••")).toBeVisible();
 });
@@ -43,15 +45,15 @@ test("a secret field is masked until Reveal, and Hide masks it again", async ({ 
 test("Edit shows a form; Cancel keeps the old value; Save stores the new one", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/secrets/vault/personal/mail");
-  await page.getByRole("button", { name: "Edit" }).click();
-  const username = page.getByRole("textbox").first();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const username = page.getByLabel("Value of Username");
   await expect(username).toHaveValue("kayg");
   await username.fill("someone-else");
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByRole("textbox")).toHaveCount(0);
   await expect(shown(page).getByText("kayg", { exact: true }).first()).toBeVisible();
-  await page.getByRole("button", { name: "Edit" }).click();
-  await page.getByRole("textbox").first().fill("someone-else");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.getByLabel("Value of Username").fill("someone-else");
   await page.getByRole("button", { name: "Save" }).click();
   await expect(shown(page).getByText("someone-else", { exact: true }).first()).toBeVisible();
   await expect(shown(page).getByText("Today", { exact: true })).toBeVisible();
@@ -67,4 +69,526 @@ test("on a phone the section opens on its own page and a vault takes the whole p
   await expect(page).toHaveURL(/#\/secrets\/vault\/servers$/);
   await expect(shown(page).getByText("Database owner")).toBeVisible();
   await context.close();
+});
+
+/** The field row of `name` in the open item. */
+const fieldRow = (page: Page, name: string) => page.locator(".ui-field", { has: page.locator(".ui-kv-key", { hasText: name }) }).first();
+
+/** Opens the menu of a field and chooses `action`. */
+async function fieldAction(page: Page, name: string, action: string): Promise<void> {
+  const row = fieldRow(page, name);
+  await row.hover();
+  await row.getByRole("button", { name: `Actions for ${name}` }).click();
+  await page.getByRole("menuitem", { name: action, exact: true }).click();
+}
+
+test("Escape cancels an edit and Return in a field saves it", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.getByLabel("Value of Username").fill("typed-then-dropped");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("textbox")).toHaveCount(0);
+  await expect(fieldRow(page, "Username")).toContainText("kayg@example.com");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.getByLabel("Value of Username").fill("kept@example.com");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("textbox")).toHaveCount(0);
+  await expect(fieldRow(page, "Username")).toContainText("kept@example.com");
+});
+
+test("every type has its row: a live six-digit code, a masked value, a file with no Copy or views (D471)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await expect(fieldRow(page, "One-time code").locator(".ui-field-code")).toHaveText(/^\d{3}\u2009\d{3}$/);
+  await expect(fieldRow(page, "One-time code").locator(".ui-otp-ring")).toBeVisible();
+  await expect(fieldRow(page, "Recovery key")).toContainText("••••••••");
+  await expect(fieldRow(page, "Recovery key")).not.toContainText("R3c0");
+  const file = fieldRow(page, "Backup codes");
+  await file.hover();
+  await file.getByRole("button", { name: "Actions for Backup codes" }).click();
+  const menu = page.getByRole("menu");
+  await expect(menu.getByRole("menuitem", { name: "Edit", exact: true })).toBeVisible();
+  for (const absent of ["Copy", "Show large", "Show as QR"]) await expect(menu.getByRole("menuitem", { name: absent, exact: true })).toHaveCount(0);
+});
+
+test("Show large covers a hidden field until Reveal, then shows one numbered cell per character", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/wifi");
+  await fieldAction(page, "Passphrase", "Show large");
+  const view = page.getByRole("dialog", { name: "Large text: Passphrase" });
+  await expect(view.getByText("This field is hidden")).toBeVisible();
+  await expect(view.locator(".ui-field-cell")).toHaveCount(0);
+  await view.getByRole("button", { name: "Reveal" }).click();
+  await expect(view.locator(".ui-field-cell")).toHaveCount("example-wifi-passphrase".length);
+  await expect(view.locator(".ui-field-pos").last()).toHaveText(String("example-wifi-passphrase".length));
+  await page.keyboard.press("Escape");
+  await expect(view).toHaveCount(0);
+  // Revealing in the view revealed the field on the page too: one state, not two.
+  await expect(fieldRow(page, "Passphrase")).toContainText("example-wifi-passphrase");
+});
+
+test("Show as QR covers itself when the app loses focus, and a one-time code's QR needs Reveal", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await fieldAction(page, "One-time code", "Show as QR");
+  const view = page.getByRole("dialog", { name: "QR code: One-time code" });
+  await expect(view.getByText("A QR code shows this to any camera")).toBeVisible();
+  await expect(view.locator(".ui-field-qr")).toHaveCount(0);
+  await view.getByRole("button", { name: "Reveal" }).click();
+  await expect(view.locator(".ui-field-qr svg path")).toHaveCount(1);
+  // The browser says the app lost focus; the code hides at once, with no timer.
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await expect(view.locator(".ui-field-qr")).toHaveCount(0);
+  await expect(view.getByText("Hidden while the app was in the background")).toBeVisible();
+  await view.getByRole("button", { name: "Show again" }).click();
+  await expect(view.locator(".ui-field-qr svg path")).toHaveCount(1);
+});
+
+test("an open view closes when the window shows another item, and the next item starts masked", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Reveal", exact: true }).click();
+  await fieldAction(page, "Password", "Show large");
+  await expect(page.getByRole("dialog", { name: "Large text: Password" }).locator(".ui-field-cell").first()).toBeVisible();
+  await page.evaluate(() => { location.hash = "#/secrets/vault/personal/bank"; });
+  await expect(page.locator(".ui-field-view")).toHaveCount(0);
+  await expect(fieldRow(page, "Password")).toContainText("••••••••");
+  await expect(fieldRow(page, "Password")).not.toContainText("example-bank-9f2c");
+});
+
+test("on a phone, editing shows Cancel and Save on the page and field buttons are 44 px", async ({ browser }) => {
+  const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 393, height: 852 } });
+  const page = await context.newPage();
+  await open(page, "#/secrets/vault/personal/forge");
+  const more = fieldRow(page, "Username").getByRole("button", { name: "Actions for Username" });
+  const box = (await more.boundingBox())!;
+  expect(Math.round(box.width)).toBeGreaterThanOrEqual(44);
+  expect(Math.round(box.height)).toBeGreaterThanOrEqual(44);
+  await more.tap();
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).tap();
+  const bar = page.locator(".sh-edit-bar");
+  await expect(bar).toBeVisible();
+  await page.getByLabel("Value of Username").fill("phone-edit");
+  await bar.getByRole("button", { name: "Save" }).tap();
+  await expect(bar).toBeHidden();
+  await expect(fieldRow(page, "Username")).toContainText("phone-edit");
+  await context.close();
+});
+
+/** The whole page as markup: every attribute and text node a script or an extension reading the page could see. */
+const pageMarkup = (page: Page): Promise<string> => page.evaluate(() => document.documentElement.outerHTML);
+
+test("an unrevealed hidden value is nowhere in the page, and a press on it still copies it (#830)", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  const password = fieldRow(page, "Password");
+  await expect(password).toContainText("••••••••");
+  expect(await pageMarkup(page)).not.toContain("example-bank-9f2c");
+  await password.locator(".ui-kv-value").click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("example-bank-9f2c");
+  expect(await pageMarkup(page)).not.toContain("example-bank-9f2c");
+});
+
+test("Edit keeps every secret masked: a one-time code's setup key is a password input too (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(page.getByLabel("Setup key of One-time code")).toHaveAttribute("type", "password");
+  await expect(page.getByLabel("Value of Password")).toHaveAttribute("type", "password");
+  await expect(page.getByLabel("Value of Username")).toHaveAttribute("type", "text");
+});
+
+test("every QR view of a one-time code asks for Reveal again; revealing one leaves its setup key masked elsewhere (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  const view = page.getByRole("dialog", { name: "QR code: One-time code" });
+  await fieldAction(page, "One-time code", "Show as QR");
+  await view.getByRole("button", { name: "Reveal" }).click();
+  await expect(view.locator(".ui-field-qr svg path")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(view).toHaveCount(0);
+  await fieldAction(page, "One-time code", "Show as QR");
+  await expect(view.getByText("A QR code shows this to any camera")).toBeVisible();
+  await expect(view.locator(".ui-field-qr")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(page.getByLabel("Setup key of One-time code")).toHaveAttribute("type", "password");
+});
+
+test("when the vaults stop being ready the item page empties and closes its view, and comes back masked (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Reveal", exact: true }).click();
+  await fieldAction(page, "Password", "Show large");
+  await expect(page.getByRole("dialog", { name: "Large text: Password" }).locator(".ui-field-cell").first()).toBeVisible();
+  // The preview source keeps its vaults in memory whatever its status, the hard case: only the status says they are gone.
+  for (const status of ["error", "loading"] as const) {
+    await page.evaluate((next) => window.__tracerSecretsPreviewDouble!.setStatus(next), status);
+    await expect(page.locator(".ui-field-view")).toHaveCount(0);
+    await expect(page.locator(".ui-fields .ui-field")).toHaveCount(0);
+    expect(await pageMarkup(page)).not.toContain("example-mail-9f2c");
+  }
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("ready"));
+  await expect(fieldRow(page, "Password")).toContainText("••••••••");
+  expect(await pageMarkup(page)).not.toContain("example-mail-9f2c");
+});
+
+test("a view already fading out goes at once when the vaults lock (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await fieldAction(page, "Password", "Show large");
+  await expect(page.locator(".ui-field-view")).toBeVisible();
+  // Close starts a pointer fade; the lock lands during it and must not wait for the fade to take the view away.
+  const left = await page.locator(".ui-field-view-close").evaluate((close) => {
+    (close as HTMLElement).click();
+    window.__tracerSecretsPreviewDouble!.setStatus("error");
+    return document.querySelectorAll(".ui-field-view").length;
+  });
+  expect(left).toBe(0);
+});
+
+test("a lock during an edit draws nothing of the item again, not even its one-time code (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(page.getByLabel("Value of Username")).toBeVisible();
+  // Every one-time code drawn imports its key: an import after the lock means the locked item was drawn again.
+  const imports = await page.evaluate(() => {
+    const subtle = crypto.subtle;
+    const importKey = subtle.importKey.bind(subtle);
+    let count = 0;
+    subtle.importKey = ((...args: Parameters<SubtleCrypto["importKey"]>) => { count += 1; return importKey(...args); }) as SubtleCrypto["importKey"];
+    window.__tracerSecretsPreviewDouble!.setStatus("error");
+    return count;
+  });
+  expect(imports).toBe(0);
+  await expect(page.locator(".ui-fields .ui-field")).toHaveCount(0);
+  // The bar is never drawn on a wide screen, so its own attribute is what says the page left the edit.
+  await expect(page.locator(".sh-edit-bar")).toHaveAttribute("hidden", "");
+});
+
+test("a vault's page drops the vault's name from its title and heading when the vaults lock (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  const region = page.getByRole("region", { name: /Personal/ }).first();
+  await expect(region.getByRole("heading", { name: "Personal" })).toBeVisible();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("error"));
+  // The source still holds the vaults in memory; only the status says they are gone, so the page must read it.
+  await expect(page.getByRole("heading", { name: "Personal" })).toHaveCount(0);
+  expect(await page.title()).not.toContain("Personal");
+});
+
+test("a keyboard-opened Add field menu closed by a lock does not move the focus to Add field (#830)", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.locator(".ui-field-add").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("menuitem").first()).toBeFocused();
+  // A close of ours is not the person dismissing the menu: Add field must not take the focus on the way out.
+  const focused = await page.locator(".ui-field-add").evaluate((add) => {
+    let count = 0;
+    add.addEventListener("focus", () => { count += 1; });
+    window.__tracerSecretsPreviewDouble!.setStatus("error");
+    return count;
+  });
+  expect(focused).toBe(0);
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
+test("an open field menu closes when the vaults stop being ready, so it cannot copy or show a locked secret (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  const row = fieldRow(page, "Password");
+  await row.hover();
+  await row.getByRole("button", { name: "Actions for Password" }).click();
+  await expect(page.getByRole("menuitem", { name: "Copy", exact: true })).toBeVisible();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("error"));
+  await expect(page.locator(".ui-fields .ui-field")).toHaveCount(0);
+  // The menu floats over the stage, outside the list: it must go with the item, not keep the locked field's actions.
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
+test("an open item menu in a vault's list closes when the vaults stop being ready (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  await shown(page).getByText("Mail", { exact: true }).first().click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Copy password" })).toBeVisible();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("error"));
+  // The list empties; its floating menu must go too, or "Copy password" still copies the locked item's password.
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
+test("an item menu asked for in the same moment the vaults lock never opens (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  const mail = shown(page).getByText("Mail", { exact: true }).first();
+  // Open and close one menu first, so the menu's code is loaded and the race below is only its promise turn.
+  await mail.click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Copy password" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+  await mail.evaluate(async (label) => {
+    const box = label.getBoundingClientRect();
+    label.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box.left + 4, clientY: box.top + 4 }));
+    // The lock lands before the menu's code has answered: the menu must not open afterwards over an emptied list.
+    window.__tracerSecretsPreviewDouble!.setStatus("error");
+    for (let frame = 0; frame < 3; frame += 1) await new Promise((done) => requestAnimationFrame(done));
+  });
+  await expect(page.locator(".ui-window-menu")).toHaveCount(0);
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
+test("an item menu opened twice on the same row still closes when the vaults stop being ready (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  const mail = shown(page).getByText("Mail", { exact: true }).first();
+  await mail.click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Copy password" })).toBeVisible();
+  // A second right-click on the same row: the first menu fades out while the second opens.
+  await mail.click({ button: "right" });
+  // Once the first menu has finished fading, only the second is left.
+  await expect(page.locator(".ui-window-menu")).toHaveCount(1);
+  await expect(page.getByRole("menuitem", { name: "Copy password" })).toBeVisible();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("error"));
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
+test("a long press cut short by a lock does not close a menu opened afterwards (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  const mail = shown(page).getByText("Mail", { exact: true }).first();
+  // A finger goes down on Mail and the vaults lock and come back before the long press is due: the list is drawn anew.
+  await mail.evaluate((label) => {
+    const box = label.getBoundingClientRect();
+    label.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 7, pointerType: "touch", isPrimary: true, clientX: box.left + 4, clientY: box.top + 4 }));
+    window.__tracerSecretsPreviewDouble!.setStatus("error");
+    window.__tracerSecretsPreviewDouble!.setStatus("ready");
+  });
+  await mail.click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Copy password" })).toBeVisible();
+  // sleep: let the old press's 480 ms long-press timer come due; nothing on the page marks that moment.
+  await page.waitForTimeout(700);
+  await expect(page.getByRole("menuitem", { name: "Copy password" })).toBeVisible();
+});
+
+test("the Add field menu closes when the vaults stop being ready (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.locator(".ui-field-add").click();
+  await expect(page.getByRole("menuitem").first()).toBeVisible();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("error"));
+  await expect(page.locator(".ui-fields .ui-field")).toHaveCount(0);
+  // The menu floats over the stage, outside the item: its rows would add a field to an item that is gone.
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
+test("an Add field menu asked for in the same moment the vaults lock never opens (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  // Open and close the menu once, so its code is loaded and the race below is only its promise turn.
+  await page.locator(".ui-field-add").click();
+  await expect(page.getByRole("menuitem").first()).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+  await page.locator(".ui-field-add").evaluate(async (add) => {
+    (add as HTMLElement).click();
+    window.__tracerSecretsPreviewDouble!.setStatus("error");
+    for (let frame = 0; frame < 3; frame += 1) await new Promise((done) => requestAnimationFrame(done));
+  });
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
+test("a field type picked from the Add field menu with a pointer leaves the focus in the new field's name (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.locator(".ui-field-add").click();
+  await page.getByRole("menuitem").first().click();
+  // The menu fades out after the pick; once it is gone, the focus must still be where the pick put it.
+  await expect(page.locator(".ui-window-menu")).toHaveCount(0);
+  await expect(page.getByLabel("Field name").last()).toBeFocused();
+});
+
+test("on a phone, a field type picked from the Add field sheet leaves the focus in the new field's name (#830)", async ({ browser }) => {
+  const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 393, height: 852 } });
+  const page = await context.newPage();
+  await open(page, "#/secrets/vault/personal/bank");
+  await fieldRow(page, "Username").getByRole("button", { name: "Actions for Username" }).tap();
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).tap();
+  await page.locator(".ui-field-add").tap();
+  await page.locator(".ui-field-types").getByRole("menuitem").first().tap();
+  // The sheet slides away after the pick; once it is gone, the focus must still be where the pick put it.
+  await expect(page.locator(".ui-field-types")).toHaveCount(0);
+  await expect(page.getByLabel("Field name").last()).toBeFocused();
+  await context.close();
+});
+
+test("on a phone, the Add field sheet closes when the vaults stop being ready (#830)", async ({ browser }) => {
+  const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 393, height: 852 } });
+  const page = await context.newPage();
+  await open(page, "#/secrets/vault/personal/bank");
+  await fieldRow(page, "Username").getByRole("button", { name: "Actions for Username" }).tap();
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).tap();
+  await page.locator(".ui-field-add").tap();
+  await expect(page.locator(".ui-field-types").getByRole("menuitem").first()).toBeVisible();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("error"));
+  await expect(page.locator(".ui-fields .ui-field")).toHaveCount(0);
+  await expect(page.locator(".ui-field-types")).toHaveCount(0);
+  await context.close();
+});
+
+test("a save that lands after its window closed draws nothing, so no one-time code keeps working (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await expect(fieldRow(page, "One-time code")).toBeVisible();
+  // Every one-time code drawn imports its key: counting the imports shows whether anything was drawn after the close.
+  await page.evaluate(() => {
+    const subtle = crypto.subtle;
+    const importKey = subtle.importKey.bind(subtle);
+    const counter = window as unknown as { __importKeys: number };
+    counter.__importKeys = 0;
+    subtle.importKey = ((...args: Parameters<SubtleCrypto["importKey"]>) => { counter.__importKeys += 1; return importKey(...args); }) as SubtleCrypto["importKey"];
+    window.__tracerSecretsPreviewDouble!.holdSaves(true);
+  });
+  const toasts = await recordToasts(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.getByLabel("Value of Username").fill("held-save");
+  await page.keyboard.press("Enter");
+  await page.getByRole("region", { name: "Personal, Mail" }).getByRole("button", { name: "Close", exact: true }).first().click();
+  await expect(page.locator(".ui-fields")).toHaveCount(0);
+  await page.evaluate(async () => {
+    (window as unknown as { __importKeys: number }).__importKeys = 0;
+    window.__tracerSecretsPreviewDouble!.holdSaves(false);
+    for (let frame = 0; frame < 6; frame += 1) await new Promise((done) => requestAnimationFrame(done));
+  });
+  // The save was kept, and says so; the closed page is not drawn again.
+  await expect.poll(toasts.seen).toContain("Saved. The old version is in the history.");
+  expect(await page.evaluate(() => (window as unknown as { __importKeys: number }).__importKeys)).toBe(0);
+});
+
+/** The middle dot, named by its code point so this file has none: the owner's rule is that no screen writes one. */
+const MIDDLE_DOT = "\u00b7";
+
+/** The middle-dot count of everything a person can read on the page: its text, and the labels, titles and tips set in attributes. */
+const dotsOnPage = (page: Page): Promise<number> => page.evaluate((dot) => {
+  const attributes = [...document.querySelectorAll("[aria-label],[title],[data-tip]")].map((e) => [e.getAttribute("aria-label"), e.getAttribute("title"), e.getAttribute("data-tip")].join(" "));
+  return [document.body.innerText, ...attributes].join("\n").split(dot).length - 1;
+}, MIDDLE_DOT);
+
+test("no Secrets page writes a middle dot (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  for (const hash of ["#/secrets", "#/secrets/vault/personal", "#/secrets/vault/personal/mail", "#/secrets/vault/personal/wifi", "#/secrets/vault/servers/api-keys"]) {
+    await open(page, hash);
+    await expect(page.locator(".sh-root .sh-h1:visible").first()).toBeVisible();
+    expect(await dotsOnPage(page), hash).toBe(0);
+  }
+});
+
+test("Show large draws a space as a small bracket, not as a dot character (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await fieldAction(page, "Recovery phone", "Show large");
+  const view = page.getByRole("dialog", { name: "Large text: Recovery phone" });
+  const spaces = view.locator(".ui-field-cell[data-kind=\"space\"] .ui-field-char");
+  await expect(spaces).toHaveCount(3);
+  for (const space of await spaces.all()) {
+    // The cell's character is a no-break space, and the bracket is drawn by the stylesheet.
+    expect(await space.evaluate((e) => e.textContent)).toBe("\u00a0");
+    expect(await space.evaluate((e) => getComputedStyle(e, "::after").borderBottomWidth)).toBe("2px");
+  }
+  expect(await dotsOnPage(page)).toBe(0);
+});
+
+test("a file field's edit line names its size after a comma (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(page.locator(".ui-field-file-line")).toHaveText("mail-backup-codes.txt, 3.2 KB");
+});
+
+/** Deletes a field from its row menu and answers the row's question. */
+async function deleteField(page: Page, name: string): Promise<void> {
+  await fieldAction(page, name, "Delete field…");
+  await page.locator(".ui-row-ask").getByRole("button", { name: "Delete", exact: true }).click();
+}
+
+/**
+ * Starts writing down every toast message as it appears, so a test can tell which messages were ever shown: a toast that
+ * left again on its own clock would pass a waiting `toHaveCount(0)`.
+ */
+async function recordToasts(page: Page): Promise<{ seen: () => Promise<string[]>; clear: () => Promise<void> }> {
+  await page.evaluate(() => {
+    const seen: string[] = [];
+    (window as unknown as { __seenToasts: string[] }).__seenToasts = seen;
+    new MutationObserver((changes) => {
+      for (const change of changes) for (const node of change.addedNodes) {
+        if (node instanceof Element) for (const message of node.matches(".ui-toast-message") ? [node] : node.querySelectorAll(".ui-toast-message")) seen.push(message.textContent ?? "");
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+  });
+  return {
+    seen: () => page.evaluate(() => (window as unknown as { __seenToasts: string[] }).__seenToasts.slice()),
+    clear: () => page.evaluate(() => { (window as unknown as { __seenToasts: string[] }).__seenToasts.length = 0; }),
+  };
+}
+
+test("a field deleted from its menu is reported only once it is stored; a refused delete keeps the row (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  const toasts = await recordToasts(page);
+  const website = page.locator(".ui-field", { has: page.locator(".ui-kv-key", { hasText: "Website" }) });
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.failSaves(true));
+  await deleteField(page, "Website");
+  await expect.poll(toasts.seen).toContain("Couldn’t save. Nothing changed.");
+  expect(await toasts.seen()).toEqual(["Couldn’t save. Nothing changed."]);
+  await expect(website).toHaveCount(1);
+  await toasts.clear();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.failSaves(false));
+  await deleteField(page, "Website");
+  // One success, one message: the delete's own words, not a second "Saved" beside them.
+  await expect(website).toHaveCount(0);
+  await expect.poll(toasts.seen).toContain("Field deleted. The old version is in the history.");
+  expect(await toasts.seen()).toEqual(["Field deleted. The old version is in the history."]);
+});
+
+test("dragging a field to the last place puts it last, still above Add field (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const grip = page.getByRole("button", { name: "Move Username" });
+  const from = (await grip.boundingBox())!;
+  const add = (await page.locator(".ui-field-add").boundingBox())!;
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  // Well past the last row: the drag stops at the last place.
+  await page.mouse.move(from.x + from.width / 2, add.y + add.height * 3, { steps: 8 });
+  await page.mouse.up();
+  const order = () => page.locator(".ui-fields .ui-kv-rows > *").evaluateAll((rows) => rows.map((row) => (row as HTMLElement).dataset.id ?? row.className));
+  await expect.poll(order).toEqual(["password", "site", "user", expect.stringContaining("ui-field-add")]);
+  await page.keyboard.press("Escape");
+});
+
+test("a QR drawn while an older one still loads shows one code, not two (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await fieldAction(page, "One-time code", "Show as QR");
+  const view = page.getByRole("dialog", { name: "QR code: One-time code" });
+  // Reveal, lose the focus and come back in one task: the QR encoder is still loading for the first draw when the second
+  // one starts, so both are in flight at once.
+  await view.evaluate((root) => {
+    const button = (label: string) => [...root.querySelectorAll("button")].find((entry) => entry.textContent === label)!;
+    button("Reveal").click();
+    window.dispatchEvent(new Event("blur"));
+    button("Show again").click();
+  });
+  await expect(view.locator(".ui-field-qr").first()).toBeVisible();
+  // Both loads have settled once a frame has passed after the first tile.
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  expect(await view.locator(".ui-field-qr").count()).toBe(1);
 });

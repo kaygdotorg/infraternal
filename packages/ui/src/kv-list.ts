@@ -95,9 +95,17 @@ interface Entry {
  * free for scrolling and selection), Enter or Space on a focused cell (a click with no pointer). A cell with an action of
  * its own (`pressOf` returns it) runs that on a click or a single tap instead; it never copies. Returns the remover.
  * Layouts that are not a key/value list but copy text the same way (the version panel's heading) install it too.
+ *
+ * A cell's copy text is its `data-copy`, unless `copyOf` answers for it. `copyOf` is for text that must never be written into
+ * the page (a secret that is masked on screen): it is read from the caller's memory at the moment of the press, so no
+ * attribute holds it. `undefined` from `copyOf` falls back to `data-copy`.
  */
-export function installCopyCells(root: HTMLElement, pressOf: (cell: HTMLElement) => ((cell: HTMLElement) => void) | undefined): () => void {
-  const copy = (cell: HTMLElement, instant: boolean): void => { void copyTextInPlace(cell, cell.dataset.copy ?? "", instant); };
+export function installCopyCells(
+  root: HTMLElement,
+  pressOf: (cell: HTMLElement) => ((cell: HTMLElement) => void) | undefined,
+  copyOf?: (cell: HTMLElement) => string | undefined,
+): () => void {
+  const copy = (cell: HTMLElement, instant: boolean): void => { void copyTextInPlace(cell, copyOf?.(cell) ?? cell.dataset.copy ?? "", instant); };
   let lastTap: { cell: HTMLElement; time: number; x: number; y: number } | undefined;
   const pointerup = (event: PointerEvent): void => {
     if (event.pointerType !== "touch") return;
