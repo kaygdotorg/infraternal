@@ -116,13 +116,13 @@ test("a host being upgraded to root says it will be back, with no address (D393)
   expect(terminalRefusal(await refusal({ reason: "host_upgrading" })).message).toStartWith("This host is being upgraded");
 });
 
-test("a host whose identity changed names the host, offers approval and never a retry (#580 JPIN B mockup)", async () => {
+test("a host whose identity doesn't match names the host and offers adding it again, never a retry or approval (#580 JPIN B)", async () => {
   const { identityChangedRefusal } = await import("../../terminal-refusal");
   expect(identityChangedRefusal("build-01")).toEqual({
-    message: "build-01's identity changed. To connect, approve it from a device you trust.",
-    sessionList: false, action: "approve-identity",
+    message: "Connection stopped: build-01's identity doesn't match. Reinstalled it?",
+    sessionList: false, action: "add-again",
   });
-  expect(identityChangedRefusal(" ").message).toStartWith("This host's identity changed.");
+  expect(identityChangedRefusal(" ").message).toBe("Connection stopped: this host's identity doesn't match. Reinstalled it?");
   // Outcome words only (COPY.md §2a): no mechanism in the sentence.
-  expect(identityChangedRefusal("x").message).not.toMatch(/roster|key|sign|seal|certificate|server/i);
+  expect(identityChangedRefusal("x").message).not.toMatch(/roster|key|sign|seal|certificate|server|approve/i);
 });

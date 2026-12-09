@@ -33,7 +33,7 @@ import { markMotion, triggeredByKeyboard } from "../../../../../packages/ui/src/
 import { openAnchoredPopover, type AnchoredPopover, type PopoverSource } from "../../../../../packages/ui/src/anchored-popover";
 import { hostIconMarkup } from "../../../../../packages/ui/src/host-icons";
 import { beginInlineRename } from "../../../../../packages/ui/src/inline-rename.on-demand";
-import { ICON_ALERT, ICON_INFO, ICON_KEY, ICON_X, icon } from "../../../../../packages/ui/src/icons";
+import { ICON_ALERT, ICON_INFO, ICON_X, icon } from "../../../../../packages/ui/src/icons";
 import { createSpinner } from "../../../../../packages/ui/src/spinner";
 import { Spring } from "../../../../../packages/ui/src/spring";
 import type { Ctx, WinRec } from "../context";
@@ -130,9 +130,8 @@ export function createSessionUi(cx: Ctx): SessionUiPart {
       : action === "add-host" && cx.adapters.addHost ? { action: { label: "Add host", icon: ICON.plus, run: () => cx.adapters.addHost?.() } }
       // A host short of memory asks the person to close sessions: the strip opens that host's list, as the toast's button did.
       : action === "sessions" ? { action: { label: "Sessions", icon: SESSION_ICON.sessions, run: () => cx.sessionUi?.toggleManager(rec, rec.card.root.querySelector<HTMLElement>('[data-action="sessions"]')) } }
-      // A host whose identity changed (#580 JPIN B): approving happens on a trusted device. Mockup only: the button
-      // is drawn for review and does nothing until the owner approves the design (D452).
-      : action === "approve-identity" ? { action: { label: "Approve", icon: ICON_KEY, run: () => undefined } } : {}),
+      // A host whose identity doesn't match (#580 JPIN B): adding it again is the only way forward; no retry, no override.
+      : action === "add-again" && cx.adapters.addHost ? { action: { label: "Add it again", icon: ICON.plus, run: () => cx.adapters.addHost?.() } } : {}),
     dismiss: closeStrip(rec),
   });
   /** A window that stayed connecting too long: the same strip, with a retry that asks again without dropping its session. */
