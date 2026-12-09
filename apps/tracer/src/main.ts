@@ -376,6 +376,22 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     await showDeviceApprovalSuccess();
     return;
   }
+  // The server's old address (D478): during the move it only hands this browser over (M4); after the end it only
+  // names the new address, also when the page was opened for an approval: no approval or sign-in happens there.
+  // Its session probe was refused by the origin check, so it is not read.
+  const move = status.move;
+  if (move && ((move.here === "previous" && move.previous) || (move.here === "moved" && move.moved_to))) {
+    endStartupWait();
+    await fontsReady;
+    authLight();
+    const flow = await onDemand(() => import("./move-flow.on-demand"));
+    if (move.here === "previous") void flow.mountHandoff(app, move.previous!, move.primary);
+    else flow.mountMoved(app, move.moved_to!);
+    scheduleBackdrop();
+    return;
+  }
+  // During a move, on the new address: the old origin, so a sign-in card offers the old passkey (D478).
+  const moveFrom = move?.state === "open" && move.here === "primary" ? move.previous ?? undefined : undefined;
   if (deviceApprovalLink && "code" in deviceApprovalLink) {
     const { code, kind } = deviceApprovalLink;
     const { listed } = deviceApprovalLink;
@@ -394,21 +410,8 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
       if (await requireMovePasskey(session, () => { void showDeviceApproval(kind, code, undefined, listed); })) return;
       await showDeviceApproval(kind, code, undefined, listed);
     } else {
-      renderAuth(status.setupRequired, "", status.setupTokenCommand);
+      renderAuth(status.setupRequired, "", status.setupTokenCommand, moveFrom);
     }
-    return;
-  }
-  // The server's old address (D478): during the move it only hands this browser over (M4); after the end it only
-  // names the new address. Its session probe was refused by the origin check, so it is not read.
-  const move = status.move;
-  if (move && ((move.here === "previous" && move.previous) || (move.here === "moved" && move.moved_to))) {
-    endStartupWait();
-    await fontsReady;
-    authLight();
-    const flow = await onDemand(() => import("./move-flow.on-demand"));
-    if (move.here === "previous") void flow.mountHandoff(app, move.previous!, move.primary);
-    else flow.mountMoved(app, move.moved_to!);
-    scheduleBackdrop();
     return;
   }
   const session = status.setupRequired ? undefined : await (probe ?? checkSession());
@@ -419,7 +422,7 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     await showTerminal(session);
   } else {
     await fontsReady;
-    renderAuth(status.setupRequired, "", status.setupTokenCommand, move?.state === "open" && move.here === "primary" ? move.previous ?? undefined : undefined);
+    renderAuth(status.setupRequired, "", status.setupTokenCommand, moveFrom);
   }
 }
 
@@ -524,13 +527,31 @@ function renderAuth(
     peerSessions.forget(userId);
     activeUserId = userId;
     if (deviceApprovalLink && "code" in deviceApprovalLink) {
-      void showDeviceApproval(deviceApprovalLink.kind, deviceApprovalLink.code, undefined, deviceApprovalLink.listed);
+      const { kind, code, listed } = deviceApprovalLink;
+      void approveAfterSignIn(() => { void showDeviceApproval(kind, code, undefined, listed); });
       return;
     }
     if (firstSetup) showWelcome(welcomeName ?? "", instant);
     else void showTerminal(undefined, instant);
   }, setupTokenCommand, moveFrom);
   scheduleBackdrop();
+}
+
+/**
+ * Opens the approval a sign-in was made for, after the passkey for the new address if a move needs one (D478 M2).
+ * The sign-in's own answer does not say whether that passkey exists, so the session is read again first.
+ * @param open draws the approval screen
+ */
+async function approveAfterSignIn(open: () => void): Promise<void> {
+  let session: AuthSession | undefined;
+  try {
+    session = await checkSession();
+  } catch (error: unknown) {
+    renderAuthFailure(error);
+    return;
+  }
+  if (session && await requireMovePasskey(session, open)) return;
+  open();
 }
 
 /** Shows the request and requires a separate, user-initiated fresh passkey tap to approve it. */
