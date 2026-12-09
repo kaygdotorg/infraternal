@@ -163,14 +163,21 @@ impl Transcript {
 
     /// Decide the next step from everything read so far.
     fn decide(&mut self) -> Step {
+        // Only root's shell prints any of the snippet's three lines, so each
+        // one proves root ran. Note that first: one read may carry the root
+        // line together with the started or mismatch line, and the try must
+        // never count as spent after root (#795).
+        if [ROOT_LINE, STARTED_LINE, MISMATCH_LINE]
+            .iter()
+            .any(|line| contains(&self.tail, line.as_bytes()))
+        {
+            self.rooted = true;
+        }
         if contains(&self.tail, STARTED_LINE.as_bytes()) {
             return Step::Done(Outcome::Started);
         }
         if contains(&self.tail, MISMATCH_LINE.as_bytes()) {
             return Step::Done(Outcome::Mismatch);
-        }
-        if contains(&self.tail, ROOT_LINE.as_bytes()) {
-            self.rooted = true;
         }
         if self.rooted {
             // Root's own output: no prompt, refusal or denial phrase in it is
@@ -971,6 +978,19 @@ mod tests {
         let mut quiet = Transcript::new(Way::SudoNoPassword, MARK);
         quiet.feed(ROOT.as_bytes());
         assert_eq!(quiet.exited(Some(1)), Outcome::Failed);
+        // Root's line and the started line in one read: root ran, so even a
+        // relay that fails after that spends no try.
+        let mut fast = Transcript::new(Way::Sudo, MARK);
+        fast.typed();
+        assert_eq!(
+            fast.feed(b"\r\nINFRATERNAL_PRIVILEGE_ROOT\r\nINFRATERNAL_PRIVILEGE_STARTED\r\n"),
+            Step::Done(Outcome::Started)
+        );
+        assert!(!fast.spent(), "root ran, so the try is not spent");
+        let mut mismatch = Transcript::new(Way::Su, MARK);
+        mismatch.typed();
+        mismatch.feed(b"\r\nINFRATERNAL_PRIVILEGE_ROOT\r\nINFRATERNAL_DIGEST_MISMATCH\r\n");
+        assert!(!mismatch.spent());
         // The root line may arrive split across two reads.
         let mut split = Transcript::new(Way::Sudo, MARK);
         split.typed();
