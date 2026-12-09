@@ -92,6 +92,13 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
   let open = false;
   let busy = false;
   let timer = 0;
+  /**
+   * The step generation: every step drawn and every close moves it on. An answer that arrives for an older generation (a slow
+   * probe, a second click's probe, a late `prepare`) is dropped, so it can never replace the step the person is on.
+   */
+  let generation = 0;
+  /** Starts a new generation and returns it, for the continuations of the step being drawn to check against. */
+  const nextStep = (): number => ++generation;
   /** Aborted when the pane closes during a run, so the service stops following an upgrade nobody watches any more. */
   let watching: AbortController | undefined;
 
@@ -106,7 +113,11 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
 
   // ---- pieces ---------------------------------------------------------------------------------------------------------
   const text = (cls: string, value: string): HTMLElement => el("p", cls, value);
-  const iconButton = (cls: string, label: string, paths: string, run: () => void): HTMLButtonElement => {
+  /**
+   * One of the pane's round icon buttons. It turns itself off when pressed, since every press leaves the step (a second press
+   * would ask the machine twice); `stays` leaves that to `run`, for a press that may keep the step (an empty password).
+   */
+  const iconButton = (cls: string, label: string, paths: string, run: () => void, stays = false): HTMLButtonElement => {
     const b = el("button", cls);
     b.type = "button";
     b.dataset.tip = label;
@@ -114,7 +125,11 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     b.dataset.tipSide = "bottom";
     b.setAttribute("aria-label", label);
     b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
-    b.addEventListener("click", run);
+    b.addEventListener("click", () => {
+      if (b.disabled) return;
+      if (!stays) b.disabled = true;
+      run();
+    });
     return b;
   };
   const bar = (...buttons: HTMLElement[]): HTMLElement => { const b = el("div", "ui-confirm-bar cl-pv-actions"); b.append(...buttons); return b; };
@@ -126,6 +141,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
 
   // ---- steps ----------------------------------------------------------------------------------------------------------
   const consent = (direction: 1 | -1 | 0 = 0): void => {
+    nextStep();
     const who = listJoin(targets().map(nm));
     const many = bulk();
     const title = text("ui-confirm-tip-message", many ? `Allow full access on ${targets().length} computers?` : "Allow full access?");
@@ -148,13 +164,16 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
   };
 
   const passwordStep = (direction: 1 | -1 | 0, error?: string): void => {
-    // The machine says how this person gets privileges (a round trip), so the step is drawn once it has answered.
+    // The machine says how this person gets privileges (a round trip), so the step is drawn once it has answered, unless the
+    // pane moved on meanwhile.
+    const asked = nextStep();
     void service.probe(host).then((probe) => {
-      if (!open) return;
+      if (!open || asked !== generation) return;
       if (!probe.reachable) { unreachable("offline", direction); return; }
       if (probe.refusal) { refusedStep(probe.refusal, direction); return; }
       // The try is opened while the person types; a host that can't go on now says so before a password is typed.
-      void service.prepare?.(host).then((refusal) => { if (open && !busy && refusal && !refusal.ok) settle(refusal, 1); });
+      const drawn = nextStep();
+      void service.prepare?.(host).then((refusal) => { if (open && !busy && drawn === generation && refusal && !refusal.ok) settle(refusal, 1); });
       if (probe.passwordless) drawConfirm(probe, direction, error);
       else drawPassword(probe, direction, error);
     });
@@ -186,12 +205,14 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     if (error) say(error);
     const back = iconButton("ui-confirm-no", "Cancel", CROSS, () => close());
     const send = (): void => {
+      if (yes.disabled) return;
       const secret = field.value;
       if (!secret) { say("Type the password first."); field.focus({ preventScroll: true }); return; }
+      yes.disabled = true;
       field.value = ""; // the secret leaves the page as soon as it is sent
       void run(probe.method, secret);
     };
-    const yes = iconButton("ui-confirm-yes", bulk() ? `Give full access on ${targets().length} computers` : "Give full access", TICK, send);
+    const yes = iconButton("ui-confirm-yes", bulk() ? `Give full access on ${targets().length} computers` : "Give full access", TICK, send, true);
     field.addEventListener("input", () => { if (problem.hasAttribute("data-on")) say(""); });
     field.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); send(); } });
     go(pane(title, detail, field, problem, bar(back, yes)), direction, () => field.focus({ preventScroll: true }));
@@ -200,6 +221,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
   const run = async (method: Method, secret: string): Promise<void> => {
     if (busy) return;
     busy = true;
+    nextStep();
     watching = new AbortController();
     const { signal } = watching;
     const hosts = targets();
@@ -246,6 +268,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
   };
 
   const done = (ran: string[]): void => {
+    nextStep();
     const mark = el("span", "cl-pv-done-tick");
     const t = tick(mark, false);
     const message = text("ui-confirm-tip-message", ran.length > 1 ? `${listJoin(ran.map(nm))} now have full access.` : `${nm(host)} now has full access.`);
@@ -257,6 +280,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
   };
 
   const unreachable = (why: "offline" | "timeout", direction: 1 | -1 | 0): void => {
+    nextStep();
     const head = el("div", "cl-pv-run");
     const sign = el("span", "cl-pv-alert");
     sign.innerHTML = icon(ICON_ALERT);
@@ -271,6 +295,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
 
   /** A refusal in the service's own words (open terminals, the two-try wait, a dismissed passkey, a rolled-back install). */
   const refusedStep = (message: string, direction: 1 | -1 | 0): void => {
+    nextStep();
     const head = el("div", "cl-pv-run");
     const sign = el("span", "cl-pv-alert");
     sign.innerHTML = icon(ICON_ALERT);
@@ -290,6 +315,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     window.clearTimeout(timer);
     if (!open) return;
     open = false;
+    nextStep();
     // A typed password never outlives the pane, whether it was cancelled, escaped or closed from outside (the outgoing step of a
     // transition may hold a field too).
     for (const field of root.querySelectorAll<HTMLInputElement>("input[type=password]")) field.value = "";
@@ -315,8 +341,10 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     const from = performance.now();
     const track = (): void => { if (!open) return; card.scrollIntoView({ block: "nearest" }); if (performance.now() - from < 300) requestAnimationFrame(track); };
     requestAnimationFrame(track);
-    // An offline machine is said at once, before the person types a password it could not take.
-    void service.probe(host).then((probe) => { if (open && !busy && !probe.reachable) unreachable("offline", 0); });
+    // An offline machine is said at once, before the person types a password it could not take, unless the person has already
+    // moved on: the step they reached asks the machine again and says it from there.
+    const opened = generation;
+    void service.probe(host).then((probe) => { if (open && !busy && opened === generation && !probe.reachable) unreachable("offline", 0); });
     root.setAttribute("data-open", "");
   };
   root.inert = true;

@@ -39,7 +39,7 @@ function openSeal(sealed: Buffer, hostKey: KeyObject, sealPublic: Buffer, method
 }
 
 /** What a case can read back from the routed server. */
-interface Fixture { calls: string[]; opened: string[]; rename(name: string): void }
+interface Fixture { calls: string[]; opened: string[]; answered: string[]; rename(name: string): void; releaseFirstProbe(): void }
 
 /** How the routed server behaves for one case. */
 interface Options {
@@ -47,6 +47,8 @@ interface Options {
   wrongFirst?: boolean;
   /** `status` says "installing" for ever, so the upgrade never ends while the case watches. */
   endless?: boolean;
+  /** The first `probe` (the one when the pane opens) answers only once the case calls `releaseFirstProbe`, and says the host is unreachable. */
+  slowFirstProbe?: boolean;
 }
 
 /** Routes the host list, the host actions and the privilege endpoints, then opens the product shell. */
@@ -55,6 +57,10 @@ async function open(page: Page, theme: string, options: Options = {}): Promise<F
   await addHostApprovalPasskey(page);
   const calls: string[] = [];
   const opened: string[] = [];
+  const answered: string[] = [];
+  let releaseFirstProbe: () => void = () => undefined;
+  const firstProbeHeld = new Promise<void>((resolve) => { releaseFirstProbe = resolve; });
+  let probes = 0;
   let mode: "rootless" | "rootful" = "rootless";
   let name: string = HOST.name;
   let push: (() => void) | undefined;
@@ -71,7 +77,18 @@ async function open(page: Page, theme: string, options: Options = {}): Promise<F
     expect(raw).not.toContain(SECRET);
     expect(route.request().headers()["content-type"]).toBe("application/json");
     const body = JSON.parse(raw || "{}") as Record<string, unknown>;
-    if (path === "probe") return route.fulfill({ json: { full: false, method: "sudo", denied: false, retryAfter: null } });
+    if (path === "probe") {
+      probes += 1;
+      if (options.slowFirstProbe && probes === 1) {
+        await firstProbeHeld;
+        await route.fulfill({ status: 503, body: "" });
+        answered.push("probe");
+        return;
+      }
+      await route.fulfill({ json: { full: false, method: "sudo", denied: false, retryAfter: null } });
+      answered.push("probe");
+      return;
+    }
     if (path === "begin") {
       expect(body).toEqual({ host: HOST.id });
       return route.fulfill({ json: {
@@ -123,7 +140,7 @@ async function open(page: Page, theme: string, options: Options = {}): Promise<F
   await (await metadata).finished();
   await expect(page.locator(".sh-root")).toBeVisible({ timeout: 20_000 });
   await expect.poll(() => Boolean(push)).toBe(true);
-  return { calls, opened, rename: (next) => { name = next; push?.(); } };
+  return { calls, opened, answered, rename: (next) => { name = next; push?.(); }, releaseFirstProbe };
 }
 
 /** Waits until a step transition has finished, so a screenshot shows one step and not the crossfade. */
@@ -204,6 +221,36 @@ for (const how of ["Cancel", "Escape"] as const) {
     await expect.poll(() => fixture.calls.includes("cancel")).toBe(true);
   });
 }
+
+test("a double click on Continue asks the host once", async ({ page }) => {
+  const fixture = await open(page, "dark");
+  await page.locator(".sh-root").getByText("Allow full access", { exact: true }).click();
+  await page.getByRole("button", { name: "Continue" }).dblclick();
+  await expect(page.getByRole("textbox", { name: `Your sudo password for ${HOST.user}` })).toBeVisible();
+  await expect.poll(() => fixture.calls.filter((c) => c === "begin").length).toBe(1);
+  // One probe when the pane opened, one for the single Continue.
+  expect(fixture.calls.filter((c) => c === "probe")).toEqual(["probe", "probe"]);
+});
+
+test("a slow answer from an earlier step never replaces the password step", async ({ page }) => {
+  const fixture = await open(page, "dark", { slowFirstProbe: true });
+  const late = page.waitForResponse((response) => response.url().endsWith("/privilege/probe") && response.status() === 503);
+  await page.locator(".sh-root").getByText("Allow full access", { exact: true }).click();
+  await page.getByRole("button", { name: "Continue" }).click();
+  const field = page.getByRole("textbox", { name: `Your sudo password for ${HOST.user}` });
+  await expect(field).toBeVisible();
+  await expect(field).toHaveCount(1);
+  await field.fill("half typed");
+  // The probe sent when the pane opened answers only now, after the password step is drawn, that the host can't be reached.
+  // Let the page handle it fully before looking.
+  fixture.releaseFirstProbe();
+  await (await late).finished();
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  expect(fixture.answered).toEqual(["probe", "probe"]);
+  await expect(page.locator(".cl-pv-pane")).toHaveCount(1);
+  await expect(page.getByText(`${HOST.name} can't be reached right now`)).toHaveCount(0);
+  await expect(field).toHaveValue("half typed");
+});
 
 test("closing the pane mid-upgrade stops following it", async ({ page }) => {
   const fixture = await open(page, "dark", { endless: true });
