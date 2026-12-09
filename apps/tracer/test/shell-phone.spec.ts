@@ -72,8 +72,9 @@ test("the title row starts below Safari's own top edge", async ({ browser }) => 
   await open(page, 390, "#/settings/themes");
   await scrollTo(page, 400);
   const { top, safari } = await page.evaluate(() => {
+    // The words' pill is placed by its top offset within the row (the gap above it), so the gap is read from the two boxes.
     const words = [...document.querySelectorAll<HTMLElement>(".sh-compact-text")].find((el) => el.getClientRects().length)!;
-    return { top: Number.parseFloat(getComputedStyle(words).paddingTop), safari: CSS.supports("-webkit-touch-callout", "none") };
+    return { top: words.getBoundingClientRect().top - words.parentElement!.getBoundingClientRect().top, safari: CSS.supports("-webkit-touch-callout", "none") };
   });
   // No safe area in the emulation. An iPhone Safari tab keeps 18 px (1.125 rem) below its own top edge; every other browser keeps
   // the 6 px gap, so the blur band is only as tall as the header (#691, owner 2026-12-09: "the progressive blur is too vertically long").

@@ -650,7 +650,12 @@
 .sh-root .sh-compact-band::after { content: ""; }
 .sh-compact-band > i, .sh-compact-band::after { opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
 .sh-compact-title[data-on] .sh-compact-band > i, .sh-compact-title[data-on] .sh-compact-band::after { opacity: 1; }
-.sh-compact-text { position: relative; z-index: 1; display: block; box-sizing: border-box; height: 100%; padding: calc(env(safe-area-inset-top) + var(--sh-row-top)) var(--sh-inset) 0; font: 600 var(--text-body)/var(--sh-row-line) var(--sh-heading-font, var(--font-ui)); letter-spacing: var(--ui-tracking); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
+/* The words stand on a backing of their own: the floating pill's glass (`.sh-float`, the same as the window pill at the bottom), sized to
+   the words. Without it a row of the page scrolling up under the light band drew its text straight through the words (#691, 2026-12-09:
+   "Join keys" over "Created … Nov 19"). The band keeps its 4 px blur and no wash, so only the words' own pill hides what passes under
+   them (owner, 2026-12-06: no fade at the top). It takes no touches: the shield under the row does (the pill class turns them on). */
+.sh-compact-text { position: absolute; z-index: 1; top: calc(env(safe-area-inset-top) + var(--sh-row-top)); left: 0; right: 0; display: block; box-sizing: border-box; width: fit-content; max-width: calc(100% - 2 * var(--sh-inset)); height: var(--sh-row-line); margin-inline: auto; padding: 0 var(--sh-space-16); font: 600 var(--text-body)/calc(var(--sh-row-line) - 2px) var(--sh-heading-font, var(--font-ui)); letter-spacing: var(--ui-tracking); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
+.sh-compact-title .sh-compact-text.sh-float { pointer-events: none; }
 .sh-compact-title[data-on] .sh-compact-text { opacity: 1; }
 /* The page's own top edge is the sticky row's: its blur is the band's, so only the scroller's mask (the rows' fade) stays. */
 .sh-root[data-phone] .sh-body > .ui-edge[data-side="top"] { display: none; }

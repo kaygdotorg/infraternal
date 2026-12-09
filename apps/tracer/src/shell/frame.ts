@@ -107,7 +107,8 @@ export function createWindowFrame(
   band.setAttribute("aria-hidden", "true");
   band.append(document.createElement("i"), document.createElement("i"), document.createElement("i"));
   const compactWords = document.createElement("span");
-  compactWords.className = "sh-compact-text";
+  // The words carry the floating pill's glass, so nothing scrolling under the row reads through them (shell.css).
+  compactWords.className = "sh-compact-text sh-float";
   compact.append(band, compactWords);
   const hasCompact = !definition.interactive;
   if (hasCompact) page.append(compact);
