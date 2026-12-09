@@ -180,22 +180,29 @@ export function openFieldView(options: FieldViewOptions): FieldView {
     body.append(tile);
   };
 
+  /** Set once the view has left the page, so a fade that ends after an instant close does not leave twice. */
+  let left = false;
   const leave = (): void => {
+    if (left) return;
+    left = true;
+    fade?.cancel();
     document.removeEventListener("keydown", onKey, true);
     window.removeEventListener("blur", onBlur);
     document.removeEventListener("visibilitychange", onHidden);
     stopWatch?.();
     root.remove();
-    options.opener.focus({ preventScroll: true });
+    // The opener may have gone with its item (a lock, another item): the focus then stays where the page put it.
+    if (options.opener.isConnected) options.opener.focus({ preventScroll: true });
     options.onClosed();
   };
-  let closing = false;
+  /** The exit fade while it runs; an instant close (a lock, another item) cuts it short rather than waiting for it. */
+  let fade: Animation | undefined;
   const finish = (instant = false): void => {
-    if (closing) return;
-    closing = true;
+    if (left) return;
     if (instant || options.source === "keyboard" || matchMedia("(prefers-reduced-motion: reduce)").matches) { leave(); return; }
+    if (fade) return;
     // The exit is quicker than the entrance (it follows the person's decision to leave).
-    const fade = root.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120, easing: "ease-out", fill: "forwards" });
+    fade = root.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120, easing: "ease-out", fill: "forwards" });
     fade.addEventListener("finish", leave, { once: true });
   };
   const onKey = (event: KeyboardEvent): void => {

@@ -235,6 +235,20 @@ test("when the vaults stop being ready the item page empties and closes its view
   expect(await pageMarkup(page)).not.toContain("example-mail-9f2c");
 });
 
+test("a view already fading out goes at once when the vaults lock (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await fieldAction(page, "Password", "Show large");
+  await expect(page.locator(".ui-field-view")).toBeVisible();
+  // Close starts a pointer fade; the lock lands during it and must not wait for the fade to take the view away.
+  const left = await page.locator(".ui-field-view-close").evaluate((close) => {
+    (close as HTMLElement).click();
+    window.__tracerSecretsPreviewDouble!.setStatus("error");
+    return document.querySelectorAll(".ui-field-view").length;
+  });
+  expect(left).toBe(0);
+});
+
 test("an open field menu closes when the vaults stop being ready, so it cannot copy or show a locked secret (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/secrets/vault/personal/mail");
