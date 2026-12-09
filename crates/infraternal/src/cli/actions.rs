@@ -1412,7 +1412,12 @@ fn permissions_action() -> ActionDefinition {
         || JsonSchema::string("allowed, off or unknown, as the process that uses it reports.");
     let data = JsonSchema::object(
         [
-            ("local_network".to_owned(), state()),
+            (
+                "local_network".to_owned(),
+                JsonSchema::string(
+                    "allowed, off, no_local_network (this Mac has no local network right now) or unknown, as the infraternal agent reports.",
+                ),
+            ),
             ("screen_recording".to_owned(), state()),
             ("accessibility".to_owned(), state()),
             (
@@ -1425,7 +1430,7 @@ fn permissions_action() -> ActionDefinition {
     ActionDefinition::new(
         ["permissions"],
         "Check the macOS permissions infraternal uses.",
-        "Use this on a Mac to see whether Local Network, Screen Recording and Accessibility are on. On a terminal it explains each one that is off, opens its System Settings pane and waits for it. It exits 5 while one is off.",
+        "Use this on a Mac to see whether Local Network, Screen Recording and Accessibility are on. On a terminal it explains each one that is off, opens its System Settings pane and waits for it. It exits 5 while one is off or unconfirmed.",
         [
             "Run it as the person who ran infraternal up.",
             "On a terminal, follow each step; with --json or a pipe it only reports.",
@@ -2190,6 +2195,10 @@ mod permissions_action_tests {
         assert_eq!(action.contract.effect, ActionEffect::Read);
         let skill = crate::cli::skills::render_action(&action).expect("generated skill");
         assert!(skill.contains("System Settings"), "{skill}");
+        // An unconfirmed permission exits 5 too (D303), and Local Network has a fourth answer.
+        assert!(skill.contains("off or unconfirmed"), "{skill}");
+        let output = serde_json::to_string(&action.output_schema).expect("schema as JSON");
+        assert!(output.contains("no_local_network"), "{output}");
         #[cfg(not(target_os = "macos"))]
         assert!(
             registry()
