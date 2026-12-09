@@ -268,9 +268,10 @@
    screen less a strip of the page (--sh-panel-peek), never wider than --sh-panel-max, over a dimmed scrim that closes it on a tap.
    The page stays where it is; nothing is pushed aside. */
 .sh-root[data-phone] .sh-sidebar { position: absolute; z-index: var(--z-sidebar); inset: 0 auto 0 0; width: min(calc(100% - var(--sh-panel-peek)), var(--sh-panel-max)); border-right: 1px solid var(--sh-line); background: color-mix(in oklab, var(--bg) 88%, transparent); -webkit-backdrop-filter: blur(var(--sh-bar-blur)); backdrop-filter: blur(var(--sh-bar-blur)); visibility: hidden; transform: translateX(-100%); padding-top: max(var(--sh-sidebar-pad), env(safe-area-inset-top)); transition: transform var(--t-panel) var(--ease-drawer), visibility 0s linear var(--t-panel); }
-/* On a solid background the drawer is the sidebar's second tone (J1960), nearly opaque so the page behind never fights the rows; the
-   gradient and shader looks keep the glass above. */
-.terminal-screen[data-shell]:not([data-shader-bg]) .sh-root[data-phone] .sh-sidebar { background: color-mix(in oklab, var(--sh-sidebar-bg) 94%, transparent); }
+/* On a solid background the drawer is the sidebar's second tone (J1960), fully opaque and with no blur: a solid look has no glass, so
+   nothing of the page shows through it (D488; #580 comment 132910 measured 6 % showing at 94 %). The gradient, shader and picture
+   looks (`data-shader-bg`) keep the glass above. */
+.terminal-screen[data-shell]:not([data-shader-bg]) .sh-root[data-phone] .sh-sidebar { background: var(--sh-sidebar-bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
 .sh-root[data-phone-sidebar] .sh-sidebar { visibility: visible; transform: none; transition: transform var(--t-panel) var(--ease-drawer); }
 .sh-root[data-phone]::after { content: ""; position: absolute; z-index: calc(var(--z-sidebar) - 1); inset: 0; background: color-mix(in oklab, #000 38%, transparent); opacity: 0; pointer-events: none; transition: opacity var(--t-panel) var(--ease-out); }
 .sh-root[data-phone-sidebar]::after { opacity: 1; pointer-events: auto; }
