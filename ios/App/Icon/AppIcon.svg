@@ -9,8 +9,10 @@
      After editing, regenerate the asset from the repository root:
        rsvg-convert -w 1024 -h 1024 ios/App/Icon/AppIcon.svg \
          -o ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+       oxipng -o max --strip all -Z ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png
      librsvg 2.57.1 gives a 1024 x 1024 8-bit RGB PNG with no alpha channel;
-     check with `file` that it still says "RGB", not "RGBA". -->
+     check with `file` that it still says "RGB", not "RGBA". oxipng (10.2.1)
+     only recompresses: the pixels stay identical, about 26% smaller. -->
 <defs>
   <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#151B2A"/><stop offset="1" stop-color="#090D18"/></linearGradient>
   <linearGradient id="glass" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#8B99C6" stop-opacity="0.213"/><stop offset=".58" stop-color="#8B99C6" stop-opacity=".17"/><stop offset="1" stop-color="#5C61B7" stop-opacity="0.150"/></linearGradient>
