@@ -6,7 +6,7 @@
  *
  *   connect     bridge `identity`  →  POST /approve {public_key}  →  bridge `redeem {ticket}`
  *   check       bridge `status`    →  POST /status {id}
- *   disconnect  POST /revoke {id}  →  bridge `signed-out {id}`
+ *   disconnect  POST /revoke {id}  →  bridge `disconnect {id}` (key and host access; `signed-out {id}` on an older extension)
  *
  * Approving is an ordinary admin change, so the server wants the browser admin window (a passkey tap within the
  * configured minutes). When the window has closed it answers 428; the controller asks for the tap in place through
@@ -192,15 +192,21 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
     if (!begin()) return;
     try {
       const id = objectOf(await deps.bridge({ type: "status" }))?.id;
+      let released = false;
       if (typeof id === "string") {
         const gone = await post("revoke", { id });
         void gone.body?.cancel().catch(() => undefined);
         // 404: the server already forgot it. The key in the extension still goes.
         if (!gone.ok && gone.status !== 404) throw new Stop("refused");
-        await deps.bridge({ type: "signed-out", id });
+        // Disconnect forgets the key and gives back this server's host access. An extension from before #784 refuses the
+        // request type; it still forgets the key on `signed-out` and keeps serving this page.
+        released = await deps.bridge({ type: "disconnect", id })
+          .then(() => true, () => deps.bridge({ type: "signed-out", id }).then(() => false));
       }
       deps.storage.removeItem(RECORD_KEY);
-      set({ kind: "ready" });
+      // Once the extension gave the access back, this page no longer reaches it: say so now rather than probing, since a
+      // probe could still be answered in the moment before the extension lets go and would offer a Connect that fails.
+      set({ kind: released ? "missing" : "ready" });
     } catch (error) {
       set({ kind: "error", problem: error instanceof Stop ? error.problem : "unreachable" });
     } finally { busy = false; }

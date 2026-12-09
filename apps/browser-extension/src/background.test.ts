@@ -23,6 +23,8 @@ let fetchStarted: ReturnType<typeof Promise.withResolvers<AbortSignal | null | u
 /** Separate the storage commit from its acknowledgment to the caller. */
 let finalWrite: { committed: ReturnType<typeof Promise.withResolvers<void>>; acknowledge: ReturnType<typeof Promise.withResolvers<void>> } | undefined;
 
+/** The servers the worker forgot (host access, page script and choice), in order. */
+const forgotten: string[] = [];
 /** Every profile write, in order, so a test can see a write that a later one overwrote. */
 const writes: (Profile | undefined)[] = [];
 /** While set, every profile write waits for it, so later controls queue behind it. */
@@ -38,6 +40,7 @@ let choiceChanged: ((changes: Record<string, { oldValue?: unknown; newValue?: un
 mock.module("./deployment", () => ({
   readDeployment: async () => { await deploymentRead; return { origin, grant: { origins: [origin + "/*"] } }; },
   ensureBridge: async () => { bridgeRuns++; return undefined; },
+  forgetDeployment: async (deployment: { origin: string }) => { forgotten.push(deployment.origin); },
 }));
 mock.module("./browser", () => ({
   exactPortGrants: false,
@@ -442,5 +445,46 @@ test("a control from the old address queued behind a profile write cannot act af
   expect(await settled(pause.response)).toBe(false);
   // The resume already writing finished and the move wiped the key; the old address's pause never wrote.
   expect(writes.map((profile) => profile && profile.paused)).toEqual([false, undefined]);
+});
+
+test("Disconnect forgets the key, answers the page, then gives back the server's access (#784)", async () => {
+  await choose(origin, moved);
+  stored = { ...key, id: profileId, paused: false };
+  forgotten.length = 0;
+  const tab = port();
+  tab.send({ type: "disconnect", id: profileId });
+  expect(await tab.response).toEqual({ type: "result", result: {} });
+  for (let turn = 0; turn < 5; turn++) await drain();
+  expect(stored).toBeUndefined();
+  expect(forgotten).toEqual([origin]);
+});
+
+test("Disconnect gives back the access even when the extension holds no key for it (#784)", async () => {
+  await choose(origin, moved);
+  stored = undefined;
+  forgotten.length = 0;
+  const tab = port();
+  tab.send({ type: "disconnect", id: profileId });
+  expect(await tab.response).toEqual({ type: "result", result: {} });
+  for (let turn = 0; turn < 5; turn++) await drain();
+  expect(forgotten).toEqual([origin]);
+});
+
+test("a Disconnect queued from an old address cannot forget the newer choice (#784)", async () => {
+  await choose(origin, moved);
+  stored = { ...key, id: profileId, paused: true };
+  forgotten.length = 0;
+  saveGate = Promise.withResolvers<void>();
+  const resume = port();
+  resume.send({ type: "resume", id: profileId });
+  await drain();
+  const disconnect = port();
+  disconnect.send({ type: "disconnect", id: profileId });
+  await drain();
+  choiceChanged!({ deployment: { oldValue: origin, newValue: moved } }, "local");
+  saveGate.resolve();
+  saveGate = undefined;
+  for (let turn = 0; turn < 5; turn++) await drain();
+  expect(forgotten).toEqual([]);
 });
 

@@ -12,12 +12,14 @@
  *   4. Connect inside the admin window → Connected, with this browser's own name, and no passkey tap.
  *   5. A normal reload and a fresh navigation (both served by the offline worker) still say Connected.
  *   6. Paused shows Resume next to Disconnect; Resume works.
- *   7. Disconnect → Connect; after the admin window closed, the passkey is asked in place; a refused passkey says so and
- *      links nothing.
+ *   7. Disconnect also gives back this server's access (#784): the page says Not found again, the page script and the
+ *      choice are gone, and pairing again from the toolbar brings Connect back. After the admin window closed, the
+ *      passkey is asked in place; a refused passkey says so and links nothing.
  *
  * What automation cannot do, and what stands in for it: the browser's own "Allow" prompt is browser chrome, not a
  * page, so the copy under test lists this server's origin under `host_permissions` (the state the person's Allow
- * leaves behind). Nothing else in the package changes: no content script is declared, so the page bridge only arrives
+ * leaves behind). A required grant cannot be removed, so Disconnect's removal of the access itself is proven by
+ * real/extension-setup-prompt.spec.ts, which answers the real prompt on a display. Nothing else in the package changes: no content script is declared, so the page bridge only arrives
  * through the product's own setup and registration. The toolbar press is the browser's DevTools "trigger action"
  * command, which runs the same click handler a person's press does.
  *
@@ -283,11 +285,31 @@ test("the extension end to end: setup, no-reload detection, connect, reload, pau
     await expect(again.getByText("Connected", { exact: true })).toBeVisible({ timeout: 45_000 });
     expect((await extensionStatus(page)).paused).toBe(false);
 
-    // 7. Disconnect forgets the profile on the server and in the extension.
+    // 7. Disconnect forgets the profile on the server and in the extension, and gives back this server's access: the
+    // page script and the choice go, so this page no longer reaches the extension (#784).
     await again.getByRole("button", { name: /Disconnect this browser/ }).click();
+    await expect(again.getByText("Not found", { exact: true })).toBeVisible({ timeout: 45_000 });
+    expect(await serverStatus(page, linked!)).toBe(404);
+    const left = await (await extensionWorker(context)).evaluate(async (id) => {
+      const chrome = (globalThis as unknown as { chrome: {
+        scripting: { getRegisteredContentScripts(f: object): Promise<unknown[]> };
+        storage: { local: { get(key: string): Promise<Record<string, unknown>> } };
+      } }).chrome;
+      return { scripts: (await chrome.scripting.getRegisteredContentScripts({ ids: [id] })).length, chosen: (await chrome.storage.local.get("deployment")).deployment };
+    }, EXTENSION_CHANNEL);
+    expect(left).toEqual({ scripts: 0, chosen: undefined });
+    await page.screenshot({ path: join(evidence, "7-disconnected.png") });
+
+    // Pair again from the toolbar: setup suggests this server, and the page finds the extension with no reload.
+    const resetup = await pressToolbar(context, profile, page, extensionId);
+    await resetup.waitForLoadState();
+    await expect(resetup.locator("#server")).toHaveValue(origin);
+    await resetup.getByRole("button", { name: "Allow and open" }).click();
+    await resetup.waitForURL(`${origin}/?browser-extension`, { timeout: 30_000, waitUntil: "commit" });
+    await resetup.close();
+    await page.bringToFront();
     const connectAgain = again.getByRole("button", { name: /Connect this browser/ });
     await expect(connectAgain).toBeVisible({ timeout: 45_000 });
-    expect(await serverStatus(page, linked!)).toBe(404);
     expect((await extensionStatus(page)).id).toBeUndefined();
 
     // After the admin window closed, the passkey is asked in place, then it connects.
@@ -298,6 +320,13 @@ test("the extension end to end: setup, no-reload detection, connect, reload, pau
     // This time the passkey was asked in place, and the tap was recorded.
     expect(newestTap(server.dataDir)).toBeGreaterThan(tapBefore7);
     await again.getByRole("button", { name: /Disconnect this browser/ }).click();
+    await expect(again.getByText("Not found", { exact: true })).toBeVisible({ timeout: 45_000 });
+    const third = await pressToolbar(context, profile, page, extensionId);
+    await third.waitForLoadState();
+    await third.getByRole("button", { name: "Allow and open" }).click();
+    await third.waitForURL(`${origin}/?browser-extension`, { timeout: 30_000, waitUntil: "commit" });
+    await third.close();
+    await page.bringToFront();
     await expect(connectAgain).toBeVisible({ timeout: 45_000 });
 
     // A refused passkey says so, and nothing is linked.
@@ -306,7 +335,7 @@ test("the extension end to end: setup, no-reload detection, connect, reload, pau
     await connectAgain.click();
     await expect(again.getByText("Passkey not confirmed. Try again.")).toBeVisible({ timeout: 30_000 });
     expect((await extensionStatus(page)).id).toBeUndefined();
-    await page.screenshot({ path: join(evidence, "7-passkey-refused.png") });
+    await page.screenshot({ path: join(evidence, "8-passkey-refused.png") });
   } finally {
     try { await context.close(); }
     finally { await server.dispose(); rmSync(scratch, { recursive: true, force: true }); }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Admit only approved product tabs and stop all peer traffic on pause, revoke, or tab departure. */
 import { extension, type Port } from "./browser";
-import { ensureBridge, readDeployment, type Deployment } from "./deployment";
+import { ensureBridge, forgetDeployment, readDeployment, type Deployment } from "./deployment";
 import { EXTENSION_CHANNEL, MAX_REVOKED_PROFILES, isMuxBuffer, isProfileId, readRequest, record, requestLane, type Request } from "./channel";
 import { openExtensionPeer } from "./engine";
 import { ExtensionPeer } from "./peer";
@@ -113,6 +113,17 @@ async function openProduct(from?: string): Promise<void> {
   await extension.tabs.create({ url: extension.runtime.getURL("setup.html") + (suggestion ? `#${encodeURIComponent(suggestion)}` : "") });
 }
 
+/**
+ * The product's Disconnect: give back the host access for `deployment`, unregister its page script and forget the
+ * choice, so nothing of this server stays granted (#784, owner 2026-12-09: "unpairing removes the permission"). Only
+ * while it is still the chosen server, so a late Disconnect from an old address cannot undo a newer choice. The
+ * storage change that follows stops every port admitted for it (`choiceChanged`).
+ */
+async function forgetIfChosen(deployment: Deployment): Promise<void> {
+  if ((await readDeployment())?.origin !== deployment.origin || !stillChosen(deployment.origin)) return;
+  await forgetDeployment(deployment).catch(() => {});
+}
+
 /** Close peers synchronously before saving a new profile state. */
 function stopTerminals(id?: string | readonly string[]): void {
   for (const [stop, profile] of terminals) {
@@ -154,6 +165,10 @@ async function control(message: Request, receipt?: EnrollmentReceipt): Promise<u
       if (profile) await saveProfile({ ...profile, paused: true });
       return { paused: true };
     }
+    case "disconnect":
+      // The key goes when it is the one being disconnected; `admit` then gives back the server's access either way.
+      if (profile && (profile.id === message.id || (receipt && matchesEnrollmentReceipt(profile, receipt)))) await saveProfile();
+      return {};
     case "resume":
       if (!profile?.id || message.id !== profile.id) throw new Error("Browser profile changed");
       await saveProfile({ ...profile, paused: false });
@@ -390,7 +405,7 @@ function admit(port: Port, deployment: Deployment): void {
     }
 
     let stoppedReceipt: EnrollmentReceipt | undefined;
-    if (request.type === "pause" || request.type === "signed-out") {
+    if (request.type === "pause" || request.type === "signed-out" || request.type === "disconnect") {
       const pending = enrollment;
       const pendingId = pending?.receipt?.id;
       const target = request.ids ?? request.id;
@@ -415,7 +430,11 @@ function admit(port: Port, deployment: Deployment): void {
       return control(request, stoppedReceipt);
     });
     void change.then(
-      (result) => { if (!closed) port.postMessage({ type: "result", result }); },
+      (result) => {
+        if (!closed) port.postMessage({ type: "result", result });
+        // After the reply, so the page hears it before its bridge loses access.
+        if (request.type === "disconnect") void forgetIfChosen(deployment);
+      },
       () => { if (!closed) port.postMessage({ type: "refused" }); },
     ).catch(() => {}).finally(() => {
       active[nextLane]--;
