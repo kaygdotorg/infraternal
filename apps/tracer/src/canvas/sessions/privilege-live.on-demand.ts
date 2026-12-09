@@ -182,31 +182,46 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     return { ok: false, reason: "timeout" };
   };
 
-  /** The rest of a try once the passkey prompt is (or isn't yet) open. */
-  const finishTry = async (id: string, secret: string, stage: ((stage: Stage) => void) | undefined, ready: Ready | undefined, assertion: Promise<Credential | null> | undefined): Promise<Outcome> => {
+  /** A try whose password, if any, is already sealed: from here on no plaintext is held. */
+  interface SealedTry { ready: Ready; sealed: string | undefined; assertion: Promise<Credential | null> }
+
+  /**
+   * Opens the attempt if it isn't open yet, then seals the password to the host's one-use key. This is the only frame that
+   * holds the password after `attempt` returns, and it lets go of it (`secret = ""`) as soon as the sealed bytes exist or
+   * sealing failed, so the plaintext never waits through the passkey prompt, `finish` or the minutes of `follow`.
+   */
+  const sealTry = async (id: string, secret: string, ready: Ready | undefined, assertion: Promise<Credential | null> | undefined): Promise<SealedTry | Outcome> => {
     if (!ready) {
       const opened = await (prepared.get(id)?.promise ?? begin(id));
       prepared.delete(id);
-      if (!isReady(opened)) return opened.refusal;
+      if (!isReady(opened)) { secret = ""; return opened.refusal; }
       ready = opened;
       assertion = navigator.credentials.get({ publicKey: requestOptions(ready.approval.options.publicKey) });
     }
     const method = sealOf(ready.word);
-    if (method && !secret) { cancel(ready); return refused("Type the password first."); }
-    // The password is sealed while the passkey prompt is showing; only the sealed bytes go to the server.
-    const sealing = method ? sealPassword(ready.sealKey ?? "", { host: id, attempt: ready.attempt, method }, secret) : Promise.resolve(undefined);
-    let credential: Credential | null;
+    if (!method) { secret = ""; return { ready, sealed: undefined, assertion: assertion! }; }
+    if (!secret) { cancel(ready); return refused("Type the password first."); }
+    let sealed: string;
     try {
-      credential = await assertion!;
+      sealed = await sealPassword(ready.sealKey ?? "", { host: id, attempt: ready.attempt, method }, secret);
     } catch {
-      credential = null;
-    }
-    let sealed: string | undefined;
-    try {
-      sealed = await sealing;
-    } catch {
+      secret = "";
+      // The passkey prompt may still be showing: let it end before saying why nothing was sent.
+      await assertion!.catch(() => null);
       cancel(ready);
       return refused("This browser can't seal the password for the host (it needs X25519). Nothing was sent.");
+    }
+    secret = "";
+    return { ready, sealed, assertion: assertion! };
+  };
+
+  /** The rest of a sealed try: the passkey's answer, `finish`, then following the upgrade. It never sees the password. */
+  const completeTry = async (id: string, { ready, sealed, assertion }: SealedTry, stage: ((stage: Stage) => void) | undefined): Promise<Outcome> => {
+    let credential: Credential | null;
+    try {
+      credential = await assertion;
+    } catch {
+      credential = null;
     }
     if (!(credential instanceof PublicKeyCredential)) {
       cancel(ready);
@@ -214,7 +229,6 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     }
     stage?.("checking");
     const answer = await post("finish", { attempt: ready.attempt, ceremony: ready.approval.ceremony, proof: credentialProof(credential), ...(sealed ? { sealed } : {}) });
-    sealed = undefined;
     if (answer.status !== 200) return statusRefusal(id, answer.status);
     if (answer.body.outcome === "started") return follow(id, ready.attempt, stage);
     return refusalFor(id, answer.body) ?? refused(`That didn't work, and nothing was changed on ${nameOf(id)}. Try again.`);
@@ -265,7 +279,8 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
         if (isReady(held.value)) cancel(held.value);
         else return Promise.resolve(held.value.refusal);
       }
-      return finishTry(id, secret, stage, ready, assertion);
+      // `secret` goes straight into the sealing frame; the continuation below doesn't capture it.
+      return sealTry(id, secret, ready, assertion).then((result) => "ok" in result ? result : completeTry(id, result, stage));
     },
     onChange: (listener) => deps.onHostsChange(listener),
   };

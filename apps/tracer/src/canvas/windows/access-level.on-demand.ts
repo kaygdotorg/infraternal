@@ -216,9 +216,13 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     list.append(...rows.map((r) => r.row));
     go(pane(list), 1);
     let failure: Exclude<Outcome, { ok: true }> | undefined;
+    // The password is let go of as soon as the last machine's try has taken it, not after minutes of following the upgrade.
+    let waiting = rows.length;
     await Promise.all(rows.map(async (r, i) => {
       if (i) await new Promise((resolve) => window.setTimeout(resolve, 450 * i));
-      const out = await service.attempt(r.h, method, secret, r.stage);
+      const trying = service.attempt(r.h, method, secret, r.stage);
+      if (--waiting === 0) secret = "";
+      const out = await trying;
       if (out.ok) r.status.set("done"); else { r.status.set("failed"); failure ??= out; }
     }));
     busy = false;
@@ -281,6 +285,9 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     window.clearTimeout(timer);
     if (!open) return;
     open = false;
+    // A typed password never outlives the pane, whether it was cancelled, escaped or closed from outside (the outgoing step of a
+    // transition may hold a field too).
+    for (const field of root.querySelectorAll<HTMLInputElement>("input[type=password]")) field.value = "";
     // An attempt opened for this pane and never tried is given back, so the host is free again at once.
     if (!busy && !finished) service.release?.(host);
     finished = false;

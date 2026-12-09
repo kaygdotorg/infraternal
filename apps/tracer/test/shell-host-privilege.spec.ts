@@ -176,6 +176,26 @@ test("a wrong sudo password asks again on the same step, and the next try works"
   expect(fixture.calls.filter((c) => c === "begin").length).toBe(2);
 });
 
+for (const how of ["Cancel", "Escape"] as const) {
+  test(`a typed password is cleared when the pane closes by ${how}`, async ({ page }) => {
+    const fixture = await open(page, "dark");
+    await page.locator(".sh-root").getByText("Allow full access", { exact: true }).click();
+    await page.getByRole("button", { name: "Continue" }).click();
+    const field = page.getByRole("textbox", { name: `Your sudo password for ${HOST.user}` });
+    await expect(field).toHaveCount(1);
+    await field.fill(SECRET);
+    // Keep the element itself: the window goes away with the pane, but the node must not keep the password.
+    const node = await field.elementHandle();
+    if (how === "Cancel") await page.getByRole("button", { name: "Cancel" }).click();
+    else await field.press("Escape");
+    await expect(page.locator(".sh-host-access")).toHaveCount(0);
+    expect(await node!.evaluate((input) => (input as HTMLInputElement).value)).toBe("");
+    // Nothing was tried, and the attempt opened for the step was given back.
+    expect(fixture.calls).not.toContain("finish");
+    await expect.poll(() => fixture.calls.includes("cancel")).toBe(true);
+  });
+}
+
 test("the window's heading follows the name the host reports after it was added by address", async ({ page }) => {
   const fixture = await open(page, "dark");
   await page.locator(".sh-root").getByText("Allow full access", { exact: true }).click();
