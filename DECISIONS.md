@@ -6325,6 +6325,7 @@ access (#341 B19).
      - *Amended by D440.*
      - *Amended by D444.*
      - *Amended by D447.*
+     - *Amended by D495.*
 
 433. **Own machines by default, the Mac viewer, pictures (owner, 2026-12-02,
      #686, #223, #691; amends D216, builds on D421 and D425):**
@@ -7222,3 +7223,29 @@ access (#341 B19).
        window's own rows.
      - **Open (Q-S11):** what clicking a host chip opens. kayg asked
        "where would it take us?". Not built until answered.
+
+495. **Secrets core UX answers (owner, 2026-12-09, #830; amends D432, follows
+     D452, D455):** kayg answered the core-UX mockup questions (#830 comment
+     132384) and the browser import question:
+     - **Top priority.** "yes please let's get this done ASAP": the real
+       vault client in the web app, wired to these screens.
+     - **Q1, the mockup.** "otherwise fine yes", except the field rows: "no
+       drag handles please / make the title of the field and empty space in
+       that row draggable".
+     - **Q2, a + at the right of the phone's window pill.** "yes please but
+       what about the single tab bar design?" (D487's one tab bar).
+     - **Q3, renaming an item.** (b) a Name field in Edit: "yes".
+     - **Q4, item kinds.** Login only for now, Note next: "agreed, these are
+       templates that 1password has. i think we can easily improve the UX on
+       this". Templates are a later grill.
+     - **Q5, the password generator.** Not settled: "this is like the most
+       easy thing to design and implement? we need a very versatile password
+       generator with great normie defaults". A proposal comes to a later
+       grill (D452).
+     - **Browser import (amends D432).** The web app may import a ZIP: "yes
+       ofc!". A browser cannot lock its memory; the Mac app and the CLI keep
+       D432's lock.
+     - **Q7, order.** "agreed": Chrome fill and iPhone AutoFill run in
+       parallel, iPhone first in line for review.
+     - **Roles.** "agreed, secrets and credential proxies are roles so great
+       design".
