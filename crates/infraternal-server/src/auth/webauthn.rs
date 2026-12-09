@@ -38,7 +38,9 @@ impl Auth {
         if matches!(authority, Authority::Add(_)) && self.current_passkey_count(&user).await? >= 2 {
             return Err(Error::Denied);
         }
-        let verifier = self.addresses().verifier.clone();
+        let addresses = self.addresses();
+        let verifier = addresses.verifier.clone();
+        let rp_id = addresses.rp_id.clone();
         let (options, state) = verifier
             .start_passkey_registration(
                 Uuid::parse_str(&user).map_err(|_| Error::Invalid)?,
@@ -78,6 +80,7 @@ impl Auth {
                 binding: None,
                 order,
                 verifier,
+                rp_id,
             },
         );
         Ok(
@@ -142,6 +145,14 @@ impl Auth {
             recovery_wrap.as_ref(),
         )?;
         let version = registration.install_verifier(verifier).await?;
+        // A move may have started or ended since this ceremony began (D478). Its passkey belongs
+        // to the RP ID it was made for, and is stored as one of the current address only while
+        // that is still the current RP ID. The read guard keeps the move's commit and its new
+        // addresses together until this transaction ends.
+        let _addresses_settled = self.address_change.read().await;
+        if *self.addresses().rp_id != *registration.rp_id {
+            return Err(Error::Conflict);
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Hashing and writer contention can outlive any admission timestamp. Sample
         // again under the writer lock; SQLite also checks the consuming statement.

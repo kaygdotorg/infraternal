@@ -15,6 +15,9 @@
 //!   middle of a ceremony never mixes RP IDs.
 //! - Swaps happen only after the database commit that decided them; the startup reads the
 //!   same database, so a restart lands on the committed addresses.
+//! - A change holds `Auth::address_change` for writing from before its transaction until
+//!   after the swap. Whoever needs the database and these addresses to agree (a
+//!   registration's finish, the push to machines) holds it for reading.
 use super::{Error, Result};
 use std::sync::{Arc, RwLock};
 use webauthn_rs::prelude::{Url, Webauthn, WebauthnBuilder};

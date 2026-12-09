@@ -370,6 +370,7 @@ impl Auth {
         };
         action.validate()?;
         let session = self.session(token, now).await?;
+        let changing = self.address_change.write().await;
         let addresses = self.addresses();
         if addresses.previous.is_some() || *addresses.primary == *address {
             return Err(Error::Conflict);
@@ -413,7 +414,8 @@ impl Auth {
         )
         .await?;
         tx.commit().await?;
-        self.set_addresses(next);
+        self.settle_addresses(next).await;
+        drop(changing);
         self.moved();
         Ok(json!({"move": id, "from": &*addresses.primary, "to": address}))
     }
@@ -507,6 +509,7 @@ impl Auth {
     /// The service's "move back" at start (`INFRATERNAL_SERVER_MOVE_BACK=1`): cancel the open
     /// move, if any, and answer on the old address again. Returns whether a move was cancelled.
     pub(crate) async fn cancel_open_move_at_start(&self, now: i64) -> Result<bool> {
+        let _changing = self.address_change.write().await;
         let addresses = self.addresses();
         let Some(previous) = addresses.previous.as_ref() else {
             return Ok(false);
@@ -515,7 +518,7 @@ impl Auth {
         if !cancel_open_move(&self.pool, now).await? {
             return Ok(false);
         }
-        self.set_addresses(next);
+        self.settle_addresses(next).await;
         Ok(true)
     }
 
@@ -585,6 +588,7 @@ impl Auth {
     /// `server.move.end` tap (M5 second tap). Returns the move's final record.
     pub(crate) async fn move_end(&self, token: &str, keep: Keep, now: i64) -> Result<Value> {
         let session = self.session(token, now).await?;
+        let changing = self.address_change.write().await;
         let addresses = self.addresses();
         let previous = addresses.previous.as_ref().ok_or(Error::Denied)?;
         let next = match keep {
@@ -617,10 +621,20 @@ impl Auth {
         )
         .await?;
         tx.commit().await?;
-        self.set_addresses(next);
+        self.settle_addresses(next).await;
+        drop(changing);
         self.sessions_ended();
         self.moved();
         Ok(json!({"move": id, "keep": keep.name(), "primary": &*self.origin()}))
+    }
+
+    /// Publish the addresses a committed move decided, then drop the registration ceremonies
+    /// that started under the old ones: their passkeys are for an RP ID that is no longer
+    /// current, and the finish would refuse them anyway. The caller holds `address_change`
+    /// for writing, so no finish can run between the commit and this.
+    async fn settle_addresses(&self, next: Addresses) {
+        self.set_addresses(next);
+        self.pending.lock().await.registrations.clear();
     }
 
     #[cfg(feature = "remote")]

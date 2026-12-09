@@ -7,6 +7,7 @@
 //!   adds the new-address passkey (M2), which then counts on its own;
 //! - an old passkey never satisfies a new-address ceremony, nor the reverse;
 //! - a handoff code is single use, needs a live old-origin session and moves that session;
+//! - a registration finishes only under the RP ID it started with;
 //! - the old origin may only read the move and start a handoff over HTTP;
 //! - the end (either way) needs its own tap and cleans the address it gives up;
 //! - a restart reads the committed move.
@@ -468,4 +469,171 @@ async fn over_http_the_old_origin_may_only_read_the_move_and_start_a_handoff() {
             .status(),
         StatusCode::BAD_REQUEST
     );
+}
+
+/// An invite link for `username`, made by the owner session `token` with its own tap.
+async fn invite(auth: &Auth, token: &str, username: &str, now: i64) -> String {
+    bind_tap(
+        auth,
+        token,
+        json!({"kind":"people.invite","username":username,"role":"member"}),
+        now,
+    )
+    .await;
+    let link = serde_json::to_value(
+        auth.create_people_invite(token, username, crate::auth::people::Role::Member, now)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    str_field(&link, "link")
+        .split_once("#invite=")
+        .unwrap()
+        .1
+        .to_owned()
+}
+
+/// Finish an invite's registration with a new authenticator for `rp_id`, as a browser on
+/// `origin` would. Returns the new member's session.
+async fn enroll_on(
+    auth: &Auth,
+    start: &Value,
+    origin: &str,
+    rp_id: &'static str,
+    now: i64,
+) -> Result<String> {
+    let mut device = Software::new();
+    device.rp_id = rp_id;
+    let user = str_field(start, "user_id");
+    let dek = rand::random::<[u8; 32]>();
+    let words = bip39::Mnemonic::generate(bip39::WordCount::Words24)
+        .unwrap()
+        .to_string();
+    auth.registration_finish_with_verifier(
+        str_field(start, "ceremony"),
+        device.registration(start, origin, true),
+        browser_wrap(&device.prf(start), &dek, user, "passkey"),
+        Some(browser_wrap(
+            &recovery_material(&words, "wrap"),
+            &dek,
+            user,
+            "recovery",
+        )),
+        Some(recovery_verifier(&words)),
+        now,
+    )
+    .await
+}
+
+/// How many passkeys `user` has, whatever their address.
+async fn passkeys_of(auth: &Auth, user: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE user_id=?")
+        .bind(user)
+        .fetch_one(&auth.pool)
+        .await
+        .unwrap()
+}
+
+/// End the open move keeping `keep`, from a new-address session of the owner with its own tap.
+async fn end_move(f: &Fixture, keep: server_move::Keep, now: i64) -> Result<Value> {
+    let session = tapped_session(
+        &f.auth,
+        &f.user,
+        json!({"kind":"server.move.end","keep":keep.name()}),
+        now,
+    )
+    .await;
+    f.auth.move_end(&session, keep, now).await
+}
+
+/// A registration that started on the old address cannot finish after the move started: the
+/// start drops the ceremony, and one whose finish was already under way is refused, so no
+/// old-RP passkey is ever stored as a new-address one (M2).
+#[tokio::test]
+async fn a_registration_started_before_the_move_cannot_finish_after_it() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let secret = invite(&f.auth, &f.session, "asha", NOW).await;
+    let dropped = f
+        .auth
+        .people_invite_start(&secret, None, NOW)
+        .await
+        .unwrap();
+    let racing = f
+        .auth
+        .people_invite_start(&secret, None, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        racing["options"]["publicKey"]["rp"]["id"],
+        "auth.example.test"
+    );
+    // The second finish took its ceremony before the move committed, as a finish that is
+    // already validating the authenticator's answer would.
+    let id = str_field(&racing, "ceremony").to_owned();
+    let taken = f
+        .auth
+        .pending
+        .lock()
+        .await
+        .registrations
+        .remove(&id)
+        .unwrap();
+    start_move(&f, NOW + 1).await;
+    f.auth.pending.lock().await.registrations.insert(id, taken);
+
+    assert!(
+        enroll_on(&f.auth, &dropped, ORIGIN, "auth.example.test", NOW + 2)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        enroll_on(&f.auth, &racing, ORIGIN, "auth.example.test", NOW + 2).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(passkeys_of(&f.auth, str_field(&racing, "user_id")).await, 0);
+}
+
+/// The reverse: a registration that started on the new address cannot finish after the owner
+/// moved back, so no new-RP passkey is ever stored as an old-address one.
+#[tokio::test]
+async fn a_registration_started_on_the_new_address_cannot_finish_after_moving_back() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    start_move(&f, NOW).await;
+    let owner = tapped_session(&f.auth, &f.user, json!({"kind":"passkey.add"}), NOW + 1).await;
+    let secret = invite(&f.auth, &owner, "asha", NOW + 1).await;
+    let dropped = f
+        .auth
+        .people_invite_start(&secret, None, NOW + 1)
+        .await
+        .unwrap();
+    let racing = f
+        .auth
+        .people_invite_start(&secret, None, NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!(racing["options"]["publicKey"]["rp"]["id"], NEW_RP);
+    let id = str_field(&racing, "ceremony").to_owned();
+    let taken = f
+        .auth
+        .pending
+        .lock()
+        .await
+        .registrations
+        .remove(&id)
+        .unwrap();
+    end_move(&f, server_move::Keep::Old, NOW + 2).await.unwrap();
+    f.auth.pending.lock().await.registrations.insert(id, taken);
+
+    assert!(
+        enroll_on(&f.auth, &dropped, NEW, NEW_RP, NOW + 3)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        enroll_on(&f.auth, &racing, NEW, NEW_RP, NOW + 3).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(passkeys_of(&f.auth, str_field(&racing, "user_id")).await, 0);
 }

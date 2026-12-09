@@ -264,6 +264,10 @@ struct Registration {
     order: u64,
     /// The verifier this ceremony started with; a move mid-ceremony cannot change it (D478).
     verifier: Arc<Webauthn>,
+    /// The RP ID of `verifier`, from the same address snapshot. The finish stores the passkey
+    /// as one of the current address (`rp_id IS NULL`) only while this is still the current RP
+    /// ID; a move that started or ended in between refuses it (D478, #784).
+    rp_id: Arc<str>,
 }
 /// The capability and purpose bound to one registration ceremony.
 enum Authority {
@@ -328,6 +332,11 @@ pub struct Auth {
     /// The primary origin and, during a move, the previous one, with their passkey verifiers.
     /// Read a snapshot with [`Auth::addresses`]; a move swaps it after its commit (D478).
     addresses: addresses::SharedAddresses,
+    /// Held for writing by every change of the addresses (a move's start, end or startup
+    /// cancel) from before its transaction until after `set_addresses`, and for reading by
+    /// whoever needs the database and `addresses` to agree: a registration's finish and the
+    /// push to machines. Always taken before any database transaction, never inside one.
+    address_change: Arc<tokio::sync::RwLock<()>>,
     /// One-use browser handoff codes of the open move (in memory, like ceremonies).
     move_handoffs: Arc<Mutex<server_move::Handoffs>>,
     /// Told when sign-ins ended, so direct node connections under them can be cut (#580).
@@ -542,6 +551,7 @@ impl Auth {
             pool,
             db,
             addresses: Arc::new(std::sync::RwLock::new(Arc::new(addresses))),
+            address_change: Arc::default(),
             move_handoffs: Arc::default(),
             sign_out_observer: Arc::default(),
             session_extended_observer: Arc::default(),
