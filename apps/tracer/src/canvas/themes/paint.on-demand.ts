@@ -12,6 +12,7 @@ import { backgroundCss } from "./gradients";
 import { gradientGlass } from "./gradient-glass";
 import { GLASS_ROLE_VARS, hexToRgb } from "../../../../../packages/ui/src/glass-rules.on-demand";
 import { grainImage } from "./grain";
+import { clearGlassVars } from "./apply";
 import type { AppearanceTheme } from "./model";
 
 /** Puts the background image and the grain tile of `theme` on the page. */
@@ -20,6 +21,8 @@ export function paintLook(core: CoreScreen, theme: AppearanceTheme): void {
   const scheme = THEMES[theme.colors] ?? THEMES.mocha!;
   const glass = gradientGlass(scheme, theme.background, theme.tint);
   root.toggleAttribute("data-look-gradient", glass !== undefined);
+  // No answer (Solid, or a background with no solver) must not leave the last look's answer behind: the shell reads these without the attribute.
+  if (!glass) clearGlassVars(root);
   if (glass) {
     root.style.setProperty("--gradient-window-tint", String(glass.window.alpha));
     root.style.setProperty("--gradient-overlay", `rgb(${hexToRgb(glassTint(scheme)).join(" ")} / ${glass.overlay.alpha})`);
