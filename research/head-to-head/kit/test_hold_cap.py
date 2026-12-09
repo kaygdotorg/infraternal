@@ -48,6 +48,14 @@ def alive(pid: int) -> bool:
     return state != "Z"
 
 
+def children(pid: int) -> list[int]:
+    """The live direct children of `pid`, read from every thread's children list."""
+    found = []
+    for task in Path(f"/proc/{pid}/task").iterdir():
+        found += [int(child) for child in (task / "children").read_text().split()]
+    return [child for child in found if alive(child)]
+
+
 def wait_for_file(path: Path) -> None:
     for _ in range(100):
         if path.exists() and path.read_text().count("\n") >= 5:
@@ -116,17 +124,23 @@ class HoldCapTest(unittest.TestCase):
             process = self.cap("300s", "python3", "-c", TREE, str(pids))
             wait_for_file(pids)
             members = [int(p) for p in pids.read_text().split()]
+            # The cap's own children: the hold, its timer and its watchdog. None may outlive it
+            # (#798: an orphaned timer kept running for the whole cap after the test returned).
+            family = children(process.pid)
+            self.assertGreaterEqual(len(family), 3, f"expected hold, timer and watchdog: {family}")
             os.kill(process.pid, 9)
             # wait(), not communicate(): a surviving hold would keep the output pipes open.
             process.wait(timeout=30)
             for _ in range(150):
-                if not any(alive(pid) for pid in members):
+                if not any(alive(pid) for pid in members + family):
                     break
                 time.sleep(0.2)  # sleep: the watchdog stops the hold a moment after the cap dies
             survivors = [pid for pid in members if alive(pid)]
-            for pid in survivors:
+            orphans = [pid for pid in family if alive(pid)]
+            for pid in survivors + orphans:
                 os.kill(pid, 9)
             self.assertEqual(survivors, [], "the hold outlived a SIGKILLed cap")
+            self.assertEqual(orphans, [], "the cap's timer or watchdog outlived the SIGKILLed cap")
 
     def test_unrelated_process_in_its_own_session_survives_a_cap_stop(self) -> None:
         bystander = subprocess.Popen(["python3", "-c", "import time; time.sleep(600)"], start_new_session=True)
