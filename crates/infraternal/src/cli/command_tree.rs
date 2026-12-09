@@ -267,12 +267,13 @@ fn build_node(node: &CommandNode<'_>, inherited: &[Arg]) -> Command {
             if action.command == ["sessions", "new"] && name == "command" {
                 argument = argument.num_args(1..).last(true);
             }
-            // tmux words keep their own options (`send-keys -t x`), so clap must not read them.
+            // tmux words keep their own options (`send-keys -t x`), so clap must not read them once
+            // a tmux command has started. Before it, a word that starts with a hyphen is one of
+            // infraternal's own options, so clap reads it: a mistyped one (`tmux --no-such-option`)
+            // gets the usage envelope that names it, like every other command (D303). Only words
+            // after the tmux command get the subset's own "not supported" refusal (D314).
             if action.command == ["tmux"] && name == "args" {
-                argument = argument
-                    .value_name("TMUX COMMAND")
-                    .allow_hyphen_values(true)
-                    .trailing_var_arg(true);
+                argument = argument.value_name("TMUX COMMAND").trailing_var_arg(true);
             }
             // `windows open x --beside` alone means beside the window this runs in (D491).
             if action.command.first().is_some_and(|word| word == "windows")
