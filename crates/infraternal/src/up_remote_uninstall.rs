@@ -261,6 +261,10 @@ impl AgentPlugin for Removal {
     fn descriptor(&self) -> &'static PluginDescriptor {
         &NODE_DESCRIPTOR
     }
+    /// The uninstall handoff is a control action: only the admitted server link reaches it.
+    fn control_actions(&self) -> &'static [infraternal_plugin_api::ActionDef] {
+        infraternal_plugin_remote::NODE_CONTROL_ACTIONS
+    }
 
     /// Refuse dispatch paths that cannot acknowledge the removal before it starts.
     fn call(&mut self, _: &str, _: &[u8]) -> Result<Vec<u8>, PluginError> {

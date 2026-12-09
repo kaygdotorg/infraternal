@@ -348,10 +348,18 @@ pub const DESCRIPTOR: PluginDescriptor = PluginDescriptor {
     unavailable_event: &[],
 };
 
-/// Private authenticated server-to-node handoff; absent from the browser action catalogue.
-/// A browser cannot bypass purpose-bound removal by invoking the uninstall transport action.
+/// The descriptor of a host's uninstall handler: no public action at all.
+///
+/// The uninstall handoff is private to the authenticated server, so it is declared only in
+/// [`NODE_CONTROL_ACTIONS`]. It is absent from the browser catalogue, and a same-uid process on
+/// the host's `plugins.sock` (which reaches only public actions) cannot run it, not even a dry
+/// run (#835).
 #[cfg(feature = "agent")]
 pub const NODE_DESCRIPTOR: PluginDescriptor = PluginDescriptor {
-    actions: &[UNINSTALL],
+    actions: &[],
     ..DESCRIPTOR
 };
+/// The machine-only control actions every uninstall handler returns from
+/// `AgentPlugin::control_actions`: only the admitted server link dispatches them (#835).
+#[cfg(feature = "agent")]
+pub const NODE_CONTROL_ACTIONS: &[ActionDef] = &[UNINSTALL];
