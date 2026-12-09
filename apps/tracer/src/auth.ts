@@ -302,6 +302,9 @@ export async function approveDeviceApproval(code: string, kind: ApprovalReview["
   }
 }
 
+/** What the approver reads when a machine join is refused because host connections are locked (#799). */
+export const JOIN_CA_LOCKED = "Not approved: host connections are locked, so the server can't add this host yet. Unlock host connections, then approve again. This link still works.";
+
 /** The sentence for a link whose code or entry is not whole, which never reaches the server. */
 function invalidDeviceApprovalLink(kind: ApprovalReview["kind"]): AuthError {
   return new AuthError(kind === "join_machine"
@@ -316,6 +319,11 @@ function deviceApprovalError(error: unknown, kind: ApprovalReview["kind"]): unkn
     return new AuthError(join
       ? "This request expired or was already used. Run infraternal up again on the host, or tap Join device again on the phone."
       : "This sign-in request expired or was already used. Ask the person who started it to run infraternal sign-in again.", 401);
+  }
+  // 423: host connections are locked, so the server could not sign the machine's certificate. The join was not
+  // approved, and the link stays open: unlocking and approving again is enough (#799).
+  if (join && error instanceof AuthError && error.status === 423) {
+    return new AuthError(JOIN_CA_LOCKED, 423);
   }
   if (error instanceof AuthError && error.status === 404) {
     return new AuthError(join
