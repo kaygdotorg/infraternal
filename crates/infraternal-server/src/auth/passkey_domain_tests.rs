@@ -204,6 +204,34 @@ fn passkeys_freeze_the_pinned_domain() {
     );
 }
 
+/// A flag that can never be valid is refused for what it is, not with a hint to set it to a
+/// local pin: `Pinned` would otherwise suggest `--passkey-domain localhost`, which startup
+/// refuses too.
+#[test]
+fn an_invalid_flag_on_a_pinned_deployment_says_what_is_wrong_with_it() {
+    for (host, named, refusal) in [
+        ("localhost", "localhost", PasskeyDomainRefusal::Local),
+        ("127.0.0.1", "127.0.0.1", PasskeyDomainRefusal::Local),
+        ("ssh.example.org", "org", PasskeyDomainRefusal::TopLevel),
+        (
+            "ssh.example.org",
+            "exa mple.org",
+            PasskeyDomainRefusal::NotADomain,
+        ),
+        (
+            "ssh.example.org",
+            "other.org",
+            PasskeyDomainRefusal::NotAbove,
+        ),
+    ] {
+        assert_eq!(
+            decide(host, Some(named), Some(host), true),
+            Err(refusal),
+            "{named:?}"
+        );
+    }
+}
+
 /// A deployment with passkeys and no pin keeps its host (UI1: existing deployments keep theirs).
 #[test]
 fn a_deployment_from_before_the_pin_keeps_its_host() {

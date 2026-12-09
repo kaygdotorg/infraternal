@@ -210,8 +210,10 @@ pub(crate) fn decide(
         });
     }
     let pinned = pinned.unwrap_or(host).to_owned();
+    // A flag startup would refuse anyway gets its own refusal: `Pinned` must only ever suggest
+    // a value that works ("set it to localhost" would be refused next, #580 review).
     if let Some(named) = named
-        && checked_override(host, named).ok().as_deref() != Some(pinned.as_str())
+        && checked_override(host, named)? != pinned
     {
         return Err(PasskeyDomainRefusal::Pinned { pinned });
     }
