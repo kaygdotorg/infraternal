@@ -182,13 +182,28 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     return prepared.get(id)!.promise.then((value) => isReady(value) ? undefined : value.refusal);
   };
 
-  /** Follows a started upgrade until the root infraternal agent took over, or it was put back. */
-  const follow = async (id: string, attempt: string, stage?: (stage: Stage) => void): Promise<Outcome> => {
+  /** Waits `ms`, or less when `signal` aborts first. */
+  const pause = (ms: number, signal: AbortSignal | undefined): Promise<void> => new Promise((resolve) => {
+    if (signal?.aborted) { resolve(); return; }
+    const done = (): void => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+
+  /**
+   * Follows a started upgrade until the root infraternal agent took over, or it was put back. It stops at once when `signal`
+   * aborts (nobody is watching any more) and when the server says the session ended or the account lost the host (401, 403):
+   * asking again could not change either answer.
+   */
+  const follow = async (id: string, attempt: string, stage: ((stage: Stage) => void) | undefined, signal: AbortSignal | undefined): Promise<Outcome> => {
     const until = Date.now() + FOLLOW_FOR_MS;
     let misses = 0;
     while (Date.now() < until) {
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      await pause(pollMs, signal);
+      if (signal?.aborted) return { ok: false, reason: "timeout" };
       const answer = await post("status", { attempt });
+      if (signal?.aborted) return { ok: false, reason: "timeout" };
+      if (answer.status === 401 || answer.status === 403) return statusRefusal(id, answer.status);
       if (answer.status !== 200) {
         // The server restarting or the link dropping is not an answer: keep asking for a while.
         if (++misses > 30) return { ok: false, reason: "timeout" };
@@ -242,7 +257,7 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
   };
 
   /** The rest of a sealed try: the passkey's answer, `finish`, then following the upgrade. It never sees the password. */
-  const completeTry = async (id: string, { ready, sealed, assertion }: SealedTry, stage: ((stage: Stage) => void) | undefined): Promise<Outcome> => {
+  const completeTry = async (id: string, { ready, sealed, assertion }: SealedTry, stage: ((stage: Stage) => void) | undefined, signal: AbortSignal | undefined): Promise<Outcome> => {
     let proof: Record<string, unknown> | undefined;
     try {
       proof = proofOf(await assertion);
@@ -256,7 +271,7 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     stage?.("checking");
     const answer = await post("finish", { attempt: ready.attempt, ceremony: ready.approval.ceremony, proof, ...(sealed ? { sealed } : {}) });
     if (answer.status !== 200) return statusRefusal(id, answer.status);
-    if (answer.body.outcome === "started") return follow(id, ready.attempt, stage);
+    if (answer.body.outcome === "started") return follow(id, ready.attempt, stage, signal);
     return refusalFor(id, answer.body) ?? refused(`That didn't work, and nothing was changed on ${nameOf(id)}. Try again.`);
   };
 
@@ -291,7 +306,7 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
       if (held.value) { if (isReady(held.value)) void cancel(held.value); }
       else void held.promise.then((value) => isReady(value) ? cancel(value) : undefined);
     },
-    attempt(id, _method, secret, stage) {
+    attempt(id, _method, secret, stage, signal) {
       // Start the passkey prompt now, inside the person's tap, when the attempt is ready; otherwise after it is.
       const held = prepared.get(id);
       let ready: Ready | undefined;
@@ -307,7 +322,7 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
         else return Promise.resolve(held.value.refusal);
       }
       // `secret` goes straight into the sealing frame; the continuation below doesn't capture it.
-      return sealTry(id, secret, ready, assertion, gaveBack).then((result) => "ok" in result ? result : completeTry(id, result, stage));
+      return sealTry(id, secret, ready, assertion, gaveBack).then((result) => "ok" in result ? result : completeTry(id, result, stage, signal));
     },
     onChange: (listener) => deps.onHostsChange(listener),
   };

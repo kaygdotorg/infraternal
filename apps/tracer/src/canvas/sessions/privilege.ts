@@ -59,9 +59,10 @@ export interface PrivilegeService {
   /**
    * Tries to give the infraternal agent on `host` full access with this secret (empty for passwordless sudo). The secret is
    * used for this call only: implementations must not keep, log or put it in argv. Resolves once the machine runs with full
-   * access, or with why not; `stage` reports progress on the way.
+   * access, or with why not; `stage` reports progress on the way. Aborting `signal` (the pane closed) stops following the
+   * upgrade: the host carries on by itself and the host list reports the result; the promise then resolves as a timeout.
    */
-  attempt(host: string, method: Method, secret: string, stage?: (stage: Stage) => void): Promise<Outcome>;
+  attempt(host: string, method: Method, secret: string, stage?: (stage: Stage) => void, signal?: AbortSignal): Promise<Outcome>;
   /** Called when any machine's level changes (the row repaints). Returns the remover. */
   onChange(listener: () => void): () => void;
 }

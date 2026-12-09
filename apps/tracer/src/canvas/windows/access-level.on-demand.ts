@@ -64,7 +64,7 @@ export interface PrivilegeCardEnv {
   /** Called after the pane closed (its window closes with it). */
   onClose?(): void;
 }
-/** The consent pane for one machine. `toggle` opens or closes it, `close` closes it, `isOpen` says which, `dispose` removes it and its timers. */
+/** The consent pane for one machine. `toggle` opens or closes it, `close` closes it (and stops following a run in progress), `isOpen` says which, `dispose` closes it and removes it and its timers. */
 export interface PrivilegeCard { readonly el: HTMLElement; toggle(): void; close(): void; isOpen(): boolean; dispose(): void }
 
 /** Joins names for a sentence: "a", "a and b", "a, b and c". */
@@ -92,6 +92,8 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
   let open = false;
   let busy = false;
   let timer = 0;
+  /** Aborted when the pane closes during a run, so the service stops following an upgrade nobody watches any more. */
+  let watching: AbortController | undefined;
 
   const names = (): string[] => service.selection(host);
   const bulk = (): boolean => names().length > 1;
@@ -198,6 +200,8 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
   const run = async (method: Method, secret: string): Promise<void> => {
     if (busy) return;
     busy = true;
+    watching = new AbortController();
+    const { signal } = watching;
     const hosts = targets();
     // Progress: one line per machine, each its own spinner and warm tooltip until it is done.
     const rows = hosts.map((h) => {
@@ -220,12 +224,13 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     let waiting = rows.length;
     await Promise.all(rows.map(async (r, i) => {
       if (i) await new Promise((resolve) => window.setTimeout(resolve, 450 * i));
-      const trying = service.attempt(r.h, method, secret, r.stage);
+      const trying = service.attempt(r.h, method, secret, r.stage, signal);
       if (--waiting === 0) secret = "";
       const out = await trying;
       if (out.ok) r.status.set("done"); else { r.status.set("failed"); failure ??= out; }
     }));
     busy = false;
+    watching = undefined;
     if (!open) return;
     if (failure) { settle(failure, 1, method); return; }
     finished = true;
@@ -290,6 +295,8 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     for (const field of root.querySelectorAll<HTMLInputElement>("input[type=password]")) field.value = "";
     // An attempt opened for this pane and never tried is given back, so the host is free again at once.
     if (!busy && !finished) service.release?.(host);
+    // A run in progress goes on on the host by itself; the pane just stops following it (the host list shows the result).
+    watching?.abort();
     finished = false;
     if (env.onClose) queueMicrotask(env.onClose);
     root.removeAttribute("data-open");
@@ -313,7 +320,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     root.setAttribute("data-open", "");
   };
   root.inert = true;
-  return { el: root, toggle: () => (open ? close(true) : show()), close, isOpen: () => open, dispose() { window.clearTimeout(timer); follow.disconnect(); root.remove(); } };
+  return { el: root, toggle: () => (open ? close(true) : show()), close, isOpen: () => open, dispose() { close(); window.clearTimeout(timer); follow.disconnect(); root.remove(); } };
 }
 
 /**

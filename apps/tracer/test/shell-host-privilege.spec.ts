@@ -41,8 +41,16 @@ function openSeal(sealed: Buffer, hostKey: KeyObject, sealPublic: Buffer, method
 /** What a case can read back from the routed server. */
 interface Fixture { calls: string[]; opened: string[]; rename(name: string): void }
 
+/** How the routed server behaves for one case. */
+interface Options {
+  /** The first `finish` answers "wrong", as for a mistyped password. */
+  wrongFirst?: boolean;
+  /** `status` says "installing" for ever, so the upgrade never ends while the case watches. */
+  endless?: boolean;
+}
+
 /** Routes the host list, the host actions and the privilege endpoints, then opens the product shell. */
-async function open(page: Page, theme: string, options: { wrongFirst?: boolean } = {}): Promise<Fixture> {
+async function open(page: Page, theme: string, options: Options = {}): Promise<Fixture> {
   await page.request.post("/__mock/reset");
   await addHostApprovalPasskey(page);
   const calls: string[] = [];
@@ -82,6 +90,7 @@ async function open(page: Page, theme: string, options: { wrongFirst?: boolean }
     }
     if (path === "status") {
       polls += 1;
+      if (options.endless) return route.fulfill({ json: { state: "rooted", step: "installing" } });
       if (polls < 3) return route.fulfill({ json: { state: "rooted", step: polls === 1 ? "installing" : "handover" } });
       mode = "rootful";
       push?.();
@@ -195,6 +204,20 @@ for (const how of ["Cancel", "Escape"] as const) {
     await expect.poll(() => fixture.calls.includes("cancel")).toBe(true);
   });
 }
+
+test("closing the pane mid-upgrade stops following it", async ({ page }) => {
+  const fixture = await open(page, "dark", { endless: true });
+  await page.locator(".sh-root").getByText("Allow full access", { exact: true }).click();
+  await page.getByRole("button", { name: "Continue" }).click();
+  await sendPassword(page, SECRET);
+  await expect(page.getByText(`Installing the system service on ${HOST.name}…`)).toBeVisible({ timeout: 20_000 });
+  await page.locator(".cl-pv-runs").dispatchEvent("keydown", { key: "Escape", bubbles: true });
+  await expect(page.locator(".sh-host-access")).toHaveCount(0);
+  const seen = fixture.calls.filter((c) => c === "status").length;
+  // sleep: proving an absence needs time to pass; the service asks once a second, so 2.5 s would show two more asks.
+  await page.waitForTimeout(2_500);
+  expect(fixture.calls.filter((c) => c === "status").length).toBeLessThanOrEqual(seen + 1);
+});
 
 test("the window's heading follows the name the host reports after it was added by address", async ({ page }) => {
   const fixture = await open(page, "dark");

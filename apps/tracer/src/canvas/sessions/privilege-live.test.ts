@@ -87,3 +87,44 @@ describe("a stale prepared attempt", () => {
     expect(calls.slice(0, 4)).toEqual(["begin", "cancel", "cancel-done", "begin"]);
   });
 });
+
+describe("following a started upgrade", () => {
+  test("stops asking once the pane closed", async () => {
+    const stop = new AbortController();
+    let polls = 0;
+    const { live } = service({
+      pollMs: 5,
+      async post(path: string): Promise<Answer> {
+        if (path === "begin") return ready("a1");
+        if (path === "finish") return { status: 200, body: { outcome: "started" } };
+        // A service that kept asking would see the upgrade end at the tenth ask, so a failing case ends too.
+        if (path === "status") { if (++polls === 2) stop.abort(); return { status: 200, body: { step: polls < 10 ? "installing" : "done" } }; }
+        return { status: 204, body: {} };
+      },
+    });
+    const outcome = await live.attempt(HOST, "sudo", "", undefined, stop.signal);
+    expect(outcome).toEqual({ ok: false, reason: "timeout" });
+    const seen = polls;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(seen).toBe(2);
+    expect(polls).toBe(2);
+  });
+
+  for (const status of [401, 403]) {
+    test(`stops at once when the server answers ${status}`, async () => {
+      let polls = 0;
+      const { live } = service({
+        async post(path: string): Promise<Answer> {
+          if (path === "begin") return ready("a1");
+          if (path === "finish") return { status: 200, body: { outcome: "started" } };
+          if (path === "status") { polls++; return { status, body: {} }; }
+          return { status: 204, body: {} };
+        },
+      });
+      const outcome = await live.attempt(HOST, "sudo", "");
+      expect(outcome.ok).toBe(false);
+      expect(outcome.ok === false && outcome.reason).toBe("refused");
+      expect(polls).toBe(1);
+    });
+  }
+});
