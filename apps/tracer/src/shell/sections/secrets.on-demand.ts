@@ -153,7 +153,9 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
     try {
       await source.save(found.vault.id, found.item.id, next);
       toast.show({ message: done, tone: "ok" });
-      render();
+      // The window may have closed while the save was in flight: a closed page is not drawn again, or its one-time codes
+      // would keep a renewal timer for the rest of the session.
+      if (!signal.aborted) render();
       return true;
     } catch {
       toast.show({ message: "Couldn’t save. Nothing changed.", tone: "error" });
@@ -182,7 +184,7 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
   /** Keeps the edit when the source takes it; a refusal leaves the edit open with the person's values. */
   const saveEdit = async (): Promise<void> => {
     const next = fields.edited();
-    if (!next || !(await store(next))) return;
+    if (!next || !(await store(next)) || signal.aborted) return;
     fields.stopEdit(true);
     context.focus();
   };
