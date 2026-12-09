@@ -111,8 +111,10 @@ impl State {
 /// stderr on a terminal so a pipe (`infraternal permissions | grep …`, `up … | tee`) never
 /// opens System Settings or waits. A dumb or missing `TERM` and a CI run (`CI` set) count as no
 /// person.
-// Each bool is an independent fact about the process; a state machine would add nothing.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent fact about the process; a state machine would add nothing"
+)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Terminal {
     /// The command was asked for `--json`.
