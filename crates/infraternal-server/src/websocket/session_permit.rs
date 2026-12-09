@@ -416,6 +416,21 @@ pub(crate) async fn browser_terminal(
     }
     let opens = matches!(grant, Grant::TerminalOpen { .. });
     if opens {
+        // The account the new shell runs as, as `session.permit` records it when it signs an
+        // open: a later attach or wake is checked against it, and a shell with no record needs
+        // any-account, so a person limited to named accounts could never reattach without it.
+        state
+            .remote_hosts
+            .grant_keys()
+            .ends()
+            .note_shell(
+                session,
+                host,
+                user,
+                account.as_deref(),
+                u64::try_from(now).unwrap_or(0),
+            )
+            .await;
         record_open(state, user, token, session, host, now).await?;
     }
     Ok(BrowserTerminal {
