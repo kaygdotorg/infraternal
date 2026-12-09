@@ -182,7 +182,10 @@ pub fn tunnel_ffi_version() -> String {
 /// `Join` when the record is malformed or belongs to another key, `Runtime` when the
 /// clock is unusable.
 #[uniffi::export]
-#[allow(clippy::needless_pass_by_value)] // UniFFI exports owned Swift values at this boundary.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "UniFFI exports take owned values from Swift at this boundary"
+)]
 pub fn device_retirement_request(
     signer: Arc<dyn DeviceSigner>,
     record: Vec<u8>,
