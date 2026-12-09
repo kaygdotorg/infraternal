@@ -68,16 +68,21 @@ macro_rules! session_columns {
 }
 /// The read that comes first: the token's row, live or not, with its
 /// deadline and lock state so `next_step` can judge it. Binds: token hash.
+///
+/// Every statement here that authenticates a session also requires
+/// `address IS NULL`: a session of the old address of an open move (D478,
+/// #784) is stamped with that address and authenticates nothing, whatever
+/// `Origin` it is sent with. Only the move's handoff reads it, by its address.
 const SQL_READ: &str = concat!(
     "SELECT ",
     session_columns!(),
-    " FROM sessions WHERE token_hash=?"
+    " FROM sessions WHERE token_hash=? AND address IS NULL"
 );
 /// The session slide: extend a live, unlocked session by `SESSION` (or only
 /// confirm a pending one) and return what the `Session` needs, in one
 /// statement. Binds: new expiry, token hash, now, whether pending is allowed.
 const SQL_SLIDE: &str = concat!(
-    "UPDATE sessions SET expires=CASE WHEN unlocked=1 THEN ? ELSE expires END WHERE token_hash=? AND expires>? AND (unlocked=1 OR ?) RETURNING ",
+    "UPDATE sessions SET expires=CASE WHEN unlocked=1 THEN ? ELSE expires END WHERE token_hash=? AND expires>? AND (unlocked=1 OR ?) AND address IS NULL RETURNING ",
     session_columns!()
 );
 /// Cleanup after a refused slide: drop the token's expired pending login.
@@ -86,16 +91,14 @@ const SQL_DROP_EXPIRED_PENDING: &str =
     "DELETE FROM sessions WHERE token_hash=? AND unlocked=0 AND expires<=?";
 /// The socket renewal: slide by `SESSION` from SQLite's own clock, only while
 /// still live. Binds: `SESSION`, token hash, user.
-const SQL_RENEW: &str = "UPDATE sessions SET expires=unixepoch()+?1 WHERE token_hash=?2 AND user_id=?3 AND unlocked=1 AND expires>unixepoch() AND expires<unixepoch()+?1";
+const SQL_RENEW: &str = "UPDATE sessions SET expires=unixepoch()+?1 WHERE token_hash=?2 AND user_id=?3 AND unlocked=1 AND expires>unixepoch() AND expires<unixepoch()+?1 AND address IS NULL";
 /// A live row's cookie ordering and deadline. Binds: token hash, now.
-const SQL_COOKIE_STATE: &str =
-    "SELECT login_sequence,expires,unlocked FROM sessions WHERE token_hash=? AND expires>?";
+const SQL_COOKIE_STATE: &str = "SELECT login_sequence,expires,unlocked FROM sessions WHERE token_hash=? AND expires>? AND address IS NULL";
 /// The indexed admission check requires a live, fully unlocked browser session.
 const SQL_ADMISSION_SESSION: &str =
-    "SELECT 1 FROM sessions WHERE token_hash=? AND unlocked=1 AND expires>?";
+    "SELECT 1 FROM sessions WHERE token_hash=? AND unlocked=1 AND expires>? AND address IS NULL";
 /// A socket's live deadline. Binds: token hash, user, now.
-const SQL_LIVE_EXPIRY: &str =
-    "SELECT expires FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>?";
+const SQL_LIVE_EXPIRY: &str = "SELECT expires FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>? AND address IS NULL";
 
 /// The row `SQL_READ` and `SQL_SLIDE` return, read the same way from either
 /// driver.
@@ -277,7 +280,7 @@ impl Auth {
     /// No credential, recovery verifier or ciphertext is selected. Presence is not proof
     /// that the person still holds their recovery key; verification history is unavailable.
     pub(super) async fn account_summary(&self, token: &str, now: i64) -> Result<serde_json::Value> {
-        let row = sqlx::query("SELECT users.id AS user_id,CASE WHEN users.owner=1 THEN 'owner' WHEN users.admin=1 THEN 'admin' ELSE 'member' END AS role,(SELECT COUNT(*) FROM passkeys WHERE user_id=users.id) AS passkeys,(users.recovery_hash<>'' AND EXISTS(SELECT 1 FROM wraps WHERE user_id=users.id AND kind='recovery')) AS recovery_set_up FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND sessions.unlocked=1 AND sessions.expires>?")
+        let row = sqlx::query("SELECT users.id AS user_id,CASE WHEN users.owner=1 THEN 'owner' WHEN users.admin=1 THEN 'admin' ELSE 'member' END AS role,(SELECT COUNT(*) FROM passkeys WHERE user_id=users.id) AS passkeys,(users.recovery_hash<>'' AND EXISTS(SELECT 1 FROM wraps WHERE user_id=users.id AND kind='recovery')) AS recovery_set_up FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND sessions.unlocked=1 AND sessions.expires>? AND sessions.address IS NULL")
             .bind(hash(token)).bind(now).fetch_optional(&self.pool).await?.ok_or(Error::Denied)?;
         Ok(serde_json::json!({
             "user_id": row.get::<String, _>("user_id"),
@@ -828,7 +831,7 @@ impl Auth {
 
 /// Transaction-local authority check shared by the two database drivers.
 const SQL_REQUIRE_LIVE_TX: &str = "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 \
-     AND expires>MAX(?,unixepoch()))";
+     AND expires>MAX(?,unixepoch()) AND address IS NULL)";
 
 /// Require a live and unlocked session inside the workspace read or write transaction.
 #[cfg(feature = "secrets")]

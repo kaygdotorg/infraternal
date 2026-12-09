@@ -7,6 +7,7 @@
 //!   adds the new-address passkey (M2), which then counts on its own;
 //! - an old passkey never satisfies a new-address ceremony, nor the reverse;
 //! - a handoff code is single use, needs a live old-origin session and moves that session;
+//! - an old-origin session authenticates nothing, whatever origin it is sent with;
 //! - a registration finishes only under the RP ID it started with;
 //! - reading the roster never pushes, and a machine's confirmation counts for its move only;
 //! - the old origin may only read the move and start a handoff over HTTP;
@@ -252,7 +253,9 @@ async fn a_handoff_code_moves_one_live_old_session_once() {
             .await
             .is_err()
     );
-    assert!(f.auth.session(&old, NOW + 6).await.is_ok());
+    // The old session stays in place for a later handoff, and authenticates nothing itself.
+    assert!(f.auth.session(&old, NOW + 6).await.is_err());
+    assert!(f.auth.move_handoff_start(&old, NOW + 6).await.is_ok());
 }
 
 /// Ending the move on the new address ends old passkeys and old sessions (M1, M5).
@@ -637,6 +640,55 @@ async fn a_registration_started_on_the_new_address_cannot_finish_after_moving_ba
         Err(Error::Conflict)
     ));
     assert_eq!(passkeys_of(&f.auth, str_field(&racing, "user_id")).await, 0);
+}
+
+/// Once the move started, an old-address session authenticates nothing, not even when it is
+/// sent with the new `Origin`; it can only start its handoff.
+#[tokio::test]
+async fn an_old_address_session_authenticates_nothing_on_the_new_origin() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    f.auth.set_test_http_time(NOW);
+    start_move(&f, NOW).await;
+    let before: i64 = sqlx::query_scalar("SELECT expires FROM sessions WHERE token_hash=?")
+        .bind(hash(&f.session))
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+
+    assert!(f.auth.session(&f.session, NOW + 120).await.is_err());
+    assert!(f.auth.account_summary(&f.session, NOW).await.is_err());
+    assert!(
+        f.auth
+            .admission_session(&f.session, NOW, ())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut tx = f.auth.pool.begin().await.unwrap();
+    assert!(
+        super::sessions::require_live_session_tx(&mut tx, &hash(&f.session), &f.user, NOW)
+            .await
+            .is_err()
+    );
+    drop(tx);
+    for (action, body) in [
+        ("session", json!({})),
+        ("account-summary", json!({})),
+        ("move-roster", json!({})),
+        ("move-end", json!({"keep":"new"})),
+    ] {
+        let (status, _) = post(&f.auth, action, NEW, &f.session, body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{action}");
+    }
+    // Nothing slid its deadline.
+    let after: i64 = sqlx::query_scalar("SELECT expires FROM sessions WHERE token_hash=?")
+        .bind(hash(&f.session))
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+    assert!(f.auth.move_handoff_start(&f.session, NOW + 1).await.is_ok());
 }
 
 /// Reading the roster never pushes the address to machines: the page polls it, and the push
