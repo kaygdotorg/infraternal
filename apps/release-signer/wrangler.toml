@@ -5,6 +5,10 @@ main = "src/index.js"
 compatibility_date = "2026-10-01"
 # One address only (D224): wrangler otherwise turns on wildcard preview URLs.
 preview_urls = false
+# The public-key variables (PUBLIC_KEY, COMPOSITE_PUBLIC_KEY) are set in the dashboard, so a
+# deploy must keep them: without this, `wrangler deploy` deletes every dashboard variable and
+# the Worker then refuses to sign. Secrets are never deleted by a deploy.
+keep_vars = true
 
 [[r2_buckets]]
 binding = "BUILDS"
@@ -15,4 +19,7 @@ bucket_name = "infraternal-builds"
 #   CALLER_TOKEN (secret)  shared with the release pipeline
 #   ROLLBACK_TOKEN (secret, optional)  a separate owner-only token for channel rollback
 #   PUBLIC_KEY   (text)    the signing key's "ssh-ed25519 AAAA…" line
+#   COMPOSITE_SIGNING_KEY (secret)  base64 of the composite key's 64 seed bytes (#823, D434)
+#   COMPOSITE_PUBLIC_KEY  (text)    that key's release/composite_signers line
+# Build the composite signing core before every deploy: scripts/build-release-signer-wasm
 #   NOTIFY_URL   (text, optional)

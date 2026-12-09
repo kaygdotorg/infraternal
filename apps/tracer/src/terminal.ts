@@ -12,7 +12,7 @@ import { Osc52Scanner } from "./osc52";
 import { readProgramCopy } from "./program-copy";
 import { KeyAckRtt } from "./key-ack-rtt";
 import { writeClipboard, CLIPBOARD } from "../../../packages/ui/src/copy-feedback";
-import { terminalRefusal, type RefusalAction } from "./terminal-refusal";
+import { identityChangedRefusal, terminalRefusal, type RefusalAction } from "./terminal-refusal";
 import { isCanonicalUuid } from "./identifiers";
 import { reattachReason, recoveringReason } from "./close-reasons";
 import { Terminal, type Ghostty, type ITheme } from "../vendor/ghostty-web";
@@ -65,6 +65,9 @@ const ANSI_THEME_KEYS = [
 const THEME_COLOR_KEYS: readonly (keyof ITheme)[] = [
   "background", "foreground", "cursor", "cursorAccent", "selectionBackground", "selectionForeground", ...ANSI_THEME_KEYS,
 ];
+/** True only in builds made with INFRATERNAL_CLUSTERS_PREVIEW=1 (see build.ts); false removes the mockups from the bundle. */
+declare const __CLUSTERS_PREVIEW__: boolean;
+
 const encoder = new TextEncoder();
 /** Never append to this shared sentinel: the first answer gets a private collector. */
 const EMPTY_PARSER_REPLIES: string[] = [];
@@ -1404,6 +1407,12 @@ export class TerminalClient {
     // A reconnect can replace an open without a click. The previous attempt has no proven login.
     if (this.openStarted) this.restartWriter(true);
     this.openStarted = true;
+    // Mockup of the identity-changed stop (#580 JPIN B, D452): preview builds only, removed from product bundles.
+    if (typeof __CLUSTERS_PREVIEW__ !== "undefined" && __CLUSTERS_PREVIEW__ && new URLSearchParams(location.search).get("identity") === "changed") {
+      const refusal = identityChangedRefusal(this.config.hostName);
+      if (!this.config.hooks?.onOpenRefused?.(refusal.message, refusal.sessionList, refusal.action, false)) this.setStatus(refusal.message);
+      return;
+    }
     const attempt = Symbol();
     this.openAttempt = attempt;
     this.conn.call("ssh.session.open", hostId ? { host_id: hostId } : {}).then((result) => {

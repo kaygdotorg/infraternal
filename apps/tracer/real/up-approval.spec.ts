@@ -8,7 +8,7 @@ import { startRealServer, type RealServer } from "./server";
 
 const MACHINE = "up-e2e-node";
 /** Read the four public key groups from the terminal's approval panel. */
-const SHORT_KEY = /Machine key[ \t]+([A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4})/;
+const SHORT_KEY = /(?:Host|Machine) key[ \t]+([A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4} [A-Za-z0-9+/]{4})/;
 /** Read the short-lived approval code from the terminal without logging it. */
 const USER_CODE = /Code[ \t]+([A-Za-z0-9_-]{16})/;
 const SERVICE_BINARY = "/var/lib/infraternal/bin/infraternal";

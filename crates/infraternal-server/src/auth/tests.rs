@@ -63,6 +63,9 @@ pub(crate) fn publish_revocation(auth: &Auth, user: &str) {
     auth.revocations.publish(user, None);
 }
 
+/// "Move to a new address" with the real software authenticator (D478, #784).
+#[path = "server_move_tests.rs"]
+mod server_move_tests;
 #[path = "socket_clock.rs"]
 pub(crate) mod socket_clock;
 use socket_clock::FrozenSocketTime;
@@ -4297,6 +4300,9 @@ mod keys_tests;
 /// Community account and invitation regression tests.
 #[path = "people_tests.rs"]
 mod people_tests;
+/// Push notifications: subscriptions, kinds, payload and retries (#770).
+#[path = "push_tests.rs"]
+mod push_tests;
 
 #[path = "device_pending_tests.rs"]
 mod device_pending;

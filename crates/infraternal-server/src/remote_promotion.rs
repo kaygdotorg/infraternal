@@ -219,15 +219,19 @@ const LOCKED: &str = "EXISTS(SELECT 1 FROM (SELECT count(*) AS n, MAX(COALESCE(f
 /// that host and uid). Parameters: `?4` rootless certificate, `?6` now,
 /// `?8` host, `?9` uid, `?10` session hash.
 #[cfg(any(feature = "ssh", test))]
-const BEGIN_ALLOWED: &str = "FROM remote_hosts h JOIN sessions s ON s.user_id = h.owner_id \
+const BEGIN_ALLOWED: &str = concat!(
+    "FROM remote_hosts h JOIN sessions s ON s.user_id = h.owner_id \
      JOIN users u ON u.id = s.user_id \
      JOIN remote_certificates c ON c.host_id = h.id AND c.fingerprint = ?4 \
      WHERE h.id = ?8 AND h.mode = 'rootless' AND h.execution_uid = ?9 AND h.revoked_at IS NULL \
      AND NOT EXISTS(SELECT 1 FROM remote_login_cleanup q WHERE q.host_id = h.id AND q.confirmed = 0) \
-     AND s.token_hash = ?10 AND s.unlocked = 1 AND s.expires > ?6 AND u.owner = 1 \
+     AND s.token_hash = ?10 AND ",
+    crate::auth::primary_address!("s"),
+    " AND s.unlocked = 1 AND s.expires > ?6 AND u.owner = 1 \
      AND u.removed_at IS NULL \
      AND c.role = 'active' AND c.execution_uid = h.execution_uid AND c.revoked_at IS NULL \
-     AND c.not_before <= ?6 AND c.not_after > ?6";
+     AND c.not_before <= ?6 AND c.not_after > ?6"
+);
 
 /// An earlier promotion of host `h.id` whose root install may still be on
 /// the host: its successor's uninstall is pending and that successor can
@@ -489,16 +493,20 @@ impl EnrollmentStore {
         approval: Option<&crate::auth::VerifiedPasskey>,
     ) -> Result<(Uuid, Method), PromotionError> {
         let sql = format!(
-            "UPDATE remote_host_promotions SET state = 'elevating', tried = ?1 \
+            concat!(
+                "UPDATE remote_host_promotions SET state = 'elevating', tried = ?1 \
              WHERE attempt = ?2 AND state = 'open' AND expires_at > ?3 \
              AND EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
-                 WHERE s.token_hash = ?4 AND s.user_id = remote_host_promotions.person \
+                 WHERE s.token_hash = ?4 AND ",
+                crate::auth::primary_address!("s"),
+                " AND s.user_id = remote_host_promotions.person \
                  AND s.unlocked = 1 AND s.expires > ?3 AND u.owner=1 AND u.removed_at IS NULL) \
              AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.fingerprint=from_fingerprint \
                  AND c.host_id=remote_host_promotions.host_id AND c.revoked_at IS NULL \
                  AND c.role='active' AND c.not_before<=?3 AND c.not_after>?3) \
              AND NOT {} \
-             RETURNING host_id, method",
+             RETURNING host_id, method"
+            ),
             locked(
                 "remote_host_promotions.host_id",
                 "remote_host_promotions.account",
@@ -887,15 +895,17 @@ impl EnrollmentStore {
         attempt: Uuid,
         now: i64,
     ) -> Result<Uuid, PromotionError> {
-        let host: Vec<u8> = sqlx::query_scalar(
+        let host: Vec<u8> = sqlx::query_scalar(concat!(
             "UPDATE remote_host_promotions AS promotion
              SET state='abandoned', ended_at=MAX(?1,unixepoch())
              WHERE attempt=?2 AND state='open'
              AND EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id
-                 WHERE s.token_hash=?3 AND s.user_id=promotion.person AND s.unlocked=1
+                 WHERE s.token_hash=?3 AND ",
+            crate::auth::primary_address!("s"),
+            " AND s.user_id=promotion.person AND s.unlocked=1
                  AND s.expires>MAX(?1,unixepoch()) AND u.owner=1 AND u.removed_at IS NULL)
              RETURNING host_id",
-        )
+        ))
         .bind(now)
         .bind(attempt.as_bytes().as_slice())
         .bind(session_hash)

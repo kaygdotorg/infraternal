@@ -18,9 +18,12 @@
 /* Windows sit edge to edge and a hairline parts them (the Lines edges, the only style since 2026-12-08, #803). */
 .sh-main .sh-column > .ui-window { border: 0; border-radius: 0; }
 .sh-main .sh-column > .ui-window ~ .ui-window { border-block-start: 1px solid var(--sh-line); }
-.sh-main:not([data-covering]) .sh-column:not([hidden]) ~ .sh-column:not([hidden]) {
-  border-inline-start: 1px solid var(--sh-line);
-  box-sizing: border-box;
+/* Between columns the hairline is a line laid over the window's left edge, taking no width from anything. A window is placed at
+   its column's full width (window-strip.on-demand.ts): a border on the column pushed the window a pixel right and past the column
+   and the screen (x 1441 in a 1440 px window, #580 comment 132910), and a border on the window took a pixel from its header, which
+   then folded its actions into the menu one pixel early. A window that is maximised or flying has left its column and has no seam. */
+.sh-main:not([data-covering]) .sh-column:not([hidden]) ~ .sh-column:not([hidden]) > .ui-window:not([data-maximised], [data-flying])::after {
+  content: ""; position: absolute; z-index: 1; inset-block: 0; inset-inline-start: 0; width: 1px; background: var(--sh-line); pointer-events: none;
 }
 .sh-main .sh-column > .ui-window[data-active] .ui-window-pill {
   border-color: var(--accent);
@@ -35,15 +38,25 @@
    transform. The surface is out of flow and contained, so its width and height cost no layout beyond itself. */
 .sh-ghost { position: fixed; z-index: var(--z-toast); top: 0; left: 0; margin: var(--sh-space-12) 0 0 var(--sh-space-12); pointer-events: none; will-change: translate; }
 .sh-ghost.ui-pill { display: inline-flex; align-items: center; height: var(--sh-control); max-inline-size: min(18rem, 50vw); padding-inline: var(--sh-space-12); background: var(--overlay-solid); font: var(--ui-type-button); }
-.sh-root .sh-ghost-window > .ui-window { transform: scale(var(--sh-ghost-scale)); transform-origin: top left; border: 1px solid var(--overlay-line); border-radius: var(--sh-radius-window); background: var(--bg); box-shadow: 0 0.25rem 0.75rem rgb(0 0 0 / 0.28); opacity: 0.92; animation: sh-lift var(--t-pop) var(--ease-out); }
-@keyframes sh-lift { from { transform: scale(1); opacity: 0.4; } }
+/* A dragged window is one light snapshot (window-snapshot.ts) moved by `translate` and `scale` on this one layer (#691). It follows the pointer
+   small, and over a place it would fill it docks in the drop box at one uniform scale, gliding there; it never lays out while it moves. */
+.sh-ghost.sh-ghost-window { margin: 0; transform-origin: 0 0; will-change: translate, scale; }
+.sh-ghost-window[data-docked] { transition: translate var(--t-pop) var(--ease-out), scale var(--t-pop) var(--ease-out); }
+.sh-root .sh-ghost-window > .ui-window { border: 1px solid var(--overlay-line); border-radius: var(--sh-radius-window); background: var(--bg); box-shadow: 0 0.25rem 0.75rem rgb(0 0 0 / 0.28); opacity: 0.92; animation: sh-lift var(--t-pop) var(--ease-out); }
+.sh-root .sh-ghost-window[data-docked] > .ui-window { opacity: 1; box-shadow: none; }
+@keyframes sh-lift { from { opacity: 0.4; } }
 .sh-drop { contain: layout style; position: fixed; z-index: calc(var(--z-sidebar) + 2); top: 0; left: 0; display: grid; place-items: center; box-sizing: border-box; border: 1px solid var(--accent); border-radius: var(--sh-radius); background: var(--accent-soft); opacity: 0; pointer-events: none; transition: translate var(--t-pop) var(--ease-out), width var(--t-pop) var(--ease-out), height var(--t-pop) var(--ease-out), opacity var(--t-press) var(--ease-out); }
 .sh-drop[data-on] { opacity: 1; }
-.sh-drop-label { max-width: calc(100% - var(--sh-space-16)); padding: var(--sh-space-4) var(--sh-space-12); border-radius: var(--r-pill); background: var(--overlay-solid); color: var(--fg); font: var(--ui-type-button); text-align: center; }
+/* A window going into a place is drawn over an opaque box with a 2 px outline: the docked snapshot is the window, the box is the rest of its fill
+   (owner, 2026-12-06: the drop box shows the window it will hold, header and all). */
+.sh-drop[data-solid] { border-width: 2px; background: var(--bg); }
+/* The words are their own layer above the snapshot, centred on the box by the script's `translate`. */
+.sh-drop-label { position: fixed; z-index: calc(var(--z-toast) + 1); top: 0; left: 0; max-width: 40vw; padding: var(--sh-space-4) var(--sh-space-12); border-radius: var(--r-pill); background: var(--overlay-solid); color: var(--fg); font: var(--ui-type-button); text-align: center; opacity: 0; pointer-events: none; transform: translate(-50%, -50%); transition: translate var(--t-pop) var(--ease-out), opacity var(--t-press) var(--ease-out); }
+.sh-drop-label[data-on] { opacity: 1; }
 .sh-drop-label:empty { display: none; }
 .sh-root .ui-window[data-lifted] { opacity: 0.45; }
 :root[data-shell-dragging] .sh-window-track > .sh-column { transition: translate var(--t-pop) var(--ease-out); }
-@media (prefers-reduced-motion: reduce) { .sh-window-track > .sh-column, .sh-drop { transition: opacity var(--t-press) var(--ease-out) !important; } .sh-root .sh-ghost-window > .ui-window { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .sh-window-track > .sh-column, .sh-drop, .sh-drop-label, .sh-ghost-window[data-docked] { transition: opacity var(--t-press) var(--ease-out) !important; } .sh-root .sh-ghost-window > .ui-window { animation: none; } }
 
 .sh-dock { display: none; }
 /* The floating bar: rounded capsules inset from the edges, over the content. The dock takes no touches; its capsules do. */

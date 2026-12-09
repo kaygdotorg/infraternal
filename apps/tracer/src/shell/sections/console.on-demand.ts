@@ -3,7 +3,9 @@
 import type { SessionRecord } from "../../canvas/sessions/inventory";
 import { createGroupedList, type ListGroup, type ListItem } from "../../../../../packages/ui/src/grouped-list";
 import { hostIconMarkup } from "../../../../../packages/ui/src/host-icons";
-import { ICONS } from "../../../../../packages/ui/src/icons";
+import { ICON_KEY, ICONS } from "../../../../../packages/ui/src/icons";
+import { canRaise } from "../../canvas/sessions/privilege-hosts";
+import { hostAccessTarget, registerHostAccess } from "./host-access";
 import type { RowAction } from "../../../../../packages/ui/src/row-menu";
 import type { AuthorityControl } from "../../canvas/addhost/authority-unlock";
 import type { AppWindowsAdapter } from "../../canvas/appwin/adapter";
@@ -24,6 +26,8 @@ export interface ConsoleServices extends TerminalServices {
   readonly authority?: AuthorityControl;
   readonly appWindows?: AppWindowsAdapter;
   readonly setupHandoffs?: HostSetupHandoffs;
+  /** The account manages hosts, so a rootless host is offered "Allow full access" (#824). Absent: never offered. */
+  readonly canManageHosts?: () => boolean;
 }
 
 /** Registers the inventory, existing sessions, and the pending window used while a host opens a new shell. */
@@ -32,7 +36,6 @@ export function registerConsole(registry: WindowRegistry, services: ConsoleServi
     ...consoleTarget,
     title: "Console",
     icon: ICON.terminal,
-    quietHeading: true,
     navigation: () => "",
     route: suffixRoute([]),
     mount: (context) => mountInventory(context, services),
@@ -52,6 +55,8 @@ export function registerConsole(registry: WindowRegistry, services: ConsoleServi
     mount: (context) => mountTerminalWindow(context, services),
   });
   if (services.appWindows) registerDesktopWindows(registry, services.sessions, services.appWindows);
+  const canManageHosts = services.canManageHosts;
+  if (canManageHosts) registerHostAccess(registry, { sessions: services.sessions, canManageHosts });
 }
 
 /** Supplies existing shell sessions to the sidebar and Search from the live census. */
@@ -85,7 +90,7 @@ interface ConsoleRow {
 }
 
 /** Shows every admitted terminal host, with its real sessions and only the actions it supports. */
-function mountInventory(context: ViewContext, { sessions, inventory, authority }: ConsoleServices): MountedView {
+function mountInventory(context: ViewContext, { sessions, inventory, authority, canManageHosts }: ConsoleServices): MountedView {
   const notice = document.createElement("p");
   notice.setAttribute("role", "status");
   let rows = new Map<string, ConsoleRow>();
@@ -117,6 +122,10 @@ function mountInventory(context: ViewContext, { sessions, inventory, authority }
       } else if (note !== "offline") {
         const target = newTerminalTarget(host.id);
         add({ item: { id: `new:${host.id}`, title: "New terminal", icon: ICONS.plus }, run: () => context.open(target, "beside") });
+      }
+      // A rootless host can be raised to full access with a password (#824, D376); the window does the rest.
+      if (canManageHosts && canRaise(host, canManageHosts())) {
+        add({ item: { id: `access:${host.id}`, title: "Allow full access", icon: ICON_KEY }, run: () => context.open(hostAccessTarget(host.id), "beside") });
       }
       for (const session of records) {
         const target = terminalTarget(host.id, session.id);

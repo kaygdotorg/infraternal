@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Applies display preferences for the app shell's lifetime. */
 import { isAccent } from "../../../../packages/ui/src/accent-picker";
-import { DEFAULT_TERMINAL_FONT_ID, fontById } from "../../../../packages/ui/src/fonts";
+import { DEFAULT_TERMINAL_FONT_ID, fontById, INTERFACE_WEIGHTS_ATTR, uiWeights, type MonoFont } from "../../../../packages/ui/src/fonts";
 import { loadUiFont, uiFontStack } from "../../../../packages/ui/src/ui-fonts";
 import { glassColours } from "../../../../packages/ui/src/glass-rules.on-demand";
 import { THEMES } from "../../../../packages/ui/src/themes";
@@ -45,27 +45,54 @@ function watchNumbers(stage: HTMLElement): () => void {
   };
 }
 
+/**
+ * The four text-weight tokens every shell text role reads. The page outside the shell takes them from the account's terminal
+ * font (applyFontVars in main.ts); inside the shell they come from the interface font, see {@link interfaceWeights}.
+ */
+const WEIGHT_TOKENS = ["--fw-secondary", "--fw-body", "--fw-label", "--fw-title"] as const;
+
+/**
+ * The weight tokens for the interface font. Each family has its own weights (fonts.ts, `uiWeights`), so the shell's text must
+ * take the weights of the family it is drawn in. They came from the terminal font before, which only matched while both fonts
+ * were Maple Mono NF: with Cascadia Code as the terminal default every shell row, label and title fell 100 lighter (#691).
+ */
+function interfaceWeights(font: MonoFont): [(typeof WEIGHT_TOKENS)[number], string][] {
+  const weights = uiWeights(font);
+  return [["--fw-secondary", String(weights.secondary)], ["--fw-body", String(weights.body)], ["--fw-label", String(weights.label)], ["--fw-title", String(weights.title)]];
+}
+
 /** Applies the shell's display preferences on mount and when the user changes them. */
 export function mountShellAppearance(stage: HTMLElement): () => void {
   const rootStyle = document.documentElement.style;
-  const fontStyles = ROLES.flatMap(({ property }) => property ? [[property, rootStyle.getPropertyValue(property)] as const] : []);
+  // What the shell overwrites on the root, kept so leaving the shell puts the page's own values back.
+  const fontStyles = [...ROLES.flatMap(({ property }) => property ? [property] : []), ...WEIGHT_TOKENS].map((property) => [property, rootStyle.getPropertyValue(property)] as const);
+  // The interface font owns the weights while the shell is mounted: a terminal font picked or previewed meanwhile changes only its family.
+  document.documentElement.setAttribute(INTERFACE_WEIGHTS_ATTR, "");
   const store = themeStore();
   const look = lookBridge();
-  /** Repairs the selected accent over the shell's plain surface. Its glass surfaces use the theme solver. */
+  /** Takes the person's accent off the root: every surface draws the theme's accent again. */
+  const clearAccent = (): void => {
+    document.documentElement.removeAttribute("data-accent-user");
+    for (const name of ["--accent-user", "--accent-user-soft", "--accent-user-fg"]) rootStyle.removeProperty(name);
+  };
+  /**
+   * Puts the person's accent everywhere the accent is drawn (owner, 2026-12-08: "make sure accent colour is the same throughout!").
+   * It is repaired to 4.5:1 over the theme's page colour and written once, on the root, as `--accent-user` (and its soft fill and text
+   * colour) with `data-accent-user`. The style sheet (styles.css, "The person's accent") then makes every element's `--accent` that
+   * colour, so a window, a floating card or a popover that sets its own `--accent` from the theme (the glass and gradient answers)
+   * cannot bring the theme's accent back. Without a choice of their own, nothing is written and each surface keeps the theme's.
+   */
   const applyAccent = (): void => {
     const accent = look?.shellAppearance().accent ?? DEFAULT_SHELL_APPEARANCE.accent;
     const theme = THEMES[store?.selected().colors ?? "ink"] ?? THEMES.ink!;
     if (isAccent(accent)) {
       const colour = glassColours.repair(accent, theme.bg, 4.5);
       const text = glassColours.contrast(colour, "#000000") >= 4.5 ? "#000000" : "#ffffff";
-      stage.style.setProperty("--accent", colour);
-      stage.style.setProperty("--accent-soft", `color-mix(in oklab, ${colour} 16%, transparent)`);
-      stage.style.setProperty("--accent-fg", text);
-    } else {
-      stage.style.removeProperty("--accent");
-      stage.style.removeProperty("--accent-soft");
-      stage.style.removeProperty("--accent-fg");
-    }
+      rootStyle.setProperty("--accent-user", colour);
+      rootStyle.setProperty("--accent-user-soft", `color-mix(in oklab, ${colour} 16%, transparent)`);
+      rootStyle.setProperty("--accent-user-fg", text);
+      document.documentElement.setAttribute("data-accent-user", "");
+    } else clearAccent();
   };
   /** Applies a saved font using the same stack and font loader as the product. */
   const apply = (): void => {
@@ -74,6 +101,7 @@ export function mountShellAppearance(stage: HTMLElement): () => void {
       const font = fontById(look?.shellAppearance()[id]) ?? fontById(standard)!;
       void loadUiFont(font).catch(() => undefined);
       rootStyle.setProperty(property, uiFontStack(font));
+      if (id === "interface") for (const [token, weight] of interfaceWeights(font)) rootStyle.setProperty(token, weight);
     }
     applyAccent();
   };
@@ -89,8 +117,7 @@ export function mountShellAppearance(stage: HTMLElement): () => void {
       if (value) rootStyle.setProperty(property, value);
       else rootStyle.removeProperty(property);
     }
-    stage.style.removeProperty("--accent");
-    stage.style.removeProperty("--accent-soft");
-    stage.style.removeProperty("--accent-fg");
+    document.documentElement.removeAttribute(INTERFACE_WEIGHTS_ATTR);
+    clearAccent();
   };
 }

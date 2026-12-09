@@ -537,7 +537,7 @@ async fn device_tcp_pair_survives_quic_loss_and_ends_on_revocation() {
         .unwrap();
     // The device's leaf uses the same admission ID and client purpose as the host's.
     let device = ca.issue(Purpose::Device(host(2)));
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let identity =
         rustls::sign::CertifiedKey::from_der(device.chain, device.key, &provider).unwrap();
     let credentials = tls::ClientCredentials::with_signer(identity, device.roots).unwrap();
@@ -625,7 +625,7 @@ fn relay_signer_refuses_a_mismatch_and_missing_roots() {
     let mut ca = Authority::new();
     let device = ca.issue(Purpose::Device(host(1)));
     let another = ca.issue(Purpose::Device(host(2)));
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let wrong = provider.key_provider.load_private_key(another.key).unwrap();
     let wrong = rustls::sign::CertifiedKey::new(device.chain.clone(), wrong);
     assert!(tls::ClientCredentials::with_signer(wrong, device.roots).is_err());

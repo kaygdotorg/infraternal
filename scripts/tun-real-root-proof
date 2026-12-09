@@ -44,7 +44,8 @@ root_env=(env -i PATH=/nix/var/nix/profiles/default/bin:/usr/sbin:/usr/bin:/sbin
 ssh "root@$host" "${root_env[@]}" bash -s -- "$commit" <<'ROOT' || status=$?
 set -euo pipefail
 commit=$1
-test=an_unprivileged_user_cannot_attach_the_persisted_tun
+# The mesh integration tests are one binary (#798); the module names the file.
+test=gotatun_tun_owner::an_unprivileged_user_cannot_attach_the_persisted_tun
 repository=https://git.kayg.org/kayg/infraternal.git
 export PATH=/nix/var/nix/profiles/default/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
 umask 077
@@ -90,12 +91,12 @@ export TMPDIR=$work/tmp
 mkdir -p "$CARGO_HOME" "$TMPDIR"
 cd "$work/src"
 /usr/bin/python3 "$work/src/scripts/root-slot-hold" --keep-fd 9 nix develop -c cargo test --locked -p infraternal-plugin-mesh \
-    --features agent,server,relay,test-support --test gotatun_tun_owner --no-run --message-format=json \
+    --features agent,server,relay,test-support --test mesh --no-run --message-format=json \
     > "$work/build.json" 2> "$work/build.log" || { tail -20 "$work/build.log" | cat -v >&2; exit 1; }
 binary=$(python3 -c 'import json, sys
 for line in open(sys.argv[1]):
     m = json.loads(line) if line.startswith("{") else {}
-    if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "gotatun_tun_owner":
+    if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "mesh":
         print(m["executable"])' "$work/build.json")
 [[ -n $binary && $binary == "$work"/target/* ]] || { echo "no test binary inside root's build dir: '$binary'" >&2; exit 1; }
 
@@ -103,7 +104,7 @@ for line in open(sys.argv[1]):
 python3 "$work/src/scripts/elf-runpath-guard" "$binary" --allow "$work"
 
 # 4. nobody must be able to exec the binary: copy it to a root-owned 0755 dir.
-chmod 755 "$run"; install -m 755 "$binary" "$run/gotatun_tun_owner"
+chmod 755 "$run"; install -m 755 "$binary" "$run/mesh"
 cd "$run"
 echo "running as $(id -un) (uid $(id -u)) in a fresh network namespace"
 # A private tmpfs on /tmp: the test's state dir is /tmp/gotatun-tun-owner-<pid>,
@@ -112,7 +113,7 @@ echo "running as $(id -un) (uid $(id -u)) in a fresh network namespace"
 # --mount makes mounts private, so this tmpfs never reaches the host.
 timeout 300 unshare --net --mount --pid --fork --kill-child --mount-proc \
     bash -c 'mount -t tmpfs -o mode=1777,size=256m tmpfs /tmp; ip link set lo up; "$@"' proof \
-    "$run/gotatun_tun_owner" --ignored --exact "$test" --nocapture --test-threads=1
+    "$run/mesh" --ignored --exact "$test" --nocapture --test-threads=1
 ROOT
 
 echo "TUN_REAL_ROOT_PROOF_EXIT=$status commit=$commit"

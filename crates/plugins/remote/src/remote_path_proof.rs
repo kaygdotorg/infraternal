@@ -70,7 +70,7 @@ pub fn path_probe_header(bytes: &[u8]) -> Option<(bool, u64)> {
 
 /// Clones share the existing QUIC provider's key; raw exporter bytes are cleared.
 #[derive(Clone)]
-pub(crate) struct PathKey(Arc<ring::hmac::Key>);
+pub(crate) struct PathKey(Arc<aws_lc_rs::hmac::Key>);
 impl PathKey {
     /// Derive a session-bound key without exporting it to files, logs or argv.
     /// # Errors
@@ -80,8 +80,8 @@ impl PathKey {
         connection
             .export_keying_material(&mut bytes[..], b"EXPORTER-infraternal-path-v1", b"")
             .map_err(|_| io::ErrorKind::PermissionDenied)?;
-        Ok(Self(Arc::new(ring::hmac::Key::new(
-            ring::hmac::HMAC_SHA256,
+        Ok(Self(Arc::new(aws_lc_rs::hmac::Key::new(
+            aws_lc_rs::hmac::HMAC_SHA256,
             &bytes[..],
         ))))
     }
@@ -91,7 +91,7 @@ impl PathKey {
         packet[..4].copy_from_slice(PREFIX);
         packet[4] = direction;
         packet[5..HEADER].copy_from_slice(&sequence.to_be_bytes());
-        let tag = ring::hmac::sign(&self.0, &packet[..HEADER]);
+        let tag = aws_lc_rs::hmac::sign(&self.0, &packet[..HEADER]);
         packet[HEADER..].copy_from_slice(tag.as_ref());
         packet
     }
@@ -102,7 +102,7 @@ impl PathKey {
         if response != (direction == RESPONSE) {
             return None;
         }
-        ring::hmac::verify(&self.0, &bytes[..HEADER], &bytes[HEADER..])
+        aws_lc_rs::hmac::verify(&self.0, &bytes[..HEADER], &bytes[HEADER..])
             .ok()
             .map(|()| sequence)
     }
@@ -229,9 +229,11 @@ impl Probe {
 mod tests {
     //! Cryptographic controls use two distinct keys, stale sequences and both direction tags.
     use super::*;
+
+    /// Make a deterministic key from a repeated byte for the proof tests.
     fn fixture_key(byte: u8) -> PathKey {
-        PathKey(Arc::new(ring::hmac::Key::new(
-            ring::hmac::HMAC_SHA256,
+        PathKey(Arc::new(aws_lc_rs::hmac::Key::new(
+            aws_lc_rs::hmac::HMAC_SHA256,
             &[byte; 32],
         )))
     }

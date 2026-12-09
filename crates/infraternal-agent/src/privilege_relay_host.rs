@@ -188,7 +188,7 @@ struct RemoveOnDrop(PathBuf);
 impl Drop for RemoveOnDrop {
     /// Removes the directory, but only one the snippet could have made.
     fn drop(&mut self) {
-        // Only the directory the snippet made: a fresh root-owned one under /run.
+        // Only the directory the snippet made: a fresh root-owned one under /run (or /var/lib).
         if is_relay_scratch_directory(&self.0) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
@@ -817,9 +817,11 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Accept only the direct-child `/run` layout used for relay scratch directories.
+/// Accept only the layout the elevation snippet uses for relay scratch directories: a direct child of `/run`, or of
+/// `/var/lib` when `/run` is mounted `noexec` (#795).
 fn is_relay_scratch_directory(path: &Path) -> bool {
-    path.parent() == Some(Path::new("/run"))
+    path.parent()
+        .is_some_and(|parent| parent == Path::new("/run") || parent == Path::new("/var/lib"))
         && path
             .file_name()
             .and_then(|name| name.to_str())
@@ -1928,6 +1930,19 @@ mod tests {
         )));
         assert!(!is_relay_scratch_directory(Path::new(
             "/run/infraternal-privilege.test/../../etc"
+        )));
+        // #795: the `/var/lib` place, used when `/run` is mounted noexec, and nothing else.
+        assert!(is_relay_scratch_directory(Path::new(
+            "/var/lib/infraternal-privilege.test"
+        )));
+        assert!(!is_relay_scratch_directory(Path::new(
+            "/var/lib/infraternal/infraternal-privilege.test"
+        )));
+        assert!(!is_relay_scratch_directory(Path::new(
+            "/var/infraternal-privilege.test"
+        )));
+        assert!(!is_relay_scratch_directory(Path::new(
+            "/tmp/infraternal-privilege.test"
         )));
     }
 

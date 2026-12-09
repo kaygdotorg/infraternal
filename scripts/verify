@@ -291,6 +291,8 @@ if [[ "${1:-}" == lane ]]; then
         exit 2
     fi
     cd -- "$repo_root"
+    # A lane fills tens of GiB of target: refuse to start on a nearly full disk (#798).
+    rust_require_free_space "lane $2" "$target_dir" || exit $?
     CARGO_TARGET_DIR="$target_dir" rust_verify_lane "$2"
     exit $?
 fi
@@ -311,6 +313,8 @@ case "$1" in
         # Run "fast" before reporting work done.
         mode=final
         [[ "$1" == iterate ]] && mode=iterate
+        # Every lane at once: the same disk check as one lane (#798).
+        rust_require_free_space "scripts/verify $1" "$target_dir" || exit $?
         # Every row (Rust, scripts, release, TypeScript and browser), in parallel lanes
         # (rust.sh, #789). The artifact size and release deployment checks that used to
         # run first are rows of the scripts lane now, so they show in the summary (#798).

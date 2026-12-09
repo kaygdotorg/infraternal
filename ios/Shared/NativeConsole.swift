@@ -31,8 +31,12 @@ private enum PersonKeychain {
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else { throw ConsoleFailure.keychain }
+        guard status == errSecSuccess else {
+            // A fresh install, or a build that can't use Keychain, has nothing saved (#804).
+            if SavedSignInRead(status: status) == .nothingSaved { return nil }
+            throw ConsoleFailure.keychain(status)
+        }
+        guard let data = result as? Data else { throw ConsoleFailure.keychain(status) }
         return data
     }
 
@@ -44,22 +48,25 @@ private enum PersonKeychain {
         ]
         let updated = SecItemUpdate(query as CFDictionary, value as CFDictionary)
         if updated == errSecSuccess { return }
-        guard updated == errSecItemNotFound else { throw ConsoleFailure.keychain }
+        guard updated == errSecItemNotFound else { throw ConsoleFailure.keychain(updated) }
         let item = query.merging(value) { _, new in new }
-        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw ConsoleFailure.keychain }
+        let added = SecItemAdd(item as CFDictionary, nil)
+        guard added == errSecSuccess else { throw ConsoleFailure.keychain(added) }
     }
 
     /// Remove the credential after the server confirms revocation.
     static func remove() throws {
         let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw ConsoleFailure.keychain }
+        guard status == errSecSuccess || SavedSignInRead(status: status) == .nothingSaved else {
+            throw ConsoleFailure.keychain(status)
+        }
     }
 }
 
 /// Local failure reasons suitable for the Console's status line.
 private enum ConsoleFailure: Error {
-    /// Keychain could not read, save, or remove the credential.
-    case keychain
+    /// Keychain could not read, save, or remove the credential; carries the system status.
+    case keychain(OSStatus)
     /// The system could not open the browser sheet.
     case systemSheet
     /// The HTTPS or WebSocket response could not be used.
@@ -388,8 +395,8 @@ final class NativeConsoleModel: NSObject, ObservableObject {
             status = ""
         } catch ClientError.InvalidInput {
             status = "Check the HTTPS server address and try again."
-        } catch ConsoleFailure.keychain {
-            status = "Couldn’t save your sign-in in Keychain."
+        } catch let ConsoleFailure.keychain(code) {
+            status = SavedSignInRead.saveFailure(status: code)
         } catch {
             status = "Couldn’t sign in. Check the server and try again."
         }

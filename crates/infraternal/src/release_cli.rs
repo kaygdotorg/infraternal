@@ -28,7 +28,16 @@ fn confirmed(channel: Option<&str>, yes: bool) -> bool {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return false;
     }
-    eprint!("Follow edge releases? Type yes to confirm: ");
+    let style = infraternal_plugin_api::present::OutputStyle::detect(true);
+    eprint!(
+        "{}",
+        infraternal_plugin_api::present::typed_word_question(
+            "Follow edge releases? Type yes to confirm:",
+            "yes",
+            style.unicode,
+            style.color,
+        )
+    );
     if std::io::stderr().flush().is_err() {
         return false;
     }
@@ -165,8 +174,8 @@ fn classify(error: &'static str) -> (&'static str, &'static str, Exit) {
         )
     } else {
         (
-            "No server was found in that data directory.",
-            "Pass --data with the data directory of the running server.",
+            "No infraternal server was found here: this machine runs none, or its data is in another folder.",
+            "Run this on the server machine, or pass --data with the server's data folder.",
             Exit::NotFound,
         )
     }

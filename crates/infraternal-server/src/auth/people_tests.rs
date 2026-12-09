@@ -3,12 +3,12 @@ use super::*;
 use crate::auth::{device_approval::can_approve_devices, people::Role};
 
 /// Read the public token as an invitee would, from the fragment rather than the URL path.
-fn invite_secret(link: &Value) -> &str {
+pub(super) fn invite_secret(link: &Value) -> &str {
     str_field(link, "link").split_once("#invite=").unwrap().1
 }
 
 /// Use a new authenticator and browser-made key envelopes to finish one enrollment.
-async fn enroll_member(auth: &Auth, start: &Value) -> Result<String> {
+pub(super) async fn enroll_member(auth: &Auth, start: &Value) -> Result<String> {
     let device = Software::new();
     let user = str_field(start, "user_id");
     let dek = rand::random::<[u8; 32]>();
@@ -524,6 +524,8 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
             &f.auth,
             &service,
             None,
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            None,
             &f.session,
             request,
             str_field(&ceremony, "ceremony"),
@@ -601,6 +603,8 @@ async fn every_people_action_requires_one_bound_browser_tap_on_the_bearer_route(
             crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
             EmbeddedAgent::from_test_socket(agent),
             crate::remote_runtime::RemoteHosts::from_source(None),
+            None,
+            #[cfg(all(feature = "ssh", feature = "remote"))]
             None,
         );
         let cases = [
@@ -1588,6 +1592,8 @@ async fn people_cli_browser_approval_reports_taken_name() {
         crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
         EmbeddedAgent::from_test_socket(socket),
         crate::remote_runtime::RemoteHosts::from_source(None),
+        None,
+        #[cfg(all(feature = "ssh", feature = "remote"))]
         None,
     );
     let key = random();

@@ -15,7 +15,7 @@
 //!   no fallback: an explicit choice is never silently replaced.
 //! - **The first passkey pins** the RP ID it was made for ([`pin_first`], in the same
 //!   transaction that stores it). From then on that is the only RP ID, and the fallback is
-//!   dropped (`Verifiers::settle`).
+//!   dropped (`Addresses::settled`).
 //! - **Existing deployments** keep their host: a deployment that already has passkeys and no
 //!   pin gets its host pinned at startup.
 //!
@@ -31,8 +31,6 @@
 //! `url` gives for an `https` origin.
 use super::{Error, Result};
 use sqlx::SqlitePool;
-use std::sync::Arc;
-use webauthn_rs::prelude::Webauthn;
 
 /// What a deployment offers for its next passkey: `rp_id` first and, until the first passkey
 /// exists, the host as `fallback` for a browser that refuses `rp_id`.
@@ -42,43 +40,6 @@ pub(crate) struct Choice {
     pub(crate) rp_id: String,
     /// The host, offered beside a parent `rp_id` until the first passkey pins one of them.
     pub(crate) fallback: Option<String>,
-}
-
-/// The passkey verifiers in use, swapped as one snapshot (see [`Verifiers::settle`]).
-///
-/// Invariant: `fallback` is `Some` only while no passkey exists, so no sign-in can be in
-/// flight when the swap drops it.
-pub(crate) struct Verifiers {
-    /// The RP ID of `current`.
-    pub(crate) rp_id: Arc<str>,
-    /// Registers and verifies passkeys for `rp_id`.
-    pub(crate) current: Arc<Webauthn>,
-    /// The host and its verifier, offered as a second ceremony before the first passkey.
-    pub(crate) fallback: Option<(Arc<str>, Arc<Webauthn>)>,
-    /// Whether a registration pins its RP ID (the server). Fixed-RP-ID test and tool
-    /// constructors store nothing.
-    pub(crate) pins: bool,
-}
-
-impl Verifiers {
-    /// The verifiers after a registration for `rp_id` committed: keep only that RP ID. `None`
-    /// when nothing changes (already settled, or `rp_id` is neither offered domain).
-    pub(crate) fn settle(&self, rp_id: &str) -> Option<Self> {
-        let (fallback_id, fallback) = self.fallback.as_ref()?;
-        let (rp_id, current) = if **fallback_id == *rp_id {
-            (fallback_id.clone(), fallback.clone())
-        } else if *self.rp_id == *rp_id {
-            (self.rp_id.clone(), self.current.clone())
-        } else {
-            return None;
-        };
-        Some(Self {
-            rp_id,
-            current,
-            fallback: None,
-            pins: self.pins,
-        })
-    }
 }
 
 /// Why the passkey domain cannot be used. Each message tells the owner what to change.

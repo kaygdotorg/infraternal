@@ -148,8 +148,24 @@ pub fn client_config_with_hosts(
     writeln!(file, "    IdentityAgent {socket}").ok()?;
     writeln!(file, "    UserKnownHostsFile {known_hosts}").ok()?;
     writeln!(file, "    StrictHostKeyChecking yes").ok()?;
+    // An exclusion pattern is valid even on clients that do not know the
+    // hybrid name. A mesh match then has no usable exchange on those clients.
+    writeln!(
+        file,
+        "    KexAlgorithms -*,!{}",
+        russh::kex::MLKEM768X25519_SHA256.as_ref()
+    )
+    .ok()?;
     writeln!(file, "    PasswordAuthentication no").ok()?;
     writeln!(file, "    KbdInteractiveAuthentication no").ok()?;
+    // Keep this probe separate from the policy block so a failed command
+    // cannot change the mesh key exchange or host trust settings.
+    writeln!(
+        file,
+        "Match originalhost \"{patterns}\" exec \"ssh -Q kex | grep -Fxq {} || echo 'Mesh SSH requires a hybrid key exchange. Please update OpenSSH to 9.9 or later, or use the built-in client.' >&2\"",
+        russh::kex::MLKEM768X25519_SHA256.as_ref()
+    )
+    .ok()?;
     Some(file)
 }
 

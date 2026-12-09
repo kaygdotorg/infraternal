@@ -1162,12 +1162,142 @@ fn client_certificate_not_yet_valid_names_clock_skew() {
     );
 }
 
+/// Build the named HTTPS leaf for a disposable loopback server.
+fn localhost_certificate(key: &PKey<openssl::pkey::Private>) -> X509 {
+    localhost_leaf(key, None)
+}
+
+/// Name localhost in a self-signed fixture or a leaf signed by a separate issuer.
+fn localhost_leaf(
+    key: &PKey<openssl::pkey::Private>,
+    issuer: Option<(&X509, &PKey<openssl::pkey::Private>)>,
+) -> X509 {
+    let mut certificate = X509::builder().unwrap();
+    certificate.set_version(2).unwrap();
+    let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", "localhost").unwrap();
+    let name = name.build();
+    certificate.set_subject_name(&name).unwrap();
+    certificate
+        .set_issuer_name(issuer.map_or(name.as_ref(), |(ca, _)| ca.subject_name()))
+        .unwrap();
+    certificate.set_pubkey(key).unwrap();
+    certificate
+        .set_not_before(&openssl::asn1::Asn1Time::from_unix(1_700_000_000).unwrap())
+        .unwrap();
+    certificate
+        .set_not_after(&openssl::asn1::Asn1Time::from_unix(2_000_000_000).unwrap())
+        .unwrap();
+    let serial = openssl::bn::BigNum::from_u32(1)
+        .unwrap()
+        .to_asn1_integer()
+        .unwrap();
+    certificate.set_serial_number(&serial).unwrap();
+    let alternative = openssl::x509::extension::SubjectAlternativeName::new()
+        .dns("localhost")
+        .build(&certificate.x509v3_context(None, None))
+        .unwrap();
+    certificate.append_extension(alternative).unwrap();
+    certificate
+        .sign(
+            issuer.map_or(key, |(_, ca_key)| ca_key),
+            MessageDigest::null(),
+        )
+        .unwrap();
+    certificate.build()
+}
+
+/// Complete a real TLS handshake with a fixture so tests observe the negotiated group.
+async fn public_https_probe(
+    connector: &public_https::Connector,
+    key: &PKey<openssl::pkey::Private>,
+    leaf: &X509,
+    groups: &str,
+) -> io::Result<public_https::Stream> {
+    let mut peer =
+        openssl::ssl::SslAcceptor::mozilla_modern_v5(openssl::ssl::SslMethod::tls_server())
+            .unwrap();
+    peer.set_groups_list(groups).unwrap();
+    peer.set_certificate(leaf).unwrap();
+    peer.set_private_key(key).unwrap();
+    let peer = peer.build();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (client, server) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            async {
+                let socket = tokio::net::TcpStream::connect(address).await?;
+                connect_public_https(connector, "localhost", socket).await
+            },
+            async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let ssl = openssl::ssl::Ssl::new(peer.context()).unwrap();
+                let mut stream = tokio_openssl::SslStream::new(ssl, socket).unwrap();
+                std::pin::Pin::new(&mut stream).accept().await
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.is_ok(), server.is_ok());
+    client
+}
+
+/// Verify fallback on stderr and keep a hybrid-capable command quiet.
+#[test]
+fn only_classical_public_https_prints_the_note() {
+    for (groups, expected) in [("X25519", true), ("X25519:X25519MLKEM768", false)] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "remote::tests::public_https_note_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("INFRATERNAL_TEST_HTTPS_GROUPS", groups)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let note = infraternal_plugin_api::server_path::NOT_POST_QUANTUM;
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .filter(|line| *line == note)
+                .count(),
+            usize::from(expected)
+        );
+    }
+}
+
+/// The child negotiates twice so polling on a classical origin produces just one line.
+#[tokio::test]
+#[ignore = "child of only_classical_public_https_prints_the_note"]
+async fn public_https_note_probe() {
+    let groups = std::env::var("INFRATERNAL_TEST_HTTPS_GROUPS").unwrap();
+    let key = PKey::generate_ed25519().unwrap();
+    let issuer_key = PKey::generate_ed25519().unwrap();
+    let issuer = environment_ca(&issuer_key);
+    let leaf = localhost_leaf(&key, Some((&issuer, &issuer_key)));
+    let connector = outbound_tls_connector(Some(&leaf)).unwrap();
+    for _ in 0..2 {
+        public_https_probe(&connector, &key, &leaf, &groups)
+            .await
+            .unwrap();
+    }
+}
+
 /// Prove environment-selected roots cannot widen the system-root TLS connector's trust store.
 #[test]
 fn system_https_connector_rejects_environment_selected_roots() {
     let directory = Directory::new();
     let key = PKey::generate_ed25519().unwrap();
-    let certificate = environment_ca(&key);
+    let certificate = localhost_certificate(&key);
+    let key_path = directory.0.join("public-fixture-key.pem");
+    std::fs::write(&key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
     let certificate_path = directory.0.join("environment-ca.pem");
     std::fs::write(&certificate_path, certificate.to_pem().unwrap()).unwrap();
     let hash_dir = directory.0.join("hash-dir");
@@ -1193,7 +1323,8 @@ fn system_https_connector_rejects_environment_selected_roots() {
             ])
             .env_remove("SSL_CERT_FILE")
             .env_remove("SSL_CERT_DIR")
-            .env(variable, path);
+            .env(variable, path)
+            .env("INFRATERNAL_TEST_HTTPS_KEY", &key_path);
         let output = child.output().unwrap();
         results.push((
             variable,
@@ -1212,41 +1343,17 @@ fn system_https_connector_rejects_environment_selected_roots() {
     );
 }
 
-/// Verify the connector's final store in a child with one attacker-controlled OpenSSL path.
-#[test]
+/// The environment CA is never used in a public TLS handshake.
+#[tokio::test]
 #[ignore = "child of system_https_connector_rejects_environment_selected_roots"]
-fn environment_root_probe() {
-    let certificate_path = std::env::var_os("SSL_CERT_FILE")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::fs::read_dir(std::env::var_os("SSL_CERT_DIR")?)
-                .ok()?
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .find(|path| path.extension().is_some_and(|extension| extension == "0"))
-        })
-        .expect("the child has one explicit test CA path");
-    let certificate = X509::from_pem(&std::fs::read(certificate_path).unwrap()).unwrap();
+async fn environment_root_probe() {
+    let key = std::env::var_os("INFRATERNAL_TEST_HTTPS_KEY").unwrap();
+    let key = PKey::private_key_from_pem(&std::fs::read(key).unwrap()).unwrap();
     let connector = outbound_tls_connector(None).unwrap();
-    let ssl = connector
-        .configure()
-        .unwrap()
-        .into_ssl("environment-root.invalid")
-        .unwrap();
-    let store = ssl.ssl_context().cert_store();
-    let mut context = openssl::x509::X509StoreContext::new().unwrap();
-    let chain = openssl::stack::Stack::new().unwrap();
-    let accepted = context
-        .init(
-            store,
-            &certificate,
-            &chain,
-            openssl::x509::X509StoreContextRef::verify_cert,
-        )
-        .unwrap_or(false);
     assert!(
-        !accepted,
-        "the OpenSSL environment path widened public HTTPS trust"
+        public_https_probe(&connector, &key, &localhost_certificate(&key), "X25519")
+            .await
+            .is_err()
     );
 }
 
@@ -1333,12 +1440,26 @@ fn headerless_join_400_and_503_fall_back_to_generic_refusal() {
 #[test]
 fn test_trust_anchor_adds_only_the_named_ca() {
     let directory = Directory::new();
-    let anchor = environment_ca(&PKey::generate_ed25519().unwrap());
-    let other = environment_ca(&PKey::generate_ed25519().unwrap());
+    let anchor_key = PKey::generate_ed25519().unwrap();
+    let other_key = PKey::generate_ed25519().unwrap();
     let anchor_path = directory.0.join("anchor.pem");
-    let other_path = directory.0.join("other.pem");
-    std::fs::write(&anchor_path, anchor.to_pem().unwrap()).unwrap();
-    std::fs::write(&other_path, other.to_pem().unwrap()).unwrap();
+    let anchor_key_path = directory.0.join("anchor-key.pem");
+    let other_key_path = directory.0.join("other-key.pem");
+    std::fs::write(
+        &anchor_path,
+        localhost_certificate(&anchor_key).to_pem().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &anchor_key_path,
+        anchor_key.private_key_to_pem_pkcs8().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &other_key_path,
+        other_key.private_key_to_pem_pkcs8().unwrap(),
+    )
+    .unwrap();
     let probe = |anchor: &Path, subject: &Path| {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -1348,50 +1469,37 @@ fn test_trust_anchor_adds_only_the_named_ca() {
                 "--test-threads=1",
             ])
             .env("INFRATERNAL_TEST_TRUST_ANCHOR", anchor)
-            .env("INFRATERNAL_TEST_SUBJECT", subject)
+            .env("INFRATERNAL_TEST_HTTPS_KEY", subject)
             .output()
             .unwrap()
             .status
             .success()
     };
-    assert!(probe(&anchor_path, &anchor_path), "the named CA is trusted");
     assert!(
-        !probe(&anchor_path, &other_path),
+        probe(&anchor_path, &anchor_key_path),
+        "the named CA is trusted"
+    );
+    assert!(
+        !probe(&anchor_path, &other_key_path),
         "an unnamed CA stays untrusted"
     );
     assert!(
-        !probe(&directory.0.join("missing.pem"), &anchor_path),
+        !probe(&directory.0.join("missing.pem"), &anchor_key_path),
         "a missing anchor file fails closed"
     );
 }
 
-/// Child of `test_trust_anchor_adds_only_the_named_ca`: exit success only when the connector
-/// built with the environment's anchor accepts `INFRATERNAL_TEST_SUBJECT` as a root.
+/// The extra test anchor is accepted only for the server that presents it.
 #[cfg(feature = "test-trust-anchor")]
-#[test]
+#[tokio::test]
 #[ignore = "child of test_trust_anchor_adds_only_the_named_ca"]
-fn test_trust_anchor_probe() {
-    let subject = X509::from_pem(
-        &std::fs::read(std::env::var_os("INFRATERNAL_TEST_SUBJECT").unwrap()).unwrap(),
-    )
-    .unwrap();
-    let ssl = outbound_tls_connector(None)
-        .unwrap()
-        .configure()
-        .unwrap()
-        .into_ssl("anchor.invalid")
+async fn test_trust_anchor_probe() {
+    let key = std::env::var_os("INFRATERNAL_TEST_HTTPS_KEY").unwrap();
+    let key = PKey::private_key_from_pem(&std::fs::read(key).unwrap()).unwrap();
+    let connector = outbound_tls_connector(None).unwrap();
+    public_https_probe(&connector, &key, &localhost_certificate(&key), "X25519")
+        .await
         .unwrap();
-    let mut context = openssl::x509::X509StoreContext::new().unwrap();
-    let chain = openssl::stack::Stack::new().unwrap();
-    let accepted = context
-        .init(
-            ssl.ssl_context().cert_store(),
-            &subject,
-            &chain,
-            openssl::x509::X509StoreContextRef::verify_cert,
-        )
-        .unwrap_or(false);
-    assert!(accepted);
 }
 
 /// SSH setup copies the host's enrolled identity into its transaction before
@@ -1797,28 +1905,7 @@ fn one_request_server(
     use openssl::ssl::{SslAcceptor, SslMethod};
     use std::io::{Read, Write};
 
-    let mut certificate = X509::builder().unwrap();
-    certificate.set_version(2).unwrap();
-    let mut name = openssl::x509::X509NameBuilder::new().unwrap();
-    name.append_entry_by_text("CN", "localhost").unwrap();
-    let name = name.build();
-    certificate.set_subject_name(&name).unwrap();
-    certificate.set_issuer_name(&name).unwrap();
-    certificate.set_pubkey(key).unwrap();
-    certificate
-        .set_not_before(&openssl::asn1::Asn1Time::from_unix(1_700_000_000).unwrap())
-        .unwrap();
-    certificate
-        .set_not_after(&openssl::asn1::Asn1Time::from_unix(2_000_000_000).unwrap())
-        .unwrap();
-    let alternative = openssl::x509::extension::SubjectAlternativeName::new()
-        .dns("localhost")
-        .build(&certificate.x509v3_context(None, None))
-        .unwrap();
-    certificate.append_extension(alternative).unwrap();
-    certificate.sign(key, MessageDigest::null()).unwrap();
-    let certificate = certificate.build();
-
+    let certificate = localhost_certificate(key);
     let mut acceptor = SslAcceptor::mozilla_modern_v5(SslMethod::tls_server()).unwrap();
     acceptor.set_private_key(key).unwrap();
     acceptor.set_certificate(&certificate).unwrap();
@@ -1898,4 +1985,35 @@ async fn a_failed_join_asks_the_server_to_drop_its_record() {
         assert!(request.contains("prefer: respond-async\r\n"), "{request}");
         assert!(request.contains("\"unfinished\":true"), "{request}");
     }
+}
+
+/// Without `--data`, `agent run` and `agent join` use the folder `infraternal up` installs into on
+/// a Mac, so a joined Mac's plain `infraternal agent run` finds its identity (#802).
+#[cfg(all(target_os = "macos", feature = "plugin-mesh"))]
+#[test]
+fn macos_default_agent_data_is_the_up_install_folder() {
+    let expected = if nix::unistd::Uid::effective().is_root() {
+        PathBuf::from("/var/lib/infraternal/agent")
+    } else {
+        let home = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+            .unwrap()
+            .expect("registered account")
+            .dir;
+        infraternal_plugin_mesh::macos_user_mode::user_install_base(&home).join("agent")
+    };
+    assert_eq!(default_data().unwrap(), expected);
+    assert!(!expected.to_string_lossy().contains(".local/share"));
+}
+
+/// Linux keeps the XDG data folder for a manual `agent join` / `agent run`.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn linux_default_agent_data_is_the_xdg_folder() {
+    let data = default_data().unwrap();
+    assert!(data.ends_with("infraternal/agent"), "{}", data.display());
+    assert!(
+        !data
+            .to_string_lossy()
+            .contains("Library/Application Support")
+    );
 }

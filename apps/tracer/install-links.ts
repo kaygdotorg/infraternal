@@ -2,7 +2,7 @@
 /**
  * Browser entrypoint for `/install/` (`/docs/install-links.js`, lazy-imported by `doc.js` only on the install page).
  *
- * Mounts the web install wizard (Mode, Platform, Channel, Server, Host name, Root) using shared `packages/ui`
+ * Mounts the web install wizard (Mode, Platform, Channel, Server, and Root for Linux only) using shared `packages/ui`
  * components (`createCapsuleTabs`, `createSettingRow`, `.ui-row-card`), keeps the zsh-safe `curl | sh` command
  * updated live, and resolves the signed channel pointer against the embedded `release/allowed_signers` trust
  * anchors before populating any download link. Refuses unverified releases and never falls back from stable to edge.
@@ -34,9 +34,7 @@ function renderVerifiedLinks(container: HTMLElement, binaryUrl: string, sumsUrl:
   };
   container.replaceChildren(
     link(binaryUrl, "Download"),
-    document.createTextNode(" · "),
     link(sumsUrl, "Checksums"),
-    document.createTextNode(" · "),
     link(signatureUrl, "Signature"),
   );
 }
@@ -119,13 +117,13 @@ export async function enhanceInstallPage(
     if (token !== checkSerial) return;
 
     if (result.state === "verified") {
-      if (versionEl) versionEl.textContent = `${SERVER_IMAGE_NAME} · ${result.version}`;
+      if (versionEl) versionEl.textContent = `${SERVER_IMAGE_NAME} ${result.version}`;
       if (linksEl) renderVerifiedLinks(linksEl, result.binaryUrl, result.sumsUrl, result.signatureUrl);
       if (statusEl) {
         delete statusEl.dataset.state;
         const prefix = channel === "edge"
-          ? `Signed edge release ${result.version} verified · sha256 `
-          : `Signed release ${result.version} verified · sha256 `;
+          ? `Signed edge release ${result.version} verified. SHA-256: `
+          : `Signed release ${result.version} verified. SHA-256: `;
         const code = document.createElement("code");
         code.textContent = result.binarySha256;
         statusEl.replaceChildren(document.createTextNode(prefix), code);
@@ -156,7 +154,7 @@ export async function enhanceInstallPage(
       if (state.mode === "join") {
         hintEl.hidden = false;
         hintEl.textContent = state.platform === "macos"
-          ? "Run in Terminal on the Mac, allow Local Network if asked, and open the link it prints to approve the Mac with your passkey."
+          ? "Run in Terminal on the Mac and open the link it prints to approve the Mac with your passkey. When macOS then asks, allow infraternal on the Local Network."
           : "Run on the Linux host, then open the link it prints to approve the host with your passkey.";
       } else {
         hintEl.hidden = true;
@@ -174,10 +172,20 @@ export async function enhanceInstallPage(
     joinCard.dataset.installJoinFields = "";
 
     const platformWrap = document.createElement("div");
+    // Filled in below. A Mac joined as root opens no shells (D354), so a Mac has no "Install as root" row (#799).
+    let rootRowEl: HTMLElement | undefined;
     const syncVisibility = (): void => {
       const joining = state.mode === "join";
       platformWrap.hidden = !joining;
-      joinCard.hidden = !joining;
+      // `.ui-row-card` sets its own display, so the `hidden` attribute alone left the join fields showing in
+      // Install server mode.
+      joinCard.style.display = joining ? "" : "none";
+      // Detach the row rather than hide it: a hidden last child would still be the card's `:last-child`, so the
+      // visible Server row would keep its divider and lose its rounded hover corners.
+      if (rootRowEl) {
+        if (state.platform === "macos") rootRowEl.remove();
+        else if (!rootRowEl.isConnected) joinCard.append(rootRowEl);
+      }
     };
 
     const modeTabs = createCapsuleTabs(
@@ -201,6 +209,7 @@ export async function enhanceInstallPage(
       state.platform,
       (id) => {
         state.platform = id as InstallPlatform;
+        syncVisibility();
         updateCommand();
       },
       "Target platform",
@@ -232,16 +241,6 @@ export async function enhanceInstallPage(
         updateCommand();
       },
     );
-    const nameRow = wizardInputRow(
-      "install-host-name",
-      "Host name",
-      state.hostName,
-      "Use host hostname",
-      (next) => {
-        state.hostName = next;
-        updateCommand();
-      },
-    );
     const rootRow = createSettingRow({
       id: "install-root",
       title: "Install as root",
@@ -255,7 +254,9 @@ export async function enhanceInstallPage(
     });
     rootRow.root.classList.add("ui-list-tint");
 
-    joinCard.append(serverRow, nameRow, rootRow.root);
+    // No Host name row: every host joins under the hostname it reports (D339, #799).
+    rootRowEl = rootRow.root;
+    joinCard.append(serverRow);
     wizardEl.replaceChildren(tabRow, joinCard);
     syncVisibility();
   }

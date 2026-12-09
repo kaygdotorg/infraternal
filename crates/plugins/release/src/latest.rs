@@ -174,7 +174,7 @@ impl VerifiedLookup {
 /// and authenticate the announced version.
 ///
 /// `directory` must be a private folder the caller owns; this writes `pointer.json`,
-/// `SHA256SUMS`, `SHA256SUMS.sig` and `VERSION` into it and leaves them there, so the
+/// `SHA256SUMS`, `SHA256SUMS.csig` and `VERSION` into it and leaves them there, so the
 /// updater can keep the same verified files beside the image it stages. Returns
 /// `Ok(None)` when the channel has published nothing yet, otherwise the version whose
 /// signed `VERSION` matches the pointer.
@@ -273,7 +273,7 @@ fn mac_release_floors_match_the_public_installer() {
     assert!(installer.contains("length($0) <= 64"));
 }
 
-/// Download one release's signed metadata (`SHA256SUMS`, `SHA256SUMS.sig`, `VERSION`)
+/// Download one release's signed metadata (`SHA256SUMS`, `SHA256SUMS.csig`, `VERSION`)
 /// into the private folder `directory` and check that its signed `VERSION` is exactly
 /// `version`. The files stay in `directory` for the caller.
 /// # Errors
@@ -318,7 +318,7 @@ async fn fetch_signed_manifest(
     let base = format!("{origin}/releases/{version}");
     for (name, limit) in [
         ("SHA256SUMS", 65536),
-        ("SHA256SUMS.sig", 1024),
+        (crate::SIGNATURE_FILE, crate::SIGNATURE_BYTES),
         ("VERSION", 128),
     ] {
         engine
@@ -336,7 +336,7 @@ async fn fetch_signed_manifest(
         use std::{io::Read, os::unix::fs::OpenOptionsExt};
         let sums = std::fs::read(directory.join("SHA256SUMS"))
             .map_err(|_| Unavailable("release manifest could not be read"))?;
-        let signature = std::fs::read(directory.join("SHA256SUMS.sig"))
+        let signature = std::fs::read(directory.join(crate::SIGNATURE_FILE))
             .map_err(|_| Unavailable("release signature could not be read"))?;
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -456,7 +456,14 @@ fn cleanup_abandoned_staging(state: &Path) -> std::io::Result<()> {
         if !files.iter().all(|file| {
             matches!(
                 file.file_name().to_str(),
-                Some("pointer.json" | "SHA256SUMS" | "SHA256SUMS.sig" | "VERSION")
+                // `SHA256SUMS.sig` is the pre-#823 OpenSSH signature an older build left here.
+                Some(
+                    "pointer.json"
+                        | "SHA256SUMS"
+                        | crate::SIGNATURE_FILE
+                        | "SHA256SUMS.sig"
+                        | "VERSION"
+                )
             ) && owned_private_metadata(&file.path())
         }) {
             continue;

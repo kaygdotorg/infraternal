@@ -226,6 +226,7 @@ fn three_pages_preserve_order_and_only_the_final_cursor() {
 // ---- Ctrl-C (D303/D305: 130 through the shell) -----------------------------------------
 
 /// Interrupt the CLI while its JSON result is blocked, and require at most one valid line.
+#[cfg(target_os = "linux")]
 #[test]
 fn ctrl_c_while_the_result_is_being_written_never_leaves_a_broken_line() {
     // The interrupt handler writes its envelope with no regard to what the main thread is in the

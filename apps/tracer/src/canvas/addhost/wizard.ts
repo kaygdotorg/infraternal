@@ -27,6 +27,7 @@
 import { createSpinner, hostIconMarkup, hostSourceIconMarkup, installFocusRing, mountChipInput, mountStepStatus, PaneStepper, Spring, springCheckbox, createKeyValueList } from "../../../../../packages/ui/src/index";
 import { triggeredByKeyboard } from "../../../../../packages/ui/src/input-source";
 import type { Chip, ChipInputController, HostPlatform, HostSource, StepStatusController, Tick, ToastController } from "../../../../../packages/ui/src/index";
+import { releaseChannel } from "../../build-version";
 import { awaitingFresh, awaitingKey, foldEvent, pendingTarget, ProvisioningRun, targetIdFor } from "../../provisioning-client";
 import type { BootstrapEvent, FailureDetail, StartTarget, TargetView } from "../../provisioning-client";
 import type { FlowHost, FlowSurface } from "./flow-host";
@@ -36,6 +37,7 @@ import { failureDiagnostics, failureLine, guideFor, looksLikeSshConfig, parseSsh
 import type { Guide, ParsedTarget } from "./model";
 import { matchListed } from "./model";
 import { ServiceError } from "./service";
+import { ONE_OFF_SECRET_ATTRS } from "../../secret-input-attrs";
 import { CA_GRANT_WAIT, runUnlock } from "./authority-run.on-demand";
 import type { AddHostSink, DiscoveredHost, EnrolledHost, ProvisioningService, SavedKey, ServerKey } from "./service";
 import { EASE_OUT } from "../../../../../packages/ui/src/motion";
@@ -128,17 +130,6 @@ export interface WizardDeps {
   onClosed(): void;
 }
 
-/**
- * Attributes for a secret that belongs to someone else's machine and is used once: an SSH password or a key passphrase.
- *
- * It stays `type="password"`: iOS then treats it as a secure field, so VoiceOver and the accessibility tree see dots, copy
- * and cut are blocked, and the keyboard learns nothing from it. (A text field drawn as dots with `-webkit-text-security` was
- * tried and rejected: on the iPhone Simulator its accessibility value was the plain secret, and its menu offered Select.)
- * `autocomplete="current-password"` says this is an existing password being entered, not a new one, which is the signal
- * Safari's generator ("Use Strong Password?") keys off; `autocomplete="off"` is not honoured for password fields (MDN,
- * "Turning off form autocompletion"). The `data-*` flags ask third-party password managers to stay out as well.
- */
-const ONE_OFF_SECRET_ATTRS = `type="password" autocomplete="current-password" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" data-1p-ignore data-lpignore="true" data-bwignore="true" data-form-type="other"`;
 
 /** The add-host wizard: discovery, CA unlock when needed, then enrollment. */
 export class Wizard {
@@ -339,7 +330,7 @@ export class Wizard {
     const status = statusOf(host);
     const sources = host.sources.map((source) => `<span class="ah-src" role="img" title="${SOURCE_LABELS[source]}" aria-label="${SOURCE_LABELS[source]}">${hostSourceIconMarkup(source)}</span>`).join("");
     const checked = this.selected.some((item) => item.id === entry.id);
-    const facts = [host.operatingSystem, host.architecture].filter(Boolean).map((item, index) => `<span>${index ? "· " : ""}${escapeHtml(item!)}</span>`).join("") || `<span>${escapeHtml(entry.address)}</span>`;
+    const facts = `<span>${escapeHtml([host.operatingSystem, host.architecture].filter(Boolean).join(", ") || entry.address)}</span>`;
     return `<label class="ah-row ui-list-tint${added ? " is-added" : ""}" data-host="${escapeHtml(entry.id)}" data-selected="${checked}">
       <span class="ah-check check"><input type="checkbox" value="${escapeHtml(entry.id)}" ${added ? "disabled" : ""} ${checked ? "checked" : ""}
         aria-label="${escapeHtml(entry.label)}${status.label ? `, ${escapeHtml(status.label)}` : ""}" /></span>
@@ -352,9 +343,13 @@ export class Wizard {
     </label>`;
   }
 
-  /** Quiet pointer to Way 2 (CLI or app on the machine) and Way 3 (web install wizard), with no copyable command. */
-  private otherWaysLine(): string {
-    const href = escapeHtml(webInstallWizardUrl(location.origin));
+  /**
+   * Quiet pointer to Way 2 (CLI or app on the host) and Way 3 (web install wizard), with no copyable command. The
+   * wizard link carries this server's release channel, and `platform` when the host the person tried is known to be a
+   * Mac, so the command it builds installs a release that exists (#799).
+   */
+  private otherWaysLine(platform?: "macos"): string {
+    const href = escapeHtml(webInstallWizardUrl(location.origin, { channel: releaseChannel(), platform }));
     return `<p class="ah-other-ways" data-ah-other-ways>Other ways: run the app or CLI on that host, or use the <a class="ah-link" href="${href}" target="_blank" rel="noopener noreferrer" data-ah-web-wizard>web install wizard</a>.</p>`;
   }
 
@@ -595,10 +590,15 @@ export class Wizard {
     } finally { this.setBusy(false); }
   }
 
+  /**
+   * The passkey step that sets up or unlocks host connections; the same words serve both states (owner, 2026-12-09, #827 C1).
+   * "Renews on its own" is true for a connected host: the server renews each seven-day leaf at half-life
+   * (`remote_guard.rs` `renewal_deadline`, `remote_renewal.rs` `run`). A host that stays away falls back to the renewal grace setting.
+   */
   private renderAuthority(page: HTMLElement): void {
     page.innerHTML = `${this.hero(ICON.shield)}<h1 class="ah-title">${this.authorityInitialized ? "Unlock" : "Set up"} host connections</h1>
-      <p class="ah-lede">${this.authorityInitialized ? "Confirm with your administrator passkey to let this server connect new hosts." : "Host connections have not been set up yet. Confirm with your administrator passkey to create the certificate authority for your hosts."}</p>
-      <p class="ah-text">${this.authorityInitialized ? "" : "The certificate authority signs the short-lived logins to your hosts. It is created once. "}Your account key stays in your browser. New hosts receive a certificate valid for seven days.</p>`;
+      <p class="ah-lede">Confirm with your administrator passkey to let this server connect to your hosts.</p>
+      <p class="ah-text">Your account key never leaves this browser. Each host's access lasts seven days and renews on its own.</p>`;
     this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back">Back</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="unlock-authority">${svg(ICON.shieldCheck)}<span>Confirm with passkey</span></button>`);
   }
 
@@ -948,7 +948,7 @@ export class Wizard {
     const retirement = guide.fix === "retire-install" ? job.view.failure?.retirement : undefined;
     page.innerHTML = `${this.hero(icon, guide.tone === "danger" ? "danger" : "")}<h1 class="ah-title">${escapeHtml(guide.title)}</h1>
       <p class="ah-lede">${escapeHtml(guide.happened)}</p>${guide.next ? `
-      <p class="ah-text">${escapeHtml(guide.next)}</p>` : ""}${showOtherWays ? this.otherWaysLine() : ""}${closing.length ? `
+      <p class="ah-text">${escapeHtml(guide.next)}</p>` : ""}${showOtherWays ? this.otherWaysLine(job.view.failure?.join_locally === "macos" ? "macos" : undefined) : ""}${closing.length ? `
       <p class="ah-text" data-terminal-summary>${closing.length === 1 ? "1 open terminal. Start fresh closes it." : `${closing.length} open terminals. Start fresh closes them.`}</p>
       <div class="ah-keyblock" data-kv></div>` : ""}${retirement?.install ? `<div class="ah-keyblock" data-retirement></div>` : ""}${this.detailsBlock(job)}`;
     if (closing.length) {
@@ -1025,7 +1025,8 @@ export class Wizard {
       <div class="ah-keyblock" data-kv></div>
       <p class="ah-text">${key.command ? `On the host, run <span class="ah-code">${escapeHtml(key.command)}</span> and compare.` : "Ask the host's owner to verify this fingerprint through a trusted connection."}</p>${this.detailsBlock(job)}`;
     const list = createKeyValueList("Host key fingerprint");
-    list.set(print ? [{ key: "Host key", value: `${key.label} · ${print}` }] : []);
+    // The fingerprint and the key's type are two rows; the type row shows only when the type is known (no middle dots: TASTE).
+    list.set(print ? [{ key: "Host key", value: print }, ...(key.command ? [{ key: "Key type", value: key.label }] : [])] : []);
     page.querySelector<HTMLElement>("[data-kv]")!.append(list.root);
     this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="${changed ? "back-progress" : "back"}">${changed ? "Back" : "Cancel"}</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="trust-key">${svg(ICON.shieldCheck)}<span>${changed ? "Replace trusted key" : "Trust and continue"}</span></button>`);
   }
@@ -1047,7 +1048,7 @@ export class Wizard {
       <form class="ah-method-form" data-ah-method-form novalidate><button type="submit" hidden tabindex="-1" aria-hidden="true"></button>
       <div class="ah-options" role="radiogroup" aria-label="How to sign in">
         ${this.serverKey ? option("server", "Use this server's key", "SSH public key in ~/.ssh/authorized_keys. Add it to the host, then try again.") + reveal("server", `<div class="ah-keyblock" data-kv="server"></div><p class="ah-text">Add this line to <span class="ah-code">~/.ssh/authorized_keys</span> on ${name}, then choose Try again.${this.serverKey.locked ? " The server's key is locked until an administrator unlocks it with a passkey." : ""}</p>`) : ""}
-        ${this.savedKey ? option("saved", `Use ${escapeHtml(this.savedKey.label)}`, "Unlocked with your passkey, used for this one connection.") : ""}
+        ${this.savedKey ? option("saved", `Use ${escapeHtml(this.savedKey.label)}`, "Your saved key, used for this connection only.") : ""}
         ${option("key", "Use a key from your computer", "SSH private key. Sent once for this connection, not stored.")}
         ${reveal("key", `<textarea class="ah-secret" data-secret="key" rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="Private key" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" tabindex="-1"></textarea>
           <input class="ah-input" data-secret="passphrase" ${ONE_OFF_SECRET_ATTRS} aria-label="Key passphrase, if it has one" placeholder="Passphrase, if the key has one" tabindex="-1" />`)}

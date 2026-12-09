@@ -400,9 +400,8 @@ rust_ios_client_crates() {
 
 # The "iOS compile" row (#580, T4). Type-checks the iOS client crates for the
 # device and the Simulator from Linux, with the same Zig C toolchain as the
-# macOS row (ring, the one C dependency of the proposed extension set, compiles
-# through it), so a break for iOS shows up without kayg@std. Nothing is linked
-# and no Apple SDK is needed. The shipped static libraries are still built on
+# macOS row, so a break in the Rust or C build shows up without kayg@std.
+# The check needs no Apple SDK or link step. We build the shipped static libraries on
 # std (scripts/ios, plan step F2). SKIP off Linux.
 rust_check_ios_compile() {
     local failed=0 target
@@ -445,7 +444,7 @@ rust_check_windows_compile() {
 # The "iOS dependency guard" row (#580, T3). `cargo tree` for aarch64-apple-ios
 # resolves the iOS dependency graph without building anything, so it needs no
 # SDK and no linker. scripts/verify.d/ios-dependency-guard.py fails the row when
-# openssl, sqlx, libsqlite3-sys, aws-lc or tokio's rt-multi-thread are in it.
+# openssl, sqlx, libsqlite3-sys, ring or tokio's rt-multi-thread are in it.
 # Its own tests run first, so a broken checker cannot pass the row.
 rust_check_ios_dependency_guard() {
     local failed=0 crate tree
@@ -460,6 +459,47 @@ rust_check_ios_dependency_guard() {
     tree="$(cargo tree --locked --target aarch64-apple-ios -e normal,features --prefix none --package infraternal-mesh-node --features "$IOS_MESH_NODE_FEATURES")" || return 1
     printf '%s\n' "$tree" | python3 scripts/verify.d/ios-dependency-guard.py || failed=1
     return "$failed"
+}
+
+# Require AWS-LC on native builds (D434) and keep ring out of the browser
+# builds too (#755): AWS-LC does not build for wasm32-unknown-unknown, so the
+# browser packages use pure-Rust crypto, and ring must not come back through a
+# dependency. Resolve the actual Cargo graph: Cargo.lock also lists optional
+# dependencies used only by other targets.
+rust_check_ring_dependency_guard() {
+    local target manifest package failed=0
+    for target in \
+        x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+        x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+        aarch64-apple-darwin x86_64-apple-darwin \
+        aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios \
+        aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android \
+        x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-pc-windows-gnu; do
+        rust_require_no_ring "$target" --target "$target" --workspace || failed=1
+    done
+    # Every package we ship as WebAssembly: the web app's Secrets core and mesh browser peer, and
+    # the browser extension's signer (scripts/build-extension-signature-wasm).
+    for package in infraternal-secrets-wasm infraternal-browser-peer infraternal-sig-wasm; do
+        rust_require_no_ring "$package (wasm32)" --target wasm32-unknown-unknown --package "$package" || failed=1
+    done
+    for manifest in fuzz/Cargo.toml crates/infraternal-mesh/fuzz/Cargo.toml crates/plugins/mesh/fuzz/Cargo.toml; do
+        rust_require_no_ring "$manifest" --manifest-path "$manifest" || failed=1
+    done
+    return "$failed"
+}
+
+# Check packages with build and dev edges too. Cargo tree must resolve
+# successfully even when its inverse lookup would have nothing to print.
+rust_require_no_ring() {
+    local graph="$1" tree
+    shift
+    tree="$(cargo tree --locked --all-features --prefix none --format '{p}' "$@")" || return 1
+    if grep -q '^ring v' <<<"$tree"; then
+        printf 'ring is forbidden in %s (D434)\n' "$graph" >&2
+        cargo tree --locked --all-features -i ring "$@" >&2
+        return 1
+    fi
+    printf 'ring absent: %s\n' "$graph"
 }
 
 # The "browser core" row (#609). Lints and builds the Secrets unlock core for
@@ -477,19 +517,22 @@ rust_check_browser_core() {
 # compiles them; running them waits for those fixes.
 #
 # staging-trust bakes a staging signer into the build and refuses to build without
-# INFRATERNAL_STAGING_PUBLIC_KEY. The row makes one Ed25519 key per target directory
-# and deletes its private half at once, so the key cannot sign anything and the
-# path and contents stay the same between runs (a new key per run would recompile
-# the server every time). Nothing built here ships.
+# INFRATERNAL_STAGING_PUBLIC_KEY, one composite release trust line (#823). The row
+# makes one composite key per target directory with the offline `release_key` tool
+# and deletes its secret half at once, so the key cannot sign anything and the path
+# and contents stay the same between runs (a new key per run would recompile the
+# server every time). Nothing built here ships.
 rust_check_server_features() {
-    local keys key
+    local keys key target
+    target="$(realpath -m -- "${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}")" || return
     # The build script wants an absolute path.
-    keys="$(realpath -m -- "${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}/staging-check")" || return
-    key="$keys/staging.pub"
+    keys="$target/staging-check"
+    key="$keys/staging.trust"
     if [[ ! -s "$key" ]]; then
         mkdir -p -m 0700 "$keys" || return
-        rm -f -- "$keys/staging" "$keys/staging.pub"
-        ssh-keygen -q -t ed25519 -N '' -C '' -f "$keys/staging" || return
+        rm -f -- "$keys/staging" "$key"
+        cargo build --quiet --locked -p infraternal-sig --example release_key || return
+        "$target/debug/examples/release_key" generate "$keys/staging" "$key" staging-check || return
         rm -f -- "$keys/staging"
     fi
     INFRATERNAL_STAGING_PUBLIC_KEY="$key" cargo check --locked -p infraternal-server --all-targets \
@@ -592,6 +635,45 @@ rust_static_build_check() (
     rust_check_cli_group "$native_binary" "agent" || failed=1
     return "$failed"
 )
+
+# Exit status of a gate that refused to start for lack of disk space: EX_TEMPFAIL, "try again
+# later". It is never a test result, so callers and people can tell it from a red gate.
+RUST_NO_SPACE_EXIT=75
+
+# Refuses to start a heavy gate (a lane, `fast` or `iterate`) when the filesystem that holds
+# <directory> (the Cargo target) has less than VERIFY_MIN_FREE_GIB GiB free (default 40;
+# 0 turns the check off). Usage: rust_require_free_space <what> <directory>.
+#
+# Why (#798): one lane writes tens of GiB into its target. Lanes that started on an almost
+# full build-std filled `/` to 0 bytes several times on 2026-12-09, and every build and test
+# on the host then failed with ENOSPC errors that looked like real failures (spec timeouts,
+# failed saves). Refusing up front gives one clear message instead, and leaves the space to
+# the lanes already running. The default is one lane's target as measured on build-std that
+# day (28-37 GiB per live lane, #798) plus a little headroom.
+# `df -P` is the portable form: it also works on the Macs, where GNU `--output` is missing.
+rust_require_free_space() {
+    local what="$1" directory="$2" minimum="${VERIFY_MIN_FREE_GIB:-40}" available_kib free_gib mount
+    [[ "$minimum" =~ ^[0-9]+$ ]] || {
+        printf 'VERIFY_MIN_FREE_GIB must be a whole number of GiB, not %q\n' "$minimum" >&2
+        return 2
+    }
+    ((minimum > 0)) || return 0
+    # The target may not exist yet: measure the nearest directory that does.
+    while [[ ! -d "$directory" && "$directory" != / ]]; do directory="$(dirname -- "$directory")"; done
+    read -r available_kib mount < <(df -Pk -- "$directory" | awk 'NR == 2 { print $4, $6 }') || :
+    if [[ ! "$available_kib" =~ ^[0-9]+$ ]]; then
+        # An unreadable answer must not block every gate; say so and go on.
+        printf 'WARNING: could not read free space for %s; starting %s without the disk check\n' \
+            "$directory" "$what" >&2
+        return 0
+    fi
+    free_gib=$((available_kib / 1024 / 1024))
+    if ((free_gib < minimum)); then
+        printf 'NOT STARTING %s: %s GiB free on %s (holds %s); it needs at least %s GiB (VERIFY_MIN_FREE_GIB). Free space or wait for running builds, then retry (#798).\n' \
+            "$what" "$free_gib" "$mount" "$directory" "$minimum" >&2
+        return "$RUST_NO_SPACE_EXIT"
+    fi
+}
 
 # Runs a command with a hang bound of <seconds> when `timeout` exists (it is missing on
 # some Macs). Usage: rust_within <seconds> <command>... The exit is 124 or 137 at the bound.
@@ -795,6 +877,10 @@ rust_lane_host() {
 # the workspace run builds neither. Its shim lib tests are the gate.
 rust_lane_host_shim_ppu() {
     rust_run_gate "shim process-per-user" cargo test --locked --package infraternal-shim --features process-per-user --lib
+    # The workspace clippy row never builds this feature set, so its lints went unchecked
+    # and 10 errors reached dev (T798-rust-rest, #798).
+    rust_run_gate "shim process-per-user clippy" cargo clippy --locked --package infraternal-shim \
+        --features process-per-user --lib --tests -- -D warnings
 }
 
 # Host lane, group 2.
@@ -859,7 +945,8 @@ rust_lane_scripts_release() {
     rust_run_gate "nightly latency run" python3 scripts/test-nightly-latency.py
     rust_run_gate "Traefik component manifest" python3 -m unittest discover -s scripts/release -p traefik_component_test.py
     rust_run_gate "release component publication" python3 scripts/release/test.py
-    rust_run_gate "release signer" bun test scripts/release/worker.test.ts
+    # The Worker signs with the shared composite signer as wasm (#823); build it first.
+    rust_run_gate "release signer" bash -c 'scripts/build-release-signer-wasm >/dev/null && bun test scripts/release/worker.test.ts'
 }
 
 # Scripts lane, group 2: formatting, lints, policy ratchets and the kits' own tests.
@@ -869,6 +956,8 @@ rust_lane_scripts_checks() {
     rust_run_gate "VT native fmt" zig fmt --check crates/infraternal-shim/native/*.zig
     # What must stay out of the iPhone dependency graph (#580).
     rust_run_gate "iOS dependency guard" rust_check_ios_dependency_guard
+    # Native and fuzz builds use AWS-LC only, never ring (D434, #755). A cargo tree check like the one above.
+    rust_run_gate "native and fuzz crypto providers" rust_check_ring_dependency_guard
     # The head-to-head kit is versioned here, so its own tests gate every change (#260).
     rust_run_gate "head-to-head kit tests" python3 -m unittest discover -s research/head-to-head/kit -p "test_*.py"
     # The Mac signing script runs here against stand-ins for Apple's tools (D321, #580).
@@ -881,6 +970,8 @@ rust_lane_scripts_checks() {
     rust_run_gate "shape lints off (D351)" python3 scripts/test-shape-lints.py
     rust_run_gate "doc comments on diff" verify_diff_docs
     rust_run_gate "fixed test waits" python3 scripts/verify.d/diff-practices.py sleeps "${VERIFY_QUICK_BASE:-origin/dev}"
+    # The owner's standing rule "no middle dots anywhere" (TASTE, 2026-12-09, #691): whole-repo, about a second.
+    rust_run_gate "no middle dots" python3 scripts/verify.d/no-middle-dot.py
     if [[ "$mode" == final ]]; then
         rust_run_gate "nightly browser suite reporter" test_nightly_browser_reporter
         # The nightly `up` join proof on compute01 (#580): its decisions and root-script invariants, no host.

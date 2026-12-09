@@ -9,10 +9,10 @@ import { ActionRefused } from "./connection";
 const ROOTLESS = "This server runs without root, so it can only open shells as its own user. Add a host to work elsewhere.";
 
 /**
- * The one action that helps after a refusal: ask again, add another host, open the host's sessions (to close one), or none
- * (only closing the window is left).
+ * The one action that helps after a refusal: ask again, add another host, open the host's sessions (to close one), add a
+ * host again whose identity no longer matches (D449, #580 JPIN B), or none (only closing the window is left).
  */
-export type RefusalAction = "retry" | "add-host" | "sessions" | "none";
+export type RefusalAction = "retry" | "add-host" | "sessions" | "add-again" | "none";
 
 /** What a refusal says (`message`), whether the sessions list helps (`sessionList`), and its one helpful `action`, and `calm` when the state clears by itself and so is not an error (it gets the info icon, never the red cross; D393). */
 export interface TerminalRefusal { message: string; sessionList: boolean; action: RefusalAction; calm?: true }
@@ -57,4 +57,34 @@ export function terminalRefusal(error: unknown, hostName?: string, remote = fals
     }
   }
   return { message: "Couldn't open this terminal. Check your connection and try again.", sessionList: false, action: "retry" };
+}
+
+/**
+ * The stop for a host whose identity does not match the one your devices approved (owner, 2026-12-09, #580 JPIN B, D449).
+ *
+ * A legitimate key change never needs approval here: a reinstall joins again with a join key and an admin device signs it
+ * into the approved machine list, so the tab learns the new key before it connects. This stop therefore shows only for a
+ * bug or an attack. The window stays closed, with no quiet fallback through the server, no approval and no override
+ * (owner: "agreed", 2026-12-09). The one way forward is adding the host again. The copy says what happened, never how
+ * the check works (COPY.md §2a).
+ *
+ * Mockup only for now (D452, D481): preview builds show it with `?identity=changed`; the real stop is wired after the
+ * owner approves the mockup.
+ */
+export function identityChangedRefusal(hostName?: string): TerminalRefusal {
+  const host = hostName?.trim() || "this host";
+  return { message: `Connection stopped: ${host}'s identity doesn't match. Reinstalled it?`, sessionList: false, action: "add-again" };
+}
+
+/**
+ * The stop for a host this browser could not confirm before opening the terminal (D491, #580 review P1.4).
+ *
+ * Shown when this browser checks host identities and the check fails, the host is missing from the list it checks
+ * against, or the machine answering cannot prove the identity it should hold. The window stays in its usual refusal
+ * state and never falls back to a path the check does not cover, so there is nothing to retry from here (action
+ * `none`). The copy names the outcome, never how the check works.
+ */
+export function identityUnconfirmedRefusal(hostName?: string): TerminalRefusal {
+  const host = hostName?.trim() || "host";
+  return { message: `Connection stopped: couldn't confirm this is the real ${host}.`, sessionList: false, action: "none" };
 }

@@ -76,7 +76,7 @@ test.each([false, true])("the announced lifetime follows the exact confirmation,
       await expect(loginWithPasskey("Browser")).resolves.toBe(USER);
       expect(seen).toEqual([...start, "unlock-finish", "unlock-finish"]);
     } else {
-      await expect(loginWithPasskey("Browser")).rejects.toThrow("account key is unavailable");
+      await expect(loginWithPasskey("Browser")).rejects.toThrow("Could not load your account");
       expect(seen).toEqual([...start, `retracted ${USER} next`, "logout"]);
     }
   } finally {

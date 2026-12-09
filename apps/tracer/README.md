@@ -160,6 +160,9 @@ Playwright builds the production bundle and starts `test/mock-server.ts`
 behind a rootless latency proxy at `TRACER_TEST_PORT` (default
 `localhost:4621`). The browser-to-test-double link defaults to a 300 ms round
 trip with ±30 ms jitter; set `INFRATERNAL_TEST_RTT=0` for a local debug run.
+The tests open `https://localhost:<port>` over HTTP/2, as production serves
+the app (`test/tls-front.ts`, with a fresh certificate per run made by
+`openssl`); `TRACER_TEST_HTTP=1` runs them over plain HTTP/1.1 instead.
 The suite uses a virtual authenticator. The server is explicitly a test
 double: its passkey endpoints accept test ceremonies and do not verify WebAuthn
 signatures. Do not use it as an authentication server. The browser test sends

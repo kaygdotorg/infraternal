@@ -33,9 +33,10 @@ use crate::{
         JOIN_REASON_HEADER, JoinInvitation, JoinRefusalReason, JoinRequest, JoinResponse, Mode,
     },
     identity::{ClientIdentity, IdentitySigner, KeyAlgorithm},
+    public_https,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, UnixTime};
 use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
@@ -117,6 +118,8 @@ pub struct Joined {
     /// The server's direct QUIC listener, when it has one. An unspecified IP
     /// means the public origin's host; [`Joined::quic_address`] resolves it.
     pub endpoint: Option<SocketAddr>,
+    /// A classical key exchange was observed during this pinned HTTPS join.
+    pub https_notice: Option<&'static str>,
 }
 
 impl fmt::Debug for Joined {
@@ -253,8 +256,89 @@ impl Joined {
             server_name: record.server_name,
             public_origin: record.public_origin,
             endpoint: record.endpoint,
+            https_notice: None,
         })
     }
+}
+
+/// A saved device enrollment's request to have the server retire it (#726): the
+/// URL to POST to and the JSON body, signed by the enrollment's own key.
+#[derive(Debug)]
+pub struct RetirementRequest {
+    /// `https://<public origin>/remote/local-retirement`.
+    pub url: String,
+    /// The [`crate::local_retirement::Request`] as JSON.
+    pub body: Vec<u8>,
+}
+
+/// Build the signed request that asks the server to retire the device enrollment
+/// in `stored` (what [`Joined::to_stored`] wrote), dated `signed_at` (UTC seconds).
+///
+/// This is how "Forget this device" proves which enrollment it means: only the key
+/// the certificate was issued to can sign it, so a fresh join can never retire
+/// another device that happens to share its name.
+///
+/// Unlike [`Joined::restore`], an expired certificate is accepted here. A phone
+/// left alone for longer than a certificate lives must still be able to retire
+/// itself; the request can only take access away, and the server still checks that
+/// the certificate is one it issued to this device for this key. The leaf must
+/// still chain to the stored CA (checked at its own start time) and certify the key.
+/// # Errors
+/// [`JoinError::Stored`] for a malformed record or a certificate that does not
+/// belong to `signer`; [`JoinError::Key`] when the key cannot sign.
+pub fn retirement_request(
+    stored: &[u8],
+    signer: Arc<dyn IdentitySigner>,
+    signed_at: i64,
+) -> Result<RetirementRequest, JoinError> {
+    use crate::local_retirement::{PATH, Request, transcript};
+    if stored.len() > MAX_STORED || signer.algorithm() != KeyAlgorithm::EcdsaP256Sha256 {
+        return Err(JoinError::Stored);
+    }
+    let record: StoredEnrolment = serde_json::from_slice(stored).map_err(|_| JoinError::Stored)?;
+    let decode = |text: &str| {
+        B64.decode(text)
+            .ok()
+            .filter(|der| !der.is_empty() && der.len() <= MAX_CERTIFICATE)
+            .map(CertificateDer::from)
+            .ok_or(JoinError::Stored)
+    };
+    let leaf = decode(&record.certificate_der)?;
+    let ca = decode(&record.ca_der)?;
+    let origin = canonical_origin(&record.public_origin).map_err(|_| JoinError::Stored)?;
+    if record.version != STORED_VERSION || origin != record.public_origin {
+        return Err(JoinError::Stored);
+    }
+    // Check the chain at the leaf's own start, so expiry alone does not refuse it.
+    let (not_before, _) =
+        crate::server_leaf_floor::validity_seconds(&leaf).map_err(|_| JoinError::Stored)?;
+    let start = u64::try_from(not_before).map_err(|_| JoinError::Stored)?;
+    chains_to_at(
+        &leaf,
+        &ca,
+        UnixTime::since_unix_epoch(Duration::from_secs(start)),
+    )
+    .map_err(|_| JoinError::Stored)?;
+    let fingerprint: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &leaf)
+        .as_ref()
+        .try_into()
+        .map_err(|_| JoinError::Stored)?;
+    let identity = keyed_identity(leaf, signer).map_err(|_| JoinError::Stored)?;
+    let mut request = Request {
+        host_id: record.host_id,
+        fingerprint,
+        signed_at,
+        signature: Vec::new(),
+        unfinished: false,
+    };
+    request.signature = identity
+        .signer
+        .sign(&transcript(&request))
+        .map_err(|_| JoinError::Key)?;
+    Ok(RetirementRequest {
+        url: format!("{origin}{PATH}"),
+        body: serde_json::to_vec(&request).map_err(|_| JoinError::Stored)?,
+    })
 }
 
 /// Accept `leaf` as this node's identity only if it chains to `ca` as a client
@@ -265,6 +349,14 @@ fn checked_identity(
     signer: Arc<dyn IdentitySigner>,
 ) -> Result<ClientIdentity, JoinError> {
     chains_to(&leaf, ca)?;
+    keyed_identity(leaf, signer)
+}
+
+/// Pair `leaf` with `signer` only if the certificate certifies exactly that key.
+fn keyed_identity(
+    leaf: CertificateDer<'static>,
+    signer: Arc<dyn IdentitySigner>,
+) -> Result<ClientIdentity, JoinError> {
     let identity = ClientIdentity {
         chain: vec![leaf],
         signer,
@@ -400,6 +492,7 @@ impl PreparedJoin {
             server_name: self.server_name,
             public_origin: self.public_origin,
             endpoint: self.endpoint,
+            https_notice: None,
         })
     }
 }
@@ -418,13 +511,15 @@ pub async fn join(
     let HttpsTrust::Pinned(root) = prepared.trust.clone() else {
         return Err(JoinError::SystemRoots);
     };
-    let body = tokio::time::timeout(
+    let (body, https_notice) = tokio::time::timeout(
         JOIN_DEADLINE,
         post_pinned(&prepared.public_origin, &root, prepared.body()),
     )
     .await
     .map_err(|_| JoinError::Network(io::ErrorKind::TimedOut))??;
-    prepared.finish(&body)
+    let mut joined = prepared.finish(&body)?;
+    joined.https_notice = https_notice;
+    Ok(joined)
 }
 
 /// Verify `leaf` as a client certificate issued under `ca` alone, at the
@@ -443,7 +538,7 @@ fn chains_to_at(
 ) -> Result<(), JoinError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.clone()).map_err(|_| JoinError::Reply)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier =
         rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
@@ -480,35 +575,26 @@ pub fn verify_leaf_at(leaf_der: &[u8], ca_der: &[u8], unix_seconds: u64) -> Resu
 }
 
 /// POST `body` to `<origin>/remote/join` over TLS 1.3 trusting only `root`,
-/// and return the 200 reply's body (at most [`MAX_RESPONSE`] bytes).
+/// and return the bounded 200 reply and the negotiated HTTPS notice.
 async fn post_pinned(
     origin: &str,
     root: &CertificateDer<'static>,
     body: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, JoinError> {
+) -> Result<(Zeroizing<Vec<u8>>, Option<&'static str>), JoinError> {
     use http_body_util::BodyExt;
     let network = |kind: io::ErrorKind| JoinError::Network(kind);
     let (host, port) = origin_host_port(origin)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = Arc::new(PinnedServer::new(root.clone(), provider.clone())?);
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| network(io::ErrorKind::Other))?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let name = ServerName::try_from(host.clone()).map_err(|_| JoinError::Invitation)?;
+    let connector = public_https::pinned(root.clone(), false).map_err(|_| JoinError::Invitation)?;
     let socket = tokio::net::TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|error| network(error.kind()))?;
     socket
         .set_nodelay(true)
         .map_err(|error| network(error.kind()))?;
-    let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
-        .connect(name, socket)
+    let stream = public_https::connect(&connector, &host, socket)
         .await
         .map_err(|error| network(error.kind()))?;
+    let https_notice = public_https::notice(stream.get_ref().1);
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
             .await
@@ -552,118 +638,11 @@ async fn post_pinned(
             .await
             .map_err(|_| JoinError::Reply)?
             .to_bytes();
-        Ok(Zeroizing::new(bytes.to_vec()))
+        Ok((Zeroizing::new(bytes.to_vec()), https_notice))
     }
     .await;
     driver.abort();
     result
-}
-
-/// Trusts the join's HTTPS server through one pinned certificate.
-///
-/// The pin is either an issuer (the invitation's CA, or a self-signed HTTPS
-/// certificate), checked as a trust anchor by rustls's own verifier, or the
-/// server's exact HTTPS leaf, which may be issued by anyone: the CLI's
-/// OpenSSL client accepts that through a partial chain. An exact pin is
-/// still held to the server name and its validity dates, and the handshake
-/// signature is always verified against the presented certificate's key, so
-/// the pin never bypasses anything but the path to a root.
-#[derive(Debug)]
-struct PinnedServer {
-    /// The pinned certificate, as the invitation carried it.
-    pinned: CertificateDer<'static>,
-    /// rustls's verifier with the pin as its only trust anchor.
-    anchored: Arc<rustls::client::WebPkiServerVerifier>,
-    /// The signature algorithms for the handshake signature.
-    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
-}
-
-impl PinnedServer {
-    /// A verifier that trusts `pinned` only.
-    /// # Errors
-    /// [`JoinError::Invitation`] when the pin is not a usable certificate.
-    fn new(
-        pinned: CertificateDer<'static>,
-        provider: Arc<rustls::crypto::CryptoProvider>,
-    ) -> Result<Self, JoinError> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(pinned.clone())
-            .map_err(|_| JoinError::Invitation)?;
-        let algorithms = provider.signature_verification_algorithms;
-        let anchored =
-            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-                .build()
-                .map_err(|_| JoinError::Invitation)?;
-        Ok(Self {
-            pinned,
-            anchored,
-            algorithms,
-        })
-    }
-}
-
-impl rustls::client::danger::ServerCertVerifier for PinnedServer {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let anchored = self.anchored.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        );
-        if anchored.is_ok() || end_entity.as_ref() != self.pinned.as_ref() {
-            return anchored;
-        }
-        // The exact pinned leaf: name and dates still hold.
-        let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
-        rustls::client::verify_server_name(&parsed, server_name)?;
-        let (not_before, not_after) =
-            crate::server_leaf_floor::validity_seconds(end_entity.as_ref()).map_err(|_| {
-                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
-            })?;
-        let now = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
-        if now < not_before {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::NotValidYet,
-            ));
-        }
-        if now > not_after {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::Expired,
-            ));
-        }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        certificate: &CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, certificate, signature, &self.algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        certificate: &CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, certificate, signature, &self.algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.algorithms.supported_schemes()
-    }
 }
 
 /// The invitation's canonical public origin and its D168 server name.
@@ -780,8 +759,8 @@ mod tests {
             PreparedJoin::new(invitation("https://example.test", Mode::Rootless), device()).err(),
             Some(JoinError::Invitation)
         );
-        let random = ring::rand::SystemRandom::new();
-        let document = ring::signature::Ed25519KeyPair::generate_pkcs8(&random).unwrap();
+        let random = aws_lc_rs::rand::SystemRandom::new();
+        let document = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&random).unwrap();
         let host: Arc<dyn IdentitySigner> =
             Arc::new(Ed25519Pkcs8::from_pkcs8(document.as_ref()).unwrap());
         assert_eq!(

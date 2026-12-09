@@ -6,6 +6,7 @@ use super::{
     prf_salt, put_wrap, random, require_tap_tx, setup::valid_username,
 };
 use std::sync::Arc;
+use webauthn_rs::prelude::Webauthn;
 
 // The successful verifier retains its counter transaction until the caller
 // publishes a session or commits a proof-only operation. Cancellation rolls it back.
@@ -19,8 +20,9 @@ struct VerifiedLogin {
 
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
-    /// Start a registration ceremony for `user` on `authority`: the browser options to create
-    /// the passkey with, plus `fallback_options` for the host before a server's first passkey.
+    /// Start a passkey registration for `user` under `authority` with the verifiers of the current
+    /// address, and return the options the browser passes to the authenticator, plus
+    /// `fallback_options` for the host before a server's first passkey.
     pub(super) async fn registration(
         &self,
         user: String,
@@ -34,17 +36,17 @@ impl Auth {
             return Err(Error::Invalid);
         }
         let keys = self.passkeys(&user).await?;
-        if matches!(authority, Authority::Add(_)) && keys.len() >= 2 {
+        if matches!(authority, Authority::Add(_)) && self.current_passkey_count(&user).await? >= 2 {
             return Err(Error::Denied);
         }
         let user_id = Uuid::parse_str(&user).map_err(|_| Error::Invalid)?;
         let exclude: Vec<_> = keys.iter().map(|k| k.cred_id().clone()).collect();
-        let verifiers = self.verifiers();
+        let addresses = self.addresses();
         // Before a server's first passkey the host is offered beside the parent, as a second
         // ceremony with its own challenge: the page uses it only when the browser refuses
         // the parent (a public suffix), with no extra tap (kayg 2026-12-09 "Browser decides").
-        let mut offered = vec![(verifiers.rp_id.clone(), verifiers.current.clone())];
-        offered.extend(verifiers.fallback.clone());
+        let mut offered = vec![(addresses.rp_id.clone(), addresses.verifier.clone())];
+        offered.extend(addresses.fallback.clone());
         let mut offers = Vec::with_capacity(offered.len());
         let mut all_options = Vec::with_capacity(offered.len());
         for (rp_id, verifier) in offered {
@@ -83,7 +85,7 @@ impl Auth {
             id.clone(),
             Registration {
                 offers,
-                pins: verifiers.pins,
+                pins: self.pins_passkey_domain,
                 user: user.clone(),
                 username: username.into(),
                 display_name: display_name.into(),
@@ -159,6 +161,14 @@ impl Auth {
             recovery_wrap.as_ref(),
         )?;
         let version = registration.install_verifier(&self.kdf, verifier).await?;
+        // A move may have started or ended since this ceremony began (D478). Its passkey belongs
+        // to the RP ID it was made for, and is stored as one of the current address only while
+        // that RP ID is still offered there. The read guard keeps the move's commit and its new
+        // addresses together until this transaction ends and the first passkey's settle below.
+        let _addresses_settled = self.address_change.read().await;
+        if !self.addresses().offers(&rp_id) {
+            return Err(Error::Conflict);
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Hashing and writer contention can outlive any admission timestamp. Sample
         // again under the writer lock; SQLite also checks the consuming statement.
@@ -217,11 +227,14 @@ impl Auth {
                     now,
                 )
                 .await?;
-                let count: i64 =
-                    sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE user_id=?")
-                        .bind(&registration.user)
-                        .fetch_one(&mut *tx)
-                        .await?;
+                // Old-address passkeys of an open move do not count (D478): the person makes
+                // one for the new address while still holding up to two old ones.
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM passkeys WHERE user_id=? AND rp_id IS NULL",
+                )
+                .bind(&registration.user)
+                .fetch_one(&mut *tx)
+                .await?;
                 if count >= 2 {
                     return Err(Error::Denied);
                 }
@@ -307,6 +320,16 @@ impl Auth {
         Ok((key, aaguid, rp_id))
     }
 
+    /// How many passkeys `user` has for the current address (old-address ones excluded).
+    pub(super) async fn current_passkey_count(&self, user: &str) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE user_id=? AND rp_id IS NULL")
+                .bind(user)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
     pub(super) async fn passkeys(&self, user: &str) -> Result<Vec<Passkey>> {
         sqlx::query_scalar::<_, String>("SELECT credential FROM passkeys WHERE user_id=?")
             .bind(user)
@@ -329,19 +352,34 @@ impl Auth {
         action: Option<&TapAction>,
         now: i64,
     ) -> Result<Value> {
+        self.login_start_at(user, action, false, now).await
+    }
+
+    /// Begin an identified login. `previous` selects the old passkeys of an open move, used on
+    /// the new address through Related Origin Requests (D478); otherwise the current ones.
+    pub(crate) async fn login_start_at(
+        &self,
+        user: &str,
+        action: Option<&TapAction>,
+        previous: bool,
+        now: i64,
+    ) -> Result<Value> {
         let action = bound(action)?;
+        let (verifier, rp) = self.login_verifier(previous)?;
         // One read binds each allowed credential to its wrapping input. Separate reads
         // could race enrollment/recovery and also add an unnecessary storage round trip.
-        let inputs = sqlx::query("SELECT id,credential,prf_input FROM passkeys WHERE user_id=?")
-            .bind(user)
-            .fetch_all(&self.pool)
-            .await?;
+        let inputs = sqlx::query(
+            "SELECT id,credential,prf_input FROM passkeys WHERE user_id=? AND rp_id IS ?",
+        )
+        .bind(user)
+        .bind(rp.as_deref())
+        .fetch_all(&self.pool)
+        .await?;
         let keys: Vec<Passkey> = inputs
             .iter()
             .map(|row| serde_json::from_str(row.get("credential")).map_err(Error::from))
             .collect::<Result<_>>()?;
-        let (options, state) = self
-            .webauthn()
+        let (options, state) = verifier
             .start_passkey_authentication(&keys)
             .map_err(|_| Error::Denied)?;
         let mut options = serde_json::to_value(options)?;
@@ -379,6 +417,8 @@ impl Auth {
                 action,
                 network: None,
                 order,
+                verifier,
+                rp,
             },
         );
         Ok(json!({"ceremony":id,"options":options}))
@@ -403,10 +443,23 @@ impl Auth {
         source: Option<std::net::IpAddr>,
         action: Option<&TapAction>,
     ) -> Result<Value> {
+        self.discoverable_login_start_at(now, source, action, false)
+            .await
+    }
+
+    /// Like [`Self::discoverable_login_start_from`]; `previous` asks for an old passkey of an
+    /// open move through Related Origin Requests (D478). The browser receives the old RP ID.
+    pub(crate) async fn discoverable_login_start_at(
+        &self,
+        now: i64,
+        source: Option<std::net::IpAddr>,
+        action: Option<&TapAction>,
+        previous: bool,
+    ) -> Result<Value> {
         let action = bound(action)?;
+        let (verifier, rp) = self.login_verifier(previous)?;
         let network = source.map(crate::runtime::browser_network);
-        let (options, state) = self
-            .webauthn()
+        let (options, state) = verifier
             .start_discoverable_authentication()
             .map_err(|_| Error::Webauthn)?;
         let mut options = serde_json::to_value(options)?;
@@ -446,6 +499,8 @@ impl Auth {
                 action,
                 network,
                 order,
+                verifier,
+                rp,
             },
         );
         Ok(json!({"ceremony":id,"options":options}))
@@ -473,6 +528,9 @@ impl Auth {
         self.finish_login(id, proof, device, now, true).await
     }
 
+    /// Checks a sign-in assertion and opens a new session on the primary address
+    /// for its person. With `pending_unlock` the session starts locked and lives
+    /// only for one ceremony until the local unlock is confirmed.
     async fn finish_login(
         &self,
         id: &str,
@@ -492,18 +550,24 @@ impl Auth {
         insert_session(&mut tx, &token, &user, device, now, Some(&credential)).await?;
         if let Some(action) = action {
             // The new session carries the one action this tap was made for (D336).
-            sqlx::query("UPDATE sessions SET tap_action=? WHERE token_hash=?")
-                .bind(action)
-                .bind(hash(&token))
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(concat!(
+                "UPDATE sessions SET tap_action=? WHERE token_hash=? AND ",
+                crate::auth::primary_address!()
+            ))
+            .bind(action)
+            .bind(hash(&token))
+            .execute(&mut *tx)
+            .await?;
         }
         if pending_unlock {
-            sqlx::query("UPDATE sessions SET unlocked=0,expires=? WHERE token_hash=?")
-                .bind(now + CEREMONY)
-                .bind(hash(&token))
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(concat!(
+                "UPDATE sessions SET unlocked=0,expires=? WHERE token_hash=? AND ",
+                crate::auth::primary_address!()
+            ))
+            .bind(now + CEREMONY)
+            .bind(hash(&token))
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(token)
@@ -545,8 +609,8 @@ impl Auth {
                 }
                 user.clone()
             }
-            LoginState::Discoverable(_) => self
-                .webauthn()
+            LoginState::Discoverable(_) => login
+                .verifier
                 .identify_discoverable_authentication(&proof)
                 .map_err(|_| Error::Denied)?
                 .0
@@ -559,20 +623,25 @@ impl Auth {
             .await?;
         // The unsigned handle selects a candidate only. Under the writer lock require
         // this exact credential to belong to that user before verifying its signature.
-        let row = sqlx::query("SELECT id,credential FROM passkeys WHERE user_id=? AND id=?")
-            .bind(&user)
-            .bind(B64.encode(proof.get_credential_id()))
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error::Denied)?;
+        // The credential must also belong to the address this ceremony is for (D478): an old
+        // passkey never satisfies a current-address ceremony, nor the reverse.
+        let row = sqlx::query(
+            "SELECT id,credential FROM passkeys WHERE user_id=? AND id=? AND rp_id IS ?",
+        )
+        .bind(&user)
+        .bind(B64.encode(proof.get_credential_id()))
+        .bind(login.rp.as_deref())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
         let mut key: Passkey = serde_json::from_str(row.get("credential"))?;
+        let verifier = login.verifier;
         let result = match login.state {
-            LoginState::Identified(state, _) => self
-                .webauthn()
-                .finish_passkey_authentication(&proof, &state),
+            LoginState::Identified(state, _) => {
+                verifier.finish_passkey_authentication(&proof, &state)
+            }
             LoginState::Discoverable(state) => {
-                self.webauthn()
-                    .finish_discoverable_authentication(&proof, state, &[(&key).into()])
+                verifier.finish_discoverable_authentication(&proof, state, &[(&key).into()])
             }
         }
         .map_err(|_| Error::Denied)?;
@@ -681,6 +750,20 @@ impl Auth {
             now,
         )
         .await
+    }
+}
+
+impl Auth {
+    /// The verifier and stored-passkey address for a new login ceremony. `previous` needs an
+    /// open move; it is refused otherwise, so old passkeys stop working when the window ends.
+    fn login_verifier(&self, previous: bool) -> Result<(Arc<Webauthn>, Option<Arc<str>>)> {
+        let addresses = self.addresses();
+        if previous {
+            let old = addresses.previous.as_ref().ok_or(Error::Denied)?;
+            Ok((old.verifier.clone(), Some(old.rp_id.clone())))
+        } else {
+            Ok((addresses.verifier.clone(), None))
+        }
     }
 }
 

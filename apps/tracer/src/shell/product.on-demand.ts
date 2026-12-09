@@ -17,7 +17,7 @@ import type { MeshSource } from "../canvas/mesh/source";
 import type { VaultSource } from "./sections/secrets-source";
 import type { PublishSource } from "./sections/publish.on-demand";
 import type { ContainerSource } from "./sections/containers.on-demand";
-import { mountShell, sectionLabel, type Shell } from "./index";
+import { mountShell, sectionLabel, type NavigationTarget, type Shell } from "./index";
 import { createShellLayout } from "./layout";
 import { createWindowRegistry } from "./registry";
 import type { AddHostServices } from "./sections/add-host.on-demand";
@@ -27,7 +27,12 @@ import type { ConsoleServices } from "./sections/console.on-demand";
 import type { QuickTerminalController } from "./sections/quick-terminal.on-demand";
 import { bindWorkspaceTransport, createWorkspaceCommands, createWorkspaceMenus, type EncryptedWorkspaceBinding } from "./workspaces";
 import { hostPaletteEntries } from "./host-palette";
-import { newTerminalTarget } from "./sections/console-targets";
+import { newTerminalTarget, terminalTarget } from "./sections/console-targets";
+import { hostAccessTarget } from "./sections/host-access";
+import { PUSH_WINDOW_EVENT } from "../push-link";
+
+/** True only in the preview build; the build replaces it, so a production build drops the mockup branches. */
+declare const __CLUSTERS_PREVIEW__: boolean;
 
 /** Account-owned product dependencies. Both surfaces use one socket and session inventory. */
 export interface ProductShellServices {
@@ -51,10 +56,51 @@ export interface ProductShellServices {
   refreshInbox(): void;
 }
 
+/** The shell's style sheets, in cascade order. */
+const SHELL_SHEETS = ["shell-tokens.css", "ui-shell.css", "shell.css", "shell-workspaces.css"] as const;
+
+/** Load every section module the frame needs. They start together and each stays within the per-chunk transfer budget. */
+const importSections = () => Promise.all([
+  import("./appearance.on-demand"), import("./backdrop.on-demand"),
+  import("./sections/add-host.on-demand"), import("./sections/console.on-demand"),
+  import("./sections/mesh.on-demand"), import("./sections/secrets.on-demand"), import("./sections/publish.on-demand"), import("./sections/containers.on-demand"), import("./sections/quick-terminal.on-demand"), import("./sections/settings.on-demand"),
+  import("./phone.on-demand"), import("./window-strip.on-demand"),
+]);
+
+/** The section modules once asked for. Cleared on failure, so that the next mount asks the network again instead of reusing the error. */
+let sections: ReturnType<typeof importSections> | undefined;
+
+/** The section modules, started on the first call and shared by every later one. */
+function loadSections(): ReturnType<typeof importSections> {
+  if (!sections) {
+    sections = importSections();
+    sections.catch(() => { sections = undefined; });
+  }
+  return sections;
+}
+
+/** Whether the sheets have been asked for already on this page. */
+let sheetsFetched = false;
+
+/**
+ * Starts fetching the shell's code and style sheets without running or applying any of it (#580).
+ *
+ * Every step of the shell's start used to wait for the one before it: this module, then the sheets, then the sections.
+ * Each wait is a network round trip, so on a phone link a Settings page took seconds to show its first row. The caller
+ * runs this as soon as it knows the shell will open; {@link loadShellStyles} and {@link mountProductShell} then find their
+ * files already on the way. The sheets are only preloaded here: applying them before the frame exists could restyle the
+ * screen that is still showing. A failed fetch is left for those two to report.
+ */
+export function prefetchShell(): void {
+  void loadSections().catch(() => undefined);
+  if (sheetsFetched) return;
+  sheetsFetched = true;
+  for (const name of SHELL_SHEETS) document.head.append(Object.assign(document.createElement("link"), { rel: "preload", as: "style", href: `./${name}` }));
+}
+
 /** Load shell styles in cascade order and release them when the owner leaves this frame. */
 export async function loadShellStyles(): Promise<() => void> {
-  const files = ["shell-tokens.css", "ui-shell.css", "shell.css", "shell-workspaces.css"];
-  const entries = files.map((name) => {
+  const entries = SHELL_SHEETS.map((name) => {
     const link = Object.assign(document.createElement("link"), { rel: "stylesheet", href: `./${name}` });
     const ready = new Promise<void>((resolve, reject) => {
       link.addEventListener("load", () => resolve(), { once: true });
@@ -80,17 +126,12 @@ function cssPixels(element: HTMLElement, name: string, fallback: number): number
 
 /** Creates the frame, registers live views and retains only event-driven subscriptions. */
 export async function mountProductShell(services: ProductShellServices, isCurrent?: () => boolean): Promise<Shell> {
-  // Section chunks start together on the opt-in path and stay within the per-chunk transfer budget.
+  // Usually already loaded or on the way: prefetchShell started them while the canvas and the sheets were loading.
   const [
     { mountShellAppearance }, { mountShellBackdrop },
     { addHostTarget, registerAddHosts }, { consoleNavigation, registerConsole },
     { meshNavigation, registerMesh }, { registerSecrets, secretsNavigation }, { registerPublish }, { registerContainers }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone }, { mountShellStrip },
-  ] = await Promise.all([
-    import("./appearance.on-demand"), import("./backdrop.on-demand"),
-    import("./sections/add-host.on-demand"), import("./sections/console.on-demand"),
-    import("./sections/mesh.on-demand"), import("./sections/secrets.on-demand"), import("./sections/publish.on-demand"), import("./sections/containers.on-demand"), import("./sections/quick-terminal.on-demand"), import("./sections/settings.on-demand"),
-    import("./phone.on-demand"), import("./window-strip.on-demand"),
-  ]);
+  ] = await loadSections();
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const { core, connection, mesh } = services;
   // The address `#install` is read now: the shell rewrites the address to the page it shows a moment after it starts.
@@ -112,10 +153,15 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     canSave = status === "ready";
     if (message) core.toast.show({ message, tone: "error" });
   }) : undefined;
-  registerConsole(registry, services.console);
+  // A refused terminal whose way forward is a host (a rootless server, a host whose identity no longer matches) opens
+  // the add-host window from its notice.
+  registerConsole(registry, { ...services.console, addHost: () => shell?.open(addHostTarget) });
   registerMesh(registry, { core, mesh, actions: connection, peopleAdmin: services.peopleAdmin });
   registerAddHosts(registry, services.addHosts);
   registerDocs(registry, core.toast);
+  // "Move to a new address" (D478): administrators see it; the server allows every move action to the owner only.
+  const move = services.peopleAdmin ? await import("./sections/move-address.on-demand") : undefined;
+  move?.registerMoveAddress(registry);
   if (services.secrets) registerSecrets(registry, services.secrets, core.toast);
   const publishNavigation = services.publish ? registerPublish(registry, services.publish, core.toast) : undefined;
   const containersNavigation = services.containers ? registerContainers(registry, services.containers, core.toast) : undefined;
@@ -127,9 +173,11 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const offHosts = core.addPaletteProvider(() => hostPaletteEntries({
     sessions: services.addHosts.sessions, removal: services.addHosts.removal,
     openShell: (hostId, where) => shell?.open(newTerminalTarget(hostId), where),
+    ...(services.console.canManageHosts ? { openAccess: { canManage: services.console.canManageHosts, open: (hostId: string) => shell?.open(hostAccessTarget(hostId), "beside") } } : {}),
   }));
   const stopSettings = registerSettings(registry, {
     core, toast: core.toast, adapters: services.settings, rows: services.rows, createSearchIndex,
+    ...(move ? { extraPages: [{ id: "move-address", title: "Move to a new address", icon: ICONS.publish, target: move.moveTarget("address") }] } : {}),
     open: (target, where) => shell?.open(target, where),
     refreshNavigation: () => shell?.refreshNavigation(),
     phoneBar: {
@@ -148,6 +196,22 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     canPersist: (target) => { const definition = registry.get(target); return Boolean(definition?.route) && definition?.persist !== false; },
     refuse: (message) => { core.toast.show({ message, tone: "error" }); },
   });
+  /**
+   * Gives each host caption of the Console rows its machine page, for the caption's "Open machine" menu row (a tap on the caption
+   * folds its sessions, owner 2026-12-08: "Tap folds"). The mesh knows a machine by its name, as the phone's machine pill does;
+   * a host the mesh does not know (or a mesh that is not ready) gets no such row.
+   */
+  const withMachines = (rows: NavigationTarget[]): NavigationTarget[] => {
+    if (mesh.status() !== "ready" || !mesh.canView()) return rows;
+    const nodes = [...mesh.data().nodes.values()];
+    const hosts = services.console.sessions.hosts();
+    return rows.map((row) => {
+      if (!row.group) return row;
+      const name = hosts.find((host) => host.id === row.group!.id)?.name;
+      const node = name === undefined ? undefined : nodes.find((candidate) => candidate.name === name);
+      return node ? { ...row, group: { ...row.group, machine: { section: "mesh", kind: "node", ref: String(node.id) } } } : row;
+    });
+  };
   const mounted = mountShell({
     core, registry, layout, ...(services.person ? { person: services.person } : {}),
     ...(restored ? { restored } : {}),
@@ -160,7 +224,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       commands, layout, stage: core.stage, canSave: () => canSave,
       say: (message) => { core.toast.show({ message, tone: "ok" }); },
     }),
-    navigation: () => [...consoleNavigation(services.console), ...meshNavigation(mesh), ...(services.secrets ? secretsNavigation(services.secrets) : []), ...(publishNavigation?.() ?? []), ...(containersNavigation?.() ?? [])],
+    navigation: () => [...withMachines(consoleNavigation(services.console)), ...meshNavigation(mesh), ...(services.secrets ? secretsNavigation(services.secrets) : []), ...(publishNavigation?.() ?? []), ...(containersNavigation?.() ?? [])],
     createStrip: (host) => mountShellStrip({
       ...host, layout, stage: core.stage,
       listWidth: () => cssPixels(core.stage, "--sh-min-list", 260),
@@ -192,7 +256,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
         : undefined;
     if (!node) return undefined;
     return {
-      id: "machine", label: node.name, detail: [node.state === "offline" ? "Offline" : "Online", node.address].filter(Boolean).join(" · "), icon: ICON.host,
+      id: "machine", label: node.name, detail: [node.state === "offline" ? "Offline" : "Online", node.address].filter(Boolean).join(", "), icon: ICON.host,
       run: () => mounted.open({ section: "mesh", kind: "node", ref: String(node.id) }, "follow"),
     };
   };
@@ -296,12 +360,24 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     }, () => undefined);
   });
 
+  // A tapped "command finished" notification names a session (#770): open its terminal window. The host is found from
+  // the live inventory, so the notification never has to carry it. A session that is gone just leaves the app open.
+  const onPushWindow = (event: Event): void => {
+    const detail: unknown = (event as CustomEvent<unknown>).detail;
+    const session = detail && typeof detail === "object" && "session" in detail && typeof detail.session === "string" ? detail.session : undefined;
+    if (!session) return;
+    const host = services.console.sessions.hosts().find((entry) => services.console.inventory.list(entry.id).some((item) => item.id === session));
+    if (host) mounted.open(terminalTarget(host.id, session), "follow");
+  };
+  window.addEventListener(PUSH_WINDOW_EVENT, onPushWindow);
+
   return {
     ...mounted,
     dispose() {
       gone = true;
       stopNudge?.();
       stopWindowRequests?.();
+      window.removeEventListener(PUSH_WINDOW_EVENT, onPushWindow);
       offPalette();
       offGo();
       offHosts();

@@ -5,7 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Throwaway release keys for other crates' tests and proofs; never in a shipped build.
+test-support = []
+
 [dependencies]
+base64.workspace = true
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["hazmat", "zeroize"] }
 getrandom = "0.4"
 libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }

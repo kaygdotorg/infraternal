@@ -29,6 +29,7 @@ impl client::Handler for Client {
     }
 }
 
+/// Connect the two engine peers, choosing non-mesh preferences only for the fallback fixtures.
 async fn start<A: LoginAuthority>(
     authority: Arc<A>,
     mode: u8,
@@ -43,6 +44,11 @@ async fn start<A: LoginAuthority>(
         host.public_key().clone()
     };
     let mut server_config = config(host);
+    if matches!(mode, 2 | 5) {
+        // These two cases exercise the engine's outside-SSH fallback. The real
+        // mesh listener keeps its hybrid-only offer.
+        server_config.preferred = russh::Preferred::DEFAULT;
+    }
     if mode == 2 {
         // The first client method is unsupported here: the server must discard
         // the guessed packet and complete the negotiated exchange instead.
@@ -63,6 +69,9 @@ async fn start<A: LoginAuthority>(
         channel_buffer_size: if mode == 6 { 1 } else { 100 },
         ..Default::default()
     };
+    if mode == 7 {
+        client_config.preferred.kex = Cow::Borrowed(&[russh::kex::CURVE25519]);
+    }
     if mode == 3 {
         // Even with the same exchange method, differing first host-key choices
         // invalidate the guess and require another initial exchange packet.
@@ -106,8 +115,9 @@ fn identity(expired: bool) -> (Arc<runtime::Authority>, PrivateKey, Certificate)
     (runtime::Authority::new(&ca, &cert), user, cert)
 }
 
+/// Mesh startup and the outside-SSH fallback both reach a prompt and rekey.
 #[tokio::test(start_paused = true)]
-async fn optimistic_startup_and_negotiation_fallbacks_reach_the_prompt() {
+async fn optimistic_startup_and_outside_negotiation_fallbacks_reach_the_prompt() {
     // Every peer and transport runs in memory on this runtime. Virtual time
     // bounds a stuck protocol state without timing debug cryptography on a busy host.
     timeout(Duration::from_secs(30), async {
@@ -143,6 +153,25 @@ async fn optimistic_startup_and_negotiation_fallbacks_reach_the_prompt() {
             server.await.unwrap();
         }
     }).await.unwrap();
+}
+
+/// The built-in mesh listener refuses a classical-only client during key exchange.
+#[tokio::test(start_paused = true)]
+async fn mesh_refuses_classical_only_key_exchange() {
+    timeout(Duration::from_secs(30), async {
+        let (authority, _, _) = identity(false);
+        let (client, server) = start(authority, 7).await;
+        assert!(matches!(
+            client,
+            Err(russh::Error::NoCommonAlgo {
+                kind: russh::AlgorithmKind::Kex,
+                ..
+            })
+        ));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

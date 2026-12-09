@@ -13,6 +13,7 @@ function describe(action: ActionApprovalReview["action"]): string {
     case "cancel": return `Cancel the invite for ${action.username}?`;
     case "remove": return `Remove ${action.username} from this server?`;
     case "remote.host.remove": return `Remove ${action.host ?? "this host"}?`;
+    case "remote.host.promote": return `Move ${action.host ?? "this host"} to the system service?`;
     case "security.admin-window.update": return `Set the browser admin window to ${keyLifetimeLabel((action.admin_window_minutes ?? 0) * 60)}?`;
     case "mesh.node.delete": return `Remove ${action.target ?? "this host"} from Mesh?`;
   }

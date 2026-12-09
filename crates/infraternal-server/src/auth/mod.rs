@@ -8,6 +8,8 @@
 pub(crate) mod account_events;
 pub(crate) use account_events::AccountSubscription;
 mod action_tap;
+/// The server's public addresses and passkey verifiers, swapped by a move (D478).
+pub(crate) mod addresses;
 mod binding;
 #[path = "../bootstrap_authorization.rs"]
 mod bootstrap_authorization;
@@ -63,14 +65,20 @@ mod people_removal;
 pub(crate) use extension_profiles::{ExtensionProfileRoute, extension_profile_route};
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
 pub use passkey_domain::PasskeyDomainRefusal;
+/// The signed-in browser's push notification routes (#770).
+mod push_settings;
 mod recovery;
 mod recovery_rotation;
 /// Short-lived confirmation receipts for destructive actions.
 pub(crate) mod reviews;
+/// The signed roster and the sealed roster anchor a browser reads (#580, D449).
+mod roster;
 /// QR unlock of a signed-in device (#609, D419).
 #[cfg(feature = "secrets")]
 mod secrets_unlock;
 mod security_settings;
+/// "Move to a new address": the move record, handoff, roster and end (D478, #784).
+pub(crate) mod server_move;
 mod sessions;
 mod setup;
 mod webauthn;
@@ -84,6 +92,7 @@ pub(crate) use crypto::{hash, session_incarnation};
 #[cfg(feature = "remote")]
 pub(crate) use http::cookie as session_cookie_from_headers;
 pub use sessions::Session;
+pub(crate) use sessions::primary_address;
 #[cfg(feature = "secrets")]
 pub(crate) use sessions::require_live_session_rusqlite;
 use sessions::{insert_session, require_live_session_tx};
@@ -100,6 +109,9 @@ mod migration_data_tests;
 /// Timestamp ordering and strict upgrade-history regression tests [D347].
 #[cfg(test)]
 mod migration_timestamp_tests;
+/// The guard that keeps old-address sessions out of every query on `sessions` (D478, #784).
+#[cfg(test)]
+mod session_query_guard_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -140,6 +152,20 @@ impl PromotionApproval {
     /// Credential evidence the writer checks under the SQLite writer lock.
     pub(crate) const fn passkey(&self) -> &VerifiedPasskey {
         &self.passkey
+    }
+
+    /// A test approval for `attempt` by `user`, for tests of what holds and spends one.
+    #[cfg(test)]
+    pub(crate) fn fixture(attempt: Uuid, user: &str) -> Self {
+        Self {
+            attempt,
+            passkey: VerifiedPasskey {
+                user: user.to_owned(),
+                credential: "fixture".to_owned(),
+                verified_at: 0,
+                expires: i64::MAX,
+            },
+        }
     }
 }
 
@@ -234,6 +260,11 @@ pub enum Error {
     Throttled,
     #[error("enrollment unavailable")]
     RemoteUnavailable,
+    /// A machine join cannot be approved while host connections (the CA) are
+    /// locked: nothing could sign its certificate (#799). The request stays
+    /// open, so the same link works after an unlock.
+    #[error("host connections are locked")]
+    JoinCaLocked,
     /// The QR unlock relay refused the call (#609).
     #[cfg(feature = "secrets")]
     #[error("unlock request refused")]
@@ -258,30 +289,25 @@ enum RpId<'a> {
     Settle(Option<&'a str>),
 }
 
-/// Build the passkey verifier for `rp_id` on exactly `origin`: no subdomain or port wildcard,
-/// so a ceremony from any other page is refused even when it shares the RP ID.
-fn verifier(rp_id: &str, origin: &url::Url) -> Result<Webauthn> {
-    WebauthnBuilder::new(rp_id, origin)
-        .map_err(|_| Error::Invalid)?
-        .rp_name("infraternal")
-        .build()
-        .map_err(|_| Error::Invalid)
-}
-
-/// One RP ID a registration ceremony offered: the browser's proof must verify against one of
-/// them, and the one it verifies against is the RP ID the new passkey belongs to.
+/// One RP ID a registration ceremony offered, with the verifier it started with: the
+/// browser's proof must verify against one of them, and the one it verifies against is the RP
+/// ID the new passkey belongs to. A move mid-ceremony cannot change it (D478).
 struct Offer {
     state: PasskeyRegistration,
     rp_id: Arc<str>,
     verifier: Arc<Webauthn>,
 }
 
-/// One pending registration ceremony: what it offered, for whom, and on whose authority.
+/// One passkey registration ceremony between its start and finish: who it is for, under which
+/// authority, and the verifiers it must finish with.
 struct Registration {
     /// The RP IDs offered, preferred first: one, or the parent and the host before the first
-    /// passkey of a server (`passkey_domain`, kayg 2026-12-09 "Browser decides").
+    /// passkey of a server (`passkey_domain`, kayg 2026-12-09 "Browser decides"). The finish
+    /// stores the passkey as one of the current address (`rp_id IS NULL`) only while the RP
+    /// ID it used is still offered; a move that started or ended in between refuses it
+    /// (D478, #784).
     offers: Vec<Offer>,
-    /// Whether finishing pins the RP ID used (`Verifiers::pins`).
+    /// Whether finishing pins the RP ID used (`Addresses::pins`).
     pins: bool,
     user: String,
     username: String,
@@ -305,6 +331,8 @@ enum LoginState {
     Identified(PasskeyAuthentication, String),
     Discoverable(DiscoverableAuthentication),
 }
+/// One passkey sign-in ceremony between its start and finish, bound to its browser and, for a
+/// per-action tap, to that one action.
 struct Login {
     state: LoginState,
     expires: i64,
@@ -316,6 +344,11 @@ struct Login {
     network: Option<std::net::IpAddr>,
     /// Start order (see [`Pending::started`]); eviction drops the lowest.
     order: u64,
+    /// The verifier this ceremony started with (D478). The finish uses it, never a newer one.
+    verifier: Arc<Webauthn>,
+    /// `None`: a passkey of the current address. `Some(rp_id)`: an old passkey of an open move,
+    /// used through Related Origin Requests. The finish accepts only a credential stored for it.
+    rp: Option<Arc<str>>,
 }
 #[derive(Default)]
 struct Pending {
@@ -347,15 +380,26 @@ pub struct Auth {
     /// the pool cannot open (it needs WAL); the session code then falls back
     /// to `pool`. See [`open_session_database`].
     db: Option<infraternal_db::Database>,
-    /// The passkey verifiers. Read for every ceremony; replaced once, when the first passkey
-    /// of a deployment settles which offered RP ID it uses ([`Auth::settle_passkey_domain`]).
-    verifiers: Arc<std::sync::RwLock<Arc<passkey_domain::Verifiers>>>,
-    origin: String,
+    /// The primary origin and, during a move, the previous one, with their passkey verifiers.
+    /// Read a snapshot with [`Auth::addresses`]; a move swaps it after its commit (D478).
+    addresses: addresses::SharedAddresses,
+    /// Held for writing by every change of the addresses (a move's start, end or startup
+    /// cancel) from before its transaction until after `set_addresses`, and for reading by
+    /// whoever needs the database and `addresses` to agree: a registration's finish and the
+    /// push to machines. Always taken before any database transaction, never inside one.
+    address_change: Arc<tokio::sync::RwLock<()>>,
+    /// One-use browser handoff codes of the open move (in memory, like ceremonies).
+    move_handoffs: Arc<Mutex<server_move::Handoffs>>,
+    /// Whether a registration pins the RP ID it used (`passkey_domain::pin_first`): true for
+    /// the server ([`Auth::for_server`]), false for the fixed-RP-ID constructor ([`Auth::new`]).
+    pins_passkey_domain: bool,
     /// Told when sign-ins ended, so direct node connections under them can be cut (#580).
     sign_out_observer: Arc<std::sync::OnceLock<SessionObserver>>,
     /// Told when activity moves a sign-in's deadline, so a direct connection
     /// waiting on that deadline can renew without an idle timer.
     session_extended_observer: Arc<std::sync::OnceLock<SessionObserver>>,
+    /// Told after a move starts or ends, so the runtime can push the address to machines (D478).
+    move_observer: Arc<std::sync::OnceLock<SessionObserver>>,
     system_service: bool,
     /// The live server paths are shown only before initial enrollment.
     setup_data_dir: Option<Arc<str>>,
@@ -380,6 +424,8 @@ pub struct Auth {
     join_approval_waiters: Arc<tokio::sync::Semaphore>,
     /// How many Argon2 recovery hashes and checks may run at once; every clone shares it.
     kdf: crypto::KdfBudget,
+    /// Push notifications to signed-in browsers for approvals and finished commands (#770).
+    pub(crate) push: crate::push::Push,
     /// Budget for unattended joins, independent of sign-in and approvals.
     #[cfg(feature = "remote")]
     join_key_rate: Arc<Mutex<join_key_rate::JoinKeyRate>>,
@@ -461,10 +507,34 @@ impl Auth {
         &self.pool
     }
 
-    /// Return the pinned public origin; HTTP proxy headers cannot override it.
+    /// Return the primary public origin; HTTP proxy headers cannot override it. During a move
+    /// this is the new address (D478); see [`Auth::addresses`] for the previous one.
     #[must_use]
-    pub fn origin(&self) -> &str {
-        &self.origin
+    pub fn origin(&self) -> Arc<str> {
+        self.addresses().primary.clone()
+    }
+
+    /// True when an `Origin` header value is exactly the primary origin. Every browser route
+    /// uses this; only the move routes also look at the previous origin.
+    #[must_use]
+    pub fn is_origin(&self, origin: Option<&str>) -> bool {
+        self.addresses().is_primary(origin)
+    }
+
+    /// A consistent snapshot of the server's addresses and verifiers.
+    pub(crate) fn addresses(&self) -> Arc<addresses::Addresses> {
+        self.addresses
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Publish new addresses after the commit that decided them.
+    pub(crate) fn set_addresses(&self, next: addresses::Addresses) {
+        *self
+            .addresses
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next);
     }
 
     /// Bind setup instructions to the live server's service scope and socket directory.
@@ -511,6 +581,9 @@ impl Auth {
     /// Migrate storage and pin `WebAuthn` to an HTTPS RP origin without wildcard ports/subdomains.
     /// `rp_id` is used as given and never stored; the server itself starts through
     /// [`Auth::for_server`], which settles and pins the RP ID instead.
+    ///
+    /// `origin` is the configured address. When the database records a move that involves this
+    /// address, the move decides the addresses instead (see `server_move::startup_addresses`).
     pub async fn new(pool: SqlitePool, rp_id: &str, origin: &str) -> Result<Self> {
         Self::build(pool, RpId::Fixed(rp_id), origin).await
     }
@@ -526,39 +599,25 @@ impl Auth {
         Self::build(pool, RpId::Settle(named), origin).await
     }
 
-    /// The verifiers in use now. A cheap snapshot: callers keep it for one ceremony step.
-    fn verifiers(&self) -> Arc<passkey_domain::Verifiers> {
-        // A panic while holding the lock cannot leave a half-written snapshot behind.
-        self.verifiers
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// The verifier for sign-ins: the settled RP ID (before the first passkey there is nothing
-    /// to sign in with, so the preferred one).
-    fn webauthn(&self) -> Arc<Webauthn> {
-        self.verifiers().current.clone()
-    }
-
-    /// After a registration for `rp_id` committed, drop the RP ID it did not use.
+    /// After a registration for `rp_id` committed, stop offering the RP ID it did not use.
+    /// The caller holds `address_change` for reading, so no move can swap in between.
     fn settle_passkey_domain(&self, rp_id: &str) {
-        let mut verifiers = self
-            .verifiers
+        let mut addresses = self
+            .addresses
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(settled) = verifiers.settle(rp_id) {
-            *verifiers = Arc::new(settled);
+        if let Some(settled) = addresses.settled(rp_id) {
+            *addresses = Arc::new(settled);
         }
     }
 
     /// The RP IDs the next registration offers: the preferred one and the fallback, if any.
     #[cfg(test)]
     pub(crate) fn offered_passkey_domains(&self) -> (String, Option<String>) {
-        let verifiers = self.verifiers();
+        let addresses = self.addresses();
         (
-            verifiers.rp_id.to_string(),
-            verifiers
+            addresses.rp_id.to_string(),
+            addresses
                 .fallback
                 .as_ref()
                 .map(|(rp_id, _)| rp_id.to_string()),
@@ -566,18 +625,9 @@ impl Auth {
     }
 
     /// Shared body of [`Auth::new`] and [`Auth::for_server`]: check the origin, migrate, then
-    /// fix the RP ID and build its verifier.
+    /// fix the RP ID and build the addresses with their verifiers.
     async fn build(pool: SqlitePool, rp_id: RpId<'_>, origin: &str) -> Result<Self> {
-        let url = url::Url::parse(origin).map_err(|_| Error::Invalid)?;
-        if url.scheme() != "https"
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(Error::Invalid);
-        }
+        let (_, _, host) = addresses::parse_origin(origin)?;
         migration_compat::normalize_production_index(&pool).await?;
         let db = open_session_database(&pool).await?;
         if let Some(db) = &db {
@@ -589,32 +639,21 @@ impl Auth {
             // SQLx fixtures without an on-disk WAL keep their existing connection and runner.
             migration_compat::MIGRATIONS.run(&pool).await?;
         }
-        // The pin lives in a migrated column, so the verifier is built after the migrations.
-        let pins = matches!(rp_id, RpId::Settle(_));
-        let choice = match rp_id {
-            RpId::Fixed(rp_id) => Ok(passkey_domain::Choice {
-                rp_id: rp_id.to_owned(),
-                fallback: None,
-            }),
-            RpId::Settle(named) => match url.host_str() {
-                Some(host) => passkey_domain::settle(&pool, host, named).await,
-                None => Err(Error::Invalid),
+        // The pin lives in a migrated column, so the addresses are built after the migrations.
+        let pins_passkey_domain = matches!(rp_id, RpId::Settle(_));
+        let configured = match rp_id {
+            RpId::Fixed(rp_id) => addresses::Addresses::single(rp_id, origin),
+            RpId::Settle(named) => match passkey_domain::settle(&pool, &host, named).await {
+                Ok(choice) => addresses::Addresses::offering(
+                    &choice.rp_id,
+                    choice.fallback.as_deref(),
+                    origin,
+                ),
+                Err(error) => Err(error),
             },
         };
-        let verifiers = choice.and_then(|choice| {
-            let fallback = match choice.fallback {
-                Some(host) => Some((Arc::from(host.as_str()), Arc::new(verifier(&host, &url)?))),
-                None => None,
-            };
-            Ok(passkey_domain::Verifiers {
-                current: Arc::new(verifier(&choice.rp_id, &url)?),
-                rp_id: Arc::from(choice.rp_id),
-                fallback,
-                pins,
-            })
-        });
-        let verifiers = match verifiers {
-            Ok(verifiers) => verifiers,
+        let configured = match configured {
+            Ok(configured) => configured,
             Err(error) => {
                 if let Some(db) = &db {
                     db.close().await;
@@ -631,13 +670,25 @@ impl Auth {
         // Read before this process writes any Activity: the newest stored row anchors the
         // key prune's idea of the time (see `keys::KeyPrune`).
         let key_prune = Arc::new(keys::KeyPrune::at_start(&pool).await?);
+        let addresses: addresses::SharedAddresses = Arc::new(std::sync::RwLock::new(Arc::new(
+            server_move::startup_addresses(&pool, configured).await?,
+        )));
+        // The push contact (the VAPID subject) follows the address this process answers on, which
+        // a move changes while the server runs (D478).
+        let push = crate::push::Push::new(
+            pool.clone(),
+            crate::push::Subject::Current(addresses.clone()),
+        );
         Ok(Self {
             pool,
             db,
-            verifiers: Arc::new(std::sync::RwLock::new(Arc::new(verifiers))),
-            origin: url.origin().ascii_serialization(),
+            addresses,
+            address_change: Arc::default(),
+            move_handoffs: Arc::default(),
+            pins_passkey_domain,
             sign_out_observer: Arc::default(),
             session_extended_observer: Arc::default(),
+            move_observer: Arc::default(),
             system_service: false,
             setup_data_dir: None,
             admin_window,
@@ -653,6 +704,7 @@ impl Auth {
             inbox_role_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
             kdf: crypto::KdfBudget::new(),
+            push,
             #[cfg(feature = "remote")]
             join_key_rate: Arc::default(),
             #[cfg(feature = "remote")]

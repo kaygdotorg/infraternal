@@ -11,6 +11,12 @@ Run `bun test` from this directory. For an unsigned developer preview, run
 Chromium, load the first directory unpacked. In Firefox, load the second
 directory's manifest through `about:debugging`.
 
+`bun run build.ts --server <output>` makes the same build plus one zip
+per browser, `infraternal-browser-extension-chromium.zip` and
+`-firefox.zip`, with no update feed. The release's web payload carries
+them (`scripts/release/web-archive`), so every server offers its own
+build at `/downloads/` and the install steps page links there (#784).
+
 One package works with any server (#580, owner 2026-12-08). It installs
 with no host access. The first toolbar press opens the setup page
 (`src/setup.ts`), which fills in the address of the tab the person was on
@@ -66,17 +72,21 @@ exact origin. Browser update checks are periodic. Verify the installed
 version before switching the test node.
 
 **Manual check before each extension release (#580).** The browser's own
-"Allow" prompt is browser chrome that automation cannot press, so the E2E
+"Allow" prompt is browser chrome that page automation cannot press, so the E2E
 (`apps/tracer/real/extension-connect.spec.ts`) grants host access up front
-and the `permissions.onAdded` path is covered only by unit tests. Run this by
-hand in current Chrome (or another Chromium-based browser) and in Firefox:
+and the `permissions.onAdded` path is covered only by unit tests. On Chromium,
+`apps/tracer/real/extension-setup-prompt.spec.ts` answers the real prompt
+with the keyboard on a display (`xvfb-run` and `xdotool`; it skips without
+them): refuse, allow, change server, Disconnect (#784). Firefox has no such
+spec. Run this by hand in Firefox, and in current Chrome when the spec cannot:
 
 1. Load the new package. Open infraternal and go to Settings → You → Browser
    Extension. It says **Not found**.
 2. Press the toolbar button, then **Allow and open**. The browser's real
    prompt names exactly that one server. Allow it.
 3. Without reloading, the tab that was already open says **Connect this
-   browser**. Connect, then Disconnect.
+   browser**. Connect, then Disconnect: the row says **Not found**, and the
+   browser's extension details no longer list that server.
 4. In the setup page, change to a second server and allow it. A page of the
    second server finds the extension, and a page of the first one no longer
    does.

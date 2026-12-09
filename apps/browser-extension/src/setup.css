@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* The one rule the extension's setup page adds to the product's sign-in screen (#784).
+ *
+ * Everything else on the page comes from the product's own stylesheets, which build.ts writes into setup.css before
+ * this file: the root and font faces (apps/tracer/style.css, region "root"), the design tokens, the focus ring and
+ * the glass material (packages/ui/styles.css, regions "tokens", "base" and "overlay"), and the sign-in card itself
+ * (apps/tracer/auth.css, whole). Nothing here may restate a token or a component rule: a change in the product must
+ * reach this page by itself (owner 2026-12-09: "make sure you are reusing components … so that the look does not
+ * diverge"). setup-style.test.ts checks that. */
+
+/* The server's address inside a sentence: the same ink as the sentence's strongest words, at the label weight. */
+.setup-origin { color: var(--fg); font-weight: var(--fw-label); overflow-wrap: anywhere; }

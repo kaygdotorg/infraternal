@@ -10,6 +10,12 @@
 # precompressed .br/.gz copies), as plain files and folders only: no links, no owners,
 # no modes beyond 0644/0755, and one fixed time, so the same tree packs to the same
 # bytes. The server's unpacker refuses anything else.
+#
+# It also holds the browser extension, one zip per browser under downloads/ (#784), so
+# every server offers the extension built from its own release at a fixed address:
+# /downloads/infraternal-browser-extension-chromium.zip and -firefox.zip. The install
+# steps page links there. The extension's signer WASM builds into CARGO_TARGET_DIR,
+# which the release build already sets.
 set -euo pipefail
 [[ $# == 1 ]] || { printf 'usage: scripts/release/web-archive <output file>\n' >&2; exit 2; }
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -19,6 +25,13 @@ scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 (cd "$root/apps/tracer" && bun install --frozen-lockfile >&2 && TRACER_DIST="$scratch/web" bun run build >&2)
 [[ -f "$scratch/web/index.html" ]] || { printf 'the web build has no index.html\n' >&2; exit 1; }
+(cd "$root/apps/browser-extension" && bun run build.ts --server "$scratch/extension" >&2)
+mkdir "$scratch/web/downloads"
+for browser in chromium firefox; do
+    package="infraternal-browser-extension-$browser.zip"
+    [[ -f "$scratch/extension/$package" ]] || { printf 'the extension build has no %s\n' "$package" >&2; exit 1; }
+    cp -- "$scratch/extension/$package" "$scratch/web/downloads/$package"
+done
 if find "$scratch/web" ! -type f ! -type d | grep -q .; then
     printf 'the web build holds something that is not a file or a folder\n' >&2; exit 1
 fi

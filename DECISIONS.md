@@ -1978,6 +1978,7 @@ access (#341 B19).
        following is wrong: an app that refuses the size (sized as close as it
        allows), or local input on the machine in the last minute (it snaps to
        size once the machine is idle).
+       *Amended by D494: the window no longer returns to its original size.*
 209. **Mesh pages and Access (owner, 2026-10-09, grill round 1):**
      - **Pages:** Machines (landing list), Map (the canvas view), Names &
        routes; Mesh settings live in the global Settings (round 2).
@@ -5818,8 +5819,12 @@ access (#341 B19).
      - **Key storage.** Proxy keys come from a small KeePass vault on the
        proxy node. The AI agent uses keys through the proxy and never reads
        them.
-     - **Node separation.** The AI agent's own machine may never hold the
-       proxy role.
+     - **Node separation.** *Dropped by the owner on 2026-12-09 (#830).* The
+       line said the AI agent's own host may never hold the proxy role. It
+       contradicted D439, which says the proxy should not care about AI
+       agents. kayg: "why do we care about this? ultimately where the user
+       chooses to run harnesses is not in our control?" Asked whether to
+       drop the line, kayg chose "Drop the line".
      - **Grants.** Grants come from the app only (D410, no exception).
      - *Amended by D439.*
 
@@ -6865,9 +6870,16 @@ access (#341 B19).
      - Hosted instances start only after the untrusted-server work (D432)
        removes the path through the server, so the operator sees no
        terminal or window traffic.
-     - Open: whether the chosen name is the permanent address (Q4).
+     - Open: whether the chosen name is the permanent address (Q4); settled
+       by the amendment below.
      - **Rejected:** keeping D2 as written; waiting for the PSL; one wildcard
        certificate at a decrypting edge; starting before D432.
+     - **Amendment (owner, 2026-12-09, #784, G3):** "agreed" to Q4 (a). The
+       name a person picks is the address (for example
+       `kayg.my.infraternal.cloud`). A rename is a move to a new address
+       (D478). A released name is never given to anyone else.
+       - **Rejected:** a permanent random address with the chosen name only
+         inside the app.
 478. **"Move to a new address" (owner, 2026-12-07, #784):** "agreed" to
      J1961 Q7 and Q8, for self-hosted and hosted servers. Each browser hands
      its keys and session over through the old address during the move
@@ -6879,6 +6891,26 @@ access (#341 B19).
      - **Rejected:** Related Origin Requests only (the old address would serve
        its list forever); a clean break (D113's 24-hour wait for everyone);
        a fixed 30-day window.
+     - **Amendment (owner, 2026-12-08, #784, J1971 mockup Q1-Q5):** our own
+       instance moves from ssh.kayg.org to kayg.my.infraternal.cloud with this
+       feature ("build the D478 feature and move with it"; no manual move).
+       - **M1, early end:** "Allow early end." The owner can end the move
+         window at any time, after seeing who would lose access, with one
+         passkey tap. This replaces "at the earliest when everyone has moved
+         or after 30 days".
+       - **M2, new passkey at once:** "Required at once." The first sign-in at
+         the new address makes you create the new passkey before anything
+         else. No "Later", no reminder banner. Related Origin Requests still
+         carry that first sign-in. Restated by the owner on 2026-12-09
+         (#784, G2): "agreed on all except M2, we shouldn't delay making new
+         passkeys".
+       - **M3, recovery wait stays:** "Keep D113's 24 h wait" for a
+         recovery-key sign-in during a move. The QR from a signed-in device
+         is the quick path.
+       - **M4, handoff screen:** the old address shows a short handoff screen
+         naming the new address, not a silent redirect.
+       - **M5, two taps:** one owner passkey tap to start the move and one to
+         end it.
 479. **Jumbo tunnel MTU gets a later study (owner, 2026-12-07, #787):**
      "agreed" to J1970 Q3. A larger tunnel MTU gave +44% (MTU 8920: 9.0
      against 6.24 Gbit/s on the perf VM), but only where the path carries
@@ -7086,6 +7118,23 @@ access (#341 B19).
        authority (a forged permit reads the shell over the "end-to-end"
        path); keeping D8 with D427 as a goal; a separate web origin for the
        app; a plain-tab notice; any exemption or opt-in server-visible mode.
+492. **Sidebar: a host's sessions are its children, and a tap on the host
+     folds them (owner, 2026-12-08, #691):** on production, "shouldn't shell
+     be indented under hd01? if it belongs to it?" and "please make the
+     sidebar start from the top insead of being center aligned". Asked how a
+     host folds, the owner chose "Tap folds" (J691s option c).
+     - In the sidebar a session sits one level under its host, on a branch
+       that hangs from the host. The list starts at the top of its block at
+       every height, never centred.
+     - Tapping a host row folds or unfolds its sessions. The fold is kept
+       per host on each device. Return and Space fold too; Left folds, Right
+       unfolds. The motion is the shared ease-out (at most 300 ms), and
+       instant from the keys.
+     - Opening the machine moves to the host row's menu ("Open machine"; a
+       long press or right click opens the menu). This amends, for the
+       sidebar only, the 2026-12-06 answer that a tap on a host's name opens
+       that machine.
+     - **Rejected:** no per-host fold; a separate chevron beside the name.
 493. **`infraternal windows` puts things on your screen (owner, 2026-12-08,
      #797; amends D314's canvas bullet and its `split`/`close-window`
      renames, keeps D288's boundaries):** asked with full context, kayg
@@ -7120,3 +7169,56 @@ access (#341 B19).
        small badge on that edge points at the window. A click on the badge
        brings the window into view and does not move the keys. Motion is
        ease-out, at most 300 ms (TASTE).
+494. **Screen windows, round 3: each window does what it can, and an app
+     window keeps its size (owner, 2026-12-09, #580; amends D208 A2,
+     extends D294, D343, D349, D351 and D452):** the JSCREEN-UX grill
+     (Q-S1 to Q-S13 on #580) followed kayg's review of the J1967b mockup:
+     "why does it need to go back to its original size? Like, why is that a
+     thing?" Everything below is approved for building except Q-S11, which
+     is still open.
+     - **An app window keeps its size on close (Q-S4, amends D208 A2):**
+       "agreed". When the stream closes, the Mac window keeps the size the
+       viewer last gave it. It is moved back onto the visible screen only if
+       it would otherwise be off screen, and it is never resized back. The
+       failure toast for a refused restore goes away. Rejected: restoring
+       every time, and restoring only when our size is far from usable.
+     - **The screen window's row (Q-S1):** "agreed". Display, Size,
+       Quality, Send keys, Files, Watch only and More, then maximise and
+       close. More holds Screenshot, Lock and Settings for this host. kayg
+       added: "we need to make a screenshot prettifying feature later called
+       infraternal-studio (we called it share studio during the beginning of
+       the project i think with infrafetch for system info only)" (#94,
+       #95).
+     - **No split on windows that show a picture (Q-S2):** "yes!". Screen,
+       VNC and app windows have no split. Their real "another window" is
+       another display beside (D294 Q17) or another window of the same app.
+     - **Split on pages (Q-S3):** "agreed". Split stays only where it opens
+       something different (Docs: another page; lists: the chosen item) and
+       goes where it would only make a copy.
+     - **A new app window (Q-S5):** "agreed". Only through the app's own
+       New Window menu item, pressed through Accessibility. The row is
+       hidden when the app has none. ⌘N is never sent as a fallback.
+     - **Quality in the row (Q-S6):** "agreed". Automatic, Sharp or
+       Smooth, marked when not Automatic (D294 Q11).
+     - **Files is infradrop (Q-S7):** "agreed: infradrop". The file-sending
+       feature (D294 Q19's "infraternal Drop") is named infradrop. The Files
+       button is its place until infradrop is designed.
+     - **Curtain later (Q-S8):** "agered, let's get the basics first. i
+       still haven't been able to test one end to end sceren sharing sessino
+       from my own mac". D293 Q16 stands.
+     - **The whole screen does not follow the window yet (Q-S9):**
+       "agreed". Fit, 1:1 and snap now. A virtual display is measured in a
+       later job and comes back as a choice.
+     - **Host chips (Q-S10, Q-S12):** a host name in a sentence is the
+       shared host chip. Its card shows a host in the mesh with a live
+       picture (about one frame a second, only while the card is open, and
+       only for people allowed to view that screen) and CPU, memory, disk,
+       load and uptime: "agreed, that would be sick!". A host outside the
+       mesh shows what is known from outside and "Add to the mesh". On
+       where chips appear (Q-S12), kayg asked "screenshot?" and was shown
+       the captures.
+     - **Phone extras (Q-S13):** "agreed". Quality, Files, Watch only and
+       More go in the machine pill's menu, which needs the shell to accept a
+       window's own rows.
+     - **Open (Q-S11):** what clicking a host chip opens. kayg asked
+       "where would it take us?". Not built until answered.

@@ -362,6 +362,9 @@ export function createGroupedList(options: GroupedListOptions): GroupedList {
       const signature = JSON.stringify(groups);
       if (signature !== drawn) {
         drawn = signature;
+        // The rows change: an open row menu floats over the stage, outside this list, and its actions were made for the
+        // rows it was opened on (a copy action holds its value), so it closes rather than outliving them.
+        menu?.close();
         const focused = root.contains(document.activeElement) ? (document.activeElement as Element).closest<HTMLElement>(".ui-grouped-row")?.dataset.id : undefined;
         root.replaceChildren(...groups.map((group) => {
           const { root: section, card } = createInsetGroup(group.heading);

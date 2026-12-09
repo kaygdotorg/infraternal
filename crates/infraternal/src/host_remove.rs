@@ -149,13 +149,6 @@ fn command_result(value: Value, finish: bool, machine: bool) -> CommandResult<Va
     result
 }
 
-/// The TLS client for the removal routes: the connector `sign-in` and the hosted actions use,
-/// so all of them trust the host's public CA bundle even when the linked OpenSSL's default paths
-/// hold no roots (a vendored build names its build prefix). TLS 1.3, peer and hostname
-/// verification, HTTP/1.1 ALPN.
-fn removal_tls_connector() -> io::Result<openssl::ssl::SslConnector> {
-    crate::remote::outbound_tls_connector(None).map_err(|_| denied())
-}
 fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
@@ -174,17 +167,11 @@ async fn request(server: &str, cookie: &str, path: &str, body: Value) -> io::Res
         return Err(denied());
     }
     let name = url.host_str().ok_or_else(denied)?;
-    let ssl = removal_tls_connector()?
-        .configure()
-        .map_err(|_| denied())?
-        .into_ssl(name)
-        .map_err(|_| denied())?;
+    let connector = crate::remote::outbound_tls_connector(None).map_err(|_| denied())?;
     let socket =
         tokio::net::TcpStream::connect((name, url.port_or_known_default().ok_or_else(denied)?))
             .await?;
-    let mut stream = tokio_openssl::SslStream::new(ssl, socket).map_err(|_| denied())?;
-    std::pin::Pin::new(&mut stream)
-        .connect()
+    let stream = crate::remote::connect_public_https(&connector, name, socket)
         .await
         .map_err(|_| denied())?;
     let (mut sender, connection) =
@@ -297,50 +284,5 @@ mod tests {
         assert_eq!(human.state, crate::cli::output::CommandState::Ready);
         let machine = super::command_result(value, true, true);
         assert_eq!(machine.data["left"], serde_json::json!(["infraternal0"]));
-    }
-
-    /// Found on the test server (#303, J94f): `remove-host` refused every step, its dry run
-    /// included, while the same session's browser dry run succeeded. With `SSL_CERT_FILE` set to
-    /// the system bundle the same binary removed the host. A vendored OpenSSL's default paths
-    /// name its build prefix and hold no roots on the host; J94e fixed the same defect for the
-    /// hosted actions (`2f0f4a007`). The child run points OpenSSL's defaults at nothing, so
-    /// only explicitly loaded roots count.
-    #[test]
-    fn removal_trusts_the_host_ca_bundle() {
-        if infraternal_plugin_api::tls_roots::first_present().is_none() {
-            return;
-        }
-        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args([
-                "--exact",
-                "host_remove::tests::removal_trust_probe",
-                "--ignored",
-                "--test-threads=1",
-            ])
-            .env(
-                "SSL_CERT_FILE",
-                "/nonexistent/infraternal-no-default-roots.pem",
-            )
-            .env("SSL_CERT_DIR", "/nonexistent/infraternal-no-default-roots")
-            .output()
-            .expect("run the trust probe");
-        let output = String::from_utf8_lossy(&child.stdout);
-        assert!(
-            child.status.success() && output.contains("1 passed"),
-            "host removal has no trust roots without OpenSSL's defaults:\n{output}"
-        );
-    }
-
-    /// Run only by `removal_trusts_the_host_ca_bundle`, with OpenSSL's defaults unset.
-    #[test]
-    #[ignore = "child of removal_trusts_the_host_ca_bundle"]
-    fn removal_trust_probe() {
-        let ssl = super::removal_tls_connector()
-            .expect("removal TLS connector")
-            .configure()
-            .expect("TLS configuration")
-            .into_ssl("ssh.kayg.org")
-            .expect("TLS session");
-        assert!(!ssl.ssl_context().cert_store().all_certificates().is_empty());
     }
 }

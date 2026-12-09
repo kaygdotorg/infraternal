@@ -62,9 +62,8 @@ pub fn token_seed() -> u64 {
 /// An unpredictable token for a check whose answer can switch an established path.
 #[must_use]
 pub fn challenge() -> Option<u64> {
-    let bytes = ring::rand::generate(&ring::rand::SystemRandom::new())
-        .ok()?
-        .expose();
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).ok()?;
     Some(u64::from_be_bytes(bytes))
 }
 /// Length of every probe: kind, three zero bytes, a big-endian 64-bit token.

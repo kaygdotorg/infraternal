@@ -255,6 +255,7 @@ impl Registry {
                 kind: infraternal_plugin_api::server_path::ServerLinkKind::Local,
                 endpoint: None,
                 source_port: None,
+                https_notice: None,
                 reason: infraternal_plugin_api::server_path::ServerLinkReason::Local,
             });
         }
@@ -1376,7 +1377,10 @@ fn result_json(reply: &[u8]) -> io::Result<Vec<u8>> {
             call_id: 1,
             ok: false,
             ..
-        } => Err(io::ErrorKind::PermissionDenied.into()),
+        } => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            ActionRefused,
+        )),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }
@@ -1414,6 +1418,23 @@ async fn send_request(state: &Path, action: &str, input: &[u8]) -> io::Result<Un
     .await
     .map_err(|_| io::ErrorKind::TimedOut)?
 }
+
+/// Tags the error [`call`] and [`stream`] return when the infraternal agent answered but a
+/// component refused the action (#795).
+///
+/// The kind stays `PermissionDenied`, so callers that only look at the kind behave as before.
+/// A caller that downcasts can tell "the agent refused this action" apart from "this account
+/// may not use this agent", which share that kind and used to be reported the same way.
+#[derive(Debug)]
+pub struct ActionRefused;
+
+impl std::fmt::Display for ActionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the infraternal agent refused the action")
+    }
+}
+
+impl std::error::Error for ActionRefused {}
 
 const MAX_PENDING: usize = 32;
 /// How long a terminal open waits for room in the plugin worker's queue before it is refused (#562).
@@ -2090,6 +2111,7 @@ mod tests {
         drop(service);
         let _ = std::fs::remove_dir_all(&directory);
     }
+    /// Apply retained path intent and report the observed transport without starting extra work.
     #[tokio::test]
     async fn retained_path_and_observed_transport_cross_the_lazy_worker() {
         use infraternal_plugin_api::server_path::{ServerLink, ServerLinkKind, ServerLinkReason};
@@ -2106,6 +2128,7 @@ mod tests {
             kind: ServerLinkKind::Fallback,
             endpoint: Some("127.0.0.1:7443".parse().unwrap()),
             source_port: None,
+            https_notice: None,
             reason: ServerLinkReason::MeshRefused,
         };
         registry.set_server_link(observed.clone());

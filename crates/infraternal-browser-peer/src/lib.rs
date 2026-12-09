@@ -40,6 +40,8 @@
 /// key exchange plus a composite node identity proof, which together yield the WireGuard
 /// preshared key (D434).
 pub mod pq;
+/// The tab's roster pin: node identity keys come only from the passkey-signed roster (D449).
+pub mod roster;
 
 use std::sync::Arc;
 

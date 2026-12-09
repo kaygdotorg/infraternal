@@ -1,11 +1,12 @@
 //! Where to find the operating system's public TLS roots (#483).
 //!
 //! The binaries link a vendored OpenSSL, whose built-in default path names the
-//! build machine's prefix, which usually does not exist on the host. Each
-//! public-root TLS client enables the `tls-roots` feature and gets a fresh
-//! store from `public_root_store`. It loads only the first fixed bundle that
-//! exists and passes root ownership and permission checks, so OpenSSL's
-//! environment-selected defaults are not kept.
+//! build machine's prefix, which usually does not exist on the host.
+//! OpenSSL clients use `public_root_store` and rustls clients use `first_present`.
+//! Both load the first fixed bundle that passes root ownership and permission
+//! checks and ignore paths selected through the environment. The one exception
+//! is the test-only `test-trust-anchor` build: both kinds of client then also
+//! trust the file named by its variable (`test_trust_anchor_file`).
 //!
 //! The list is in order. The Linux distributions come first, then
 //! `/etc/ssl/cert.pem`, the bundle macOS ships (also on Alpine and the BSDs,
@@ -81,6 +82,27 @@ pub fn public_root_store_builder() -> Result<X509StoreBuilder, ErrorStack> {
     Ok(store)
 }
 
+/// The PEM file of extra test roots a rustls public-root client must trust (#795, D434).
+///
+/// OpenSSL clients get the test anchor inside [`public_root_store`]. Public HTTPS on
+/// rustls (`infraternal_link::public_https`) builds its own root store from
+/// [`first_present`], so it asks here for the same anchor file and applies the same
+/// rule: a named file that cannot be read, holds no certificates or is not PEM leaves
+/// the store empty, so nothing verifies. Always `None` unless this crate is built with
+/// the test-only `test-trust-anchor` feature, so shipped builds carry neither the
+/// switch nor the variable name.
+#[must_use]
+pub fn test_trust_anchor_file() -> Option<std::ffi::OsString> {
+    #[cfg(feature = "test-trust-anchor")]
+    {
+        test_trust_anchor::file()
+    }
+    #[cfg(not(feature = "test-trust-anchor"))]
+    {
+        None
+    }
+}
+
 /// A test-only way to trust the CA of a disposable test server from every public-root client
 /// (#355, #483, #795).
 ///
@@ -101,10 +123,15 @@ mod test_trust_anchor {
     /// Names the PEM file whose certificates are trusted in addition to the public bundle.
     const VARIABLE: &str = "INFRATERNAL_TEST_TRUST_ANCHOR";
 
+    /// The anchor file named in the environment, if any.
+    pub(super) fn file() -> Option<std::ffi::OsString> {
+        std::env::var_os(VARIABLE)
+    }
+
     /// Add the named anchor's certificates. `Ok(true)` when none is named or all were added;
     /// `Ok(false)` when the named file is unreadable, empty or not PEM, so the caller fails closed.
     pub(super) fn add(store: &mut X509StoreBuilder) -> Result<bool, ErrorStack> {
-        let Some(path) = std::env::var_os(VARIABLE) else {
+        let Some(path) = file() else {
             return Ok(true);
         };
         let Some(roots) = std::fs::read(path)

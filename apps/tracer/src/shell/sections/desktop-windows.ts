@@ -32,7 +32,6 @@ function targetOf(machine: HostEntry, entry: Entry): WindowTarget {
 export function registerDesktopWindows(registry: WindowRegistry, sessions: SessionService, adapter: AppWindowsAdapter): void {
   registry.register({
     section: "app-windows", kind: "inventory", title: "Screen sharing", icon: SECTION_ICON.windows!,
-    quietHeading: true,
     navigation: () => adapter.available() ? "" : undefined,
     route: suffixRoute([]),
     mount: (context) => mountDesktop(context, sessions, adapter),
@@ -53,7 +52,8 @@ export function registerDesktopWindows(registry: WindowRegistry, sessions: Sessi
 
 /** Defers the desktop decoder and its dedicated connection until a desktop view is actually opened. */
 async function mountDesktop(context: ViewContext, sessions: SessionService, adapter: AppWindowsAdapter): Promise<MountedView> {
-  const { Machines } = await import("../../canvas/appwin/machines");
+  // The machines module stays out of the first load: it arrives with the first desktop view.
+  const { Machines, STALE_MS } = await import("../../canvas/appwin/machines");
   if (context.signal.aborted) return { dispose() {} };
   if (!adapter.available()) {
     context.body.textContent = adapter.serverCan()
@@ -63,21 +63,20 @@ async function mountDesktop(context: ViewContext, sessions: SessionService, adap
   }
   const machines = new Machines(adapter.connection, () => sessions.hosts().filter((host) => !host.state));
   const view = context.target.kind === "inventory"
-    ? mountInventory(context, machines, sessions)
+    ? mountInventory(context, machines, sessions, STALE_MS)
     : await mountSource(context, machines, sessions, adapter);
   const off = adapter.onChange(() => { if (!adapter.available() && !context.signal.aborted) context.close(); });
   return { ...view, dispose() { off(); view.dispose(); machines.dispose(); } };
 }
 
-/** Shows one real snapshot per user request. The desktop protocol has no change subscription for this list. */
-function mountInventory(context: ViewContext, machines: Machines, sessions: SessionService): MountedView {
-  const heading = document.createElement("h1");
-  heading.textContent = "Screen sharing";
-  const refresh = document.createElement("button");
-  refresh.className = "ui-button";
-  refresh.type = "button";
-  refresh.textContent = "Refresh";
-  refresh.addEventListener("click", () => machines.refreshAll(), { signal: context.signal });
+/**
+ * The Screen sharing page: every Mac's apps and screens, kept live while the page is on screen. It polls the machines (`Machines.poll`,
+ * every 2 s, nothing while the browser tab is hidden), asks a Mac that comes back online at once and backs off from one that keeps
+ * failing, so there is no Refresh button (TASTE, owner 2026-12-09: "refresh is anti-UX"). The heading is the page shell's own
+ * (frame.ts): this view draws none. `staleMs` is how old a copy may be when the host list changes; it is `STALE_MS`, passed in so
+ * that the machines module stays out of the first load.
+ */
+function mountInventory(context: ViewContext, machines: Machines, sessions: SessionService, staleMs: number): MountedView {
   const notice = document.createElement("p");
   notice.setAttribute("role", "status");
   let targets = new Map<string, WindowTarget>();
@@ -92,7 +91,7 @@ function mountInventory(context: ViewContext, machines: Machines, sessions: Sess
     onExit: (direction) => { if (direction === "right") open(list.selected); },
     wheelSwipe: false,
   });
-  context.body.append(heading, refresh, notice, list.root);
+  context.body.append(notice, list.root);
   /** Paints host replies only when they arrive or availability changes. */
   const paint = (): void => {
     const hosts = machines.streamable();
@@ -101,7 +100,7 @@ function mountInventory(context: ViewContext, machines: Machines, sessions: Sess
       const state = machines.state(machine.id);
       const entries = state?.inventory ? [...state.inventory.windows, ...state.inventory.screens] : [];
       const detail = machine.direct === false ? "Add this host again to use screen sharing."
-        : state?.status === "error" ? "Could not get screens and apps. Check the host and refresh."
+        : state?.status === "error" ? "Could not get screens and apps. Make sure the Mac is awake and online; this list tries again by itself."
         : state?.inventory?.permissions.screenRecording === false ? "Allow Screen Recording on this Mac."
         : state?.status === "ready" ? "No screens or apps."
         : "Looking for screens and apps.";
@@ -119,10 +118,19 @@ function mountInventory(context: ViewContext, machines: Machines, sessions: Sess
     list.set(groups, list.selected);
   };
   const offMachines = machines.onChange(paint);
-  const offHosts = sessions.onChange(() => { machines.refreshAll(); paint(); });
-  machines.refreshAll();
+  // A host that appears or comes back online is asked at once (`refreshAll` knows which); the rest keep their poll or backoff.
+  const offHosts = sessions.onChange(() => { machines.refreshAll(staleMs); paint(); });
+  /** Stops the poll while the window is out of sight; `undefined` when it is not polling. */
+  let stopPoll: (() => void) | undefined = machines.poll();
   paint();
-  return { focus: list.focus, dispose() { offMachines(); offHosts(); list.dispose(); } };
+  return {
+    focus: list.focus,
+    setVisible(visible) {
+      if (visible && !stopPoll) stopPoll = machines.poll();
+      else if (!visible && stopPoll) { stopPoll(); stopPoll = undefined; }
+    },
+    dispose() { stopPoll?.(); offMachines(); offHosts(); list.dispose(); },
+  };
 }
 
 /** Rechecks the source against its host before attaching, including after following a direct link. */

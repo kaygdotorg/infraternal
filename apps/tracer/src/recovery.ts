@@ -94,7 +94,7 @@ export function mountRecovery(host: HTMLElement, back: () => void,
     pane.querySelector<HTMLElement>(".auth-lede")!.textContent = [
       "Enter your username and the 24 words you saved. You can paste the whole key into any word field.",
       serverReady ? "Recovery is ready. You can now create a replacement passkey." : "Recovery waits 24 hours. A signed-in device can cancel it. You can close this page and resume with your words in any browser. The original deadline stays the same.",
-      "Your new passkey will protect the same account key. Your saved SSH keys stay accessible.",
+      "Your saved SSH keys stay as they are.",
       "Your old recovery key will stop working. Store these new words somewhere safe and offline.",
     ][step]!;
     if (step === 0) renderEntry();
@@ -119,7 +119,7 @@ export function mountRecovery(host: HTMLElement, back: () => void,
     const remaining = body.querySelector<HTMLElement>("#recovery-ready-time");
     if (remaining) remaining.textContent = serverReady ? "Ready now" : remainingMs() === 0
       ? "Checking recovery time…"
-      : `Available ${new Date(request!.ready_at * 1000).toLocaleString()} · ${Math.ceil(remainingMs() / 60_000)} minutes remaining`;
+      : `Available ${new Date(request!.ready_at * 1000).toLocaleString()}, ${Math.ceil(remainingMs() / 60_000)} minutes remaining`;
     update();
   }
   function scheduleStatus(): void {

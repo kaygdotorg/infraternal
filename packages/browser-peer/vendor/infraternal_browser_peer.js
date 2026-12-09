@@ -355,6 +355,159 @@ export class PqHandshake {
     }
 }
 if (Symbol.dispose) PqHandshake.prototype[Symbol.dispose] = PqHandshake.prototype.free;
+
+/**
+ * A roster the tab verified; see [`TabRoster`].
+ */
+export class RosterPin {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        RosterPinFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_rosterpin_free(ptr, 0);
+    }
+    /**
+     * The anchor bytes to save and seal now.
+     * @returns {Uint8Array}
+     */
+    anchor() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.rosterpin_anchor(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var v1 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export4(r0, r1 * 1, 1);
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * The checkpoint bytes for the browser's saved copy.
+     * @returns {Uint8Array}
+     */
+    checkpoint() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.rosterpin_checkpoint(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var v1 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export4(r0, r1 * 1, 1);
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * The verified generation (a roster has far fewer than 2^53 generations).
+     * @returns {number}
+     */
+    generation() {
+        const ret = wasm.rosterpin_generation(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * Verify a roster; see [`TabRoster::open`]. `saved_anchor`, `saved_checkpoint` and
+     * `saved_pin` come together or not at all, and `changes` is `[u32 BE length][change]...`.
+     *
+     * # Errors
+     * A `kind: detail` string (see the module docs).
+     * @param {Uint8Array | number[]} anchor
+     * @param {Uint8Array | number[] | null | undefined} saved_anchor
+     * @param {Uint8Array | number[] | null | undefined} saved_checkpoint
+     * @param {Uint8Array | number[] | null | undefined} saved_pin
+     * @param {Uint8Array | number[] | null | undefined} genesis
+     * @param {Uint8Array | number[]} changes
+     */
+    constructor(anchor, saved_anchor, saved_checkpoint, saved_pin, genesis, changes) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5;
+            try {
+                ptr0 = passArray8ToWasm0(anchor, wasm.__wbindgen_export5);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = isLikeNone(saved_anchor) ? 0 : passArray8ToWasm0(saved_anchor, wasm.__wbindgen_export5);
+                len1 = WASM_VECTOR_LEN;
+                ptr2 = isLikeNone(saved_checkpoint) ? 0 : passArray8ToWasm0(saved_checkpoint, wasm.__wbindgen_export5);
+                len2 = WASM_VECTOR_LEN;
+                ptr3 = isLikeNone(saved_pin) ? 0 : passArray8ToWasm0(saved_pin, wasm.__wbindgen_export5);
+                len3 = WASM_VECTOR_LEN;
+                ptr4 = isLikeNone(genesis) ? 0 : passArray8ToWasm0(genesis, wasm.__wbindgen_export5);
+                len4 = WASM_VECTOR_LEN;
+                ptr5 = passArray8ToWasm0(changes, wasm.__wbindgen_export5);
+                len5 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr5) { wasm.__wbindgen_export4(ptr5, len5 * 1, 1); }
+                if (ptr4) { wasm.__wbindgen_export4(ptr4, len4 * 1, 1); }
+                if (ptr3) { wasm.__wbindgen_export4(ptr3, len3 * 1, 1); }
+                if (ptr2) { wasm.__wbindgen_export4(ptr2, len2 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            wasm.rosterpin_new(retptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeFromExternrefTable0(r1);
+            }
+            this.__wbg_ptr = r0;
+            RosterPinFinalization.register(this, this.__wbg_ptr, this);
+            return this;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * The composite identity key the roster lists for the 16-byte `host_id`, or
+     * `undefined` when the host is not a roster member.
+     * @param {Uint8Array | number[]} host_id
+     * @returns {Uint8Array | undefined}
+     */
+    node_identity(host_id) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            const ptr0 = passArray8ToWasm0(host_id, wasm.__wbindgen_export5);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.rosterpin_node_identity(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            let v2;
+            if (r0 !== 0) {
+                v2 = getArrayU8FromWasm0(r0, r1).slice();
+                wasm.__wbindgen_export4(r0, r1 * 1, 1);
+            }
+            return v2;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * The pin bytes for the browser's saved copy.
+     * @returns {Uint8Array}
+     */
+    pin() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.rosterpin_pin(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var v1 = getArrayU8FromWasm0(r0, r1).slice();
+            wasm.__wbindgen_export4(r0, r1 * 1, 1);
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+}
+if (Symbol.dispose) RosterPin.prototype[Symbol.dispose] = RosterPin.prototype.free;
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
@@ -425,6 +578,9 @@ const LocalKeyFinalization = (typeof FinalizationRegistry === 'undefined')
 const PqHandshakeFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_pqhandshake_free(ptr, 1));
+const RosterPinFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_rosterpin_free(ptr, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__wbindgen_export2();

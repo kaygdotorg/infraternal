@@ -11,7 +11,7 @@ struct LoginHost {
     observed: tokio::sync::oneshot::Receiver<serde_json::Value>,
     peer: tokio::task::JoinHandle<()>,
     /// Exact enrolled credentials reused to prove cleanup-only reconnect admission.
-    config: openssl::ssl::SslConnector,
+    config: remote_tls::ClientConfig,
     /// Exact current leaf, distinct from the expired enrollment fixture record.
     fingerprint: [u8; 32],
 }

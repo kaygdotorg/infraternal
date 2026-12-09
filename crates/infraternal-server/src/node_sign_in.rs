@@ -287,9 +287,13 @@ pub(crate) struct NodeEnds {
 /// SQL: the rows (alias `a`) whose sign-in session no longer lives; `?1` is now.
 macro_rules! dead {
     () => {
-        "NOT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
-         WHERE s.token_hash=a.session_hash AND s.user_id=a.person AND s.unlocked=1 \
+        concat!(
+            "NOT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
+         WHERE s.token_hash=a.session_hash AND ",
+            crate::auth::primary_address!("s"),
+            " AND s.user_id=a.person AND s.unlocked=1 \
          AND s.expires>?1 AND u.removed_at IS NULL)"
+        )
     };
 }
 
@@ -962,17 +966,17 @@ impl NodeEnds {
             0
         };
         let wake: Option<i64> = sqlx::query_scalar(
-            "SELECT MIN(at) FROM (\
+            concat!("SELECT MIN(at) FROM (\
                SELECT MIN(due_at) AS at FROM node_ends \
                UNION ALL SELECT MIN(s.expires) FROM sessions s \
-                 WHERE s.token_hash IN (SELECT session_hash FROM node_authorizations) \
+                 WHERE s.token_hash IN (SELECT session_hash FROM node_authorizations) AND ", crate::auth::primary_address!("s"), " \
                UNION ALL SELECT MIN(MAX(a.renew_at, a.created_at+?2, a.stream_until-?6)) FROM node_authorizations a \
-                 JOIN sessions s ON s.token_hash=a.session_hash AND s.user_id=a.person AND s.unlocked=1 \
+                 JOIN sessions s ON s.token_hash=a.session_hash AND ", crate::auth::primary_address!("s"), " AND s.user_id=a.person AND s.unlocked=1 \
                  WHERE MAX(a.renew_at, a.created_at+?2, a.stream_until-?6)<MIN(a.stream_until, s.expires) \
                    AND a.stream_until<=MIN(?4, s.expires-?5) AND MIN(a.stream_until, s.expires)>?7 \
                UNION ALL SELECT MIN(MAX(stream_until, renewal_until))+?3 FROM node_authorizations \
                UNION ALL SELECT MIN(a.created_at)+?1 FROM node_authorizations a \
-                 WHERE NOT EXISTS(SELECT 1 FROM terminal_sessions t WHERE t.id=a.session))",
+                 WHERE NOT EXISTS(SELECT 1 FROM terminal_sessions t WHERE t.id=a.session))"),
         )
         .bind(i64::try_from(ORPHAN_GRACE).map_err(|_| ())?)
         // A renewal is claimable only once its permission can no longer be
@@ -1026,12 +1030,12 @@ impl NodeEnds {
             return Ok(Vec::new());
         }
         let rows = sqlx::query(
-            "SELECT a.sign_in,a.session,a.host,a.person,a.named_account,a.generation,a.grant_json,s.expires \
+            concat!("SELECT a.sign_in,a.session,a.host,a.person,a.named_account,a.generation,a.grant_json,s.expires \
              FROM node_authorizations a JOIN sessions s \
-               ON s.token_hash=a.session_hash AND s.user_id=a.person AND s.unlocked=1 AND s.expires>?1 \
+               ON s.token_hash=a.session_hash AND ", crate::auth::primary_address!("s"), " AND s.user_id=a.person AND s.unlocked=1 AND s.expires>?1 \
              WHERE a.renew_at<=?1 AND a.created_at+?3<=?1 AND a.stream_until>?1 \
                AND a.stream_until<=MIN(?4, s.expires-?5, ?1+?6) \
-             ORDER BY a.renew_at LIMIT ?2",
+             ORDER BY a.renew_at LIMIT ?2"),
         )
         .bind(at)
         .bind(limit)
@@ -1109,11 +1113,11 @@ impl NodeEnds {
             return false;
         };
         sqlx::query_scalar::<_, i64>(
-            "SELECT 1 FROM node_authorizations a \
-               JOIN sessions s ON s.token_hash=a.session_hash AND s.user_id=a.person \
+            concat!("SELECT 1 FROM node_authorizations a \
+               JOIN sessions s ON s.token_hash=a.session_hash AND ", crate::auth::primary_address!("s"), " AND s.user_id=a.person \
                  AND s.unlocked=1 AND s.expires>?1 \
                JOIN node_rule_state r ON r.singleton=1 AND r.revision=?2 \
-             WHERE a.sign_in=?3 AND a.session=?4 AND a.host=?5 AND a.generation=?6 AND a.stream_until>?1",
+             WHERE a.sign_in=?3 AND a.session=?4 AND a.host=?5 AND a.generation=?6 AND a.stream_until>?1"),
         )
         .bind(at)
         .bind(renewal.revision)

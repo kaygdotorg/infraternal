@@ -15,7 +15,14 @@ To see your browser's Chromium version, open `chrome://version` and read the fir
 
 ## Get the package
 
-Download the zip for your browser from the issue or release where it was posted, or build it from the source (`nix develop`, then `cd apps/browser-extension && bun run build.ts`). The build writes `dist/chromium` and `dist/firefox`.
+Your server offers the package that matches its own version. Download the zip for your browser:
+
+- [Chromium-based browsers](/downloads/infraternal-browser-extension-chromium.zip)
+- [Firefox](/downloads/infraternal-browser-extension-firefox.zip)
+
+If you are reading this page somewhere else, add `/downloads/infraternal-browser-extension-chromium.zip` (or `-firefox.zip`) to your server's address. An update to your server brings a new package; load it again the same way.
+
+A server built from source has no package. Build it yourself (`nix develop`, then `cd apps/browser-extension && bun run build.ts`). The build writes `dist/chromium` and `dist/firefox`.
 
 ## Chromium-based browsers
 
@@ -48,7 +55,7 @@ To change servers later, open the extension's options (or press the button again
 3. If your passkey was last used a while ago, your browser asks for it here. Touch your key. The window is the one under **Admin Window** in Settings.
 4. The row says **Connected**, with the browser and the day.
 
-To undo it, choose **Disconnect this browser**. You can connect again at once. A paused link shows **Resume this browser** next to Disconnect.
+To undo it, choose **Disconnect this browser**. The extension forgets its key and gives back its access to this server, so the row says **Not found**. To connect again, press its toolbar button on this page, allow the server, and choose **Connect this browser**. A paused link shows **Resume this browser** next to Disconnect.
 
 ## If it does not work
 

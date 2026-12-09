@@ -303,9 +303,11 @@ impl Gate {
         let Caller::Session { person, token_hash } = &self.caller else {
             return Ok(false);
         };
-        let native: Option<i64> = sqlx::query_scalar(
-            "SELECT native_console FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1",
-        )
+        let native: Option<i64> = sqlx::query_scalar(concat!(
+            "SELECT native_console FROM sessions WHERE token_hash=? AND ",
+            crate::auth::primary_address!(),
+            " AND user_id=? AND unlocked=1"
+        ))
         .bind(token_hash)
         .bind(person)
         .fetch_optional(&self.pool)
@@ -331,9 +333,11 @@ impl Gate {
         let Caller::Session { person, token_hash } = &self.caller else {
             return Err(Refusal::NotPermitted);
         };
-        let row: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT fresh, expires FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1",
-        )
+        let row: Option<(i64, i64)> = sqlx::query_as(concat!(
+            "SELECT fresh, expires FROM sessions WHERE token_hash=? AND ",
+            crate::auth::primary_address!(),
+            " AND user_id=? AND unlocked=1"
+        ))
         .bind(token_hash)
         .bind(person)
         .fetch_optional(&self.pool)
@@ -372,13 +376,17 @@ impl Gate {
             }
             Caller::Session { person, token_hash } => {
                 let now = now()?;
-                let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()))")
-                    .bind(token_hash)
-                    .bind(person)
-                    .bind(now)
-                    .fetch_one(&mut **tx)
-                    .await
-                    .map_err(unavailable)?;
+                let live: bool = sqlx::query_scalar(concat!(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+                    crate::auth::primary_address!(),
+                    " AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()))"
+                ))
+                .bind(token_hash)
+                .bind(person)
+                .bind(now)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(unavailable)?;
                 // The grant is asked before the proof: a tap cannot help a person without one. A removed
                 // account holds nothing, even if its session was left behind.
                 if !live || !active(tx, person).await? || !grant.held(tx, person).await? {

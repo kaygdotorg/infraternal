@@ -31,11 +31,14 @@ interface Harness {
 }
 
 /**
- * The machine key `infraternal up` prints next to its join code. The CLI writes it as a
- * column ("Machine key  ABCD EFGH IJKL MNOP", crates/infraternal/src/up.rs); older builds
- * printed "Machine key: ...". Both are accepted so the journey follows the shipped wording.
+ * The host key `infraternal up` prints next to its join code. The CLI writes it as a
+ * column ("Host key  ABCD EFGH IJKL MNOP", crates/infraternal/src/cli/output.rs
+ * render_approval); a color terminal puts the label in the label tone, so one SGR escape
+ * may follow the label. Builds before #833 printed "Machine key  ..." or "Machine key: ...".
+ * All are accepted so the journey follows the shipped wording.
  */
-export const JOIN_MACHINE_KEY = /Machine key:?\s+([A-Za-z0-9+/]{4}(?: [A-Za-z0-9+/]{4}){3})/;
+export const JOIN_MACHINE_KEY =
+  /(?:Host|Machine) key(?:\x1b\[[0-9;]*m)?:?\s+([A-Za-z0-9+/]{4}(?: [A-Za-z0-9+/]{4}){3})/;
 
 /**
  * A finished `infraternal up`: "<name> joined the server." (system service, up.rs), the

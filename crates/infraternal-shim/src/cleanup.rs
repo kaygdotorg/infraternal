@@ -295,9 +295,10 @@ mod tests {
     /// Retire only the records covered by this socket's sealed cleanup proof.
     #[test]
     fn attribution_requires_sealed_retirement_and_preserves_other_terminals() {
-        let root = PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".cache/codex-scratch/real-logins")
-            .join(format!("t{}", std::process::id()));
+        // The session socket name is 37 bytes, so the root stays short and fixed:
+        // under a home such as /home/infraternal-ci the old $HOME/.cache path
+        // passed the 107-byte Unix socket path limit (SUN_LEN).
+        let root = PathBuf::from("/tmp").join(format!("irl-t{}", std::process::id()));
         let directory = root.join("infraternal-login-locks");
         fs::create_dir_all(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
