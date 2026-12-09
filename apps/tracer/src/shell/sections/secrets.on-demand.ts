@@ -84,6 +84,15 @@ function copyActions(item: VaultItem, toast: ToastController): RowAction[] {
   }));
 }
 
+/**
+ * The copy actions of the item `itemRef` ("vault/item") for its row menu in a vault's list, or none. Exported for its test:
+ * the actions hold the values they copy, so they come only from a source that is ready, whatever it still keeps in memory.
+ */
+export function itemListCopyActions(source: VaultSource, itemRef: string, toast: ToastController): RowAction[] {
+  const found = source.status() === "ready" ? itemByRef(source, itemRef) : undefined;
+  return found ? copyActions(found.item, toast) : [];
+}
+
 /** One list page: every vault, or the items of the vault named by `ref`. A tap on a phone and a press or arrow on a wide screen both open the row beside. */
 function mountList(context: ViewContext, source: VaultSource, toast: ToastController, kind: "vaults" | "items", ref: string): MountedView {
   const { body, signal } = context;
@@ -101,9 +110,8 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
     onSelect: (id, from) => { if (from === "pointer" || !matchMedia("(max-width: 639px)").matches) open(id); },
     onOpen: open, onExit: (direction) => { if (direction === "right" && list.selected) open(list.selected); },
     actions: (id) => {
-      const found = kind === "items" ? itemByRef(source, `${ref}/${id}`) : undefined;
       return [{ id: "open", label: kind === "vaults" ? "Open vault" : "Show details", icon: ICONS.next, run: () => open(id) },
-        ...(found ? copyActions(found.item, toast) : [])];
+        ...(kind === "items" ? itemListCopyActions(source, `${ref}/${id}`, toast) : [])];
     },
   });
   body.append(status, retry, list.root);

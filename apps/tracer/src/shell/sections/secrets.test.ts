@@ -8,7 +8,7 @@ import { itemByRef, vaultById } from "./secrets-source";
 
 // The section's modules read `matchMedia` when they load (the shared pointer check); this test has no page, so it answers "no match".
 (globalThis as { matchMedia?: unknown }).matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-const { registerSecrets, secretsNavigation } = await import("./secrets.on-demand");
+const { itemListCopyActions, registerSecrets, secretsNavigation } = await import("./secrets.on-demand");
 
 /** A registry with the section registered over the preview vaults. The toast is never reached by these tests. */
 function setup() {
@@ -44,6 +44,17 @@ test("the sidebar lists one row per vault, and none while the source is not read
   const { source } = setup();
   expect(secretsNavigation(source).map((row) => row.label)).toEqual(["Personal", "Team", "Servers"]);
   expect(secretsNavigation({ ...source, status: () => "unavailable" })).toEqual([]);
+});
+
+test("a list row's copy actions exist only while the source is ready, though the source still holds the values", () => {
+  const { source } = setup();
+  const toast = { show: () => "" } as never;
+  expect(itemListCopyActions(source, "personal/mail", toast).map((action) => action.label)).toEqual(["Copy username", "Copy password"]);
+  // The preview source keeps its vaults in memory whatever its status, like a source that locked: only the status says so.
+  for (const status of ["error", "loading", "unavailable"] as const) {
+    source.double.setStatus(status);
+    expect(itemListCopyActions(source, "personal/mail", toast)).toEqual([]);
+  }
 });
 
 test("a save keeps the fields as given (order, names, types, deletions), says when, and tells listeners", async () => {
