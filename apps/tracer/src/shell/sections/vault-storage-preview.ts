@@ -56,6 +56,7 @@ const seed = (scene: StorageScene): Map<string, HostStorage> => new Map(
     : [["build-01", { on: true, vaults: 3 }], ["nix-cache", { on: true, vaults: 0 }]],
 );
 
+/** The page's one stand-in, made by the first caller, so the host page and New vault see the same storage state. */
 let shared: VaultStoragePreview | undefined;
 
 /** The one stand-in of this page, made on first use; undefined when the address does not ask for the mockup. */

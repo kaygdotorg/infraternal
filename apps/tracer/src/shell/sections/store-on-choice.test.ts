@@ -3,7 +3,9 @@
 import { describe, expect, test } from "bun:test";
 import { canCreateVault, storeOnChoice } from "./store-on-choice";
 
+/** One host that stores vaults, as the rule sees it (only its id). */
 const one = [{ id: "1" }];
+/** Two hosts that store vaults: the case where the app must never choose. */
 const two = [{ id: "1" }, { id: "3" }];
 
 describe("storeOnChoice", () => {

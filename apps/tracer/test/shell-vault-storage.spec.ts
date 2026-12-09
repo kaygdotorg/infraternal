@@ -31,6 +31,7 @@ async function newVault(page: Page): Promise<void> {
 
 /** The "Store on" rows, as hosts by name. */
 const storeOnRows = (page: Page) => page.locator(".ui-grouped-section").filter({ has: page.getByText("Store on", { exact: true }) }).locator(".ui-grouped-row");
+/** The form's Create button, the one that must wait for a name and a chosen host. */
 const create = (page: Page) => page.locator(".sh-new-vault-actions").getByRole("button", { name: "Create" });
 /** The chosen "Store on" row: the list's one selected row. */
 const selected = (page: Page) => storeOnRows(page).and(page.locator("[data-selected=\"true\"]"));
