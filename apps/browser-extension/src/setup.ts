@@ -36,10 +36,15 @@ installFocusRing();
 
 /** The sign-in backdrop behind the card, once started. Its glyphs follow the scheme. */
 let backdrop: FaultyTerminal | undefined;
-/** The page's scheme, the sign-in one with no saved theme: the system decides (scheme.js applied it before paint). */
-const light = createAuthScheme().use((now) => backdrop?.setLight(now));
+/**
+ * The page's scheme, the sign-in one with no saved theme: the system decides. scheme.js painted it before the first
+ * paint without listening; this is the page's one listener, which keeps the backdrop in step.
+ */
+const scheme = createAuthScheme();
+scheme.use((now) => backdrop?.setLight(now));
 setTimeout(() => {
-  backdrop = mountFaultyTerminal(document.querySelector<HTMLCanvasElement>("#faulty-field")!, light);
+  // The scheme as it is now: the system may have switched during the wait.
+  backdrop = mountFaultyTerminal(document.querySelector<HTMLCanvasElement>("#faulty-field")!, scheme.isLight());
 }, BACKDROP_START_MS);
 
 /** The address form; its submit is the press that may ask the browser for access. */

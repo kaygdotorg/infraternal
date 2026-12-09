@@ -20,6 +20,11 @@ export const AUTH_PAGE = { light: "#f6f6f4", dark: "#101113" } as const;
 export interface AuthScheme {
   /** True when the page should be light now. */
   isLight(): boolean;
+  /**
+   * Writes the scheme to the page once and returns it, without listening for changes: for a script that runs before
+   * the first paint while the page's own code, loaded later, calls `use` (#784: one set of listeners per page).
+   */
+  apply(): boolean;
   /** Applies the scheme and returns it; `onChange` (the latest caller's) hears later changes of the system or storage. */
   use(onChange?: (light: boolean) => void): boolean;
   /** The app takes over: stop painting the page. */
@@ -46,6 +51,7 @@ export function createAuthScheme(saved: () => boolean | undefined = () => undefi
   };
   return {
     isLight,
+    apply,
     use(onChange) {
       if (onChange) listener = onChange;
       const light = apply();
