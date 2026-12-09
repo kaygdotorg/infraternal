@@ -6865,9 +6865,16 @@ access (#341 B19).
      - Hosted instances start only after the untrusted-server work (D432)
        removes the path through the server, so the operator sees no
        terminal or window traffic.
-     - Open: whether the chosen name is the permanent address (Q4).
+     - Open: whether the chosen name is the permanent address (Q4); settled
+       by the amendment below.
      - **Rejected:** keeping D2 as written; waiting for the PSL; one wildcard
        certificate at a decrypting edge; starting before D432.
+     - **Amendment (owner, 2026-12-09, #784, G3):** "agreed" to Q4 (a). The
+       name a person picks is the address (for example
+       `kayg.my.infraternal.cloud`). A rename is a move to a new address
+       (D478). A released name is never given to anyone else.
+       - **Rejected:** a permanent random address with the chosen name only
+         inside the app.
 478. **"Move to a new address" (owner, 2026-12-07, #784):** "agreed" to
      J1961 Q7 and Q8, for self-hosted and hosted servers. Each browser hands
      its keys and session over through the old address during the move
@@ -6889,7 +6896,9 @@ access (#341 B19).
        - **M2, new passkey at once:** "Required at once." The first sign-in at
          the new address makes you create the new passkey before anything
          else. No "Later", no reminder banner. Related Origin Requests still
-         carry that first sign-in.
+         carry that first sign-in. Restated by the owner on 2026-12-09
+         (#784, G2): "agreed on all except M2, we shouldn't delay making new
+         passkeys".
        - **M3, recovery wait stays:** "Keep D113's 24 h wait" for a
          recovery-key sign-in during a move. The QR from a signed-in device
          is the quick path.
