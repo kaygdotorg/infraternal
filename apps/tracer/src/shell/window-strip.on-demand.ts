@@ -121,6 +121,8 @@ export function mountShellStrip(host: StripHost): ShellStrip {
   let cancelDrag: (() => void) | undefined;
   let suppressClick = false;
   let parted: number | undefined;
+  /** How far from the row's left edge, in pixels, the closed sidebar's "Show sidebar" button reaches; set in `update`. */
+  let reach = 0;
 
   /** Apply a stable-ID action and keep the generated slot IDs separate from resource IDs. */
   function apply(operation: LayoutOperation, place = host.layout.current().current): boolean {
@@ -229,6 +231,9 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     }, sizing?.resize);
     const previousCover = !covering.hidden;
     covering.hidden = !frame.covering;
+    // The reach of the "Show sidebar" button over the row's left edge: a 2 rem button and a little room (the row has no inset since
+    // windows always use the Lines edges, #803). Read once per update.
+    reach = 2.5 * (Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16);
     track.toggleAttribute("data-lone", layout.columns.length === 1 && layout.columns[0]!.windows.length === 1);
     track.style.width = `${frame.surface.width + frame.overflow}px`;
     const usedColumns = new Set<string>();
@@ -244,7 +249,6 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       }
       if (element !== nextElement) track.insertBefore(element, nextElement);
       nextElement = element.nextElementSibling;
-      element.toggleAttribute("data-first", index === 0);
       const box = frame.columns[index];
       element.hidden = !box;
       if (box) position(element, box.rect);
@@ -293,16 +297,27 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     if (animate) flip.play(animate, true, { visualDuration: 0.2 });
   }
 
-  /** Fades the content of the columns that the row's edges cut. The positions come from the layout, so nothing is measured. */
+  /**
+   * Fades the content of the columns that the row's edges cut, and marks every column under the closed sidebar's "Show sidebar"
+   * button (`data-first`), whose top window's header makes room for it (shell.css). Those are the columns that reach into the button's
+   * span at the row's visible left edge, wherever the row is scrolled to: never simply the first column, which can be scrolled out of
+   * view (#691, owner 2026-12-08: the button was drawn over the title pill). When the row is scrolled so that one column shows only a
+   * sliver, the next one also starts under the button, so both are marked. A maximised window marks none: the button is hidden while one
+   * covers the row (`data-covered`). The positions come from the layout, so nothing is measured.
+   */
   function fadeSides(): void {
     // A maximised window covers the app and is cut by nothing: a mask written while it stood at the row's edge must not stay on it (#691).
     if (frame.covering) paintSideFade(covering, 0, 0);
     const scrolls = frame.overflow >= 1 && !frame.covering && !host.compact();
     const at = scrolls ? root.scrollLeft : 0;
+    const under = new Set<string>();
     for (const box of frame.columns) {
       const element = columns.get(box.id);
       if (element) paintSideFade(element, scrolls ? at - box.rect.x : 0, scrolls ? box.rect.x + box.rect.width - at - frame.surface.width : 0);
+      const left = box.rect.x - at;
+      if (!frame.covering && left < reach && left + box.rect.width > 0) under.add(box.id);
     }
+    for (const [id, element] of columns) if (element.hasAttribute("data-first") !== under.has(id)) element.toggleAttribute("data-first", under.has(id));
   }
 
   /** Saving scroll once at a snap avoids a write or render for every native scroll event. */
