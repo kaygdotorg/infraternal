@@ -1337,8 +1337,20 @@
 @media (prefers-reduced-motion: reduce) { .ui-mark.is-new { animation: none; } }
 /* A long leaf name gives way to its marks and notes instead of wrapping onto a second line. */
 .bm-leaf .bm-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* A caption between groups inside one section: the host above its sessions. It has no branch of its own. */
+/* A caption between groups inside one section: the host above its sessions. It is a child of the section with its own branch on
+   the section's trunk, and its sessions hang one step in from its mark (branched.ts draws both). */
 .bm-subhead { display: flex; align-items: center; height: var(--row); padding: 0 0.5rem; color: var(--fg-2); font: var(--fw-label) var(--text-secondary)/1.2 var(--font-mono); letter-spacing: 0; }
+/* A caption with rows (a host above its sessions) folds them on a press (owner, 2026-12-08: "Tap folds", D492). Each row's leaf
+   closes to no height with the section fold's ease-out, clipped by its row; a closed row is hidden, so it leaves the accessibility
+   tree. The leaf's own height moves, not a grid track: a leaf has a fixed row height, which an `fr` track would size to. A folded
+   caption shows how many rows it holds, in the trailing column the section counts use. Shared by every tree. */
+.bm-subhead .bm-fold-count { display: none; }
+.bm-subhead[aria-expanded="false"] .bm-fold-count { display: block; }
+.bm-row[data-parent] { overflow: clip; }
+.bm-row[data-parent] > .bm-leaf { --ui-tint-other: transform var(--t-press) var(--ease-out), opacity var(--t-press) var(--ease-out), height var(--t-panel) var(--ease-out), visibility var(--t-panel) var(--ease-out); }
+.bm-row[data-parent][data-folded] > .bm-leaf { height: 0; visibility: hidden; }
+.bm-row[data-parent].no-motion > .bm-leaf { --ui-tint-other: transform var(--t-press) var(--ease-out), opacity var(--t-press) var(--ease-out); }
+@media (prefers-reduced-motion: reduce) { .bm-row[data-parent] > .bm-leaf { --ui-tint-other: transform var(--t-press) var(--ease-out), opacity var(--t-press) var(--ease-out); } }
 
 /* Entity chips (entity-chip.ts): a recognised thing named in text. Text-height, on the baseline, one unit when the line
    wraps, never animated. The fill is set inline from the palette tokens, so a theme switch recolours it with no script.
