@@ -6,7 +6,8 @@
 //! - an old passkey signs in on the new origin through Related Origin Requests, and its tap
 //!   adds the new-address passkey (M2), which then counts on its own;
 //! - an old passkey never satisfies a new-address ceremony, nor the reverse;
-//! - a handoff code is single use, needs a live old-origin session and moves that session;
+//! - a handoff code is single use, needs a live old-origin session, moves that session and
+//!   dies with its move;
 //! - an old-origin session authenticates nothing, whatever origin it is sent with;
 //! - a registration finishes only under the RP ID it started with;
 //! - keeping the new address needs the owner's new passkey;
@@ -710,6 +711,30 @@ async fn keeping_the_new_address_needs_the_owners_new_passkey() {
     end_move(&f, server_move::Keep::New, NOW + 3).await.unwrap();
     assert_eq!(passkeys_of(&f.auth, &f.user).await, 1);
     assert!(f.auth.addresses().previous.is_none());
+}
+
+/// A handoff code belongs to the move it was issued in: after that move ends, a later move
+/// cannot be entered with it.
+#[tokio::test]
+async fn a_handoff_code_dies_with_its_move() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    start_move(&f, NOW).await;
+    let handoff = f
+        .auth
+        .move_handoff_start(&f.session, NOW + 1)
+        .await
+        .unwrap();
+    end_move(&f, server_move::Keep::Old, NOW + 2).await.unwrap();
+    // The owner's old session is current again and starts a second move.
+    start_move(&f, NOW + 3).await;
+    assert!(
+        f.auth
+            .move_handoff_redeem(str_field(&handoff, "code"), NOW + 4)
+            .await
+            .is_err()
+    );
+    assert!(f.auth.move_handoff_start(&f.session, NOW + 4).await.is_ok());
 }
 
 /// Reading the roster never pushes the address to machines: the page polls it, and the push

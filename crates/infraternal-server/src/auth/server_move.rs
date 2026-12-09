@@ -639,13 +639,19 @@ impl Auth {
         Ok(json!({"move": id, "keep": keep.name(), "primary": &*self.origin()}))
     }
 
-    /// Publish the addresses a committed move decided, then drop the registration ceremonies
-    /// that started under the old ones: their passkeys are for an RP ID that is no longer
-    /// current, and the finish would refuse them anyway. The caller holds `address_change`
-    /// for writing, so no finish can run between the commit and this.
+    /// Publish the addresses a committed move decided, then drop what was made under the old
+    /// ones:
+    /// - registration ceremonies: their passkeys are for an RP ID that is no longer current,
+    ///   and the finish would refuse them anyway;
+    /// - handoff codes: each belongs to the move it was issued in, and must never move a
+    ///   session in a later one.
+    ///
+    /// The caller holds `address_change` for writing, so no finish can run between the commit
+    /// and this.
     async fn settle_addresses(&self, next: Addresses) {
         self.set_addresses(next);
         self.pending.lock().await.registrations.clear();
+        self.move_handoffs.lock().await.0.clear();
     }
 
     #[cfg(feature = "remote")]
