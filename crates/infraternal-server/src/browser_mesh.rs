@@ -950,17 +950,54 @@ async fn run_bridge(
         for (_, pair) in pairs.drain() {
             close_pair(pair);
         }
-        // Stopped for another reason (the relay or the command queue closed): leave the registry
-        // the same way, so the next lease starts a fresh bridge.
-        let mut bridges = registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if bridges.get(&host).is_some_and(|bridge| bridge.id == id) {
-            bridges.remove(&host);
-        }
-        drop(peer);
-        drop(bridges);
+        // Stopped for another reason (the relay closed): leave as an idle bridge does.
+        retire(&registry, host, id, &mut commands, peer);
     }
+}
+
+/// Leave the registry after the bridge stopped for a reason other than being idle (its relay
+/// place closed), under the registry lock as an idle bridge leaves. The command queue is closed
+/// first, so no lease can hand this bridge another pair, then every pair already handed over
+/// but not yet taken is ended: each holds a node link that would otherwise stay open until the
+/// node gave it up. Only this bridge's own entry (`id`) is removed, and its relay place goes
+/// before the lock does, so the next lease for `host` can attach a fresh bridge at once.
+#[cfg(feature = "remote")]
+fn retire(
+    registry: &Bridges,
+    host: [u8; 16],
+    id: u64,
+    commands: &mut tokio::sync::mpsc::Receiver<BridgeCommand>,
+    peer: LocalRelayPeer,
+) {
+    let mut bridges = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    commands.close();
+    while let Ok(command) = commands.try_recv() {
+        if let BridgeCommand::Add {
+            link,
+            agent,
+            holder,
+            ..
+        } = command
+        {
+            close_pair(Pair {
+                link,
+                agent,
+                relay: None,
+                to_browser: None,
+                writer: None,
+                holder,
+                deadline: tokio::time::Instant::now(),
+                reader: tokio::spawn(async {}).abort_handle(),
+            });
+        }
+    }
+    if bridges.get(&host).is_some_and(|bridge| bridge.id == id) {
+        bridges.remove(&host);
+    }
+    drop(peer);
+    drop(bridges);
 }
 
 /// Ask, for each pair in `checks`, whether the person's login rules still allow the account its
@@ -2022,5 +2059,56 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), node_tx.closed())
             .await
             .expect("the terminal the newer revision withdrew ends");
+    }
+
+    /// A bridge that stops abnormally leaves nothing behind: a pair a lease handed to it that it
+    /// never took has its node link forgotten, the queue is closed to later leases, and only the
+    /// bridge's own registry entry goes. Before, such a queued pair was dropped with its node link
+    /// left registered.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn an_abnormal_bridge_exit_ends_every_pair_handed_to_it() {
+        let relay = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let registry = Bridges::default();
+        let (local, _node_end) = tokio::net::UnixStream::pair().unwrap();
+        let agent = crate::embedded::EmbeddedAgent::from_test_socket(local);
+        let (commands, mut queued) = tokio::sync::mpsc::channel(8);
+        registry.lock().unwrap().insert(
+            [1; 16],
+            NodeBridge {
+                commands: commands.clone(),
+                id: 7,
+            },
+        );
+        // A lease handed over a pair the bridge never took.
+        let from_node = agent.browser_link(41);
+        commands
+            .try_send(BridgeCommand::Add {
+                token: Token([2; 16]),
+                link: 41,
+                agent: agent.clone(),
+                from_node,
+                holder: holder(),
+            })
+            .unwrap();
+        assert!(agent.has_browser_link(41));
+
+        retire(
+            &registry,
+            [1; 16],
+            7,
+            &mut queued,
+            relay.attach_local_peer(HostId([1; 16])).unwrap(),
+        );
+        assert!(
+            !agent.has_browser_link(41),
+            "the queued pair's node link is forgotten"
+        );
+        assert!(commands.is_closed(), "no lease can hand it another pair");
+        assert!(!registry.lock().unwrap().contains_key(&[1; 16]));
+        assert!(
+            relay.attach_local_peer(HostId([1; 16])).is_some(),
+            "the host's relay place is free"
+        );
     }
 }

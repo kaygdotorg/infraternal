@@ -421,6 +421,13 @@ impl EmbeddedAgent {
         self.browser_links.forget(link);
     }
 
+    /// Whether browser `link` is still registered with this agent (tests only: a link the
+    /// coordinator ended must have been forgotten).
+    #[cfg(all(test, feature = "remote"))]
+    pub(crate) fn has_browser_link(&self, link: u32) -> bool {
+        self.browser_links.table().contains_key(&link)
+    }
+
     /// Send one browser datagram to the node's `link`, waiting for queue room: leg B is ordered
     /// and reliable, so this path never drops a datagram it accepted.
     ///
