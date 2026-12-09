@@ -84,7 +84,14 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   // The shell's code and sheets are fetched while the connection and the saved layout load, not after them: each was one
   // more round trip before the first window could open (#580). A failure is reported where the module is awaited below.
   const shellModule = onDemand(() => import("../shell/product.on-demand"));
-  shellModule.then((module) => module.prefetchShell(), () => undefined);
+  // Prefetching is skipped once this account screen is no longer current (sign-out or an account switch while the chunk
+  // was in flight), so the sign-in page is not handed ~35 requests and unused preloads. `.catch` also absorbs a throw from
+  // `prefetchShell()` itself, which a two-argument `then` would leave unhandled.
+  void shellModule
+    .then((module) => {
+      if (options.isCurrent?.() !== false) module.prefetchShell();
+    })
+    .catch(() => undefined);
   // The embedded host's system names the mark in its windows' pills. It is asked once, after the first welcome, with the
   // light read (no live figures); until it answers the pill shows the machine glyph.
   // Its account is the one the shell really runs as, not the signed-in person's name: the server does not send a login
