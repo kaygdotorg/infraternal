@@ -4,6 +4,8 @@
 
 use std::process::{Command, Stdio};
 
+/// `agent run` with a data folder that holds no enrollment refuses in the declared CLI output
+/// shape (exit and JSON envelope), without reading any real identity.
 #[test]
 fn remote_refusal_matches_its_declared_cli_output() {
     // An explicitly absent directory prevents this test from reading any enrolled identity.

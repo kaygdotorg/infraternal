@@ -67,6 +67,8 @@ fn generated_sessions_skill_does_not_expose_the_private_list_cursor() {
     );
 }
 
+/// Malformed session targets, counts and names are usage errors (exit 2) with a JSON envelope
+/// that says what to do next.
 #[test]
 fn sessions_invalid_targets_have_usage_envelope_and_fix() {
     for args in [

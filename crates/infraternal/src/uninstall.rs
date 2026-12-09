@@ -999,6 +999,7 @@ mod tests {
     struct Store(std::path::PathBuf);
 
     impl Store {
+        /// Create an empty private (0700) store folder under the temp dir.
         fn new() -> Self {
             use std::os::unix::fs::DirBuilderExt;
             let directory = std::env::temp_dir().join(format!(
@@ -1012,10 +1013,12 @@ mod tests {
             Self(directory)
         }
 
+        /// The key file inside the store.
         fn file(&self) -> std::path::PathBuf {
             self.0.join("credentials.json")
         }
 
+        /// Read the store with the real reader, as uninstall does.
         fn read(&self) -> SignIns {
             SignIns::from_store(crate::sign_in::stored_sign_ins_in(&self.0))
         }

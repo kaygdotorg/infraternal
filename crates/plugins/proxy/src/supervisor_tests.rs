@@ -874,6 +874,8 @@ fn owned_supervisor_starts_on_first_exposure_drains_routes_and_keeps_acme_state(
     std::fs::remove_dir_all(root).expect("remove supervisor fixture");
 }
 
+/// The proxy child keeps its parent-death signal after it drops to the proxy account, so it
+/// cannot outlive a crashed supervisor (checked from the exec'd child itself).
 #[cfg(target_os = "linux")]
 #[test]
 fn the_parent_death_signal_survives_the_credential_drop() {

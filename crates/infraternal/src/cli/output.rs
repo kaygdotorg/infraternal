@@ -1046,6 +1046,7 @@ mod tests {
         }
     }
 
+    /// A typical `status` result with a nested component list, shared by the rendering tests.
     fn status() -> CommandResult<serde_json::Value> {
         CommandResult::new(
             "status",

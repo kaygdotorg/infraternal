@@ -423,6 +423,8 @@ mod tests {
         assert!(!json.contains("pw@"), "{json}");
     }
 
+    /// The command path ends at the first word that is not a subcommand, so a later word that
+    /// happens to be a command name is not blamed for the mistake (#802).
     #[test]
     fn an_unknown_word_stops_the_command_path() {
         // `bogus remove-host` must not be reported as a mistake inside `remove-host`.
@@ -431,6 +433,8 @@ mod tests {
         assert_eq!(result.command, "infraternal");
     }
 
+    /// `server …` is recognised as asking for the missing server group only when the build has
+    /// none and the first plain word is literally `server` (#802).
     #[test]
     fn server_words_are_recognised_only_without_a_server_group() {
         let (args, error) = fail(&["server", "init"]);
