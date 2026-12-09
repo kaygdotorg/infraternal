@@ -616,6 +616,16 @@ impl SetListOutcome {
 impl RelayManager {
     /// A manager for `owner`'s node that starts from the relay list saved last (D285).
     pub(super) fn new(owner: Arc<SharedOwner>, saved: &RelayList) -> Arc<Self> {
+        // Tests: take the protected-list guard before the first write below. Taken after it,
+        // a test building a plugin replaced the list another test was asserting on, then
+        // waited for the guard. That was too late (#580, #705).
+        #[cfg(all(
+            test,
+            feature = "mesh-dns",
+            feature = "relay",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        let protected_list_test_guard = crate::node_actions::relay_dns_test_guard();
         #[cfg(feature = "mesh-dns")]
         crate::dns_integration::set_protected_relay_hosts(
             saved.relays.iter().map(|relay| relay.name.as_str()),
@@ -642,7 +652,7 @@ impl RelayManager {
                 feature = "relay",
                 any(target_os = "linux", target_os = "macos")
             ))]
-            _protected_list_test_guard: crate::node_actions::relay_dns_test_guard(),
+            _protected_list_test_guard: protected_list_test_guard,
         })
     }
 
