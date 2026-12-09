@@ -17,8 +17,6 @@ export interface StripHost {
   readonly layout: ShellLayout;
   compact(): boolean;
   window(item: ShellWindow): HTMLElement | undefined;
-  gap(): number;
-  inset(): number;
   minWidth(item: ShellWindow): number;
   minHeight(): number;
   /** The width of a list: a dragged window and the place of a new column are drawn at it. */
@@ -201,7 +199,6 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       && lastLayout && lastLayout !== layout && divides(lastLayout, layout)
       ? flip.measure(track.querySelectorAll<HTMLElement>(".sh-column > .ui-window")) : undefined;
     lastLayout = layout;
-    const gap = host.gap();
     const minHeight = host.minHeight();
     // A window's minimum width depends on what it shows (its section and kind), not on which window it is: read once per kind. Each read
     // resolves a style property, and a row of same-kind windows asked for it once each, on every update.
@@ -215,7 +212,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
     }
     const minWidth = (item: ShellWindow): number => minimums.get(item.id) ?? 0;
     frame = projectStrip(layout, {
-      width: root.clientWidth, height: root.clientHeight, gap, inset: host.inset(),
+      width: root.clientWidth, height: root.clientHeight,
       minHeight, compact: host.compact(), minWidth,
     }, sizing?.resize);
     const previousCover = !covering.hidden;
@@ -259,8 +256,8 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       const nextColumn = layout.columns[index + 1];
       if (next || frame.overflow >= 1) divider(`col:${column.id}${pair ? `:${next.id}` : ""}`, {
         divider: pair ? { type: "columns", first: column.id, second: next.id } : { type: "column", first: column.id },
-        axis: "x", parent: track, x: box.rect.x + box.rect.width + gap / 2, y: box.rect.y, length: box.rect.height,
-        value: box.rect.width, total: pair ? box.rect.width + next.rect.width : frame.inner.width,
+        axis: "x", parent: track, x: box.rect.x + box.rect.width, y: box.rect.y, length: box.rect.height,
+        value: box.rect.width, total: pair ? box.rect.width + next.rect.width : frame.surface.width,
         weight: pair ? column.width + nextColumn!.width : 1, minimum,
         nextMinimum: pair ? Math.max(...nextColumn!.windows.map(minWidth)) : 0,
       }, usedHandles);
@@ -269,7 +266,7 @@ export function mountShellStrip(host: StripHost): ShellStrip {
         const bottom = box.windows[row + 1]!;
         divider(`row:${top.window.id}:${bottom.window.id}`, {
           divider: { type: "stack", first: top.window.id, second: bottom.window.id },
-          axis: "y", parent: element, x: 0, y: top.rect.y - box.rect.y + top.rect.height + gap / 2, length: box.rect.width,
+          axis: "y", parent: element, x: 0, y: top.rect.y - box.rect.y + top.rect.height, length: box.rect.width,
           value: top.rect.height, total: top.rect.height + bottom.rect.height, weight: top.window.share + bottom.window.share,
           minimum: minHeight, nextMinimum: minHeight,
         }, usedHandles);
@@ -332,12 +329,12 @@ export function mountShellStrip(host: StripHost): ShellStrip {
       if (column) column.style.translate = first && at >= index! ? `${insertWidth()}px 0` : "";
     }
     for (const { box, handle } of handles.values()) if (box.parent === track) {
-      handle.root.style.translate = first && box.x >= first.rect.x + host.gap() ? `${insertWidth()}px 0` : "";
+      handle.root.style.translate = first && box.x >= first.rect.x ? `${insertWidth()}px 0` : "";
     }
   }
 
   /** How wide a new column's place is drawn. */
-  function insertWidth(): number { return Math.min(host.listWidth(), frame.inner.width / 4); }
+  function insertWidth(): number { return Math.min(host.listWidth(), frame.surface.width / 4); }
 
   /** Perform a real drop after confirming it still has a usable destination. */
   function commitDrop(drop: StripDrop, place: ShellPlace, window?: ShellWindow, target?: ShellTarget): void {

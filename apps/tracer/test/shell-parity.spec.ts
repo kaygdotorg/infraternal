@@ -15,7 +15,7 @@ const MOCKUP = JSON.parse(readFileSync(new URL("./fixtures/shell-parity.json", i
 /** Every width the owner named, from the smallest phone to a large display. */
 const WIDTHS = [320, 360, 375, 390, 402, 430, 600, 768, 834, 1024, 1180, 1280, 1440, 1728, 1920, 2560];
 /** The product's live pages that need no second account. */
-const PAGES = ["#/console", "#/mesh", "#/mesh/nodes/1", "#/mesh/access-rules", "#/settings/themes", "#/settings/layout", "#/settings/connection", "#/settings/developer", "#/docs"];
+const PAGES = ["#/console", "#/mesh", "#/mesh/nodes/1", "#/mesh/access-rules", "#/settings/themes", "#/settings/connection", "#/settings/developer", "#/docs"];
 /** Below this width the shell is the phone's. */
 const PHONE = 640;
 
@@ -163,9 +163,9 @@ function topBand(page: Page): Promise<{ h1: string; pill: string; place: string 
 
 for (const width of [1100, 1440]) {
   test(`an information page has its heading under the pill, a page that is worked in has none, at ${width} (D432)`, async ({ page }) => {
-    // Seven pages are opened one after the other, each one a full load: more than the default 30 s on a shared build VM.
+    // Six pages and then Console are opened one after the other, each one a full load: more than the default 30 s on a shared build VM.
     test.setTimeout(150_000);
-    for (const hash of ["#/mesh", "#/mesh/nodes/1", "#/mesh/access-rules", "#/settings/themes", "#/settings/layout", "#/settings/connection", "#/settings/developer"]) {
+    for (const hash of ["#/mesh", "#/mesh/nodes/1", "#/mesh/access-rules", "#/settings/themes", "#/settings/connection", "#/settings/developer"]) {
       await open(page, width, hash);
       await expect.poll(async () => (await topBand(page)).h1, hash).not.toBe("");
       expect.soft((await topBand(page)).place, hash).toBe("");
@@ -201,7 +201,10 @@ test("a selected theme has one mark: its border, and no tick", async ({ page }) 
 
 test("the first group of every page starts at the content's edge", async ({ page }) => {
   // Under the tools of the access rules the group has its usual 24 px, as in the mockup: the toolbar itself adds 12 of them.
-  for (const [hash, gap] of [["#/console", "0px"], ["#/settings/layout", "0px"], ["#/mesh/nodes/1", "0px"], ["#/mesh/access-rules", "12px"]] as const) {
+  // No Settings page is listed: Layout was the only one whose first group met this rule. Every live Settings page (Appearance,
+  // This device, Developer, Shortcuts, a host's Details) still stands 24 px below the edge on dev, which is reported on #803 (FIX-TA1)
+  // rather than hidden by a page that happens to pass.
+  for (const [hash, gap] of [["#/console", "0px"], ["#/mesh/nodes/1", "0px"], ["#/mesh/access-rules", "12px"]] as const) {
     await open(page, 1440, hash);
     const margin = await page.locator(".sh-content:visible :is(.ui-kv-group, .ui-ts-title):visible").first().evaluate((title) => getComputedStyle(title).marginTop);
     expect.soft(margin, `the gap above the first group of ${hash}`).toBe(gap);
