@@ -295,6 +295,13 @@
 .sh-main[data-covering] .ui-split { visibility: hidden; }
 /* Maximised: the window covers the whole app; its button or Escape brings it back. */
 .sh-root:not([data-phone]) .sh-column > .ui-window[data-maximised] { position: fixed; z-index: calc(var(--z-sidebar) + 1); inset: 0 !important; width: auto !important; height: auto !important; border: 0; border-radius: 0; padding-top: env(safe-area-inset-top); }
+/* A window flying back to its place (window-strip `glide`) stays screen-fixed, above the others, in the box it will rest in (set inline), so its
+   column never clips it on the way (#691). */
+.sh-root:not([data-phone]) .sh-column > .ui-window[data-flying] { position: fixed; z-index: calc(var(--z-sidebar) + 1); }
+/* A maximised window, and one flying back, covers the other windows and the sidebar, so it is opaque over a moving background too: as glass
+   the sidebar showed through its left part and the page looked cut off there (owner, 2026-12-06, #691). As heavy as the glass rule above. */
+.terminal-screen[data-shell][data-shader-bg] .sh-root:not([data-phone]) .sh-column > .ui-window:is([data-maximised], [data-flying]) { background: var(--bg); }
+.terminal-screen[data-shell][data-shader-bg] .sh-root:not([data-phone]) .sh-column > .ui-window:is([data-maximised], [data-flying])::before { -webkit-backdrop-filter: none; backdrop-filter: none; }
 
 /* No mask on the strip: it faded the windows' fills, and it was a backdrop root for every edge inside. The windows run to
    the strip's edge and are clipped there. */

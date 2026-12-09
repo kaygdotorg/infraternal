@@ -674,6 +674,8 @@
   .ui-window-action::after { content: ""; position: absolute; inset: -0.4375rem; } /* 44 px square around the 30 px button */
 }
 .ui-window-action:active { transform: scale(var(--ui-press-scale)); }
+/* A control that would do nothing is not drawn (window-controls.ts); the card sets `hidden` on it. */
+.ui-window-action[hidden] { display: none; }
 /* A column at the weight floor is only a few dozen pixels wide (a layout drawn on a wide screen, shown on a phone).
    Chrome never overlaps or clips there: the title text goes first, then the whole title pill, then the actions. The
    window itself stays reachable through the canvas row and the search palette. */
