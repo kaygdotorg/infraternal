@@ -28,6 +28,12 @@ import type { Method, Outcome, PrivilegeService, Probe, Stage } from "./privileg
 const PREPARED_FOR_MS = 90_000;
 /** How often the running upgrade is checked. */
 const POLL_MS = 1_000;
+/**
+ * The longest a `begin` waits for an attempt being given back, and a try for its own `cancel`. A cancel the network swallows
+ * (a phone moving between networks) must not hold the host for ever; past this the server's attempt lifetime frees it anyway,
+ * and a `begin` that is early only gets a "busy" the person can retry.
+ */
+const CANCEL_WAIT_MS = 5_000;
 /** The longest an upgrade is followed after the host became root: the payload upload, the start and the handover. */
 const FOLLOW_FOR_MS = 10 * 60_000;
 
@@ -63,6 +69,8 @@ export interface LivePrivilegePorts {
   proof?(credential: unknown): Record<string, unknown> | undefined;
   /** How often a running upgrade is checked, in milliseconds. */
   pollMs?: number;
+  /** The longest a cancel is waited for, in milliseconds. */
+  cancelWaitMs?: number;
 }
 
 /** The live service, plus whether a host is one this person could raise from here at all. */
@@ -108,6 +116,7 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     : navigator.credentials.get({ publicKey: requestOptions(ready.approval.options.publicKey) });
   const proofOf = deps.ports?.proof ?? ((credential: unknown) => credential instanceof PublicKeyCredential ? credentialProof(credential) : undefined);
   const pollMs = deps.ports?.pollMs ?? POLL_MS;
+  const cancelWaitMs = deps.ports?.cancelWaitMs ?? CANCEL_WAIT_MS;
   const prepared = new Map<string, Prepared>();
   const entry = (id: string): HostEntry | undefined => deps.hosts().find((host) => host.id === id);
   const nameOf = (id: string): string => entry(id)?.name ?? id;
@@ -148,8 +157,16 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
             : status === 408 ? { ok: false, reason: "timeout" }
               : refused(`The server couldn't do that right now. Nothing was changed on ${nameOf(id)}.`);
 
-  /** Opens a server attempt for `id`. */
+  /**
+   * Cancels sent for each host and not answered yet. The server holds one attempt per host, so a `begin` that overtook a
+   * `cancel` would be refused as busy (409): `begin` waits for these first, whoever sent them (a stale prepared attempt, a
+   * dismissed passkey, a seal error, the pane closing).
+   */
+  const givingBack = new Map<string, Promise<void>>();
+
+  /** Opens a server attempt for `id`, once every attempt given back for it has gone. */
   const begin = async (id: string): Promise<Ready | Refusal> => {
+    await givingBack.get(id);
     const answer = await post("begin", { host: id });
     if (answer.status !== 200) return { refusal: statusRefusal(id, answer.status) };
     const word = wordOf(answer.body.method);
@@ -162,10 +179,32 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     return { refusal: refusalFor(id, answer.body) ?? refused(`The server couldn't start this for ${nameOf(id)}. Nothing was changed.`) };
   };
   /**
-   * Gives back an attempt that will not be used. The promise settles once the server has answered: a `begin` for the same
-   * host must wait for it, or the server still holds the old attempt and refuses the new one as busy (409).
+   * Gives back an attempt of `id` that will not be used. The promise settles once the server has answered, or after
+   * `cancelWaitMs` when it doesn't; until then the cancel is in `givingBack`, so the next `begin` for the host waits for it
+   * even when the caller doesn't.
    */
-  const cancel = (ready: Ready): Promise<void> => post("cancel", { attempt: ready.attempt }).then(() => undefined);
+  const cancel = (id: string, ready: Ready): Promise<void> => holdBegin(id, post("cancel", { attempt: ready.attempt }));
+  /**
+   * Settles when `work` does, whether it worked or failed, or after `cancelWaitMs` when it hangs; never rejects. The timer is
+   * cleared as soon as `work` settles, so nothing is left pending.
+   */
+  const bounded = (work: Promise<unknown>): Promise<void> => new Promise((resolve) => {
+    const timer = setTimeout(resolve, cancelWaitMs);
+    const done = (): void => { clearTimeout(timer); resolve(); };
+    work.then(done, done);
+  });
+  /**
+   * Makes the next `begin` for `id` wait for `work` too (on top of what it already waits for), for at most `cancelWaitMs`.
+   * Returns the same bounded wait, which never rejects: a failed or hung `work` can't keep the host's slot, and the slot is
+   * always removed once its last wait has settled.
+   */
+  const holdBegin = (id: string, work: Promise<unknown>): Promise<void> => {
+    const mine = bounded(work);
+    const all = Promise.all([givingBack.get(id), mine]).then(() => undefined);
+    givingBack.set(id, all);
+    void all.then(() => { if (givingBack.get(id) === all) givingBack.delete(id); });
+    return mine;
+  };
   const isReady = (value: Ready | Refusal | undefined): value is Ready => value !== undefined && "attempt" in value;
 
   /** Opens (or reuses a fresh) attempt for `id`; resolves with the refusal when the host can't go on now. */
@@ -173,9 +212,9 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     const held = prepared.get(id);
     const fresh = held && (!held.value || (isReady(held.value) && Date.now() - held.value.at < PREPARED_FOR_MS));
     if (!fresh) {
-      // A stale attempt is given back first, and the new one opened only once the server has let go of it.
-      const gaveBack = held?.value && isReady(held.value) ? cancel(held.value) : Promise.resolve();
-      const next: Prepared = { promise: gaveBack.then(() => begin(id)) };
+      // A stale attempt is given back first; `begin` opens the new one only once the server has let go of it.
+      if (held?.value && isReady(held.value)) void cancel(id, held.value);
+      const next: Prepared = { promise: begin(id) };
       next.promise = next.promise.then((value) => { next.value = value; return value; });
       prepared.set(id, next);
     }
@@ -232,27 +271,30 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     }
   };
 
+  /** What a try that was stopped resolves with: the pane that asked has closed, so nobody reads it (see `attempt`). */
+  const stopped: Outcome = { ok: false, reason: "timeout" };
+
   /** A try whose password, if any, is already sealed: from here on no plaintext is held. */
   interface SealedTry { ready: Ready; sealed: string | undefined; assertion: Promise<unknown> }
 
   /**
    * Opens the attempt if it isn't open yet, then seals the password to the host's one-use key. This is the only frame that
    * holds the password after `attempt` returns, and it lets go of it (`secret = ""`) as soon as the sealed bytes exist or
-   * sealing failed, so the plaintext never waits through the passkey prompt, `finish` or the minutes of `follow`.
+   * sealing failed, so the plaintext never waits through the passkey prompt, `finish` or the minutes of `follow`. When
+   * `signal` aborts while the attempt is being opened, the attempt is given back and no passkey prompt is shown.
    */
-  const sealTry = async (id: string, secret: string, ready: Ready | undefined, assertion: Promise<unknown> | undefined, gaveBack?: Promise<void>): Promise<SealedTry | Outcome> => {
+  const sealTry = async (id: string, secret: string, ready: Ready | undefined, assertion: Promise<unknown> | undefined, signal: AbortSignal | undefined): Promise<SealedTry | Outcome> => {
     if (!ready) {
-      // A stale attempt that was given back must be gone on the server before a new one is opened.
-      await gaveBack;
       const opened = await (prepared.get(id)?.promise ?? begin(id));
       prepared.delete(id);
       if (!isReady(opened)) { secret = ""; return opened.refusal; }
+      if (signal?.aborted) { secret = ""; await cancel(id, opened); return stopped; }
       ready = opened;
       assertion = passkey(ready);
     }
     const method = sealOf(ready.word);
     if (!method) { secret = ""; return { ready, sealed: undefined, assertion: assertion! }; }
-    if (!secret) { void cancel(ready); return refused("Type the password first."); }
+    if (!secret) { await cancel(id, ready); return refused("Type the password first."); }
     let sealed: string;
     try {
       sealed = await sealPassword(ready.sealKey ?? "", { host: id, attempt: ready.attempt, method }, secret);
@@ -260,14 +302,17 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
       secret = "";
       // The passkey prompt may still be showing: let it end before saying why nothing was sent.
       await assertion!.catch(() => null);
-      void cancel(ready);
+      await cancel(id, ready);
       return refused(sealRefusal(id, error));
     }
     secret = "";
     return { ready, sealed, assertion: assertion! };
   };
 
-  /** The rest of a sealed try: the passkey's answer, `finish`, then following the upgrade. It never sees the password. */
+  /**
+   * The rest of a sealed try: the passkey's answer, `finish`, then following the upgrade. It never sees the password. A try
+   * whose pane closed while the passkey prompt was up is given back instead of finished: nobody is left to see it run.
+   */
   const completeTry = async (id: string, { ready, sealed, assertion }: SealedTry, stage: ((stage: Stage) => void) | undefined, signal: AbortSignal | undefined): Promise<Outcome> => {
     let proof: Record<string, unknown> | undefined;
     try {
@@ -276,14 +321,26 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
       proof = undefined;
     }
     if (!proof) {
-      void cancel(ready);
+      await cancel(id, ready);
       return refused("The passkey wasn't confirmed, so nothing was changed. Try again and confirm with your passkey.");
     }
+    if (signal?.aborted) { await cancel(id, ready); return stopped; }
     stage?.("checking");
     const answer = await post("finish", { attempt: ready.attempt, ceremony: ready.approval.ceremony, proof, ...(sealed ? { sealed } : {}) });
     if (answer.status !== 200) return statusRefusal(id, answer.status);
     if (answer.body.outcome === "started") return follow(id, ready.attempt, stage, signal);
     return refusalFor(id, answer.body) ?? refused(`That didn't work, and nothing was changed on ${nameOf(id)}. Try again.`);
+  };
+
+  /** Gives back what `prepare` opened for `id`, now or once it has opened. */
+  const release = (id: string): void => {
+    const held = prepared.get(id);
+    prepared.delete(id);
+    if (!held) return;
+    // Nobody waits for this answer here, but the next `begin` for the host does (`givingBack`).
+    if (held.value) { if (isReady(held.value)) void cancel(id, held.value); }
+    // Still opening: the next `begin` waits for it to open and be given back.
+    else void holdBegin(id, held.promise.then((value) => isReady(value) ? cancel(id, value) : undefined));
   };
 
   return {
@@ -310,30 +367,25 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
       return { method: methodOf(word), denied: body.denied === true, reachable: true, ...(word === "sudo-nopasswd" ? { passwordless: true } : {}) };
     },
     prepare,
-    release(id) {
-      const held = prepared.get(id);
-      prepared.delete(id);
-      if (!held) return;
-      if (held.value) { if (isReady(held.value)) void cancel(held.value); }
-      else void held.promise.then((value) => isReady(value) ? cancel(value) : undefined);
-    },
+    release,
     attempt(id, _method, secret, stage, signal) {
+      // A pane that closed before its tap got here wants nothing: no passkey prompt, and the prepared attempt goes back.
+      if (signal?.aborted) { release(id); return Promise.resolve(stopped); }
       // Start the passkey prompt now, inside the person's tap, when the attempt is ready; otherwise after it is.
       const held = prepared.get(id);
       let ready: Ready | undefined;
       let assertion: Promise<unknown> | undefined;
-      let gaveBack: Promise<void> | undefined;
       if (held?.value && isReady(held.value) && Date.now() - held.value.at < PREPARED_FOR_MS) {
         ready = held.value;
         prepared.delete(id);
         assertion = passkey(ready);
       } else if (held?.value) {
         prepared.delete(id);
-        if (isReady(held.value)) gaveBack = cancel(held.value);
+        if (isReady(held.value)) void cancel(id, held.value);
         else return Promise.resolve(held.value.refusal);
       }
       // `secret` goes straight into the sealing frame; the continuation below doesn't capture it.
-      return sealTry(id, secret, ready, assertion, gaveBack).then((result) => "ok" in result ? result : completeTry(id, result, stage, signal));
+      return sealTry(id, secret, ready, assertion, signal).then((result) => "ok" in result ? result : completeTry(id, result, stage, signal));
     },
     onChange: (listener) => deps.onHostsChange(listener),
   };
