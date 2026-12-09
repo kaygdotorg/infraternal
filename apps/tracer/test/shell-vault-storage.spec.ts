@@ -108,7 +108,7 @@ test("a host keeping vaults asks before storage turns off, and Keep on leaves it
 test("an offline host's storage switch cannot change and says why", async ({ page }) => {
   await open(page, "one", "#/mesh/nodes/1", "build-01");
   const row = page.locator(".ui-setting[data-setting=\"host-role-vaults\"]");
-  await expect(row).toContainText("build-01 is offline, so this can't change now.");
+  await expect(row).toContainText("This host is offline, so the switch can't change now.");
   await expect(row.locator("input[type=checkbox]")).toBeDisabled();
 });
 

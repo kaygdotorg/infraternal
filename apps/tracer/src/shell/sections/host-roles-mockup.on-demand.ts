@@ -7,9 +7,10 @@
  * description making the row taller. The states it shows:
  * - off, and on: "Only your devices can open them, never this host." (COPY.md §2a: the outcome, never how it is done);
  * - on with vaults kept here: the count in words ("Keeps 3 of your vaults.");
- * - turning off while vaults are kept here: the shared confirmation, anchored on the switch, says exactly what happens. The
- *   host stops serving at once and the files stay on it until storage is turned on again (jsec-node-host 5c8d33b3fa,
- *   `set_role`); nothing is moved or deleted, so the confirmation promises neither. With no vault here it turns off at once;
+ * - turning off while vaults are kept here: the shared confirmation, anchored on the switch, says exactly what happens,
+ *   with the host as its entity chip. The host stops serving at once and the files stay on it until
+ *   storage is turned on again (jsec-node-host 5c8d33b3fa, `set_role`); nothing is moved or deleted, so the confirmation
+ *   promises neither. With no vault here it turns off at once;
  * - off with vaults still here: the description says they are closed until it is turned on;
  * - the host offline: the switch cannot change, and the description says why (TASTE "No control looks dead without a reason").
  *
@@ -22,28 +23,33 @@
 import { createInsetGroup } from "../../../../../packages/ui/src/inset-group";
 import { createSettingRow, type SettingRow } from "../../../../../packages/ui/src/setting-row";
 import { mountConfirmTip, type ConfirmTipController } from "../../../../../packages/ui/src/tooltip";
+import { createSay } from "../../canvas/mesh/entities";
 import type { MeshSource } from "../../canvas/mesh/source";
 import type { MeshNodeRow } from "./mesh-host-row";
 import type { VaultStoragePreview } from "./vault-storage-preview";
 
 /**
  * What the storage switch's description says. It says what the switch does for this host, with the count when vaults are kept
- * here, and why the switch cannot change while the host is offline. Exported for its test.
+ * here, and why the switch cannot change while the host is offline. The page is the host's own, so it says "This host" rather
+ * than its name (a name such as build-01 could otherwise break at its hyphen on a narrow phone). Exported for its test.
  */
-export function storageHelp(host: string, on: boolean, vaults: number, offline: boolean): string {
+export function storageHelp(on: boolean, vaults: number, offline: boolean): string {
   const what = vaults === 0 ? "Only your devices can open them, never this host."
     : on ? `Keeps ${vaults === 1 ? "1 of your vaults" : `${vaults} of your vaults`}. Only your devices can open them.`
       : `${vaults === 1 ? "1 of your vaults is" : `${vaults} of your vaults are`} still here, closed until you turn this on.`;
-  return offline ? `${what} ${host} is offline, so this can't change now.` : what;
+  return offline ? `${what} This host is offline, so the switch can't change now.` : what;
 }
 
-/** The words of the confirmation before storage is turned off on a host that keeps vaults. Exported for its test. */
-export function turnOffWords(host: string, vaults: number): { title: string; effect: string } {
+/**
+ * The words of the confirmation before storage is turned off on a host that keeps vaults, as templates whose `{host}` becomes
+ * the host's entity chip (D160), so the name stays whole when the line wraps. Exported for its test.
+ */
+export function turnOffWords(vaults: number): { title: string; effect: string } {
   return {
-    title: `Stop storing vaults on ${host}?`,
+    title: "Stop storing vaults on {host}?",
     effect: vaults === 1
-      ? `Your vault stays on ${host}, but no device can open or change it until you turn this back on.`
-      : `Your ${vaults} vaults stay on ${host}, but no device can open or change them until you turn this back on.`,
+      ? "Your vault stays on {host}, but no device can open or change it until you turn this back on."
+      : `Your ${vaults} vaults stay on {host}, but no device can open or change them until you turn this back on.`,
   };
 }
 
@@ -58,6 +64,7 @@ export function mountHostRoles(mesh: MeshSource, ref: string, storage: VaultStor
   let drawnFor = "";
   let asking: ConfirmTipController | undefined;
   const neighbours = new Map<string, boolean>();
+  const say = createSay(mesh);
 
   const nodeOf = (): MeshNodeRow | undefined => mesh.status() === "ready" && mesh.canView()
     ? [...mesh.data().nodes.values()].find((node) => String(node.id) === ref) : undefined;
@@ -95,7 +102,7 @@ export function mountHostRoles(mesh: MeshSource, ref: string, storage: VaultStor
     rows!.store.set(state.on);
     rows!.store.setDisabled(offline);
     rows!.neighbour.setDisabled(offline);
-    rows!.store.root.querySelector(".ui-setting-explain")!.textContent = storageHelp(node.name, state.on, state.vaults, offline);
+    rows!.store.root.querySelector(".ui-setting-explain")!.textContent = storageHelp(state.on, state.vaults, offline);
   };
 
   /**
@@ -108,9 +115,12 @@ export function mountHostRoles(mesh: MeshSource, ref: string, storage: VaultStor
     const { vaults } = storage.of(node.name);
     if (on || vaults === 0) { storage.set(node.name, on); return; }
     const keep = (): void => { asking = undefined; rows?.store.set(true); };
-    const words = turnOffWords(node.name, vaults);
+    const words = turnOffWords(vaults);
+    const title = say(words.title, { host: node.name });
+    const effect = say(words.effect, { host: node.name });
     asking = mountConfirmTip(rows.store.root.querySelector<HTMLElement>(".ui-setting-switch"), {
-      ...words, named: true, confirmLabel: "Turn off", cancelLabel: "Keep on",
+      title: title.plain, titleNode: title.node, effect: effect.plain, effectNode: effect.node, named: true,
+      confirmLabel: "Turn off", cancelLabel: "Keep on",
       onConfirm: () => { asking = undefined; storage.set(node.name, false); },
       onCancel: keep, onReplace: keep,
     });
