@@ -166,11 +166,20 @@ dev_sha=$(git -C "$repo" rev-parse origin/dev)
 say "origin/dev $dev_sha"
 held=$(held_paths)
 
-# Process command lines on every host, so a branch a job is building right now is kept.
-cmdlines=$(ps -eo args= 2>/dev/null || true)
-for h in "${hosts[@]}"; do
-  cmdlines+=$'\n'$(ssh_host "$h" 'ps -u "$(id -u)" -o args=' 2>/dev/null || true)
-done
+# Process command lines on every host, so a branch a job is building right now is kept. This
+# fails closed: if this host or any --host cannot be read, "no process names it" is unknown,
+# so no branch (origin or local) is deleted in this run and the exit code is 3.
+procs_ok=1
+cmdlines=""
+if wants branches || wants worktrees; then
+  if out=$(ps -eo args=); then cmdlines=$out
+  else say "FAILED reading processes on $(hostname)"; procs_ok=0; fi
+  for h in "${hosts[@]}"; do
+    if out=$(ssh_host "$h" 'ps -u "$(id -u)" -o args='); then cmdlines+=$'\n'$out
+    else say "FAILED reading processes on $h"; procs_ok=0; fi
+  done
+  [ $procs_ok -eq 1 ] || failed=1
+fi
 
 # worktree_rows: path<TAB>branch<TAB>head for every linked worktree (main checkout excluded).
 worktree_rows() {
@@ -196,7 +205,9 @@ worktree_busy() {
 # any of them is kept, because `git worktree remove` deletes ignored files without asking.
 build_output_re='(^|/)(target[^/]*|node_modules|dist|build|\.svelte-kit|\.turbo|test-results|playwright-report|\.cache|__pycache__|\.venv|\.zig-cache|zig-out|\.wrangler|coverage|\.direnv)/?$'
 
-if wants branches; then
+if wants branches && [ $procs_ok -eq 0 ]; then
+  say "== branches: skipped, a host's processes could not be read"
+elif wants branches; then
   say "== branches merged into origin/dev"
   busy_branches=$(worktree_rows | while IFS=$'\t' read -r p b _; do
     [ -n "$b" ] && worktree_busy "$p" && echo "$b"; done || true)
