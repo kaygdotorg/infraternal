@@ -1555,7 +1555,7 @@ fn canary_stage_receipt() -> serde_json::Value {
         "stage_limit":32,"contains_terminal_contents":false,"ordinary_latency_acceptance":false,
         "first_data_boundary":"actor-delivered Output or Snapshot",
         "send_completion_boundary":"attachment handle accepted leg-A frame; not network acknowledgement",
-        "stages":stages.map(|stages|stages.events.lock().unwrap().clone()).unwrap_or_default()})
+        "stages":stages.map_or_else(Vec::new, |stages| stages.events.lock().unwrap().clone())})
 }
 
 /// Early-return guards distinguish a failed wait from its successful completion.

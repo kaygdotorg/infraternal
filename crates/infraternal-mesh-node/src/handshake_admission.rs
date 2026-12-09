@@ -100,9 +100,21 @@
 //! budgets keep rare: they admit at most [`NODE_BUDGET`] key agreements a second, and the backlog
 //! that means load is 128 waiting messages. A peer bursting from its known endpoint spends its
 //! share of the reserve first and then the budgets every source has.
+//!
+//! On Linux the guard's decryption is not wasted: the validated first half it computed for an
+//! admitted initiation (the X25519 result, the hash chain and the sender's static key) is handed
+//! to `GotaTun` with the packet, which then skips computing it again (#260, J1880c; about a fifth
+//! of an initiation's cost). `GotaTun` uses it only if it matches the packet and its own key
+//! byte for byte, and recomputes otherwise; every later check (replay, the peer's key, the
+//! preshared key, MAC2 under load) runs as before. macOS receives through a separate buffering
+//! task in `GotaTun`, which would have to carry the state across a channel, so there the state
+//! is dropped at once and `GotaTun` recomputes.
 
 use gotatun::{
-    noise::{handshake::parse_handshake_anon, rate_limiter::RateLimiter},
+    noise::{
+        handshake::{ValidatedInit, parse_handshake_anon_validated},
+        rate_limiter::RateLimiter,
+    },
     packet::{Packet, PacketBufPool, WgKind, WgPacketType},
     udp::{UdpRecv, socket::UdpSocket as GotaUdpSocket},
     x25519::{PublicKey as X25519PublicKey, StaticSecret},
@@ -888,8 +900,22 @@ impl PeerAdmission {
     /// # Errors
     /// Returns why an initiation was kept away from `GotaTun`; the caller drops it silently.
     pub fn check(&self, packet: &Packet, source: SocketAddr, now: Instant) -> Result<(), Refusal> {
+        self.check_validated(packet, source, now).map(drop)
+    }
+
+    /// [`Self::check`], also returning the validated first half of an admitted initiation, to
+    /// hand to `GotaTun` with the packet (J1880c). `None` for every packet that is not an
+    /// initiation. The state is boxed and wiped when dropped.
+    /// # Errors
+    /// Returns why an initiation was kept away from `GotaTun`; the caller drops it silently.
+    pub fn check_validated(
+        &self,
+        packet: &Packet,
+        source: SocketAddr,
+        now: Instant,
+    ) -> Result<Option<Box<ValidatedInit>>, Refusal> {
         if !Self::needs_admission(packet) {
-            return Ok(());
+            return Ok(None);
         }
         // Keep malformed traffic out of the static-key decryption path and out of the real
         // limiter. MAC1 does not depend on the source address. The validator is never told of a
@@ -912,8 +938,16 @@ impl PeerAdmission {
         #[cfg(any(test, feature = "test-support"))]
         self.key_agreements
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let verdict = match parse_handshake_anon(&self.private_key, &self.public_key, &initiation) {
-            Ok(sender) if self.peers.contains(&PublicKey(sender.peer_static_public)) => Ok(()),
+        // `public_key` is always derived from `private_key` (see `new` and `set_private_key`),
+        // the pairing `parse_handshake_anon_validated` requires.
+        let verdict = match parse_handshake_anon_validated(
+            &self.private_key,
+            &self.public_key,
+            &initiation,
+        ) {
+            Ok(sender) if self.peers.contains(&PublicKey(sender.peer_static_public())) => {
+                Ok(Some(sender))
+            }
             Ok(_) => Err(Refusal::UnknownKey),
             Err(_) => Err(Refusal::Undecryptable),
         };
@@ -971,7 +1005,8 @@ impl ConfirmedEndpointFeed {
 }
 
 /// The batch buffer of [`PeerAdmissionUdpReceiver`]. On Linux it also holds the kernel receive
-/// stamp of every packet the guard kept, in the same order as the packets.
+/// stamp and the validated initiation state of every packet the guard kept, in the same order as
+/// the packets.
 ///
 /// `GotaTun`'s receive-queue bound (D397) asks for a packet's stamp by its index in the batch
 /// (`UdpRecv::rx_timestamp_ns`). The socket records stamps by the index each datagram had when
@@ -979,6 +1014,11 @@ impl ConfirmedEndpointFeed {
 /// packets down. So the guard copies the stamps out when the batch arrives and moves them
 /// together with their packets. A stamp of 0 means "unknown" and leaves the packet unjudged.
 /// macOS uses only the socket buffer because its socket has no kernel receive stamps for AQM.
+///
+/// The validated states follow the same rule (J1880c): `GotaTun` takes `validated[i]` for the
+/// initiation at `packets[i]`, once. States nobody took are dropped, and so wiped, at the start
+/// of the next batch, when a batch is cancelled part-way, and on idle release. macOS keeps none
+/// (see the module doc).
 #[derive(Default)]
 pub struct AdmissionRecvBuf {
     /// The socket's batch buffer, used only by the socket.
@@ -986,6 +1026,60 @@ pub struct AdmissionRecvBuf {
     /// `rx_stamps[i]` is the kernel receive time (ns) of `packets[i]` after the guard's pass.
     #[cfg(target_os = "linux")]
     rx_stamps: Vec<u64>,
+    /// `validated[i]` is the guard's validated first half for the initiation at `packets[i]`,
+    /// until `GotaTun` takes it; `None` for every other packet.
+    #[cfg(target_os = "linux")]
+    validated: Vec<Option<Box<ValidatedInit>>>,
+}
+
+/// The guard's verdict on one received datagram.
+enum Verdict {
+    /// Keep it away from `GotaTun`.
+    Drop,
+    /// Pass it on, with the validated first half if it is an admitted initiation.
+    Pass(Option<Box<ValidatedInit>>),
+}
+
+/// The packets, stamps and states of one batch while the guard works through it.
+///
+/// The guard awaits the shared admission lock between packets, so the batch's future can be
+/// dropped part-way: `GotaTun` polls it in a `select!`, and its side-socket wrapper drops it when
+/// the side socket wins. Unless [`Self::finish`] ran, dropping this undoes the batch: packets,
+/// stamps and states are cut back to what the caller passed in. So a cancelled batch never
+/// leaves unchecked packets behind for the caller to process (the side-socket wrapper returns
+/// the same vector with its own datagram added), stamps and states never drift from their
+/// packets, and the states of a cancelled batch are wiped at once instead of at the next call
+/// (J1880c, review finding 2). Truncation, not clearing, keeps the entries an earlier call put
+/// before `first_new_packet` at their indices.
+struct BatchGuard<'a> {
+    packets: &'a mut Vec<(Packet, SocketAddr)>,
+    #[cfg(target_os = "linux")]
+    stamps: &'a mut Vec<u64>,
+    #[cfg(target_os = "linux")]
+    validated: &'a mut Vec<Option<Box<ValidatedInit>>>,
+    first_new_packet: usize,
+    finished: bool,
+}
+
+impl BatchGuard<'_> {
+    /// The batch completed: keep what the guard admitted.
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.packets.truncate(self.first_new_packet);
+        #[cfg(target_os = "linux")]
+        {
+            self.stamps.truncate(self.first_new_packet);
+            self.validated.truncate(self.first_new_packet);
+        }
+    }
 }
 
 /// Keeps the socket's batched receive path while filtering unregistered handshakes before `GotaTun`.
@@ -1027,15 +1121,15 @@ impl PeerAdmissionUdpReceiver {
 
     /// Run the guard on one received datagram, and tell the worker about a source it has not
     /// confirmed. Refused datagrams are not reported, so a flood of spoofed initiations cannot
-    /// make the worker scan.
-    async fn admits(&mut self, packet: &Packet, source: SocketAddr) -> bool {
+    /// make the worker scan. An admitted initiation comes with its validated first half.
+    async fn admits(&mut self, packet: &Packet, source: SocketAddr) -> Verdict {
         // An outside reachability token (#705) is reported to the checker and dropped, never
         // answered. Its exact 20-byte length is tested before the shared table is touched, so a
         // data packet pays one compare (J1856 measured 2.3 ns per packet without it).
         if packet.as_ref().len() == crate::ingress_probe::TOKEN_FRAME_LEN
             && crate::ingress_probe::expectations().note(packet.as_ref())
         {
-            return false;
+            return Verdict::Drop;
         }
         // A direct-path probe is the guard's own traffic: answer or match it, never forward it.
         if let Some(probes) = &self.probes
@@ -1043,25 +1137,31 @@ impl PeerAdmissionUdpReceiver {
         {
             let known = self.admission.read().await.answers_probe(source);
             probes.handle(packet.as_ref(), source, known).await;
-            return false;
+            return Verdict::Drop;
         }
         // A reply over the relay must not complete a running proof of the direct path.
         if packet.as_ref().first() == Some(&WgPacketType::HandshakeResp.0)
             && self.held.as_ref().is_some_and(|held| held.holds(source))
         {
-            return false;
+            return Verdict::Drop;
         }
-        let admitted = !PeerAdmission::needs_admission(packet)
-            || self
+        let verdict = if PeerAdmission::needs_admission(packet) {
+            match self
                 .admission
                 .read()
                 .await
-                .check(packet, source, Instant::now())
-                .is_ok();
-        if let (true, Some(cursor)) = (admitted, self.sources.as_mut()) {
+                .check_validated(packet, source, Instant::now())
+            {
+                Ok(validated) => Verdict::Pass(validated),
+                Err(_) => Verdict::Drop,
+            }
+        } else {
+            Verdict::Pass(None)
+        };
+        if let (Verdict::Pass(_), Some(cursor)) = (&verdict, self.sources.as_mut()) {
             cursor.note(source);
         }
-        admitted
+        verdict
     }
 
     /// Start or refresh this receiver's copy of the confirmed list before a batch.
@@ -1086,7 +1186,8 @@ impl UdpRecv for PeerAdmissionUdpReceiver {
             let packet = self.socket.recv_from(pool).await?;
             self.sync_sources().await;
             let data = direct_probe::is_traffic(packet.0.as_ref());
-            if self.admits(&packet.0, packet.1).await {
+            // The single-datagram path hands no state on; `GotaTun` recomputes.
+            if let Verdict::Pass(_) = self.admits(&packet.0, packet.1).await {
                 if let (true, Some(probes)) = (data, &self.probes) {
                     probes.note_traffic();
                 }
@@ -1097,9 +1198,12 @@ impl UdpRecv for PeerAdmissionUdpReceiver {
 
     /// Preserve `GotaTun`'s socket batch receive and remove only rejected handshake initiations.
     ///
-    /// On Linux each receive stamp moves with its packet (see [`AdmissionRecvBuf`]), so the bound
-    /// judges the packet it timed. Packets already in `packets` keep the stamps an earlier call
-    /// gave them; if that call failed part-way, the missing ones read as 0 (unknown).
+    /// On Linux each receive stamp and each validated initiation state moves with its packet
+    /// (see [`AdmissionRecvBuf`]), so the bound judges the packet it timed and `GotaTun` gets the
+    /// state of the initiation it is looking at. Packets already in `packets` keep the stamps
+    /// and states an earlier call gave them; if that call failed part-way, the missing ones read
+    /// as 0 (unknown) and `None`. A call dropped before it returns leaves `packets` as it found
+    /// them (see [`BatchGuard`]).
     async fn recv_many_from(
         &mut self,
         recv_buf: &mut Self::RecvManyBuf,
@@ -1108,41 +1212,65 @@ impl UdpRecv for PeerAdmissionUdpReceiver {
     ) -> io::Result<()> {
         let first_new_packet = packets.len();
         #[cfg(target_os = "linux")]
-        let stamps = {
-            let stamps = &mut recv_buf.rx_stamps;
-            stamps.resize(first_new_packet, 0);
-            stamps
+        let AdmissionRecvBuf {
+            socket_buf,
+            rx_stamps,
+            validated,
+        } = recv_buf;
+        #[cfg(not(target_os = "linux"))]
+        let AdmissionRecvBuf { socket_buf } = recv_buf;
+        #[cfg(target_os = "linux")]
+        {
+            rx_stamps.resize(first_new_packet, 0);
+            // States the last batch left untaken are dropped (wiped) here.
+            validated.truncate(first_new_packet);
+            validated.resize_with(first_new_packet, || None);
+        }
+        let batch = BatchGuard {
+            packets,
+            #[cfg(target_os = "linux")]
+            stamps: rx_stamps,
+            #[cfg(target_os = "linux")]
+            validated,
+            first_new_packet,
+            finished: false,
         };
         self.socket
-            .recv_many_from(&mut recv_buf.socket_buf, pool, packets)
+            .recv_many_from(socket_buf, pool, batch.packets)
             .await?;
         // The socket indexes its stamps by position in `packets`, which is still the arrival
         // order here. With the bound off it has none and every copy is 0.
         #[cfg(target_os = "linux")]
-        stamps.extend(
-            (first_new_packet..packets.len())
-                .map(|index| GotaUdpSocket::rx_timestamp_ns(&recv_buf.socket_buf, index)),
+        batch.stamps.extend(
+            (first_new_packet..batch.packets.len())
+                .map(|index| GotaUdpSocket::rx_timestamp_ns(socket_buf, index)),
         );
         self.sync_sources().await;
         let mut read = first_new_packet;
         let mut write = first_new_packet;
         let mut data = false;
-        while read < packets.len() {
-            let (packet, source) = &packets[read];
+        while read < batch.packets.len() {
+            let (packet, source) = &batch.packets[read];
             data |= direct_probe::is_traffic(packet.as_ref());
-            if self.admits(packet, *source).await {
+            if let Verdict::Pass(state) = self.admits(packet, *source).await {
                 if write != read {
-                    packets.swap(write, read);
+                    batch.packets.swap(write, read);
                     #[cfg(target_os = "linux")]
-                    stamps.swap(write, read);
+                    batch.stamps.swap(write, read);
                 }
+                // States are pushed in admitted order, so `validated[write]` is this packet's.
+                #[cfg(target_os = "linux")]
+                batch.validated.push(state);
+                #[cfg(not(target_os = "linux"))]
+                drop(state);
                 write += 1;
             }
             read += 1;
         }
-        packets.truncate(write);
+        batch.packets.truncate(write);
         #[cfg(target_os = "linux")]
-        stamps.truncate(write);
+        batch.stamps.truncate(write);
+        batch.finish();
         // Only a batch with data carries the clock for the probe owner (see `note_traffic`): an
         // idle pair's 25 s keepalives and rekey handshakes must not start probe rounds (D81).
         if data && let Some(probes) = &self.probes {
@@ -1159,11 +1287,28 @@ impl UdpRecv for PeerAdmissionUdpReceiver {
         recv_buf.rx_stamps.get(index).copied().unwrap_or(0)
     }
 
+    /// Hand `GotaTun` the guard's validated first half for the initiation at `packets[index]`,
+    /// once: the slot is left `None` (J1880c). Out-of-range and non-initiation indices give
+    /// `None`. `GotaTun` checks the state against the packet and its own key before using it.
+    #[cfg(target_os = "linux")]
+    fn take_validated_init(
+        recv_buf: &mut Self::RecvManyBuf,
+        index: usize,
+    ) -> Option<Box<ValidatedInit>> {
+        recv_buf.validated.get_mut(index).and_then(Option::take)
+    }
+
     /// Pass `GotaTun`'s idle-time release through to the socket, so an idle node gives its
     /// batch receive pages back. The trait's default does nothing, which would keep them.
-    /// On Linux the stamp list is a few hundred bytes at most, so it stays allocated.
+    /// On Linux the stamp list is a few hundred bytes at most, so it stays allocated; any
+    /// validated state still waiting is dropped (wiped) and its list freed.
     fn release_recv_buf(&self, recv_buf: &mut Self::RecvManyBuf) {
         self.socket.release_recv_buf(&mut recv_buf.socket_buf);
+        #[cfg(target_os = "linux")]
+        {
+            recv_buf.validated.clear();
+            recv_buf.validated.shrink_to_fit();
+        }
     }
 
     /// Keep the underlying socket's UDP GRO support available to `GotaTun`.
@@ -3043,5 +3188,393 @@ mod receive_stamp_tests {
             "B's stamp {stamp_b} is within {gap} ns of A's {stamp_a}: it belongs to the dropped \
              initiation"
         );
+    }
+}
+
+/// The validated initiation states the guard hands to `GotaTun` on Linux (#260, J1880c).
+///
+/// These receive real batches through [`PeerAdmissionUdpReceiver`] and check that each state
+/// belongs to the packet at its index after the guard dropped a refused initiation (I6), that a
+/// state is handed out once (I14), and that a batch dropped part-way leaves no unchecked packet
+/// and no stray state behind (I11, review finding 2). `GotaTun`'s side (using the state only when
+/// it matches) has its own tests in the fork; the end-to-end count of first halves is in
+/// `engine::runtime::validated_handoff_tests`.
+#[cfg(all(test, target_os = "linux"))]
+mod validated_handoff_tests {
+    #![expect(
+        clippy::expect_used,
+        reason = "a broken fixture (socket, key or clock) must stop the test loudly"
+    )]
+    use super::{
+        AdmissionRecvBuf, BatchGuard, PeerAdmission, PeerAdmissionUdpReceiver,
+        flood_fairness::initiation_to,
+    };
+    use crate::policy::model::PublicKey;
+    use gotatun::{
+        device::{DeviceBuilder, Peer},
+        noise::{
+            Tunn, TunnResult,
+            handshake::{ValidatedInit, parse_handshake_anon_validated, test_counters},
+            index_table::IndexTable,
+            rate_limiter::RateLimiter,
+        },
+        packet::{Ip, Packet, PacketBufPool, WgKind},
+        tun::{IpRecv, IpSend, MtuWatcher},
+        udp::{
+            UdpRecv, UdpTransportFactory, UdpTransportFactoryParams,
+            socket::{UdpSocket as GotaUdpSocket, UdpSocketFactory},
+        },
+        x25519::{PublicKey as X25519PublicKey, StaticSecret},
+    };
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::Arc,
+        time::Duration,
+    };
+    use tokio::sync::RwLock;
+
+    /// The public key a sender or node made from `byte` has.
+    fn public(byte: u8) -> X25519PublicKey {
+        X25519PublicKey::from(&StaticSecret::from([byte; 32]))
+    }
+
+    /// A guard for node `node` that grants the senders `granted`, on a fresh loopback socket.
+    async fn receiver(
+        node: u8,
+        granted: &[u8],
+    ) -> (
+        PeerAdmissionUdpReceiver,
+        Arc<RwLock<PeerAdmission>>,
+        SocketAddr,
+    ) {
+        let params = UdpTransportFactoryParams {
+            addr: Some(Ipv4Addr::LOCALHOST.into()),
+            port: 0,
+            fwmark: None,
+        };
+        let (_send, receive) = UdpSocketFactory::default()
+            .bind(&params)
+            .await
+            .expect("bind the receive socket");
+        let target = receive.local_addr().expect("receive address");
+        let mut admission = PeerAdmission::new(StaticSecret::from([node; 32]));
+        admission.set_peers(
+            granted
+                .iter()
+                .map(|byte| PublicKey(*public(*byte).as_bytes())),
+        );
+        let admission = Arc::new(RwLock::new(admission));
+        (
+            PeerAdmissionUdpReceiver::new(receive, Arc::clone(&admission)),
+            admission,
+            target,
+        )
+    }
+
+    /// Send `bytes` to `target` from a socket of its own, so the kernel never merges two
+    /// same-sized datagrams into one GRO batch.
+    fn send(bytes: &[u8], target: SocketAddr) {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .expect("sender socket")
+            .send_to(bytes, target)
+            .expect("send");
+    }
+
+    /// Receive until `packets` holds `count` packets.
+    async fn receive(
+        receiver: &mut PeerAdmissionUdpReceiver,
+        buf: &mut AdmissionRecvBuf,
+        pool: &mut PacketBufPool,
+        packets: &mut Vec<(Packet, SocketAddr)>,
+        count: usize,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while packets.len() < count {
+                receiver
+                    .recv_many_from(buf, pool, packets)
+                    .await
+                    .expect("receive");
+            }
+        })
+        .await
+        .expect("the datagrams arrive");
+    }
+
+    /// Whether `state` was made from the initiation in `packet` under `node`'s key.
+    fn belongs_to(state: &ValidatedInit, node: u8, packet: &Packet) -> bool {
+        let Ok(WgKind::HandshakeInit(init)) = Packet::copy_from(packet.as_ref()).try_into_wg()
+        else {
+            return false;
+        };
+        state.matches(&public(node), &init)
+    }
+
+    /// After the guard drops a stranger's initiation from the middle of a batch, each state
+    /// still belongs to the packet at its index, data packets have none, and each state is given
+    /// out once (I6, I14).
+    #[tokio::test]
+    async fn states_stay_with_their_packets_and_are_taken_once() {
+        const NODE: u8 = 0xa1;
+        let (mut receiver, _admission, target) = receiver(NODE, &[0xa2, 0xa3]).await;
+        send(&initiation_to(public(NODE), [0xa2; 32]), target);
+        send(&initiation_to(public(NODE), [0x55; 32]), target);
+        send(&[4_u8; 64], target);
+        send(&initiation_to(public(NODE), [0xa3; 32]), target);
+
+        let mut buf = AdmissionRecvBuf::default();
+        let mut pool = PacketBufPool::new(8);
+        let mut packets = Vec::new();
+        receive(&mut receiver, &mut buf, &mut pool, &mut packets, 3).await;
+        let sizes: Vec<usize> = packets.iter().map(|(packet, _)| packet.len()).collect();
+        assert_eq!(
+            sizes,
+            [148, 64, 148],
+            "the guard must drop exactly the stranger"
+        );
+
+        let first = PeerAdmissionUdpReceiver::take_validated_init(&mut buf, 0)
+            .expect("the first granted initiation's state");
+        assert!(belongs_to(&first, NODE, &packets[0].0));
+        assert_eq!(first.peer_static_public(), *public(0xa2).as_bytes());
+        let last = PeerAdmissionUdpReceiver::take_validated_init(&mut buf, 2)
+            .expect("the second granted initiation's state, after the compaction");
+        assert!(belongs_to(&last, NODE, &packets[2].0));
+        assert_eq!(last.peer_static_public(), *public(0xa3).as_bytes());
+
+        assert!(PeerAdmissionUdpReceiver::take_validated_init(&mut buf, 0).is_none());
+        assert!(PeerAdmissionUdpReceiver::take_validated_init(&mut buf, 1).is_none());
+        assert!(PeerAdmissionUdpReceiver::take_validated_init(&mut buf, 9).is_none());
+        drop((first, last));
+        assert_eq!(test_counters::live_validated(public(NODE).as_bytes()), 0);
+    }
+
+    /// A batch dropped while the guard waits for the admission lock leaves `packets`, the
+    /// stamps and the states as the caller passed them: the batch's unchecked datagrams never
+    /// reach the caller, and states from an earlier call keep their indices (I11).
+    ///
+    /// The first call keeps a granted initiation, whose state stays untaken. The test then
+    /// holds the lock for writing, so the second call reads a datagram and blocks; the timeout
+    /// drops it. Afterwards the earlier packet and its state are still at index 0, and the
+    /// blocked datagram, a stranger's initiation, is gone instead of being returned unchecked.
+    #[tokio::test]
+    async fn a_dropped_batch_leaves_no_unchecked_packet_and_no_stray_state() {
+        const NODE: u8 = 0xb1;
+        let (mut receiver, admission, target) = receiver(NODE, &[0xb2]).await;
+        let mut buf = AdmissionRecvBuf::default();
+        let mut pool = PacketBufPool::new(8);
+        let mut packets = Vec::new();
+        send(&initiation_to(public(NODE), [0xb2; 32]), target);
+        receive(&mut receiver, &mut buf, &mut pool, &mut packets, 1).await;
+        assert_eq!(buf.validated.len(), 1);
+
+        let lock = admission.write().await;
+        send(&initiation_to(public(NODE), [0x66; 32]), target);
+        // sleep: let the datagram reach the socket before the batch starts.
+        std::thread::sleep(Duration::from_millis(20));
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(300),
+            receiver.recv_many_from(&mut buf, &mut pool, &mut packets),
+        )
+        .await;
+        assert!(dropped.is_err(), "the batch waits for the lock");
+        drop(lock);
+
+        assert_eq!(
+            packets.len(),
+            1,
+            "no unchecked datagram is left for the caller"
+        );
+        assert_eq!(buf.rx_stamps.len(), 1);
+        assert_eq!(buf.validated.len(), 1);
+        let kept = PeerAdmissionUdpReceiver::take_validated_init(&mut buf, 0)
+            .expect("the earlier call's state keeps its index");
+        assert!(belongs_to(&kept, NODE, &packets[0].0));
+        drop(kept);
+
+        // The stranger's datagram was read by the dropped batch: the next batch has only what
+        // is sent now.
+        send(&[4_u8; 64], target);
+        receive(&mut receiver, &mut buf, &mut pool, &mut packets, 2).await;
+        assert_eq!(packets[1].0.len(), 64);
+        assert_eq!(test_counters::live_validated(public(NODE).as_bytes()), 0);
+    }
+
+    /// A TUN that never yields a packet and discards what it is given: the end-to-end test
+    /// below only handshakes.
+    #[derive(Clone)]
+    struct NoTun;
+
+    impl IpSend for NoTun {
+        fn send(
+            &mut self,
+            _packet: Packet<Ip>,
+        ) -> impl std::future::Future<Output = std::io::Result<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    impl IpRecv for NoTun {
+        async fn recv<'a>(
+            &'a mut self,
+            _pool: &mut PacketBufPool,
+        ) -> std::io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a> {
+            std::future::pending::<()>().await;
+            Ok(std::iter::empty())
+        }
+
+        fn mtu(&self) -> MtuWatcher {
+            MtuWatcher::new(1420)
+        }
+    }
+
+    /// Hands `GotaTun` an already-bound socket pair behind the guard, as the node's factory does.
+    struct GuardedUdp {
+        send: GotaUdpSocket,
+        receive: GotaUdpSocket,
+        admission: Arc<RwLock<PeerAdmission>>,
+    }
+
+    impl UdpTransportFactory for GuardedUdp {
+        type Send = GotaUdpSocket;
+        type Recv = PeerAdmissionUdpReceiver;
+
+        fn bind(
+            &mut self,
+            _params: &UdpTransportFactoryParams,
+        ) -> impl std::future::Future<Output = std::io::Result<(Self::Send, Self::Recv)>> + Send
+        {
+            std::future::ready(Ok((
+                self.send.clone(),
+                PeerAdmissionUdpReceiver::new(self.receive.clone(), Arc::clone(&self.admission)),
+            )))
+        }
+    }
+
+    /// End to end: a real `GotaTun` device behind the guard answers initiations from a granted
+    /// peer, and each costs exactly one first half (one X25519 and one static-key decryption),
+    /// the guard's: `GotaTun` uses the handed state instead of its own (I8). Before J1880c the
+    /// count was two per initiation.
+    #[tokio::test]
+    async fn an_admitted_initiation_costs_one_first_half() {
+        const NODE: u8 = 0xd4;
+        const PEER: u8 = 0xd5;
+        const INITIATIONS: u64 = 3;
+        let params = UdpTransportFactoryParams {
+            addr: Some(Ipv4Addr::LOCALHOST.into()),
+            port: 0,
+            fwmark: None,
+        };
+        let (send, receive) = UdpSocketFactory::default()
+            .bind(&params)
+            .await
+            .expect("bind the node socket");
+        let node_address = receive.local_addr().expect("node address");
+        let mut admission = PeerAdmission::new(StaticSecret::from([NODE; 32]));
+        admission.set_peers([PublicKey(*public(PEER).as_bytes())]);
+        let admission = Arc::new(RwLock::new(admission));
+        let device = DeviceBuilder::new()
+            .with_udp(GuardedUdp {
+                send,
+                receive,
+                admission,
+            })
+            .with_private_key(StaticSecret::from([NODE; 32]))
+            .with_ip_pair(NoTun, NoTun)
+            .with_peer(Peer::new(public(PEER)))
+            .build()
+            .await
+            .expect("the device starts");
+
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("peer socket");
+        let peer_secret = StaticSecret::from([PEER; 32]);
+        let mut tunnel = Tunn::new(
+            peer_secret,
+            public(NODE),
+            None,
+            None,
+            IndexTable::from_os_rng(),
+            Arc::new(RateLimiter::new(&public(PEER), 100)),
+        );
+        for round in 1..=INITIATIONS {
+            let initiation = tunnel
+                .format_handshake_initiation(true)
+                .expect("a forced initiation");
+            peer.send_to(initiation.into_bytes().as_ref(), node_address)
+                .await
+                .expect("send the initiation");
+            let mut reply = [0_u8; 256];
+            let length = tokio::time::timeout(Duration::from_secs(5), peer.recv(&mut reply))
+                .await
+                .expect("the node answers")
+                .expect("receive the response");
+            let Ok(message) = Packet::copy_from(&reply[..length]).try_into_wg() else {
+                panic!("round {round}: a malformed response");
+            };
+            assert!(
+                matches!(
+                    tunnel.handle_incoming_packet(message),
+                    TunnResult::WriteToNetwork(_)
+                ),
+                "round {round}: the response completes the handshake"
+            );
+            assert_eq!(
+                test_counters::first_halves(public(NODE).as_bytes()),
+                round,
+                "round {round}: one first half per admitted initiation"
+            );
+            // sleep: initiations closer together than the timestamp granularity are replays.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        assert_eq!(test_counters::live_validated(public(NODE).as_bytes()), 0);
+        device.stop().await;
+    }
+
+    /// A batch guard dropped before it finished wipes the states made in its batch at once and
+    /// keeps those before `first_new_packet`; a finished one keeps everything (I11).
+    #[test]
+    fn an_unfinished_batch_guard_wipes_its_states() {
+        const NODE: u8 = 0xc1;
+        let node = StaticSecret::from([NODE; 32]);
+        let state = || {
+            let bytes = initiation_to(public(NODE), [0xc2; 32]);
+            let Ok(WgKind::HandshakeInit(init)) = Packet::copy_from(&bytes[..]).try_into_wg()
+            else {
+                unreachable!("a fixture initiation")
+            };
+            Some(parse_handshake_anon_validated(&node, &public(NODE), &init).expect("valid"))
+        };
+        let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let packet = || (Packet::copy_from(&[4_u8; 32][..]), source);
+        let mut packets = vec![packet(), packet(), packet()];
+        let mut stamps = vec![1, 2, 3];
+        let mut validated = vec![state(), state(), None];
+        assert_eq!(test_counters::live_validated(public(NODE).as_bytes()), 2);
+
+        drop(BatchGuard {
+            packets: &mut packets,
+            stamps: &mut stamps,
+            validated: &mut validated,
+            first_new_packet: 1,
+            finished: false,
+        });
+        assert_eq!((packets.len(), stamps.len(), validated.len()), (1, 1, 1));
+        assert_eq!(test_counters::live_validated(public(NODE).as_bytes()), 1);
+
+        validated.push(state());
+        packets.push(packet());
+        stamps.push(4);
+        BatchGuard {
+            packets: &mut packets,
+            stamps: &mut stamps,
+            validated: &mut validated,
+            first_new_packet: 1,
+            finished: false,
+        }
+        .finish();
+        assert_eq!(validated.len(), 2, "a finished batch keeps its states");
+        drop(validated);
+        assert_eq!(test_counters::live_validated(public(NODE).as_bytes()), 0);
     }
 }
