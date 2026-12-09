@@ -122,10 +122,12 @@ export function createWindowFrame(
   /** On a phone the sticky row is the header: its height, from the page's top edge to its lower edge. Zero where the row is not shown. */
   const rowHeight = (): number => compact.getClientRects().length ? compact.getBoundingClientRect().height : 0;
   const edges = definition.interactive ? [] : [
-    // Short and soft (D432): rows are gone (shell.css masks them) before they touch the pill or the heading in its place, and
-    // the blur ramps over one run below the header. On a phone the band is as tall as the sticky row, its blur ramp is inside it, and the
-    // rows fade over the usual length below it, so they never end in a hard line at the band's lower end.
-    attachEdge(body, { side: "top", inset: headEnd, shield: true, run: () => rowHeight() ? rowHeight() / 1.7 : run(), size: () => rowHeight() || run(), fade: () => rowHeight() ? run() : 0 }),
+    // Short and soft (D432). No mask hides the rows under the header (owner, 2026-12-04), so the band starts at the page's top and covers
+    // the whole header row, where the pill or the heading in its place stands, then its blur ramps out over one run below the header.
+    // A band that started at the header's lower end left the rows behind the heading sharp and blurred a strip under it instead
+    // (PRODBUG-1220, #691). On a phone the band is as tall as the sticky row, its blur ramp is inside it, and the rows fade over the usual
+    // length below it, so they never end in a hard line at the band's lower end.
+    attachEdge(body, { side: "top", shield: true, run: () => rowHeight() ? rowHeight() / 1.7 : run(), size: () => rowHeight() || headEnd() + run(), fade: () => rowHeight() ? run() : 0 }),
     // A phone has none under its bars (owner, 2026-12-03): the bars' own glass is what the page scrolls under there.
     attachEdge(body, { side: "bottom", shield: true, run, size: () => { if (card.root.closest(".sh-root[data-phone]")) return 0; const covered = under(); return covered ? covered + run() : 0; } }),
   ];
