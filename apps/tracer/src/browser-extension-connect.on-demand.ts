@@ -6,7 +6,7 @@
  *
  *   connect     bridge `identity`  →  POST /approve {public_key}  →  bridge `redeem {ticket}`
  *   check       bridge `status`    →  POST /status {id}
- *   disconnect  POST /revoke {id}  →  bridge `signed-out {id}`
+ *   disconnect  POST /revoke {id}  →  bridge `disconnect {id}` (key and host access; `signed-out {id}` on an older extension)
  *
  * Approving is an ordinary admin change, so the server wants the browser admin window (a passkey tap within the
  * configured minutes). When the window has closed it answers 428; the controller asks for the tap in place through
@@ -18,8 +18,13 @@
  *
  * Battery: nothing here runs on a timer or listens while idle. A check happens when the page is drawn and after a press;
  * the bridge itself holds a one-shot deadline per request (`tab.ts`).
+ *
+ * Ordering invariant: only the newest thing shown wins. Every check and every press takes the next number from `seq`;
+ * a check's answer is shown only if no later check or press started meanwhile and no press is running. A check can wait
+ * up to the bridge deadline, so without this its late answer ("Not found") could overwrite what a press, or the check
+ * the extension's arrival started, already showed.
  */
-import { requestBrowserProfile, type ProfileRequest } from "../../browser-extension/src/tab";
+import { onExtensionPresent, requestBrowserProfile, type ProfileRequest } from "../../browser-extension/src/tab";
 import type { ExtensionActions, ExtensionController, ExtensionProblem, ExtensionState } from "./browser-extension-row";
 
 /** The path prefix of the server's profile routes (`extension_profiles.rs`). */
@@ -44,10 +49,35 @@ export interface ConnectDeps {
   now(): number;
   /** "Chrome", "Firefox", "Edge"…, from the browser itself. */
   browser(): string;
+  /**
+   * Calls `listener` when the extension's bridge arrives in this already-open page (access was just granted, or the
+   * extension was reloaded). Returns the remover. Optional: a double without it simply never hears one.
+   */
+  onPresent?(listener: () => void): () => void;
+  /**
+   * Calls `listener` when this page becomes visible again. The extension answers only visible pages, so a check made
+   * while the person was on another tab (the setup page, say) is repeated when they come back. Returns the remover.
+   */
+  onVisible?(listener: () => void): () => void;
 }
 
-/** The name of the browser this page runs in, in the words a person uses. */
-export function browserName(agent: string): string {
+/** Brand words a browser reports that are not its own name: the engine, and the deliberately odd filler brand. */
+const NOT_A_NAME = /^(Chromium|.*Not.?A.?Brand.*)$/i;
+/** Brand names that read better short, as people say them. */
+const SHORT_NAME: Readonly<Record<string, string>> = { "Google Chrome": "Chrome", "Microsoft Edge": "Edge" };
+
+/**
+ * The name of the browser this page runs in, in the words a person uses.
+ *
+ * Chromium-based browsers name themselves in `navigator.userAgentData.brands` (pass it as `brands`), next to the
+ * engine and a filler brand; their user-agent string all says "Chrome". So the brand list wins when it names a
+ * browser, then plain "Chromium" when it names only the engine, then the user-agent string (Firefox and Safari have
+ * no brand list).
+ */
+export function browserName(agent: string, brands: readonly { brand: string }[] = []): string {
+  const own = brands.map((entry) => entry.brand).find((brand) => !NOT_A_NAME.test(brand.trim()));
+  if (own) return SHORT_NAME[own] ?? own;
+  if (brands.some((entry) => entry.brand === "Chromium")) return "Chromium";
   if (/Firefox\//.test(agent)) return "Firefox";
   if (/Edg\//.test(agent)) return "Edge";
   if (/Chrome\//.test(agent)) return "Chrome";
@@ -69,6 +99,8 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
   let state: ExtensionState = { kind: "checking" };
   let busy = false;
   let gone = false;
+  /** The number of the newest check or press; see the ordering invariant above. */
+  let seq = 0;
   const listeners = new Set<() => void>();
   const set = (next: ExtensionState): void => { if (gone) return; state = next; for (const l of [...listeners]) l(); };
 
@@ -98,10 +130,22 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
     const mine = record();
     const at = mine?.id === id ? mine : { id, at: deps.now(), browser: deps.browser() };
     if (at !== mine) deps.storage.setItem(RECORD_KEY, JSON.stringify(at));
-    return { kind: "connected", browser: at.browser, since: day(at.at), paused: local?.paused === true };
+    // The name is always this browser's own, read now: an older record may hold the less precise name of an earlier build.
+    return { kind: "connected", browser: deps.browser(), since: day(at.at), paused: local?.paused === true };
   };
-  /** Shows what `probe` found. */
-  const check = async (): Promise<void> => { set(await probe()); };
+  /** Shows what `probe` found, unless a later check or a press has started since (the ordering invariant). */
+  const check = async (): Promise<void> => {
+    const mine = ++seq;
+    const found = await probe();
+    if (mine === seq && !busy) set(found);
+  };
+  /** Starts a press: claims `busy` and makes every check still in flight stale. False when a press is already running. */
+  const begin = (): boolean => {
+    if (busy) return false;
+    busy = true;
+    seq++;
+    return true;
+  };
 
   /** The approval ticket. A closed admin window (428) asks for the tap once and repeats the request. */
   const approve = async (publicKey: string): Promise<string> => {
@@ -122,8 +166,7 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
   };
 
   const connect = async (): Promise<void> => {
-    if (busy) return;
-    busy = true;
+    if (!begin()) return;
     try {
       set({ kind: "connecting" });
       // A profile may already exist (an earlier try got as far as the extension): show what is true instead of enrolling twice.
@@ -146,19 +189,49 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
   };
 
   const disconnect = async (): Promise<void> => {
-    if (busy) return;
-    busy = true;
+    if (!begin()) return;
     try {
       const id = objectOf(await deps.bridge({ type: "status" }))?.id;
+      let released = false;
       if (typeof id === "string") {
         const gone = await post("revoke", { id });
         void gone.body?.cancel().catch(() => undefined);
         // 404: the server already forgot it. The key in the extension still goes.
         if (!gone.ok && gone.status !== 404) throw new Stop("refused");
-        await deps.bridge({ type: "signed-out", id });
+        // Disconnect forgets the key and gives back this server's host access. An extension from before #784 refuses the
+        // request type; it still forgets the key on `signed-out` and keeps serving this page.
+        released = await deps.bridge({ type: "disconnect", id })
+          .then(() => true, () => deps.bridge({ type: "signed-out", id }).then(() => false));
       }
       deps.storage.removeItem(RECORD_KEY);
-      set({ kind: "ready" });
+      // Once the extension gave the access back, this page no longer reaches it: say so now rather than probing, since a
+      // probe could still be answered in the moment before the extension lets go and would offer a Connect that fails.
+      set({ kind: released ? "missing" : "ready" });
+    } catch (error) {
+      set({ kind: "error", problem: error instanceof Stop ? error.problem : "unreachable" });
+    } finally { busy = false; }
+  };
+
+  // The extension arrived while the page was open (the person just allowed it), or the page became visible again: look
+  // again, unless a press is running or the rows already show a linked or linkable browser. A check still in flight is
+  // replaced, not waited for: it may have asked before the bridge existed and would only time out to "Not found".
+  const lookAgain = (): void => {
+    if (busy || gone || state.kind === "connected" || state.kind === "ready") return;
+    if (state.kind === "error" && state.problem !== "unreachable") return;
+    set({ kind: "checking" });
+    void check();
+  };
+  const stopPresent = deps.onPresent?.(lookAgain);
+  const stopVisible = deps.onVisible?.(lookAgain);
+
+  /** Lift a pause. The pause lives in the extension only, so the server is not asked; the rows then show what is true. */
+  const resume = async (): Promise<void> => {
+    if (!begin()) return;
+    try {
+      const id = objectOf(await deps.bridge({ type: "status" }))?.id;
+      if (typeof id !== "string") throw new Stop("refused");
+      await deps.bridge({ type: "resume", id });
+      set(await probe());
     } catch (error) {
       set({ kind: "error", problem: error instanceof Stop ? error.problem : "unreachable" });
     } finally { busy = false; }
@@ -166,16 +239,17 @@ export function createExtensionConnect(deps: ConnectDeps): ExtensionController &
 
   const actions: ExtensionActions = {
     downloadUrl: STEPS_URL,
+    resume: () => { void resume(); },
     connect: () => { void connect(); },
     disconnect: () => { void disconnect(); },
-    recheck: () => { set({ kind: "checking" }); void check(); },
+    recheck: () => { if (busy) return; set({ kind: "checking" }); void check(); },
   };
   return {
     state: () => state,
     subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     actions,
     refresh: check,
-    dispose() { gone = true; listeners.clear(); },
+    dispose() { gone = true; listeners.clear(); stopPresent?.(); stopVisible?.(); },
   };
 }
 
@@ -186,7 +260,13 @@ export function createPageExtensionConnect(confirm: () => Promise<void>): Return
     fetch: (input, init) => fetch(input, init),
     confirm,
     storage: localStorage,
+    onPresent: onExtensionPresent,
+    onVisible: (listener) => {
+      const shown = (): void => { if (document.visibilityState === "visible") listener(); };
+      document.addEventListener("visibilitychange", shown);
+      return () => document.removeEventListener("visibilitychange", shown);
+    },
     now: () => Date.now(),
-    browser: () => browserName(navigator.userAgent),
+    browser: () => browserName(navigator.userAgent, (navigator as Navigator & { userAgentData?: { brands?: { brand: string }[] } }).userAgentData?.brands),
   });
 }

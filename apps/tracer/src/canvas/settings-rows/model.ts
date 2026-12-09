@@ -76,7 +76,7 @@ export const spotBySection = (map: readonly ComponentDef[], section: string): Sp
 const section = (id: string): string => SECTION_ICON[id] ?? ICON.host;
 /** Icons used by the sidebar and command palette. */
 export const ICON_OF: Record<ComponentDef["icon"], string> = {
-  appearance: section("appearance"), terminal: ICON.terminal, you: section("account"), people: '<circle cx="9" cy="8.5" r="3"/><path d="M3.5 19c0-3 2.5-5 5.5-5s5.5 2 5.5 5M16 5.8a3 3 0 0 1 0 5.4M18 14.4c1.8.6 3 2.3 3 4.6"/>', machines: ICON.host, mesh: ICON.node, sharing: ICON.port, about: section("about"),
+  appearance: section("appearance"), terminal: ICON.terminal, you: section("account"), people: '<circle cx="9" cy="8.5" r="3"/><path d="M3.5 19c0-3 2.5-5 5.5-5s5.5 2 5.5 5M16 5.8a3 3 0 0 1 0 5.4M18 14.4c1.8.6 3 2.3 3 4.6"/>', hosts: ICON.host, mesh: ICON.node, sharing: ICON.port, about: section("about"),
 };
 
 export function rowsOf(map: readonly ComponentDef[]): OutlineRow[] {

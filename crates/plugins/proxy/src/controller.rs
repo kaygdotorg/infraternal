@@ -9,7 +9,6 @@ use crate::{
     download::{ComponentDownloader, CurlTransport},
     identity,
     installer::ComponentInstaller,
-    manifest::OpenSshManifestVerifier,
     mesh_context::AcceptedMeshContext,
     names::{CertificateName, NameShape, exposure_names},
     supervisor::{ProxyLog, SupervisorSettings, TraefikSupervisor},
@@ -659,8 +658,8 @@ struct DownloadedTraefikFactory {
 }
 
 impl DownloadedTraefikFactory {
-    // One Traefik process: its own config directory, ACME file, health port and locks. Two
-    // processes never share an ACME file, so neither can overwrite the other's account state.
+    /// One Traefik process: its own config directory, ACME file, health port and locks. Two
+    /// processes never share an ACME file, so neither can overwrite the other's account state.
     fn start_process(
         &self,
         context: &AcceptedMeshContext,
@@ -689,7 +688,7 @@ impl DownloadedTraefikFactory {
             &self.release_version,
             os,
             arch,
-            &OpenSshManifestVerifier,
+            &crate::release_signature::CompositeReleaseVerifier,
         )?;
 
         let mut proxy_state = self.state_dir.join("proxy");
@@ -797,6 +796,7 @@ fn merge_main_ports(state: &mut ControllerState, ports: ListenerPorts) {
 }
 
 // D330: without root nothing on this machine filters the public pair for us.
+/// Adds the public-reachability warning to a rootless publication.
 fn with_public_reachability_warning(
     reply: &[u8],
     ports: ListenerPorts,
@@ -804,7 +804,7 @@ fn with_public_reachability_warning(
     let mut value: serde_json::Value =
         serde_json::from_slice(reply).map_err(|_| infraternal_plugin_api::PluginError::Rejected)?;
     let warning = format!(
-        "Public routes listen on ports {} and {} on every address of this machine. The Mesh firewall does not filter these ports; only this machine's firewall or your router limits who can reach them, and either may still block them.",
+        "Public routes listen on ports {} and {} on every address of this host. The Mesh firewall does not filter these ports; only this host's firewall or your router limits who can reach them, and either may still block them.",
         ports.http, ports.https
     );
     let message = value["message"].as_str().unwrap_or_default().to_owned();
@@ -1031,6 +1031,7 @@ fn refresh_routes(state: &mut ControllerState) -> io::Result<Vec<PublishedServic
     Ok(routes)
 }
 
+/// List this node's published services with their URLs, access and proxy containment.
 fn publication_list(
     state: &ControllerState,
 ) -> Result<Vec<u8>, infraternal_plugin_api::PluginError> {
@@ -1079,7 +1080,10 @@ fn publication_list(
     let message = if services.is_empty() {
         "No services are published.".to_owned()
     } else {
-        format!("{} published service(s).", services.len())
+        match services.len() {
+            1 => "1 published service.".to_owned(),
+            count => format!("{count} published services."),
+        }
     };
     let containment = crate::cgroup::containment();
     serde_json::to_vec(&json!({
@@ -1527,6 +1531,7 @@ mod tests {
         }
     }
 
+    /// Checks that a rootless public publication warns that only the host firewall limits who can reach it.
     #[test]
     fn rootless_public_publication_warns_that_only_the_host_firewall_limits_reach() {
         let fixture = rootless_controller();
@@ -1546,7 +1551,7 @@ mod tests {
         let warning = value["warning"].as_str().expect("reachability warning");
         let pair = infraternal_mesh::proxy_ports::MIXED_LISTENER_PAIRS[0];
         assert!(warning.contains(&pair.https.to_string()), "{warning}");
-        assert!(warning.contains("only this machine's firewall or your router"));
+        assert!(warning.contains("only this host's firewall or your router"));
         assert!(warning.contains("Mesh firewall does not filter"));
         assert_eq!(
             value["services"][0]["url"],

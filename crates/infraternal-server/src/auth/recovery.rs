@@ -332,9 +332,16 @@ impl Auth {
         } else {
             // Verify the exemption only after Argon2 and while holding the writer
             // lock. SQLite's statement clock covers executor delays in this check.
-            let waived: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()))")
-                .bind(session.map_or_default(hash)).bind(user).bind(session_now)
-                .fetch_one(&mut *tx).await?;
+            let waived: bool = sqlx::query_scalar(concat!(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+                crate::auth::primary_address!(),
+                " AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()))"
+            ))
+            .bind(session.map_or_default(hash))
+            .bind(user)
+            .bind(session_now)
+            .fetch_one(&mut *tx)
+            .await?;
             (
                 elapsed
                     .checked_add(if waived { 0 } else { DAY * SECOND })
@@ -365,9 +372,11 @@ impl Auth {
             .bind(&session.user_id)
             .execute(&mut *tx)
             .await?;
-        if sqlx::query(
-            "SELECT user_id FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>?",
-        )
+        if sqlx::query(concat!(
+            "SELECT user_id FROM sessions WHERE token_hash=? AND ",
+            crate::auth::primary_address!(),
+            " AND user_id=? AND unlocked=1 AND expires>?"
+        ))
         .bind(hash(token))
         .bind(&session.user_id)
         .bind(now)
@@ -547,13 +556,13 @@ async fn verify_credential(
     match credential {
         #[cfg(test)]
         RecoveryCredential::Legacy(words) => {
-            super::crypto::verify_recovery(words, stored.clone()).await?;
+            auth.kdf.verify_recovery(words, stored.clone()).await?;
             if version != 1 {
                 return Err(Error::Denied);
             }
         }
         RecoveryCredential::Verifier(secret) => {
-            super::crypto::verify_secret(secret, stored.clone()).await?;
+            auth.kdf.verify_secret(secret, stored.clone()).await?;
             if version != 2 {
                 return Err(Error::Denied);
             }

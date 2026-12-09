@@ -399,14 +399,14 @@ impl Drop for TerminalPromotionGuard {
 /// Each accepted socket takes the acceptor current at its first byte, so a
 /// replacement applies to new handshakes only and never touches a connection
 /// already established. A read costs one uncontended lock and an `Arc` clone.
-pub(crate) struct ServerTls(std::sync::RwLock<Arc<openssl::ssl::SslAcceptor>>);
+pub(crate) struct ServerTls(std::sync::RwLock<remote_tls::ServerConfig>);
 impl ServerTls {
     /// Hold `acceptor` as the current configuration.
-    pub(crate) fn new(acceptor: openssl::ssl::SslAcceptor) -> Self {
-        Self(std::sync::RwLock::new(Arc::new(acceptor)))
+    pub(crate) fn new(acceptor: remote_tls::ServerConfig) -> Self {
+        Self(std::sync::RwLock::new(acceptor))
     }
     /// The configuration for a handshake starting now.
-    pub(crate) fn current(&self) -> Arc<openssl::ssl::SslAcceptor> {
+    pub(crate) fn current(&self) -> remote_tls::ServerConfig {
         // A poisoned lock still holds a complete Arc; nothing is half-written.
         self.0
             .read()
@@ -414,11 +414,11 @@ impl ServerTls {
             .clone()
     }
     /// Make `acceptor` the configuration for every later handshake.
-    fn replace(&self, acceptor: openssl::ssl::SslAcceptor) {
+    fn replace(&self, acceptor: remote_tls::ServerConfig) {
         *self
             .0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(acceptor);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = acceptor;
     }
 }
 
@@ -513,7 +513,7 @@ impl RemoteHosts {
     /// serves exactly the leaf QUIC and TCP/TLS serve, rotation included
     /// (#559). `None` before the listeners start; the route then admits
     /// nothing.
-    pub(crate) fn current_acceptor(&self) -> Option<Arc<openssl::ssl::SslAcceptor>> {
+    pub(crate) fn current_acceptor(&self) -> Option<remote_tls::ServerConfig> {
         let factory = self.3.lock().ok()?;
         factory.as_ref().map(|factory| factory.tls.current())
     }
@@ -718,6 +718,18 @@ impl RemoteHosts {
             .iter()
             .filter(|(_, host)| host.authority.permits() && host.authority.installed())
             .map(|(&id, host)| (id, host.generation, host.actor.clone()))
+            .collect()
+    }
+
+    /// Every connected host whose authority still permits calls, with its actor: the hosts a
+    /// change of the server's address is pushed to (D478).
+    pub(crate) async fn connected(&self) -> Vec<(Uuid, EmbeddedAgent)> {
+        self.0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, host)| host.authority.permits())
+            .map(|(&id, host)| (id, host.actor.clone()))
             .collect()
     }
 
@@ -930,6 +942,8 @@ impl RemoteHosts {
         } else {
             self.prove_paths(&mut link)?;
             let (actor, accepts) = EmbeddedAgent::remote(uid);
+            // This host's `infraternal windows` requests (D493); ends with the actor.
+            crate::windows::serve_host(&actor, Some(id));
             accepts
                 .try_send(link.authorize(authority.clone()))
                 .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
@@ -1433,7 +1447,7 @@ fn tcp_acceptor(
     identity: &Identity,
     roots: &[X509],
     recovery: bool,
-) -> io::Result<openssl::ssl::SslAcceptor> {
+) -> io::Result<remote_tls::ServerConfig> {
     if recovery {
         remote_tls::recovery_server_config(identity, roots)
     } else {
@@ -1542,4 +1556,96 @@ mod cleanup_fairness_tests {
         drop(admitted);
         let _next = waiting.remove(0).await.unwrap();
     }
+}
+
+/// Tell connected infraternal agents where the server lives after a move starts or ends (D478,
+/// #784), and record which ones confirmed it.
+///
+/// The call is `transport.server.origin {"origin": "<https origin>"}` on the mutually
+/// authenticated leg-B control stream, so only the pinned server can make it; the agent saves
+/// the origin as its HTTPS fallback address. It needs no Hello feature bit: an agent that
+/// predates the call refuses it as an unknown action, and it simply stays "not moved" on the
+/// owner's roster.
+///
+/// One worker does every push, one machine at a time, so two pushes can never overlap or land
+/// out of order. A change of the addresses only wakes it (a `watch`, so a burst of changes
+/// coalesces into one more round). Before each machine it reads the target again, so it never
+/// sends an origin the server has since left, and a confirmation counts only for the move it
+/// was sent for. While a move is open it retries every [`MOVE_PUSH_RETRY`], skipping machines
+/// that already confirmed; that reaches machines that were offline when the move started.
+/// The worker ends when the last `Auth` is dropped.
+pub(crate) fn install_move_push(auth: &crate::auth::Auth, hosts: &RemoteHosts) {
+    let (wake, woken) = tokio::sync::watch::channel(());
+    auth.on_move(Arc::new(move || {
+        wake.send_replace(());
+    }));
+    tokio::spawn(push_moves(auth.move_push(), hosts.clone(), woken));
+}
+
+/// How often the push retries machines that have not confirmed while a move is open.
+const MOVE_PUSH_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long one machine may take to answer `transport.server.origin` before the push moves on.
+/// The worker is shared, so one stuck machine must not hold back the others.
+const MOVE_PUSH_CALL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The push worker behind [`install_move_push`].
+async fn push_moves(
+    push: crate::auth::server_move::MovePush,
+    hosts: RemoteHosts,
+    mut woken: tokio::sync::watch::Receiver<()>,
+) {
+    // A restart in the middle of a move pushes at once; otherwise the first change wakes it.
+    let mut due = push
+        .target()
+        .await
+        .is_ok_and(|target| target.open.is_some());
+    loop {
+        let open = due && push_round(&push, &hosts).await;
+        let changed = if open {
+            tokio::select! {
+                changed = woken.changed() => changed,
+                () = tokio::time::sleep(MOVE_PUSH_RETRY) => Ok(()),
+            }
+        } else {
+            woken.changed().await
+        };
+        if changed.is_err() {
+            return;
+        }
+        due = true;
+    }
+}
+
+/// Push the current address to every connected machine once. Returns whether a move is still
+/// open (or the state could not be read), so the worker knows to retry.
+async fn push_round(push: &crate::auth::server_move::MovePush, hosts: &RemoteHosts) -> bool {
+    for (id, actor) in hosts.connected().await {
+        // Read again before every machine: a move that started or ended during the last call
+        // changes both what to send and which move a confirmation counts for.
+        let Ok(target) = push.target().await else {
+            return true;
+        };
+        if let Some(open) = &target.open
+            && push.is_confirmed(open, id).await.unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(input) = serde_json::to_vec(&serde_json::json!({"origin": &*target.origin})) else {
+            return true;
+        };
+        let answered = tokio::time::timeout(
+            MOVE_PUSH_CALL,
+            actor.call("transport.server.origin".to_owned(), input),
+        )
+        .await;
+        if matches!(answered, Ok(Ok(_)))
+            && let Some(open) = &target.open
+            && let Ok(now) = crate::runtime::unix_seconds()
+            && let Err(error) = push.confirmed(open, id, now).await
+        {
+            tracing::warn!(%error, "could not record a machine's new address");
+        }
+    }
+    !matches!(push.target().await, Ok(target) if target.open.is_none())
 }

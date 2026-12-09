@@ -83,7 +83,7 @@ pub const LATEST_CANCEL: ActionDef = ActionDef {
     fresh_passkey: false,
 };
 /// Who may change the server's updates, said the same way on every surface (D333, D400, D410).
-pub const UPDATE_WHO: &str = "Only the owner or an administrator may do this. The web app uses the server's browser admin window. A key needs the settings:write scope. On the server machine, root or the server's account can run it directly.";
+pub const UPDATE_WHO: &str = "Only the owner or an administrator may do this. The web app uses the server's browser admin window. A key needs the settings:write scope. On the server host, root or the server's account can run it directly.";
 /// The topic that streams [`UPDATE_STATUS`]'s state whenever it changes (#211 S3).
 pub const UPDATE_TOPIC: &str = "release.update";
 /// Read the server's update state (#211 S3): running version, channel, newest verified release, staged release, last and next check, last error.
@@ -325,7 +325,7 @@ pub fn server_cli_actions() -> Vec<infraternal_plugin_api::ActionDefinition> {
         let mut action = ActionDefinition::new(
             path,
             source.summary,
-            "Use this on the machine that runs the server, as the account that owns its data.",
+            "Use this on the host that runs the server, as the account that owns its data.",
             source.instructions.iter().copied(),
             JsonSchema::object(fields, std::iter::empty()),
             JsonSchema::command_result_with(JsonSchema::object(
@@ -373,9 +373,9 @@ fn adopt_cli_action() -> infraternal_plugin_api::ActionDefinition {
     let mut action = ActionDefinition::new(
         ["server", "update", "adopt"],
         "Move this server onto signed releases that update themselves.",
-        "Use this once, as root on the server machine, to move a server that a service starts from a fixed path onto the boot pointer, so updates survive restarts.",
+        "Use this once, as root on the server host, to move a server that a service starts from a fixed path onto the boot pointer, so updates survive restarts.",
         [
-            "Pass the folder of a signed release (as the release build writes it, with SHA256SUMS, SHA256SUMS.sig, VERSION and the image for this machine).",
+            "Pass the folder of a signed release (as the release build writes it, with SHA256SUMS, SHA256SUMS.csig, VERSION and the image for this host).",
             "It checks the running server, its service unit and the release first, and refuses with the reason if anything does not match.",
             "It installs the release under the data folder's updates/releases/, points updates/current at it, backs up the unit and rewrites only its ExecStart to start updates/current/<image>, keeping every other flag.",
             "Then it restarts the running server into the release warm: the PID, the open terminal sessions and the unlocked certificate authority stay.",
@@ -437,7 +437,7 @@ fn adopt_cli_action() -> infraternal_plugin_api::ActionDefinition {
 }
 
 /// What every `infraternal server update` command says about who may run it (D400).
-pub const LOCAL_UPDATE_RULE: &str = "Run it on the server machine as root (or the account the server runs as): it talks to the running server over its private control socket and needs no passkey. From another machine, add --server and use a signed-in key with settings:read or settings:write, which needs no further tap.";
+pub const LOCAL_UPDATE_RULE: &str = "Run it on the server host as root (or the account the server runs as): it talks to the running server over its private control socket and needs no passkey. From another host, add --server and use a signed-in key with settings:read or settings:write, which needs no further tap.";
 
 /// How long `apply` and `rollback` wait for the outcome before they stop waiting.
 pub const UPDATE_WAIT_MINUTES: u64 = 5;
@@ -520,7 +520,7 @@ fn server_update_cli_actions() -> impl Iterator<Item = infraternal_plugin_api::A
         let mut action = ActionDefinition::new(
             ["server", "update", name],
             source.summary,
-            "Use this on the machine that runs the server, as root, to update it from a shell or a script.",
+            "Use this on the host that runs the server, as root, to update it from a shell or a script.",
             instructions,
             JsonSchema::object(fields, required),
             JsonSchema::command_result_with(JsonSchema::object(

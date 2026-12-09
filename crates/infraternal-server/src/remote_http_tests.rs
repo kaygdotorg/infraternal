@@ -12,7 +12,7 @@ use openssl::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::remote_device_tests::RingDevice;
+use crate::remote_device_tests::SoftwareDevice;
 
 /// Retains structured join diagnostics for assertions without installing a global subscriber.
 #[derive(Clone, Default)]
@@ -570,6 +570,7 @@ async fn issue_bound_machine_invitation(
     serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }
 
+/// A host invitation presented with the wrong key is spent, so it cannot be retried.
 #[tokio::test]
 async fn machine_invitation_spends_capability_after_key_mismatch() {
     let (_, pool, _) = crate::enrollment::authority::tests::enrolled().await;
@@ -629,9 +630,10 @@ async fn machine_invitation_spends_capability_after_key_mismatch() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(api_keys, 0, "machine approval does not mint an API key");
+    assert_eq!(api_keys, 0, "host approval does not mint an API key");
 }
 
+/// A host invitation redeems with the public key that was approved for it.
 #[tokio::test]
 async fn machine_invitation_redeems_with_the_approved_public_key() {
     let (_, pool, _) = crate::enrollment::authority::tests::enrolled().await;
@@ -673,13 +675,13 @@ async fn machine_invitation_redeems_with_the_approved_public_key() {
         .await
         .status(),
         StatusCode::OK,
-        "the approved machine key can redeem its invitation"
+        "the approved host key can redeem its invitation"
     );
     let api_keys: i64 = sqlx::query_scalar("SELECT count(*) FROM api_keys")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(api_keys, 0, "machine approval does not mint an API key");
+    assert_eq!(api_keys, 0, "host approval does not mint an API key");
 }
 
 /// Keep approval, replay, pending predecessor rejoin and key binding in one real HTTP lifecycle.
@@ -809,7 +811,7 @@ async fn device_code_machine_join_returns_the_same_key_bound_receipt_on_retry() 
     assert_eq!(
         first.endpoint,
         Some("127.0.0.1:4443".parse().unwrap()),
-        "the approved machine learns the direct endpoint"
+        "the approved host learns the direct endpoint"
     );
     let receipt_expiry: i64 =
         sqlx::query_scalar("SELECT expires_at FROM remote_join_tokens WHERE host_id=?")
@@ -849,7 +851,7 @@ async fn device_code_machine_join_returns_the_same_key_bound_receipt_on_retry() 
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(api_keys, 0, "machine approval does not mint an API key");
+    assert_eq!(api_keys, 0, "host approval does not mint an API key");
 
     source.unlock_from(&Administrator(material)).unwrap();
     let capture = JoinLog::default();
@@ -1705,7 +1707,7 @@ async fn a_machine_join_stores_the_name_the_machine_asked_with() {
         let start = start_join(
             &app,
             json!({"host_id": host, "hostname": asked, "mode": mode, "execution_uid": uid,
-                   "key_fingerprint": RingDevice::new().fingerprint()}),
+                   "key_fingerprint": SoftwareDevice::new().fingerprint()}),
         )
         .await;
         assert_eq!(start.status(), StatusCode::OK, "{asked}");
@@ -1756,7 +1758,7 @@ async fn a_device_joins_with_its_p256_key_and_is_admitted_only_as_a_device() {
     // /remote/join reads wall time, so the approval is stamped at the wall clock.
     let now = super::now().unwrap();
     auth.set_test_http_time(now);
-    let device = RingDevice::new();
+    let device = SoftwareDevice::new();
     let host = Uuid::new_v4();
     let start = start_join(
         &app,
@@ -1819,7 +1821,7 @@ async fn a_device_joins_with_its_p256_key_and_is_admitted_only_as_a_device() {
     );
 
     // A request for another key is refused, whatever its signature.
-    let other = RingDevice::new();
+    let other = SoftwareDevice::new();
     let refused = request(
         &app,
         "/remote/join",
@@ -1850,7 +1852,7 @@ async fn a_ring_signed_device_csr_is_certified_and_admitted() {
     let (app, auth, pool, store, token) = device_app().await;
     let now = super::now().unwrap();
     auth.set_test_http_time(now);
-    let device = RingDevice::new();
+    let device = SoftwareDevice::new();
     let host = Uuid::new_v4();
     let start = start_join(
         &app,
@@ -1954,7 +1956,7 @@ async fn device_requests_that_do_not_fit_the_mode_are_refused() {
     let (app, auth, pool, _store, token) = device_app().await;
     let now = super::now().unwrap();
     auth.set_test_http_time(now);
-    let device = RingDevice::new();
+    let device = SoftwareDevice::new();
     for body in [
         json!({"host_id": Uuid::new_v4(), "hostname": "p", "mode": "device", "execution_uid": 0,
                "key_fingerprint": device.fingerprint()}),

@@ -14,7 +14,6 @@ use axum::{
     routing::get,
     serve::ListenerExt,
 };
-use axum_server::tls_openssl::OpenSSLConfig;
 use infraternal_plugin_api::PluginDescriptor;
 use serde_json::json;
 use sqlx::{
@@ -185,6 +184,11 @@ pub enum ServerError {
     /// A certificate, private key or CA file could not be used; the payload names it and the rule it broke.
     #[error("TLS configuration failed: {0}")]
     TlsConfiguration(crate::TlsProblem),
+    /// The Web Push key file or its directory cannot be used (#770). The text
+    /// names the path, the problem and the chmod or chown that fixes it, never
+    /// key bytes; an admin needs the path to act, as with TLS files.
+    #[error("push key file problem: {0}")]
+    PushKey(String),
     /// The configured web root is missing or is not a directory.
     #[error("web root is unavailable")]
     WebRoot,
@@ -355,13 +359,15 @@ async fn serve_inner(
     // listener exit. Never infer elapsed credit from wall time or downtime.
     let server = async {
         if let Some(tls) = config.tls {
-            let tls_config = OpenSSLConfig::from_pem_file(&tls.certificate, &tls.private_key)
-                .map_err(|_| {
-                    ServerError::TlsConfiguration(crate::tls_problem::explain_load(
-                        &tls.certificate,
-                        &tls.private_key,
-                    ))
-                })?;
+            let tls_config =
+                crate::server_tls::config_from_files(&tls.certificate, &tls.private_key).map_err(
+                    |_| {
+                        ServerError::TlsConfiguration(crate::tls_problem::explain_load(
+                            &tls.certificate,
+                            &tls.private_key,
+                        ))
+                    },
+                )?;
             let listener = bind_listener_with_retry(config.listen, std::net::TcpListener::bind)
                 .await
                 .map_err(ServerError::Listener)?;
@@ -545,6 +551,7 @@ async fn remote_router(
     let mut enrollment_store = crate::enrollment::EnrollmentStore::new(pool.clone());
     enrollment_store.2 = hosts.5.clone();
     enrollment_store.set_auth(auth.clone());
+    crate::remote_runtime::install_move_push(&auth, &hosts);
     // No provisioning batch survives a process restart. Consume its durable
     // retirement intent before any listener can admit the abandoned identity.
     enrollment_store
@@ -731,10 +738,35 @@ async fn build_router_core(
         .await
         .map_err(ServerError::Auth)?
         .with_setup_location(system_service, setup_data_dir.to_str());
+    // The service's last resort when a move's new address is broken and nobody can reach it to
+    // move back with a tap (D478): set this for one start, and the open move is cancelled.
+    if std::env::var_os("INFRATERNAL_SERVER_MOVE_BACK").is_some_and(|value| value == "1") {
+        let now = unix_seconds()?;
+        if auth
+            .cancel_open_move_at_start(now)
+            .await
+            .map_err(ServerError::Auth)?
+        {
+            tracing::warn!("the open move to a new address was cancelled at startup");
+        }
+    }
+    // Mesh names (the default DNS suffix and the server's own protected name) stay on the
+    // server's first address for ever, so a move does not rename machines (D478).
+    let home_origin = crate::auth::server_move::home_origin(&pool, &config.public_origin)
+        .await
+        .map_err(ServerError::Auth)?;
+    let home_host = url::Url::parse(&home_origin)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| rp_id.to_owned());
     #[cfg(feature = "remote")]
     let auth = auth
         .with_join_keeper(config.data_dir.join("roster-keeper"))
         .await;
+    // The VAPID key lives in a 0600 file beside the database, never in it (#770).
+    auth.push
+        .use_key_file(&config.data_dir)
+        .map_err(ServerError::PushKey)?;
     #[cfg(not(feature = "remote"))]
     let ca_api = Router::new();
     let now = unix_seconds()?;
@@ -839,11 +871,11 @@ async fn build_router_core(
                 );
                 ServerError::InvalidConfiguration
             })?;
-            EmbeddedAgent::spawn_for_server(executable, Some(mesh_state), rp_id.to_owned())
+            EmbeddedAgent::spawn_for_server(executable, Some(mesh_state), home_host.clone())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            EmbeddedAgent::spawn_for_server(executable, None, rp_id.to_owned())
+            EmbeddedAgent::spawn_for_server(executable, None, home_host.clone())
         }
     };
     #[cfg(feature = "remote")]
@@ -861,10 +893,10 @@ async fn build_router_core(
     let auth_api_issuer = issuer.clone();
     // A root upgrade's endpoints (D376, #399) share the issuer, the host
     // registry and the promotion ledger.
+    // The terminal's `move-to-system` drives the same promotions through the auth routes (#795).
     #[cfg(all(feature = "ssh", feature = "remote"))]
-    let privilege_api = match issuer.clone() {
-        Some(issuer) => Some(crate::host_privilege_http::router(
-            auth.clone(),
+    let promotions = match issuer.clone() {
+        Some(issuer) => Some(
             crate::host_promotion::Promotions::new(
                 enrollment_store.clone(),
                 pool.clone(),
@@ -875,9 +907,13 @@ async fn build_router_core(
                 config.data_dir.join("privilege"),
             )
             .map_err(|_| ServerError::InvalidConfiguration)?,
-        )),
+        ),
         None => None,
     };
+    #[cfg(all(feature = "ssh", feature = "remote"))]
+    let privilege_api = promotions
+        .clone()
+        .map(|promotions| crate::host_privilege_http::router(auth.clone(), promotions));
     #[cfg(all(feature = "ssh", feature = "remote"))]
     let integration = issuer.map(|issuer| (issuer, hosts.clone()));
     #[cfg(all(feature = "ssh", not(feature = "remote")))]
@@ -902,17 +938,13 @@ async fn build_router_core(
         pool.clone(),
         agent,
         hosts.clone(),
-        &config.public_origin,
+        &home_origin,
     )
     .await;
     #[cfg(not(feature = "remote"))]
-    let ws_state = WebSocketState::new_with_public_origin(
-        auth.clone(),
-        pool.clone(),
-        agent,
-        &config.public_origin,
-    )
-    .await;
+    let ws_state =
+        WebSocketState::new_with_public_origin(auth.clone(), pool.clone(), agent, &home_origin)
+            .await;
     let ws_state = ws_state
         .map_err(|_| ServerError::InvalidConfiguration)?
         .with_plugin_descriptors(catalog.unwrap_or_else(infraternal_agent::plugins::descriptors));
@@ -945,12 +977,18 @@ async fn build_router_core(
     #[cfg(feature = "remote")]
     let action_guard = crate::api_actions::ActionGuard::new(auth.clone(), pool.clone());
     #[cfg(feature = "remote")]
+    // An API-key client that still calls an address the server moved from learns the new one,
+    // signed with its own key (D478, #784).
     let action_api = crate::api_actions::router(
         pool.clone(),
         removal.clone(),
         ws_state.clone(),
         action_guard.clone(),
-    );
+    )
+    .layer(axum::middleware::from_fn_with_state(
+        auth.clone(),
+        crate::auth::server_move::moved_to_header,
+    ));
     #[cfg(feature = "ssh")]
     bootstrap.session_notifications(ws_state.session_notifications());
     #[cfg(not(feature = "remote"))]
@@ -987,6 +1025,8 @@ async fn build_router_core(
         local_node,
         hosts.clone(),
         Some(removal.clone()),
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        promotions.map(crate::host_promotion_cli::CliPromotions::new),
     );
     #[cfg(not(feature = "remote"))]
     let auth_api = auth::router(auth.clone());
@@ -1625,7 +1665,7 @@ fn browser_admission_token<'a>(
             .headers()
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
-            != Some(auth.origin())
+            != Some(&*auth.origin())
     {
         return None;
     }
@@ -1665,6 +1705,13 @@ fn browser_admission_token<'a>(
         | "/auth/api-join-inbox"
         | "/auth/api-join-dismiss"
         | "/auth/api-join-removal-dismiss"
+        // The owner's "Move to a new address" page (D478): signed-in reads it polls and its two taps. On the shared
+        // network budget, a household behind one address could refuse the owner's own move.
+        | "/auth/move-status"
+        | "/auth/move-check"
+        | "/auth/move-start"
+        | "/auth/move-roster"
+        | "/auth/move-end"
         // The signed-in page polls this while it is visible (#580).
         | "/auth/device-waiting" => BrowserSessionLane::Browser,
         path if auth::extension_profile_route(path) == Some(auth::ExtensionProfileRoute::Browser) => {
@@ -2707,6 +2754,106 @@ mod tests {
         )
     }
 
+    /// A CLI that still calls the address the server moved from gets its answer and the moved
+    /// notice, signed with its own key, over the real key route (D478, #784): through `Host`
+    /// on HTTP/1.1 and through the URI authority on HTTP/2. The new address gets no notice,
+    /// and a bearer that is not a key is refused.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn a_cli_on_the_old_address_learns_the_move_over_the_key_route() {
+        const NEW: &str = "https://new.example.test";
+        let data_dir = temp_dir();
+        let (agent_socket, _agent_peer) = tokio::net::UnixStream::pair().expect("socketpair");
+        let (app, auth) = super::build_router(
+            config(data_dir.clone()),
+            Some(EmbeddedAgent::from_test_socket(agent_socket)),
+        )
+        .await
+        .expect("server router startup");
+        let pool = super::open_database(&data_dir)
+            .await
+            .expect("reopen real SQLite");
+        let token = "fixture-move-confirm-key-never-print";
+        let now = super::unix_seconds().expect("current time");
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES('owner','owner',1,'x')")
+            .execute(&pool)
+            .await
+            .expect("owner");
+        sqlx::query(r#"INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,'owner','fixture-cli','["status:read"]',?,?,0)"#)
+            .bind(crate::auth::hash(token))
+            .bind(now)
+            .bind(now + 3600)
+            .execute(&pool)
+            .await
+            .expect("key");
+        auth.set_addresses(
+            crate::auth::addresses::Addresses::moving("https://localhost:47361", NEW)
+                .expect("move addresses"),
+        );
+        let confirm = |uri: &'static str, host: Option<&'static str>, key: &'static str| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {key}"));
+                if let Some(host) = host {
+                    request = request.header("host", host);
+                }
+                let response = app
+                    .oneshot(request.body(Body::empty()).expect("confirm request"))
+                    .await
+                    .expect("confirm response");
+                let status = response.status();
+                let notice = response
+                    .headers()
+                    .get(crate::auth::server_move::MOVED_TO_HEADER)
+                    .map(|value| value.to_str().expect("ascii notice").to_owned());
+                let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .expect("confirm body");
+                (
+                    status,
+                    notice,
+                    serde_json::from_slice::<serde_json::Value>(&body)
+                        .unwrap_or(serde_json::Value::Null),
+                )
+            }
+        };
+        let expected = format!(
+            "{NEW}; mac={}",
+            crate::auth::server_move::cli_statement(token, "https://localhost:47361", NEW)
+                .expect("statement")
+        );
+        // HTTP/1.1 through the old name.
+        let (status, notice, body) =
+            confirm("/v1/move/confirm", Some("localhost:47361"), token).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["origin"], NEW);
+        assert_eq!(notice.as_deref(), Some(expected.as_str()));
+        // HTTP/2 through the old name: no `Host`, only the authority.
+        let (status, notice, _) =
+            confirm("https://localhost:47361/v1/move/confirm", None, token).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(notice.as_deref(), Some(expected.as_str()));
+        // The new name: the same answer, no notice.
+        let (status, notice, body) =
+            confirm("/v1/move/confirm", Some("new.example.test"), token).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["origin"], NEW);
+        assert_eq!(notice, None);
+        // Not a key: refused.
+        let (status, _, _) = confirm(
+            "/v1/move/confirm",
+            Some("localhost:47361"),
+            "fixture-not-a-key",
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        pool.close().await;
+        std::fs::remove_dir_all(data_dir).expect("remove temporary data directory");
+    }
+
     /// A key scope is not a machine grant. A failing logs read does not take
     /// the rest of the server's API down. A key withdrawn mid-read stays ended
     /// (#580), so the role checks run with a freshly issued key.
@@ -3733,6 +3880,7 @@ mod device_code_admission_tests {
         })
     }
 
+    /// Device-token guesses from other sources never use up a new source's own budget.
     #[tokio::test]
     async fn device_floods_from_other_sources_leave_a_new_source_its_whole_budget() {
         let app = app().await;
@@ -3752,12 +3900,12 @@ mod device_code_admission_tests {
         // A seventh caller still starts and polls both sign-in and machine join.
         let fresh = "203.0.113.7";
         let (status, started) = post(&app, "device-start", fresh, &join_start()).await;
-        assert_eq!(status, StatusCode::OK, "machine join start was refused");
+        assert_eq!(status, StatusCode::OK, "host join start was refused");
         let poll = json!({"token": started["poll_token"]});
         assert_eq!(
             post(&app, "device-redeem", fresh, &poll).await.0,
             StatusCode::UNAUTHORIZED,
-            "a pending machine join poll must not be throttled by other sources"
+            "a pending host join poll must not be throttled by other sources"
         );
         let sign_in = json!({"device": "laptop", "scopes": ["hosts:read"]});
         let (status, started) = post(&app, "device-start", fresh, &sign_in).await;

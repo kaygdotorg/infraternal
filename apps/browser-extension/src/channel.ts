@@ -43,6 +43,8 @@ export type Request =
   | { type: "pause" | "signed-out"; id?: string; ids?: never }
   | { type: "signed-out"; ids: readonly string[]; id?: never }
   | { type: "resume"; id: string }
+  /** Disconnect this browser: forget the link key and give back the server's host access (#784). */
+  | { type: "disconnect"; id: string }
   | { type: "redeem"; ticket: string }
   | { type: "open"; id: string; ticket: string };
 
@@ -69,6 +71,7 @@ export function readRequest(value: unknown): Request | undefined {
       if (isProfileId(input.id)) return { type: input.type, id: input.id };
       return;
     case "resume":
+    case "disconnect":
       if (isProfileId(input.id)) return { type: input.type, id: input.id };
       return;
     case "redeem":
@@ -81,7 +84,7 @@ export function readRequest(value: unknown): Request | undefined {
 
 /** Stop work has its own capacity so a burst of ordinary requests cannot hold it back. */
 export function requestLane(request: Request): "stop" | "terminal" | "control" {
-  if (request.type === "pause" || request.type === "signed-out") return "stop";
+  if (request.type === "pause" || request.type === "signed-out" || request.type === "disconnect") return "stop";
   return request.type === "open" ? "terminal" : "control";
 }
 
@@ -98,4 +101,29 @@ export function deploymentOrigin(input: string): string {
 export function hostPattern(origin: string, exactPort = false): string {
   const url = new URL(origin);
   return `https://${url.hostname}${exactPort ? ":" + (url.port || "443") : ""}/*`;
+}
+
+/**
+ * Reads an address the way a person types it: "ssh.example.org", "https://ssh.example.org/", or a full page address
+ * such as a Settings link. Returns the exact HTTPS origin, or undefined for anything that is not an HTTPS server.
+ */
+export function parseServerAddress(input: string): string | undefined {
+  const text = input.trim();
+  if (!text) return undefined;
+  try {
+    const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+    return url.protocol === "https:" && !url.username && !url.password ? deploymentOrigin(url.origin + "/") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The server address the toolbar passed to the setup page in its hash (`setup.html#<origin>`), or "" when there is none
+ * or it is malformed. A bad escape (`#%E0`) must not stop the setup page: `decodeURIComponent` throws on it.
+ */
+export function suggestedServer(hash: string): string {
+  let text: string;
+  try { text = decodeURIComponent(hash.replace(/^#/, "")); } catch { return ""; }
+  return text ? parseServerAddress(text) ?? "" : "";
 }

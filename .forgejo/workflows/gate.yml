@@ -69,7 +69,12 @@ jobs:
           - {lane: host, runner: x86_64}
           - {lane: cross, runner: x86_64}
           - {lane: scripts, runner: gate-any}
-    runs-on: ${{ matrix.runner }}
+    # Gate runs (dev, main, the merge train's train/* branches) take the x86 lanes on
+    # `x86-gate`, a runner of capacity 1 on each x86 host that branch pushes never use,
+    # so a gate never waits behind a queue of branch pushes (Forgejo's queue is
+    # first-in, first-out; gate jobs waited p50 41 min, #798 comment 132772). Branch
+    # pushes keep `x86_64`. The scripts lane stays on `gate-any` either way.
+    runs-on: ${{ (matrix.runner == 'x86_64' && (forgejo.ref == 'refs/heads/dev' || forgejo.ref == 'refs/heads/main' || startsWith(forgejo.ref, 'refs/heads/train/'))) && 'x86-gate' || matrix.runner }}
     # The rows have their own timeouts; this is the backstop for a hung run, and
     # sits below the runner's own 3 h job limit. A cold lane takes under an hour.
     timeout-minutes: 150
@@ -104,7 +109,10 @@ jobs:
             -name 'r[0-9]*' -mmin +190 -exec rm -rf -- {} + || :
 
           # Take the first free warm slot of this lane and hold it until the job
-          # ends: the lock lives on fd 9 of this shell.
+          # ends: the lock lives on fd 9 of this shell. Commands that may leave
+          # descendants behind get `9>&-`, so a leftover never keeps the slot
+          # locked (it would then never be swept, and the lane would run out of
+          # slots).
           lane_root="$HOME/.cache/ci/warm/$LANE"
           mkdir -p -m 0700 "$lane_root"
           slot=""
@@ -121,6 +129,42 @@ jobs:
           target="$lane_root/$slot/target"
           mkdir -p "$src" "$target"
           echo "warm slot: $LANE/$slot on $(hostname)"
+
+          # Processes cancelled jobs left behind (#798). A cancel kills this
+          # step, but not what moved to a session of its own: each Playwright
+          # web server (build, latency proxy, test double) is started that
+          # way, and three of them per cancelled scripts run lived on for
+          # hours. The runner does not run `if: always()` steps after a cancel
+          # (measured on #6350), so the sweep happens here, when a job starts.
+          # Everything this step starts carries its slot in the environment
+          # (it survives setsid, unlike the process group or the parent). A
+          # slot whose lock we can take has no live job, so any process still
+          # marked with it is a leftover: sweep every such slot of every lane
+          # on this host, then let its lock go. Only this user's processes can
+          # be read, and only an exact marker match is killed.
+          reap() {
+            local marker="$1" environ pid
+            for environ in /proc/[0-9]*/environ; do
+              pid="${environ#/proc/}"
+              pid="${pid%/environ}"
+              [[ "$pid" != "$$" ]] || continue
+              if grep -qxzF -- "$marker" "$environ" 2>/dev/null; then
+                echo "killing leftover $pid: $(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | cut -c1-160)"
+                kill -KILL "$pid" 2>/dev/null || :
+              fi
+            done
+          }
+          reap "INFRATERNAL_GATE_SLOT=$LANE/$slot"
+          for lock in "$HOME/.cache/ci/warm"/*/[0-9].lock; do
+            [[ -e "$lock" && "$lock" != "$lane_root/$slot.lock" ]] || continue
+            exec 8<"$lock"
+            if flock -n 8; then
+              other="${lock#"$HOME/.cache/ci/warm/"}"
+              reap "INFRATERNAL_GATE_SLOT=${other%.lock}"
+            fi
+            exec 8<&-
+          done
+          export INFRATERNAL_GATE_SLOT="$LANE/$slot"
 
           # Check out the exact pushed commit in the lasting checkout. Safe after
           # an earlier run was killed halfway: init is a no-op on an existing
@@ -223,9 +267,9 @@ jobs:
           mkdir -p "$slot_dir/devshell"
           nix develop --profile "$slot_dir/devshell/profile" -c \
             env TMPDIR="$tmp" CARGO_TARGET_DIR="$target" \
-            CARGO_INCREMENTAL="$incremental" scripts/verify lane "$LANE" 2>&1 |
-            tee "$log" || code=$?
-          nix profile wipe-history --profile "$slot_dir/devshell/profile" >/dev/null 2>&1 || :
+            CARGO_INCREMENTAL="$incremental" scripts/verify lane "$LANE" 2>&1 9>&- |
+            tee "$log" 9>&- || code=$?
+          nix profile wipe-history --profile "$slot_dir/devshell/profile" >/dev/null 2>&1 9>&- || :
           echo "VERIFY_LANE=$LANE VERIFY_EXIT=$code VERIFY_SECONDS=$((SECONDS - started))"
           exit "$code"
 

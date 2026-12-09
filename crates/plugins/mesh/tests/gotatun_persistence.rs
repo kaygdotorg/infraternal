@@ -1302,14 +1302,39 @@ fn j534_nat_rule(ns: &str, marker: &str) -> (String, u64) {
 
 /// Denied and unknown peer keys get no cookie while an allowed peer keeps normal rate limiting.
 ///
-/// `GotaTun` sends cookies only while its handshake backlog is at least 128 messages (#260,
-/// J1112), so the allowed peer's flood must outrun the receive task: a thousand replayed
-/// initiations sent at once leave hundreds waiting (the guard admits about 400 from one known
-/// endpoint per second, and each costs two key agreements). The 101 the old per-source count
-/// needed would now be served without a cookie, which is the point of that change.
+/// `GotaTun` sends cookies only while it is under load: while its handshake backlog is at least
+/// its under-load mark (128 by default; #260, J1112). The case used to reach that mark by hoping
+/// a thousand replayed initiations outran the receive task. That held only while key agreement
+/// was slow: with X25519 built optimised in test builds (#798) an x86 host keeps up, the backlog
+/// never reaches 128 and no cookie comes (every tree with that build failed on build-compute02;
+/// aarch64 build-std still lagged and passed). Whether a host keeps up is not what this case is
+/// about, so it now sets the mark itself: `GotaTun` reads `GOTATUN_BENCH_HANDSHAKE_BACKLOG` once
+/// per process, and with a mark of 1 every handshake it serves counts as backlog (it reports the
+/// queue including the message it is serving), so the device is under load on any CPU. The
+/// variable must be set before the device starts and setting it in-process needs `unsafe`, so the
+/// case runs its body in a child copy of this test binary that gets the variable (as the explicit
+/// port case does). The denied and unknown peers are now refused while the device is certainly
+/// under load, which is the stronger form of their checks.
 #[test]
 #[ignore = "Run as root, alone, inside unshare -m -n with ip and nft."]
 fn peers_without_network_access_get_no_reply_while_registered_peers_keep_cookie_behavior() {
+    if std::env::var(J534_UNDER_LOAD_VARIABLE).as_deref() != Ok(J534_UNDER_LOAD_MARK) {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--ignored",
+                "peers_without_network_access_get_no_reply_while_registered_peers_keep_cookie_behavior",
+                "--nocapture",
+            ])
+            .env(J534_UNDER_LOAD_VARIABLE, J534_UNDER_LOAD_MARK)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "the cookie case under a forced load mark failed: {status}"
+        );
+        return;
+    }
     assert!(
         std::env::var_os("INFRATERNAL_MESH_PORT").is_none(),
         "the case exercises the automatic UDP listener"
@@ -1521,9 +1546,17 @@ fn peers_without_network_access_get_no_reply_while_registered_peers_keep_cookie_
     fs::remove_file(firewall).unwrap();
 }
 
-/// How many replayed initiations the allowed peer sends at once in the j534 cookie case: enough
-/// to build `GotaTun`'s handshake backlog past its under-load mark of 128.
+/// How many replayed initiations the allowed peer sends at once in the j534 cookie case. The
+/// case forces the under-load mark (below), so this no longer has to outrun the receive task; it
+/// stays a flood so the rate limiting runs as it does in the field.
 const J534_REGISTERED_FLOOD: u64 = 1_000;
+
+/// `GotaTun`'s override of its handshake under-load mark, read once when the device starts.
+const J534_UNDER_LOAD_VARIABLE: &str = "GOTATUN_BENCH_HANDSHAKE_BACKLOG";
+
+/// The forced mark: with 1, every handshake the device serves finds itself in the backlog, so the
+/// device is under load whatever the CPU (see the cookie case).
+const J534_UNDER_LOAD_MARK: &str = "1";
 
 /// Delete a marked nft rule after a controlled adversarial packet phase.
 fn j534_delete_rule(ns: &str, marker: &str) {

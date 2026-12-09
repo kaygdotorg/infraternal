@@ -46,7 +46,9 @@ test("R1 failed replacement / R2 unreadable source / 33+33 legacy columns: sourc
     store.dispose();
   }
 });
-for (const count of [8192, 32768]) test(`R2 full-history flush / R3 refused cleanup: ${count} queued intents do zero storage work`, async () => {
+// One size is enough: the store has no limit between 8192 and 32768, so the larger run covers the smaller (#798).
+test("R2 full-history flush / R3 refused cleanup: 32768 queued intents do zero storage work", async () => {
+  const count = 32768;
   for (let n = 0; n < 8195; n++) values.set(`infraternal.canvas-journal.a.old-${n}`, "unreadable");
   const { store, transport } = setup(); transport.isWelcomed = false; const initialReads = reads;
   for (let n = 0; n < count; n++) {

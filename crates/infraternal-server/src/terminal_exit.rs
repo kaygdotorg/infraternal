@@ -12,7 +12,11 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 
 /// Mark the session closed with its exit status, only while the login session is live.
-const SQL_EXIT: &str = "UPDATE terminal_sessions SET closed_at=COALESCE(closed_at,unixepoch()),exit_status=? WHERE id=? AND user_id=? AND (exit_status IS NULL OR exit_status=?) AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>unixepoch())";
+const SQL_EXIT: &str = concat!(
+    "UPDATE terminal_sessions SET closed_at=COALESCE(closed_at,unixepoch()),exit_status=? WHERE id=? AND user_id=? AND (exit_status IS NULL OR exit_status=?) AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+    crate::auth::primary_address!(),
+    " AND user_id=? AND unlocked=1 AND expires>unixepoch())"
+);
 
 /// The exit notice a host sends. Unknown fields are rejected.
 #[derive(Deserialize)]
@@ -32,10 +36,17 @@ struct Exit {
     retired: bool,
 }
 
+/// A checked exit notice: the shell's status, and whether the session was
+/// retired (taken down by the host) rather than ended by its program.
+struct Ended {
+    status: i32,
+    retired: bool,
+}
+
 /// Check an exit notice against the attachment that carried it. `Ok(None)`:
-/// the event is not an exit and nothing is recorded. `Ok(Some(status))`: a
+/// the event is not an exit and nothing is recorded. `Ok(Some(ended))`: a
 /// well-formed exit for this session at this output cursor. `Err`: refuse.
-fn validate(session: &[u8; 16], cursor: u64, event: &[u8]) -> Result<Option<i32>, ()> {
+fn validate(session: &[u8; 16], cursor: u64, event: &[u8]) -> Result<Option<Ended>, ()> {
     if event.len() > 1024 {
         return Err(());
     }
@@ -51,7 +62,10 @@ fn validate(session: &[u8; 16], cursor: u64, event: &[u8]) -> Result<Option<i32>
     {
         return Err(());
     }
-    Ok(Some(exit.status))
+    Ok(Some(Ended {
+        status: exit.status,
+        retired: exit.retired,
+    }))
 }
 
 /// The caller binds the notice to its admitted attachment and ordered output cursor.
@@ -66,10 +80,10 @@ pub(crate) async fn record(
     cursor: u64,
     event: &[u8],
 ) -> Result<bool, ()> {
-    let Some(status) = validate(session, cursor, event)? else {
+    let Some(ended) = validate(session, cursor, event)? else {
         return Ok(false);
     };
-    record_status(pool, user, token, session, status).await?;
+    record_status(pool, user, token, session, ended.status).await?;
     Ok(true)
 }
 
@@ -102,7 +116,9 @@ async fn record_status(
 }
 
 /// Validate an attached exit notice and store its status on the D379 writer
-/// thread (#562) when available, or through the SQL pool otherwise.
+/// thread (#562) when available, or through the SQL pool otherwise. A first
+/// exit of a program also sends the account's "command finished" push
+/// notification, when the account turned that kind on (#770).
 pub(crate) async fn record_on_writer(
     auth: &Auth,
     pool: &SqlitePool,
@@ -112,10 +128,18 @@ pub(crate) async fn record_on_writer(
     cursor: u64,
     event: &[u8],
 ) -> Result<bool, ()> {
-    let Some(status) = validate(session, cursor, event)? else {
+    let Some(ended) = validate(session, cursor, event)? else {
         return Ok(false);
     };
-    record_status_on_writer(auth, pool, user, token, session, status).await?;
+    record_status_on_writer(auth, pool, user, token, session, ended.status).await?;
+    // A program that ended on its own is a finished command (#770). A retired
+    // session (the host took it down) is not. The push side ignores repeats.
+    // The exit status stays out of the push (D475).
+    if !ended.retired
+        && let Ok(now) = crate::websocket::now_seconds()
+    {
+        auth.push.command_finished(user, *session, now);
+    }
     Ok(true)
 }
 

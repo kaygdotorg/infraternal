@@ -45,7 +45,12 @@ How it fits together:
 - One push starts four jobs, one per gate lane (`tests`, `host`, `cross`,
   `scripts`). tests, host and cross run on `x86_64` runners; scripts runs on
   `gate-any`, a label every runner carries (build-std too), so it takes any
-  free slot. Each job holds a
+  free slot. Gate runs (`dev`, `main`, `train/*` and the merge train itself) take
+  the x86 lanes on `x86-gate` instead: each x86 host runs a second runner of
+  capacity 1 with only that label, and its branch runner drops to capacity 1,
+  so a host still runs two jobs at once. Forgejo's queue is first-in,
+  first-out across labels' waiting jobs, so without a runner of their own gate
+  jobs waited p50 41 min behind branch pushes (#798, 2026-12-09). Each job holds a
   warm slot of its lane with `flock`: a lasting checkout and target directory
   in `~/.cache/ci/warm/<lane>/<slot>/{src,target}`, kept between runs so only
   what changed rebuilds (#798). A slot's target starts cold when flake.nix,

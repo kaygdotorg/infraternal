@@ -57,7 +57,6 @@ async fn publication_queued_at_the_node_rechecks_the_current_window() {
 #[tokio::test]
 async fn publication_revocation_between_check_and_write_stops_dispatch() {
     use infraternal_plugin_api::authority::{ActionError, Refusal, Surface};
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     sqlx::query("UPDATE sessions SET fresh=unixepoch() WHERE user_id=?")
         .bind(&f.user)
@@ -171,7 +170,6 @@ async fn publication_browser_disconnect_before_dispatch_skips_node_and_settles_a
 /// Holding SQLite's writer during a Publish removal must not stall terminal traffic on the same host.
 #[tokio::test]
 async fn publication_writer_contention_does_not_stall_terminal_echo() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     sqlx::query("UPDATE sessions SET fresh=unixepoch() WHERE user_id=?")
         .bind(&f.user)
@@ -294,7 +292,6 @@ enum QueueCase {
 
 /// Exercise both the browser and the embedded node dispatch queues.
 async fn exercise_publication_removal(case: QueueCase) {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     sqlx::query("UPDATE sessions SET fresh=0 WHERE user_id=?")
         .bind(&f.user)
@@ -543,7 +540,6 @@ async fn exercise_publication_removal(case: QueueCase) {
 /// Refuse native Console Publish removal with web app guidance and one audit outcome.
 #[tokio::test]
 async fn native_console_publish_removal_refuses_without_renew_challenge() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     sqlx::query("UPDATE sessions SET fresh=0, native_console=1 WHERE user_id=?")
         .bind(&f.user)

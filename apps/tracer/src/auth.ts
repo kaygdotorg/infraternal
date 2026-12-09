@@ -28,6 +28,25 @@ export interface AuthSession {
   passkey_provider?: string | null;
   recovery_words_need_replacing?: boolean;
   recovery_pending?: { ready_at: number } | null;
+  /**
+   * Set while the server is moving to a new address and this person has no passkey for it yet (D478 M2). The page
+   * makes that passkey before it shows anything else. `from` and `to` are the old and the new origin.
+   */
+  move_passkey?: { from: string; to: string };
+}
+
+/** What the server says about a move to a new address (D478), as part of the start-up status. */
+export interface MoveStatus {
+  /** `open` during the move window, `ended` after it, `cancelled` after a move back. */
+  state: "open" | "ended" | "cancelled";
+  /** The origin the server answers on now. */
+  primary: string;
+  /** The old origin while the window is open. */
+  previous: string | null;
+  /** Where this page is: the new address, the old one during the window, the old one after the end, or elsewhere. */
+  here: "primary" | "previous" | "moved" | "other";
+  /** After the end, on the old address: where the server went. */
+  moved_to: string | null;
 }
 
 export interface Wrap {
@@ -116,6 +135,8 @@ export function countDownToRetry(label: HTMLElement, retryAt: number, retry: () 
 export interface AuthStatus {
   setupRequired: boolean;
   setupTokenCommand: string;
+  /** Present when the server has moved or is moving to a new address (D478). */
+  move?: MoveStatus;
 }
 
 /** The exact device identity and access requested by the CLI, before passkey approval. */
@@ -261,7 +282,7 @@ export async function inspectDeviceApproval(code: string, expected: ApprovalRevi
         return { ...facts, matchWords: [...words] as string[], account: review.account };
       }
     }
-    throw new AuthError("Couldn't review the request to add this machine. Check that the server is up to date, then start the join again.");
+    throw new AuthError("Couldn't review the request to add this host. Check that the server is up to date, then start the join again.");
   }
   const scopes = review?.scopes;
   if ((review?.kind !== undefined && review.kind !== "sign_in")
@@ -303,10 +324,13 @@ export async function approveDeviceApproval(code: string, kind: ApprovalReview["
   }
 }
 
+/** What the approver reads when a machine join is refused because host connections are locked (#799). */
+export const JOIN_CA_LOCKED = "Not approved: host connections are locked, so the server can't add this host yet. Unlock host connections, then approve again. This link still works.";
+
 /** The sentence for a link whose code or entry is not whole, which never reaches the server. */
 function invalidDeviceApprovalLink(kind: ApprovalReview["kind"]): AuthError {
   return new AuthError(kind === "join_machine"
-    ? "This link is incomplete. Run infraternal up again on the machine, or tap Join device again on the phone."
+    ? "This link is incomplete. Run infraternal up again on the host, or tap Join device again on the phone."
     : "This sign-in link is incomplete. Ask the person who started it to run infraternal sign-in again.");
 }
 
@@ -315,12 +339,17 @@ function deviceApprovalError(error: unknown, kind: ApprovalReview["kind"]): unkn
   const join = kind === "join_machine";
   if (error instanceof AuthError && error.status === 401) {
     return new AuthError(join
-      ? "This request expired or was already used. Run infraternal up again on the machine, or tap Join device again on the phone."
+      ? "This request expired or was already used. Run infraternal up again on the host, or tap Join device again on the phone."
       : "This sign-in request expired or was already used. Ask the person who started it to run infraternal sign-in again.", 401);
+  }
+  // 423: host connections are locked, so the server could not sign the machine's certificate. The join was not
+  // approved, and the link stays open: unlocking and approving again is enough (#799).
+  if (join && error instanceof AuthError && error.status === 423) {
+    return new AuthError(JOIN_CA_LOCKED, 423);
   }
   if (error instanceof AuthError && error.status === 404) {
     return new AuthError(join
-      ? "This server cannot add machines this way yet. Upgrade the server, then run infraternal up again."
+      ? "This server cannot add hosts this way yet. Upgrade the server, then run infraternal up again."
       : "This server does not support device sign-in yet. Upgrade the server, then ask for a new link.", 404);
   }
   return error;
@@ -337,13 +366,31 @@ const setupCommand = new RegExp(
 
 /** Reads the public first-run state before choosing an access screen. */
 export async function checkStatus(): Promise<AuthStatus> {
-  const status = await post<{ setup_required: unknown; setup_token_command?: unknown }>("status", {});
+  const status = await post<{ setup_required: unknown; setup_token_command?: unknown; move?: unknown }>("status", {});
   if (typeof status.setup_required !== "boolean") throw new AuthError("Received an invalid response from the server. Reload the page or update the server.");
   const setupTokenCommand = status.setup_token_command ?? "infraternal server setup-token";
   if (typeof setupTokenCommand !== "string" || !setupCommand.test(setupTokenCommand)) {
     throw new AuthError("Received an invalid setup command from the server. Reload the page or update the server.");
   }
-  return { setupRequired: status.setup_required, setupTokenCommand };
+  const move = moveStatusFrom(status.move);
+  return { setupRequired: status.setup_required, setupTokenCommand, ...(move ? { move } : {}) };
+}
+
+/** An https origin with no path, as the server sends it; anything else is dropped. */
+function originOrNull(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  try { return new URL(value).origin === value && value.startsWith("https://") ? value : null; }
+  catch { return null; }
+}
+
+/** Reads the move part of the start-up status; a malformed one is ignored, as if there were no move. */
+function moveStatusFrom(value: unknown): MoveStatus | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const move = value as Record<string, unknown>;
+  const primary = originOrNull(move.primary);
+  if (!primary || (move.state !== "open" && move.state !== "ended" && move.state !== "cancelled")) return undefined;
+  if (move.here !== "primary" && move.here !== "previous" && move.here !== "moved" && move.here !== "other") return undefined;
+  return { state: move.state, primary, previous: originOrNull(move.previous), here: move.here, moved_to: originOrNull(move.moved_to) };
 }
 
 /** Validates first-run authority without starting or consuming owner enrollment. */
@@ -512,7 +559,7 @@ async function registerNewAccount(
     if (!(created instanceof PublicKeyCredential)) throw new AuthError("Passkey registration was cancelled.");
     const creationOutputs = credentialOutputs(created);
     if (creationOutputs.prf?.enabled !== true) {
-      throw new AuthError("This passkey cannot protect your account key. Choose another passkey.");
+      throw new AuthError("This passkey cannot be used here. Choose another passkey.");
     }
 
     prf = prfFrom(created);
@@ -571,7 +618,9 @@ export type TapAction =
   | { kind: "people.remove"; id: string }
   | { kind: "people.command"; request: string }
   | { kind: "native.sign-in"; challenge: string }
-  | { kind: "people.role"; id: string; role: "admin" | "member" };
+  | { kind: "people.role"; id: string; role: "admin" | "member" }
+  | { kind: "server.move.start"; address: string }
+  | { kind: "server.move.end"; keep: "new" | "old" };
 
 /** A new link and the QR modules that encode it. The server returns these once. */
 export interface PeopleLink {
@@ -615,7 +664,7 @@ export interface ActionApprovalReview {
   user_code: string;
   expires: number;
   action: {
-    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "mesh.node.delete" | "security.admin-window.update";
+    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "remote.host.promote" | "mesh.node.delete" | "security.admin-window.update";
     username?: string;
     role?: "admin" | "member";
     host?: string;
@@ -625,6 +674,38 @@ export interface ActionApprovalReview {
     target?: string | { kind: "manual"; value: string };
     effect?: string;
   };
+}
+
+/** The account's push notification kinds (#770): approvals default on, finished commands default off. */
+export interface PushPreferences { approvals: boolean; commands: boolean }
+/** What a Settings row needs: the server's VAPID public key, whether this browser is subscribed, and the kinds. */
+export interface PushStatus { public_key: string; subscribed: boolean; preferences: PushPreferences }
+/** Where a tapped notification leads; answered only to the account it was sent to. */
+export type PushTarget = { open: "approval"; fragment: string } | { open: "inbox" } | { open: "window"; session: string };
+
+/** Read the push status for this browser and account. */
+export function pushStatus(): Promise<PushStatus> {
+  return post("push-status", {});
+}
+
+/** Register this browser's push subscription for this sign-in. */
+export function pushSubscribe(subscription: { endpoint: string; p256dh: string; auth: string }): Promise<{ subscribed: boolean }> {
+  return post("push-subscribe", subscription);
+}
+
+/** Forget this browser's push subscription. */
+export function pushUnsubscribe(): Promise<{ subscribed: boolean }> {
+  return post("push-unsubscribe", {});
+}
+
+/** Change which kinds the account gets; omitted kinds keep their value. */
+export function pushPreferences(change: Partial<PushPreferences>): Promise<{ preferences: PushPreferences }> {
+  return post("push-preferences", change);
+}
+
+/** Resolve a notification's tap id. */
+export function pushOpen(id: string): Promise<PushTarget> {
+  return post("push-open", { id });
 }
 
 /** Read the exact server review using the signed-in browser identity. */
@@ -694,21 +775,38 @@ export async function nativeSignIn(challenge: string): Promise<string> {
 
 /** Adding a key needs the same authenticated local unwrap, without retaining a DEK in the screen. */
 export async function addSecondPasskey(userId: string): Promise<void> {
-  await unlockWithPasskey("Browser", userId, async (dek) => {
+  await addPasskeyAfterTap(userId, false);
+}
+
+/**
+ * Makes this person's passkey for the server's new address (D478 M2). The tap that unlocks the account key is the old
+ * passkey, signing in on the new address through Related Origin Requests; the second tap creates the new passkey. The
+ * browser keeps no account key between sign-ins, so the old passkey's tap cannot be skipped.
+ * @param userId when known (a signed-in page), the person the passkey is for; absent on the sign-in card
+ * @param device the device label of the sign-in the old passkey's tap makes
+ */
+export async function addMovePasskey(userId?: string, device = "Browser"): Promise<string> {
+  return addPasskeyAfterTap(userId, true, device);
+}
+
+/** The shared add-passkey flow: a `passkey.add` tap that unwraps the account key, then the new passkey wrapped with it. */
+async function addPasskeyAfterTap(expectedUser: string | undefined, previous: boolean, device = "Browser"): Promise<string> {
+  return unlockWithPasskey(device, expectedUser, async (dek) => {
     const start = await post<AuthStart>("add-start", {});
-    if (canonicalUuid(start.user_id, "passkey user id") !== userId) throw new AuthError("Your signed-in account changed. Reload and try again.");
+    const startedFor = canonicalUuid(start.user_id, "passkey user id");
+    if (expectedUser && startedFor !== expectedUser) throw new AuthError("Your signed-in account changed. Reload and try again.");
     const publicKey = creationOptions(start.options.publicKey);
     const input = prfInputFrom(publicKey);
     let prf: Uint8Array | undefined;
     try {
       const created = await navigator.credentials.create({ publicKey });
       if (!(created instanceof PublicKeyCredential)) throw new AuthError("Passkey registration was cancelled.");
-      if (credentialOutputs(created).prf?.enabled !== true) throw new AuthError("This passkey cannot protect your account key. Choose another passkey.");
+      if (credentialOutputs(created).prf?.enabled !== true) throw new AuthError("This passkey cannot be used here. Choose another passkey.");
       prf = prfFrom(created) ?? await credentialPrf(created, publicKey.rp.id, input);
-      const wrap = await wrapDek(prf, dek, userId, "passkey");
+      const wrap = await wrapDek(prf, dek, startedFor, "passkey");
       await post("registration-finish", { ceremony: requiredString(start.ceremony, "registration ceremony"), proof: credentialProof(created), passkey_wrap: wrap });
     } finally { prf?.fill(0); input.fill(0); }
-  }, { kind: "passkey.add" });
+  }, { kind: "passkey.add" }, finishUnlock, previous);
 }
 
 /** Runs passkey sign-in and unwraps the account data-encryption key for the browser session or a bound action. */
@@ -718,10 +816,13 @@ async function unlockWithPasskey(
   useKey?: (key: Uint8Array) => Promise<void>,
   action?: TapAction,
   completeUnlock = finishUnlock,
+  /** Use a passkey made for the server's old address, through Related Origin Requests (D478). */
+  previous = false,
 ): Promise<string> {
   const start = await post<AuthStart>("login-start", {
     ...(expectedUser ? { user_id: expectedUser } : {}),
     ...(action ? { action } : {}),
+    ...(previous ? { previous: true } : {}),
   });
   const publicKey = requestOptions(start.options.publicKey);
   let prf: Uint8Array | undefined;
@@ -752,7 +853,7 @@ async function unlockWithPasskey(
       const keyId = base64url(copyBytes(assertion.rawId, "rawId"));
       const entry = stored.find((entry) => entry.kind === "passkey" && entry.key_id === keyId);
       const envelope = entry?.wrap;
-      if (!envelope) throw new AuthError("Your account key is unavailable on the server. Try again.");
+      if (!envelope) throw new AuthError("Could not load your account. Try again.");
       const first = decodeBase64url(requiredString(entry?.prf_input, "passkey input"));
       try {
         // Stored v1/v2 envelopes keep their input and require the local fallback.
@@ -764,7 +865,7 @@ async function unlockWithPasskey(
         }
       } finally { first.fill(0); }
       unlockedKey = await unwrapDek(prf, envelope, userId, "passkey");
-      if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't unlock your account key. Try your passkey again.");
+      if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't open your account. Try your passkey again.");
       // Only the HKDF base leaves the unwrapped key, here; it is used after activation succeeds, below.
       if (isBrowserMeshPeerEnabled()) roster = { base: await rosterKeyBase(unlockedKey), sealed: sealedRosterAnchor(stored) };
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
@@ -772,7 +873,7 @@ async function unlockWithPasskey(
       // Local unwrap failed before activation, so this page can retract immediately.
       if (announced) retractSignedInAgain(announced);
       try { await post("logout", { pending_transaction: transaction }); }
-      catch { throw new AuthError("Your account key was not unlocked. Sign in again; this incomplete session cannot access the terminal."); }
+      catch { throw new AuthError("Sign-in didn't finish. Sign in again; this session can't open the terminal."); }
       throw error;
     }
     try {
@@ -962,17 +1063,19 @@ function normalizePublicKey(value: Record<string, unknown>, isRegistration: bool
   return options;
 }
 
+/** The PRF input the server put in a passkey request, as bytes. Throws a sign-in error when there is none, because the account cannot be opened without it. */
 function prfInputFrom(options: PublicKeyCredentialCreationOptions | PublicKeyCredentialRequestOptions): Uint8Array {
   const extensions = options.extensions as (AuthenticationExtensionsClientInputs & {
     prf?: { eval?: { first?: BufferSource } };
   }) | undefined;
   const first = extensions?.prf?.eval?.first;
-  if (!first) throw new AuthError("The server could not prepare your account key. Try again.");
+  if (!first) throw new AuthError("Could not finish signing in. Try again.");
   return first instanceof ArrayBuffer
     ? new Uint8Array(first)
     : new Uint8Array(first.buffer, first.byteOffset, first.byteLength);
 }
 
+/** Asks one passkey a second time for its PRF output on `first`, for when the first prompt gave none: some authenticators answer PRF only on a sign-in, not at creation, and a sign-in may not have asked this credential. Throws a person-facing error when it still gives none. */
 async function credentialPrf(
   credential: PublicKeyCredential,
   rpId: string | undefined,
@@ -991,7 +1094,7 @@ async function credentialPrf(
   const prf = prfFrom(result);
   if (!prf) {
     binaryDiagnostic(undefined, "prf.first");
-    throw new AuthError("This passkey could not unlock your account key. Try again or choose another passkey.");
+    throw new AuthError("This passkey could not open your account. Try again or choose another passkey.");
   }
   return prf;
 }
@@ -1000,6 +1103,7 @@ function credentialOutputs(credential: PublicKeyCredential): CredentialOutputs {
   return credential.getClientExtensionResults() as CredentialOutputs;
 }
 
+/** The 32-byte PRF output of a passkey answer, or `undefined` when it gave none. A wrong-length output is zeroed and reported as a sign-in error; the bytes are never logged. */
 function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
   const outputs = credentialOutputs(credential).prf?.results;
   const first = outputs?.first;
@@ -1012,7 +1116,7 @@ function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
       bytes.fill(0);
       if (length !== 32) {
         binaryDiagnostic(second, "prf.second");
-        throw new AuthError("Your passkey could not unlock your account key. Try again.");
+        throw new AuthError("Your passkey could not open your account. Try again.");
       }
     }
     if (first === undefined) return undefined;
@@ -1022,7 +1126,7 @@ function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
   } catch (error: unknown) {
     result?.fill(0);
     if (!(error instanceof AuthError)) binaryDiagnostic(first, "prf.first");
-    throw new AuthError("Your passkey could not unlock your account key. Try again.");
+    throw new AuthError("Your passkey could not open your account. Try again.");
   }
 }
 
@@ -1104,12 +1208,13 @@ async function wrapDek(ikm: Uint8Array, dek: Uint8Array, userId: string, kind: "
   return { salt: base64url(salt), nonce: base64url(nonce), ciphertext: base64url(new Uint8Array(ciphertext)) };
 }
 
+/** Opens the account's data key from one stored wrap with the key material of a passkey or the recovery words. The wrap is bound to the user and the kind, so a wrap cannot be used for another account or route. A failure becomes one person-facing error with no detail about why. */
 async function unwrapDek(ikm: Uint8Array, wrap: Wrap, userId: string, kind: "passkey" | "recovery"): Promise<Uint8Array> {
   const salt = decodeBase64url(wrap.salt);
   const nonce = decodeBase64url(wrap.nonce);
   const ciphertext = decodeBase64url(wrap.ciphertext);
   if (salt.byteLength !== 32 || nonce.byteLength !== 12 || ciphertext.byteLength !== 48) {
-    throw new AuthError("The server sent an unusable account key. Try again.");
+    throw new AuthError("Could not open your account. Try again.");
   }
   const aad = encoder.encode(`${KEY_CONTEXT}|${userId}|${kind}`);
   const key = await deriveWrappingKey(ikm, salt, aad);
@@ -1121,7 +1226,7 @@ async function unwrapDek(ikm: Uint8Array, wrap: Wrap, userId: string, kind: "pas
       tagLength: 128,
     }, key, toArrayBuffer(ciphertext)));
   } catch {
-    throw new AuthError("The passkey could not unlock this account key.");
+    throw new AuthError(kind === "recovery" ? "Your recovery key could not open your account. Check the words and try again." : "This passkey could not open your account.");
   }
 }
 

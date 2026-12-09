@@ -389,7 +389,7 @@ async fn native_greeting(server: &quinn::Endpoint) -> &'static str {
 #[cfg(target_os = "linux")]
 async fn tcp_greeting(
     listener: &tokio::net::TcpListener,
-    tls: &openssl::ssl::SslAcceptor,
+    tls: &remote_tls::ServerConfig,
 ) -> &'static str {
     loop {
         let (socket, _) = listener.accept().await.unwrap();

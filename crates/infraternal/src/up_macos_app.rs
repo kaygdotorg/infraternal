@@ -27,7 +27,7 @@
 //! or crashing the app cancels it. The approval link is a live capability for ten minutes: it goes only to
 //! the app over this pipe, never into arguments, a file or a log (#263).
 
-use super::super::{Cancellation, Failure, server_url, termination};
+use super::super::{Cancellation, Failure, check_server, server_url, termination};
 #[cfg(feature = "desktop")]
 use super::desktop_matches;
 use super::{
@@ -60,10 +60,6 @@ use zeroize::Zeroizing;
 
 /// The hidden first argument that selects the app's entries.
 const ENTRY: &str = "__app";
-/// The longest server health reply the check reads.
-const HEALTH_BYTES: usize = 1024;
-/// How long the health check may take, name lookup included.
-const HEALTH_WAIT: Duration = Duration::from_secs(15);
 /// How long one local question to the running agent may take.
 const AGENT_WAIT: Duration = Duration::from_secs(5);
 /// How long an installed command may take to say which build it is.
@@ -108,7 +104,9 @@ impl From<Failure> for Stop {
             Failure::InvalidServer => "invalid_server",
             Failure::Permission => "refused",
             Failure::Expired => "expired",
-            Failure::Unreachable => "unreachable",
+            // The app has always shown an untrusted certificate as "unreachable".
+            Failure::Unreachable | Failure::Certificate => "unreachable",
+            Failure::NotInfraternal => "not_infraternal",
             Failure::Partial => "partial",
             Failure::Unsupported => "unsupported",
             Failure::Throttled => "throttled",
@@ -508,21 +506,11 @@ async fn status(uid: u32) -> Result<Value, Stop> {
 
 /// Validate an address and make sure an infraternal server answers there, before the
 /// app asks for anything.
+///
+/// It is the same check `infraternal up` makes before its administrator prompt.
 async fn check(server_input: &str) -> Result<Value, Stop> {
     let server = server_url(server_input)?;
-    let reply = tokio::time::timeout(
-        HEALTH_WAIT,
-        crate::remote::get_health(&server, HEALTH_BYTES),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .ok_or_else(|| Stop::new("unreachable"))?;
-    let healthy = reply.status == hyper::StatusCode::OK
-        && serde_json::from_slice::<Value>(&reply.body).is_ok_and(|body| body["status"] == "ok");
-    if !healthy {
-        return Err(Stop::new("not_infraternal"));
-    }
+    check_server(&server).await?;
     Ok(json!({
         "event": "done",
         "result": "reachable",
@@ -581,7 +569,8 @@ async fn join(
     let mut install = Install::new(paths, uid, true);
     emit_event(&json!({"event": "step", "step": "requesting"}))
         .map_err(|error| Stop::because("failed", error))?;
-    enroll_and_start(
+    // Keep the enrollment's TLS state out of the app command's own future.
+    let enrollment = enroll_and_start(
         &mut install,
         &server,
         &origin,
@@ -603,8 +592,8 @@ async fn join(
             let _ = emit_event(&json!({"event": "step", "step": "joining"}));
         },
         cancelled,
-    )
-    .await?;
+    );
+    Box::pin(enrollment).await?;
     install.committed = true;
     Ok(json!({"event": "done", "result": "joined", "server": origin, "name": name}))
 }

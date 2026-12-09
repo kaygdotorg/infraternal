@@ -6,7 +6,6 @@ use infraternal_protocol::desktop::{Delivery, Message as Desktop};
 /// logging out must retire the plugin worker along with the socket.
 #[tokio::test]
 async fn native_bulk_keeps_authenticated_control_live_and_logout_retires_worker() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (socket, _peer) = UnixStream::pair().unwrap();
     let mut state = crate::websocket::WebSocketState::new(
@@ -141,7 +140,6 @@ impl infraternal_plugin_api::Plugin for ScopeProbe {
 /// stopping only the worker would leave a socket running on authority it can no longer prove.
 #[tokio::test]
 async fn native_authority_read_failure_retires_socket_instead_of_only_its_worker() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (agent, _peer) = UnixStream::pair().unwrap();
     let mut state = crate::websocket::WebSocketState::new(

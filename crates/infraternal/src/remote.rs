@@ -6,13 +6,13 @@ use infraternal_agent::{
     remote_client::{self, RemoteIdentity},
     remote_tls::Identity,
 };
+use infraternal_link::public_https;
 use infraternal_plugin_remote::enrollment::{
     JOIN_REASON_HEADER, JoinInvitation, JoinRefusalReason, JoinRequest, JoinResponse, Mode,
 };
 use openssl::{
     hash::MessageDigest,
     pkey::PKey,
-    ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion},
     x509::{X509, X509NameBuilder, X509Req, X509StoreContext, store::X509StoreBuilder},
 };
 use serde::{Deserialize, Serialize};
@@ -115,7 +115,7 @@ fn decode_candidate_key(encoded: &str) -> io::Result<Zeroizing<Vec<u8>>> {
 
 /// Public startup refusal for a key that cannot prove its enrolled identity.
 const IDENTITY_MISMATCH: &str =
-    "This machine's saved private key does not match its enrollment certificate.";
+    "This host's saved private key does not match its enrollment certificate.";
 
 /// Public refusal for identity or key files that others can read. No path: it is public text.
 const SHARED_FILE: &str = "A saved identity or key file is readable by other users, so the infraternal agent refuses to use it. Make the files private (`chmod 600`) and their directory `chmod 700`, then try again.";
@@ -126,7 +126,7 @@ const MANAGED_PATHS: &str = "The managed infraternal agent needs its installed i
 
 /// Why `agent join` refused its directories before it contacted the server.
 #[cfg(target_os = "linux")]
-const JOIN_PATHS: &str = "This --data or --state directory is reserved for the infraternal agent that SSH setup installs, so this machine wasn't joined.";
+const JOIN_PATHS: &str = "This --data or --state directory is reserved for the infraternal agent that SSH setup installs, so this host wasn't joined.";
 
 /// The next step after [`JOIN_PATHS`]; the default directories are never reserved.
 #[cfg(target_os = "linux")]
@@ -253,7 +253,36 @@ fn unsafe_file(owned: bool, mode: u32) -> io::Error {
     }
 }
 
+/// Where `agent join` and `agent run` keep the identity when no `--data` is given.
+///
+/// On Linux it is `$XDG_DATA_HOME/infraternal/agent` (`~/.local/share/...`). On macOS it is
+/// the folder `infraternal up` installs into, so a plain `infraternal agent run` on a joined Mac
+/// finds the identity its launchd agent uses: `~/Library/Application Support/infraternal/agent`
+/// for a person, `/var/lib/infraternal/agent` for root (the `up --system` install). Before
+/// #802 a Mac used the Linux folder, which never holds an identity there. The person's folder
+/// sits under the account's registered home, not `$HOME`: `up` installs there and `status`
+/// looks there, so an unset or overridden `$HOME` cannot point `agent run` somewhere else.
 pub(crate) fn default_data() -> io::Result<PathBuf> {
+    #[cfg(all(target_os = "macos", feature = "plugin-mesh"))]
+    {
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(PathBuf::from("/var/lib/infraternal/agent"));
+        }
+        let home = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
+            .ok()
+            .flatten()
+            .map(|account| account.dir)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(refused)?;
+        Ok(infraternal_plugin_mesh::macos_user_mode::user_install_base(&home).join("agent"))
+    }
+    #[cfg(not(all(target_os = "macos", feature = "plugin-mesh")))]
+    default_xdg_data()
+}
+
+/// The Linux default for [`default_data`]: `$XDG_DATA_HOME/infraternal/agent`.
+#[cfg(not(all(target_os = "macos", feature = "plugin-mesh")))]
+fn default_xdg_data() -> io::Result<PathBuf> {
     let root = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -466,8 +495,9 @@ fn join_csr_der(key: &PKey<openssl::pkey::Private>) -> io::Result<String> {
     Ok(B64.encode(csr.build().to_der().map_err(|_| refused())?))
 }
 
+/// Builds the error for local host state that could not be accessed.
 fn local_state(kind: io::ErrorKind) -> io::Error {
-    io::Error::new(kind, "local machine state could not be accessed")
+    io::Error::new(kind, "local host state could not be accessed")
 }
 
 fn prepared_key_digest(data: &Path) -> io::Result<[u8; 32]> {
@@ -848,9 +878,9 @@ pub(crate) async fn post_json(
 }
 
 /// Reads a server's public health answer over the same TLS and HTTP path, with the
-/// platform CA store. The Mac app checks an address this way before it asks for
-/// administrator approval, so a mistyped server costs nothing (#580).
-#[cfg(all(target_os = "macos", machine_up))]
+/// platform CA store. `infraternal up` and the Mac app check an address this way before
+/// they ask for administrator approval, so a mistyped server costs nothing (#580, #802).
+#[cfg(machine_up)]
 pub(crate) async fn get_health(
     url: &url::Url,
     max_response_bytes: usize,
@@ -896,15 +926,7 @@ async fn send_json(
     socket
         .set_nodelay(true)
         .map_err(|error| ClientFailure::SocketOption(error.kind()))?;
-    let ssl = tls
-        .configure()
-        .map_err(|_| ClientFailure::TlsConfiguration)?
-        .into_ssl(name)
-        .map_err(|_| ClientFailure::TlsConfiguration)?;
-    let mut stream =
-        tokio_openssl::SslStream::new(ssl, socket).map_err(|_| ClientFailure::TlsConfiguration)?;
-    std::pin::Pin::new(&mut stream)
-        .connect()
+    let stream = connect_public_https(&tls, name, socket)
         .await
         .map_err(|_| ClientFailure::TlsHandshake)?;
 
@@ -982,80 +1004,31 @@ async fn send_json(
     })
 }
 
-/// Builds the shared TLS connector before a request opens its socket.
-///
-/// Sign-in and the hosted CLI actions use platform trust; join may supply its existing pinned
-/// root. All retain TLS 1.3, peer verification, and hostname checks so the shared transport
-/// cannot weaken any flow.
-pub(crate) fn outbound_tls_connector(root: Option<&X509>) -> Result<SslConnector, ClientFailure> {
-    let mut tls = SslConnector::builder(SslMethod::tls_client())
-        .map_err(|_| ClientFailure::TlsConfiguration)?;
-    tls.set_min_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|_| ClientFailure::TlsConfiguration)?;
-    // The enrollment and other requests on this connector use Hyper's HTTP/1 client.
-    tls.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|_| ClientFailure::TlsConfiguration)?;
-    tls.set_verify(SslVerifyMode::PEER);
+/// Build verified HTTPS with the invitation pin or the fixed public CA bundle.
+pub(crate) fn outbound_tls_connector(
+    root: Option<&X509>,
+) -> Result<public_https::Connector, ClientFailure> {
+    let error = |_| ClientFailure::TlsConfiguration;
     if let Some(root) = root {
-        let mut trust = X509StoreBuilder::new().map_err(|_| ClientFailure::TlsConfiguration)?;
-        trust
-            .add_cert(root.clone())
-            .map_err(|_| ClientFailure::TlsConfiguration)?;
-        // A pinned root may issue the HTTPS leaf, but does not bypass hostname or validity checks.
-        trust
-            .set_flags(openssl::x509::verify::X509VerifyFlags::PARTIAL_CHAIN)
-            .map_err(|_| ClientFailure::TlsConfiguration)?;
-        tls.set_cert_store(trust.build());
-    } else {
-        // Replace OpenSSL's initial environment-derived store with only the approved bundle.
-        #[cfg(not(feature = "test-trust-anchor"))]
-        tls.set_cert_store(
-            infraternal_plugin_api::tls_roots::public_root_store()
-                .map_err(|_| ClientFailure::TlsConfiguration)?,
-        );
-        #[cfg(feature = "test-trust-anchor")]
-        tls.set_cert_store(test_trust_anchor::store()?);
+        return public_https::pinned(root.to_der().map_err(error)?.into(), false)
+            .map_err(|_| ClientFailure::TlsConfiguration);
     }
-    Ok(tls.build())
+    // A `test-trust-anchor` build adds its named test CA inside the shared public store (#795).
+    public_https::public([], false).map_err(|_| ClientFailure::TlsConfiguration)
 }
 
-/// A test-only way to trust the CA of a disposable test server (#355, #483).
-///
-/// Release builds trust only the fixed public bundle, and since #483 they ignore
-/// `SSL_CERT_FILE` and `SSL_CERT_DIR`. A live test that runs the real CLI against
-/// its own throwaway server needs that server's CA trusted without touching the
-/// host's bundle. This module exists only when the non-default `test-trust-anchor`
-/// Cargo feature is on, so no runtime switch exists in a shipped binary: the
-/// variable name below is not in the image, and the production-trust gate
-/// (`scripts/release/check-production-trust.py`) refuses any image that has it.
-/// The named PEM file's certificates are added to the public store; nothing is
-/// replaced, and an unreadable or invalid file fails closed.
-#[cfg(feature = "test-trust-anchor")]
-mod test_trust_anchor {
-    use super::{ClientFailure, X509};
-    use openssl::x509::store::X509Store;
-
-    /// Names the PEM file whose certificates are trusted in addition to the public bundle.
-    const VARIABLE: &str = "INFRATERNAL_TEST_TRUST_ANCHOR";
-
-    /// The public-root store plus the certificates in `$INFRATERNAL_TEST_TRUST_ANCHOR`, if set.
-    pub(super) fn store() -> Result<X509Store, ClientFailure> {
-        let mut builder = infraternal_plugin_api::tls_roots::public_root_store_builder()
-            .map_err(|_| ClientFailure::TlsConfiguration)?;
-        if let Some(path) = std::env::var_os(VARIABLE) {
-            let pem = std::fs::read(path).map_err(|_| ClientFailure::TlsConfiguration)?;
-            let roots = X509::stack_from_pem(&pem).map_err(|_| ClientFailure::TlsConfiguration)?;
-            if roots.is_empty() {
-                return Err(ClientFailure::TlsConfiguration);
-            }
-            for root in roots {
-                builder
-                    .add_cert(root)
-                    .map_err(|_| ClientFailure::TlsConfiguration)?;
-            }
-        }
-        Ok(builder.build())
+/// Open verified public TLS and tell a CLI operator once if a server falls back.
+pub(crate) async fn connect_public_https(
+    connector: &public_https::Connector,
+    host: &str,
+    socket: tokio::net::TcpStream,
+) -> io::Result<public_https::Stream> {
+    static NOTICE: std::sync::Once = std::sync::Once::new();
+    let stream = public_https::connect(connector, host, socket).await?;
+    if let Some(note) = public_https::notice(stream.get_ref().1) {
+        NOTICE.call_once(|| eprintln!("{note}"));
     }
+    Ok(stream)
 }
 
 /// Recognize authored Linux and macOS Mesh restore messages without exposing raw local errors.
@@ -1127,7 +1100,7 @@ pub(crate) fn public_recovery(error: &io::Error) -> &'static str {
         return "";
     }
     mesh_restore_failure(error).map_or(
-        "Check the server address and that this machine is still enrolled, then run the command again.",
+        "Check the server address and that this host is still enrolled, then run the command again.",
         |(_, recovery)| recovery,
     )
 }
@@ -1267,6 +1240,17 @@ struct Snapshot {
     bytes: Zeroizing<Vec<u8>>,
 }
 
+/// The host this account's enrolled infraternal agent is, and its server's public origin, read
+/// from the identity in `data` through the same checked, no-follow read as the link (#795).
+///
+/// # Errors
+/// The identity is missing, unsafe or unreadable.
+#[cfg(all(feature = "release", feature = "ssh"))]
+pub(crate) fn enrolled_host(data: &Path) -> io::Result<(uuid::Uuid, Option<String>)> {
+    let (stored, _) = load_snapshot(data)?;
+    Ok((stored.host_id, stored.public_origin))
+}
+
 /// Read the stored identity and its snapshot through checked, no-follow files.
 fn load_snapshot(data: &Path) -> io::Result<(StoredIdentity, Snapshot)> {
     use std::{
@@ -1324,6 +1308,20 @@ pub(crate) fn local_enrollment_matches(
     Ok(identity.execution_uid == uid
         && identity.host_id == host
         && identity.public_origin.as_deref() == Some(origin))
+}
+
+/// The server origin this machine's infraternal agent is enrolled to, read from the private
+/// identity in `data`; `None` when no identity is stored there.
+///
+/// `up` compares it with the server typed on the command line, so a second `up` to another
+/// server is refused by name instead of silently refreshing the old enrollment (#802).
+#[cfg(all(machine_up, target_os = "macos"))]
+pub(crate) fn local_enrollment_origin(data: &Path) -> io::Result<Option<String>> {
+    match load_snapshot(data) {
+        Ok((identity, _)) => Ok(identity.public_origin),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Read and migrate the private fixture identity.
@@ -2127,6 +2125,17 @@ struct IdentityPublisher {
     data: PathBuf,
 }
 impl infraternal_agent::remote_renewal::CertificatePublisher for IdentityPublisher {
+    /// Save the server's new public origin (D478). The caller validated it as an https origin.
+    fn publish_origin(&self, origin: &str) -> io::Result<()> {
+        let (mut stored, snapshot) = load_snapshot(&self.data)?;
+        if stored.public_origin.as_deref() == Some(origin) {
+            return Ok(());
+        }
+        stored.public_origin = Some(origin.to_owned());
+        let bytes = serialize_identity_document(&stored)?;
+        replace(&self.data, &bytes, Some(&snapshot))
+    }
+
     fn publish(&self, certificate: &X509) -> io::Result<()> {
         let (mut stored, snapshot) = load_snapshot(&self.data)?;
         let certificate_der = B64.encode(certificate.to_der().map_err(|_| refused())?);
@@ -2476,7 +2485,7 @@ pub(crate) fn uninstall_if_requested() -> Option<std::process::ExitCode> {
                 println!("{line}");
             }
             if by_hand {
-                println!("infraternal was removed from this machine.");
+                println!("infraternal was removed from this host.");
             }
             std::process::ExitCode::SUCCESS
         }

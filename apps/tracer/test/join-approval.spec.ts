@@ -85,7 +85,7 @@ async function mockJoin(page: Page, request: Record<string, unknown> = {}, optio
 const tick = (page: Page) => page.getByText("I checked that the code and key match my terminal");
 
 /** A refused inspection retries the read and leaves the passkey prompt to a fresh user action. */
-test("a throttled machine review retries without starting approval", async ({ page }) => {
+test("a throttled host review retries without starting approval", async ({ page }) => {
   const mock = await mockJoin(page);
   await page.clock.install();
   await page.clock.pauseAt(Date.now() + 200);
@@ -110,6 +110,24 @@ test("a throttled machine review retries without starting approval", async ({ pa
   expect(mock.approvals()).toBe(0);
 });
 
+/** A join refused because host connections are locked says so, says what to do, and leaves the link usable (#799). */
+test("a join refused while host connections are locked tells the approver why", async ({ page }) => {
+  const mock = await mockJoin(page);
+  await page.route("**/auth/device-approve-start", route => route.fulfill({
+    status: 423, json: { error: "host connections are locked", code: "join_ca_locked" },
+  }));
+  await page.goto(LINK);
+  await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
+  await tick(page).click();
+  await page.getByRole("button", { name: "Approve with passkey" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "Not approved: host connections are locked" })).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("Unlock host connections, then approve again.");
+  // Nothing was approved, and no passkey prompt was spent on a join that could not succeed.
+  expect(mock.approvals()).toBe(0);
+  expect(await page.evaluate(() => (window as { __passkeyPrompts?: number }).__passkeyPrompts ?? 0)).toBe(0);
+  await expect(page.getByRole("heading", { name: "Host approved" })).toHaveCount(0);
+});
+
 test("the QR link's code is read from the fragment and removed from the address bar before any request", async ({ page }) => {
   const mock = await mockJoin(page);
   await page.goto(LINK);
@@ -127,10 +145,10 @@ test("the screen says what is being approved in plain words", async ({ page }) =
   await page.goto(LINK);
   await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
   await expect(page.locator("#device-approval-code")).toHaveText(CODE);
-  const facts = page.getByRole("list", { name: "Machine to add" });
+  const facts = page.getByRole("list", { name: "Host to add" });
   await expect(facts.getByText("Runs as", { exact: true })).toBeVisible();
   await expect(facts.getByText("System service", { exact: true })).toBeVisible();
-  await expect(facts.getByText("Machine key", { exact: true })).toBeVisible();
+  await expect(facts.getByText("Host key", { exact: true })).toBeVisible();
   await expect(facts.getByText("AbCd EfGh IjKl MnOp", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Approve with passkey" })).toBeDisabled();
   // None of the CLI sign-in wording appears on the join screen.
@@ -140,14 +158,14 @@ test("the screen says what is being approved in plain words", async ({ page }) =
 
 for (const [name, viewport] of [["desktop", { width: 1440, height: 900 }], ["phone", { width: 393, height: 852 }]] as const) {
   for (const theme of ["ink", "paper"]) {
-    test(`the shared machine facts stay readable: ${name} ${theme}`, async ({ browser }) => {
+    test(`the shared host facts stay readable: ${name} ${theme}`, async ({ browser }) => {
       const context = await browser.newContext({ viewport, colorScheme: theme === "ink" ? "dark" : "light", ...(name === "phone" ? { hasTouch: true, isMobile: true } : {}) });
       const page = await context.newPage();
       await mockJoin(page, { hostname: "home-a-machine-01" });
       await page.goto(`/?theme=${theme}#join=${CODE}`);
       const rows = page.locator("#device-approval-facts .ui-kv-row");
       await expect(rows).toHaveCount(2);
-      await expectKeyValueWrapping(rows, `machine approval ${name} ${theme}`);
+      await expectKeyValueWrapping(rows, `host approval ${name} ${theme}`);
       await page.screenshot({ path: tracerEvidencePath("J1416", `machine-approval-${name}-${theme}.png`) });
       await context.close();
     });
@@ -160,19 +178,19 @@ test("a user service is named as such", async ({ page }) => {
   await expect(page.getByText("User service", { exact: true })).toBeVisible();
 });
 
-test("a machine name that is not a plain host name is refused, never shown", async ({ page }) => {
+test("a host name that is not a plain host name is refused, never shown", async ({ page }) => {
   // The page accepts only the ASCII set `infraternal up` sends (#263, J134 P3-3), so markup and bidi never reach it.
   for (const hostname of ["<img src=x onerror=alert(1)>", "build-\u202e10-dliub"]) {
     await mockJoin(page, { hostname });
     await page.goto("about:blank");
     await page.goto(LINK);
-    await expect(page.getByRole("heading", { name: "Can't add this machine" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
     await expect(page.locator("img")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
   }
 });
 
-test("the longest machine name wraps inside the card", async ({ page }) => {
+test("the longest host name wraps inside the card", async ({ page }) => {
   const hostname = "w".repeat(128);
   await mockJoin(page, { hostname });
   await page.goto(LINK);
@@ -237,7 +255,7 @@ async function signUpWithVirtualPasskey(page: Page): Promise<void> {
 
 }
 
-test("every machine needs its own passkey tap", async ({ page }) => {
+test("every host needs its own passkey tap", async ({ page }) => {
   await signUpWithVirtualPasskey(page);
   const starts: Array<{ code: string; ceremony: string }> = [];
   const finishes: Array<{ code: string; ceremony: string }> = [];
@@ -267,7 +285,7 @@ test("every machine needs its own passkey tap", async ({ page }) => {
     await expect(page.getByRole("heading", { name: TITLE("build-01") })).toBeVisible();
     await tick(page).click();
     await page.getByRole("button", { name: "Approve with passkey" }).click();
-    await expect(page.getByRole("heading", { name: "Machine approved" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Host approved" })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.dataset.passkeyGets)).toBe("1");
   }
   // Each approval is its own ceremony, finished with the code it was started for, and no login stands in for it.
@@ -318,7 +336,7 @@ test("a request that has expired offers no approval and says what to do", async 
   await mockJoin(page);
   await page.route("**/auth/device-inspect", route => route.fulfill({ status: 401, json: { error: "authorization failed" } }));
   await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: "Can't add this machine" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
   await expect(page.getByRole("alert")).toContainText("infraternal up again");
   await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
 });
@@ -327,7 +345,7 @@ test("a sign-in answer behind a join link is refused", async ({ page }) => {
   await mockJoin(page);
   await page.route("**/auth/device-inspect", route => route.fulfill({ json: { device: "kayg-laptop", scopes: ["hosts:read", "terminal:connect", "actions:dry-run"], lifetime_seconds: 86400 } }));
   await page.goto(LINK);
-  await expect(page.getByRole("heading", { name: "Can't add this machine" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
 });
 
@@ -335,13 +353,13 @@ test("two codes in one link are refused before any request", async ({ page }) =>
   let authRequests = 0;
   await page.route("**/auth/**", async route => { authRequests += 1; await route.fulfill({ json: {} }); });
   await page.goto("/#join=AbCdEfGhIjKlMnOp&join=QwErTyUiOpAsDfGh");
-  await expect(page.getByRole("heading", { name: "Can't add this machine" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
   await expect(page.getByRole("alert")).toContainText("more than one code");
   expect(await page.evaluate(() => location.hash)).toBe("");
   expect(authRequests).toBe(0);
 });
 
-test("clicking the machine key copies the whole fingerprint and answers in place", async ({ page, context }) => {
+test("clicking the host key copies the whole fingerprint and answers in place", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await mockJoin(page);
   await page.goto(LINK);
@@ -489,7 +507,7 @@ test("a phone is reviewed by its name, type, account and three words, from its l
   await expect(facts.getByText("Fixture owner", { exact: true })).toBeVisible();
   // A phone shows no code and no key, so the page asks for neither.
   await expect(page.locator("#device-approval-code")).toHaveCount(0);
-  await expect(page.getByText("Machine key", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Host key", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Back to infraternal" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Approve with passkey" })).toBeDisabled();
   await page.getByText("The device shows the same words").click();
@@ -504,7 +522,7 @@ test("a phone review without its three words or its account offers no approval",
     await mockJoin(page, { ...PHONE, ...bad });
     await page.goto("about:blank");
     await page.goto(LINK);
-    await expect(page.getByRole("heading", { name: "Can't add this machine" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Approve with passkey" })).toHaveCount(0);
   }
 });

@@ -4,6 +4,7 @@ import { readApprovalLink, type ApprovalKind, type ApprovalLink } from "./approv
 import { registerSignOut } from "./sign-out";
 import { registerOfflineShell } from "./offline-cache";
 import { offlineReason, offlineSentence } from "../../../packages/ui/src/offline-reason";
+import { followPushLink, listenForPushTaps, takePushLink } from "./push-link";
 import type { DrawingIdentity } from "./offline-drawing";
 import { forgetAccountWork, sessionNotifications } from "./account-lifetime";
 import { clearAccountStorage } from "./account-storage";
@@ -32,9 +33,19 @@ import { predictiveEchoEnabled } from "./host-echo-signal";
 
 /** Scoped action links open a complete review document, including from an already open tab. */
 const ACTION_APPROVAL_LINK = /^#(?:action-approval|people-request)=([A-Za-z0-9_-]{43})$/;
+/**
+ * A credential proxy grant link (D415). A tapped approval notification can lead here (#770), so a change to it reloads
+ * the page the same way as an action link.
+ */
+const PROXY_GRANT_LINK = /^#proxy-grant=[A-Za-z0-9_-]{43}$/;
 window.addEventListener("hashchange", () => {
-  if (ACTION_APPROVAL_LINK.test(location.hash)) location.reload();
+  if (ACTION_APPROVAL_LINK.test(location.hash) || PROXY_GRANT_LINK.test(location.hash)) location.reload();
 });
+/** A tapped push notification's id (#770), read before sign-in and followed once the shell is up. */
+let pendingPushTap = takePushLink();
+// A tap while the app is open arrives from the service worker. On the signed-in shell it is followed at once; before
+// sign-in (for example on the sign-in screen) it is kept and followed once the shell is up.
+listenForPushTaps(() => productShell !== undefined, (id) => { pendingPushTap = id; });
 
 declare global {
   interface Window {
@@ -237,6 +248,15 @@ async function start(): Promise<void> {
     await showDeviceApproval(deviceApprovalLink.kind, undefined, deviceApprovalLink.error);
     return;
   }
+  // A handoff from the server's old address (D478): the code leaves the address bar before any request, then is spent
+  // once. Whatever happens, the normal start-up follows: a moved sign-in opens the app, anything else signs in.
+  if (location.hash.startsWith("#move-handoff=")) {
+    // index.html skips its early reads on a handoff link; drop any anyway, since they predate the handoff's cookie.
+    delete window.__earlyAuth;
+    const { takeHandoffCode, receiveHandoff } = await onDemand(() => import("./move-flow.on-demand"));
+    const code = takeHandoffCode();
+    if (code) await receiveHandoff(code);
+  }
   try {
     const statusRequest = checkStatus();
     startSessionProbe();
@@ -356,6 +376,22 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     await showDeviceApprovalSuccess();
     return;
   }
+  // The server's old address (D478): during the move it only hands this browser over (M4); after the end it only
+  // names the new address, also when the page was opened for an approval: no approval or sign-in happens there.
+  // Its session probe was refused by the origin check, so it is not read.
+  const move = status.move;
+  if (move && ((move.here === "previous" && move.previous) || (move.here === "moved" && move.moved_to))) {
+    endStartupWait();
+    await fontsReady;
+    authLight();
+    const flow = await onDemand(() => import("./move-flow.on-demand"));
+    if (move.here === "previous") void flow.mountHandoff(app, move.previous!, move.primary);
+    else flow.mountMoved(app, move.moved_to!);
+    scheduleBackdrop();
+    return;
+  }
+  // During a move, on the new address: the old origin, so a sign-in card offers the old passkey (D478).
+  const moveFrom = move?.state === "open" && move.here === "primary" ? move.previous ?? undefined : undefined;
   if (deviceApprovalLink && "code" in deviceApprovalLink) {
     const { code, kind } = deviceApprovalLink;
     const { listed } = deviceApprovalLink;
@@ -370,9 +406,11 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     await fontsReady;
     if (session) {
       activeUserId = session.user_id;
+      // The passkey for the new address comes before the approval too (D478 M2), and the approval follows it.
+      if (await requireMovePasskey(session, () => { void showDeviceApproval(kind, code, undefined, listed); })) return;
       await showDeviceApproval(kind, code, undefined, listed);
     } else {
-      renderAuth(status.setupRequired, "", status.setupTokenCommand);
+      renderAuth(status.setupRequired, "", status.setupTokenCommand, moveFrom);
     }
     return;
   }
@@ -384,7 +422,7 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     await showTerminal(session);
   } else {
     await fontsReady;
-    renderAuth(status.setupRequired, "", status.setupTokenCommand);
+    renderAuth(status.setupRequired, "", status.setupTokenCommand, moveFrom);
   }
 }
 
@@ -479,6 +517,8 @@ function renderAuth(
   setupRequired: boolean,
   message = "",
   setupTokenCommand = "infraternal server setup-token",
+  /** During a move, on the new address: the old origin, so the card offers the old passkey (D478). */
+  moveFrom?: string,
 ): void {
   authLight();
   document.documentElement.removeAttribute("data-ui-font");
@@ -487,13 +527,31 @@ function renderAuth(
     peerSessions.forget(userId);
     activeUserId = userId;
     if (deviceApprovalLink && "code" in deviceApprovalLink) {
-      void showDeviceApproval(deviceApprovalLink.kind, deviceApprovalLink.code, undefined, deviceApprovalLink.listed);
+      const { kind, code, listed } = deviceApprovalLink;
+      void approveAfterSignIn(() => { void showDeviceApproval(kind, code, undefined, listed); });
       return;
     }
     if (firstSetup) showWelcome(welcomeName ?? "", instant);
     else void showTerminal(undefined, instant);
-  }, setupTokenCommand);
+  }, setupTokenCommand, moveFrom);
   scheduleBackdrop();
+}
+
+/**
+ * Opens the approval a sign-in was made for, after the passkey for the new address if a move needs one (D478 M2).
+ * The sign-in's own answer does not say whether that passkey exists, so the session is read again first.
+ * @param open draws the approval screen
+ */
+async function approveAfterSignIn(open: () => void): Promise<void> {
+  let session: AuthSession | undefined;
+  try {
+    session = await checkSession();
+  } catch (error: unknown) {
+    renderAuthFailure(error);
+    return;
+  }
+  if (session && await requireMovePasskey(session, open)) return;
+  open();
 }
 
 /** Shows the request and requires a separate, user-initiated fresh passkey tap to approve it. */
@@ -630,6 +688,26 @@ function markLateTerminal(mockMode: boolean, how: "cancelled" | "disposed" | "fa
   if (mockMode) document.documentElement.dataset.lateTerminal = how;
 }
 
+/**
+ * The required passkey for the server's new address (D478 M2). During a move, a person with no passkey for the new
+ * address makes one before any other screen opens: the app, or an approval the page was opened for. The card has no
+ * "Later" and no way around it; every screen that follows a sign-in goes through here.
+ * @param identity the session just read; only a full session read carries `move_passkey`
+ * @param next the screen to open once the passkey exists
+ * @param current false when another screen was asked for while the card's code loaded, so the card is not drawn
+ * @returns true when the card is shown (the caller stops), false when no passkey is needed
+ */
+async function requireMovePasskey(identity: DrawingIdentity | AuthSession, next: () => void, current: () => boolean = () => true): Promise<boolean> {
+  const movePasskey = "move_passkey" in identity ? identity.move_passkey : undefined;
+  if (!movePasskey) return false;
+  authLight();
+  const { mountMovePasskey } = await onDemand(() => import("./move-flow.on-demand"));
+  if (!current()) return true;
+  mountMovePasskey(app, identity.user_id, movePasskey.from, movePasskey.to, next);
+  scheduleBackdrop();
+  return true;
+}
+
 /** Opens the terminal screen for the signed-in person, reusing the startup snapshot, and publishes the test double in mock mode. */
 async function showTerminal(knownSession?: DrawingIdentity, instant = false): Promise<void> {
   // Startup already authenticated this snapshot. Reuse it rather than adding
@@ -647,6 +725,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   // No session at all is a 401: the cookie is gone or no longer valid (another sign-in, a server restart). That sends the
   // person to sign-in, exactly as the background session check does; it is not a server whose name could not be read.
   if (!identity) { endSession("Your session ended. Sign in again to continue."); return; }
+  if (await requireMovePasskey(identity, () => { void showTerminal(undefined, true); }, () => generation === sessionGeneration)) return;
   const hostName = sessionHostname(identity);
   if (!hostName) {
     renderUnavailable("Could not read this server's name. Try again.");
@@ -687,6 +766,14 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   const coreScreenPromise = import("./core-screen");
   const productShellPromise = useShell ? import("./canvas/product") : undefined;
   const terminalPromise = import("./terminal");
+  // The preview build's invented sources start with the rest too; awaited one after the other inside the shell's options
+  // below, they added two round trips before the shell could start (#580). A production build drops both branches.
+  const previewSourcesPromise = __CLUSTERS_PREVIEW__ && useShell && productTestMode
+    ? Promise.all([import("./shell/sections/secrets-preview"), import("./shell/sections/records-preview")]) : undefined;
+  const previewStorePromise = __CLUSTERS_PREVIEW__ && useShell && productTestMode && query.get("layout") !== "server"
+    ? import("./canvas/model/store") : undefined;
+  previewSourcesPromise?.catch(() => undefined);
+  previewStorePromise?.catch(() => undefined);
   void terminalPromise.then(({ TerminalClient }) => TerminalClient.warmEngine()).catch(() => undefined);
   const font = initialFont(activeUserId);
   const fontPromise = loadFont(font);
@@ -744,11 +831,11 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         ...(identity?.username ? { person: { name: identity.display_name ?? "", username: identity.username } } : {}),
         // Reload/reconnect regressions can select the real server store while retaining preview-only probes.
         // The preview build has invented vaults to try the Secrets section with; a production build has no source, so no section.
-        ...(__CLUSTERS_PREVIEW__ && productTestMode ? await (async () => {
-          const [vaults, records] = await Promise.all([import("./shell/sections/secrets-preview"), import("./shell/sections/records-preview")]);
+        ...(__CLUSTERS_PREVIEW__ && previewSourcesPromise ? await (async () => {
+          const [vaults, records] = await previewSourcesPromise;
           return { secrets: vaults.createPreviewVaultSource(), publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource() };
         })() : {}),
-        ...(__CLUSTERS_PREVIEW__ && productTestMode && query.get("layout") !== "server" ? { previewStore: new (await import("./canvas/model/store")).LocalCanvasStore(activeUserId ?? "account") } : {}),
+        ...(__CLUSTERS_PREVIEW__ && previewStorePromise ? { previewStore: new (await previewStorePromise).LocalCanvasStore(activeUserId ?? "account") } : {}),
         ...(productTestMode ? { onFirstClient: (client: TerminalClient) => {
           if (generation === sessionGeneration) exposeProductTerminal(client);
         } } : {}),
@@ -757,6 +844,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
       });
       if (generation !== sessionGeneration) { mounted.dispose(); return; }
       productShell = mounted;
+      if (pendingPushTap) { followPushLink(pendingPushTap); pendingPushTap = undefined; }
     } catch (error: unknown) {
       if (generation !== sessionGeneration) return;
       console.error("the app shell failed to start", error);

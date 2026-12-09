@@ -59,9 +59,7 @@ pub fn render_action(action: &ActionDefinition) -> Result<String, serde_json::Er
     output.push_str("\n```\n");
 
     if let Some(hosted) = &action.hosted {
-        output.push_str("\n## Hosted action contract\n\n```json\n");
-        output.push_str(&serde_json::to_string_pretty(hosted)?);
-        output.push_str("\n```\n");
+        server_action(&mut output, hosted);
     }
 
     output.push_str("\n## Examples\n");
@@ -207,6 +205,66 @@ fn schema_type(schema: &JsonSchema) -> String {
     }
 }
 
+/// Describe the server action behind a command in plain words: who may run it, what it
+/// changes, which API key scope it needs and whether it asks for a passkey (#794).
+///
+/// This used to be the action's raw definition as JSON, with Rust names such as
+/// `{"One": "mesh.node"}`, `"target": "Node"` and schema type names an AI tool cannot use.
+/// The API's own steps are kept at the end, because they differ from the terminal steps.
+///
+/// The input and output schema names stay in the list: they are the contract type names the
+/// API publishes, so an AI tool that calls the action over the API knows which request body to
+/// build and which response to expect. They were part of the raw JSON this list replaced.
+fn server_action(output: &mut String, hosted: &infraternal_plugin_api::ActionDef) {
+    use infraternal_plugin_api::{DryRun, Effect, Permission, Target};
+
+    let permission = match hosted.permission {
+        Permission::One(permission) => format!("`{permission}`"),
+        Permission::Any(permissions) => permissions
+            .iter()
+            .map(|permission| format!("`{permission}`"))
+            .collect::<Vec<_>>()
+            .join(" or "),
+    };
+    let effect = match hosted.effect {
+        Effect::Read => "reads only",
+        Effect::Write => "changes state",
+        Effect::Destructive => "can remove data or access",
+    };
+    let target = match hosted.target {
+        Target::Global => "the server",
+        Target::Node => "one node",
+        Target::Host => "one host",
+        Target::Session => "one terminal session",
+    };
+    let scope = hosted.api_scope.map_or_else(
+        || "none: an API key cannot run it".to_owned(),
+        |scope| format!("`{scope}`"),
+    );
+    let passkey = if hosted.fresh_passkey {
+        "asked for each time"
+    } else {
+        "not needed"
+    };
+    let dry_run = match hosted.dry_run {
+        DryRun::Unsupported => "not available",
+        DryRun::Supported => "available",
+        DryRun::Required => "required before the change",
+    };
+    let _ = write!(
+        output,
+        "\n## Server action\n\n- Action: `{}`\n- Input schema: `{}`\n- Output schema: `{}`\n- Permission: {permission}\n- Effect: {effect}, on {target}\n- API key scope: {scope}\n- Passkey: {passkey}\n- Dry run: {dry_run}\n",
+        hosted.id, hosted.input.0, hosted.output.0
+    );
+    if !hosted.instructions.is_empty() {
+        output.push_str("\nSteps for API callers:\n");
+        for (index, step) in hosted.instructions.iter().enumerate() {
+            let _ = write!(output, "\n{}. {step}", index + 1);
+        }
+        output.push('\n');
+    }
+}
+
 fn write_atomic(destination: &Path, bytes: &[u8], index: usize) -> io::Result<()> {
     let file_name = destination
         .file_name()
@@ -266,6 +324,48 @@ mod tests {
         }
     }
 
+    /// Server actions read as plain words an AI tool can use, not Rust enum names (#794).
+    #[test]
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
+    fn server_action_section_is_plain_words() {
+        let registry = registry().expect("registered action metadata");
+        let hosts = registry
+            .find(&["hosts", "list"])
+            .expect("hosts list")
+            .action;
+        let skill = super::render_action(hosts).expect("render hosts list skill");
+        assert!(skill.contains("## Server action"), "{skill}");
+        assert!(skill.contains("- Action: `remote.host.list`"), "{skill}");
+        assert!(skill.contains("- API key scope: `hosts:read`"), "{skill}");
+        let hosted = hosts.hosted.expect("hosts list is a server action");
+        assert!(
+            skill.contains(&format!("- Input schema: `{}`", hosted.input.0)),
+            "{skill}"
+        );
+        assert!(
+            skill.contains(&format!("- Output schema: `{}`", hosted.output.0)),
+            "{skill}"
+        );
+        assert!(
+            skill.contains("- Effect: reads only, on the server"),
+            "{skill}"
+        );
+        for raw in [
+            "\"One\"",
+            "\"target\": \"",
+            "\"fresh_passkey\"",
+            "\"opens\"",
+        ] {
+            assert!(!skill.contains(raw), "{raw}: {skill}");
+        }
+        // The list's own fields are described for the reader.
+        assert!(skill.contains("\"last_seen\""), "{skill}");
+        assert!(
+            !skill.contains("perform the registered action"),
+            "boilerplate when-to-use: {skill}"
+        );
+    }
+
     /// Session operands must match the CLI and must not appear as flags.
     #[test]
     #[cfg(all(feature = "plugin-agent", target_os = "linux"))]
@@ -273,7 +373,7 @@ mod tests {
         let registry = registry().expect("registered action metadata");
         let new = registry.find(&["sessions", "new"]).expect("new action");
         let skill = super::render_action(new.action).expect("render new session skill");
-        assert!(skill.contains("`machine` (positional, string, required)"));
+        assert!(skill.contains("`host` (positional, string, required)"));
         assert!(skill.contains("`--name` (option, string, required)"));
         let send = registry.find(&["sessions", "send"]).expect("send action");
         let skill = super::render_action(send.action).expect("render send session skill");

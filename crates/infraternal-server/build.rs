@@ -1,4 +1,5 @@
-//! Compacts immutable migration data [243], marks releases [225], and isolates staging trust (#188 D1).
+//! Compacts immutable migration data [243], marks releases [225], refuses release builds
+//! without composite release keys (#823), and isolates staging trust (#188 D1).
 use std::{env, fs, path::PathBuf};
 
 #[path = "build_support/migrations.rs"]
@@ -25,8 +26,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "cargo:rustc-env=INFRATERNAL_RELEASE_BUILD={}",
         if release { "1" } else { "0" }
     );
+    println!("cargo:rerun-if-changed=../../release/composite_signers");
+    let production = fs::read_to_string("../../release/composite_signers")?;
     println!("cargo:rerun-if-env-changed=INFRATERNAL_STAGING_PUBLIC_KEY");
-    if env::var_os("CARGO_FEATURE_STAGING_TRUST").is_none() {
+    let staging = env::var_os("CARGO_FEATURE_STAGING_TRUST").is_some();
+    // A release build that trusts no composite key could never verify an update, so it
+    // must not be built at all (#823). The keys come from the owner's key ceremony.
+    assert!(
+        !release || staging || trust_lines(&production) > 0,
+        "release builds need the composite release public keys in release/composite_signers (#823)"
+    );
+    if !staging {
         return Ok(());
     }
     let path = PathBuf::from(
@@ -38,26 +48,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "staging public key path must be absolute"
     );
     println!("cargo:rerun-if-changed={}", path.display());
+    // The file is one composite trust line, as `release_key generate` writes it.
     let public = fs::read_to_string(&path)?;
     let fields: Vec<_> = public.split_whitespace().collect();
     assert!(
         public.lines().count() == 1
-            && (2..=3).contains(&fields.len())
-            && fields[0] == "ssh-ed25519"
-            && fields[1].len() == 68
-            && fields[1]
+            && fields.len() == 4
+            && fields[0] == "release@infraternal.com"
+            && fields[1] == "mldsa65-ed25519"
+            && fields[2].len() == 2648
+            && fields[2]
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte)),
-        "staging key must be one Ed25519 public key"
+        "staging key must be one composite release trust line"
     );
-    let production = fs::read_to_string("../../release/allowed_signers")?;
-    println!("cargo:rerun-if-changed=../../release/allowed_signers");
     // This marker is part of the live trust string, so stripping cannot erase
     // the production gate's evidence while retaining the test authority.
     let trust = format!(
-        "{production}\nrelease@infraternal.com namespaces=\"infraternal-release\" ssh-ed25519 {} infraternal-staging-trust-v1\n",
-        fields[1]
+        "{production}\nrelease@infraternal.com mldsa65-ed25519 {} infraternal-staging-trust-v1\n",
+        fields[2]
     );
     fs::write(output.join("staging-trust"), trust)?;
     Ok(())
+}
+
+/// Count the key lines (not comments or blank lines) in a trust list.
+fn trust_lines(trust: &str) -> usize {
+    trust
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .count()
 }

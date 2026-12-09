@@ -81,6 +81,17 @@ export interface ProductShell {
 
 /** Starts the live sessions and mounts the app shell on the signed-in page; returns the handle that tears it all down. */
 export async function mountProductShell(core: CoreScreen, options: ProductShellOptions): Promise<ProductShell> {
+  // The shell's code and sheets are fetched while the connection and the saved layout load, not after them: each was one
+  // more round trip before the first window could open (#580). A failure is reported where the module is awaited below.
+  const shellModule = onDemand(() => import("../shell/product.on-demand"));
+  // Prefetching is skipped once this account screen is no longer current (sign-out or an account switch while the chunk
+  // was in flight), so the sign-in page is not handed ~35 requests and unused preloads. `.catch` also absorbs a throw from
+  // `prefetchShell()` itself, which a two-argument `then` would leave unhandled.
+  void shellModule
+    .then((module) => {
+      if (options.isCurrent?.() !== false) module.prefetchShell();
+    })
+    .catch(() => undefined);
   // The embedded host's system names the mark in its windows' pills. It is asked once, after the first welcome, with the
   // light read (no live figures); until it answers the pill shows the machine glyph.
   // Its account is the one the shell really runs as, not the signed-in person's name: the server does not send a login
@@ -415,7 +426,7 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
   });
   let dropStyles: (() => void) | undefined;
   try {
-    const { mountProductShell, loadShellStyles } = await onDemand(() => import("../shell/product.on-demand"));
+    const { mountProductShell, loadShellStyles } = await shellModule;
     dropStyles = await loadShellStyles();
     if (options.isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
     const setupHandoffs: HostSetupHandoffs = new Map();
@@ -426,8 +437,8 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
       ...(options.secrets ? { secrets: options.secrets } : {}),
       ...(options.publish ? { publish: options.publish } : {}),
       ...(options.containers ? { containers: options.containers } : {}),
-      console: { sessions, inventory, authority, appWindows, setupHandoffs },
-      addHosts: { core, sessions, setupPendingHostIds, setupHandoffs, removal },
+      console: { sessions, inventory, authority, appWindows, setupHandoffs, canManageHosts: () => removal.label() !== undefined },
+      addHosts: { core, sessions, setupPendingHostIds, setupHandoffs, removal, authority },
       settings: { settings, appWindows, startupHints, authority }, rows: productRows, refreshInbox,
       connectionSource: {
         read: () => shellLink,

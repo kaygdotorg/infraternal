@@ -16,11 +16,9 @@
 use crate::remote_tls::{self, Carrier, Identity, TcpTls};
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
+use infraternal_link::public_https;
 use infraternal_plugin_remote::server_leaf_floor::ServerLeafFloor;
-use openssl::{
-    ssl::{SslConnector, SslMethod, SslVerifyMode},
-    x509::{X509, store::X509StoreBuilder},
-};
+use openssl::x509::X509;
 use std::{
     io,
     pin::Pin,
@@ -33,10 +31,10 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
     sync::watch,
     time::{Instant, Interval, MissedTickBehavior},
 };
+#[cfg(test)]
 use tokio_openssl::SslStream;
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
@@ -56,10 +54,8 @@ const KEEPALIVE: Duration = Duration::from_secs(25);
 const WS_PATH: &str = "/remote/agent";
 /// Largest WebSocket message either end of the link sends or accepts.
 ///
-/// Each message carries at most one write of the inner TLS stream, which
-/// OpenSSL makes one record (at most 16 KiB of plaintext plus 256 bytes), so
-/// honest peers stay far below this. Keeping it small also bounds what an
-/// unauthenticated peer can make the other side buffer for one message.
+/// Inner TLS writes are smaller than this limit. Capping the message and
+/// frame sizes bounds how much an unauthenticated peer can make us buffer.
 pub const CARRIER_MESSAGE_MAX: usize = 64 * 1024;
 
 /// The WebSocket settings both ends of the link use.
@@ -377,34 +373,17 @@ fn refused() -> io::Error {
     )
 }
 
-/// The TLS client for the outer HTTPS session: either the enrolled server's pinned certificate, or the
-/// first trusted fixed system bundle from [`tls_roots`]. It only has to reach the right listener; the
-/// inner leg-B session authenticates the server.
-///
-/// [`tls_roots`]: infraternal_plugin_api::tls_roots
-fn https_connector(root: Option<&X509>, system_roots: bool) -> io::Result<SslConnector> {
-    let mut config = SslConnector::builder(SslMethod::tls_client()).map_err(|_| refused())?;
-    // The app route uses RFC 6455's HTTP/1.1 Upgrade; it does not implement RFC 8441 extended CONNECT.
-    config
-        .set_alpn_protos(b"\x08http/1.1")
-        .map_err(|_| refused())?;
-    config.set_verify(SslVerifyMode::PEER);
+/// Use public TLS for the carrier. The inner handshake still authenticates leg B.
+fn https_connector(root: Option<&X509>, system_roots: bool) -> io::Result<public_https::Connector> {
     if system_roots {
-        // Replace OpenSSL's initial environment-derived store with only the approved bundle.
-        config.set_cert_store(
-            infraternal_plugin_api::tls_roots::public_root_store().map_err(|_| refused())?,
-        );
+        public_https::public([], true)
     } else {
-        let mut trust = X509StoreBuilder::new().map_err(|_| refused())?;
-        trust
-            .add_cert(root.ok_or_else(refused)?.clone())
-            .map_err(|_| refused())?;
-        trust
-            .set_flags(openssl::x509::verify::X509VerifyFlags::PARTIAL_CHAIN)
-            .map_err(|_| refused())?;
-        config.set_cert_store(trust.build());
+        let root = root
+            .ok_or_else(refused)?
+            .to_der()
+            .map_err(io::Error::other)?;
+        public_https::pinned(root.into(), true)
     }
-    Ok(config.build())
 }
 
 fn origin(value: &str) -> io::Result<(Url, String, u16)> {
@@ -453,7 +432,7 @@ pub async fn connect(
     https_system_roots: bool,
     server: &ServerTrust<'_>,
 ) -> io::Result<TcpTls> {
-    let (channel, _) = connect_probed(
+    let (channel, _, _) = connect_probed(
         public_origin,
         identity,
         https_root,
@@ -465,7 +444,8 @@ pub async fn connect(
 }
 
 /// Same as [`connect`], also returning a [`WebSocketProbe`] for on-demand
-/// network-change liveness checks without periodic idle wakeups (#580).
+/// network-change liveness checks without periodic idle wakeups (#580) and
+/// the outer HTTPS notice when it used a classical key exchange.
 /// # Errors
 /// Returns the same errors as [`connect`].
 pub async fn connect_probed(
@@ -474,14 +454,14 @@ pub async fn connect_probed(
     https_root: Option<&X509>,
     https_system_roots: bool,
     server: &ServerTrust<'_>,
-) -> io::Result<(TcpTls, WebSocketProbe)> {
-    let socket = upgraded(public_origin, WS_PATH, https_root, https_system_roots)
+) -> io::Result<(TcpTls, WebSocketProbe, Option<&'static str>)> {
+    let (socket, https_notice) = upgraded(public_origin, WS_PATH, https_root, https_system_roots)
         .await
         .map_err(preflight_io)?;
     let config = remote_tls::client_config(identity, server.roots).map_err(|error| {
         io::Error::new(
             error.kind(),
-            "Check that this machine's saved enrollment is readable and belongs to this account.",
+            "Check that this host's saved enrollment is readable and belongs to this account.",
         )
     })?;
     let probe = WebSocketProbe::default();
@@ -496,7 +476,7 @@ pub async fn connect_probed(
     .map_err(|error| {
         io::Error::new(
             error.kind(),
-            "The server could not verify the machine link, or the connection was interrupted. Ask the server administrator to check the enrollment and HTTPS link log.",
+            "The server could not verify the host link, or the connection was interrupted. Ask the server administrator to check the enrollment and HTTPS link log.",
         )
     })?;
     // Dropping a refused connection closes it before any frame is sent.
@@ -511,7 +491,7 @@ pub async fn connect_probed(
             "The server offered an older certificate. Ask the server administrator to check the server's certificate and clock.",
         )
     })?;
-    Ok((connection.channel, probe))
+    Ok((connection.channel, probe, https_notice))
 }
 
 /// Prove that the target can complete the app's WebSocket route and that a
@@ -527,7 +507,7 @@ pub async fn preflight(
     https_root: Option<&X509>,
     https_system_roots: bool,
 ) -> Result<(), PreflightFailure> {
-    let socket = upgraded(public_origin, WS_PATH, https_root, https_system_roots).await?;
+    let (socket, _) = upgraded(public_origin, WS_PATH, https_root, https_system_roots).await?;
     let host = origin(public_origin)
         .map(|(_, host, _)| host)
         .map_err(|_| PreflightFailure::InvalidOrigin)?;
@@ -541,15 +521,15 @@ fn preflight_io(error: PreflightFailure) -> io::Error {
     let (kind, advice) = match error {
         PreflightFailure::InvalidOrigin => (
             io::ErrorKind::InvalidInput,
-            "Check the server address used to enroll this machine.",
+            "Check the server address used to enroll this host.",
         ),
         PreflightFailure::Dns => (
             io::ErrorKind::AddrNotAvailable,
-            "Check that this machine can resolve the server's name.",
+            "Check that this host can resolve the server's name.",
         ),
         PreflightFailure::Connect => (
             io::ErrorKind::NotConnected,
-            "Check that this machine can reach the server over HTTPS.",
+            "Check that this host can reach the server over HTTPS.",
         ),
         PreflightFailure::Tls => (
             io::ErrorKind::PermissionDenied,
@@ -574,7 +554,7 @@ pub async fn open_carrier(
 ) -> io::Result<impl AsyncRead + AsyncWrite + Send + Unpin + use<>> {
     upgraded(public_origin, path, https_root, https_system_roots)
         .await
-        .map(WebSocketCarrier::new)
+        .map(|(socket, _)| WebSocketCarrier::new(socket))
         .map_err(preflight_io)
 }
 
@@ -588,7 +568,7 @@ async fn upgraded(
     path: &str,
     root: Option<&X509>,
     system_roots: bool,
-) -> Result<WebSocketStream<SslStream<TcpStream>>, PreflightFailure> {
+) -> Result<(WebSocketStream<public_https::Stream>, Option<&'static str>), PreflightFailure> {
     let (mut url, host, port) =
         origin(public_origin).map_err(|_| PreflightFailure::InvalidOrigin)?;
     let connector = https_connector(root, system_roots).map_err(|_| PreflightFailure::Tls)?;
@@ -628,13 +608,7 @@ async fn upgraded(
         .set_nodelay(true)
         .map_err(|_| PreflightFailure::Connect)?;
     remote_tls::bound_silence(&stream);
-    let ssl = connector
-        .configure()
-        .map_err(|_| PreflightFailure::Tls)?
-        .into_ssl(&host)
-        .map_err(|_| PreflightFailure::Tls)?;
-    let mut tls = SslStream::new(ssl, stream).map_err(|_| PreflightFailure::Tls)?;
-    tokio::time::timeout(HANDSHAKE, Pin::new(&mut tls).connect())
+    let tls = tokio::time::timeout(HANDSHAKE, public_https::connect(&connector, &host, stream))
         .await
         .map_err(|_| PreflightFailure::Tls)?
         .map_err(|_| {
@@ -642,6 +616,7 @@ async fn upgraded(
             LAST_ADDRESSES.failed(&host, port, &addresses);
             PreflightFailure::Tls
         })?;
+    let https_notice = public_https::notice(tls.get_ref().1);
     LAST_ADDRESSES.reached(&host, port, &addresses);
     url.set_scheme("wss")
         .map_err(|()| PreflightFailure::InvalidOrigin)?;
@@ -658,7 +633,7 @@ async fn upgraded(
     .await
     .map_err(|_| PreflightFailure::Upgrade)?
     .map_err(|_| PreflightFailure::Upgrade)?;
-    Ok(socket)
+    Ok((socket, https_notice))
 }
 
 #[cfg(test)]
@@ -666,6 +641,7 @@ mod tests {
     //! The byte carrier over a real in-memory WebSocket pair.
     use super::*;
     use futures_util::{SinkExt, StreamExt};
+    use openssl::ssl::SslMethod;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::protocol::Role;
@@ -779,10 +755,10 @@ mod tests {
             tokio_tungstenite::accept_async(tls).await.unwrap()
         });
         let origin = format!("https://localhost:{port}/");
-        let link = upgraded(&origin, "/remote/agent", Some(&ca.certificate), false)
+        let (link, _) = upgraded(&origin, "/remote/agent", Some(&ca.certificate), false)
             .await
             .unwrap();
-        let socket = link.get_ref().get_ref();
+        let (socket, _) = link.get_ref().get_ref();
         assert!(getsockopt(socket, sockopt::KeepAlive).unwrap());
         assert_eq!(getsockopt(socket, sockopt::TcpKeepIdle).unwrap(), 30);
         assert_eq!(getsockopt(socket, sockopt::TcpKeepInterval).unwrap(), 10);

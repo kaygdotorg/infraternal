@@ -25,10 +25,10 @@ Most of these keys you never see. They renew by themselves while a host is onlin
 | Host join token | [Add link lasts](#add-link-lasts), one use | Not renewable | Works |
 | `up` join code | [Join code lasts](#join-code-lasts), one use | Not renewable | Works |
 | Host certificate | 7 days | At half-life, 3.5 days | Works. Renewal after expiry is planned |
-| Machine CA root | 10 years | Rollover is planned | Works. Expiry warnings are planned |
+| Host CA root | 10 years | Rollover is planned | Works. Expiry warnings are planned |
 | WireGuard session keys | About 2 minutes | By WireGuard itself | Works |
 | WireGuard static key | [Connection keys](#connection-keys) | Automatically, with overlap | Planned |
-| Node identity key | [Machine identity](#machine-identity) | Automatically, signed by the old key | Planned |
+| Node identity key | [Host identity](#host-identity) | Automatically, signed by the old key | Planned |
 | Mesh SSH person certificate | 24 hours | Silently, before it runs out | Planned |
 
 > [!WHY] Why keys expire and rotate
@@ -157,16 +157,16 @@ Adding a host by SSH gives the host a join token. It works once, for the time [A
 
 Adding the same host again replaces the token. If the time runs out, add the host again.
 
-![Adding a Raspberry Pi: pick it from the list, continue, choose a user install, and watch the steps finish.](figure:add-machine+clip "Adding a machine. The join token it uses works once and runs out.")
+![Adding a Raspberry Pi: pick it from the list, continue, choose a user install, and watch the steps finish.](figure:add-host+clip "Adding a host. The join token it uses works once and runs out.")
 
 ### Add link lasts
 
 > [!FACTS]
-> Default 15 minutes. How long the one-time link, and the join token behind it, works for adding a machine.
+> Default 15 minutes. How long the one-time link, and the join token behind it, works for adding a host.
 
 ### `up` join code
 
-`infraternal up <server>` shows a link, a short code and a QR code. You approve the machine in a signed-in browser with a fresh passkey tap before the code runs out. See [Joining a machine](/docs/machines/joining/).
+`infraternal up <server>` shows a link, a short code and a QR code. You approve the host in a signed-in browser with a fresh passkey tap before the code runs out. See [Joining a host](/docs/hosts/joining/).
 
 The code works once, for the time [Join code lasts](#join-code-lasts) sets. If it runs out before you approve it, run `infraternal up` again.
 
@@ -185,7 +185,7 @@ The code works once, for the time [Join code lasts](#join-code-lasts) sets. If i
 
 Every host proves who it is to the server with a certificate that lasts 7 days. The Infraternal agent on the host and the server renew it by themselves over their connection once half of the 7 days are gone, so a host that stays connected never sees it expire.
 
-The host keeps the same private key across renewals. The key is stored on the host and never leaves it. If the machine certificate authority is locked when a renewal is due (see the next section), the renewal tries again every hour.
+The host keeps the same private key across renewals. The key is stored on the host and never leaves it. If the host certificate authority is locked when a renewal is due (see the next section), the renewal tries again every hour.
 
 > [!CAUTION] A host that stays offline for more than 7 days
 > Its certificate expires, and today it cannot renew itself. Add the host again with a new join token.
@@ -200,18 +200,18 @@ The planned change is that a host can still renew after expiry, for the time [Re
 > [!WARNING] Planned
 > Today a host that stays offline for more than 7 days must be added again.
 
-### Machine CA root
+### Host CA root
 
-The machine certificate authority (CA) signs every host certificate. Its root lasts 10 years. Its private key is stored encrypted on the server, and after each server restart it stays locked until an administrator unlocks it with their passkey.
+The host certificate authority (CA) signs every host certificate. Its root lasts 10 years. Its private key is stored encrypted on the server, and after each server restart it stays locked until an administrator unlocks it with their passkey.
 
 While it is locked, running hosts keep working and renewals wait.
 
 > [!WARNING] Under review
 > No warnings before the root expires exist today. Planned: warnings at 365, 90, 30 and 7 days, and a tested rollover to a new root with an overlap.
 
-## Between machines
+## Between hosts
 
-These keys protect the traffic between your machines, and your SSH logins over the mesh.
+These keys protect the traffic between your hosts, and your SSH logins over the mesh.
 
 ### WireGuard session keys
 
@@ -235,12 +235,12 @@ This happens only while the host is online and can reach the server, and a key t
 
 ### Node identity key
 
-Each node also has an identity key. The decision is to replace it automatically, on the schedule [Machine identity](#machine-identity) sets, with the new key signed by the old one, and only while the node is online.
+Each node also has an identity key. The decision is to replace it automatically, on the schedule [Host identity](#host-identity) sets, with the new key signed by the old one, and only while the node is online.
 
 > [!WARNING] Under review
 > Today the mesh has no separate identity key. A host's identity is its host certificate key, which stays the same when the certificate renews. The separate key is planned.
 
-### Machine identity
+### Host identity
 
 > [!FACTS]
 > Default every 7 days. The new key is signed by the old one, and only while the node is online.
@@ -265,4 +265,4 @@ A former administrator who kept an offline CA copy can still open it with
 their wrapping key. Replace the CA root to stop trusting that signing key.
 [CA root replacement plan](https://git.kayg.org/kayg/infraternal/issues/696)
 
-Behind this page: D24 and D25 (passkeys, recovery words), D26 (setup code), D27 (CLI keys), D28 (sessions), D113 (recovery delay), D133 (host certificates), D134 (removal), D166 (mesh keys), D168 (machine CA), D235 (mesh SSH certificates), D311 (CLI sign-in and one-command install). The lifetimes are the owner's decisions of 2026-11-01 on issues #269 (comment 72638), #285, #221 (question 6) and #263. What each key does today was checked against the code in #302.
+Behind this page: D24 and D25 (passkeys, recovery words), D26 (setup code), D27 (CLI keys), D28 (sessions), D113 (recovery delay), D133 (host certificates), D134 (removal), D166 (mesh keys), D168 (host CA), D235 (mesh SSH certificates), D311 (CLI sign-in and one-command install). The lifetimes are the owner's decisions of 2026-11-01 on issues #269 (comment 72638), #285, #221 (question 6) and #263. What each key does today was checked against the code in #302.

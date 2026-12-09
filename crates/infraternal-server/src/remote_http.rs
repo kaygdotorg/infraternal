@@ -93,7 +93,7 @@ impl PreAuthWarnLimiter {
                     reason = reason.as_str(),
                     check,
                     suppressed,
-                    "Machine join refused"
+                    "Host join refused"
                 );
             } else {
                 tracing::warn!(
@@ -101,7 +101,7 @@ impl PreAuthWarnLimiter {
                     reason = reason.as_str(),
                     check,
                     suppressed,
-                    "Machine join refused"
+                    "Host join refused"
                 );
             }
         } else if let Some(host_id) = host {
@@ -110,14 +110,14 @@ impl PreAuthWarnLimiter {
                 host_id = %host_id,
                 reason = reason.as_str(),
                 check,
-                "Machine join refused (pre-auth rate limited)"
+                "Host join refused (pre-auth rate limited)"
             );
         } else {
             tracing::debug!(
                 event = "remote_join_refused",
                 reason = reason.as_str(),
                 check,
-                "Machine join refused (pre-auth rate limited)"
+                "Host join refused (pre-auth rate limited)"
             );
         }
     }
@@ -136,14 +136,14 @@ fn log_join_refusal(host: Option<Uuid>, reason: JoinRefusalReason, check: &'stat
             host_id = %host_id,
             reason = reason.as_str(),
             check,
-            "Machine join refused"
+            "Host join refused"
         );
     } else {
         tracing::warn!(
             event = "remote_join_refused",
             reason = reason.as_str(),
             check,
-            "Machine join refused"
+            "Host join refused"
         );
     }
 }
@@ -279,6 +279,14 @@ impl InvitationIssuer {
         )
         .await
     }
+    /// True while the CA source reports itself locked, so no machine
+    /// certificate can be signed (#799). A source with no lock never is.
+    pub(crate) fn ca_locked(&self) -> bool {
+        self.0
+            .source
+            .subscribe_locked()
+            .is_some_and(|locked| *locked.borrow())
+    }
     /// Issue the existing one-machine invitation for an owner-approved device-code request.
     pub(crate) async fn issue_approved_machine_join(
         &self,
@@ -311,7 +319,7 @@ impl InvitationIssuer {
             host_id: host,
             mode: Mode::Rootful,
             execution_uid: 0,
-            public_origin: self.0.auth.origin().to_owned(),
+            public_origin: self.0.auth.origin().to_string(),
             token: token.secret().to_owned(),
             ca_der: B64.encode(
                 self.0
@@ -342,7 +350,7 @@ impl InvitationIssuer {
     }
     /// The server's public origin advertised in join invitations.
     #[cfg(any(feature = "ssh", test))]
-    pub(crate) fn origin(&self) -> &str {
+    pub(crate) fn origin(&self) -> std::sync::Arc<str> {
         self.0.auth.origin()
     }
     /// The enrollment store shared by machine approval, bootstrap, and promotion.
@@ -496,7 +504,7 @@ async fn admit_request(api: Api, request: Request, next: Next) -> Response {
             .headers()
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
-            != Some(api.auth.origin())
+            != Some(&*api.auth.origin())
         {
             return StatusCode::FORBIDDEN.into_response();
         }
@@ -584,12 +592,13 @@ fn now() -> Result<i64, StatusCode> {
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 
+/// Create a one-use join invitation for a machine, for a signed-in browser on the primary address.
 async fn invite(
     State(api): State<Api>,
     headers: HeaderMap,
     Json(request): Json<InvitationRequest>,
 ) -> Result<Json<JoinInvitation>, StatusCode> {
-    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(api.auth.origin()) {
+    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&*api.auth.origin()) {
         return Err(StatusCode::FORBIDDEN);
     }
     let cookie =
@@ -684,7 +693,7 @@ async fn issue_invitation(
     }
     // An existing id must have exactly the same authority: collisions cannot move a host.
     let insert = if let Some(session_hash) = &session_hash {
-        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,?,?,?,? FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>unixepoch() AND u.removed_at IS NULL ON CONFLICT(id) DO NOTHING")
+        sqlx::query(concat!("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,?,?,?,? FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND ", crate::auth::primary_address!("s"), " AND s.user_id=? AND s.unlocked=1 AND s.expires>unixepoch() AND u.removed_at IS NULL ON CONFLICT(id) DO NOTHING"))
             .bind(request.host_id.as_bytes().as_slice()).bind(&person_id).bind(request.mode.as_str())
             .bind(i64::from(request.execution_uid)).bind(now).bind(session_hash).bind(&person_id).execute(&mut *transaction).await
     } else {
@@ -752,7 +761,7 @@ async fn issue_invitation(
         host_id: request.host_id,
         mode: request.mode,
         execution_uid: request.execution_uid,
-        public_origin: api.auth.origin().to_owned(),
+        public_origin: api.auth.origin().to_string(),
         token: token.secret().to_owned(),
         ca_der: B64.encode(
             api.source
@@ -839,10 +848,10 @@ async fn issue_approved_machine_join(
     // A device approval can create only its requested owner-bound host row;
     // the SELECT below refuses a row that existed before this approval.
     sqlx::query(
-        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname,login_restore_pending) \
+        concat!("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname,login_restore_pending) \
          SELECT ?,?,?,?,?,1,?,? WHERE EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
-             WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND (? OR u.owner=1 OR u.admin=1)) \
-         ON CONFLICT(id) DO NOTHING",
+             WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND ", crate::auth::primary_address!("s"), " AND (? OR u.owner=1 OR u.admin=1)) \
+         ON CONFLICT(id) DO NOTHING"),
     )
     .bind(request.host_id.as_bytes().as_slice())
     .bind(&approval.user_id)
@@ -936,7 +945,7 @@ async fn issue_approved_machine_join(
         mode,
         // A device has no uid; 0 is only the wire's filler for it.
         execution_uid: execution_uid.unwrap_or(0),
-        public_origin: api.auth.origin().to_owned(),
+        public_origin: api.auth.origin().to_string(),
         token: token.secret().to_owned(),
         ca_der: B64.encode(
             api.source

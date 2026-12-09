@@ -21,7 +21,7 @@ pub const LIST: ActionDef = ActionDef {
     summary: "List admitted hosts.",
     instructions: &[
         "Sign in to the existing server.",
-        "Read admitted hosts, including offline machines.",
+        "Read admitted hosts, including offline hosts.",
         "Continue with next until the account's inventory is complete.",
     ],
     input: SchemaRef("remote.host.list"),
@@ -38,7 +38,7 @@ pub const LIST: ActionDef = ActionDef {
 /// Keys use hosts:read (D371); the source keeps the same person-level host ownership check.
 pub const FACTS: ActionDef = ActionDef {
     id: "remote.host.facts",
-    summary: "Read the machine facts of one admitted host.",
+    summary: "Read the host facts of one admitted host.",
     instructions: &[
         "Sign in to the existing server.",
         "Name the admitted host by its id.",

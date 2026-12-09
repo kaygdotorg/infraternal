@@ -92,6 +92,34 @@ pub const REMOVE: ActionDef = ActionDef {
     api_scope: Some("hosts:write"),
     fresh_passkey: true,
 };
+/// Move a host's infraternal agent from a user service to the system service, keeping the host
+/// (D274, D376, #795).
+///
+/// `infraternal agent move-to-system` asks for it with a scoped `hosts:write` key. Every request
+/// needs the owner's exact passkey approval through a link. The approval begins the existing root
+/// promotion; the terminal then seals the password to the attempt's one-use key. It is not a
+/// generic HTTP action: only the CLI route that hands over the seal key uses it.
+pub const PROMOTE: ActionDef = ActionDef {
+    id: "remote.host.promote",
+    summary: "Move a host's infraternal agent from a user service to the system service.",
+    instructions: &[
+        "Run infraternal agent move-to-system on the host, as the account whose user service should move.",
+        "Approve the exact move with your passkey through the link it shows.",
+        "Type the password for sudo, doas or su in the terminal; it is sealed to the host.",
+        "The host keeps its identity; the user service is retired once the system service runs.",
+    ],
+    input: SchemaRef(
+        r#"{"type":"object","properties":{"host_id":{"type":"string","format":"uuid"}},"required":["host_id"],"additionalProperties":false}"#,
+    ),
+    output: SchemaRef("remote.host.promoted"),
+    target: Target::Node,
+    effect: Effect::Write,
+    permission: Permission::One("remote.manage"),
+    dry_run: DryRun::Unsupported,
+    opens: None,
+    api_scope: Some("hosts:write"),
+    fresh_passkey: true,
+};
 /// Forget an owner's revoked host with pending cleanup, keeping its audit record (D369, #591).
 /// A scoped `hosts:write` key needs a dry run. Forgetting does not need an exact tap.
 pub const FORGET: ActionDef = ActionDef {
@@ -100,7 +128,7 @@ pub const FORGET: ActionDef = ActionDef {
     instructions: &[
         "Select an owned host with pending cleanup using its ID from the server inventory.",
         "Run with dry_run first, then confirm with the review token to forget the host.",
-        "Forget removes the list entry and pending cleanup, keeps the audit record, and does not touch the machine or uninstall infraternal from it.",
+        "Forget removes the list entry and pending cleanup, keeps the audit record, and does not touch the host or uninstall infraternal from it.",
     ],
     input: SchemaRef("remote.host.forget"),
     output: SchemaRef("remote.host.forgotten"),
@@ -128,7 +156,8 @@ pub const UNINSTALL: ActionDef = ActionDef {
 /// The frames between the server and the root relay of a root upgrade (D376).
 /// Plain std, so the SSH plugin's relay adapter uses it without the transport.
 pub mod privilege_relay;
-/// Opening the one-use sealed password of a root upgrade (D274, D376).
+/// Sealing (in the terminal) and opening (on the host) the one-use password of a root upgrade
+/// (D274, D376).
 #[cfg(feature = "agent")]
 pub mod privilege_seal;
 #[cfg(all(feature = "agent", target_os = "linux"))]
@@ -150,13 +179,13 @@ pub fn left_line(name: &str) -> String {
 /// Enroll one node; this action cannot create a server.
 pub const JOIN: ActionDef = ActionDef {
     id: "remote.host.join",
-    summary: "Enroll this machine with a server, then stay connected to it.",
+    summary: "Enroll this host with a server, then stay connected to it.",
     instructions: &[
         "Get an invitation from your server in the app.",
         "Pipe the invitation into standard input; it is never taken from the arguments.",
         "Run infraternal agent join with the server's enrollment address.",
         "To install a service, add --enroll-only, then start the service with infraternal agent run.",
-        "Keep the identity this saves; it is how the machine reconnects later.",
+        "Keep the identity this saves; it is how the host reconnects later.",
     ],
     input: SchemaRef("remote.host.join"),
     output: SchemaRef("remote.identity"),
@@ -171,10 +200,10 @@ pub const JOIN: ActionDef = ActionDef {
 /// Reconnect a node with its existing private identity.
 pub const RUN: ActionDef = ActionDef {
     id: "remote.host.run",
-    summary: "Reconnect this machine to its server. This is what its service runs.",
+    summary: "Reconnect this host to its server. This is what its service runs.",
     instructions: &[
-        "Run infraternal agent run on a machine that is already enrolled.",
-        "Leave it running: while it runs the machine stays connected, and stopping it disconnects the machine.",
+        "Run infraternal agent run on a host that is already enrolled.",
+        "Leave it running: while it runs the host stays connected, and stopping it disconnects the host.",
     ],
     input: SchemaRef("remote.identity"),
     output: SchemaRef("remote.status"),
@@ -192,7 +221,7 @@ pub const SERVE: ActionDef = ActionDef {
     summary: "Accept enrolled infraternal agents on a configured server",
     instructions: &[
         "Initialize and confirm the server separately.",
-        "Configure private machine certificate storage; first setup requires a fresh administrator passkey.",
+        "Configure private host certificate storage; first setup requires a fresh administrator passkey.",
         "Configure the remote listener and public server trust.",
         "Start the server; call remote.ca.bootstrap from an administrator session before enrolling a host.",
     ],
@@ -224,7 +253,7 @@ pub const BOOTSTRAP_CA: ActionDef = ActionDef {
     permission: Permission::One("remote.manage"),
     effect: Effect::Write,
     id: "remote.ca.bootstrap",
-    summary: "Set up machine certificates",
+    summary: "Set up host certificates",
     instructions: &[
         "Use an administrator session on the existing server.",
         "POST /remote/ca/bootstrap/start with the exact Origin and session cookie.",
@@ -246,7 +275,7 @@ pub const CA_ADMINISTRATORS: ActionDef = ActionDef {
     permission: Permission::One("remote.manage"),
     effect: Effect::Write,
     id: "remote.ca.administrators",
-    summary: "Manage machine certificate administrators",
+    summary: "Manage host certificate administrators",
     instructions: &[
         "Sign in as the server owner.",
         "POST user_id and administrator to /remote/ca/administrators/start.",

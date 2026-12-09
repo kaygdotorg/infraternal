@@ -162,11 +162,11 @@ async fn adopt_server(
     if !nix::unistd::geteuid().is_root() {
         return Err(Refusal::refused(
             "Only root can move the server onto self-updating releases.",
-            "Run it as root on the server machine, for example with sudo.",
+            "Run it as root on the server host, for example with sudo.",
         ));
     }
     let artifact = update::server_image().ok_or_else(|| {
-        Refusal::refused(update::OFF_PLATFORM, "Run it on the Linux server machine.")
+        Refusal::refused(update::OFF_PLATFORM, "Run it on the Linux server host.")
     })?;
     if !release.is_absolute() {
         return Err(Refusal::refused(
@@ -444,7 +444,7 @@ fn plan_lines(
         )
     } else {
         format!(
-            "Would install {} as {} (VERSION, SHA256SUMS, SHA256SUMS.sig, the image{})",
+            "Would install {} as {} (VERSION, SHA256SUMS, SHA256SUMS.csig, the image{})",
             release.display(),
             folder.display(),
             if plan.web {
@@ -727,9 +727,8 @@ fn daemon_reload() -> bool {
 /// `systemctl show <service>` for `properties`, as a lookup from a property to its value
 /// (empty when systemd did not print it).
 fn show(service: &str, properties: &[&str]) -> Result<impl Fn(&str) -> String, Refusal> {
-    let program = crate::install::systemctl_program().map_err(|_| {
-        Refusal::refused("systemctl was not found.", "Run it on a systemd machine.")
-    })?;
+    let program = crate::install::systemctl_program()
+        .map_err(|_| Refusal::refused("systemctl was not found.", "Run it on a systemd host."))?;
     let mut command = crate::install::systemctl_command(&program);
     command.args(["show", service]);
     for property in properties {
@@ -796,7 +795,7 @@ async fn running_version(data: &Path) -> Result<String, Refusal> {
         )),
         Err(CallError::NotAllowed) => Err(Refusal::refused(
             "The server's control socket did not accept this account.",
-            "Run it as root on the server machine.",
+            "Run it as root on the server host.",
         )),
         Err(_) => Err(Refusal::refused(
             "The running server did not say its version; it may be older than infraternal server update.",

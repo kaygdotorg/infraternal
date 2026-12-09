@@ -5,6 +5,7 @@
  */
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { ONE_OFF_SECRET_ATTRS } from "./secret-input-attrs";
 
 /** The text of a tracer source file, relative to this test. */
 const source = (file: string): string => readFileSync(new URL(file, import.meta.url), "utf8");
@@ -39,7 +40,13 @@ for (const [name, file, marker] of FIELDS) {
 }
 
 test("one-off secret inputs share the same attributes", () => {
-  const text = source("./canvas/addhost/wizard.ts");
-  const line = text.split("\n").find((l) => l.startsWith("const ONE_OFF_SECRET_ATTRS"))!;
-  for (const attribute of NO_KEYBOARD_HELP) expect(line).toMatch(attribute);
+  for (const attribute of NO_KEYBOARD_HELP) expect(ONE_OFF_SECRET_ATTRS).toMatch(attribute);
+  // An existing password, never a new one: Safari offers "Use Strong Password?" otherwise.
+  expect(ONE_OFF_SECRET_ATTRS).toMatch(/^type="password" autocomplete="current-password" /);
+  for (const flag of ["data-1p-ignore", 'data-lpignore="true"', 'data-bwignore="true"', 'data-form-type="other"']) expect(ONE_OFF_SECRET_ATTRS).toContain(flag);
+});
+
+test("every one-off secret field uses the shared attributes", () => {
+  expect(source("./canvas/addhost/wizard.ts")).toContain("${ONE_OFF_SECRET_ATTRS}");
+  expect(source("./canvas/windows/access-level.on-demand.ts")).toContain("markOneOffSecret(field)");
 });

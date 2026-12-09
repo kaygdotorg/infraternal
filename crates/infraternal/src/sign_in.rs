@@ -30,6 +30,80 @@ mod tests {
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
+    /// A network failure names the server that failed; other failures keep their sentence (#802).
+    #[test]
+    fn network_failures_name_the_server() {
+        let origin = "https://infra.example.org";
+        assert_eq!(
+            super::named_failure(Failure::Connect, origin).as_deref(),
+            Some("Could not connect to https://infra.example.org.")
+        );
+        assert!(
+            super::named_failure(Failure::Dns, origin)
+                .is_some_and(|message| message.contains(origin))
+        );
+        assert!(
+            super::named_failure(Failure::Tls, origin)
+                .is_some_and(|message| message.contains(origin))
+        );
+        assert_eq!(super::named_failure(Failure::Expired, origin), None);
+    }
+
+    /// `uninstall` sees which servers hold keys and removes only the credential file (#802).
+    #[test]
+    fn stored_sign_ins_are_listed_by_server_and_removed() {
+        use std::os::unix::fs::DirBuilderExt;
+        let directory =
+            std::env::temp_dir().join(format!("sign-ins-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        assert!(super::stored_sign_ins_in(&directory).unwrap().is_none());
+        for server in [
+            "https://b.example",
+            "https://a.example",
+            "https://b.example/",
+        ] {
+            super::store_credential(
+                &directory,
+                super::StoredCredential {
+                    server: server.to_owned(),
+                    device: "test".to_owned(),
+                    scopes: vec!["status:read".to_owned()],
+                    api_key: zeroize::Zeroizing::new("not-a-real-key".to_owned()),
+                },
+            )
+            .unwrap();
+        }
+        std::fs::write(directory.join("pins"), b"kept").unwrap();
+        let stored = super::stored_sign_ins_in(&directory).unwrap().unwrap();
+        assert_eq!(stored.servers, ["https://a.example", "https://b.example"]);
+        assert_eq!(stored.path, directory.join("credentials.json"));
+        super::remove_stored_sign_ins_in(&directory).unwrap();
+        assert!(!stored.path.exists());
+        assert!(
+            directory.join("pins").exists(),
+            "the folder's other files stay"
+        );
+        assert!(super::stored_sign_ins_in(&directory).unwrap().is_none());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The device is named after the machine, not "CLI device", even when `$HOSTNAME` is unset (#802).
+    #[test]
+    fn the_device_name_is_the_machine_host_name() {
+        let kernel = nix::unistd::gethostname().expect("host name");
+        let expected = super::device_label(&kernel.to_string_lossy());
+        assert_ne!(expected, "CLI device", "this machine has a host name");
+        assert_eq!(super::local_device_name(), expected);
+        assert_eq!(
+            super::device_label("Kays-MacBook Air.local"),
+            "Kays-MacBook-Air.local"
+        );
+        assert_eq!(super::device_label("..--"), "CLI device");
+    }
+
     /// A changed list appears verbatim in the unsupported-scope hint.
     #[test]
     fn the_scope_hint_uses_the_supplied_scopes() {
@@ -428,18 +502,6 @@ pub(crate) fn load_api_credential(
     read_api_credential_from(&directory, server)
 }
 
-/// Whether status should prefer the one configured server key to local node status.
-pub(crate) fn has_stored_api_credentials() -> bool {
-    match load_api_credential(None) {
-        Ok(_) | Err(ApiCredentialError::Ambiguous) => true,
-        Err(
-            ApiCredentialError::Missing
-            | ApiCredentialError::InvalidServer
-            | ApiCredentialError::UnsafeStorage,
-        ) => false,
-    }
-}
-
 fn read_api_credential_from(
     directory: &Path,
     server: Option<&str>,
@@ -595,7 +657,7 @@ pub(crate) fn run(server_input: &str, requested: &[&str], json_output: bool) -> 
             json_output,
             Exit::Ok,
         ),
-        Err(failure) => fail(json_output, failure),
+        Err(failure) => fail_at(json_output, failure, Some(&origin)),
     }
 }
 
@@ -648,8 +710,19 @@ async fn run_flow(
         .map_err(|error| storage_failure(error.kind(), true))
 }
 
+/// The name this device shows on the approval page and in `keys list`: the machine's host name.
+///
+/// It comes from the kernel (`gethostname`), the same source `infraternal up` uses. Shells do
+/// not export `$HOSTNAME` (zsh, the macOS default, never sets it), so reading the variable
+/// named almost every device "CLI device" (#802).
 fn local_device_name() -> String {
-    let name = env::var("HOSTNAME").unwrap_or_default();
+    let name =
+        nix::unistd::gethostname().map_or_default(|name| name.to_string_lossy().into_owned());
+    device_label(&name)
+}
+
+/// Keep at most 64 characters of `[A-Za-z0-9._-]` from `name`, with "CLI device" when nothing is left.
+fn device_label(name: &str) -> String {
     let name = name
         .chars()
         .take(64)
@@ -686,12 +759,80 @@ pub(crate) fn credential_directory() -> io::Result<PathBuf> {
     Ok(base.join("infraternal"))
 }
 
+/// The CLI sign-in keys this account keeps, as `infraternal uninstall` reviews them (#802).
+/// It names servers only; no key is copied out of the store.
+#[cfg(any(machine_up, test))]
+pub(crate) struct StoredSignIns {
+    /// The credential file that holds the keys.
+    pub(crate) path: PathBuf,
+    /// The origin of every server with a stored key, sorted, each once.
+    pub(crate) servers: Vec<String>,
+}
+
+/// Find this account's stored sign-in keys; `None` when there is no credential file.
+#[cfg(machine_up)]
+pub(crate) fn stored_sign_ins() -> io::Result<Option<StoredSignIns>> {
+    stored_sign_ins_in(&credential_directory()?)
+}
+
+/// [`stored_sign_ins`] for the store in `directory`, read through the same locked, private
+/// boundary as sign-in. A missing folder or file is not created.
+#[cfg(any(machine_up, test))]
+pub(crate) fn stored_sign_ins_in(directory: &Path) -> io::Result<Option<StoredSignIns>> {
+    match fs::symlink_metadata(directory.join(CREDENTIAL_FILE_NAME)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    let locked = lock_private_directory(directory)?;
+    let file = read_credential_file(&locked)?;
+    let mut servers = file
+        .credentials
+        .iter()
+        .filter_map(|credential| server_url(&credential.server).ok())
+        .map(|server| server.origin().ascii_serialization())
+        .collect::<Vec<_>>();
+    servers.sort_unstable();
+    servers.dedup();
+    Ok(Some(StoredSignIns {
+        path: directory.join(CREDENTIAL_FILE_NAME),
+        servers,
+    }))
+}
+
+/// Delete this account's credential file, and with it every stored sign-in key.
+///
+/// The keys stay valid on their servers until they are revoked there; the caller says so.
+/// Only the file goes: its folder also holds host pins.
+#[cfg(machine_up)]
+pub(crate) fn remove_stored_sign_ins() -> io::Result<()> {
+    remove_stored_sign_ins_in(&credential_directory()?)
+}
+
+/// [`remove_stored_sign_ins`] for the store in `directory`, under the sign-in lock, so a
+/// concurrent sign-in either finishes first or writes a fresh file afterwards.
+#[cfg(any(machine_up, test))]
+pub(crate) fn remove_stored_sign_ins_in(directory: &Path) -> io::Result<()> {
+    let locked = lock_private_directory(directory)?;
+    match nix::unistd::unlinkat(
+        &*locked.lock,
+        CREDENTIAL_FILE_NAME,
+        nix::unistd::UnlinkatFlags::NoRemoveDir,
+    ) {
+        Ok(()) | Err(nix::errno::Errno::ENOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    locked.lock.sync_all()
+}
+
 fn prepare_store(directory: &Path) -> io::Result<()> {
     let locked_directory = lock_private_directory(directory)?;
     let _ = read_credential_file(&locked_directory)?;
     Ok(())
 }
 
+/// Add one signed-in key to the private credential file in `directory`, replacing the file
+/// atomically under the directory lock, and return the file's path.
 fn store_credential(directory: &Path, credential: StoredCredential) -> io::Result<PathBuf> {
     // Keep the lock across read, replacement and directory sync so concurrent
     // sign-ins cannot overwrite one another's credentials.
@@ -707,6 +848,34 @@ fn store_credential(directory: &Path, credential: StoredCredential) -> io::Resul
     let path = directory.join(CREDENTIAL_FILE_NAME);
     replace_file_atomically(&locked_directory, &encoded)?;
     Ok(path)
+}
+
+/// Point every saved key for the origin `old` at the origin `new`, after a checked and confirmed
+/// move (D478, `cli::server_move`). One atomic replace under the directory lock, like a sign-in.
+/// Returns how many entries changed.
+pub(crate) fn replace_saved_server(old: &str, new: &str) -> io::Result<usize> {
+    let directory = credential_directory()?;
+    let locked_directory = lock_private_directory(&directory)?;
+    let mut file = read_credential_file(&locked_directory)?;
+    let mut changed = 0;
+    for credential in &mut file.credentials {
+        if server_url(&credential.server).is_ok_and(|url| url.origin().ascii_serialization() == old)
+        {
+            new.clone_into(&mut credential.server);
+            changed += 1;
+        }
+    }
+    if changed == 0 {
+        return Ok(0);
+    }
+    let encoded = Zeroizing::new(serde_json::to_vec(&file).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "credential data could not be encoded",
+        )
+    })?);
+    replace_file_atomically(&locked_directory, &encoded)?;
+    Ok(changed)
 }
 
 /// Holds the locked directory inode so every credential operation can stay relative to it.
@@ -1100,6 +1269,11 @@ fn scope_hint(scopes: &[&str]) -> String {
 
 /// Give sign-in failures a recovery step and preserve the machine result.
 fn fail(json_output: bool, failure: Failure) -> ExitCode {
+    fail_at(json_output, failure, None)
+}
+
+/// [`fail`], naming the server at `origin` when the failure is about reaching it.
+fn fail_at(json_output: bool, failure: Failure, origin: Option<&str>) -> ExitCode {
     let hint: String;
     let (state, message, next) = match failure {
         Failure::InvalidServer => (
@@ -1191,6 +1365,8 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
             "Check the server's device keys and revoke a matching key before retrying sign-in.",
         ),
     };
+    let named = origin.and_then(|origin| named_failure(failure, origin));
+    let message = named.as_deref().unwrap_or(message);
     let mut result = CommandResult::new("sign-in", state, message, json!({})).with_next_step(next);
     if failure == Failure::InvalidServer {
         result = result
@@ -1201,6 +1377,20 @@ fn fail(json_output: bool, failure: Failure) -> ExitCode {
             ]);
     }
     emit(result, json_output, exit_for_failure(failure))
+}
+
+/// The failure sentence with the server's origin in place of "this server" (#802, D311), so a
+/// person with more than one server knows which one could not be reached. `None` keeps the
+/// generic sentence.
+fn named_failure(failure: Failure, origin: &str) -> Option<String> {
+    match failure {
+        Failure::Dns => Some(format!("Could not find the address of {origin}.")),
+        Failure::Connect => Some(format!("Could not connect to {origin}.")),
+        Failure::Tls => Some(format!(
+            "Could not verify the HTTPS certificate of {origin}."
+        )),
+        _ => None,
+    }
 }
 
 /// Pack two QR rows into each terminal line, with a four-module quiet zone.

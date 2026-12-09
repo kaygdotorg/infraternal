@@ -43,6 +43,8 @@ pub(crate) fn router_with_invitation_issuer(
         invitation_issuer,
         people_removal: None,
         host_removal: None,
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        host_promotion: None,
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -57,6 +59,9 @@ pub(crate) fn runtime_router(
     agent: crate::embedded::EmbeddedAgent,
     hosts: crate::remote_runtime::RemoteHosts,
     host_removal: Option<crate::remote_removal::Removal>,
+    #[cfg(all(feature = "ssh", feature = "remote"))] host_promotion: Option<
+        crate::host_promotion_cli::CliPromotions,
+    >,
 ) -> Router {
     router_with_state(HttpState {
         auth,
@@ -65,6 +70,8 @@ pub(crate) fn runtime_router(
             store, agent, hosts,
         )),
         host_removal,
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        host_promotion,
         #[cfg(feature = "secrets")]
         unlock: SecretsUnlock::default(),
     })
@@ -81,6 +88,9 @@ struct HttpState {
     /// Executes the exact host removal claimed during the shared approval finish.
     #[cfg(feature = "remote")]
     host_removal: Option<crate::remote_removal::Removal>,
+    /// Begins and finishes the promotions a host's terminal asked for (#795).
+    #[cfg(all(feature = "ssh", feature = "remote"))]
+    host_promotion: Option<crate::host_promotion_cli::CliPromotions>,
     /// Open QR unlock requests (#609).
     #[cfg(feature = "secrets")]
     unlock: SecretsUnlock,
@@ -97,6 +107,8 @@ impl HttpState {
             people_removal: None,
             #[cfg(feature = "remote")]
             host_removal: None,
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            host_promotion: None,
             #[cfg(feature = "secrets")]
             unlock: SecretsUnlock::default(),
         }
@@ -106,12 +118,20 @@ impl HttpState {
 /// Mount browser auth routes around the shared server state.
 fn router_with_state(state: HttpState) -> Router {
     let profiles = super::extension_profiles::router(state.auth.clone());
+    let wellknown = Router::new()
+        .route("/.well-known/webauthn", axum::routing::get(related_origins))
+        .route(
+            "/.well-known/infraternal-move",
+            axum::routing::get(move_probe),
+        )
+        .with_state(state.auth.clone());
     Router::new()
         .route("/auth/{action}", post(dispatch))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(axum::middleware::map_response(no_store))
         .with_state(state)
         .merge(profiles)
+        .merge(wellknown)
 }
 
 // One typed body per action; unknown fields (including PRF/DEK plaintext) fail closed.
@@ -123,12 +143,37 @@ struct Setup {
     username: Option<String>,
     display_name: Option<String>,
 }
+/// The body of `login-start`: whose passkey to ask for, and what the tap is for.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct User {
-    user_id: Option<String>,
+    /// The person to sign in; absent for a discoverable sign-in that lets the passkey say.
+    #[serde(rename = "user_id")]
+    person: Option<String>,
     /// The one per-action change this tap is for (`action_tap`, D336). Absent: a plain sign-in.
     action: Option<super::TapAction>,
+    /// Use an old passkey of an open move through Related Origin Requests (D478).
+    #[serde(default)]
+    previous: bool,
+}
+/// The new origin to move to (D478).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveStart {
+    address: String,
+}
+/// A reachability answer the owner's browser got from the new address (D478).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveCheck {
+    nonce: String,
+    proof: String,
+}
+/// Which address to keep when the move ends (D478 M1).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveEnd {
+    keep: super::server_move::Keep,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,6 +257,26 @@ struct ApprovalPoll {
     token: String,
     #[serde(default)]
     wait: bool,
+}
+
+/// The host a terminal asks to move to the system service (#795).
+#[cfg(all(feature = "ssh", feature = "remote"))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostPromoteStart {
+    host_id: uuid::Uuid,
+}
+
+/// The terminal's next step of an approved move: the request and, for `finish`, the password
+/// sealed to the attempt's one-use key (absent for passwordless sudo). Deliberately without
+/// Debug, so the sealed bytes cannot be logged by accident (#795).
+#[cfg(all(feature = "ssh", feature = "remote"))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostPromoteStep {
+    token: String,
+    #[serde(default)]
+    sealed: Option<String>,
 }
 
 /// Passkey proof for the shared ceremony started for one action request.
@@ -352,26 +417,54 @@ pub(crate) fn cookie(headers: &HeaderMap) -> super::Result<&str> {
         .map(|cookie| cookie.token)
         .ok_or(Error::Denied)
 }
+/// The request's single `Origin` header as text, if it has exactly one.
+fn origin_header(headers: &HeaderMap) -> Option<&str> {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let first = origins.next()?;
+    if origins.next().is_some() {
+        return None;
+    }
+    first.to_str().ok()
+}
 fn body<T: serde::de::DeserializeOwned>(value: Value) -> super::Result<T> {
     serde_json::from_value(value).map_err(|_| Error::Invalid)
 }
 
+/// A signed-in session read as the page sees it: the session, the server's system name, and any
+/// passkey the page must make first.
 #[derive(Serialize)]
 struct AuthenticatedSession {
     #[serde(flatten)]
     session: super::Session,
     hostname: Option<String>,
+    /// Set while a move is open and this person has no passkey for the new address yet: the
+    /// page must make one before anything else (D478 M2). `{from, to}` name both addresses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    move_passkey: Option<Value>,
 }
 
-/// Add the server's system name only to authenticated session reads.
-fn authenticated_session(session: super::Session) -> AuthenticatedSession {
-    AuthenticatedSession {
+/// Add the server's system name, and the M2 requirement, only to authenticated session reads.
+async fn authenticated_session(
+    auth: &Auth,
+    session: super::Session,
+) -> super::Result<AuthenticatedSession> {
+    let move_passkey = if auth.needs_move_passkey(&session.user_id).await? {
+        let addresses = auth.addresses();
+        addresses
+            .previous
+            .as_ref()
+            .map(|previous| json!({"from": &*previous.origin, "to": &*addresses.primary}))
+    } else {
+        None
+    };
+    Ok(AuthenticatedSession {
+        move_passkey,
         session,
         hostname: nix::unistd::gethostname()
             .ok()
             .map(|name| name.to_string_lossy().trim().to_owned())
             .filter(|name| !name.is_empty()),
-    }
+    })
 }
 
 /// The `Set-Cookie` value for a versioned session cookie with its absolute expiry.
@@ -423,6 +516,17 @@ async fn refresh_session_cookie(
         return response;
     }
     if matches!(action, "login-finish" | "logout" | "native-authorize") {
+        return response;
+    }
+    // D478: the start stamps this browser's session with the old address, and the old address's
+    // page then reads the move and starts its handoff with that cookie. Here such a session reads
+    // as gone, so a refresh would expire the very cookie the handoff carries. Leave it alone; the
+    // handoff deletes the session, and the end of the move deletes any left. The redeem's own
+    // reply sets the moved sign-in's cookie; a cookie the browser still sent for the new address
+    // must not be refreshed or expired beside it.
+    if matches!(action, "move-start" | "move-handoff-redeem")
+        || auth.addresses().is_previous(origin_header(headers))
+    {
         return response;
     }
     if action == "registration-finish" {
@@ -495,6 +599,46 @@ pub(crate) async fn refresh_api_cookie(
     let headers = incoming.headers().clone();
     let response = next.run(incoming).await;
     refresh_session_cookie(&auth, &path, &headers, response).await
+}
+
+/// WebAuthn Related Origin Requests (D478): while a move is open, the old address names the
+/// new origin, so a passkey made for the old host can sign in there. Answered directly with
+/// 200 and never redirected (browsers refuse redirects here). Outside a move: 404.
+async fn related_origins(State(auth): State<Auth>) -> Response {
+    let addresses = auth.addresses();
+    if addresses.previous.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"origins": [&*addresses.primary]})),
+    )
+        .into_response()
+}
+
+/// The owner's reachability check of a new address (D478): the browser on the current origin
+/// fetches this on the new name, and the answer proves it reached this very process. CORS is
+/// open only to the current primary origin; the answer reveals nothing but a MAC of the nonce.
+async fn move_probe(
+    State(auth): State<Auth>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Response {
+    // The query is exactly `nonce=<32 lowercase hex>`; `probe` checks the nonce itself.
+    let nonce = query
+        .as_deref()
+        .and_then(|query| query.strip_prefix("nonce="));
+    let Some(answer) = nonce.and_then(super::server_move::probe) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(origin) = HeaderValue::from_str(&auth.origin()) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let mut response = Json(json!({"proof": answer})).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// Tell the browser and intermediaries to discard responses that can carry auth state.
@@ -620,6 +764,12 @@ async fn dispatch(
             Json(json!({"error":"sign out before accepting the invite","code":"invite_signed_in"})),
         )
             .into_response(),
+        // 423 Locked: the page tells the approver the join was not approved, and why (#799).
+        Err(Error::JoinCaLocked) => (
+            StatusCode::LOCKED,
+            Json(json!({"error":"host connections are locked","code":"join_ca_locked"})),
+        )
+            .into_response(),
         Err(Error::RemoteUnavailable) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":"enrollment unavailable"})),
@@ -632,6 +782,23 @@ async fn dispatch(
             .into_response(),
     };
     refresh_session_cookie(&state.auth, &action, &headers, response).await
+}
+
+/// Whether this server can sign a machine certificate now: locked only when
+/// host connections are configured and their CA is locked (#799). Without the
+/// remote component no join is ever approved, so there is nothing to refuse.
+fn join_signing(state: &HttpState) -> super::devices::JoinSigning {
+    #[cfg(feature = "remote")]
+    if state
+        .invitation_issuer
+        .as_ref()
+        .is_some_and(crate::remote_http::InvitationIssuer::ca_locked)
+    {
+        return super::devices::JoinSigning::Locked;
+    }
+    #[cfg(not(feature = "remote"))]
+    let _ = state;
+    super::devices::JoinSigning::Available
 }
 
 // Recovery authority needs a new sample after expensive verification and writer-lock waits.
@@ -672,7 +839,7 @@ async fn execute(
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let payload = match action {
-        "status" => public_status(auth, value).await?,
+        "status" => public_status(auth, origin_header(headers), value).await?,
         "setup-start" => setup_start(auth, value, now).await?,
         "people-list" => {
             let _: Empty = body(value)?;
@@ -713,6 +880,41 @@ async fn execute(
                 )
                 .await?;
             return Ok((StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response());
+        }
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        "host-promote-start" => {
+            let b: HostPromoteStart = body(value)?;
+            let key = command_bearer(headers)?;
+            let challenge = auth
+                .action_approvals
+                .start_host_promote(auth, key, b.host_id, approval_source(headers, source), now)
+                .await?;
+            return Ok((StatusCode::PRECONDITION_REQUIRED, Json(challenge)).into_response());
+        }
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        "host-promote-finish" | "host-promote-status" => {
+            let cli = state
+                .host_promotion
+                .as_ref()
+                .ok_or(Error::RemoteUnavailable)?;
+            let key = super::hash(command_bearer(headers)?);
+            let (person, _) = auth.api_authorize_context(&key, "hosts:write").await?;
+            let b: HostPromoteStep = body(value)?;
+            // The same bound as the browser's finish: a seal is far smaller.
+            if b.sealed.as_ref().is_some_and(|sealed| sealed.len() > 4096) {
+                return Err(Error::Invalid);
+            }
+            let request = super::hash(&b.token);
+            let step = if action == "host-promote-finish" {
+                cli.finish(&request, &key, &person, b.sealed, now).await
+            } else {
+                cli.status(&request, &key, &person, now).await
+            };
+            step.map_err(|refused| match refused {
+                crate::host_promotion::Refused::Forbidden => Error::Denied,
+                crate::host_promotion::Refused::Busy => Error::Conflict,
+                crate::host_promotion::Refused::Unavailable => Error::RemoteUnavailable,
+            })?
         }
         #[cfg(feature = "remote")]
         "people-command-result" => {
@@ -800,6 +1002,8 @@ async fn execute(
                     auth,
                     removal,
                     state.host_removal.as_ref(),
+                    #[cfg(all(feature = "ssh", feature = "remote"))]
+                    state.host_promotion.as_ref(),
                     cookie(headers)?,
                     &b.token,
                     &b.ceremony,
@@ -1019,6 +1223,46 @@ async fn execute(
             return Ok(response);
         }
         "add-start" => auth.add_start(cookie(headers)?, now).await?,
+        // "Move to a new address" (D478, #784). `ingress` admitted the previous origin only
+        // for `move-status` and `move-handoff-start`; every other move action is primary-only.
+        "move-status" => {
+            let _: Empty = body(value)?;
+            auth.move_status(origin_header(headers)).await?
+        }
+        "move-start" => {
+            let b: MoveStart = body(value)?;
+            auth.move_start(cookie(headers)?, &b.address, now).await?
+        }
+        "move-check" => {
+            let b: MoveCheck = body(value)?;
+            if !auth.session(cookie(headers)?, now).await?.owner {
+                return Err(Error::Denied);
+            }
+            let expected = super::server_move::probe(&b.nonce).ok_or(Error::Invalid)?;
+            // Lengths first: the constant-time compare requires equal lengths.
+            json!({"same_server": expected.len() == b.proof.len()
+                && openssl::memcmp::eq(expected.as_bytes(), b.proof.as_bytes())})
+        }
+        "move-roster" => {
+            let _: Empty = body(value)?;
+            auth.move_roster(cookie(headers)?, now).await?
+        }
+        "move-end" => {
+            let b: MoveEnd = body(value)?;
+            auth.move_end(cookie(headers)?, b.keep, now).await?
+        }
+        "move-handoff-start" => {
+            let _: Empty = body(value)?;
+            if !auth.addresses().is_previous(origin_header(headers)) {
+                return Err(Error::Denied);
+            }
+            auth.move_handoff_start(cookie(headers)?, now).await?
+        }
+        "move-handoff-redeem" => {
+            let b: Token = body(value)?;
+            let token = auth.move_handoff_redeem(&b.token, now).await?;
+            return session_response(auth, &token, now).await;
+        }
         "account-summary" => {
             let _: Empty = body(value)?;
             auth.account_summary(cookie(headers)?, now).await?
@@ -1037,9 +1281,9 @@ async fn execute(
             let request: Unlock = body(value)?;
             let token = cookie(headers)?;
             super::sessions::require_pending_transaction(token, &request.pending_transaction)?;
-            return Ok(Json(authenticated_session(
-                auth.unlock_session(token, now).await?,
-            ))
+            return Ok(Json(
+                authenticated_session(auth, auth.unlock_session(token, now).await?).await?,
+            )
             .into_response());
         }
         "unlock-finish" => {
@@ -1073,9 +1317,9 @@ async fn execute(
             json!({"ok": true})
         }
         "session" => {
-            return Ok(Json(authenticated_session(
-                auth.session(cookie(headers)?, now).await?,
-            ))
+            return Ok(Json(
+                authenticated_session(auth, auth.session(cookie(headers)?, now).await?).await?,
+            )
             .into_response());
         }
         "recovery-start" | "recovery-resume" => {
@@ -1159,14 +1403,21 @@ async fn execute(
         "device-approve-start" => {
             let b: Target = body(value)?;
             let target = approval_target(b.code.as_deref(), b.request.as_deref())?;
-            auth.device_approve_start(cookie(headers)?, target, now)
+            auth.device_approve_start_with(cookie(headers)?, target, join_signing(state), now)
                 .await?
         }
         "device-approve-finish" => {
             let b: ApproveJoin = body(value)?;
             let target = approval_target(b.code.as_deref(), b.request.as_deref())?;
-            auth.device_approve_finish(cookie(headers)?, target, &b.ceremony, b.proof, now)
-                .await?;
+            auth.device_approve_finish_with(
+                cookie(headers)?,
+                target,
+                &b.ceremony,
+                b.proof,
+                join_signing(state),
+                now,
+            )
+            .await?;
             json!({"ok":true})
         }
         "device-redeem" => {
@@ -1222,6 +1473,27 @@ async fn execute(
                 )
                 .await?;
             return Ok((StatusCode::PRECONDITION_REQUIRED, Json(event)).into_response());
+        }
+        "push-status" => {
+            let _: Empty = body(value)?;
+            auth.push_status(cookie(headers)?, now).await?
+        }
+        "push-subscribe" => {
+            let b: crate::push::NewSubscription = body(value)?;
+            auth.push_subscribe(cookie(headers)?, b, now).await?
+        }
+        "push-unsubscribe" => {
+            let _: Empty = body(value)?;
+            auth.push_unsubscribe(cookie(headers)?, now).await?
+        }
+        "push-preferences" => {
+            let b: crate::push::PreferencesUpdate = body(value)?;
+            auth.push_preferences_update(cookie(headers)?, b, now)
+                .await?
+        }
+        "push-open" => {
+            let b: super::push_settings::PushOpen = body(value)?;
+            auth.push_open(cookie(headers)?, &b, now).await?
         }
         "security-settings" => {
             let _: Empty = body(value)?;
@@ -1453,15 +1725,15 @@ async fn login_start(
 ) -> super::Result<Value> {
     let b: User = body(value)?;
     let action = b.action.as_ref();
-    match b.user_id {
+    match b.person {
         Some(user) => {
             if auth.session(cookie(headers)?, now).await?.user_id != user {
                 return Err(Error::Denied);
             }
-            auth.login_start_for(&user, action, now).await
+            auth.login_start_at(&user, action, b.previous, now).await
         }
         None => {
-            auth.discoverable_login_start_from(now, Some(source), action)
+            auth.discoverable_login_start_at(now, Some(source), action, b.previous)
                 .await
         }
     }
@@ -1496,7 +1768,7 @@ async fn redeem_machine_join(
             host_id = %approval.request.host_id,
             reason = crate::remote_http::JoinRefusalReason::RemoteUnavailable.as_str(),
             check = "invitation_issuer_configured",
-            "Machine join refused"
+            "Host join refused"
         );
         return Ok((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1594,8 +1866,10 @@ async fn ingress(
     // A browser receipt uses the original session and the installed Origin check.
     let scoped_receipt =
         action == "action-approval-result" && headers.contains_key(header::AUTHORIZATION);
-    if !scoped_receipt
-        && !matches!(
+    // Who may reach this action from where: bearer and CLI actions check their own origin,
+    // everything else needs the primary origin, with two exceptions for a move (D478).
+    let admitted = scoped_receipt
+        || matches!(
             action,
             "device-start"
                 | "device-redeem"
@@ -1609,9 +1883,17 @@ async fn ingress(
                 | "admin-window-cli-read"
                 | "admin-window-cli-update"
                 | "admin-window-cli-result"
+                | "host-promote-start"
+                | "host-promote-finish"
+                | "host-promote-status"
         )
-        && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin())
-    {
+        || auth.is_origin(origin_header(headers))
+        // The two public reads change nothing and use no cookie. They also answer the old
+        // address after a move ended, so a late visitor learns where the server went (D478).
+        || matches!(action, "status" | "move-status")
+        // During a move the old origin may also start its browser's handoff.
+        || (action == "move-handoff-start" && auth.addresses().is_previous(origin_header(headers)));
+    if !admitted {
         return Err(Error::Denied);
     }
     // Revocation remains available when public request capacity is exhausted.
@@ -1669,13 +1951,21 @@ pub(super) struct Ingress {
 }
 
 /// Keep the unauthenticated response limited to first-run state and its local command.
-async fn public_status(auth: &Auth, value: Value) -> super::Result<Value> {
+async fn public_status(auth: &Auth, origin: Option<&str>, value: Value) -> super::Result<Value> {
     let _: Empty = body(value)?;
     let required = auth.setup_required().await?;
-    Ok(json!({
+    let mut status = json!({
         "setup_required":required,
         "setup_token_command":auth.setup_token_command(required),
-    }))
+    });
+    // The page learns about a move from the request it already makes at start (D478), so the
+    // normal start costs nothing extra: the old address shows its handoff screen, the new one
+    // offers sign-in with an old passkey.
+    let movement = auth.move_status(origin).await?;
+    if movement["state"] != "none" {
+        status["move"] = movement;
+    }
+    Ok(status)
 }
 
 #[cfg(test)]

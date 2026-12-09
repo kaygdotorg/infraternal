@@ -8,6 +8,8 @@
 pub(crate) mod account_events;
 pub(crate) use account_events::AccountSubscription;
 mod action_tap;
+/// The server's public addresses and passkey verifiers, swapped by a move (D478).
+pub(crate) mod addresses;
 mod binding;
 #[path = "../bootstrap_authorization.rs"]
 mod bootstrap_authorization;
@@ -60,6 +62,8 @@ pub(crate) use people_command::{
 mod people_removal;
 pub(crate) use extension_profiles::{ExtensionProfileRoute, extension_profile_route};
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
+/// The signed-in browser's push notification routes (#770).
+mod push_settings;
 mod recovery;
 mod recovery_rotation;
 /// Short-lived confirmation receipts for destructive actions.
@@ -70,6 +74,8 @@ mod roster;
 #[cfg(feature = "secrets")]
 mod secrets_unlock;
 mod security_settings;
+/// "Move to a new address": the move record, handoff, roster and end (D478, #784).
+pub(crate) mod server_move;
 mod sessions;
 mod setup;
 mod webauthn;
@@ -78,11 +84,12 @@ mod wraps;
 pub(crate) use action_tap::{TapAction, require_tap_tx};
 /// 32 random bytes, base64url: an unguessable single-use capability id.
 pub(crate) use crypto::random as random_capability;
-use crypto::{constant_prf_input, prf_salt, random, recovery_hash};
+use crypto::{constant_prf_input, prf_salt, random};
 pub(crate) use crypto::{hash, session_incarnation};
 #[cfg(feature = "remote")]
 pub(crate) use http::cookie as session_cookie_from_headers;
 pub use sessions::Session;
+pub(crate) use sessions::primary_address;
 #[cfg(feature = "secrets")]
 pub(crate) use sessions::require_live_session_rusqlite;
 use sessions::{insert_session, require_live_session_tx};
@@ -99,6 +106,9 @@ mod migration_data_tests;
 /// Timestamp ordering and strict upgrade-history regression tests [D347].
 #[cfg(test)]
 mod migration_timestamp_tests;
+/// The guard that keeps old-address sessions out of every query on `sessions` (D478, #784).
+#[cfg(test)]
+mod session_query_guard_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -139,6 +149,20 @@ impl PromotionApproval {
     /// Credential evidence the writer checks under the SQLite writer lock.
     pub(crate) const fn passkey(&self) -> &VerifiedPasskey {
         &self.passkey
+    }
+
+    /// A test approval for `attempt` by `user`, for tests of what holds and spends one.
+    #[cfg(test)]
+    pub(crate) fn fixture(attempt: Uuid, user: &str) -> Self {
+        Self {
+            attempt,
+            passkey: VerifiedPasskey {
+                user: user.to_owned(),
+                credential: "fixture".to_owned(),
+                verified_at: 0,
+                expires: i64::MAX,
+            },
+        }
     }
 }
 
@@ -233,6 +257,11 @@ pub enum Error {
     Throttled,
     #[error("enrollment unavailable")]
     RemoteUnavailable,
+    /// A machine join cannot be approved while host connections (the CA) are
+    /// locked: nothing could sign its certificate (#799). The request stays
+    /// open, so the same link works after an unlock.
+    #[error("host connections are locked")]
+    JoinCaLocked,
     /// The QR unlock relay refused the call (#609).
     #[cfg(feature = "secrets")]
     #[error("unlock request refused")]
@@ -246,6 +275,8 @@ impl From<serde_json::Error> for Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
+/// One passkey registration ceremony between its start and finish: who it is for, under which
+/// authority, and the verifier it must finish with.
 struct Registration {
     state: PasskeyRegistration,
     user: String,
@@ -258,6 +289,12 @@ struct Registration {
     binding: Option<String>,
     /// Start order (see [`Pending::started`]); eviction drops the lowest.
     order: u64,
+    /// The verifier this ceremony started with; a move mid-ceremony cannot change it (D478).
+    verifier: Arc<Webauthn>,
+    /// The RP ID of `verifier`, from the same address snapshot. The finish stores the passkey
+    /// as one of the current address (`rp_id IS NULL`) only while this is still the current RP
+    /// ID; a move that started or ended in between refuses it (D478, #784).
+    rp_id: Arc<str>,
 }
 /// The capability and purpose bound to one registration ceremony.
 enum Authority {
@@ -270,6 +307,8 @@ enum LoginState {
     Identified(PasskeyAuthentication, String),
     Discoverable(DiscoverableAuthentication),
 }
+/// One passkey sign-in ceremony between its start and finish, bound to its browser and, for a
+/// per-action tap, to that one action.
 struct Login {
     state: LoginState,
     expires: i64,
@@ -281,6 +320,11 @@ struct Login {
     network: Option<std::net::IpAddr>,
     /// Start order (see [`Pending::started`]); eviction drops the lowest.
     order: u64,
+    /// The verifier this ceremony started with (D478). The finish uses it, never a newer one.
+    verifier: Arc<Webauthn>,
+    /// `None`: a passkey of the current address. `Some(rp_id)`: an old passkey of an open move,
+    /// used through Related Origin Requests. The finish accepts only a credential stored for it.
+    rp: Option<Arc<str>>,
 }
 #[derive(Default)]
 struct Pending {
@@ -312,13 +356,23 @@ pub struct Auth {
     /// the pool cannot open (it needs WAL); the session code then falls back
     /// to `pool`. See [`open_session_database`].
     db: Option<infraternal_db::Database>,
-    webauthn: Arc<Webauthn>,
-    origin: String,
+    /// The primary origin and, during a move, the previous one, with their passkey verifiers.
+    /// Read a snapshot with [`Auth::addresses`]; a move swaps it after its commit (D478).
+    addresses: addresses::SharedAddresses,
+    /// Held for writing by every change of the addresses (a move's start, end or startup
+    /// cancel) from before its transaction until after `set_addresses`, and for reading by
+    /// whoever needs the database and `addresses` to agree: a registration's finish and the
+    /// push to machines. Always taken before any database transaction, never inside one.
+    address_change: Arc<tokio::sync::RwLock<()>>,
+    /// One-use browser handoff codes of the open move (in memory, like ceremonies).
+    move_handoffs: Arc<Mutex<server_move::Handoffs>>,
     /// Told when sign-ins ended, so direct node connections under them can be cut (#580).
     sign_out_observer: Arc<std::sync::OnceLock<SessionObserver>>,
     /// Told when activity moves a sign-in's deadline, so a direct connection
     /// waiting on that deadline can renew without an idle timer.
     session_extended_observer: Arc<std::sync::OnceLock<SessionObserver>>,
+    /// Told after a move starts or ends, so the runtime can push the address to machines (D478).
+    move_observer: Arc<std::sync::OnceLock<SessionObserver>>,
     system_service: bool,
     /// The live server paths are shown only before initial enrollment.
     setup_data_dir: Option<Arc<str>>,
@@ -341,6 +395,10 @@ pub struct Auth {
     inbox_role_changes: Arc<account_events::AccountEvents>,
     /// Cap long requests even when clients reuse a valid capability.
     join_approval_waiters: Arc<tokio::sync::Semaphore>,
+    /// How many Argon2 recovery hashes and checks may run at once; every clone shares it.
+    kdf: crypto::KdfBudget,
+    /// Push notifications to signed-in browsers for approvals and finished commands (#770).
+    pub(crate) push: crate::push::Push,
     /// Budget for unattended joins, independent of sign-in and approvals.
     #[cfg(feature = "remote")]
     join_key_rate: Arc<Mutex<join_key_rate::JoinKeyRate>>,
@@ -422,10 +480,34 @@ impl Auth {
         &self.pool
     }
 
-    /// Return the pinned public origin; HTTP proxy headers cannot override it.
+    /// Return the primary public origin; HTTP proxy headers cannot override it. During a move
+    /// this is the new address (D478); see [`Auth::addresses`] for the previous one.
     #[must_use]
-    pub fn origin(&self) -> &str {
-        &self.origin
+    pub fn origin(&self) -> Arc<str> {
+        self.addresses().primary.clone()
+    }
+
+    /// True when an `Origin` header value is exactly the primary origin. Every browser route
+    /// uses this; only the move routes also look at the previous origin.
+    #[must_use]
+    pub fn is_origin(&self, origin: Option<&str>) -> bool {
+        self.addresses().is_primary(origin)
+    }
+
+    /// A consistent snapshot of the server's addresses and verifiers.
+    pub(crate) fn addresses(&self) -> Arc<addresses::Addresses> {
+        self.addresses
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Publish new addresses after the commit that decided them.
+    pub(crate) fn set_addresses(&self, next: addresses::Addresses) {
+        *self
+            .addresses
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next);
     }
 
     /// Bind setup instructions to the live server's service scope and socket directory.
@@ -470,22 +552,11 @@ impl Auth {
     }
 
     /// Migrate storage and pin `WebAuthn` to an HTTPS RP origin without wildcard ports/subdomains.
+    ///
+    /// `origin` is the configured address. When the database records a move that involves this
+    /// address, the move decides the addresses instead (see `server_move::startup_addresses`).
     pub async fn new(pool: SqlitePool, rp_id: &str, origin: &str) -> Result<Self> {
-        let url = url::Url::parse(origin).map_err(|_| Error::Invalid)?;
-        if url.scheme() != "https"
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(Error::Invalid);
-        }
-        let webauthn = WebauthnBuilder::new(rp_id, &url)
-            .map_err(|_| Error::Invalid)?
-            .rp_name("infraternal")
-            .build()
-            .map_err(|_| Error::Invalid)?;
+        let configured = addresses::Addresses::single(rp_id, origin)?;
         migration_compat::normalize_production_index(&pool).await?;
         let db = open_session_database(&pool).await?;
         if let Some(db) = &db {
@@ -506,13 +577,24 @@ impl Auth {
         // Read before this process writes any Activity: the newest stored row anchors the
         // key prune's idea of the time (see `keys::KeyPrune`).
         let key_prune = Arc::new(keys::KeyPrune::at_start(&pool).await?);
+        let addresses: addresses::SharedAddresses = Arc::new(std::sync::RwLock::new(Arc::new(
+            server_move::startup_addresses(&pool, configured).await?,
+        )));
+        // The push contact (the VAPID subject) follows the address this process answers on, which
+        // a move changes while the server runs (D478).
+        let push = crate::push::Push::new(
+            pool.clone(),
+            crate::push::Subject::Current(addresses.clone()),
+        );
         Ok(Self {
             pool,
             db,
-            webauthn: Arc::new(webauthn),
-            origin: url.origin().ascii_serialization(),
+            addresses,
+            address_change: Arc::default(),
+            move_handoffs: Arc::default(),
             sign_out_observer: Arc::default(),
             session_extended_observer: Arc::default(),
+            move_observer: Arc::default(),
             system_service: false,
             setup_data_dir: None,
             admin_window,
@@ -527,6 +609,8 @@ impl Auth {
             inbox_changes: Arc::default(),
             inbox_role_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
+            kdf: crypto::KdfBudget::new(),
+            push,
             #[cfg(feature = "remote")]
             join_key_rate: Arc::default(),
             #[cfg(feature = "remote")]

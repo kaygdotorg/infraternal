@@ -9,7 +9,7 @@
 
 use infraternal_plugin_api::release_version::channel;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::cmp::Ordering;
 
 /// A handshake this recent means packets get through now. A working session renews
@@ -88,10 +88,11 @@ pub(crate) fn summarize(status: &Value, pages: &[Value], now: u64) -> Mesh {
 
 /// The app's permission event from the capture app's own answer
 /// (`screen_recording` and `device_control`). Anything else is `None`: an unreadable
-/// answer is never a grant.
+/// answer is never a grant. Only the app-window (desktop) build asks for permissions.
+#[cfg(any(feature = "desktop", test))]
 pub(crate) fn permissions_event(answer: &[u8]) -> Option<Value> {
     let answer: Value = serde_json::from_slice(answer).ok()?;
-    Some(json!({
+    Some(serde_json::json!({
         "event": "permissions",
         "screen_recording": answer["screen_recording"].as_bool()?,
         "accessibility": answer["device_control"].as_bool()?,

@@ -24,7 +24,11 @@ def command(arguments, **kwargs):
     return subprocess.run(arguments, check=True, **kwargs)
 
 
-def bundle(destination, binary, key, version, overlay=b""):
+def bundle(destination, binary, keys, version, overlay=b""):
+    """One staging release folder signed with the run's composite key (#823), which the
+    staging image checks, and its OpenSSH key, which deploy_remote.py's pre-check reads.
+    `keys` is (release_key tool, composite secret file, OpenSSH key file)."""
+    tool, key, openssh = keys
     destination.mkdir(mode=0o700)
     image = destination / "infraternal"
     shutil.copy2(binary, image)
@@ -39,17 +43,18 @@ def bundle(destination, binary, key, version, overlay=b""):
     (destination / "VERSION").write_text(version + "\n")
     (destination / "web").mkdir()
     (destination / "web/index.html").write_text("<title>infraternal staging fixture</title>\n")
-    # Signed metadata in the release signer's format (#211 S1): a sorted SHA256SUMS of the
-    # release files and its OpenSSH signature SHA256SUMS.sig, here by the staging key.
+    # Signed metadata in the release signer's format (#211 S1, #823): a sorted SHA256SUMS of
+    # the release files and its composite signature SHA256SUMS.csig, here by the staging key.
     (destination / "SHA256SUMS").write_text("".join(
         hashlib.sha256((destination / name).read_bytes()).hexdigest() + "  " + name + "\n"
         for name in sorted(("VERSION", "infraternal", "infraternal-x86_64-musl", "infraternal-aarch64-musl"))))
-    command(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", "infraternal-release", str(destination / "SHA256SUMS")],
+    command([str(tool), "sign", str(key), str(destination / "SHA256SUMS"), str(destination / "SHA256SUMS.csig")])
+    command(["ssh-keygen", "-Y", "sign", "-f", str(openssh), "-n", "infraternal-release", str(destination / "SHA256SUMS")],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # The build host's own unsigned list covers every other bundle file (web assets included).
     (destination / "BUILDSUMS").write_text("".join(hashlib.sha256(file.read_bytes()).hexdigest() + "  " +
         str(file.relative_to(destination)) + "\n" for file in sorted(destination.rglob("*"))
-        if file.is_file() and file.name not in {"BUILDSUMS", "SHA256SUMS", "SHA256SUMS.sig"}))
+        if file.is_file() and file.name not in {"BUILDSUMS", "SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.csig"}))
 
 
 def main():
@@ -72,9 +77,16 @@ def main():
     with tempfile.TemporaryDirectory(prefix="staging-", dir=scratch) as temporary:
         local = Path(temporary)
         key = local / "signing-key"
-        command(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "staging-run", "-f", str(key)],
+        trust_line = local / "signing-key.trust"
+        command(["cargo", "build", "--locked", "-q", "-p", "infraternal-sig", "--example", "release_key"],
+                cwd=REPOSITORY, env=env)
+        tool = target / "debug/examples/release_key"
+        command([str(tool), "generate", str(key), str(trust_line), "staging-run"])
+        openssh = local / "openssh-key"
+        command(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "staging-run", "-f", str(openssh)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        env["INFRATERNAL_STAGING_PUBLIC_KEY"] = str(key.with_suffix(".pub"))
+        keys = (tool, key, openssh)
+        env["INFRATERNAL_STAGING_PUBLIC_KEY"] = str(trust_line)
         command(["scripts/auth-toolchain"], cwd=REPOSITORY, env=env)
         env["PATH"] = str(target / "auth-tools/zig") + ":" + env["PATH"]
         command(["scripts/static-cargo", "build", "--locked", "--release", "-p", "infraternal", "--features", "staging-trust",
@@ -84,7 +96,7 @@ def main():
         binary = local / "staging-image"
         shutil.copy2(target / "x86_64-unknown-linux-musl/release/infraternal", binary)
         stage_bytes = binary.read_bytes()
-        public_key = key.with_suffix(".pub").read_text().split()[1].encode()
+        public_key = trust_line.read_text().split()[2].encode()
         if b"infraternal-staging-trust-v1" not in stage_bytes or public_key not in stage_bytes:
             raise ValueError("staging image lost its per-run compiled authority")
         compiled = command(["cargo", "test", "--locked", "-p", "infraternal-server", "--lib", "--features", "remote,staging-trust",
@@ -100,16 +112,17 @@ def main():
         transfer.mkdir(mode=0o700)
         releases = transfer / "releases"
         releases.mkdir(mode=0o700)
-        bundle(releases / "A", binary, key, "edge-20261012T000001Z")
-        bundle(releases / "B", binary, key, "edge-20261012T000002Z", b"\ninfraternal-staging-image-B\n")
+        bundle(releases / "A", binary, keys, "edge-20261012T000001Z")
+        bundle(releases / "B", binary, keys, "edge-20261012T000002Z", b"\ninfraternal-staging-image-B\n")
         broken = local / "broken-image"
         broken.write_bytes(b"\x7fELFdeliberately-unusable-staging-image\n")
         broken.chmod(0o700)
-        bundle(releases / "C", broken, key, "edge-20261012T000003Z")
-        public = key.with_suffix(".pub").read_text().split()
+        bundle(releases / "C", broken, keys, "edge-20261012T000003Z")
+        public = openssh.with_suffix(".pub").read_text().split()
         (transfer / "allowed_signers").write_text((REPOSITORY / "release/allowed_signers").read_text() +
             '\nrelease@infraternal.com namespaces="infraternal-release" ' + public[0] + " " + public[1] + " infraternal-staging-trust-v1\n")
         key.unlink()  # No private signing material is transported to the VM.
+        openssh.unlink()
         shutil.copy2(harness, transfer / "server-tests")
         # Native test executables may use a toolchain-private interpreter. Ship
         # that same runtime beside the fixture, never install it on the VM.

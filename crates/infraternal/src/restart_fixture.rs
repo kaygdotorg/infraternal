@@ -188,10 +188,10 @@ pub(crate) fn scratch_root() -> PathBuf {
 /// and the throwaway trust file that verifies it.
 ///
 /// The metadata has the shape the release signer Worker publishes (#211 S1): a sorted
-/// `SHA256SUMS` that also lists a nested license notice, its `SHA256SUMS.sig`, and
-/// `VERSION`. The signing key lives only in memory while the fixture is created; the files
-/// written next to the binary (`SHA256SUMS`, `SHA256SUMS.sig`, `VERSION`, `fixture.trust`)
-/// hold no secret.
+/// `SHA256SUMS` that also lists a nested license notice, its composite `SHA256SUMS.csig`
+/// (#823), and `VERSION`. The signing key lives only in memory while the fixture is created;
+/// the files written next to the binary (`SHA256SUMS`, `SHA256SUMS.csig`, `VERSION`,
+/// `fixture.trust`) hold no secret.
 pub(crate) struct Signed {
     pub path: PathBuf,
     trust: String,
@@ -220,10 +220,14 @@ impl Signed {
             use std::fmt::Write;
             writeln!(sums, "{digest}  {name}").unwrap();
         }
-        let (armor, trust) = signing::sign(sums.as_bytes());
+        let (signature, trust) = signing::sign(sums.as_bytes());
         let parent = path.parent().unwrap();
         std::fs::write(parent.join("SHA256SUMS"), sums).unwrap();
-        std::fs::write(parent.join("SHA256SUMS.sig"), armor).unwrap();
+        std::fs::write(
+            parent.join(infraternal_server::release_verify::SIGNATURE_FILE),
+            signature,
+        )
+        .unwrap();
         std::fs::write(parent.join("VERSION"), version).unwrap();
         std::fs::write(parent.join("fixture.trust"), &trust).unwrap();
         Self { path, trust }

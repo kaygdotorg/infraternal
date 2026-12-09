@@ -1,9 +1,9 @@
 //! Verify generic discovery and control on the real socket when no Mesh code is compiled [198].
 use super::*;
 
+/// Feature free socket discovers no plugins and keeps pong.
 #[tokio::test]
 async fn feature_free_socket_discovers_no_plugins_and_keeps_pong() {
-    let _guard = SERIAL.lock().await;
     let (f, address, server) = socket_fixture().await;
     let cookie = format!("__Host-infraternal={}", f.session);
     let (mut socket, _) = connect_async(test_ws_request(address, &cookie))

@@ -7,8 +7,11 @@ import os
 import re
 import runpy
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,12 +22,14 @@ ROOT = Path(__file__).resolve().parents[1]
 GATE_ROWS = [
     "artifact size gate", "release deployment checks", "Nix Cargo vendoring", "Nix release inputs", "fmt", "migration names", "migration tooling tests",
     "migration fixture", "VT native fmt", "CLI plugin compile-out", "clippy", "release feature sets",
-    "macOS compile", "iOS compile", "iOS dependency guard", "Windows compile", "browser core",
+    "macOS compile", "iOS compile", "iOS dependency guard", "native and fuzz crypto providers",
+    "Windows compile", "browser core",
     "SSH runtime test helper", "real-binary fixture paths", "latency report (D375)",
     "latency fixture (D375)", "nightly latency run", "head-to-head kit tests",
     "Traefik component manifest", "release component publication", "release signer",
     "staged Mac signing", "test", "VNC Apple account probe", "tracer unit suite",
     "browser extension tests", "SSH inode reuse fixture", "shim process-per-user",
+    "shim process-per-user clippy",
     "shim feature sets", "cargo-deny", "server feature-gated tests compile", "gate architecture", "doc coverage ratchet",
     "shape lints off (D351)", "doc comments on diff", "fixed test waits", "TypeScript gate",
 ]
@@ -32,6 +37,7 @@ FINAL_ONLY_ROWS = [
     "privileged integration", "mesh carrier recovery", "probe release exclusion",
     "nightly fuzz reporter", "strict umask fixtures", "nightly browser suite reporter",
     "nightly up-approval run", "static builds", "hidden browser app work",
+    "browser extension end to end",
 ]
 
 
@@ -455,6 +461,46 @@ def test_row_pool():
         assert "s::stuck" in unfinished and "s::done" not in unfinished, result.stdout
         assert "stopped by the test row's hang bound" in result.stdout, result.stdout
     print("test row: hang bound stops the pool, stuck test named PASS")
+
+    # `timeout` sends the pool SIGTERM twice (to the pool, then to its group). Under load the
+    # second one used to land inside the first one's handler, which then blocked on its own lock
+    # until the 30 s SIGKILL: exit 137, no test named (#798, gate #6249). A stream of SIGTERMs
+    # until the pool exits hit that every time before the fix; now every stop must still end in
+    # 124 with the stuck test's output printed.
+    pool = ROOT / "scripts/verify.d/test-pool.py"
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        records = root / "records"
+        records.mkdir()
+        started = root / "started"
+        stuck = root / "target/debug/stuck"
+        stuck.parent.mkdir(parents=True)
+        stuck.write_text(f'#!/bin/sh\necho "test s::stuck has been running for over 60 seconds"\n'
+                         f': > "{started}"\nexec sleep 600\n')
+        stuck.chmod(0o700)
+        (records / "0.json").write_text(json.dumps(
+            {"seq": 0, "cwd": scratch, "argv": [str(stuck)], "binary": str(stuck), "env": dict(os.environ)}))
+        for attempt in range(5):
+            started.unlink(missing_ok=True)
+            process = subprocess.Popen([sys.executable, str(pool), "run", str(records)], stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True)
+            try:
+                while not started.exists():
+                    assert process.poll() is None, process.communicate()[0]
+                    time.sleep(0.01)
+                # Generous: the fixed pool exits within milliseconds; the old one never did.
+                storm_end = time.monotonic() + 30
+                while process.poll() is None and time.monotonic() < storm_end:
+                    process.send_signal(signal.SIGTERM)
+                output = process.communicate(timeout=30)[0]
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
+                subprocess.run(["pkill", "-KILL", "-f", str(stuck)], check=False)
+            assert process.returncode == 124, (attempt, process.returncode, output)
+            assert "s::stuck" in output and "stopped by the test row's hang bound" in output, (attempt, output)
+    print("test row: repeated stop signals never deadlock the pool PASS")
 
     # Recording keeps a caller's own runner and never leaks the recording into the binary's
     # environment; a program outside the target (rustdoc's doc tests) runs at once.

@@ -3,13 +3,14 @@
 import { expect, test } from "bun:test";
 import type { Port } from "./browser";
 import { EXTENSION_CHANNEL, type Request } from "./channel";
-import { installContentBridge } from "./content-bridge";
+import { announcePresent, installContentBridge, installOnce } from "./content-bridge";
 
 /** Connect a fake page and worker through the real content bridge. */
 function connect(request: Request) {
   const origin = "https://product.example.test";
   const posted: unknown[] = [];
   const received: unknown[] = [];
+  const announced: unknown[] = [];
   let incoming: ((event: MessageEvent) => void) | undefined;
   let reply: ((message: unknown) => void) | undefined;
   const pageWindow = {
@@ -19,6 +20,7 @@ function connect(request: Request) {
       if (type === "message") incoming = listener;
     },
     removeEventListener() {},
+    postMessage(data: unknown) { announced.push(data); },
   };
   const pageDocument = new EventTarget() as Document;
   const page = { onmessage: (_event: { data: unknown }) => {}, postMessage: (data: unknown) => received.push(data) };
@@ -31,7 +33,7 @@ function connect(request: Request) {
   };
   installContentBridge(pageWindow as unknown as Window, pageDocument, { connect: () => port }, origin);
   incoming?.({ source: pageWindow, origin, data: { channel: EXTENSION_CHANNEL, request }, ports: [page] } as unknown as MessageEvent);
-  return { posted, received, send: (data: unknown) => page.onmessage({ data }), reply };
+  return { posted, received, announced, send: (data: unknown) => page.onmessage({ data }), reply };
 }
 
 test("terminal frames cross either side with only type and bytes", () => {
@@ -42,7 +44,8 @@ test("terminal frames cross either side with only type and bytes", () => {
   bridge.send(incoming);
   bridge.reply?.(incoming);
   expect(bridge.posted).toEqual([request, { type: "bytes", bytes }]);
-  expect(bridge.received).toEqual([{ type: "bytes", bytes }]);
+  // The bridge acknowledges first, so the page knows the extension is there while the worker wakes.
+  expect(bridge.received).toEqual([{ type: "bridged" }, { type: "bytes", bytes }]);
 });
 
 test("profile ports do not forward binary messages", () => {
@@ -52,5 +55,57 @@ test("profile ports do not forward binary messages", () => {
   bridge.send(frame);
   bridge.reply?.(frame);
   expect(bridge.posted).toEqual([request]);
-  expect(bridge.received).toEqual([]);
+  expect(bridge.received).toEqual([{ type: "bridged" }]);
+});
+
+test("the bridge tells the page once that it is present, with nothing but the marker", () => {
+  const bridge = connect({ type: "status" });
+  expect(bridge.announced).toEqual([{ channel: EXTENSION_CHANNEL, present: true }]);
+});
+
+test("the bridge says whether it attached: only on the chosen server's top-level page (review #4)", () => {
+  const pageWindow = { location: { origin: "https://product.example.test" }, get top() { return this; }, addEventListener() {}, postMessage() {} };
+  const runtime = { connect: () => { throw new Error("not reached"); } };
+  const doc = new EventTarget() as Document;
+  expect(installContentBridge(pageWindow as unknown as Window, doc, runtime, undefined)).toBe(false);
+  expect(installContentBridge(pageWindow as unknown as Window, doc, runtime, "https://other.example.test")).toBe(false);
+  expect(installContentBridge(pageWindow as unknown as Window, doc, runtime, "https://product.example.test")).toBe(true);
+});
+
+test("a run that did not attach leaves no marker, so a later run in the same document can attach (review #4)", async () => {
+  const world: Record<symbol, unknown> = {};
+  const marker = Symbol("bridge");
+  let attempts = 0;
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  // No server chosen yet: nothing attaches, and the marker is given back.
+  installOnce(world, marker, async () => { attempts++; return false; });
+  await settle();
+  expect(world[marker]).toBeUndefined();
+  // The server is chosen and access granted: the next run attaches and keeps the marker.
+  installOnce(world, marker, async () => { attempts++; return true; });
+  await settle();
+  expect(world[marker]).toBe(true);
+  // A third run in the same document does not attach again; it only runs `again`.
+  let again = 0;
+  installOnce(world, marker, async () => { attempts++; return true; }, async () => { again++; });
+  await settle();
+  expect(attempts).toBe(2);
+  expect(again).toBe(1);
+  // A read that fails counts as "not attached".
+  const failing: Record<symbol, unknown> = {};
+  installOnce(failing, marker, async () => { throw new Error("storage"); });
+  await settle();
+  expect(failing[marker]).toBeUndefined();
+});
+
+test("an open page hears the extension is back only while it is the chosen server's top page (#784)", () => {
+  const origin = "https://product.example.test";
+  const announced: unknown[] = [];
+  const pageWindow = { location: { origin }, get top() { return this; }, postMessage(data: unknown) { announced.push(data); } };
+  expect(announcePresent(pageWindow as never, undefined)).toBe(false);
+  expect(announcePresent(pageWindow as never, "https://other.example.test")).toBe(false);
+  expect(announcePresent({ ...pageWindow, top: {} } as never, origin)).toBe(false);
+  expect(announced).toEqual([]);
+  expect(announcePresent(pageWindow as never, origin)).toBe(true);
+  expect(announced).toEqual([{ channel: EXTENSION_CHANNEL, present: true }]);
 });

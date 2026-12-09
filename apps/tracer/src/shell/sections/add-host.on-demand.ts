@@ -2,7 +2,9 @@
 /** Gives the existing live host enrollment wizard a window in the app shell. */
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import type { ToastController } from "../../../../../packages/ui/src/toast";
+import type { AuthorityControl } from "../../canvas/addhost/authority-unlock";
 import type { EnrolledHost, ProvisioningService } from "../../canvas/addhost/service";
+import type { HostEntry } from "../../canvas/sessions/adapter";
 import type { LiveSessions } from "../../canvas/sessions/live";
 import { lineIcon } from "../../canvas/views/icons";
 import type { CoreScreen } from "../../core-screen";
@@ -33,11 +35,26 @@ export interface AddHostServices {
   /** Keeps the host admitted while the server finishes moving its setup to the ordinary catalog. */
   readonly setupPendingHostIds: Set<string>;
   readonly setupHandoffs: HostSetupHandoffs;
+  /** The page's one view of the host-connection lock; the wizard's own unlock refreshes it (#807). */
+  readonly authority?: Pick<AuthorityControl, "refresh">;
   /** The same Forget/Remove action used on a host elsewhere in the app. */
   readonly removal?: {
     label(): string | undefined;
     forget?(id: string, name: string, anchor: HTMLElement | null, returnFocus?: () => void): void;
     remove(id: string, name: string, anchor: HTMLElement | null, returnFocus?: () => void): unknown;
+  };
+}
+
+/**
+ * The host list entry for a host the wizard just added, used until the server's own list catches up. It carries the
+ * install mode, so a host added rootless offers "Allow full access" at once rather than after a reload (#824). The
+ * wizard installs as root only with the person's consent, so anything else is the rootless infraternal agent.
+ */
+export function enrolledEntry(host: EnrolledHost, hostId: string): HostEntry & { address?: string } {
+  return {
+    id: hostId, name: host.name, os: host.os, mode: host.mode === "root" ? "rootful" : "rootless",
+    ...(host.user ? { user: host.user } : {}),
+    ...(host.address ? { address: host.address } : {}),
   };
 }
 
@@ -75,11 +92,7 @@ async function mountAddHosts(context: ViewContext, services: AddHostServices): P
       return;
     }
     if (isCanonicalUuid(host.sessionId)) services.setupPendingHostIds.add(hostId);
-    services.sessions.registerHost({
-      id: hostId, name: host.name, os: host.os,
-      ...(host.user ? { user: host.user } : {}),
-      ...(host.address ? { address: host.address } : {}),
-    });
+    services.sessions.registerHost(enrolledEntry(host, hostId));
     if (!host.sessionId) {
       results.push(newTerminalTarget(hostId));
       return;
@@ -126,6 +139,7 @@ async function mountAddHosts(context: ViewContext, services: AddHostServices): P
       enrolled(hosts) { for (const host of hosts) admit(host); },
       openHost: (id) => context.open(newTerminalTarget(id), "beside"),
       hasHost: (id) => services.sessions.hosts().some((host) => host.id === id && !host.state),
+      unlocked() { void services.authority?.refresh(); },
     },
     onClosed() {},
   });

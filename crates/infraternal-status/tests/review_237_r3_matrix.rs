@@ -139,19 +139,21 @@ fn machine(root: &Path, server: Option<usize>, agent: Option<usize>, swap: bool)
     }
 }
 
+/// Returns the word that pairs with a state letter in the matrix cells.
 fn paired(label: char) -> &'static str {
     match label {
-        'R' => "The server and the infraternal agent are running on this machine.",
-        'L' => "The server and the infraternal agent are restarting repeatedly on this machine.",
-        'F' => "The server and the infraternal agent have failed on this machine.",
-        'D' => "The server and the infraternal agent are not running on this machine.",
-        'Q' => "Part of this machine's setup is restarting repeatedly.",
-        'U' => "The status of part of this machine's setup is unknown.",
-        'X' => "Part of this machine's setup is not running; another status is unknown.",
-        _ => "Part of this machine's setup is not running.",
+        'R' => "The server and the infraternal agent are running on this host.",
+        'L' => "The server and the infraternal agent are restarting repeatedly on this host.",
+        'F' => "The server and the infraternal agent have failed on this host.",
+        'D' => "The server and the infraternal agent are not running on this host.",
+        'Q' => "Part of this host's setup is restarting repeatedly.",
+        'U' => "The status of part of this host's setup is unknown.",
+        'X' => "Part of this host's setup is not running; another status is unknown.",
+        _ => "Part of this host's setup is not running.",
     }
 }
 
+/// Checks every documented cell of the manager-shaped answer matrix.
 #[test]
 fn manager_shaped_answers_follow_every_documented_cell() {
     isolated(
@@ -212,7 +214,7 @@ fn manager_shaped_answers_follow_every_documented_cell() {
                         let expected = if state == UNKNOWN {
                             paired('U').to_owned()
                         } else {
-                            format!("The {who} {predicate} on this machine.")
+                            format!("The {who} {predicate} on this host.")
                         };
                         assert_eq!(node.headline().1, expected, "{cell}");
                         assert_eq!(

@@ -1754,7 +1754,7 @@ fn change_advertised(
 ) -> Result<bool, &'static str> {
     let before = node
         .advertised_routes()
-        .map_err(|_| "The advertised networks could not be read from this machine's mesh state.")?;
+        .map_err(|_| "The advertised networks could not be read from this host's mesh state.")?;
     let mut after = before.clone();
     if add {
         after.extend(networks);
@@ -1766,7 +1766,7 @@ fn change_advertised(
         }
     }
     if after.len() > MAX_ADVERTISED_NETWORKS {
-        return Err("A machine advertises at most 64 networks.");
+        return Err("A host advertises at most 64 networks.");
     }
     if add
         && after
@@ -1774,7 +1774,7 @@ fn change_advertised(
             .any(|a| after.iter().any(|b| b != a && b.overlaps(*a)))
     {
         return Err(
-            "A new network overlaps one this machine already advertises; withdraw the old one first.",
+            "A new network overlaps one this host already advertises; withdraw the old one first.",
         );
     }
     if after == before {
@@ -2600,6 +2600,7 @@ mod tests {
             kind: infraternal_plugin_api::server_path::ServerLinkKind::Fallback,
             endpoint: Some("127.0.0.1:7443".parse().expect("endpoint")),
             source_port: None,
+            https_notice: None,
             reason: infraternal_plugin_api::server_path::ServerLinkReason::MeshRefused,
         };
         plugin.set_server_link(&observed);

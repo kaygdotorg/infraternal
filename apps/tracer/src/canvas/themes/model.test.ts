@@ -5,8 +5,8 @@ import { blurPercent, blurPx, createThemeStore, restore } from "./model";
 import { THEMES } from "../../../../../packages/ui/src/themes";
 import { backgroundCss, customGradient, GRADIENT_IDS, gradientsFor, isSolid, SOLID_IDS, solidsFor } from "./gradients";
 
-/** Standard appearance used as the starting point for store behavior tests. */
-const basics = { colors: "mocha", font: "maple-mono-nf", uiSize: 100 };
+/** Standard appearance used as the starting point for store behavior tests: a new person's Colour, terminal font and size. */
+const basics = { colors: "mocha", font: "cascadia-code", uiSize: 100 };
 
 test("blur is a percentage: 0 px is 0% and 24 px is 100%", () => {
   expect(blurPx(0)).toBe(0);
@@ -21,7 +21,7 @@ test("the three built-in themes have the owner's numbers (D338) and a new person
   const store = createThemeStore(basics);
   expect(store.themes().map((p) => [p.id, p.name, p.tint, p.blur])).toEqual([["solid", "Solid", 100, 0], ["tinted", "Tinted", 75, 25], ["frosted", "Frosted", 50, 50]]);
   expect(store.selectedId()).toBe("tinted");
-  expect(store.themes().every((p) => p.colors === "mocha" && p.font === "maple-mono-nf" && p.uiSize === 100)).toBe(true);
+  expect(store.themes().every((p) => p.colors === "mocha" && p.font === "cascadia-code" && p.uiSize === 100)).toBe(true);
 });
 
 test("a built-in theme can be changed; it is 'changed' only while it differs, and Reset puts its numbers back", () => {
@@ -45,7 +45,7 @@ test("Add copies the selected theme, selects the copy and gives it a name that c
   const made = store.add();
   expect(store.themes()).toHaveLength(4);
   expect(store.selectedId()).toBe(made.id);
-  expect(made).toMatchObject({ tint: 75, blur: 30, font: "maple-mono-nf", colors: "mocha", uiSize: 100 });
+  expect(made).toMatchObject({ tint: 75, blur: 30, font: "cascadia-code", colors: "mocha", uiSize: 100 });
   expect(made.name).toBe("Preset 4");
   expect(store.changed(made.id)).toBe(false); // a theme the person made has nothing to go back to
   expect(store.isBuiltIn(made.id)).toBe(false);
@@ -191,7 +191,7 @@ test("old account sizes keep their displayed desktop size once", () => {
 
 /** A remote account look supplies both the theme list and the built-in Reset baseline on every device. */
 test("loading an account look replaces device basics and uses them for Reset", () => {
-  const accountBasics = { colors: "latte", font: "maple-mono-nf", uiSize: 100 };
+  const accountBasics = { colors: "latte", font: "fira-code", uiSize: 100 };
   const deviceBasics = { colors: "mocha", font: "geist-mono", uiSize: 125 };
   const saved = createThemeStore(accountBasics).snapshot();
   const store = createThemeStore(deviceBasics);
@@ -218,13 +218,33 @@ test("a damaged saved list is mended, never trusted: numbers are clamped, unknow
       { id: 5 },
     ],
   })!;
-  expect(r.basics).toEqual({ colors: "mocha", font: "maple-mono-nf", uiSize: 150 });
+  expect(r.basics).toEqual({ colors: "mocha", font: "cascadia-code", uiSize: 150 });
   expect(r.selected).toBe("tinted");
   expect(r.themes.map((t) => t.id)).toEqual(["solid", "tinted", "frosted", "custom-7"]);
   const tinted = r.themes.find((t) => t.id === "tinted")!;
-  expect(tinted).toMatchObject({ name: "Tinted", tint: 100, blur: 0, grain: 0, font: "maple-mono-nf", colors: "mocha", uiSize: 50, background: "aurora", customSolid: "#3b4252" });
+  expect(tinted).toMatchObject({ name: "Tinted", tint: 100, blur: 0, grain: 0, font: "cascadia-code", colors: "mocha", uiSize: 50, background: "aurora", customSolid: "#3b4252" });
   expect(tinted.custom).toEqual({ stops: ["#7a9cff", "#cba6f7"], angle: 360 }); // one bad stop leaves one: the default pair is used
   expect(r.themes.find((t) => t.id === "custom-7")).toMatchObject({ name: "Preset", tint: 20 });
+});
+
+/** The terminal default moved to Cascadia Code (owner, 2026-12-04, #691): a look that never picked a font follows it, a pick stays. */
+test("a look still on the old default terminal font moves to Cascadia Code once; a picked font stays", () => {
+  const old = createThemeStore({ ...basics, font: "maple-mono-nf" });
+  old.add();
+  old.select("frosted");
+  old.edit({ font: "fira-code" });
+  const moved = restore(old.snapshot())!;
+  expect(moved.basics.font).toBe("cascadia-code");
+  expect(moved.themes.map((t) => [t.id, t.font])).toEqual([["solid", "cascadia-code"], ["tinted", "cascadia-code"], ["frosted", "fira-code"], ["custom-1", "cascadia-code"]]);
+  // After the move the starting font is Cascadia Code, so picking Maple Mono NF again is a real pick and is kept on every later load.
+  const store = createThemeStore(basics, moved);
+  store.select("tinted");
+  store.edit({ font: "maple-mono-nf" });
+  expect(restore(store.snapshot())!.themes.find((t) => t.id === "tinted")!.font).toBe("maple-mono-nf");
+  // A look that started on another font is never touched, even where a theme uses the old default.
+  const other = createThemeStore({ ...basics, font: "geist-mono" });
+  other.edit({ font: "maple-mono-nf" });
+  expect(restore(other.snapshot())!.themes.find((t) => t.id === "tinted")!.font).toBe("maple-mono-nf");
 });
 
 test("prototype-named Colours are treated as unknown saved ids", () => {

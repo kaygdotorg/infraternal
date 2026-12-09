@@ -223,7 +223,7 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
     switch (error.reason) {
       case CONFIRM_AGAIN:
       case "forbidden": return `Could not ${what}. Only the server's owner can, with a fresh passkey check. Sign in again and try once more.`;
-      case "not found": return `Could not ${what}: the machine no longer offers it, or it changed. The list is up to date again.`;
+      case "not found": return `Could not ${what}: the host no longer offers it, or it changed. The list is up to date again.`;
       case "invalid input": return `Could not ${what}: the server did not accept those details.`;
       default: return `Could not ${what}. The mesh is busy. Try again in a moment.`;
     }
@@ -291,7 +291,7 @@ export function createMeshApi(options: MeshApiOptions): MeshSource {
       let n: MeshNetwork;
       try { n = known(id); } catch (e) { return Promise.reject(e as Error); }
       if (n.state !== "approved" || n.keepSource === keep) return Promise.resolve();
-      return routeChange(n, keep ? `keep each machine's address on ${n.cidr}` : `show ${n.router}'s address on ${n.cidr}`, ACTION.routeApprove,
+      return routeChange(n, keep ? `keep each host's address on ${n.cidr}` : `show ${n.router}'s address on ${n.cidr}`, ACTION.routeApprove,
         { node_id: n.nodeId, network: n.cidr, masquerade: !keep }, () => { n.keepSource = keep; }, () => { n.keepSource = !keep; });
     },
     onChange(l) { routeListeners.add(l); return () => { routeListeners.delete(l); }; },

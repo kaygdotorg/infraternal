@@ -3,12 +3,12 @@ use super::*;
 use crate::auth::{device_approval::can_approve_devices, people::Role};
 
 /// Read the public token as an invitee would, from the fragment rather than the URL path.
-fn invite_secret(link: &Value) -> &str {
+pub(super) fn invite_secret(link: &Value) -> &str {
     str_field(link, "link").split_once("#invite=").unwrap().1
 }
 
 /// Use a new authenticator and browser-made key envelopes to finish one enrollment.
-async fn enroll_member(auth: &Auth, start: &Value) -> Result<String> {
+pub(super) async fn enroll_member(auth: &Auth, start: &Value) -> Result<String> {
     let device = Software::new();
     let user = str_field(start, "user_id");
     let dek = rand::random::<[u8; 32]>();
@@ -34,7 +34,6 @@ async fn enroll_member(auth: &Auth, start: &Value) -> Result<String> {
 /// An owner tap for one username and role cannot create a different invite.
 #[tokio::test]
 async fn people_invite_is_bound_to_name_and_role() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     bind_tap(
         &f.auth,
@@ -68,7 +67,6 @@ async fn people_invite_is_bound_to_name_and_role() {
 /// Two ceremonies can start, but just one can turn the reservation into an account.
 #[tokio::test]
 async fn people_invite_registers_one_private_account() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     bind_tap(
         &f.auth,
@@ -138,7 +136,6 @@ async fn people_invite_registers_one_private_account() {
 /// The fifth invite takes the last place. Cancellation releases it and kills that link.
 #[tokio::test]
 async fn people_open_invites_hold_places() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let mut saved = None;
     for username in ["asha", "ravi", "nina", "lea", "jo"] {
@@ -207,7 +204,6 @@ async fn people_open_invites_hold_places() {
 /// A replacement keeps the seat and invalidates a ceremony started with the old link.
 #[tokio::test]
 async fn people_rotating_an_invite_invalidates_the_old_ceremony() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     bind_tap(
         &f.auth,
@@ -260,7 +256,6 @@ async fn people_rotating_an_invite_invalidates_the_old_ceremony() {
 /// The current role is checked in the mutation transaction, and an admin cannot demote the owner.
 #[tokio::test]
 async fn people_role_changes_preserve_the_owner() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     bind_tap(
         &f.auth,
@@ -326,7 +321,6 @@ async fn people_role_changes_preserve_the_owner() {
 #[tokio::test]
 async fn people_removal_only_revokes_the_target_account() {
     use crate::auth::people_removal::PeopleRemoval;
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     bind_tap(
         &f.auth,
@@ -398,7 +392,6 @@ async fn people_removal_only_revokes_the_target_account() {
 /// Members can join their own machines. A device approval needs the owner or an Admin.
 #[tokio::test]
 async fn people_only_admins_can_approve_devices() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let person = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES(?,'asha',0,'x','asha','Asha')")
@@ -438,7 +431,6 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
         people_command::{PeopleCommands, Request},
         people_removal::PeopleRemoval,
     };
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let key = random();
     sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'test-cli','[\"people:write\"]',?,?,?)")
@@ -532,6 +524,8 @@ async fn people_cli_requires_a_request_bound_browser_tap() {
             &f.auth,
             &service,
             None,
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            None,
             &f.session,
             request,
             str_field(&ceremony, "ceremony"),
@@ -569,7 +563,6 @@ async fn every_people_action_requires_one_bound_browser_tap_on_the_bearer_route(
         authority::{SURFACE_HEADER, Surface},
     };
 
-    let _guard = SERIAL.lock().await;
     for surface in [Surface::Api, Surface::Cli, Surface::Mcp] {
         let mut f = fixture().await;
         f.auth.set_test_http_time(NOW);
@@ -610,6 +603,8 @@ async fn every_people_action_requires_one_bound_browser_tap_on_the_bearer_route(
             crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
             EmbeddedAgent::from_test_socket(agent),
             crate::remote_runtime::RemoteHosts::from_source(None),
+            None,
+            #[cfg(all(feature = "ssh", feature = "remote"))]
             None,
         );
         let cases = [
@@ -714,7 +709,6 @@ async fn review_people_audit_records_only_safe_facts() {
         people_command::{PeopleCommands, Request},
         people_removal::PeopleRemoval,
     };
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (socket, _peer) = UnixStream::pair().unwrap();
     let removal = PeopleRemoval::new(
@@ -907,7 +901,6 @@ async fn review_people_audit_records_only_safe_facts() {
 /// The auth API distinguishes invite and People refusals with stable codes.
 #[tokio::test]
 async fn review_people_http_errors_have_stable_codes() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let router = super::super::http::router(f.auth.clone());
     bind_tap(
@@ -1002,7 +995,6 @@ async fn review_owned_host(f: &Fixture, mode: &str, uid: Option<i64>) -> (String
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn review_people_failed_commit_keeps_host_admissible() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (removal, store) = review_removal(&f);
     let (person, host) = review_owned_host(&f, "rootless", Some(1000)).await;
@@ -1036,7 +1028,6 @@ async fn review_people_failed_commit_keeps_host_admissible() {
 /// A stale registration receives the same refusal even on an over-capacity database.
 #[tokio::test]
 async fn review_people_invalid_invite_precedes_seat_limit() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     bind_tap(
         &f.auth,
@@ -1085,7 +1076,6 @@ async fn review_people_invalid_invite_precedes_seat_limit() {
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn review_people_existing_confirmed_cleanup_keeps_removal_idempotent() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (removal, _) = review_removal(&f);
     let (person, host) = review_owned_host(&f, "rootless", Some(1000)).await;
@@ -1129,7 +1119,6 @@ async fn review_people_existing_confirmed_cleanup_keeps_removal_idempotent() {
 /// A stale administrative row cannot read or modify People after retirement.
 #[tokio::test]
 async fn review_people_tombstoned_admin_authority_is_refused() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     sqlx::query("UPDATE users SET removed_at=unixepoch() WHERE id=?")
         .bind(&f.user)
@@ -1157,7 +1146,6 @@ async fn review_people_tombstoned_admin_authority_is_refused() {
 #[tokio::test]
 async fn review_people_member_and_protected_account_refusals() {
     use crate::auth::people_command::{PeopleCommands, Request};
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (removal, _) = review_removal(&f);
     bind_tap(
@@ -1291,7 +1279,6 @@ async fn review_people_member_and_protected_account_refusals() {
 /// Concurrent creation and registration keep the last reserved place exclusive.
 #[tokio::test]
 async fn review_people_last_seat_is_exclusive() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     for username in ["asha", "ravi", "nina", "lea"] {
         bind_tap(
@@ -1358,7 +1345,6 @@ async fn review_people_last_seat_is_exclusive() {
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn review_people_retire_owned_phone_and_machine() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (removal, store) = review_removal(&f);
     let (person, machine) = review_owned_host(&f, "rootless", Some(1000)).await;
@@ -1428,7 +1414,6 @@ async fn j1474_admin(f: &Fixture, name: &str) -> (String, String) {
 /// J1474 probe: a link a demoted Admin made must not create an Admin.
 #[tokio::test]
 async fn j1474_demoted_admin_keeps_no_admin_link() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (admin, id) = j1474_admin(&f, "asha").await;
     bind_tap(
@@ -1484,7 +1469,6 @@ async fn j1474_demoted_admin_keeps_no_admin_link() {
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn j1474_removed_admin_keeps_no_rotated_link() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (removal, _) = review_removal(&f);
     let (admin, id) = j1474_admin(&f, "asha").await;
@@ -1554,7 +1538,6 @@ async fn j1474_removed_admin_keeps_no_rotated_link() {
 /// J1474 probe: what the web client receives at the first request of a People tap.
 #[tokio::test]
 async fn j1474_reserved_name_at_tap_start_has_a_typed_code() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let router = super::super::http::router(f.auth.clone());
     let mut seen = Vec::new();
@@ -1600,7 +1583,6 @@ async fn people_cli_browser_approval_reports_taken_name() {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     f.auth.set_test_http_time(NOW);
     let (socket, _peer) = UnixStream::pair().unwrap();
@@ -1610,6 +1592,8 @@ async fn people_cli_browser_approval_reports_taken_name() {
         crate::enrollment::EnrollmentStore::new(f.auth.pool.clone()),
         EmbeddedAgent::from_test_socket(socket),
         crate::remote_runtime::RemoteHosts::from_source(None),
+        None,
+        #[cfg(all(feature = "ssh", feature = "remote"))]
         None,
     );
     let key = random();
@@ -1708,7 +1692,6 @@ async fn people_cli_browser_approval_reports_taken_name() {
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn people_cli_wrong_name_is_not_a_key_failure() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let key = random();
     sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at) VALUES(?,?,'test-cli','[\"people:write\"]',?,?,?)")
@@ -1791,7 +1774,6 @@ async fn j1479_role(f: &Fixture, id: &str, role: &str) {
 /// J1479: demote then promote again must not revive the old link or ceremony.
 #[tokio::test]
 async fn people_j1479_demote_then_promote_keeps_link_dead() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (admin, id) = j1474_admin(&f, "asha").await;
     let link = j1479_invite(&f, &admin, "mallory", "admin").await;
@@ -1818,7 +1800,6 @@ async fn people_j1479_demote_then_promote_keeps_link_dead() {
 async fn people_refusal_wakes_waiter_and_receipt_rechecks_admin_role() {
     use crate::auth::people_command::{PeopleCommands, Request};
 
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let key = random();
     sqlx::query("INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,hard_expires_at)

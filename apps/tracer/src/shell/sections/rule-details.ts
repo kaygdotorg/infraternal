@@ -108,13 +108,13 @@ export function mountRuleDetails(context: ViewContext, mesh: MeshSource, actions
       review = createImpactReview({
         sections: [
           { title: "What this rule allows", points: page.points.map((text) => ({ text })) },
-          { title: "Who loses access", points: [...(total ? [total] : []), ...(page.effects.length ? page.effects : ["No affected machines on this page."])].map((text) => ({ text })) },
+          { title: "Who loses access", points: [...(total ? [total] : []), ...(page.effects.length ? page.effects : ["No affected hosts on this page."])].map((text) => ({ text })) },
           { title: "Live connections", points: [{ text: "The server cannot report live connections for this rule." }] },
         ],
         actions: [
           { label: "Keep rule", tone: "secondary", run: () => open("rule") },
           // Later pages are optional: the receipt of the first page already covers every affected pair.
-          ...(destination ? [{ label: "Review more machines", tone: "secondary" as const, run: () => { review?.dispose(); void removal(name, version, destination, confirmation); } }] : []),
+          ...(destination ? [{ label: "Review more hosts", tone: "secondary" as const, run: () => { review?.dispose(); void removal(name, version, destination, confirmation); } }] : []),
           { label: "Remove rule", tone: "danger", run: () => { void remove(); } },
         ],
       });

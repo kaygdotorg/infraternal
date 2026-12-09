@@ -29,6 +29,10 @@
    2 px for anti-aliasing. focus-ring-clip.spec.ts measures every ring against every clipping ancestor. */
 :root { --focus-ring-room: 0.375rem; }
 [data-focus-ring="on"] :focus-visible { outline: 2px solid var(--focus-ring, var(--accent, #7a9cff)); outline-offset: 2px; }
+/* The person's accent (appearance.on-demand.ts): one colour for every accent cue in the app, the same in a window, a floating card and a
+   popover (owner, 2026-12-08: "make sure accent colour is the same throughout!"). Surfaces set their own --accent from the theme (glass
+   and gradient answers), so the person's choice must win over every one of them: it is declared on every element and marked important. */
+:root[data-accent-user], :root[data-accent-user] * { --accent: var(--accent-user) !important; --accent-soft: var(--accent-user-soft) !important; --accent-fg: var(--accent-user-fg) !important; }
 .countup { font-variant-numeric: tabular-nums; }
 .busy-count { font: var(--fw-label, 500) var(--ui-size-label)/1 var(--font-face, "Maple Mono NF", ui-monospace, monospace); color: rgb(0 0 0 / 0.6); }
 /* Icons (icons.ts) follow the product's icon scale: 16 px on desktop, 18 px on touch, 1.5 stroke. */
@@ -384,7 +388,7 @@
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; opacity: 0; appearance: none; -webkit-appearance: none; margin: 0; }
 .check { position: relative; transition: transform var(--t-press) var(--ease-out); }
 .check[data-pressed] { transform: scale(0.98); }
-[data-focus-ring="on"] .check input:focus-visible + .tick { outline: 2px solid rgb(255 255 255 / 0.6); outline-offset: 2px; }
+[data-focus-ring="on"] .check input:focus-visible + .tick { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* One reusable spinner mark; hosts tune size and color through instance variables. */
 .ui-spinner {
@@ -674,6 +678,8 @@
   .ui-window-action::after { content: ""; position: absolute; inset: -0.4375rem; } /* 44 px square around the 30 px button */
 }
 .ui-window-action:active { transform: scale(var(--ui-press-scale)); }
+/* A control that would do nothing is not drawn (window-controls.ts); the card sets `hidden` on it. */
+.ui-window-action[hidden] { display: none; }
 /* A column at the weight floor is only a few dozen pixels wide (a layout drawn on a wide screen, shown on a phone).
    Chrome never overlaps or clips there: the title text goes first, then the whole title pill, then the actions. The
    window itself stays reachable through the canvas row and the search palette. */
@@ -1337,22 +1343,51 @@
 @media (prefers-reduced-motion: reduce) { .ui-mark.is-new { animation: none; } }
 /* A long leaf name gives way to its marks and notes instead of wrapping onto a second line. */
 .bm-leaf .bm-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* A caption between groups inside one section: the host above its sessions. It has no branch of its own. */
+/* A caption between groups inside one section: the host above its sessions. It is a child of the section with its own branch on
+   the section's trunk, and its sessions hang one step in from its mark (branched.ts draws both). */
 .bm-subhead { display: flex; align-items: center; height: var(--row); padding: 0 0.5rem; color: var(--fg-2); font: var(--fw-label) var(--text-secondary)/1.2 var(--font-mono); letter-spacing: 0; }
+/* A caption with rows (a host above its sessions) folds them on a press (owner, 2026-12-08: "Tap folds", D492). Each row's leaf
+   closes to no height with the section fold's ease-out, clipped by its row; a closed row is hidden, so it leaves the accessibility
+   tree. The leaf's own height moves, not a grid track: a leaf has a fixed row height, which an `fr` track would size to. A folded
+   caption shows how many rows it holds, in the trailing column the section counts use. Shared by every tree. */
+.bm-subhead .bm-fold-count { display: none; }
+.bm-subhead[aria-expanded="false"] .bm-fold-count { display: block; }
+.bm-row[data-parent] { overflow: clip; }
+.bm-row[data-parent] > .bm-leaf { --ui-tint-other: transform var(--t-press) var(--ease-out), opacity var(--t-press) var(--ease-out), height var(--t-panel) var(--ease-out), visibility var(--t-panel) var(--ease-out); }
+.bm-row[data-parent][data-folded] > .bm-leaf { height: 0; visibility: hidden; }
+.bm-row[data-parent].no-motion > .bm-leaf { --ui-tint-other: transform var(--t-press) var(--ease-out), opacity var(--t-press) var(--ease-out); }
+@media (prefers-reduced-motion: reduce) { .bm-row[data-parent] > .bm-leaf { --ui-tint-other: transform var(--t-press) var(--ease-out), opacity var(--t-press) var(--ease-out); } }
 
 /* Entity chips (entity-chip.ts): a recognised thing named in text. Text-height, on the baseline, one unit when the line
    wraps, never animated. The fill is set inline from the palette tokens, so a theme switch recolours it with no script.
    `.ui-entity-name` participates in baseline alignment with `overflow: clip` (not `hidden`, which synthesises a bottom-edge
-   baseline), so the inline-flex chip inherits the label's alphabetic baseline instead of the leading SVG glyph's bottom edge (#710). */
+   baseline), so the inline-flex chip inherits the label's alphabetic baseline instead of the leading SVG glyph's bottom edge (#710).
+
+   Font: the chip writes in the Interface font at the size and weight of the text around it, never a face or weight of its
+   own, and never upper-cases a name (a heading's eyebrow style does not reach it) (TASTE "Chips match their text", #580).
+
+   Icon, one rule for every kind: the drawn part of the icon is as big as the text's capitals (its longer side is `1cap`,
+   so a wide mark matches a tall one) and its centre sits half a cap above the baseline, the text's optical centre. The
+   stroked glyphs fit an 18-unit square of their 24 (stroke included), so their box is 4/3 cap; an operating-system mark
+   reaches the edges of its 24, so `.ui-entity-mark` insets it by 1/6 cap each side to draw the same size. The icon sits on the baseline with the name, then drops 1/6 cap, the part of its box
+   below the drawn capitals. Centring on the line box instead (`align-items: center`) misses by up to 2 px, because a
+   font's ascent and descent are not equal. The `em` values are the fallback for a browser without the `cap` unit.
+   The rules are `.ui-entity > svg.…` on purpose: a container's own `.x svg { width: … }` (the sign-in card, the terminal
+   screen) used to outrank a single class and resize the mark to 22 px (#580). */
 .ui-entity {
-  display: inline-flex; align-items: center; gap: 0.3em; box-sizing: border-box; max-width: 100%; padding: 0 0.55em 0 0.45em;
-  border-radius: var(--r-pill); font-weight: 500; line-height: 1.35; white-space: nowrap; text-shadow: none; vertical-align: baseline;
-  letter-spacing: 0; transition: none; animation: none;
+  display: inline-flex; align-items: baseline; gap: 0.3em; box-sizing: border-box; max-width: 100%; padding: 0 0.55em 0 0.45em;
+  border-radius: var(--r-pill); font-family: var(--font-ui, inherit); font-weight: inherit; line-height: 1.35; white-space: nowrap;
+  text-shadow: none; text-transform: none; vertical-align: baseline; letter-spacing: 0; transition: none; animation: none;
 }
 .ui-entity-name { min-width: 0; align-self: baseline; overflow: clip; text-overflow: ellipsis; }
-.ui-entity-glyph { flex: none; width: 0.9em; height: 0.9em; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.ui-entity-glyph.ui-entity-fill { fill: currentColor; stroke: none; }
-.ui-entity-initial { flex: none; min-width: 0.9em; text-align: center; font-size: 0.9em; font-weight: 600; line-height: 1; }
+.ui-entity > svg.ui-entity-glyph {
+  position: relative; top: 0.12em; top: calc(1cap / 6); flex: none; align-self: baseline; box-sizing: border-box;
+  width: 0.95em; height: 0.95em; width: calc(4cap / 3); height: calc(4cap / 3); padding: 0; margin: 0;
+  fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+}
+.ui-entity > svg.ui-entity-glyph.ui-entity-fill { fill: currentColor; stroke: none; }
+.ui-entity > svg.ui-entity-glyph.ui-entity-mark { padding: 0.12em; padding: calc(1cap / 6); }
+.ui-entity-initial { flex: none; align-self: baseline; min-width: 1cap; text-align: center; font-size: 1em; font-weight: 600; line-height: inherit; }
 .ui-entity-unit { white-space: nowrap; }
 /* The tile (entity-chip.ts, entityTile): a rounded square with one letter, sized by the font it sits in. */
 .ui-entity-tile { justify-content: center; width: 1.45em; height: 1.45em; padding: 0; border-radius: 0.38em; font-size: 0.82em; font-weight: 600; line-height: 1; letter-spacing: 0; }
@@ -1518,6 +1553,18 @@
 .ui-setting[data-layout="inline"][data-stacked] { grid-template-columns: minmax(0, 1fr); row-gap: 0.25rem; padding-block: 0.375rem; }
 .ui-setting[data-layout="inline"][data-stacked] .ui-setting-control { grid-column: 1; grid-row: 2; justify-self: start; width: max-content; }
 .ui-setting[data-layout="inline"][data-stacked] .ui-setting-refusal { grid-row: 3; }
+/* Help inside the row (setting-row.ts, help: "inside"; every switch row): title and help on the left, the control on the right,
+   centred on both. From J1752c's shared row (6b0a8cf71). Narrow (data-stacked), the control stays on the title's line and the help
+   runs the whole width under both: never a control under its help (owner, 2026-12-08). */
+.ui-setting[data-layout="inline"][data-help="inside"] { padding-block: 0.5rem; row-gap: 0.125rem; }
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-title { min-height: 0; white-space: normal; }
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-explain { grid-column: 1; grid-row: 2; }
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-explain:empty { display: none; }
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-control { grid-row: 1 / span 2; align-self: center; }
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-refusal { grid-row: 3; }
+.ui-setting[data-layout="inline"][data-help="inside"][data-stacked] { grid-template-columns: minmax(0, 1fr) auto; padding-block: 0.5rem; row-gap: 0.125rem; }
+.ui-setting[data-layout="inline"][data-help="inside"][data-stacked] .ui-setting-control { grid-column: 2; grid-row: 1; justify-self: end; width: auto; }
+.ui-setting[data-layout="inline"][data-help="inside"][data-stacked] .ui-setting-explain { grid-column: 1 / -1; }
 .ui-setting-names { display: contents; }
 .ui-setting-title { grid-row: 1; display: flex; align-items: center; min-width: 0; min-height: var(--ui-control-h, 1.875rem); color: var(--fg); font: var(--ui-type-label); font-weight: var(--fw-label, 500); letter-spacing: var(--ui-tracking); line-height: normal; }
 .ui-setting-explain { grid-row: 2; color: var(--ui-text-secondary); font-size: var(--text-secondary); font-weight: var(--fw-secondary, 400); line-height: 1.4; letter-spacing: var(--ui-tracking); text-wrap: pretty; font-variant-ligatures: none; }
@@ -1677,7 +1724,6 @@
   .ui-a2hs-pic { width: 2rem; height: 2rem; }
   .ui-a2hs-pic svg { width: 1.25rem; height: 1.25rem; }
   .ui-a2hs-buttons { padding-block: 0.125rem; }
-}
 }
 /* The row of Settings → This device that opens the guide: a plain button across the card, as tall as a touch row. */
 .ui-a2hs-row { display: flex; align-items: center; inline-size: 100%; min-height: 2.75rem; margin: 0; padding: 0.5rem 1rem; border: 0; color: var(--fg); font: inherit; text-align: start; cursor: pointer; }

@@ -31,9 +31,10 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use aws_lc_rs::agreement;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use hkdf::Hkdf;
-use ring::{agreement, rand::SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
@@ -327,12 +328,69 @@ impl Seal {
     }
 }
 
-/// A fresh one-time P-256 key pair.
-fn one_time_key()
--> Result<(agreement::EphemeralPrivateKey, [u8; P256_PUBLIC_KEY_BYTES]), UnlockError> {
-    let private =
-        agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &SystemRandom::new())
-            .map_err(|_| UnlockError::CryptoFailed)?;
+/// A one-time P-256 key from the browser backend, consumed by the QR unlock exchange.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+type EphemeralKey = crate::browser_crypto::P256Key;
+
+/// An owned agreement key created from native OS entropy.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+type EphemeralKey = agreement::PrivateKey;
+
+/// Draw a fresh one-time P-256 key from Web Crypto.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn fresh_private_key() -> Result<EphemeralKey, UnlockError> {
+    crate::browser_crypto::P256Key::generate().ok_or(UnlockError::CryptoFailed)
+}
+
+/// Draw the scalar from the OS. Imports can reject the rare out-of-range
+/// value, so retry with fresh bytes and wipe each draw when it is done.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn fresh_private_key() -> Result<EphemeralKey, UnlockError> {
+    for _ in 0..8 {
+        let mut scalar = Zeroizing::new([0u8; 32]);
+        crate::os_random::fill(scalar.as_mut()).map_err(|_| UnlockError::CryptoFailed)?;
+        if let Ok(key) =
+            agreement::PrivateKey::from_private_key(&agreement::ECDH_P256, scalar.as_ref())
+        {
+            return Ok(key);
+        }
+    }
+    Err(UnlockError::CryptoFailed)
+}
+
+/// Consume a one-time key and give its shared secret only to the seal derivation.
+fn agree_once<T>(
+    private: EphemeralKey,
+    peer: &[u8],
+    rejected: UnlockError,
+    derive: impl FnOnce(&[u8]) -> Result<T, UnlockError>,
+) -> Result<T, UnlockError> {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        let shared = private.agree(peer).ok_or(rejected)?;
+        derive(shared.as_ref())
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, peer);
+        let result = agreement::agree(&private, peer, rejected, derive);
+        drop(private);
+        result
+    }
+}
+
+/// A fresh one-time P-256 key pair and its uncompressed public point, from the browser backend.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn one_time_key() -> Result<(EphemeralKey, [u8; P256_PUBLIC_KEY_BYTES]), UnlockError> {
+    let private = fresh_private_key()?;
+    let public = private.public_key();
+    Ok((private, public))
+}
+
+/// A fresh one-time P-256 key pair and its uncompressed public point, from AWS-LC.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn one_time_key() -> Result<(EphemeralKey, [u8; P256_PUBLIC_KEY_BYTES]), UnlockError> {
+    let private = fresh_private_key()?;
     let public = private
         .compute_public_key()
         .map_err(|_| UnlockError::CryptoFailed)?;
@@ -388,7 +446,7 @@ pub struct QrNewDevice {
     /// The one-time public key, as bytes.
     public_key: [u8; P256_PUBLIC_KEY_BYTES],
     /// The one-time private key.
-    private_key: agreement::EphemeralPrivateKey,
+    private_key: EphemeralKey,
     /// The secret only the QR code carries.
     secret: SecretBytes,
     /// Local time at which the request ends.
@@ -548,18 +606,21 @@ impl QrNewDevice {
             device_id: &self.device_id,
             approver_device_id: &answer.approver_device_id,
         };
-        let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, &approver_key);
-        agreement::agree_ephemeral(self.private_key, &peer, |shared| {
-            Seal::derive(
-                shared,
-                &self.secret,
-                &self.public_key,
-                &approver_key,
-                &binding,
-                expires_at,
-            )
-        })
-        .map_err(|_| UnlockError::AuthenticationFailed)??
+        agree_once(
+            self.private_key,
+            &approver_key,
+            UnlockError::AuthenticationFailed,
+            |shared| {
+                Seal::derive(
+                    shared,
+                    &self.secret,
+                    &self.public_key,
+                    &approver_key,
+                    &binding,
+                    expires_at,
+                )
+            },
+        )?
         .decrypt(nonce, &ciphertext)
     }
 }
@@ -790,18 +851,21 @@ impl QrApprover {
             device_id: &record.device_id,
             approver_device_id: &self.device_id,
         };
-        let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, &new_device_key);
-        let seal = agreement::agree_ephemeral(private_key, &peer, |shared| {
-            Seal::derive(
-                shared,
-                &secret,
-                &new_device_key,
-                &public_key,
-                &binding,
-                record.expires_at,
-            )
-        })
-        .map_err(|_| UnlockError::InvalidPublicKey)??;
+        let seal = agree_once(
+            private_key,
+            &new_device_key,
+            UnlockError::InvalidPublicKey,
+            |shared| {
+                Seal::derive(
+                    shared,
+                    &secret,
+                    &new_device_key,
+                    &public_key,
+                    &binding,
+                    record.expires_at,
+                )
+            },
+        )?;
         let nonce =
             crate::os_random::array::<WRAP_NONCE_BYTES>().map_err(|_| UnlockError::CryptoFailed)?;
         Ok(QrApproval {
@@ -874,18 +938,21 @@ mod tests {
             device_id: "laptop",
             approver_device_id: "laptop",
         };
-        let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, &laptop.public_key);
-        let seal = agreement::agree_ephemeral(private_key, &peer, |shared| {
-            Seal::derive(
-                shared,
-                &laptop.secret,
-                &laptop.public_key,
-                &public_key,
-                &binding,
-                record.expires_at,
-            )
-        })
-        .unwrap()
+        let seal = agree_once(
+            private_key,
+            &laptop.public_key,
+            UnlockError::InvalidPublicKey,
+            |shared| {
+                Seal::derive(
+                    shared,
+                    &laptop.secret,
+                    &laptop.public_key,
+                    &public_key,
+                    &binding,
+                    record.expires_at,
+                )
+            },
+        )
         .unwrap();
         let nonce = [1; WRAP_NONCE_BYTES];
         let key = AccountDek::from_bytes([2; KEY_BYTES]);

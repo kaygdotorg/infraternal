@@ -4,7 +4,7 @@ use crate::{
     dataplane::{Config, PeerPolicy},
     policy::model::{NodeId, PublicKey},
 };
-use ring::digest::{Context, SHA256};
+use aws_lc_rs::digest::{Context, SHA256};
 
 /// Derive the same selector at either end without putting a host ID on the wire.
 ///

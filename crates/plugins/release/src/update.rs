@@ -3,7 +3,7 @@
 //! A running server asks its release channel (stable or edge, the `release` plugin's
 //! `channel` setting) whether a newer release exists. When one does, it downloads that
 //! release's image for this machine, verifies it with the one signed-release verifier
-//! (S1: `SHA256SUMS`, `SHA256SUMS.sig` and the signed `VERSION`), and keeps it staged,
+//! (S1: `SHA256SUMS`, `SHA256SUMS.csig` and the signed `VERSION`), and keeps it staged,
 //! ready for S4 to apply. Nothing here applies, executes or switches anything.
 //!
 //! **Timing (D81).** [`Updater::spawn`] starts one task that sleeps on a timer between
@@ -47,7 +47,7 @@
 //! updates/
 //!   state.json         UpdateState, 0600, replaced atomically
 //!   staged/            at most one verified release: VERSION, SHA256SUMS,
-//!                      SHA256SUMS.sig, the server image `infraternal` (never
+//!                      SHA256SUMS.csig, the server image `infraternal` (never
 //!                      an `infraternal-<arch>-musl` add-host payload) and, when
 //!                      the signed list names it, infraternal-web.tar (#211 S6)
 //!   download-<uuid>/   one check in progress
@@ -357,7 +357,7 @@ pub const OFF_PLATFORM: &str =
     "auto-update runs only on x86_64 Linux servers, the only server image releases publish";
 /// Why a check stops when the release's signed list does not name the server image
 /// (J1134): only add-host payloads would be left to download, and they cannot run a server.
-pub const NO_SERVER_IMAGE: &str = "the release does not publish a server image for this machine";
+pub const NO_SERVER_IMAGE: &str = "the release does not publish a server image for this host";
 /// Why updates are off in a development build, whose version is not a signed release.
 pub const OFF_DEVELOPMENT: &str =
     "this is a development build; only signed release builds update themselves";
@@ -1217,7 +1217,7 @@ fn verify_staged_image(
         Ok(bytes)
     };
     let sums = read("SHA256SUMS", 65_536)?;
-    let signature = read("SHA256SUMS.sig", 1024)?;
+    let signature = read(crate::SIGNATURE_FILE, crate::SIGNATURE_BYTES)?;
     let signed = open_private(&directory.join("VERSION"))?;
     let image = open_private(&directory.join(artifact))?;
     let version = engine.verify_image(&signed, &image, artifact, &sums, &signature)?;

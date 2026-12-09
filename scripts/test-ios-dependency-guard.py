@@ -12,8 +12,8 @@ _SPEC.loader.exec_module(guard)
 
 CLEAN = """\
 infraternal-tunnel-ffi v0.1.0 (/x)
-ring v0.17.14
-ring feature "default"
+aws-lc-rs v1.19.0
+aws-lc-sys v0.47.0
 tokio v1.52.0
 tokio feature "rt"
 tokio feature "net"
@@ -33,10 +33,10 @@ class Guard(unittest.TestCase):
         self.assertEqual(guard.offenders(CLEAN + "openssl-sys v0.9.115\n"), ["openssl-sys"])
 
     def test_every_forbidden_package(self):
-        """sqlx, libsqlite3-sys, aws-lc and openssl wrappers are all refused."""
-        tree = "sqlx-sqlite v0.8.6\nlibsqlite3-sys v0.30.1\naws-lc-rs v1.16.2\naws-lc-sys v0.4.0\ntokio-openssl v0.6.5\n"
+        """sqlx, libsqlite3-sys, ring and openssl wrappers are all refused."""
+        tree = "sqlx-sqlite v0.8.6\nlibsqlite3-sys v0.30.1\nring v0.17.14\ntokio-openssl v0.6.5\n"
         self.assertEqual(guard.offenders(tree),
-                         ["aws-lc-rs", "aws-lc-sys", "libsqlite3-sys", "sqlx-sqlite", "tokio-openssl"])
+                         ["libsqlite3-sys", "ring", "sqlx-sqlite", "tokio-openssl"])
 
     def test_multi_thread_runtime_fails(self):
         """tokio's rt-multi-thread feature is refused; other tokio features are not."""

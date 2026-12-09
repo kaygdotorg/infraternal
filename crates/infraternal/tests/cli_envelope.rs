@@ -163,6 +163,7 @@ fn commands() -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Every command answers a mistyped option under `--json` with one usage envelope naming it (D303).
 #[test]
 fn every_command_reports_a_usage_error_in_the_envelope_naming_the_argument() {
     let commands = commands();
@@ -185,6 +186,27 @@ fn every_command_reports_a_usage_error_in_the_envelope_naming_the_argument() {
         assert_eq!(found[0]["ok"], false, "{label}");
         assert_eq!(found[0]["error"]["code"], "usage", "{label}");
         assert_eq!(found[0]["error"]["argument"], "--no-such-option", "{label}");
+    }
+}
+
+/// A bare `infraternal tmux` names the missing tmux command by its placeholder. A list placeholder
+/// is rendered `<TMUX-COMMAND>...`; the envelope and the message name it without the dots (#797).
+#[cfg(all(feature = "plugin-agent", target_os = "linux"))]
+#[test]
+fn a_bare_tmux_names_the_missing_tmux_command() {
+    for args in [vec!["tmux", "--json"], vec!["--json", "tmux"]] {
+        let label = args.join(" ");
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2), "{label}: usage exits 2");
+        let found = envelopes(&label, &output);
+        assert_eq!(found.len(), 1, "{label}");
+        assert_eq!(found[0]["error"]["code"], "usage", "{label}");
+        assert_eq!(found[0]["error"]["argument"], "<TMUX-COMMAND>", "{label}");
+        let message = found[0]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.ends_with("needs <TMUX-COMMAND>."),
+            "{label}: {message}"
+        );
     }
 }
 

@@ -89,6 +89,8 @@ verify_privileged() {
 }
 
 # Run the real carrier fault proof for both engines in every full gate.
+# `--functional`: this row proves recovery happens, not how fast. Gate hosts are shared
+# and loaded, and the 2 s latency checks failed working paths there (#798, docs/ENGINEERING.md P3).
 verify_mesh_carriers() (
     local scratch case
     scratch="$(mktemp -d "${TMPDIR:-/tmp}/m.XXXX")" || return
@@ -101,7 +103,7 @@ verify_mesh_carriers() (
         successful-handoff unproved-handoff stalled-relay one-way-dead-address; do
         python3 scripts/mesh_nat_censorship_proof.py \
             --model relay --scenario full-cone-both --direct-cuts 1 --direct-case "$case" \
-            --skip-direct-idle --scratch "$scratch/gotatun" \
+            --skip-direct-idle --functional --scratch "$scratch/gotatun" \
             --binary "$CARGO_TARGET_DIR/debug/infraternal" \
             --coordinator "$CARGO_TARGET_DIR/debug/examples/coordinator_fixture" \
             --relay-fixture "$CARGO_TARGET_DIR/debug/examples/relay_fixture" || return
@@ -398,9 +400,8 @@ rust_ios_client_crates() {
 
 # The "iOS compile" row (#580, T4). Type-checks the iOS client crates for the
 # device and the Simulator from Linux, with the same Zig C toolchain as the
-# macOS row (ring, the one C dependency of the proposed extension set, compiles
-# through it), so a break for iOS shows up without kayg@std. Nothing is linked
-# and no Apple SDK is needed. The shipped static libraries are still built on
+# macOS row, so a break in the Rust or C build shows up without kayg@std.
+# The check needs no Apple SDK or link step. We build the shipped static libraries on
 # std (scripts/ios, plan step F2). SKIP off Linux.
 rust_check_ios_compile() {
     local failed=0 target
@@ -443,7 +444,7 @@ rust_check_windows_compile() {
 # The "iOS dependency guard" row (#580, T3). `cargo tree` for aarch64-apple-ios
 # resolves the iOS dependency graph without building anything, so it needs no
 # SDK and no linker. scripts/verify.d/ios-dependency-guard.py fails the row when
-# openssl, sqlx, libsqlite3-sys, aws-lc or tokio's rt-multi-thread are in it.
+# openssl, sqlx, libsqlite3-sys, ring or tokio's rt-multi-thread are in it.
 # Its own tests run first, so a broken checker cannot pass the row.
 rust_check_ios_dependency_guard() {
     local failed=0 crate tree
@@ -458,6 +459,47 @@ rust_check_ios_dependency_guard() {
     tree="$(cargo tree --locked --target aarch64-apple-ios -e normal,features --prefix none --package infraternal-mesh-node --features "$IOS_MESH_NODE_FEATURES")" || return 1
     printf '%s\n' "$tree" | python3 scripts/verify.d/ios-dependency-guard.py || failed=1
     return "$failed"
+}
+
+# Require AWS-LC on native builds (D434) and keep ring out of the browser
+# builds too (#755): AWS-LC does not build for wasm32-unknown-unknown, so the
+# browser packages use pure-Rust crypto, and ring must not come back through a
+# dependency. Resolve the actual Cargo graph: Cargo.lock also lists optional
+# dependencies used only by other targets.
+rust_check_ring_dependency_guard() {
+    local target manifest package failed=0
+    for target in \
+        x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+        x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+        aarch64-apple-darwin x86_64-apple-darwin \
+        aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios \
+        aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android \
+        x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-pc-windows-gnu; do
+        rust_require_no_ring "$target" --target "$target" --workspace || failed=1
+    done
+    # Every package we ship as WebAssembly: the web app's Secrets core and mesh browser peer, and
+    # the browser extension's signer (scripts/build-extension-signature-wasm).
+    for package in infraternal-secrets-wasm infraternal-browser-peer infraternal-sig-wasm; do
+        rust_require_no_ring "$package (wasm32)" --target wasm32-unknown-unknown --package "$package" || failed=1
+    done
+    for manifest in fuzz/Cargo.toml crates/infraternal-mesh/fuzz/Cargo.toml crates/plugins/mesh/fuzz/Cargo.toml; do
+        rust_require_no_ring "$manifest" --manifest-path "$manifest" || failed=1
+    done
+    return "$failed"
+}
+
+# Check packages with build and dev edges too. Cargo tree must resolve
+# successfully even when its inverse lookup would have nothing to print.
+rust_require_no_ring() {
+    local graph="$1" tree
+    shift
+    tree="$(cargo tree --locked --all-features --prefix none --format '{p}' "$@")" || return 1
+    if grep -q '^ring v' <<<"$tree"; then
+        printf 'ring is forbidden in %s (D434)\n' "$graph" >&2
+        cargo tree --locked --all-features -i ring "$@" >&2
+        return 1
+    fi
+    printf 'ring absent: %s\n' "$graph"
 }
 
 # The "browser core" row (#609). Lints and builds the Secrets unlock core for
@@ -475,19 +517,22 @@ rust_check_browser_core() {
 # compiles them; running them waits for those fixes.
 #
 # staging-trust bakes a staging signer into the build and refuses to build without
-# INFRATERNAL_STAGING_PUBLIC_KEY. The row makes one Ed25519 key per target directory
-# and deletes its private half at once, so the key cannot sign anything and the
-# path and contents stay the same between runs (a new key per run would recompile
-# the server every time). Nothing built here ships.
+# INFRATERNAL_STAGING_PUBLIC_KEY, one composite release trust line (#823). The row
+# makes one composite key per target directory with the offline `release_key` tool
+# and deletes its secret half at once, so the key cannot sign anything and the path
+# and contents stay the same between runs (a new key per run would recompile the
+# server every time). Nothing built here ships.
 rust_check_server_features() {
-    local keys key
+    local keys key target
+    target="$(realpath -m -- "${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}")" || return
     # The build script wants an absolute path.
-    keys="$(realpath -m -- "${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}/staging-check")" || return
-    key="$keys/staging.pub"
+    keys="$target/staging-check"
+    key="$keys/staging.trust"
     if [[ ! -s "$key" ]]; then
         mkdir -p -m 0700 "$keys" || return
-        rm -f -- "$keys/staging" "$keys/staging.pub"
-        ssh-keygen -q -t ed25519 -N '' -C '' -f "$keys/staging" || return
+        rm -f -- "$keys/staging" "$key"
+        cargo build --quiet --locked -p infraternal-sig --example release_key || return
+        "$target/debug/examples/release_key" generate "$keys/staging" "$key" staging-check || return
         rm -f -- "$keys/staging"
     fi
     INFRATERNAL_STAGING_PUBLIC_KEY="$key" cargo check --locked -p infraternal-server --all-targets \
@@ -793,6 +838,10 @@ rust_lane_host() {
 # the workspace run builds neither. Its shim lib tests are the gate.
 rust_lane_host_shim_ppu() {
     rust_run_gate "shim process-per-user" cargo test --locked --package infraternal-shim --features process-per-user --lib
+    # The workspace clippy row never builds this feature set, so its lints went unchecked
+    # and 10 errors reached dev (T798-rust-rest, #798).
+    rust_run_gate "shim process-per-user clippy" cargo clippy --locked --package infraternal-shim \
+        --features process-per-user --lib --tests -- -D warnings
 }
 
 # Host lane, group 2.
@@ -857,7 +906,8 @@ rust_lane_scripts_release() {
     rust_run_gate "nightly latency run" python3 scripts/test-nightly-latency.py
     rust_run_gate "Traefik component manifest" python3 -m unittest discover -s scripts/release -p traefik_component_test.py
     rust_run_gate "release component publication" python3 scripts/release/test.py
-    rust_run_gate "release signer" bun test scripts/release/worker.test.ts
+    # The Worker signs with the shared composite signer as wasm (#823); build it first.
+    rust_run_gate "release signer" bash -c 'scripts/build-release-signer-wasm >/dev/null && bun test scripts/release/worker.test.ts'
 }
 
 # Scripts lane, group 2: formatting, lints, policy ratchets and the kits' own tests.
@@ -867,6 +917,8 @@ rust_lane_scripts_checks() {
     rust_run_gate "VT native fmt" zig fmt --check crates/infraternal-shim/native/*.zig
     # What must stay out of the iPhone dependency graph (#580).
     rust_run_gate "iOS dependency guard" rust_check_ios_dependency_guard
+    # Native and fuzz builds use AWS-LC only, never ring (D434, #755). A cargo tree check like the one above.
+    rust_run_gate "native and fuzz crypto providers" rust_check_ring_dependency_guard
     # The head-to-head kit is versioned here, so its own tests gate every change (#260).
     rust_run_gate "head-to-head kit tests" python3 -m unittest discover -s research/head-to-head/kit -p "test_*.py"
     # The Mac signing script runs here against stand-ins for Apple's tools (D321, #580).
@@ -1014,9 +1066,12 @@ rust_verify_fast() {
         rust_lane_collect "$label" "$dir"
     done
     # Needs the cross lane's static binary and the scripts lane's production web build.
+    # The browser extension row needs the same two, so it runs here too (#580).
     if [[ "$mode" == final ]]; then
         CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$cross_target" \
             rust_run_gate "hidden browser app work" verify_hidden_work
+        CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$cross_target" \
+            rust_run_gate "browser extension end to end" verify_extension_e2e
     fi
     rm -rf -- "$dir"
     rust_print_summary
@@ -1029,8 +1084,8 @@ rust_verify_fast() {
 # the gate over several runner slots (`scripts/verify lane <name>`, #798). Each lane gets
 # the whole target directory to itself, so nothing is nested. The cross lane also runs
 # the hidden browser row, building the production web app itself first, because no other
-# lane's output is on its host. Every lane together runs exactly the rows of
-# rust_verify_fast "final" (scripts/test-verify-architecture.py checks it).
+# lane's output is on its host, and then the browser extension row on that same build.
+# Every lane together runs exactly the rows of rust_verify_fast "final" (scripts/test-verify-architecture.py checks it).
 rust_verify_lane() {
     local lane="$1"
     local target="${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}"
@@ -1049,6 +1104,9 @@ rust_verify_lane() {
     if [[ "$lane" == cross ]]; then
         CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$target" \
             rust_run_gate "hidden browser app work" verify_hidden_work_standalone
+        # Reuses the web build the row above just made and the lane's static binary (#580).
+        CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$target" \
+            rust_run_gate "browser extension end to end" verify_extension_e2e
     fi
     rust_print_summary
     printf 'lane %s wall time: %ss\n' "$lane" "$((SECONDS - started))"

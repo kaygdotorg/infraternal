@@ -745,7 +745,7 @@ impl Auth {
         source: IpAddr,
     ) -> std::result::Result<ClaimReceipt, ClaimRefusal> {
         let key = SetupKey::parse(bearer).ok_or(ClaimRefusal::Denied)?;
-        if !key.pin.matches_origin(self.origin()) {
+        if !key.pin.matches_origin(&self.origin()) {
             return Err(ClaimRefusal::Denied);
         }
         let key_id = hash(bearer);
@@ -1058,7 +1058,7 @@ mod tests {
         let secret = Zeroizing::new([23; 32]);
         let bearer = SetupKey::new(
             Uuid::from_bytes(policy.0),
-            EnrollmentPin::new(deployment.0, pin.digest.0, auth.origin()),
+            EnrollmentPin::new(deployment.0, pin.digest.0, &auth.origin()),
             secret.clone(),
         )
         .encode();
@@ -1277,7 +1277,7 @@ mod tests {
         let (winner, loser, receipt) = match (a, b) {
             (Ok(a), Err(ClaimRefusal::Exhausted)) => (&first, &second, a),
             (Err(ClaimRefusal::Exhausted), Ok(b)) => (&second, &first, b),
-            _ => panic!("exactly one machine must be admitted"),
+            _ => panic!("exactly one host must be admitted"),
         };
         let retry = send(winner).await.ok().unwrap();
         assert_eq!(receipt.generation, retry.generation);
@@ -1402,15 +1402,18 @@ mod tests {
         ));
 
         let set_tap = |policy_id| {
-            sqlx::query("UPDATE sessions SET tap_action=? WHERE token_hash=?")
-                .bind(super::super::action_tap::digest(
-                    &TapAction::RevokeJoinKey {
-                        key_id: key_id.clone(),
-                        policy_id,
-                    },
-                ))
-                .bind(&token_hash)
-                .execute(&f.auth.pool)
+            sqlx::query(concat!(
+                "UPDATE sessions SET tap_action=? WHERE token_hash=? AND ",
+                crate::auth::primary_address!()
+            ))
+            .bind(super::super::action_tap::digest(
+                &TapAction::RevokeJoinKey {
+                    key_id: key_id.clone(),
+                    policy_id,
+                },
+            ))
+            .bind(&token_hash)
+            .execute(&f.auth.pool)
         };
         set_tap(Uuid::from_u128(77)).await.unwrap();
         assert!(matches!(
@@ -1429,7 +1432,7 @@ mod tests {
                 .policy(&f.policy)
                 .is_none()
         );
-        let row: (bool, bool) = sqlx::query_as("SELECT k.dead,s.tap_spent FROM api_keys k,sessions s WHERE k.token_hash=? AND s.token_hash=?")
+        let row: (bool, bool) = sqlx::query_as(concat!("SELECT k.dead,s.tap_spent FROM api_keys k,sessions s WHERE k.token_hash=? AND s.token_hash=? AND ", crate::auth::primary_address!("s")))
             .bind(&key_id).bind(&token_hash).fetch_one(&f.auth.pool).await.unwrap();
         assert_eq!(row, (true, true));
         assert!(matches!(

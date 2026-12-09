@@ -56,20 +56,18 @@ impl StringKind {
         let state = match state {
             DcsState::Entry => match byte {
                 0x20..=0x2f => DcsState::Intermediate,
-                0x3a => DcsState::Payload,
+                // `:` before any parameter, or a final byte, ends the header.
+                0x3a | 0x40..=0x7e => DcsState::Payload,
                 0x30..=0x3f => DcsState::Parameters,
-                0x40..=0x7e => DcsState::Payload,
                 _ => state,
             },
             DcsState::Parameters => match byte {
                 0x20..=0x2f => DcsState::Intermediate,
-                0x3a | 0x3c..=0x3f => DcsState::Payload,
-                0x40..=0x7e => DcsState::Payload,
+                0x3a | 0x3c..=0x7e => DcsState::Payload,
                 _ => state,
             },
             DcsState::Intermediate => match byte {
-                0x30..=0x3f => DcsState::Payload,
-                0x40..=0x7e => DcsState::Payload,
+                0x30..=0x7e => DcsState::Payload,
                 _ => state,
             },
             DcsState::Payload => DcsState::Payload,

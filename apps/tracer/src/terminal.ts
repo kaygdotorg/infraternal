@@ -19,7 +19,7 @@ import { Terminal, type Ghostty, type ITheme } from "../vendor/ghostty-web";
 import { loadEngine } from "./engine-wasm";
 import { mountTerminalCursorLayer, type TerminalCursorLayer } from "../../../packages/ui/src/terminal-cursor-layer";
 import { replayedSize, StaleScreenWatch, staleWaitMs, type ScreenSize } from "./stale-screen";
-import { DEFAULT_FONT_ID, fontById, fontStack, loadFont, type MonoFont } from "../../../packages/ui/src/fonts";
+import { DEFAULT_TERMINAL_FONT_ID, fontById, fontStack, loadFont, type MonoFont } from "../../../packages/ui/src/fonts";
 import { installLigatureDrawing, ligaturesEnabled, LIGATURES_EVENT, supportsTextRendering } from "./terminal-ligatures";
 import { terminalTouch } from "./terminal-touch";
 import { selectionColors, THEMES } from "../../../packages/ui/src/themes";
@@ -665,7 +665,7 @@ export class TerminalClient {
     // wait supersedes automatic focus, even if focus later returns to the body.
     const focusIntent = captureFocusIntent(document);
     try {
-      const font = config.font ?? fontById(DEFAULT_FONT_ID)!;
+      const font = config.font ?? fontById(DEFAULT_TERMINAL_FONT_ID)!;
       await TerminalClient.prepareResources(font);
       // A selected new desktop shell needs its input ready before the next key can
       // reach the preceding window (#420). Restores and background opens still
@@ -728,7 +728,7 @@ export class TerminalClient {
   }
 
   /** Warm font, parser and canvas setup during sign-in; no session or socket is opened. */
-  static async prepare(font: MonoFont = fontById(DEFAULT_FONT_ID)!): Promise<void> {
+  static async prepare(font: MonoFont = fontById(DEFAULT_TERMINAL_FONT_ID)!): Promise<void> {
     let warmup = TerminalClient.rendererWarmups.get(font.id);
     if (!warmup) {
       warmup = TerminalClient.prepareResources(font).then(() => {
@@ -1620,7 +1620,7 @@ export class TerminalClient {
     // (a terminal whose access cannot be confirmed), shown as it is.
     this.setStatus(
       reason === ACCESS_ENDED_REASON || reason === ""
-        ? "Access ended, sign in again. The session keeps running on its machine."
+        ? "Access ended, sign in again. The session keeps running on its host."
         : reason,
     );
   }

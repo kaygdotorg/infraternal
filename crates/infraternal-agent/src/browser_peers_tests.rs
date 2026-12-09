@@ -459,3 +459,134 @@ async fn grants_are_checked_and_links_are_bounded() {
     assert!(!peers.close(format!(r#"{{"link":{}}}"#, links[0]).as_bytes()));
     open_link(&mut peers, &Browser::new(host));
 }
+
+/// Terminal frames queued together travel packed (#580 JMESH-PERF): a key's Ack and echo become
+/// one message, order is kept, no message passes one tunnel segment, and a frame larger than a
+/// segment still goes alone and whole.
+#[test]
+fn queued_terminal_frames_are_packed_in_order_within_one_segment() {
+    use infraternal_browser_peer::MAX_SEGMENT_PAYLOAD;
+    let encode = |frame: &Frame<'_>| {
+        let mut raw = Vec::new();
+        encode_frame_into(frame, &mut raw).unwrap();
+        raw
+    };
+    let ack = encode(&Frame::Ack { in_seq_acked: 7 });
+    let echo = encode(&Frame::Output {
+        out_seq: 3,
+        bytes: b"a",
+    });
+    let big_bytes = vec![b'x'; MAX_SEGMENT_PAYLOAD + 10];
+    let big = encode(&Frame::Output {
+        out_seq: 4,
+        bytes: &big_bytes,
+    });
+    let tail = encode(&Frame::Output {
+        out_seq: 4 + big_bytes.len() as u64,
+        bytes: b"b",
+    });
+
+    // The terminal channel queues each frame in its mux envelope.
+    let wrap = |stream: u32, raw: &[u8]| {
+        let mut wrapped = Vec::new();
+        wrap_into(stream, raw, &mut wrapped);
+        wrapped
+    };
+    let (tx, mut rx) = mpsc::channel(TERMINAL_QUEUE);
+    tx.try_send(wrap(1, &echo)).unwrap();
+    let (message, overflow) = pack_queued(wrap(1, &ack), &mut rx);
+    assert!(
+        overflow.is_none() && rx.try_recv().is_err() && message.len() == ack.len() + echo.len() + 2,
+        "a key's Ack and echo travel as one message"
+    );
+
+    let frames = [(1, ack), (1, echo), (3, big), (1, tail)];
+    for (stream, raw) in &frames[1..] {
+        tx.try_send(wrap(*stream, raw)).unwrap();
+    }
+    let mut packed = Vec::new();
+    let (first_stream, first) = &frames[0];
+    let (message_a, overflow_a) = pack_queued(wrap(*first_stream, first), &mut rx);
+    packed.push(message_a);
+    packed.extend(overflow_a);
+    // The oversized frame came back as the overflow; the tail is still queued for the next turn.
+    let tail_frame = rx.try_recv().unwrap();
+    let (message_b, overflow_b) = pack_queued(tail_frame, &mut rx);
+    assert!(overflow_b.is_none());
+    packed.push(message_b);
+    assert_eq!(
+        packed.len(),
+        3,
+        "the oversized frame goes alone between the packed ones"
+    );
+    for message in &packed {
+        assert!(
+            message.len() <= MAX_SEGMENT_PAYLOAD || message.len() == frames[2].1.len() + 1,
+            "only a frame too large on its own passes one segment"
+        );
+    }
+    // The browser reads the concatenated messages as one stream of the same frames, in order.
+    let stream: Vec<u8> = packed.concat();
+    let mut rest = stream.as_slice();
+    let mut seen = Vec::new();
+    while !rest.is_empty() {
+        let decoded = decode_muxed_frame(rest).unwrap();
+        let mut raw = Vec::new();
+        encode_frame_into(&decoded.frame, &mut raw).unwrap();
+        seen.push((decoded.stream_id, raw));
+        rest = &rest[decoded.wire_len..];
+    }
+    assert_eq!(seen, frames.to_vec());
+}
+
+/// A terminal that refills its queue as fast as the link task drains it (a flood of output) must
+/// not keep the task packing: each turn takes at most one segment and one overflow frame, so the
+/// task gets back to the browser's input, interrupts, pings and rekeys (#580, review finding 3).
+#[test]
+fn a_flooding_terminal_gives_the_link_task_back_after_one_segment() {
+    use infraternal_browser_peer::MAX_SEGMENT_PAYLOAD;
+    let mut frame = Vec::new();
+    encode_frame_into(
+        &Frame::Output {
+            out_seq: 1,
+            bytes: &[b'x'; 100],
+        },
+        &mut frame,
+    )
+    .unwrap();
+    let mut wrapped = Vec::new();
+    wrap_into(1, &frame, &mut wrapped);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(TERMINAL_QUEUE);
+    let refill = wrapped.clone();
+    // The producer blocks only while the queue is full, so it refills every slot a turn frees.
+    let producer = std::thread::spawn(move || while tx.blocking_send(refill.clone()).is_ok() {});
+    while rx.len() < TERMINAL_QUEUE {
+        std::thread::yield_now();
+    }
+    for _ in 0..200 {
+        let (message, overflow) = pack_queued(wrapped.clone(), &mut rx);
+        assert!(
+            message.len() <= MAX_SEGMENT_PAYLOAD,
+            "one turn packs at most one segment"
+        );
+        assert!(
+            overflow.is_none_or(|overflow| overflow.len() == wrapped.len()),
+            "and at most one more frame"
+        );
+    }
+    drop(rx);
+    producer.join().unwrap();
+}
+
+/// A lone terminal frame (the common case: one echo per key) leaves in the buffer it was queued
+/// in: packing neither copies nor reallocates it (#580, review finding 4).
+#[test]
+fn a_lone_terminal_frame_is_sent_from_its_own_buffer() {
+    let mut wrapped = Vec::new();
+    wrap_into(1, &[2, 0x13, 7], &mut wrapped);
+    let at = wrapped.as_ptr();
+    let (_tx, mut rx) = mpsc::channel::<Vec<u8>>(TERMINAL_QUEUE);
+    let (message, overflow) = pack_queued(wrapped, &mut rx);
+    assert!(overflow.is_none());
+    assert_eq!(message.as_ptr(), at, "the queued buffer is the message");
+}

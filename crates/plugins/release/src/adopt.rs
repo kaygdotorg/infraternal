@@ -55,7 +55,7 @@ pub struct Plan {
 }
 
 /// The verifier [`install`] uses: (signed `VERSION`, payload, payload name, `SHA256SUMS`,
-/// `SHA256SUMS.sig`) to the signed version. The server passes the compiled-in release keys.
+/// `SHA256SUMS.csig`) to the signed version. The server passes the compiled-in release keys.
 pub type Verify<'a> = &'a dyn Fn(&File, &File, &str, &[u8], &[u8]) -> Result<String, &'static str>;
 
 /// Verify the release folder `source` without changing anything, and say what [`install`]
@@ -115,7 +115,7 @@ pub fn install(
     let mut folder = lock.download()?;
     let mut names = vec![
         ("SHA256SUMS", 65_536),
-        ("SHA256SUMS.sig", 1024),
+        (crate::SIGNATURE_FILE, crate::SIGNATURE_BYTES),
         ("VERSION", 128),
     ];
     names.push((artifact, crate::update::MAX_IMAGE));
@@ -188,7 +188,7 @@ fn verify_source(
 ) -> Result<(String, bool), &'static str> {
     let sums = read(&source.join("SHA256SUMS"), 65_536)?;
     let web = crate::web::listed(&sums);
-    let signature = read(&source.join("SHA256SUMS.sig"), 1024)?;
+    let signature = read(&source.join(crate::SIGNATURE_FILE), crate::SIGNATURE_BYTES)?;
     let version = public(&source.join("VERSION"))?;
     let image = public(&source.join(artifact))?;
     let signed = verify(&version, &image, artifact, &sums, &signature)?;
@@ -207,7 +207,7 @@ fn verify_folder(
     verify: Verify<'_>,
 ) -> Result<(String, File), &'static str> {
     let sums = read(&folder.join("SHA256SUMS"), 65_536)?;
-    let signature = read(&folder.join("SHA256SUMS.sig"), 1024)?;
+    let signature = read(&folder.join(crate::SIGNATURE_FILE), crate::SIGNATURE_BYTES)?;
     let version = open_private(&folder.join("VERSION"))?;
     let image = open_private(&folder.join(artifact))?;
     let signed = verify(&version, &image, artifact, &sums, &signature)?;

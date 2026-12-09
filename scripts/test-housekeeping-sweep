@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# test-housekeeping-sweep: tests for scripts/housekeeping-sweep against throwaway repositories.
+#
+# Each case builds a bare "origin" named infraternal.git, a main checkout and linked worktrees
+# under a temporary directory, then runs the sweep with a fake ssh (HOUSEKEEPING_SSH) whose
+# hosts are local shells with their own HOME. Nothing outside the temporary directory is read
+# or changed: no network, no real build hosts, no real repository.
+#
+# Usage: scripts/test-housekeeping-sweep        (exit 0 when every case passes)
+#
+# Cases (#828, the Neon review of e64808cb38):
+#   - a worktree on a protected local branch (train/*) is kept, branch and all;
+#   - a detached worktree is parsed and removed;
+#   - a --keep-file whose last line has no newline still keeps that entry;
+#   - an unreachable host makes the branch part fail closed (exit 3, nothing deleted);
+#   - an ignored file whose name contains a space keeps its worktree;
+#   - a locked worktree is left alone;
+#   - a checkout whose origin is not infraternal is refused;
+#   - a dry run and --apply choose exactly the same set, and --apply removes idle job targets
+#     on a host while keeping fresh ones.
+set -euo pipefail
+
+sweep="$(cd "$(dirname "$0")" && pwd)/housekeeping-sweep"
+root=$(mktemp -d)
+trap 'rm -rf -- "$root"' EXIT
+pass=0
+fail=0
+
+# check NAME COMMAND...: run a test assertion and count it.
+check() {
+  local name="$1"; shift
+  if "$@"; then pass=$((pass + 1)); echo "ok   $name"
+  else fail=$((fail + 1)); echo "FAIL $name"; fi
+}
+# quiet COMMAND...: run it with stdout dropped (rev-parse --verify prints the SHA it found).
+quiet() { "$@" > /dev/null; }
+has() { grep -q -F -- "$2" <<< "$1"; }
+hasnt() { ! grep -q -F -- "$2" <<< "$1"; }
+
+# The fake ssh: `fake-ssh HOST CMD` runs CMD in a local bash whose HOME is $root/hosts/HOST.
+# A host named "down" fails the way an unreachable netbird peer does.
+mkdir -p "$root/bin" "$root/hosts/up/jobs"
+cat > "$root/bin/fake-ssh" <<EOF
+#!/usr/bin/env bash
+host=\${1%%@*}; host=\${host#*@}; shift
+case "\$host" in down) echo "dial: no such host" >&2; exit 255 ;; esac
+HOME="$root/hosts/\$host" exec bash -c "\$*"
+EOF
+chmod +x "$root/bin/fake-ssh"
+export HOUSEKEEPING_SSH="$root/bin/fake-ssh"
+
+# A unique tag keeps branch names from matching real processes on the machine running the test.
+tag="hkt$$x$RANDOM"
+old='2026-01-01T00:00:00Z'
+export GIT_AUTHOR_DATE=$old GIT_COMMITTER_DATE=$old
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@invalid GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@invalid
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+
+# make_repo DIR: origin + main checkout with dev, one merged origin branch, and these worktrees:
+#   wt-done      merged branch $tag-done, clean, idle      -> removed, local branch deleted
+#   wt-det       detached at dev                          -> removed
+#   wt-train     protected branch train/$tag              -> kept
+#   wt-keep      merged branch $tag-keep, in the keep-file -> kept
+#   wt-notes     merged branch $tag-notes with an ignored "target notes.txt" -> kept
+#   wt-build     merged branch $tag-build with an ignored target/ dir -> removed
+#   wt-locked    merged branch $tag-locked, locked        -> left out
+make_repo() {
+  local d="$1"
+  git init -q --bare "$d/infraternal.git"
+  git init -q -b dev "$d/main"
+  local m="$d/main"
+  printf 'target/\ntarget notes.txt\n' > "$m/.gitignore"
+  echo one > "$m/a"; git -C "$m" add -A; git -C "$m" commit -q -m one
+  git -C "$m" remote add origin "$d/infraternal.git"
+  git -C "$m" branch "$tag-merged"
+  git -C "$m" push -q origin dev "$tag-merged"
+  local w
+  for w in "done" keep notes build locked; do git -C "$m" worktree add -q -b "$tag-$w" "$d/wt-$w" dev; done
+  git -C "$m" worktree add -q -b "train/$tag" "$d/wt-train" dev
+  git -C "$m" worktree add -q --detach "$d/wt-det" dev
+  echo notes > "$d/wt-notes/target notes.txt"
+  mkdir -p "$d/wt-build/target/debug"; echo obj > "$d/wt-build/target/debug/x.o"
+  git -C "$m" worktree lock "$d/wt-locked"
+  # Everything idle: back-date every file, including each worktree's index.
+  find "$d" -exec touch -h -d "$old" {} +
+  git -C "$m" fetch -q origin
+  find "$d" -exec touch -h -d "$old" {} +
+}
+
+run() { "$sweep" --repo "$1/main" --log-dir "$1/logs" "${@:2}" 2>&1; }
+
+# --- Case group 1: dry run versus --apply on one fresh repository, plus job targets. ---
+r="$root/r1"; mkdir -p "$r"; make_repo "$r"
+printf '# kept by the orchestrator\n%s' "$r/wt-keep" > "$r/keep"   # no trailing newline
+mkdir -p "$root/hosts/up/jobs/JOLD/target/debug" "$root/hosts/up/jobs/JNEW/target"
+echo x > "$root/hosts/up/jobs/JOLD/target/debug/x"; echo y > "$root/hosts/up/jobs/JNEW/target/y"
+find "$root/hosts/up/jobs/JOLD" -exec touch -h -d "$old" {} +
+args=(--host up@fake --keep-file "$r/keep" --worktree-idle-hours 1 --target-idle-hours 1)
+
+set +e; dry=$(run "$r" "${args[@]}"); dry_rc=$?; set -e
+check "dry run exits 0" [ "$dry_rc" -eq 0 ]
+check "protected local branch worktree kept" has "$dry" "keep  worktree $r/wt-train (protected branch train/$tag)"
+check "detached worktree parsed" has "$dry" "would remove worktree $r/wt-det detached"
+check "keep-file last line without newline honoured" has "$dry" "keep  worktree $r/wt-keep (keep list)"
+check "ignored name with a space keeps the worktree" has "$dry" "keep  worktree $r/wt-notes (ignored files that are not build output)"
+check "ignored build output does not keep the worktree" has "$dry" "would remove worktree $r/wt-build"
+check "locked worktree left out" hasnt "$dry" "wt-locked"
+check "merged origin branch listed" has "$dry" "would delete branch $tag-merged"
+check "local branch delete listed in dry run" has "$dry" "would delete local-branch $tag-done"
+check "idle job target listed" has "$dry" "would delete target $root/hosts/up/jobs/JOLD/target"
+check "fresh job target not listed" hasnt "$dry" "JNEW"
+check "dry run changed nothing" quiet git -C "$r/main" rev-parse -q --verify --end-of-options "refs/heads/$tag-done"
+
+set +e; wet=$(run "$r" --apply "${args[@]}"); wet_rc=$?; set -e
+check "apply exits 0" [ "$wet_rc" -eq 0 ]
+picks() { sed -n -E 's/^.*(would delete|would remove|DELETED|REMOVED) (branch|local-branch|worktree|target) ([^ ]+).*$/\2 \3/p' <<< "$1" | sort; }
+check "dry run and --apply choose the same set" [ "$(picks "$dry")" = "$(picks "$wet")" ]
+check "apply removed the detached worktree" [ ! -e "$r/wt-det" ]
+check "apply kept the train worktree and branch" quiet git -C "$r/main" rev-parse -q --verify --end-of-options "refs/heads/train/$tag"
+check "apply kept the notes worktree" [ -e "$r/wt-notes/target notes.txt" ]
+check "apply deleted the merged local branch" bash -c "! git -C '$r/main' rev-parse -q --verify 'refs/heads/$tag-done'"
+check "apply deleted the merged origin branch" bash -c "! git -C '$r/infraternal.git' rev-parse -q --verify 'refs/heads/$tag-merged'"
+check "apply kept origin dev" quiet git -C "$r/infraternal.git" rev-parse -q --verify --end-of-options refs/heads/dev
+check "apply deleted the idle target" [ ! -e "$root/hosts/up/jobs/JOLD/target" ]
+check "apply kept the fresh target" [ -e "$root/hosts/up/jobs/JNEW/target/y" ]
+check "restore log has SHAs" grep -q -E "REMOVED worktree $r/wt-det detached [0-9a-f]{40}" "$r"/logs/sweep-*.log
+
+# --- Case group 2: an unreachable host fails closed. ---
+r="$root/r2"; mkdir -p "$r"; make_repo "$r"
+set +e; out=$(run "$r" --apply --host down@fake --worktree-idle-hours 1); rc=$?; set -e
+check "unreachable host: exit 3" [ "$rc" -eq 3 ]
+check "unreachable host: branch part skipped" has "$out" "== branches: skipped"
+check "unreachable host: origin branch kept" quiet git -C "$r/infraternal.git" rev-parse -q --verify --end-of-options "refs/heads/$tag-merged"
+check "unreachable host: local branch kept" quiet git -C "$r/main" rev-parse -q --verify --end-of-options "refs/heads/$tag-done"
+check "unreachable host: says why" has "$out" "keep  local-branch $tag-done (process lists incomplete)"
+
+# --- Case group 3: another project's checkout is refused. ---
+r="$root/r3"; mkdir -p "$r"
+git init -q -b dev "$r/other"; echo x > "$r/other/x"; git -C "$r/other" add -A; git -C "$r/other" commit -q -m x
+git -C "$r/other" remote add origin "$r/someproject.git"
+set +e; out=$("$sweep" --repo "$r/other" --log-dir "$r/logs" --host up@fake 2>&1); rc=$?; set -e
+check "non-infraternal origin refused" [ "$rc" -eq 2 ]
+check "non-infraternal origin named" has "$out" "origin is not infraternal"
+
+echo "passed $pass, failed $fail"
+[ "$fail" -eq 0 ]

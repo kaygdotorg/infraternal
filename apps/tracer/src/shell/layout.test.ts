@@ -117,7 +117,7 @@ test("phone projection shows one focused slot while desktop drop keeps a stable 
   layout.open(terminal("first"));
   layout.open(terminal("second"), "split-down");
   const active = layout.active();
-  const viewport = { width: 500, height: 400, gap: 12, inset: 12, minHeight: 54, compact: false, minWidth: () => 200 };
+  const viewport = { width: 500, height: 400, minHeight: 54, compact: false, minWidth: () => 200 };
   const desktop = projectStrip(active, viewport);
   const [, slot] = desktop.columns[0]!.windows;
   expect(slot?.window.id).toBe(active.focus!);

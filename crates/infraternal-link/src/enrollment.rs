@@ -255,82 +255,82 @@ impl JoinRefusalReason {
     pub const fn plain_message(self) -> &'static str {
         match self {
             Self::InvitationInvalid => {
-                "The server refused this machine join: the invitation is invalid, expired, or already used (invitation_invalid)."
+                "The server refused this host join: the invitation is invalid, expired, or already used (invitation_invalid)."
             }
             Self::InvalidCsrEncoding => {
-                "The server refused this machine join: the certificate request encoding was invalid (invalid_csr_encoding)."
+                "The server refused this host join: the certificate request encoding was invalid (invalid_csr_encoding)."
             }
             Self::InvalidCsr => {
-                "The server refused this machine join: the certificate request was invalid (invalid_csr)."
+                "The server refused this host join: the certificate request was invalid (invalid_csr)."
             }
             Self::InvalidPublicKey => {
-                "The server refused this machine join: the machine public key was invalid (invalid_public_key)."
+                "The server refused this host join: the host public key was invalid (invalid_public_key)."
             }
             Self::KeyMismatch => {
-                "The server refused this machine join: the machine key did not match the approved invitation (key_mismatch)."
+                "The server refused this host join: the host key did not match the approved invitation (key_mismatch)."
             }
             Self::CaLocked => {
-                "The server refused this machine join: the server's certificate authority is locked (ca_locked)."
+                "The server refused this host join: the server's certificate authority is locked (ca_locked)."
             }
             Self::SigningFailed => {
-                "The server refused this machine join: the server could not sign the machine certificate (signing_failed)."
+                "The server refused this host join: the server could not sign the host certificate (signing_failed)."
             }
             Self::RedeemFailed => {
-                "The server refused this machine join: the server could not record the machine certificate (redeem_failed)."
+                "The server refused this host join: the server could not record the host certificate (redeem_failed)."
             }
             Self::PostCommitAdmission => {
-                "The server refused this machine join: the issued certificate was not admitted (post_commit_admission)."
+                "The server refused this host join: the issued certificate was not admitted (post_commit_admission)."
             }
             Self::RateLimited => {
-                "The server refused this machine join: too many join requests at once (rate_limited)."
+                "The server refused this host join: too many join requests at once (rate_limited)."
             }
             Self::RequestTimeout => {
-                "The machine join timed out while contacting the server (request_timeout)."
+                "The host join timed out while contacting the server (request_timeout)."
             }
             Self::InvalidModeUid => {
-                "The server refused this machine join: the approved join mode or user ID was invalid (invalid_mode_uid)."
+                "The server refused this host join: the approved join mode or user ID was invalid (invalid_mode_uid)."
             }
             Self::InvalidKeyDigest => {
-                "The server refused this machine join: the approved key fingerprint was invalid (invalid_key_digest)."
+                "The server refused this host join: the approved key fingerprint was invalid (invalid_key_digest)."
             }
             Self::InvalidReceiptToken => {
-                "The server refused this machine join: the approval token was invalid (invalid_receipt_token)."
+                "The server refused this host join: the approval token was invalid (invalid_receipt_token)."
             }
             Self::HostConflictOrSessionExpired => {
-                "The server refused this machine join: the approving session expired or the machine ID is already in use (host_conflict_or_session_expired)."
+                "The server refused this host join: the approving session expired or the machine ID is already in use (host_conflict_or_session_expired)."
             }
             Self::ReceiptDenied => {
-                "The server refused this machine join: the approval receipt could not be issued (receipt_denied)."
+                "The server refused this host join: the approval receipt could not be issued (receipt_denied)."
             }
             Self::StorageUnavailable => {
-                "The server could not complete this machine join: server storage was unavailable (storage_unavailable)."
+                "The server could not complete this host join: server storage was unavailable (storage_unavailable)."
             }
             Self::IssuerUnavailable => {
-                "The server could not complete this machine join: certificate authority metadata was unavailable (issuer_unavailable)."
+                "The server could not complete this host join: certificate authority metadata was unavailable (issuer_unavailable)."
             }
             Self::RemoteUnavailable => {
-                "The server could not complete this machine join: remote enrollment is not configured (remote_unavailable)."
+                "The server could not complete this host join: remote enrollment is not configured (remote_unavailable)."
             }
             Self::ServerClockError => {
-                "The server could not complete this machine join: the server clock is invalid (server_clock_error)."
+                "The server could not complete this host join: the server clock is invalid (server_clock_error)."
             }
             Self::CertificateNotYetValid => {
-                "This machine rejected the new certificate because its clock is behind the server's clock (certificate_not_yet_valid)."
+                "This host rejected the new certificate because its clock is behind the server's clock (certificate_not_yet_valid)."
             }
             Self::CertificateExpired => {
-                "This machine rejected the new certificate because its clock is ahead of the server's clock or the certificate expired (certificate_expired)."
+                "This host rejected the new certificate because its clock is ahead of the server's clock or the certificate expired (certificate_expired)."
             }
             Self::CertificateChainInvalid => {
-                "This machine rejected the new certificate because it did not verify against the server's CA (certificate_chain_invalid)."
+                "This host rejected the new certificate because it did not verify against the server's CA (certificate_chain_invalid)."
             }
             Self::CertificateKeyMismatch => {
-                "This machine rejected the new certificate because it did not match this machine's key (certificate_key_mismatch)."
+                "This host rejected the new certificate because it did not match this host's key (certificate_key_mismatch)."
             }
             Self::UidMismatch => {
-                "This machine rejected the join reply because the execution user ID did not match (uid_mismatch)."
+                "This host rejected the join reply because the execution user ID did not match (uid_mismatch)."
             }
             Self::InvitationMismatch => {
-                "This machine rejected the server's approval reply because it did not match the join request (invitation_mismatch)."
+                "This host rejected the server's approval reply because it did not match the join request (invitation_mismatch)."
             }
             Self::HandoffInvalid => {
                 "The privileged install helper rejected the local handoff from infraternal up (handoff_invalid)."
@@ -342,7 +342,7 @@ impl JoinRefusalReason {
                 "The HTTPS join request to the server did not finish (http_exchange_failed)."
             }
             Self::InvalidServerReply => {
-                "This machine could not read the server's join reply (invalid_server_reply)."
+                "This host could not read the server's join reply (invalid_server_reply)."
             }
             Self::ExistingIdentityMismatch => {
                 "The local infraternal identity file did not match the join invitation (existing_identity_mismatch)."
@@ -358,7 +358,7 @@ impl JoinRefusalReason {
     pub const fn recovery_hint(self) -> &'static str {
         match self {
             Self::CertificateNotYetValid | Self::CertificateExpired => {
-                "Sync this machine's clock (for example with NTP), then run infraternal up again."
+                "Sync this host's clock (for example with NTP), then run infraternal up again."
             }
             Self::CaLocked => {
                 "Ask a server administrator to unlock the certificate authority, then run infraternal up again."

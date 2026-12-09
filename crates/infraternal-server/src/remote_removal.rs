@@ -186,7 +186,7 @@ impl Removal {
         }
         // Recheck registration, host and owner authority in the write. Clear any older
         // per-action grant: renewing `fresh` must never make that grant usable again.
-        let changed = sqlx::query("UPDATE sessions SET fresh=MAX(?,unixepoch()),tap_action=NULL,tap_spent=1 WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch()) AND EXISTS(SELECT 1 FROM users WHERE id=sessions.user_id AND removed_at IS NULL) AND EXISTS(SELECT 1 FROM passkeys WHERE user_id=sessions.user_id AND id=?) AND EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=sessions.user_id AND revoked_at IS NULL)")
+        let changed = sqlx::query(concat!("UPDATE sessions SET fresh=MAX(?,unixepoch()),tap_action=NULL,tap_spent=1 WHERE token_hash=? AND ", crate::auth::primary_address!(), " AND user_id=? AND unlocked=1 AND expires>MAX(?,unixepoch()) AND ?>MAX(?,unixepoch()) AND EXISTS(SELECT 1 FROM users WHERE id=sessions.user_id AND removed_at IS NULL) AND EXISTS(SELECT 1 FROM passkeys WHERE user_id=sessions.user_id AND id=?) AND EXISTS(SELECT 1 FROM remote_hosts WHERE id=? AND owner_id=sessions.user_id AND revoked_at IS NULL)"))
             .bind(live_now).bind(hash).bind(&entry.user).bind(live_now)
             .bind(entry.expires.min(verified.expires()))
             .bind(live_now)
@@ -606,7 +606,7 @@ impl Removal {
         let mut tx = self.pool.begin().await?;
         let (name, _) = Self::forget_record(&mut tx, person, host).await?;
         Ok(
-            json!({"dry_run":true,"host_id":host,"host":name,"label":format!("Forget {name}"),"effect":"Forgetting removes this host from the list and stops cleanup retries. Cleanup already sent to the machine may still finish. The audit record stays. If the infraternal agent is still installed, sign in to the machine and uninstall it the way it was installed. For a manual install, stop and remove its service unit, then delete its agent files and identity key."}),
+            json!({"dry_run":true,"host_id":host,"host":name,"label":format!("Forget {name}"),"effect":"Forgetting removes this host from the list and stops cleanup retries. Cleanup already sent to the host may still finish. The audit record stays. If the infraternal agent is still installed, sign in to the host and uninstall it the way it was installed. For a manual install, stop and remove its service unit, then delete its agent files and identity key."}),
         )
     }
 
@@ -872,7 +872,7 @@ impl Removal {
                 // Owner, host and session are rechecked under the writer lock, and the admin
                 // window by both clocks (`fresh_session_tx`), so a logout, role loss or the
                 // window closing after the dry run refuses the removal.
-                let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id JOIN remote_hosts h ON h.owner_id=u.id WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND h.id=? AND h.revoked_at IS NULL)")
+                let allowed: bool = sqlx::query_scalar(concat!("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id JOIN remote_hosts h ON h.owner_id=u.id WHERE s.token_hash=? AND ", crate::auth::primary_address!("s"), " AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND h.id=? AND h.revoked_at IS NULL)"))
                     .bind(&entry.hash).bind(&entry.user).bind(live).bind(entry.host.as_bytes().as_slice()).fetch_one(&mut *tx).await?;
                 if !allowed || entry.expires <= live {
                     return Err(crate::auth::Error::Denied);
@@ -1216,8 +1216,7 @@ fn outcome(
                 )
             }
             _ if installation.is_none() => (
-                "choose Forget if you've already uninstalled infraternal from the machine"
-                    .to_owned(),
+                "choose Forget if you've already uninstalled infraternal from the host".to_owned(),
                 None,
             ),
             _ => {

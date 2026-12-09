@@ -1551,6 +1551,8 @@ fn audit_kill9_mid_write_keeps_every_acknowledged_row() {
 }
 
 /// The audit file bytes up to the end of data, without the zero padding.
+/// Only the Linux-only audit tests read it.
+#[cfg(target_os = "linux")]
 fn audit_data(path: &std::path::Path) -> Vec<u8> {
     let mut data = std::fs::read(path).unwrap();
     let end = Audit::data_end(&File::open(path).unwrap()).unwrap();

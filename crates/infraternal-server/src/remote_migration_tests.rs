@@ -244,6 +244,7 @@ async fn release_migration_history_is_complete_for_production_and_fresh_schemas(
     }
 }
 
+/// The host-join migration keeps 900 s invitations that already exist and allows new 600 s ones.
 #[tokio::test]
 async fn machine_join_migration_preserves_nine_hundred_second_invitations_and_allows_six_hundred() {
     let pool = SqlitePoolOptions::new()
@@ -293,7 +294,7 @@ async fn machine_join_migration_preserves_nine_hundred_second_invitations_and_al
         .bind([7_u8; 32].as_slice())
         .execute(&pool)
         .await
-        .expect("a machine receipt uses the approved ten-minute expiry");
+        .expect("a host receipt uses the approved ten-minute expiry");
     let machine_expiry: i64 =
         sqlx::query_scalar("SELECT expires_at FROM remote_join_tokens WHERE host_id=?")
             .bind(machine_host.as_bytes().as_slice())
@@ -1150,6 +1151,10 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     expected.push(("table".into(), "credential_proxy_grants".into()));
     expected.push(("table".into(), "credential_proxy_nodes".into()));
     expected.push(("index".into(), "credential_proxy_grants_program".into()));
+    // Web Push subscriptions and kinds (#770); the VAPID key is a file, not a table.
+    expected.push(("table".into(), "push_preferences".into()));
+    expected.push(("table".into(), "push_subscriptions".into()));
+    expected.push(("index".into(), "push_subscriptions_user".into()));
     // The setup-key migration adds the display tables and their retention indexes.
     for table in [
         "api_join_claim_replay",
@@ -1186,6 +1191,17 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
         expected.push(("index".into(), index.into()));
     }
     expected.push(("trigger".into(), "api_keys_assign_inventory".into()));
+    // "Move to a new address" (D478): the move record, the machines that confirmed it, and
+    // which address each browser session belongs to.
+    expected.push(("table".into(), "server_moves".into()));
+    expected.push(("table".into(), "server_move_hosts".into()));
+    for index in [
+        "server_moves_one_open",
+        "server_moves_started",
+        "sessions_address",
+    ] {
+        expected.push(("index".into(), index.into()));
+    }
     expected.sort();
     assert_eq!(
         schema_objects(&pool).await,

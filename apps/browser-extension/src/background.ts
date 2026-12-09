@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Admit only approved product tabs and stop all peer traffic on pause, revoke, or tab departure. */
-import { extension, hostGrant, origin, type Port } from "./browser";
+import { extension, type Port } from "./browser";
+import { ensureBridge, forgetDeployment, readDeployment, type Deployment } from "./deployment";
 import { EXTENSION_CHANNEL, MAX_REVOKED_PROFILES, isMuxBuffer, isProfileId, readRequest, record, requestLane, type Request } from "./channel";
 import { openExtensionPeer } from "./engine";
 import { ExtensionPeer } from "./peer";
@@ -8,6 +9,29 @@ import { createProfile, readProfile, saveProfile, sign, type Profile } from "./p
 
 /** Stop callbacks for open and still-admitting terminal ports. */
 const terminals = new Map<() => void, string>();
+
+/** Stop callbacks for every admitted port, with the server origin it was admitted for. */
+const admitted = new Map<() => void, string>();
+
+/**
+ * The chosen server's origin as this worker last learned it, kept in step synchronously so every message can be checked
+ * without a storage read. `known` turns true on the first read; from then on storage changes are the only writer.
+ */
+const chosen: { known: boolean; origin?: string } = { known: false };
+
+/** Whether ports admitted for `origin` may still act: false once the chosen server is known to be another, or none. */
+const stillChosen = (origin: string): boolean => !chosen.known || chosen.origin === origin;
+
+/**
+ * The chosen server changed to `origin` (or to none). Stop every port admitted for another origin: terminals, ports
+ * still naming their first action inside the opening deadline, and controls waiting behind a profile write. The
+ * per-message and per-control checks in `admit` cover work already past this sweep.
+ */
+function choiceChanged(origin: string | undefined): void {
+  chosen.known = true;
+  chosen.origin = origin;
+  for (const [stop, admittedFor] of [...admitted]) if (admittedFor !== origin) stop();
+}
 
 /** Serialize profile writes from multiple tabs so pause and sign-out cannot be lost. */
 let profileChange: Promise<unknown> = Promise.resolve();
@@ -30,12 +54,21 @@ interface Enrollment {
 /** Keep the enrollment generation through its serialized storage commit. */
 let enrollment: Enrollment | undefined;
 
+/** How long one enrollment may take from the page's ticket to the server's answer. */
+const REDEEM_MS = 10_000;
+
 /** Bound admitted work across all product tabs. The isolated script validates before opening a port. */
 const limits = { terminal: 32, control: 8, stop: 8 };
 /** Count live ports by lane so stops retain their own capacity. */
 const active = { terminal: 0, control: 0, stop: 0 };
 /** Count only ports that have yet to name their first action. */
 let opening = 0;
+/**
+ * Ports that passed the browser checks but wait for the chosen server to be read. They count toward the same cap as
+ * `opening`: on a cold worker start every port waits on that first read, and without counting them a burst of
+ * connects would all see an empty count and pass the cap.
+ */
+let waiting = 0;
 
 /** Put every profile write behind the last one, even if the last write failed. */
 function changeProfile<T>(change: () => Promise<T>): Promise<T> {
@@ -63,24 +96,36 @@ function rememberScopedStops(pending: Enrollment, ids: readonly string[]): void 
   }
 }
 
-/** Invoke only from the toolbar gesture so the browser can grant the optional host access. */
-async function openProduct(request: boolean): Promise<void> {
-  if (!origin || !hostGrant) return;
-  const allowed = request
-    ? await extension.permissions.request(hostGrant)
-    : await extension.permissions.contains(hostGrant);
-  if (!allowed) return;
-  const scripts = await extension.scripting.getRegisteredContentScripts({ ids: [EXTENSION_CHANNEL] });
-  if (!scripts.length) {
-    try {
-      await extension.scripting.registerContentScripts([{
-        id: EXTENSION_CHANNEL, matches: hostGrant.origins, js: ["content.js"], runAt: "document_start",
-      }]);
-    } catch (error) {
-      if (!(await extension.scripting.getRegisteredContentScripts({ ids: [EXTENSION_CHANNEL] })).length) throw error;
-    }
+/**
+ * The toolbar button and its shortcut. With a server chosen and allowed, open it. Otherwise open the setup page, which
+ * asks for the address (suggesting the tab the person was on) and asks the browser for access on a real button press:
+ * a permission prompt needs a user gesture, and a page button is the one gesture every Chromium-based browser and
+ * Firefox pass through reliably.
+ */
+async function openProduct(from?: string): Promise<void> {
+  const deployment = await ensureBridge();
+  if (deployment) {
+    await extension.tabs.create({ url: new URL("/?browser-extension", deployment.origin).href });
+    return;
   }
-  await extension.tabs.create({ url: new URL("/?browser-extension", origin).href });
+  const chosen = await readDeployment();
+  const suggestion = chosen?.origin ?? from;
+  await extension.tabs.create({ url: extension.runtime.getURL("setup.html") + (suggestion ? `#${encodeURIComponent(suggestion)}` : "") });
+}
+
+/**
+ * The product's Disconnect: give back the host access for `deployment`, unregister its page script and forget the
+ * choice, so nothing of this server stays granted (#784, owner 2026-12-09: "unpairing removes the permission"). Only
+ * while it is still the chosen server, so a late Disconnect from an old address cannot undo a newer choice.
+ *
+ * The worker stops treating it as chosen at once, before the first await of the forget: every port admitted for it
+ * closes, and a tab of it that connects meanwhile is refused (Neon review of jext-perm2, P2-1). The storage change that
+ * follows confirms "none", or names the newer server if one was chosen meanwhile (`forgetDeployment` keeps that one).
+ */
+async function forgetIfChosen(deployment: Deployment): Promise<void> {
+  if ((await readDeployment())?.origin !== deployment.origin || !stillChosen(deployment.origin)) return;
+  choiceChanged(undefined);
+  await forgetDeployment(deployment).catch(() => {});
 }
 
 /** Close peers synchronously before saving a new profile state. */
@@ -124,6 +169,10 @@ async function control(message: Request, receipt?: EnrollmentReceipt): Promise<u
       if (profile) await saveProfile({ ...profile, paused: true });
       return { paused: true };
     }
+    case "disconnect":
+      // The key goes when it is the one being disconnected; `admit` then gives back the server's access either way.
+      if (profile && (profile.id === message.id || (receipt && matchesEnrollmentReceipt(profile, receipt)))) await saveProfile();
+      return {};
     case "resume":
       if (!profile?.id || message.id !== profile.id) throw new Error("Browser profile changed");
       await saveProfile({ ...profile, paused: false });
@@ -157,11 +206,11 @@ async function readApproval(response: Response, signal: AbortSignal): Promise<st
 }
 
 /** Obtain a receipt without writing local authority before the initiating tab sees it. */
-async function prepareEnrollment(ticket: string, signal: AbortSignal): Promise<Profile & { id: string }> {
-  if (!origin || !hostGrant) throw new Error("Deployment access unavailable");
+async function prepareEnrollment(deployment: Deployment, ticket: string, signal: AbortSignal): Promise<Profile & { id: string }> {
+  const { origin } = deployment;
   await profileChange;
   const profile = await readProfile();
-  if (!profile || profile.id || !(await extension.permissions.contains(hostGrant))) throw new Error("Invalid approval");
+  if (!profile || profile.id || !(await extension.permissions.contains(deployment.grant))) throw new Error("Invalid approval");
   const body = JSON.stringify({ public_key: profile.publicKey });
   const proof = await sign(profile, origin, "redeem", ticket, body);
   signal.throwIfAborted();
@@ -175,16 +224,64 @@ async function prepareEnrollment(ticket: string, signal: AbortSignal): Promise<P
   return { ...profile, id, paused: false };
 }
 
-/** Bind a port to one terminal or one profile operation and refuse untrusted binary input. */
+/**
+ * Check a new page port against the chosen server, then hand it to `admit`.
+ *
+ * The browser checks come first and are synchronous. The chosen server is read from memory after the first port, but
+ * that read is still a promise, and the page's first message can arrive before it settles. So the port's listeners
+ * are attached at once and whatever arrives early is replayed to `admit` in order. A port from any other origin, or
+ * before setup, is disconnected without being read.
+ *
+ * Invariants: a waiting port holds one place under the cap (`waiting`) and gives it back exactly once, however it
+ * ends. A port dropped here is marked gone before it is disconnected, because disconnecting from this side does not
+ * fire this side's onDisconnect: without the mark, admission would still run later and replay what was buffered.
+ */
 function accept(port: Port): void {
-  if (!origin || !hostGrant || opening >= 16 || port.name !== EXTENSION_CHANNEL || port.sender?.frameId !== 0 ||
-    !port.sender.tab || port.sender.tab.incognito || !port.sender.url ||
-    new URL(port.sender.url).origin !== origin) {
+  if (opening + waiting >= 16 || port.name !== EXTENSION_CHANNEL || port.sender?.frameId !== 0 ||
+    !port.sender.tab || port.sender.tab.incognito || !port.sender.url) {
     port.disconnect();
     return;
   }
-  const approvedOrigin = origin;
-  const approvedGrant = hostGrant;
+  const sender = new URL(port.sender.url).origin;
+  /** At most a request and its confirm can arrive before admission; more is a misbehaving page. */
+  const early: unknown[] = [];
+  let onMessage: ((message: unknown) => void) | undefined;
+  let onDisconnect: (() => void) | undefined;
+  let gone = false;
+  waiting++;
+  let released = false;
+  /** Gives this port's waiting place back, once. */
+  const release = (): void => { if (!released) { released = true; waiting--; } };
+  /** Drops the port before admission: nothing buffered is ever replayed. */
+  const drop = (): void => { gone = true; early.length = 0; release(); port.disconnect(); };
+  port.onMessage.addListener((message) => {
+    if (onMessage) onMessage(message);
+    else if (gone) return;
+    else if (early.length < 4) early.push(message);
+    else drop();
+  });
+  port.onDisconnect.addListener(() => { gone = true; release(); onDisconnect?.(); });
+  void readDeployment().then((deployment) => {
+    if (gone) return;
+    // The first read seeds the synchronous copy; later reads may be an older cached answer, so they never overwrite it.
+    if (!chosen.known) { chosen.known = true; chosen.origin = deployment?.origin; }
+    if (!deployment || sender !== deployment.origin || !stillChosen(deployment.origin)) { drop(); return; }
+    // `admit` takes over the count (`opening`) in the same turn, so the cap never sees a gap or a double count.
+    release();
+    admit({
+      name: port.name,
+      postMessage: (message) => port.postMessage(message),
+      disconnect: () => port.disconnect(),
+      onMessage: { addListener(listener) { onMessage = listener; for (const message of early.splice(0)) listener(message); } },
+      onDisconnect: { addListener(listener) { onDisconnect = listener; } },
+    }, deployment);
+  }, drop);
+}
+
+/** Bind an admitted port to one terminal or one profile operation and refuse untrusted binary input. */
+function admit(port: Port, deployment: Deployment): void {
+  const approvedOrigin = deployment.origin;
+  const approvedGrant = deployment.grant;
 
   let current: ExtensionPeer | undefined;
   let confirm: ((id: string) => void) | undefined;
@@ -205,15 +302,19 @@ function accept(port: Port): void {
     else if (!holdLane) active[lane]--;
     cancel?.();
     terminals.delete(stop);
+    admitted.delete(stop);
     if (current) current.stop();
     else if (!disconnected) port.disconnect();
   };
+  admitted.set(stop, approvedOrigin);
   port.onDisconnect.addListener(() => {
     disconnected = true;
     stop();
   });
   port.onMessage.addListener((raw) => {
     if (closed) return;
+    // Checked on every message: the chosen server may have changed since this port was admitted.
+    if (!stillChosen(approvedOrigin)) { stop(); return; }
     const message = record(raw);
     if (!message) return;
     if (lane) {
@@ -246,6 +347,7 @@ function accept(port: Port): void {
           if (!closed && lane) active[lane]--;
           closed = true;
           terminals.delete(stop);
+          admitted.delete(stop);
         }
         if (disconnected) return;
         try { port.postMessage(event); }
@@ -261,14 +363,16 @@ function accept(port: Port): void {
       const operation: Enrollment = { controller: new AbortController(), committing: false };
       enrollment = operation;
       const signal = operation.controller.signal;
-      const deadline = setTimeout(stop, 2000);
+      // Signing (ML-DSA in WebAssembly) plus one server round trip. 1.3 s was measured on a loaded build host, so a
+      // 2 s bound failed real links there; 10 s still ends well inside the ticket's 60 s life on the server.
+      const deadline = setTimeout(stop, REDEEM_MS);
       cancel = () => {
         clearTimeout(deadline);
         operation.controller.abort();
         if (!operation.committing && enrollment === operation) enrollment = undefined;
       };
       signal.addEventListener("abort", stop, { once: true });
-      void prepareEnrollment(request.ticket, signal).then((profile) => {
+      void prepareEnrollment(deployment, request.ticket, signal).then((profile) => {
         signal.throwIfAborted();
         const receipt = { id: profile.id, publicKey: profile.publicKey };
         operation.receipt = receipt;
@@ -305,7 +409,7 @@ function accept(port: Port): void {
     }
 
     let stoppedReceipt: EnrollmentReceipt | undefined;
-    if (request.type === "pause" || request.type === "signed-out") {
+    if (request.type === "pause" || request.type === "signed-out" || request.type === "disconnect") {
       const pending = enrollment;
       const pendingId = pending?.receipt?.id;
       const target = request.ids ?? request.id;
@@ -323,9 +427,18 @@ function accept(port: Port): void {
       if (id !== undefined) stopTerminals(id);
     }
     holdLane = true;
-    const change = changeProfile(() => control(request, stoppedReceipt));
+    // A control can wait behind earlier profile writes. A server change among them ends its authority, even though an
+    // ordinary close of its tab does not (a sign-out from a closing tab must still apply).
+    const change = changeProfile(() => {
+      if (!stillChosen(approvedOrigin)) throw new Error("Browser profile changed");
+      return control(request, stoppedReceipt);
+    });
     void change.then(
-      (result) => { if (!closed) port.postMessage({ type: "result", result }); },
+      (result) => {
+        if (!closed) port.postMessage({ type: "result", result });
+        // After the reply, so the page hears it before its bridge loses access.
+        if (request.type === "disconnect") void forgetIfChosen(deployment);
+      },
       () => { if (!closed) port.postMessage({ type: "refused" }); },
     ).catch(() => {}).finally(() => {
       active[nextLane]--;
@@ -335,13 +448,37 @@ function accept(port: Port): void {
 }
 
 extension.runtime.onConnect.addListener(accept);
-extension.action.onClicked.addListener(() => { void openProduct(true).catch(() => {}); });
+/** A toolbar click may come from any tab: an HTTPS address there is only a suggestion for the setup page. */
+const suggestFrom = (url?: string): string | undefined => {
+  try { return url && new URL(url).protocol === "https:" ? new URL(url).origin : undefined; } catch { return undefined; }
+};
+extension.action.onClicked.addListener((tab) => { void openProduct(suggestFrom(tab?.url)).catch(() => {}); });
 extension.commands.onCommand.addListener((command) => {
-  if (command === "open-product") void openProduct(false).catch(() => {});
+  if (command === "open-product") void openProduct().catch(() => {});
 });
-extension.permissions.onRemoved.addListener(({ origins }) => {
-  if (hostGrant && origins?.includes(hostGrant.origins[0]!)) {
+// Access granted from the browser's site-access menu instead of the setup page still installs the bridge.
+extension.permissions.onAdded.addListener(() => { void ensureBridge().catch(() => {}); });
+// After an install, an update or a reload of the unpacked folder, put the bridge back into tabs already open.
+extension.runtime.onInstalled.addListener(() => { void ensureBridge().catch(() => {}); });
+extension.runtime.onStartup.addListener(() => { void ensureBridge().catch(() => {}); });
+extension.permissions.onRemoved.addListener(() => {
+  // Any removal may be the chosen server's: stop first, then let ensureBridge find out what is still allowed.
+  void readDeployment().then(async (deployment) => {
+    if (deployment && await extension.permissions.contains(deployment.grant)) return;
     enrollment?.controller.abort();
     stopTerminals();
-  }
+  });
+});
+// The setup page chose another server (or forgot this one): a link key made for one server is never offered to
+// another, so it goes, and the bridge follows the new choice.
+extension.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !("deployment" in changes)) return;
+  // Saving the same server again is not a change: the link stays.
+  if (changes.deployment?.oldValue === changes.deployment?.newValue) return;
+  const next = changes.deployment?.newValue;
+  enrollment?.controller.abort();
+  stopTerminals();
+  choiceChanged(typeof next === "string" ? next : undefined);
+  void changeProfile(() => saveProfile()).catch(() => {});
+  void ensureBridge().catch(() => {});
 });

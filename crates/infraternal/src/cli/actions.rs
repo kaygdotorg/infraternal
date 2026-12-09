@@ -58,7 +58,11 @@ fn factories() -> &'static [PluginFactory] {
             id: infraternal_plugin_release::descriptor::DESCRIPTOR.id,
             build: release_plugin,
         },
-        #[cfg(feature = "plugin-server")]
+        // The server runs only on Linux (D20). The macOS host build still links the server
+        // crate, because `desktop` needs its app-window relay, but a Mac must not offer
+        // `server`, `server init` (which would write a systemd unit) or a "server" row in
+        // `status` (#802).
+        #[cfg(all(feature = "plugin-server", not(target_os = "macos")))]
         PluginFactory {
             id: infraternal_server::cli::ID,
             build: infraternal_server::cli::plugin,
@@ -143,7 +147,7 @@ fn release_plugin() -> PluginDefinition {
 fn cli_plugin() -> PluginDefinition {
     let plugin = PluginDefinition::new(
         "cli",
-        "Run and manage infraternal on this machine.",
+        "Run and manage infraternal on this host.",
         [
             status_action(),
             skill_action(),
@@ -158,6 +162,16 @@ fn cli_plugin() -> PluginDefinition {
         plugin.actions.extend(people_commands());
         plugin.actions.extend(admin_window_commands());
         plugin.actions.extend(key_commands());
+        // Without these, each group falls back to this plugin's own description,
+        // so four different groups read "Run and manage infraternal on this machine." (#794).
+        plugin = plugin
+            .with_group(
+                "access",
+                "Explain and preview who may reach what on your server.",
+            )
+            .with_group("hosts", "List, add and remove the hosts on your server.")
+            .with_group("security", "See and change your server's sign-in security.")
+            .with_group("keys", "List and revoke the API keys of your account.");
     }
     #[cfg(all(feature = "remote", feature = "release"))]
     plugin.actions.push(mcp_action());
@@ -270,7 +284,7 @@ fn mcp_action() -> ActionDefinition {
         "Use this as the command an AI tool starts to manage a signed-in server.",
         [
             "Sign in with the scopes your tools need. Server update status needs `settings:read`.",
-            "Set the AI tool to start infraternal mcp as its MCP server over standard input and output. Add --server when this machine is signed in to more than one.",
+            "Set the AI tool to start infraternal mcp as its MCP server over standard input and output. Add --server when this host is signed in to more than one.",
             "Each tool is one action: the server's updates and the publish node assignment. The server checks the key and records every call.",
             r#"For a read-only example, send one JSON object per line to `infraternal mcp`. Discover tools with `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`."#,
             r#"Read update status with `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"release_update_status","arguments":{}}}`."#,
@@ -292,6 +306,7 @@ fn mcp_action() -> ActionDefinition {
     )
 }
 
+/// Describes the `status` action: what runs on this host.
 fn status_action() -> ActionDefinition {
     let component = JsonSchema::object(
         [
@@ -319,10 +334,10 @@ fn status_action() -> ActionDefinition {
     );
     let mut action = ActionDefinition::new(
         ["status"],
-        "Show what infraternal runs on this machine.",
-        "Use this to see which infraternal services run here and whether any is down. It exits 5 when an installed service is not running.",
+        "Show what infraternal runs on this host.",
+        "Use this to see which infraternal services run here and whether any is down. It exits 5 when an installed service is not running. Add --server to read a signed-in server's status instead.",
         [
-            "Read the service files and data folders on this machine.",
+            "Read the service files and data folders on this host.",
             "Read the components table: each line says whether that part is running.",
         ],
         JsonSchema::empty_object(),
@@ -335,7 +350,7 @@ fn status_action() -> ActionDefinition {
         ),
     )
     .with_cli_handler(CliHandler::Status)
-    .with_example("status", "Show what runs on this machine.");
+    .with_example("status", "Show what runs on this host.");
     action.hosted = Some(infraternal_plugin_api::CORE_API_ACTIONS[0]);
     action
 }
@@ -393,7 +408,7 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
                 [
                     (
                         "host_id".to_owned(),
-                        JsonSchema::string("ID of the host to remove."),
+                        JsonSchema::string("Name or ID of the host to remove, from `infraternal hosts list`."),
                     ),
                     (
                         "dry_run".to_owned(),
@@ -417,7 +432,7 @@ fn hosted_server_actions() -> Vec<ActionDefinition> {
                 [
                     (
                         "host_id".to_owned(),
-                        JsonSchema::string("ID of the revoked host with pending cleanup to forget."),
+                        JsonSchema::string("Name or ID of the removed host whose cleanup is still pending."),
                     ),
                     (
                         "dry_run".to_owned(),
@@ -522,7 +537,7 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
             "Run as the account that will make proxy requests.",
             [
                 "Keep the proof file private. Use the public verifier in a grant request.",
-                "Any process on this machine that can read the proof can use the grant.",
+                "Any process on this host that can read the proof can use the grant.",
                 "The grant does not verify which executable is running.",
             ],
             JsonSchema::object(
@@ -587,7 +602,7 @@ fn proxy_local_commands() -> Vec<ActionDefinition> {
         ActionDefinition::new(
             ["secrets", "use"],
             "Make one HTTPS request through the credential proxy.",
-            "Run on the enrolled machine and Unix account named by a live grant.",
+            "Run on the enrolled host and Unix account named by a live grant.",
             ["Use the approved receipt’s proxy fingerprint. Pipe a request body on standard input when needed."],
             JsonSchema::object(
                 use_fields.map(|(name, description)| (name.to_owned(), JsonSchema::string(description))),
@@ -811,13 +826,17 @@ fn hosted_action(
             permissions.first().copied().unwrap_or("")
         }
     };
-    let mut output = JsonSchema::empty_object();
-    output.additional_properties = Some(true);
+    let output = hosted_data_schema(definition.id);
+    let guidance = cli_guidance(definition.id);
     let mut action = ActionDefinition::new(
         command.iter().copied(),
-        definition.summary,
-        "Use this command to perform the registered action on a signed-in server.",
-        definition.instructions.iter().copied(),
+        guidance.summary.unwrap_or(definition.summary),
+        guidance.when_to_use,
+        guidance
+            .steps
+            .unwrap_or(definition.instructions)
+            .iter()
+            .copied(),
         inputs,
         JsonSchema::command_result_with(output),
         ActionContract::new(target, effect, permission, dry_run),
@@ -832,9 +851,315 @@ fn hosted_action(
         };
     }
     action.safety.destructive = effect == ActionEffect::Destructive;
-    action.safety.dry_run_first = dry_run == DryRun::Required;
+    // "Review a dry run first" only helps when this command has --dry-run. People
+    // changes are reviewed on the passkey approval page instead, which their steps say.
+    action.safety.dry_run_first =
+        dry_run == DryRun::Required && action.input_schema.properties.contains_key("dry_run");
     action.hosted = Some(definition);
     action
+}
+
+/// The `data` a server action returns, for the skill's "Outputs and JSON shape" (#794).
+///
+/// Lists describe their fields so an AI tool knows what to read; other actions stay an open
+/// object. Nothing is required and unknown fields are allowed: the server may add fields.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
+fn hosted_data_schema(id: &str) -> JsonSchema {
+    let open = |mut schema: JsonSchema| {
+        schema.additional_properties = Some(true);
+        schema
+    };
+    let field = |name: &str, schema: JsonSchema| (name.to_owned(), schema);
+    let data = match id {
+        "remote.host.list" => JsonSchema::object(
+            [
+                field(
+                    "hosts",
+                    JsonSchema::array(
+                        open(JsonSchema::object(
+                            [
+                                field(
+                                    "id",
+                                    JsonSchema::string(
+                                        "The host's ID; `hosts remove` also takes its name.",
+                                    ),
+                                ),
+                                field("name", JsonSchema::string("The host's name.")),
+                                field(
+                                    "user",
+                                    JsonSchema::string(
+                                        "The account the infraternal agent runs as.",
+                                    ),
+                                ),
+                                field("os", JsonSchema::string("The host's operating system.")),
+                                field(
+                                    "online",
+                                    JsonSchema::boolean("Its infraternal agent is connected now."),
+                                ),
+                                field(
+                                    "mode",
+                                    JsonSchema::string(
+                                        "rootless (user install) or rootful (root install).",
+                                    ),
+                                ),
+                                field(
+                                    "device",
+                                    JsonSchema::boolean(
+                                        "A phone or other device without a terminal.",
+                                    ),
+                                ),
+                                field(
+                                    "added_at",
+                                    JsonSchema::integer("When it joined, in Unix seconds."),
+                                ),
+                                field(
+                                    "last_seen",
+                                    JsonSchema::integer(
+                                        "When it was last connected, in Unix seconds.",
+                                    ),
+                                ),
+                                field(
+                                    "state",
+                                    JsonSchema::string("Pending cleanup after removal, if any."),
+                                ),
+                            ],
+                            [],
+                        )),
+                        "Every host on the server, offline ones included.",
+                    ),
+                ),
+                field(
+                    "next",
+                    JsonSchema::any("Cursor for the next page, or null when the list is complete."),
+                ),
+            ],
+            [],
+        ),
+        "people.list" => JsonSchema::object(
+            [
+                field("caller", JsonSchema::string("Your own account ID.")),
+                field(
+                    "people",
+                    JsonSchema::array(
+                        open(JsonSchema::object(
+                            [
+                                field("id", JsonSchema::string("Account ID.")),
+                                field("username", JsonSchema::string("Username.")),
+                                field("display_name", JsonSchema::string("Display name.")),
+                                field("owner", JsonSchema::boolean("The server's owner.")),
+                                field("admin", JsonSchema::boolean("An admin.")),
+                                field(
+                                    "ca_pending",
+                                    JsonSchema::boolean(
+                                        "Their copy of the CA key is still pending.",
+                                    ),
+                                ),
+                            ],
+                            [],
+                        )),
+                        "People with an account.",
+                    ),
+                ),
+                field(
+                    "invites",
+                    JsonSchema::array(
+                        open(JsonSchema::object(
+                            [
+                                field("username", JsonSchema::string("Invited username.")),
+                                field("admin", JsonSchema::boolean("Invited as an admin.")),
+                                field(
+                                    "expires",
+                                    JsonSchema::integer("When the invite ends, in Unix seconds."),
+                                ),
+                            ],
+                            [],
+                        )),
+                        "Invites nobody has accepted yet.",
+                    ),
+                ),
+                field(
+                    "max",
+                    JsonSchema::integer("How many people the server has room for."),
+                ),
+            ],
+            [],
+        ),
+        "security.admin-window.read" | "security.admin-window.update" => JsonSchema::object(
+            [field(
+                "admin_window_minutes",
+                JsonSchema::integer(
+                    "Minutes a browser keeps admin rights after a passkey sign-in.",
+                ),
+            )],
+            [],
+        ),
+        "keys.list" => JsonSchema::object(
+            [
+                field(
+                    "keys",
+                    JsonSchema::array(
+                        open(JsonSchema::object(
+                            [
+                                field("id", JsonSchema::string("Key ID, for `keys revoke`.")),
+                                field(
+                                    "device",
+                                    JsonSchema::string("The device name the key was approved for."),
+                                ),
+                                field(
+                                    "scopes",
+                                    JsonSchema::array(
+                                        JsonSchema::string("Scope."),
+                                        "What the key may do.",
+                                    ),
+                                ),
+                                field(
+                                    "expires_at",
+                                    JsonSchema::integer("When the key ends, in Unix seconds."),
+                                ),
+                            ],
+                            [],
+                        )),
+                        "Your API keys.",
+                    ),
+                ),
+                field(
+                    "next_cursor",
+                    JsonSchema::any("Cursor for `--after`, when there are more keys."),
+                ),
+            ],
+            [],
+        ),
+        _ => JsonSchema::empty_object(),
+    };
+    open(data)
+}
+
+/// The terminal wording of one server action: when to use it and its steps.
+///
+/// The shared action text is written for the API and the app: it names JSON fields such as
+/// `dry_run` and `review_token`. The CLI has flags for those and handles the token itself,
+/// so a command that needs other words gets them here. The app and the API keep the shared
+/// text (the skill's "Server action" section still shows it).
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
+struct CliGuidance {
+    /// A summary for the terminal, when the shared one describes the app.
+    summary: Option<&'static str>,
+    /// One line on when to reach for the command.
+    when_to_use: &'static str,
+    /// Steps for the terminal, when the shared ones name API fields.
+    steps: Option<&'static [&'static str]>,
+}
+
+/// Look up the terminal wording for a server action by its ID.
+#[cfg(all(feature = "remote", feature = "plugin-server"))]
+fn cli_guidance(id: &str) -> CliGuidance {
+    let guidance = |when_to_use| CliGuidance {
+        summary: None,
+        when_to_use,
+        steps: None,
+    };
+    match id {
+        "remote.host.list" => CliGuidance {
+            steps: Some(&[
+                "Sign in to the server once with `infraternal sign-in`.",
+                "Read each host's name, user, system and whether it is online now.",
+                "Use a host's name or ID with `infraternal hosts remove` or `infraternal hosts forget`.",
+            ]),
+            ..guidance("Use this to see every host on your server, offline ones included.")
+        },
+        "ssh.start" => CliGuidance {
+            summary: Some("Install the infraternal agent on a machine over SSH."),
+            steps: Some(&[
+                "Give the machine's SSH address as user@host[:port]. This machine connects to it with your SSH setup.",
+                "The infraternal agent runs as that user. Add --root to install it as root instead.",
+                "Follow the progress until the host joins your server.",
+            ]),
+            ..guidance("Use this to add a machine you can reach over SSH to your server.")
+        },
+        "remote.host.remove" => CliGuidance {
+            steps: Some(&[
+                "Name the host by its name or ID from `infraternal hosts list`.",
+                "Run with --dry-run first to see what will be removed.",
+                "Run it again without --dry-run, confirm, and approve the removal with your passkey. Add --yes in a script to skip the terminal question.",
+                "The infraternal agent, its service and its data are removed from the host.",
+                "If the host cannot be reached, its access is still revoked and the cleanup left to do is listed.",
+            ]),
+            ..guidance("Use this when a machine should no longer belong to your server.")
+        },
+        "remote.host.forget" => CliGuidance {
+            steps: Some(&[
+                "Name the host by its name or ID from `infraternal hosts list`. Only a removed host whose cleanup is still pending can be forgotten.",
+                "Run with --dry-run first, then again without it to forget the host. Add --yes in a script.",
+                "Forgetting removes the list entry and the pending cleanup and keeps the audit record. It never touches the machine.",
+            ]),
+            ..guidance(
+                "Use this for a removed host whose cleanup can never finish, such as a machine that no longer exists.",
+            )
+        },
+        "sessions.list" => {
+            guidance("Use this to see the terminal sessions you have open on the server.")
+        }
+        "people.list" => guidance(
+            "Use this to see who is on your server, their roles and the open invites. Needs the owner or an admin.",
+        ),
+        "people.invite.request" => {
+            guidance("Use this to invite one person by username. You get a link to send them.")
+        }
+        "people.role.request" => guidance("Use this to make a person an admin or a member."),
+        "people.cancel.request" => {
+            guidance("Use this to withdraw an invite nobody has accepted yet.")
+        }
+        "people.remove.request" => CliGuidance {
+            steps: Some(&[
+                "Open the approval link. It shows who will be removed; confirm with your passkey.",
+                "Nothing changes until you approve.",
+            ]),
+            ..guidance("Use this to remove a person and their access from your server.")
+        },
+        // The shared read reuses the People list's steps; give it its own.
+        "security.admin-window.read" => CliGuidance {
+            steps: Some(&[
+                "Read how many minutes a browser keeps admin rights after its last passkey sign-in.",
+                "Change it with `infraternal security admin-window set <minutes>`.",
+            ]),
+            ..guidance(
+                "Use this to see how long a browser keeps admin rights after a passkey sign-in.",
+            )
+        },
+        "security.admin-window.update" => guidance(
+            "Use this to change how long a browser keeps admin rights after a passkey sign-in.",
+        ),
+        "keys.list" => guidance(
+            "Use this to see which devices hold an API key for your account, what each may do and when it ends.",
+        ),
+        "keys.revoke" => CliGuidance {
+            steps: Some(&[
+                "Choose the key's ID from `infraternal keys list`.",
+                "Run with --dry-run to see the key's name and what stops working.",
+                "Run it again without --dry-run and confirm the name. Add --yes in a script.",
+            ]),
+            ..guidance("Use this to stop an API key from working, such as a lost laptop's.")
+        },
+        "mesh.rule.explain" => {
+            guidance("Use this to read, in plain words, who an access rule lets reach what.")
+        }
+        "mesh.rule.preview" => guidance(
+            "Use this before you change an access rule, to see which machines would gain or lose access.",
+        ),
+        "secrets.proxy.grant.request" => guidance(
+            "Use this to ask for permission to use a credential proxy key from this account.",
+        ),
+        "secrets.proxy.grant.revoke" => {
+            guidance("Use this to end a credential proxy grant before it expires.")
+        }
+        "secrets.proxy.mark" => {
+            guidance("Use this to make a mesh node the credential proxy that holds your keys.")
+        }
+        "secrets.proxy.unmark" => {
+            guidance("Use this to stop a mesh node being the credential proxy. Its grants end too.")
+        }
+        _ => guidance("Use this with a server this device has signed in to."),
+    }
 }
 
 /// Describe the approved host-enrollment action and the result fields it returns.
@@ -847,7 +1172,7 @@ fn up_action() -> ActionDefinition {
             ),
             (
                 "hostname".to_owned(),
-                JsonSchema::string("This machine's name."),
+                JsonSchema::string("This host's name."),
             ),
             (
                 "mode".to_owned(),
@@ -855,11 +1180,11 @@ fn up_action() -> ActionDefinition {
             ),
             (
                 "key_fingerprint".to_owned(),
-                JsonSchema::string("The approved machine key fingerprint."),
+                JsonSchema::string("The approved host key fingerprint."),
             ),
             (
                 "machine_key".to_owned(),
-                JsonSchema::string("The short form of the approved machine key."),
+                JsonSchema::string("The short form of the approved host key."),
             ),
             (
                 "user_code".to_owned(),
@@ -901,7 +1226,7 @@ fn up_action() -> ActionDefinition {
         "host_firewall_allow".to_owned(),
         JsonSchema::array(
             JsonSchema::string("INTERFACE,SOURCE,tcp|udp,PORT; use * for any."),
-            "Administrator input rules saved for a host policy that drops by default. A joined machine only opens mesh input, so these take effect only if a server policy is added; `up` records the current SSH port automatically.",
+            "Administrator input rules saved for a host policy that drops by default. A joined host only opens mesh input, so these take effect only if a server policy is added; `up` records the current SSH port automatically.",
         ),
     ));
     #[cfg(target_os = "macos")]
@@ -913,12 +1238,12 @@ fn up_action() -> ActionDefinition {
     ));
     let action = ActionDefinition::new(
         ["up"],
-        "Add this machine to a server.",
-        "Use this command on a Linux machine or a Mac that should join an existing server.",
+        "Add this host to a server.",
+        "Use this command on a Linux host or a Mac that should join an existing server.",
         [
-            "Approve this machine with a fresh passkey in the browser before the request expires.",
+            "Approve this host with a fresh passkey in the browser before the request expires.",
             "This command installs the system service with one sudo prompt.",
-            "After approval, it enrolls this machine over HTTPS and reports service status.",
+            "After approval, it enrolls this host over HTTPS and reports service status.",
             "On Linux, the system service opens mesh input before networking and blocks nothing else.",
         ],
         JsonSchema::object(inputs, ["server".to_owned()]),
@@ -934,7 +1259,7 @@ fn up_action() -> ActionDefinition {
     .with_cli_positionals(["server"])
     .with_example(
         "up https://infra.example.org",
-        "Add this machine to the server.",
+        "Add this host to the server.",
     );
     #[cfg(all(
         target_os = "linux",
@@ -1001,17 +1326,42 @@ fn uninstall_action() -> ActionDefinition {
                 "remaining".to_owned(),
                 lines("Resources left in place because they did not belong to this install."),
             ),
+            (
+                "sign_in_keys".to_owned(),
+                JsonSchema::object(
+                    [
+                        (
+                            "path".to_owned(),
+                            JsonSchema::string("The file that holds this account's sign-in keys."),
+                        ),
+                        (
+                            "servers".to_owned(),
+                            JsonSchema::array(
+                                JsonSchema::string("A server origin."),
+                                "Servers this account holds a sign-in key for.",
+                            ),
+                        ),
+                        (
+                            "removed".to_owned(),
+                            JsonSchema::boolean(
+                                "The file was deleted. Each server still lists its key until it is revoked there.",
+                            ),
+                        ),
+                    ],
+                    [],
+                ),
+            ),
         ],
         [],
     );
     ActionDefinition::new(
         ["uninstall"],
-        "Remove infraternal from this machine.",
-        "Review and remove this machine's installed infraternal agent.",
+        "Remove infraternal from this host.",
+        "Review and remove this host's installed infraternal agent.",
         [
             "Review which service, files and network resources will be removed.",
             "Confirm interactively, or pass --yes to confirm in a script.",
-            "Use --keep-state to save the enrollment before removal.",
+            "Use --keep-state to save the enrollment and keep your sign-in keys.",
         ],
         JsonSchema::object(
             [
@@ -1021,7 +1371,9 @@ fn uninstall_action() -> ActionDefinition {
                 ),
                 (
                     "keep_state".to_owned(),
-                    JsonSchema::boolean("Save the private enrollment in a separate directory."),
+                    JsonSchema::boolean(
+                        "Save the private enrollment in a separate directory and keep the sign-in keys.",
+                    ),
                 ),
                 (
                     "dry_run".to_owned(),
@@ -1050,11 +1402,12 @@ fn uninstall_action() -> ActionDefinition {
     })
 }
 
+/// Describes the `up` action for a system install on this host.
 #[cfg(machine_up)]
 fn up_system_action() -> ActionDefinition {
     ActionDefinition::new(
         ["__up-system"],
-        "Run the elevated half of a machine join.",
+        "Run the elevated half of a host join.",
         "Use this internal command only when infraternal starts system enrollment through sudo.",
         ["Keep the server origin public and pass enrollment secrets only through memory or private input."],
         JsonSchema::object(
@@ -1544,6 +1897,8 @@ mod hosted_tests {
     use super::registry;
     use infraternal_plugin_api::{ActionEffect, ActionTarget, CliDryRun as DryRun, Permission};
 
+    /// Every Mesh and host-facts server action is registered once with its own authority, and
+    /// its generated skill names the action and the API's input and output schemas (#794).
     #[test]
     fn production_descriptors_share_cli_registry_and_skills() {
         let registry = registry().expect("valid combined registry");
@@ -1569,13 +1924,14 @@ mod hosted_tests {
                 assert_eq!(action.description, source.summary);
                 let skill = crate::cli::skills::render_action(action).expect("generated skill");
                 assert!(skill.contains(source.id));
+                // The plain server action list names the API's input and output schemas (#794).
                 assert!(
-                    skill.contains(&serde_json::to_string(&source.input).expect("input reference"))
+                    skill.contains(&format!("- Input schema: `{}`", source.input.0)),
+                    "{skill}"
                 );
                 assert!(
-                    skill.contains(
-                        &serde_json::to_string(&source.output).expect("output reference")
-                    )
+                    skill.contains(&format!("- Output schema: `{}`", source.output.0)),
+                    "{skill}"
                 );
                 if action.contract.effect == ActionEffect::Destructive {
                     assert_eq!(action.contract.dry_run, DryRun::Required);
@@ -1809,11 +2165,15 @@ mod default_build_tests {
         let registry = registry().expect("registry");
         assert!(registry.actions().all(|a| a.action.availability
             != infraternal_plugin_api::ActionAvailability::NotAvailableYet),);
-        #[cfg(machine_up)]
+        // `secrets status` has no handler yet, so a default build neither lists nor
+        // accepts it (#794, D299 C5).
+        #[cfg(feature = "plugin-secrets")]
         assert!(
-            registry.find(&["up"]).is_some(),
-            "machine enrollment is built"
+            registry.find(&["secrets", "status"]).is_none(),
+            "secrets status is a placeholder"
         );
+        #[cfg(machine_up)]
+        assert!(registry.find(&["up"]).is_some(), "host enrollment is built");
         #[cfg(not(machine_up))]
         assert!(
             registry.find(&["up"]).is_none(),

@@ -11,8 +11,8 @@ export const ROLE_NAME: Record<Role, string> = { owner: "Owner", admin: "Admin",
 
 /** What a role can do, in one sentence, shown under the choice. */
 export const ROLE_EFFECT: Record<GivenRole, string> = {
-  member: "Uses their own terminals and machines. They can't see other people's sessions or change this server.",
-  admin: "Also invites and removes people, and manages machines, the mesh and updates.",
+  member: "Uses their own terminals and hosts. They can't see other people's sessions or change this server.",
+  admin: "Also invites and removes people, and manages hosts, the mesh and updates.",
 };
 
 /** Shown until this Admin sets up server unlock with their own passkey. */
@@ -22,7 +22,7 @@ export const CA_PENDING_EFFECT = "They can’t unlock the server yet. Another Ad
  * The consequence of D216 that the person inviting should know before they make the link: the mesh is open between
  * machines until rules are added, while signing in stays a separate check (D235).
  */
-export const MESH_EFFECT = "A machine they add can reach your other machines on the mesh until you add rules. Signing in to one still needs login access.";
+export const MESH_EFFECT = "A host they add can reach your other hosts on the mesh until you add rules. Signing in to one still needs login access.";
 
 /** The row that says how full the server is. */
 export const placesLine = (taken: number): string => `${taken} of ${PLACES}`;

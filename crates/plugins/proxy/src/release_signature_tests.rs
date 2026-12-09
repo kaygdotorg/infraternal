@@ -1,94 +1,58 @@
-//! Exercises component trust against real OpenSSH signatures and hostile metadata [#281].
+//! Exercises component trust against composite signatures and hostile metadata [#281, #823].
 
-use super::verify_signature;
+use super::{CompositeReleaseVerifier, verify_signature};
+use crate::manifest::ComponentManifestVerifier;
+use infraternal_sig::release::testing::Throwaway;
 use sha2::{Digest, Sha256};
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
-struct Fixture {
-    root: PathBuf,
-    sums: Vec<u8>,
-    signature: Vec<u8>,
-    trust: String,
+/// A signed checksum list and the trust line of its throwaway key.
+fn fixture() -> (Vec<u8>, Vec<u8>, String) {
+    let sums = format!(
+        "{:x}  fixture.json\n",
+        base16ct::HexDisplay(&Sha256::digest(b"signed component manifest"))
+    )
+    .into_bytes();
+    let signer = Throwaway::new();
+    let signature = signer.sign(&sums);
+    (sums, signature, signer.trust)
 }
 
-impl Fixture {
-    /// Generate an ephemeral signing key and a signed checksum fixture.
-    fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("proxy-signature-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).expect("create fixture directory");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private fixture");
-        let key = root.join("key");
-        assert!(
-            Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-                .arg(&key)
-                .status()
-                .expect("generate fixture signing key")
-                .success()
-        );
-        let public = fs::read_to_string(key.with_extension("pub")).expect("read public key");
-        let fields: Vec<_> = public.split_whitespace().collect();
-        let trust = format!(
-            "release@infraternal.com namespaces=\"infraternal-release\" {} {} fixture\n",
-            fields[0], fields[1]
-        );
-        let sums = format!(
-            "{:x}  fixture.json\n",
-            base16ct::HexDisplay(&Sha256::digest(b"signed component manifest"))
-        )
-        .into_bytes();
-        let sums_path = root.join("SHA256SUMS");
-        fs::write(&sums_path, &sums).expect("write checksums");
-        assert!(
-            Command::new("ssh-keygen")
-                .args(["-Y", "sign", "-f"])
-                .arg(&key)
-                .args(["-n", "infraternal-release", "-O", "hashalg=sha512",])
-                .arg(&sums_path)
-                .output()
-                .expect("sign fixture checksums")
-                .status
-                .success()
-        );
-        let signature = fs::read(root.join("SHA256SUMS.sig")).expect("read fixture signature");
-        fs::remove_file(&key).expect("remove private fixture key");
-        Self {
-            root,
-            sums,
-            signature,
-            trust,
-        }
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
+/// Component lists verify only with an unchanged list, a full signature and a listed key (#823).
 #[test]
 fn release_signature_accepts_only_signed_bytes_from_the_trusted_identity() {
-    let fixture = Fixture::new();
-    verify_signature(&fixture.sums, &fixture.signature, &fixture.trust)
-        .expect("valid release signature");
-    assert_eq!(
-        verify_signature(b"changed checksums", &fixture.signature, &fixture.trust)
-            .expect_err("changed checksums must be refused")
-            .kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(
-        verify_signature(&fixture.sums, &fixture.signature, "")
-            .expect_err("untrusted identity must be refused")
-            .kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
+    let (sums, signature, trust) = fixture();
+    verify_signature(&sums, &signature, &trust).expect("valid release signature");
+    for (case, result) in [
+        (
+            "changed",
+            verify_signature(b"changed checksums", &signature, &trust),
+        ),
+        ("untrusted", verify_signature(&sums, &signature, "")),
+        (
+            "stranger",
+            verify_signature(&sums, &signature, &Throwaway::new().trust),
+        ),
+        (
+            "truncated",
+            verify_signature(&sums, &signature[1..], &trust),
+        ),
+        ("empty list", verify_signature(b"", &signature, &trust)),
+    ] {
+        assert_eq!(
+            result.expect_err(case).kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{case}"
+        );
+    }
 }
 
+/// The component verifier trusts exactly the release list compiled into every binary, and
+/// nothing a component bundle could bring along (#823).
 #[test]
 fn verifier_is_bound_to_the_compiled_release_authorities() {
-    let production = include_str!("../../../../release/allowed_signers");
-    assert!(production.contains("release@infraternal.com"));
-    assert!(production.contains("namespaces=\"infraternal-release\""));
+    let production = include_str!("../../../../release/composite_signers");
+    assert_eq!(super::TRUST, production);
+    let (sums, signature, _) = fixture();
+    // A throwaway key is not in the compiled list, so the shipped verifier refuses it.
+    assert!(CompositeReleaseVerifier.verify(&sums, &signature).is_err());
 }

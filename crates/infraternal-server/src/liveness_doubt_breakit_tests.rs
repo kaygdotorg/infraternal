@@ -109,6 +109,7 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
         inventory.clone(),
         #[cfg(feature = "mesh")]
         relay_wakes.clone(),
+        tokio::sync::broadcast::channel(8).0,
         #[cfg(feature = "remote")]
         browser_links.clone(),
     ));
@@ -120,6 +121,7 @@ async fn retired_doubt_never_confirms_a_replacement_link_mid_replay() {
         restarts: restart_notice,
         next_attachment_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         session_inventory: inventory,
+        window_requests: tokio::sync::broadcast::channel(8).0,
         reported_os: tokio::sync::watch::channel(None).0,
         #[cfg(feature = "mesh")]
         relay_wakes,

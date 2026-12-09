@@ -1,4 +1,4 @@
-# Expose the shared D434 signer to the browser extension.
+# Expose the shared D434 signer to the browser extension and the release-signer Worker.
 [package]
 name = "infraternal-sig-wasm"
 version.workspace = true
@@ -11,6 +11,8 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Add the browser verifier only to builds used to measure both operations.
 bench = []
+# The release-signer Worker's manifest signer (#823). Never in extension packages.
+release = []
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 infraternal-sig.workspace = true

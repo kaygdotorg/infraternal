@@ -23,6 +23,23 @@ const MAX_POLICY: u64 = 64 * 1024;
 /// Highest credential size accepted by the local vault, plus its line ending.
 const MAX_INPUT: u64 = 4098;
 
+/// The refusal when no root-run infraternal agent holds the proxy vault here.
+///
+/// It says what is needed and why, rather than "no trusted system node" (#794): the vault
+/// lives with a root-run infraternal agent, and a user install cannot hold it.
+fn no_system_agent(command: &str) -> CommandResult<serde_json::Value> {
+    CommandResult::new(
+        command,
+        CommandState::Refused,
+        "The credential proxy needs the infraternal agent installed as a system (root) service.",
+        json!({}),
+    )
+    .with_details(
+        "Its keys live with a root-run infraternal agent. This machine has none, or its unit is not root-owned; a user install cannot hold them.",
+    )
+    .with_next_step("Run this on the machine marked as the credential proxy, as root.")
+}
+
 /// Send account commands to the caller adapter and keep vault commands on the system node.
 pub fn run(command: &str, matches: &ArgMatches, json_output: bool) -> ExitCode {
     // Account commands run on the caller's node and must work without a local proxy vault.
@@ -32,13 +49,7 @@ pub fn run(command: &str, matches: &ArgMatches, json_output: bool) -> ExitCode {
     let state =
         infraternal_status::trusted_system_agent_state(&infraternal_status::Roots::detect());
     let Ok(Some(state)) = state else {
-        return answer(
-            command,
-            "No trusted system Infraternal node was found.",
-            json!({}),
-            json_output,
-            Exit::NotAllowed,
-        );
+        return emit(no_system_agent(command), json_output, Exit::NotAllowed);
     };
     let result = match command {
         "secrets key add" => key_add(&state, matches).map(|()| ("Key saved.", json!({}))),
@@ -165,4 +176,30 @@ fn answer(
         result = result.with_body(body);
     }
     emit(result, json_output, exit)
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    //! Pins the credential proxy refusal on a machine without a root-run infraternal agent.
+
+    /// The refusal names what is needed in words, explains why, and gives a step (#794).
+    #[test]
+    fn a_user_install_is_told_the_proxy_needs_a_root_install() {
+        let result = super::no_system_agent("secrets log");
+        assert_eq!(
+            result.message,
+            "The credential proxy needs the infraternal agent installed as a system (root) service."
+        );
+        assert!(!result.message.contains("Infraternal node"));
+        assert!(
+            result
+                .details
+                .as_deref()
+                .is_some_and(|details| details.contains("a user install cannot hold them"))
+        );
+        assert_eq!(
+            result.next,
+            ["Run this on the machine marked as the credential proxy, as root."]
+        );
+    }
 }

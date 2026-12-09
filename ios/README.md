@@ -52,3 +52,27 @@ identifier, a provisioning profile, and the Network Extension packet-tunnel
 entitlement on the app and extension targets. The device Secure Enclave path
 is present in Swift source; this spike does not sign, compile, or install a
 device app.
+
+## A signed build for an iPhone
+
+One command, from any checkout with the commit pushed:
+
+```sh
+scripts/ios/ship-iphone                   # build HEAD on std, post it to Speedflight
+scripts/ios/ship-iphone --deliver none    # build and export the IPA only
+```
+
+The script copies HEAD to `kayg@std` over `netbird ssh`, builds the Rust
+XCFrameworks, archives the app and its PacketTunnel extension, exports an ad
+hoc IPA with Xcode cloud signing (the App Store Connect key in
+`~/.config/asc` on std) and checks both bundles for the packet-tunnel
+entitlement. Speedflight serves one page per app; open its link in Safari on
+the iPhone and tap Install. Only phones registered on the signing team can
+install it. The upload secret lives only on std
+(`~/.config/infraternal/speedflight`); the script mints it on first use.
+Add `--reuse-frameworks` on std to skip the Rust build for a signing retry.
+Receipts and the full xcodebuild log stay on std under
+`~/.cache/codex-scratch/ship-iphone/<commit>/`.
+
+TestFlight needs an App Store Connect app record for the bundle id, which
+does not exist yet (#726).

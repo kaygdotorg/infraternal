@@ -190,7 +190,7 @@ impl Failure {
     fn runtime() -> Self {
         Self {
             message: "The command could not start its async runtime.".into(),
-            next: "Free some memory or threads on this machine, then run it again.",
+            next: "Free some memory or threads on this host, then run it again.",
             exit: Exit::Failed,
         }
     }
@@ -212,13 +212,13 @@ impl Failure {
     fn from_call(error: &CallError) -> Self {
         match error {
             CallError::NotRunning => Self {
-                message: "No running server answered in that data directory.".into(),
-                next: "Start the server, pass --data with its data directory, or add --server to use your signed-in key.",
+                message: "No infraternal server is running here: this machine runs none, or its data is in another folder.".into(),
+                next: "Run this on the server machine, pass --data with the server's data folder, or add --server to use your signed-in key from here.",
                 exit: Exit::Unreachable,
             },
             CallError::NotAllowed => Self {
                 message: "The server refused: not permitted.".into(),
-                next: "Only root or the account the server runs as may update the server. Run it as root on the server machine, for example with sudo.",
+                next: "Only root or the account the server runs as may update the server. Run it as root on the server host, for example with sudo.",
                 exit: Exit::NotAllowed,
             },
             CallError::Closed => Self {

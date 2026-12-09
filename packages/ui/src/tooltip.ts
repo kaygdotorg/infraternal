@@ -750,6 +750,9 @@ export function installTooltips() {
   // A click answers the question the tooltip asked: hide it (it would cover the result).
   document.addEventListener("pointerdown", (e) => {
     if (e.pointerType !== "touch") { if (current && e.target instanceof Node && current.contains(e.target)) hide(true); return; }
+    // A finger on the glass ends any tip left from before. `:hover` sticks to the last tapped element on touch screens, so the
+    // hover watchdog alone would keep a hover- or focus-opened tip up for good (J1957, #691).
+    if (shown) hide(true);
     const el = triggerOf(e.target);
     if (!el) return;
     press0 = { x: e.clientX, y: e.clientY };
@@ -762,7 +765,12 @@ export function installTooltips() {
   const release = () => { clearTimeout(pressTimer); press0 = null; if (shown && swallowClick) closeTimer = window.setTimeout(() => hide(), 900); };
   document.addEventListener("pointerup", release, true);
   document.addEventListener("pointercancel", release, true);
-  document.addEventListener("click", (e) => { if (swallowClick) { swallowClick = false; e.preventDefault(); e.stopPropagation(); } }, true);
+  // A click ends the press it came from. A short tap's click also clears the long-press timer, so a press whose pointerup never
+  // reaches the document (a synthetic press, a target that left the tree) cannot pop the label later and leave it up (J1957, #691).
+  document.addEventListener("click", (e) => {
+    if (swallowClick) { swallowClick = false; e.preventDefault(); e.stopPropagation(); return; }
+    clearTimeout(pressTimer); press0 = null;
+  }, true);
   document.addEventListener("contextmenu", (e) => { if (triggerOf(e.target)) e.preventDefault(); });
   // Scrolling moves the trigger: follow it (no animation). Hide only if it left the screen.
   addEventListener("scroll", () => {

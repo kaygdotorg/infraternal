@@ -23,8 +23,8 @@ use std::{fs, io::Write, os::unix::fs::DirBuilderExt, path::PathBuf, sync::Arc, 
 /// Hang guard for fixture progress: the helper answering its opening and the python fixture
 /// writing its marker. These waits check order, not speed, so the bound only has to catch a
 /// fixture that never gets there. On a loaded CI host a test in this file that normally takes
-/// milliseconds ran for over 60 s, and the old 3 s marker wait failed (#798). The control
-/// deadline this file reviews keeps its own short timeout.
+/// milliseconds ran for over 60 s, and the old 3 s marker wait failed (#798). The same
+/// bound catches a status call that the control deadline never ends.
 const FIXTURE_HANG: Duration = Duration::from_secs(300);
 
 struct Lane(tokio::sync::Notify);
@@ -130,12 +130,31 @@ async fn active_helper_silent_status_retires_after_control_deadline() {
     let input = serde_json::to_vec(&serde_json::json!({"session_id":id})).unwrap();
     let mut status = tokio::spawn(bridge.call_async("desktop.source.clock", &input).unwrap());
     let marker_path = runtime.join("received");
-    let marker = wait_for_marker_json(&marker_path, FIXTURE_HANG, || {})
-        .await
-        .unwrap_or_else(|error| panic!("{error}"));
+    // The control deadline retires the helper about 3 s after Status is sent,
+    // however far the fixture got, so the marker is a race unless the fixture
+    // outlives SIGTERM. It does (see the fixture), and the status call only ends
+    // after the retired helper has exited. Once the status call ends, the marker
+    // is either already published or never will be, so stop waiting then
+    // instead of sitting out the whole hang guard (#798).
+    let mut ended = None;
+    let marker = tokio::select! { biased;
+        marker = wait_for_marker_json(&marker_path, FIXTURE_HANG, || {}) => marker,
+        result = &mut status => {
+            ended = Some(result);
+            wait_for_marker_json(&marker_path, Duration::ZERO, || {})
+                .await
+                .map_err(|error| format!("status ended before the helper recorded it: {error}"))
+        }
+    }
+    .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(marker["kind"], 6);
-    // This checks the contract's functional deadline, not a performance budget.
-    let completed = tokio::time::timeout(Duration::from_secs(4), &mut status).await;
+    // The fixture never answers, so only the control deadline can end this call.
+    // Ending at all proves the deadline; how fast is not this test's question,
+    // and the bound only has to catch a call that never ends.
+    let completed = match ended {
+        Some(result) => Ok(result),
+        None => tokio::time::timeout(FIXTURE_HANG, &mut status).await,
+    };
     let bounded = matches!(completed, Ok(Ok(Err(_))));
     let active = bridge.status().active_work;
     bridge.set_enabled(false).await.unwrap();

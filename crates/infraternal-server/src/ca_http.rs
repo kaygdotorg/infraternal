@@ -160,7 +160,7 @@ fn request<'a>(api: &Api, headers: &'a HeaderMap) -> Result<(&'a str, i64), Stat
     if headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
-        != Some(api.auth.origin())
+        != Some(&*api.auth.origin())
     {
         return Err(StatusCode::FORBIDDEN);
     }

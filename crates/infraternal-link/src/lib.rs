@@ -2,8 +2,8 @@
 //! keeps that link up and moves frames over it (docs/design/client-core-split.md §2, #580).
 //!
 //! The infraternal agent on Linux and macOS uses this crate today; the iPhone's
-//! packet tunnel extension will use it too. That is why nothing here touches
-//! OpenSSL, file paths, uids or child processes: hosts pass those things in.
+//! packet tunnel extension uses it too. It needs neither OpenSSL nor child
+//! processes. The public HTTPS client can load the protected host CA bundle.
 //! The older crates (`infraternal-agent`, `infraternal-plugin-remote`)
 //! re-export what moved here under its old paths.
 //!
@@ -12,6 +12,7 @@
 //! - [`transport`]: the bounded frame reader and writer over a channel.
 //! - [`enrollment`]: the join's wire models.
 //! - `join` (feature `join`): the join client, HTTPS over rustls with the pinned root.
+//! - `public_https` (feature `public-https`): verified public TLS and its negotiated fallback note.
 //! - `identity`, `quic` (feature `quic`): the client identity as a signer
 //!   (Ed25519 PKCS#8 on hosts, the Secure Enclave later) and the QUIC config.
 //! - `device` (feature `quic`): an iPhone's held link, Hello and liveness only.
@@ -40,6 +41,9 @@ pub mod identity;
 /// The join client: redeem an invitation for a checked certificate over HTTPS.
 #[cfg(feature = "join")]
 pub mod join;
+/// Public-origin HTTPS with an observed post-quantum fallback status.
+#[cfg(feature = "public-https")]
+pub mod public_https;
 /// The client's QUIC TLS config and the transport settings both ends share.
 #[cfg(feature = "quic")]
 pub mod quic;

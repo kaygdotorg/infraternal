@@ -1191,9 +1191,8 @@ async fn fixture_with_direct(
     sqlx::SqlitePool,
     Arc<Api>,
 ) {
-    // Reuse auth fixtures' serial gate: their process-wide Argon2 budget is
-    // intentionally two slots. Socket/backpressure checks run after release.
-    let guard = crate::auth::tests::SERIAL.lock().await;
+    // Enrollment hashes on this fixture's own `Auth` budget (#798), so no
+    // other test can fill its two Argon2 slots.
     let pool = SqlitePoolOptions::new()
         .test_before_acquire(false)
         .max_connections(1)
@@ -1210,7 +1209,6 @@ async fn fixture_with_direct(
         .to_string();
     let (owner, cookie) =
         crate::auth::tests::register_over_http(&crate::auth::router(auth.clone()), &setup).await;
-    drop(guard);
     let backend = Arc::new(Rejected(
         AtomicUsize::new(0),
         if stalled {

@@ -26,7 +26,7 @@ pub fn build(registry: &ActionRegistry) -> Command {
                 .unwrap_or("unknown")
         ))
         .bin_name("infraternal")
-        .about("Run and manage infraternal on this machine.")
+        .about("Run and manage infraternal on this host.")
         .disable_help_subcommand(true)
         .arg(
             Arg::new("json")
@@ -72,7 +72,7 @@ pub fn build_for_terminal(registry: &ActionRegistry) -> Command {
         } else {
             clap::ColorChoice::Never
         })
-        .about("Check this machine's status, join a server or set up a server.")
+        .about("Check this host's status, join a server or set up a server.")
         .mut_arg("json", |arg| arg.help("Print JSON for scripts."))
         .mut_arg("server_override", |arg| {
             arg.help("Choose a server you've signed in to.")
@@ -99,7 +99,7 @@ fn up_help(action: &ActionDefinition) -> String {
         ]
     } else {
         [
-            "Open the link or scan the code, then approve this machine with your passkey.",
+            "Open the link or scan the code, then approve this host with your passkey.",
             "Enter your administrator password to install and start the infraternal agent.",
             "Check the connection with infraternal status.",
         ]
@@ -267,6 +267,25 @@ fn build_node(node: &CommandNode<'_>, inherited: &[Arg]) -> Command {
             if action.command == ["sessions", "new"] && name == "command" {
                 argument = argument.num_args(1..).last(true);
             }
+            // tmux words keep their own options (`send-keys -t x`), so clap must not read them once
+            // a tmux command has started. Before it, a word that starts with a hyphen is one of
+            // infraternal's own options, so clap reads it: a mistyped one (`tmux --no-such-option`)
+            // gets the usage envelope that names it, like every other command (D303). Only words
+            // after the tmux command get the subset's own "not supported" refusal (D314). The
+            // placeholder has no space: usage errors name an argument by its first word.
+            if action.command == ["tmux"] && name == "args" {
+                argument = argument.value_name("TMUX-COMMAND").trailing_var_arg(true);
+            }
+            // `windows open x --beside` alone means beside the window this runs in (D493).
+            if action.command.first().is_some_and(|word| word == "windows")
+                && matches!(name.as_str(), "beside" | "below")
+            {
+                argument = argument
+                    .num_args(0..=1)
+                    .default_missing_value("")
+                    .value_name("WINDOW")
+                    .conflicts_with(if name == "beside" { "below" } else { "beside" });
+            }
             command = command.arg(argument);
         }
         if action.command == ["skill"] {
@@ -398,6 +417,7 @@ mod tests {
     use super::{build, selected};
     use crate::cli::actions::registry;
 
+    /// `sign-in` takes the server as its first word.
     #[test]
     fn sign_in_accepts_a_server_as_its_positional_argument() {
         let registry = registry().expect("action registry");
@@ -412,6 +432,64 @@ mod tests {
                 .get_one::<String>("server")
                 .map(String::as_str),
             Some("https://mesh.example.org")
+        );
+    }
+
+    /// Every command group has its own description: four groups used to share the CLI
+    /// plugin's "Run and manage infraternal on this machine." (#794).
+    #[test]
+    fn command_groups_have_distinct_descriptions() {
+        let registry = registry().expect("action registry");
+        let root = build(&registry);
+        let mut seen = std::collections::BTreeMap::new();
+        for command in root
+            .get_subcommands()
+            .filter(|command| !command.is_hide_set())
+        {
+            let about = command
+                .get_about()
+                .map_or_else(String::new, ToString::to_string);
+            assert!(
+                !about.is_empty(),
+                "{} has no description",
+                command.get_name()
+            );
+            if let Some(other) = seen.insert(about.clone(), command.get_name().to_owned()) {
+                panic!("{other} and {} share {about:?}", command.get_name());
+            }
+        }
+    }
+
+    /// Server commands say when to use them, and their help names the CLI's own flags
+    /// rather than API fields such as `dry_run` or `review_token` (#794).
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
+    #[test]
+    fn server_command_help_uses_terminal_words() {
+        let registry = registry().expect("action registry");
+        for registered in registry.actions().filter(|entry| entry.action.is_public()) {
+            let action = registered.action;
+            if action.cli_handler != infraternal_plugin_api::CliHandler::HostedAction {
+                continue;
+            }
+            let help = super::long_about(action, action.instructions.iter().map(String::as_str));
+            let command = action.command.join(" ");
+            assert!(
+                !help.contains("perform the registered action"),
+                "{command}: {help}"
+            );
+            assert!(!help.contains("review_token"), "{command}: {help}");
+            assert!(!help.contains("dry_run"), "{command}: {help}");
+        }
+        let window = registry
+            .find(&["security", "admin-window"])
+            .expect("admin window");
+        assert!(
+            !window
+                .action
+                .instructions
+                .iter()
+                .any(|step| step.contains("People")),
+            "the admin window read borrowed the People steps"
         );
     }
 
@@ -623,6 +701,21 @@ mod tests {
         assert!(!command.matches.get_flag("dry_run"));
     }
 
+    /// `agent move-to-system` reads `dry_run` with and without the flag; an undeclared id panics
+    /// at run time, which the real-server spec caught (#795).
+    #[test]
+    #[cfg(feature = "remote")]
+    fn move_to_system_declares_its_dry_run_flag() {
+        let registry = registry().expect("action registry");
+        let word = infraternal_plugin_api::install_scope::move_to_system_word();
+        for (args, expected) in [(vec!["--dry-run"], true), (vec![], false)] {
+            let matches = build(&registry)
+                .try_get_matches_from(["infraternal", "agent", word].into_iter().chain(args))
+                .expect("agent move-to-system");
+            assert_eq!(selected(&matches).matches.get_flag("dry_run"), expected);
+        }
+    }
+
     #[test]
     fn every_command_in_the_tree_takes_json() {
         // D299: no command is exempt, hidden internal ones included.
@@ -702,12 +795,13 @@ mod tests {
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
+    /// Checks that root help uses the registered descriptions and the long action guidance.
     #[test]
     fn root_help_uses_registered_descriptions_and_long_action_guidance() {
         let registry = registry().expect("action registry");
         let mut help_command = build(&registry);
         let help = help_command.render_long_help().to_string();
-        assert!(help.contains("Show what infraternal runs on this machine."));
+        assert!(help.contains("Show what infraternal runs on this host."));
         assert!(!help.contains("server install"));
         let status_help = build(&registry)
             .try_get_matches_from(["infraternal", "status", "--help"])
