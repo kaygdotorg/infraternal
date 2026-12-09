@@ -18,7 +18,7 @@ const USERNAME_RULE = "Use 2–32 lowercase letters, digits, _ or -.";
 
 /** The four setup steps with their title and the sentence under it, in order. */
 const SETUP_STEPS = [
-  { title: "Make this server yours", lede: "Enter the one-time token shown on the server." },
+  { title: "Make this server yours", lede: "Claim it with a one-time token from the server." },
   { title: "Who are you?", lede: "Your username labels your passkey and the audit log. Your display name is what the app shows." },
   { title: "Create your passkey", lede: "Sign in with Face ID, Touch ID or a security key. Only your devices can open your SSH keys." },
   { title: "Save your recovery key", lede: "If you ever lose your passkeys, these 24 words get you back in. Store them somewhere safe and offline." },
