@@ -1070,6 +1070,32 @@ impl Keeper {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Up to `limit` changes after `generation`, oldest first: one page for a peer that pages
+    /// through the chain (a browser catching up through the server, #580). A short page means
+    /// the peer reached the head.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub fn changes_page(&self, generation: u64, limit: u32) -> Result<Vec<Vec<u8>>, KeeperError> {
+        let mut stmt = self.db.prepare(
+            "SELECT bytes FROM changes WHERE generation > ?1 ORDER BY generation LIMIT ?2",
+        )?;
+        let after = i64::try_from(generation).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![after, limit], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The signed genesis this keeper started from. A peer with only the genesis pin (a fresh
+    /// browser) verifies it, then the changes after it.
+    ///
+    /// # Errors
+    ///
+    /// A database error, or a keeper directory without its genesis.
+    pub fn genesis(&self) -> Result<Vec<u8>, KeeperError> {
+        meta(&self.db, "genesis")?.ok_or(KeeperError::Key("keeper has no genesis"))
+    }
+
     /// The next page of committed offline removals, ordered by generation.
     /// The server uses the last projected generation to recover after a crash.
     ///

@@ -64,6 +64,8 @@ mod recovery;
 mod recovery_rotation;
 /// Short-lived confirmation receipts for destructive actions.
 pub(crate) mod reviews;
+/// The signed roster and the sealed roster anchor a browser reads (#580, D449).
+mod roster;
 /// QR unlock of a signed-in device (#609, D419).
 #[cfg(feature = "secrets")]
 mod secrets_unlock;

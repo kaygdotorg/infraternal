@@ -1024,6 +1024,15 @@ async fn execute(
             auth.account_summary(cookie(headers)?, now).await?
         }
         "wraps" => auth.wraps(cookie(headers)?, now).await?,
+        "roster" => {
+            auth.roster_page(cookie(headers)?, body(value)?, now)
+                .await?
+        }
+        "roster-anchor-save" => {
+            auth.save_roster_anchor(cookie(headers)?, body(value)?, now)
+                .await?;
+            json!({"ok":true})
+        }
         "unlock-session" => {
             let request: Unlock = body(value)?;
             let token = cookie(headers)?;
