@@ -9,10 +9,10 @@ import { ActionRefused } from "./connection";
 const ROOTLESS = "This server runs without root, so it can only open shells as its own user. Add a host to work elsewhere.";
 
 /**
- * The one action that helps after a refusal: ask again, add another host, open the host's sessions (to close one), or none
- * (only closing the window is left).
+ * The one action that helps after a refusal: ask again, add another host, open the host's sessions (to close one), approve
+ * a host whose identity changed (D449, #580 JPIN B), or none (only closing the window is left).
  */
-export type RefusalAction = "retry" | "add-host" | "sessions" | "none";
+export type RefusalAction = "retry" | "add-host" | "sessions" | "approve-identity" | "none";
 
 /** What a refusal says (`message`), whether the sessions list helps (`sessionList`), and its one helpful `action`, and `calm` when the state clears by itself and so is not an error (it gets the info icon, never the red cross; D393). */
 export interface TerminalRefusal { message: string; sessionList: boolean; action: RefusalAction; calm?: true }
@@ -57,4 +57,19 @@ export function terminalRefusal(error: unknown, hostName?: string, remote = fals
     }
   }
   return { message: "Couldn't open this terminal. Check your connection and try again.", sessionList: false, action: "retry" };
+}
+
+/**
+ * The stop for a host whose identity is not the one your devices approved (owner, 2026-12-09, #580 JPIN B, D449).
+ *
+ * The tab checked the host against the approved machine list and the host answered with another identity. The window
+ * stays closed, with no quiet fallback through the server, until someone approves the change from a device that
+ * already trusts the list. The copy says what happened and the way forward, never how the check works (COPY.md §2a).
+ *
+ * Mockup only for now (D452, D481): preview builds show it with `?identity=changed`; the real stop is wired after the
+ * owner approves the mockup.
+ */
+export function identityChangedRefusal(hostName?: string): TerminalRefusal {
+  const host = hostName?.trim() || "This host";
+  return { message: `${host}'s identity changed. To connect, approve it from a device you trust.`, sessionList: false, action: "approve-identity" };
 }

@@ -123,6 +123,9 @@ export function mountTerminal(services: TerminalServices, view: TerminalMount): 
     if (action === "retry") { button.textContent = "Try again"; next = () => { message(undefined); binding.retry?.(); }; }
     if (action === "sessions") { button.textContent = "Sessions"; next = () => view.openSessions(); }
     if (action === "add-host" && services.addHost) { button.textContent = "Add a host"; next = () => services.addHost?.(); }
+    // A host whose identity changed (#580 JPIN B). Mockup only: drawn for review, and it does nothing until the owner
+    // approves the design (D452). There is deliberately no "Try again": the window never falls back to the server.
+    if (action === "approve-identity") { button.textContent = "Approve"; next = () => undefined; }
     button.hidden = next === undefined;
     paintStatus();
   };
