@@ -59,6 +59,7 @@ export interface BranchSection {
   goes?: boolean;
 }
 
+/** What a branched tree needs: the active row, what a press does, renaming, and which captions start folded. */
 export interface BranchedOptions {
   active: string;
   onSelect?: (id: string) => void;

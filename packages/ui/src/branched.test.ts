@@ -6,6 +6,7 @@
 import { expect, test } from "bun:test";
 import { branchPaths, type BranchGeometry, type BranchRow } from "./branched";
 
+/** The trunk 12 px in, 20 px a step, 4 px corners and stubs: small whole numbers keep the expected paths readable. */
 const geometry: BranchGeometry = { x: 12, step: 20, radius: 4, stub: 4 };
 /** Rows 28 px tall: a host (mark 16 px), its two sessions, a second host, its one session. */
 const rows: BranchRow[] = [
