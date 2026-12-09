@@ -5890,6 +5890,19 @@ access (#341 B19).
        node with the UI role should be able to serve it on the default HTTPS
        port. How that fits the signed web app and passkey origins comes back
        to the owner as a recommendation on #580; nothing is built yet.
+     - **UI passkeys amendment (owner, 2026-12-09, #580, UI1; with D248,
+       D437, D491):** owner replied "agreed" to the recommendation:
+       - New deployments use the parent domain as the passkey RP ID (a
+         server at `ssh.example.org` registers for `example.org`), so every
+         UI served under that domain shares one passkey. A deployment that
+         already has passkeys keeps its RP ID, and its passkeys keep
+         working at their current address.
+       - A UI on `http://localhost` never gets a server passkey: WebAuthn
+         lets a localhost page use only RP ID `localhost`, which every local
+         program shares, and Related Origin Requests cannot list it. The
+         local binary signs in once through the server's page (the D248
+         handoff), then signs with its own enrolled device key (D437).
+       Not built yet.
 
 417. **Design foundations for the new app shell (owner, 2026-12-01, #691;
      amends D372):** owner replied "agreed" to all 8 recommendations in
