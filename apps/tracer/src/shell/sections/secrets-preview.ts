@@ -39,7 +39,7 @@ const login = (id: string, name: string, user: string, site: string, changed: st
 const seed = (): Vault[] => [
   { id: "personal", name: "Personal", items: [
     login("mail", "Mail", "kayg", "mail.example.com", "Nov 30", [
-      { id: "totp", key: "One-time code", type: "otp", value: "EXAMPLESEEDJBSWY3DPEHPK3PXP" },
+      { id: "totp", key: "One-time code", type: "otp", value: "EXAMPLESEEDJBSWY3DPEHPK3PXPMAILX" },
       { id: "recovery-email", key: "Recovery email", type: "email", value: "recovery@example.com" },
       { id: "recovery-phone", key: "Recovery phone", type: "phone", value: "+1 555 0100 123" },
       { id: "renew", key: "Renew by", type: "date", value: "2027-03-12" },
@@ -66,7 +66,7 @@ const seed = (): Vault[] => [
       { id: "token", key: "Production access token", type: "hidden", value: "ex_live-4eC39HqLyjWDarjtT1zdp7dc+Ab/CdEfGhIjKlMnOpQrStUvWxYz=0O1lI" },
       { id: "address", key: "Billing contact", type: "email", value: "very.long.unbreakable.address.for.worst.case@subdomain.example-company-name.example.com" },
       { id: "console", key: "Console", type: "url", value: "https://console.example.com/organisations/example-organisation/projects/example-project/settings/keys?view=all" },
-      { id: "totp", key: "One-time code", type: "otp", value: "EXAMPLESEEDKRSXG5CTMVRXEZLU" },
+      { id: "totp", key: "One-time code", type: "otp", value: "EXAMPLESEEDKRSXG5CTMVRXEZLUAPIKX" },
       { id: "notes", key: "Rotation", type: "note", value: "Rotate every 90 days.\nAsk the owner first.\nThe old token stays valid for one hour." },
       { id: "key-file", key: "Signing key", type: "file", value: "signing-key-example-organisation-production.pem", size: "1.7 KB" },
     ] },

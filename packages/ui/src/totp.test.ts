@@ -29,6 +29,19 @@ test("a key that is not Base32 makes no code", async () => {
   expect(await totpCode("0189", 0)).toBeUndefined();
 });
 
+test("a key RFC 4648 cannot produce makes no code: padding inside, an impossible length, or stray trailing bits (#830)", async () => {
+  // "GE" is the one byte "1" with two zero bits left over; it reads, padded or not.
+  expect(base32Bytes("GE")).toEqual(new TextEncoder().encode("1"));
+  expect(base32Bytes("GE======")).toEqual(new TextEncoder().encode("1"));
+  // "=" belongs only at the end.
+  expect(base32Bytes("GEZD=GNBVGY3TQOJQ")).toBeUndefined();
+  // 1, 3 or 6 characters past a full group of 8 is no whole number of bytes.
+  for (const key of ["GEZDGNBVG", "GEZDGNBVGEZ", "GEZDGNBVGEZDGN"]) expect(base32Bytes(key)).toBeUndefined();
+  // "GF" leaves the bits 01 unread: a mistyped key, not a short one.
+  expect(base32Bytes("GF")).toBeUndefined();
+  expect(await totpCode("GEZDGNBVGY3TQOJ=QGEZDGNBVGY3TQOJQ", 59_000)).toBeUndefined();
+});
+
 test("the time left counts down within one 30-second step", () => {
   expect(totpRemaining(0)).toBe(30_000);
   expect(totpRemaining(29_999)).toBe(1);

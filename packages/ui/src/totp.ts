@@ -2,7 +2,8 @@
 /**
  * The six-digit one-time code of a Secrets field (D455), made from its setup key the standard way (RFC 6238 over RFC 4226:
  * HMAC-SHA-1 of the 30-second step, dynamic truncation). The key is the Base32 text an authenticator setup shows
- * (RFC 4648; spaces, dashes and padding are ignored, any letter case is read).
+ * (RFC 4648; spaces, dashes and the padding at its end are ignored, any letter case is read, and anything the standard
+ * could not have written is refused).
  *
  * The browser's own Web Crypto does the HMAC, so no code library is added; it is asynchronous, so callers draw a code when the
  * promise settles. A key that is not Base32, or a page without Web Crypto (a non-secure origin), gives `undefined`, and the
@@ -25,9 +26,18 @@ export const setupKeyText = (text: string): string => text.toUpperCase().replace
 /** The Base32 alphabet of RFC 4648. */
 const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
-/** The bytes of a Base32 setup key, or `undefined` when it holds a character outside the alphabet or no bytes at all. */
+/** Characters past a full group of eight that RFC 4648 never writes: 1, 3 or 6 of them hold no whole number of bytes. */
+const IMPOSSIBLE_TAILS = new Set([1, 3, 6]);
+
+/**
+ * The bytes of a Base32 setup key (RFC 4648), or `undefined` for anything the standard could not have written: a
+ * character outside the alphabet (an `=` anywhere but the end included), an impossible length, leftover bits that are not
+ * zero, or no bytes at all. A mistyped key so makes no code, never a wrong one. Spaces, dashes, case and how much padding
+ * ends the key do not matter (`setupKeyText`).
+ */
 export function base32Bytes(text: string): Uint8Array<ArrayBuffer> | undefined {
-  const clean = text.toUpperCase().replace(/[\s=-]/gu, "");
+  const clean = setupKeyText(text);
+  if (IMPOSSIBLE_TAILS.has(clean.length % 8)) return undefined;
   const bytes: number[] = [];
   let buffer = 0, bits = 0;
   for (const char of clean) {
@@ -39,6 +49,8 @@ export function base32Bytes(text: string): Uint8Array<ArrayBuffer> | undefined {
     // Only the low `bits` bits are still unread; dropping the rest keeps the number small.
     buffer &= (1 << bits) - 1;
   }
+  // An encoder pads the last byte with zero bits; anything else means a character was mistyped.
+  if (buffer !== 0) return undefined;
   return bytes.length ? new Uint8Array(bytes) : undefined;
 }
 
