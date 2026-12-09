@@ -72,3 +72,9 @@ button { color: inherit; }
 .auth-input:focus-visible { outline: none; }
 .auth-primary:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .auth-primary:focus:not(:focus-visible) { outline: none; }
+
+/* The card here is the solid one (no glass material on a flat page), whose shadow in auth.css is a fixed dark 0.9,
+   right for the dark scheme only: on the light page it read as a heavy grey slab that banded. It takes the scheme's own
+   shadow token instead (0.9 dark, 0.28 light, the values the glass card uses). More specific than auth.css, which
+   build.ts writes after this file. */
+.auth-screen .auth-card:not(.ui-overlay-surface) { box-shadow: 0 1.875rem 5rem -1.875rem var(--shade); }
