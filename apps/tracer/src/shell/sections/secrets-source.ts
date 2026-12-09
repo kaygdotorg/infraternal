@@ -32,8 +32,12 @@ export interface Vault {
   readonly items: readonly VaultItem[];
 }
 
-/** Where the source stands. Only `ready` has vaults to show. */
-export type VaultSourceStatus = "loading" | "ready" | "unavailable" | "error";
+/**
+ * Where the source stands. Only `ready` has vaults to show. `locked` means the account has Secrets but this device holds no
+ * key for them right now: after a reload, a restart or the idle lock (#830 S7). `unlock` asks for the passkey tap that brings
+ * the key back; the vaults stay unlisted until then, because their names are encrypted too.
+ */
+export type VaultSourceStatus = "loading" | "locked" | "ready" | "unavailable" | "error";
 
 /** The live vaults of the signed-in account, read by the section and refreshed by `onChange`. */
 export interface VaultSource {
@@ -48,6 +52,15 @@ export interface VaultSource {
    * Absent when the account can only read. A rejected promise means nothing changed.
    */
   save?(vaultId: string, itemId: string, fields: readonly VaultField[]): Promise<void>;
+  /** Asks for the passkey tap that unlocks Secrets on this device. Resolves once the source is `ready`; rejects when the person cancels. */
+  unlock?(): Promise<void>;
+  /** Makes an empty personal vault with this name and resolves with its id. Absent when the account cannot make vaults. */
+  createVault?(name: string): Promise<string>;
+  /**
+   * Stores a new item in a vault and resolves with its id. The section passes the item as the person filled it in; the source
+   * stamps `changed`. Absent when the vault is read-only.
+   */
+  createItem?(vaultId: string, item: Omit<VaultItem, "id" | "changed">): Promise<string>;
 }
 
 /** Finds a vault by its id. */
