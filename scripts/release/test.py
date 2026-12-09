@@ -261,9 +261,15 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                     f'<IsTruncated>{truncated}</IsTruncated>{extra}</ListBucketResult>')
         def entry(key='releases/1/x', etag='&quot;0123456789abcdef0123456789ABCDEF&quot;', size='5', more=''):
             return f'<Contents><Key>{key}</Key><LastModified>2026-12-09T11:39:00.000Z</LastModified><ETag>{etag}</ETag><Size>{size}</Size><StorageClass>STANDARD</StorageClass>{more}</Contents>'
+        def wide(encoding, doctype='', prefix='releases/1/'):
+            # A well-formed page in another encoding: one declaration, optional DTD.
+            body = page(prefix=prefix)
+            return (f'<?xml version="1.0" encoding="{encoding.upper()}"?>' + doctype + body[body.index('?>') + 2:]).encode(encoding)
         def check(body):
-            return subprocess.run(['python3', str(ROOT / 'scripts/release/response.py'), 's3-list', 'infraternal-builds', 'releases/1/'],
-                                  input=body, text=True, capture_output=True)
+            raw = body if isinstance(body, bytes) else body.encode()
+            result = subprocess.run(['python3', str(ROOT / 'scripts/release/response.py'), 's3-list', 'infraternal-builds', 'releases/1/'],
+                                    input=raw, capture_output=True)
+            return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode(), result.stderr.decode())
         for label, body, out in (
             ('empty', page(), 'end\n'),
             ('empty and truncated', page(extra='<NextContinuationToken>1abc+/=</NextContinuationToken>', truncated='true'), 'next 1abc+/=\n'),
@@ -292,6 +298,12 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             ('unknown element', page(extra='<Surprise/>')),
             ('encoded keys', page(extra='<EncodingType>url</EncodingType>')),
             ('entity', '<!DOCTYPE x [<!ENTITY e "x">]>' + page()),
+            # Wide encodings hide the markup bytes from a byte search (#820 review P2-c).
+            ('entity in UTF-16', wide('utf-16', '<!DOCTYPE x [<!ENTITY e "releases/1/">]>', '&e;')),
+            ('DTD in UTF-16', wide('utf-16', '<!DOCTYPE x [<!ENTITY e "x">]>')),
+            ('page in UTF-16', wide('utf-16')),
+            ('page in UTF-32', wide('utf-32')),
+            ('not UTF-8', page(extra='<StartAfter>\xff</StartAfter>').encode('latin-1')),
             ('not xml', 'nope'),
             ('json', '{"success":true,"result":[]}'),
             ('wrong root', '<Error><Code>AccessDenied</Code></Error>'),

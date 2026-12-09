@@ -84,14 +84,19 @@ def listed_object(entry, prefix):
 def list_page(body, bucket, prefix):
     """Strictly decode one ListObjectsV2 page; return (objects, continuation token or None).
 
-    The parser refuses DTDs and entities (no expansion tricks), a wrong root, a
+    The parser refuses any encoding but UTF-8, DTDs and entities (no expansion
+    tricks), a wrong root, a
     repeated singleton field, an unknown element, a folder entry (no delimiter is
     sent, so one is never expected), a key outside the prefix and any
     inconsistency between KeyCount, the entries, IsTruncated and the token.
     """
-    if b"<!" in body:
+    # Decode first: in UTF-16 or UTF-32 the bytes of "<!" are not adjacent, so a byte
+    # search would miss a DTD that the XML parser then honours. The S3 API answers in
+    # UTF-8; anything else is refused (UnicodeDecodeError is a ValueError).
+    text = body.decode("utf-8", errors="strict")
+    if "<!" in text or "\ufeff" in text:
         raise ValueError()
-    root = ET.fromstring(body)
+    root = ET.fromstring(text)
     if local_name(root.tag) != "ListBucketResult":
         raise ValueError()
     entries = [child for child in root if local_name(child.tag) == "Contents"]
