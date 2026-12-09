@@ -295,6 +295,39 @@ describe("browser-peer hardening (#580)", () => {
     sock.close();
     expect(encrypted[2]).toEqual([4]);
   });
+
+  test("MeshPeerSocket never joins messages past one segment; a large message goes alone (#580)", async () => {
+    const encrypted: number[][] = [];
+    const ws = {
+      readyState: 1, bufferedAmount: 0, onmessage: null, onclose: null, onerror: null,
+      send() {},
+      close() {},
+    } as unknown as WebSocket;
+    const fakePeer = {
+      free() {},
+      send_message(bytes: Uint8Array) {
+        encrypted.push([...bytes]);
+        return Uint8Array.from([bytes.length >> 8, bytes.length & 0xff, ...bytes]);
+      },
+    } as never;
+    const sock = new MeshPeerSocket(ws, fakePeer, { free() {} } as never, 7, { memory: { buffer: new ArrayBuffer(8) } } as never,
+      { leaseMs: 1, relayConnectMs: 1, handshakeMs: 1 }, new Uint8Array(0));
+    // Two messages that each fit a segment but not together: the first leaves before the second joins.
+    const half = Math.floor(OUTBOX_FLUSH_BYTES / 2) + 10;
+    sock.send(new Uint8Array(half).fill(1));
+    sock.send(new Uint8Array(half).fill(2));
+    await Promise.resolve();
+    expect(encrypted.map((m) => m.length)).toEqual([half, half]);
+    expect(encrypted[0]!.every((b) => b === 1) && encrypted[1]!.every((b) => b === 2)).toBe(true);
+    // A small message then a large one: the small one leaves first, the large one alone, in order.
+    encrypted.length = 0;
+    sock.send(new Uint8Array([7]));
+    sock.send(new Uint8Array(3 * OUTBOX_FLUSH_BYTES).fill(8));
+    expect(encrypted.map((m) => m.length)).toEqual([1, 3 * OUTBOX_FLUSH_BYTES]);
+    await Promise.resolve();
+    expect(encrypted.length).toBe(2);
+    expect(encrypted.every((m) => m.length <= OUTBOX_FLUSH_BYTES || m.every((b) => b === 8))).toBe(true);
+  });
 });
 
 /** One fixed vector from contracts/vectors/browser-relay/proof-commitment-v2.json. */

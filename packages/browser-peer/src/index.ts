@@ -641,8 +641,13 @@ export class MeshPeerSocket {
    * only after the Input's datagram. So messages queue here and leave in one encrypted message
    * from a microtask: that runs before the browser does anything else, so nothing waits for a
    * timer or for later input. Leg A is a byte stream of whole frames, so the node reads the
-   * joined message exactly as the separate ones. The queue leaves at once when it reaches one
-   * tunnel segment ({@link OUTBOX_FLUSH_BYTES}), so it never grows past that.
+   * joined message exactly as the separate ones.
+   *
+   * A joined message never passes one tunnel segment ({@link OUTBOX_FLUSH_BYTES}): a message
+   * that would push the queue past it sends the queue first, and the queue leaves at once when it
+   * fills a segment. So a message that is a segment or larger on its own goes alone, exactly as
+   * it did before joining, and joining never makes a valid message too large or splits a joined
+   * one across datagrams.
    */
   send(data: ArrayBufferLike | ArrayBufferView | string): void {
     if (this.closed || this.sleeping) return;
@@ -658,6 +663,10 @@ export class MeshPeerSocket {
       bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
     } else {
       bytes = new Uint8Array(data).slice();
+    }
+    if (this.outboxBytes > 0 && this.outboxBytes + bytes.length > OUTBOX_FLUSH_BYTES) {
+      this.flushOutbox();
+      if (this.closed) return;
     }
     this.outbox.push(bytes);
     this.outboxBytes += bytes.length;
