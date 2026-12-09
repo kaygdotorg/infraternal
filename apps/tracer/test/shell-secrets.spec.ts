@@ -71,6 +71,34 @@ test("on a phone the section opens on its own page and a vault takes the whole p
   await context.close();
 });
 
+test("on a phone a vault's window bar has a + at its right end that starts a new login (#830, D495)", async ({ browser }) => {
+  const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 393, height: 852 } });
+  const page = await context.newPage();
+  await open(page, "#/secrets/vault/personal");
+  const add = page.locator(".sh-accessory").getByRole("button", { name: "New login" });
+  await expect(add).toBeVisible();
+  // At the right end: nothing visible sits to the right of it except Close, which D487 moves into the pill's menu.
+  const bar = page.locator(".sh-accessory");
+  const buttons = await bar.locator("button:visible").evaluateAll((all) => all.map((button) => ({ label: button.getAttribute("aria-label"), right: button.getBoundingClientRect().right })));
+  const after = buttons.filter((button) => button.right > buttons.find((entry) => entry.label === "New login")!.right).map((button) => button.label);
+  expect(after).toEqual(["Close window"]);
+  await add.tap();
+  await expect(page).toHaveURL(/#\/secrets\/item\/personal\/%2Bnew$|#\/secrets\/vault\/personal\/(%2B|\+)new$/);
+  await expect(page.getByLabel("Value of Username")).toBeFocused();
+  // An item has no New login, so its bar has no +.
+  await page.keyboard.press("Escape");
+  await open(page, "#/secrets/vault/personal/bank");
+  await expect(page.locator(".sh-accessory").getByRole("button", { name: "New login" })).toHaveCount(0);
+  await context.close();
+});
+
+/** The desktop window bar has no + of its own: the window's own actions hold New login there. */
+test("on a wide screen there is no phone + (#830, D495)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  await expect(page.locator(".sh-accessory button:visible")).toHaveCount(0);
+});
+
 /** The field row of `name` in the open item. */
 const fieldRow = (page: Page, name: string) => page.locator(".ui-field", { has: page.locator(".ui-kv-key", { hasText: name }) }).first();
 
