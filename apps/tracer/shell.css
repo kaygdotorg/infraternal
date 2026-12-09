@@ -453,8 +453,12 @@
 .sh-back { padding-left: var(--sh-space-4); }
 .sh-back svg { width: var(--sh-icon); height: var(--sh-icon); }
 .sh-access-toolbar > [hidden] { display: none; }
+/* A toolbar whose tools are all hidden (Settings, Access offers none) takes no room: its margin made the gap under the page
+   title 24 px there and 12 px on every other page (owner, 2026-12-09, #691: "why is test host and connection headings differ in
+   spacing?"; shell-page-rules.spec measures that gap on every page). */
+.sh-access-toolbar:not(:has(> :not([hidden]))) { display: none; }
 /* Under the tools the first group is a group like the others: it keeps the gap above its heading. */
-.sh-root .sh-content > .sh-access-toolbar ~ .ui-grouped-list > :first-child > .ui-kv-group:first-child { margin-top: calc(var(--sh-h2-above) - var(--sh-space-12)); } /* the toolbar adds the rest */
+.sh-root .sh-content > .sh-access-toolbar:has(> :not([hidden])) ~ .ui-grouped-list > :first-child > .ui-kv-group:first-child { margin-top: calc(var(--sh-h2-above) - var(--sh-space-12)); } /* the toolbar adds the rest */
 
 /* API keys on Access: a row opens its facts below itself and asks before it revokes (api-keys.ts). */
 .sh-key-leaf {
