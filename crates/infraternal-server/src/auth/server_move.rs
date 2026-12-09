@@ -596,6 +596,19 @@ impl Auth {
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         require_owner_tx(&mut tx, &session.user_id).await?;
+        if keep == Keep::New {
+            // Keeping the new address deletes every old-address passkey. The owner who ends the
+            // move must already hold one for the new address, or they would be left with none.
+            let has_new: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM passkeys WHERE user_id=? AND rp_id IS NULL)",
+            )
+            .bind(&session.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !has_new {
+                return Err(Error::Conflict);
+            }
+        }
         require_tap_tx(
             &mut tx,
             &hash(token),
