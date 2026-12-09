@@ -8,6 +8,7 @@ import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-
 import { writeClipboard } from "../../../../packages/ui/src/copy-feedback";
 import { ICONS } from "../../../../packages/ui/src/icons";
 import { triggeredByKeyboard } from "../../../../packages/ui/src/input-source";
+import { controlHasEffect, type ControlContext } from "../../../../packages/ui/src/window-controls";
 import { ICON, lineIcon, viewIcon } from "../canvas/views/icons";
 import type { CoreScreen } from "../core-screen";
 import { createWindowFrame, type WindowFrame } from "./frame";
@@ -52,6 +53,8 @@ export interface ShellStripHost {
   compact(): boolean;
   workspaceRows(): { id: string; rect: DOMRect; label: string }[];
   addToWorkspace(target: WindowTarget, id: string): void;
+  /** Hears whether a placed window has room to split, and hides its controls that would do nothing (window-controls.ts). */
+  fitted(item: ShellWindow, room: { readonly right: boolean; readonly down: boolean }): void;
 }
 
 /** Hooks for the layout, sidebar and phone frame. */
@@ -480,6 +483,13 @@ export function mountShell(options: ShellOptions): Shell {
     if (goAddress(current)) writeAddress();
   };
 
+  /** What the controls rule (window-controls.ts) needs to know about one window, with the room the strip measured for it. */
+  const controlsOf = (id: string, room: { readonly right: boolean; readonly down: boolean }): ControlContext => ({
+    windows: layout.active().columns.reduce((sum, column) => sum + column.windows.length, 0),
+    maximised: layout.active().maximised === id,
+    roomRight: room.right, roomDown: room.down, closable: true, phone: narrow.matches,
+  });
+
   /** Builds window menu actions without reading or recreating the content. */
   const frameActions = (id: string) => ({
     activate() { if (edit({ type: "focus", id })) writeAddress(true); },
@@ -501,7 +511,9 @@ export function mountShell(options: ShellOptions): Shell {
         ...(current && tile && float ? [{ id: "float", label: "Float as quick terminal", icon: ICONS.terminal, run() { close(id); float(); } }] : []),
         ...(current ? options.workspaces?.add(current) ?? [] : []),
         ...(options.workspaces?.save() ?? []),
-        { id: "maximise", label: layout.active().maximised === id ? "Restore" : "Maximise", icon: layout.active().maximised === id ? ICONS.restore : ICONS.expand, run: () => maximise(id) },
+        // The same rule as the header (window-controls.ts): the only window has no Maximise, here or there. As there, a pointer sees the
+        // windows glide and a key does not.
+        ...(controlHasEffect("maximise", controlsOf(id, { right: true, down: true })) ? [{ id: "maximise", label: layout.active().maximised === id ? "Restore" : "Maximise", icon: layout.active().maximised === id ? ICONS.restore : ICONS.expand, run: () => { if (triggeredByKeyboard()) maximise(id); else strip.glide(() => maximise(id)); } }] : []),
         ...(narrow.matches ? [] : arrangeActions(layout, id, (moved) => { strip.reveal(moved, true); focus(moved); })),
         ...(inSection && !narrow.matches ? [{ id: "reset", label: "Reset layout", icon: ICONS.restart, run: resetLayout }] : []),
         { id: "close", label: "Close window", icon: ICONS.close, run: () => close(id) },
@@ -648,6 +660,7 @@ export function mountShell(options: ShellOptions): Shell {
       }).filter(({ rect }) => rect.width > 0 && rect.height > 0);
     },
     addToWorkspace: (target, id) => options.workspaces?.put(target, id || undefined),
+    fitted: (item, room) => slots.get(item.id)?.frame.setControls(controlsOf(item.id, room)),
   });
   const empty = createEmptyPage(() => {
     const place = layout.current().current;
