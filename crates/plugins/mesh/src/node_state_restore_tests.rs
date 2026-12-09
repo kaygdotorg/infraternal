@@ -309,7 +309,7 @@ fn foreign_machine_mesh_restore_is_refused_before_network_setup() {
         panic!("a copied Mesh directory must be refused");
     };
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-    assert!(error.to_string().contains("different machine"));
+    assert!(error.to_string().contains("different host"));
 }
 
 /// Restart reuses a matching enrollment, while re-enrollment retires the prior key and routes.

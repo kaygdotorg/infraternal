@@ -104,7 +104,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const savedTabs = readLocal("tracer.shell.phone-tabs");
   let tabs = savedTabs === null ? defaultTabs : savedTabs.split(",").filter((id) => /^[a-z-]+$/.test(id)).slice(0, 4);
   const tabListeners = new Set<() => void>();
-  let windowEdges: "lines" | "cards" = readLocal("tracer.shell.edges") === "cards" ? "cards" : "lines";
   let settleWorkspace: (() => void) | undefined;
   let canSave = false;
   const restored = services.workspace ? new Promise<void>((resolve) => { settleWorkspace = resolve; }) : undefined;
@@ -141,10 +140,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       set(next) { tabs = [...next]; writeLocal("tracer.shell.phone-tabs", tabs.join(",")); for (const redraw of tabListeners) redraw(); },
       onChange(refresh) { tabListeners.add(refresh); return () => tabListeners.delete(refresh); },
     },
-    windowEdges: {
-      get: () => windowEdges,
-      set(value) { windowEdges = value; writeLocal("tracer.shell.edges", value); shell?.refresh(); },
-    },
   });
   registerConnection(registry, services.connectionSource);
 
@@ -156,7 +151,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const mounted = mountShell({
     core, registry, layout, ...(services.person ? { person: services.person } : {}),
     ...(restored ? { restored } : {}),
-    windowEdges: () => windowEdges,
     float(target, box, radius) {
       if (!quick?.sessions().some(({ ref }) => target.kind === "terminal" && ref === target.ref)) return undefined;
       return () => quick?.show(target.ref, "pointer", { box, radius });
@@ -170,8 +164,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     createStrip: (host) => mountShellStrip({
       ...host, layout, stage: core.stage,
       listWidth: () => cssPixels(core.stage, "--sh-min-list", 260),
-      gap: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
-      inset: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
       minWidth: (item) => {
         const definition = registry.get(item.target);
         if (definition?.interactive) return cssPixels(core.stage, "--sh-min-terminal", 400);
@@ -266,7 +258,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       ...(icon ? { icon } : {}),
       open: (where: import("./registry").WindowPlacement) => mounted.open(target, where),
     })),
-    { group: "Machines", title: "Add hosts", label: "Add hosts", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
+    { group: "Hosts", title: "Add hosts", label: "Add hosts", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
     ...(mounted.phone() ? [] : mounted.commands().map(({ label, icon, run }) => ({ group: "Window", title: label, label, hint: "this window", glyph: "", icon, open: run }))),
     ...(quick?.available() ? [
       { group: "Window", title: "Toggle quick terminal", label: "Toggle quick terminal", hint: bindingLabel("toggle-follow-terminal"), glyph: "", icon: ICON.terminal, before: takeAnchor, open: () => quick?.toggle(picked, giveAnchor()) },
@@ -281,9 +273,23 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     ] : []),
   ]);
   phone.update();
+  let gone = false;
+  // `infraternal windows` from a host puts sessions on this screen when this is the device in use (D493).
+  // Loaded when idle, like the nudge below: it adds nothing to the first screen.
+  let stopWindowRequests: (() => void) | undefined;
+  whenIdle(() => {
+    void onDemand(() => import("./window-requests.on-demand")).then(({ startWindowRequests }) => {
+      if (gone) return;
+      stopWindowRequests = startWindowRequests({
+        connection, layout, stage: core.stage, focus: mounted.focus, tile: mounted.tile, reveal: mounted.reveal,
+        say: (message) => { core.toast.show({ message, tone: "ok" }); },
+        title: (target) => consoleNavigation(services.console).find((row) => row.target.ref === target.ref && row.target.kind === target.kind)?.name
+          ?? registry.get(target)?.title ?? target.kind,
+      });
+    }, () => undefined);
+  });
   // The Add to Home Screen nudge (an iPhone Safari tab, from the second visit, at a calm moment) and the `#install` link. Loaded when idle: off the first screen.
   let stopNudge: (() => void) | undefined;
-  let gone = false;
   whenIdle(() => {
     void onDemand(() => import("./home-nudge.on-demand")).then(({ startHomeNudge }) => {
       if (!gone) stopNudge = startHomeNudge(mounted.root, new URLSearchParams(location.search).get("nudge") === "1", openedAtInstall);
@@ -295,6 +301,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     dispose() {
       gone = true;
       stopNudge?.();
+      stopWindowRequests?.();
       offPalette();
       offGo();
       offHosts();

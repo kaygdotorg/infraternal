@@ -28,7 +28,8 @@ export interface ApprovalLinkRead {
 }
 
 const MORE_THAN_ONE_SIGN_IN = "This sign-in link has more than one code. Ask the person who started it to run infraternal sign-in again.";
-const MORE_THAN_ONE_JOIN = "This link has more than one code. Run infraternal up again on the machine you want to add.";
+/** The message shown when a join link carries more than one code. */
+const MORE_THAN_ONE_JOIN = "This link has more than one code. Run infraternal up again on the host you want to add.";
 
 /** Read the approval link in `location`, if any, and say what the address must be changed to. */
 export function readApprovalLink(location: Pick<URL, "pathname" | "search" | "hash">): ApprovalLinkRead {

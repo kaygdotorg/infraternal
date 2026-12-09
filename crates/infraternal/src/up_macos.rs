@@ -443,7 +443,7 @@ impl Install {
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::other(
-                    "launchd did not report the machine service as running",
+                    "launchd did not report the host service as running",
                 ));
             }
             // sleep: launchd exposes job readiness through polling.

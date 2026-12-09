@@ -4,12 +4,13 @@ import type { ShellArrangement, ShellColumn, ShellDestination, ShellDivider, She
 /** One logical rectangle, before the browser scroll and device-pixel rounding. */
 export interface StripRect { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
 
-/** The visible surface and minimum sizes the frame can accept. */
+/**
+ * The visible surface and minimum sizes the frame can accept. Windows always sit edge to edge, parted by hairlines (the
+ * Lines edges, #803), so the strip has no gap between windows and no inset around them.
+ */
 export interface StripViewport {
   readonly width: number;
   readonly height: number;
-  readonly gap: number;
-  readonly inset: number;
   readonly minHeight: number;
   readonly compact: boolean;
   minWidth(window: ShellWindow): number;
@@ -29,10 +30,9 @@ export interface ColumnBox {
   readonly snap: number;
 }
 
-/** The projected surface for one layout and viewport. */
+/** The projected surface for one layout and viewport. Windows fill the whole surface, edge to edge. */
 export interface StripFrame {
   readonly surface: StripRect;
-  readonly inner: StripRect;
   readonly columns: readonly ColumnBox[];
   readonly covering?: WindowBox;
   readonly overflow: number;
@@ -76,8 +76,8 @@ function projectedSize(column: ShellColumn, next: ShellColumn | undefined, previ
 }
 
 /** Project a vertical stack, with overflow handled by its local scroll area. */
-function stackBoxes(column: ShellColumn, inner: StripRect, gap: number, minHeight: number, resize: StripResize | undefined): WindowBox[] {
-  const available = Math.max(0, inner.height - gap * Math.max(0, column.windows.length - 1));
+function stackBoxes(column: ShellColumn, area: StripRect, minHeight: number, resize: StripResize | undefined): WindowBox[] {
+  const available = area.height;
   const divider = resize?.divider;
   const upper = divider?.type === "stack" ? column.windows.findIndex(({ id }) => id === divider.first) : -1;
   const paired = upper >= 0 && divider?.type === "stack" && column.windows[upper + 1]?.id === divider.second;
@@ -92,8 +92,8 @@ function stackBoxes(column: ShellColumn, inner: StripRect, gap: number, minHeigh
   let y = 0;
   return column.windows.map((window, index) => {
     const height = heights[index]!;
-    const rect = { ...inner, y: inner.y + y, height };
-    y += height + gap;
+    const rect = { ...area, y: area.y + y, height };
+    y += height;
     return { window, rect };
   });
 }
@@ -101,31 +101,28 @@ function stackBoxes(column: ShellColumn, inner: StripRect, gap: number, minHeigh
 /** Place each window once. A compact or maximised view has exactly one visible placement. */
 export function projectStrip(layout: ShellArrangement, viewport: StripViewport, resize?: StripResize): StripFrame {
   const surface = { x: 0, y: 0, width: pixels(viewport.width), height: pixels(viewport.height) };
-  const inset = Math.min(pixels(viewport.inset), surface.width / 2, surface.height / 2);
-  const inner = { x: inset, y: inset, width: surface.width - 2 * inset, height: surface.height - 2 * inset };
   const focused = viewport.compact ? layout.focus : layout.maximised;
   if (focused !== null) {
     for (const column of layout.columns) {
       const window = column.windows.find(({ id }) => id === focused);
-      if (window) return { surface, inner, covering: { window, rect: surface }, columns: [], overflow: 0, scroll: 0 };
+      if (window) return { surface, covering: { window, rect: surface }, columns: [], overflow: 0, scroll: 0 };
     }
   }
-  const gap = pixels(viewport.gap);
-  const available = Math.max(0, inner.width - gap * Math.max(0, layout.columns.length - 1));
-  const floors = layout.columns.map(({ windows }) => windows.reduce((largest, window) => Math.max(largest, Math.min(inner.width, pixels(viewport.minWidth(window)))), 0));
+  const available = surface.width;
+  const floors = layout.columns.map(({ windows }) => windows.reduce((largest, window) => Math.max(largest, Math.min(surface.width, pixels(viewport.minWidth(window)))), 0));
   const weights = layout.columns.map((column, index) => projectedSize(column, layout.columns[index + 1], layout.columns[index - 1], index, resize));
   const fill = weights.reduce((sum, width) => sum + width, 0) <= 1.001
     && floors.reduce((sum, width) => sum + width, 0) <= available;
   const widths = fit(weights.map((weight, index) => Math.max(floors[index]!, available * weight)), floors, available, true, fill);
-  const overflow = Math.max(0, widths.reduce((sum, width) => sum + width, 0) + gap * Math.max(0, widths.length - 1) - inner.width);
-  let x = inner.x;
+  const overflow = Math.max(0, widths.reduce((sum, width) => sum + width, 0) - surface.width);
+  let x = surface.x;
   const columns = layout.columns.map((column, index): ColumnBox => {
-    const rect = { ...inner, x, width: widths[index]! };
-    const snap = Math.max(0, Math.min(overflow, x - inset));
-    x += rect.width + gap;
-    return { id: column.id, rect, windows: stackBoxes(column, rect, gap, pixels(viewport.minHeight), resize), snap };
+    const rect = { ...surface, x, width: widths[index]! };
+    const snap = Math.max(0, Math.min(overflow, x));
+    x += rect.width;
+    return { id: column.id, rect, windows: stackBoxes(column, rect, pixels(viewport.minHeight), resize), snap };
   });
-  return { surface, inner, columns, overflow, scroll: columns.find(({ id }) => id === layout.scroll)?.snap ?? 0 };
+  return { surface, columns, overflow, scroll: columns.find(({ id }) => id === layout.scroll)?.snap ?? 0 };
 }
 
 /** Find the nearest column stop, preferring the first stop on an exact tie. */
@@ -144,12 +141,12 @@ function columnPreview(frame: StripFrame, index: number, scroll: number, width: 
   const before = frame.columns[index];
   const after = frame.columns[index - 1];
   if ([before, after].some((item) => item?.windows.length === 1 && item.windows[0]?.window.id === moving)) return undefined;
-  const { inner } = frame;
-  const next = before?.rect.x ?? (after ? after.rect.x + after.rect.width : inner.x);
+  const { surface } = frame;
+  const next = before?.rect.x ?? (after ? after.rect.x + after.rect.width : surface.x);
   return {
     drop: { type: "layout", destination: before ? { type: "before", anchor: before.id } : { type: "end" } },
     part: index,
-    rect: { ...inner, width, x: Math.max(inner.x, Math.min(next - scroll, inner.x + inner.width - width)) },
+    rect: { ...surface, width, x: Math.max(surface.x, Math.min(next - scroll, surface.x + surface.width - width)) },
   };
 }
 
@@ -157,7 +154,7 @@ function columnPreview(frame: StripFrame, index: number, scroll: number, width: 
  * Query the committed frame without changing any saved sizes or window identities. With `edge`, in pixels, only that much
  * of a column's sides takes a drop: a floating card docks there and is only moved anywhere else.
  */
-export function previewStrip(frame: StripFrame, x: number, y: number, scroll: number, scrollTop: (id: string) => number, moving?: string, width = frame.inner.width / 4, edge?: number): StripPreview | undefined {
+export function previewStrip(frame: StripFrame, x: number, y: number, scroll: number, scrollTop: (id: string) => number, moving?: string, width = frame.surface.width / 4, edge?: number): StripPreview | undefined {
   if (!hit(frame.surface, x, y)) return undefined;
   if (moving && y < 24) return { drop: { type: "maximise" }, rect: frame.surface };
   if (frame.covering) return undefined;

@@ -190,7 +190,7 @@ impl Failure {
     fn runtime() -> Self {
         Self {
             message: "The command could not start its async runtime.".into(),
-            next: "Free some memory or threads on this machine, then run it again.",
+            next: "Free some memory or threads on this host, then run it again.",
             exit: Exit::Failed,
         }
     }
@@ -218,7 +218,7 @@ impl Failure {
             },
             CallError::NotAllowed => Self {
                 message: "The server refused: not permitted.".into(),
-                next: "Only root or the account the server runs as may update the server. Run it as root on the server machine, for example with sudo.",
+                next: "Only root or the account the server runs as may update the server. Run it as root on the server host, for example with sudo.",
                 exit: Exit::NotAllowed,
             },
             CallError::Closed => Self {

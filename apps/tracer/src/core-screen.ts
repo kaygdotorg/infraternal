@@ -29,7 +29,7 @@ import { coarse } from "./canvas/dom";
 import { edgeToEdge, readSizes } from "./canvas/window-sizes";
 import { cachedThemeChosen, readCachedLook, readLegacyAppearance } from "./canvas/themes/persist";
 import { keyboardIsOpen, watchKeyboard } from "./keyboard-viewport";
-import { applyFontVars, fontById, fontHint, FONTS, loadFont, type MonoFont } from "../../../packages/ui/src/fonts";
+import { applyFontVars, fontById, FONTS, loadFont, type MonoFont } from "../../../packages/ui/src/fonts";
 import { readLocal, writeLocal } from "../../../packages/ui/src/local-pref";
 import { initialFont, rememberFont } from "./font-preference";
 import type { InputModifierState, InputModifiers, TerminalClient } from "./terminal";
@@ -594,7 +594,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
       group: "Colour", glyph: "◉", label: theme.name, hint: theme.dark ? "dark" : "light", action: `theme:${id}`, swatch: theme,
     })),
     ...FONTS.map((font) => ({
-      group: "Font", glyph: "Aa", label: font.label, hint: fontHint(font), action: `font:${font.id}`, previewFont: font,
+      group: "Font", glyph: "Aa", label: font.label, hint: font.hint, action: `font:${font.id}`, previewFont: font,
     })),
     // Where the Themes exist (the product's screens) a theme owns the background, tint and blur, so these rows would fight it; the plain screen keeps them.
     ...(options.settingsView ? [] : [

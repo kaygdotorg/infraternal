@@ -530,7 +530,7 @@ await checks.asyncTest("a shell the app does not edit gets the PATH line to copy
 
 await checks.asyncTest("an uninstall shows everything the command says stays") {
     let answer = #"""
-    {"ok":true,"message":"Removed infraternal from this machine.",
+    {"ok":true,"message":"Removed infraternal from this host.",
      "next":["The server may still list this host. Select Remove."],
      "data":{"server_retired":false,"remaining":["Left a file."],
      "notes":["If your shell configuration includes this PATH line, remove it.\n  export PATH='/x':\"$PATH\"",

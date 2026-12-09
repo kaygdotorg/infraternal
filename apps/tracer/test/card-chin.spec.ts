@@ -25,11 +25,11 @@ for (const profile of [
         } }));
         await page.route("**/auth/device-inspect", route => route.fulfill({ status: 401, json: { error: "authorization failed" } }));
         await page.goto(LINK);
-        await expect(page.getByRole("heading", { name: "Can't add this machine" })).toBeVisible();
+        await expect(page.getByRole("heading", { name: "Can't add this host" })).toBeVisible();
         if (variant === "approved") {
           await page.evaluate(() => {
-            document.querySelector("#device-approval-title")!.textContent = "Machine approved";
-            document.querySelector(".auth-lede")!.textContent = "Return to the terminal. It will finish adding this machine.";
+            document.querySelector("#device-approval-title")!.textContent = "Host approved";
+            document.querySelector(".auth-lede")!.textContent = "Return to the terminal. It will finish adding this host.";
           });
         }
         const gaps = await page.evaluate(() => {

@@ -134,7 +134,7 @@ fn check_preflight(
 ) -> io::Result<()> {
     if recovery.committed {
         return Err(refused(
-            "This machine already has a finished infraternal up install. To join again, run infraternal uninstall --system, then run infraternal up. Nothing was changed.",
+            "This host already has a finished infraternal up install. To join again, run infraternal uninstall --system, then run infraternal up. Nothing was changed.",
         ));
     }
     validate_recovery(root, recovery)?;

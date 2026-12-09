@@ -3725,6 +3725,7 @@ mod device_code_admission_tests {
         })
     }
 
+    /// Device-token guesses from other sources never use up a new source's own budget.
     #[tokio::test]
     async fn device_floods_from_other_sources_leave_a_new_source_its_whole_budget() {
         let app = app().await;
@@ -3744,12 +3745,12 @@ mod device_code_admission_tests {
         // A seventh caller still starts and polls both sign-in and machine join.
         let fresh = "203.0.113.7";
         let (status, started) = post(&app, "device-start", fresh, &join_start()).await;
-        assert_eq!(status, StatusCode::OK, "machine join start was refused");
+        assert_eq!(status, StatusCode::OK, "host join start was refused");
         let poll = json!({"token": started["poll_token"]});
         assert_eq!(
             post(&app, "device-redeem", fresh, &poll).await.0,
             StatusCode::UNAUTHORIZED,
-            "a pending machine join poll must not be throttled by other sources"
+            "a pending host join poll must not be throttled by other sources"
         );
         let sign_in = json!({"device": "laptop", "scopes": ["hosts:read"]});
         let (status, started) = post(&app, "device-start", fresh, &sign_in).await;

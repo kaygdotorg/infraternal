@@ -115,7 +115,7 @@ fn decode_candidate_key(encoded: &str) -> io::Result<Zeroizing<Vec<u8>>> {
 
 /// Public startup refusal for a key that cannot prove its enrolled identity.
 const IDENTITY_MISMATCH: &str =
-    "This machine's saved private key does not match its enrollment certificate.";
+    "This host's saved private key does not match its enrollment certificate.";
 
 /// Public refusal for identity or key files that others can read. No path: it is public text.
 const SHARED_FILE: &str = "A saved identity or key file is readable by other users, so the infraternal agent refuses to use it. Make the files private (`chmod 600`) and their directory `chmod 700`, then try again.";
@@ -126,7 +126,7 @@ const MANAGED_PATHS: &str = "The managed infraternal agent needs its installed i
 
 /// Why `agent join` refused its directories before it contacted the server.
 #[cfg(target_os = "linux")]
-const JOIN_PATHS: &str = "This --data or --state directory is reserved for the infraternal agent that SSH setup installs, so this machine wasn't joined.";
+const JOIN_PATHS: &str = "This --data or --state directory is reserved for the infraternal agent that SSH setup installs, so this host wasn't joined.";
 
 /// The next step after [`JOIN_PATHS`]; the default directories are never reserved.
 #[cfg(target_os = "linux")]
@@ -466,8 +466,9 @@ fn join_csr_der(key: &PKey<openssl::pkey::Private>) -> io::Result<String> {
     Ok(B64.encode(csr.build().to_der().map_err(|_| refused())?))
 }
 
+/// Builds the error for local host state that could not be accessed.
 fn local_state(kind: io::ErrorKind) -> io::Error {
-    io::Error::new(kind, "local machine state could not be accessed")
+    io::Error::new(kind, "local host state could not be accessed")
 }
 
 fn prepared_key_digest(data: &Path) -> io::Result<[u8; 32]> {
@@ -1008,54 +1009,13 @@ pub(crate) fn outbound_tls_connector(root: Option<&X509>) -> Result<SslConnector
         tls.set_cert_store(trust.build());
     } else {
         // Replace OpenSSL's initial environment-derived store with only the approved bundle.
-        #[cfg(not(feature = "test-trust-anchor"))]
+        // A `test-trust-anchor` build adds its named test CA inside that shared store (#795).
         tls.set_cert_store(
             infraternal_plugin_api::tls_roots::public_root_store()
                 .map_err(|_| ClientFailure::TlsConfiguration)?,
         );
-        #[cfg(feature = "test-trust-anchor")]
-        tls.set_cert_store(test_trust_anchor::store()?);
     }
     Ok(tls.build())
-}
-
-/// A test-only way to trust the CA of a disposable test server (#355, #483).
-///
-/// Release builds trust only the fixed public bundle, and since #483 they ignore
-/// `SSL_CERT_FILE` and `SSL_CERT_DIR`. A live test that runs the real CLI against
-/// its own throwaway server needs that server's CA trusted without touching the
-/// host's bundle. This module exists only when the non-default `test-trust-anchor`
-/// Cargo feature is on, so no runtime switch exists in a shipped binary: the
-/// variable name below is not in the image, and the production-trust gate
-/// (`scripts/release/check-production-trust.py`) refuses any image that has it.
-/// The named PEM file's certificates are added to the public store; nothing is
-/// replaced, and an unreadable or invalid file fails closed.
-#[cfg(feature = "test-trust-anchor")]
-mod test_trust_anchor {
-    use super::{ClientFailure, X509};
-    use openssl::x509::store::X509Store;
-
-    /// Names the PEM file whose certificates are trusted in addition to the public bundle.
-    const VARIABLE: &str = "INFRATERNAL_TEST_TRUST_ANCHOR";
-
-    /// The public-root store plus the certificates in `$INFRATERNAL_TEST_TRUST_ANCHOR`, if set.
-    pub(super) fn store() -> Result<X509Store, ClientFailure> {
-        let mut builder = infraternal_plugin_api::tls_roots::public_root_store_builder()
-            .map_err(|_| ClientFailure::TlsConfiguration)?;
-        if let Some(path) = std::env::var_os(VARIABLE) {
-            let pem = std::fs::read(path).map_err(|_| ClientFailure::TlsConfiguration)?;
-            let roots = X509::stack_from_pem(&pem).map_err(|_| ClientFailure::TlsConfiguration)?;
-            if roots.is_empty() {
-                return Err(ClientFailure::TlsConfiguration);
-            }
-            for root in roots {
-                builder
-                    .add_cert(root)
-                    .map_err(|_| ClientFailure::TlsConfiguration)?;
-            }
-        }
-        Ok(builder.build())
-    }
 }
 
 /// Recognize authored Linux and macOS Mesh restore messages without exposing raw local errors.
@@ -1127,7 +1087,7 @@ pub(crate) fn public_recovery(error: &io::Error) -> &'static str {
         return "";
     }
     mesh_restore_failure(error).map_or(
-        "Check the server address and that this machine is still enrolled, then run the command again.",
+        "Check the server address and that this host is still enrolled, then run the command again.",
         |(_, recovery)| recovery,
     )
 }
@@ -2476,7 +2436,7 @@ pub(crate) fn uninstall_if_requested() -> Option<std::process::ExitCode> {
                 println!("{line}");
             }
             if by_hand {
-                println!("infraternal was removed from this machine.");
+                println!("infraternal was removed from this host.");
             }
             std::process::ExitCode::SUCCESS
         }

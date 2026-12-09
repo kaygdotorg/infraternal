@@ -473,6 +473,8 @@ access (#341 B19).
     *Pointer (2026-11-08, #341 B2):* D175 made Maple Mono NF the default font
     for the UI and the terminal, in place of the Geist Mono named as the default
     here.
+    *Pointer (2026-12-08, #691):* the terminal default is now Cascadia Code
+    (D175 pointer below).
 88. **Codec on both sides, one byte format.** The browser (TypeScript) and
     the server and agent (Rust) each have a native codec for the wire format.
     Shared golden vectors and differential tests keep them identical. No
@@ -1379,6 +1381,11 @@ access (#341 B19).
      self-hosted as woff2 to keep load time low; ligatures are on in the UI,
      and in the terminal only where they keep every glyph on its cell
      (measured, with cursor-alignment tests).
+     *Pointer (2026-12-08, #691):* the owner's default-fonts round of
+     2026-12-03/04 made **Cascadia Code** the terminal default (J1752c,
+     `4320ecc62a`); the UI stays Maple Mono NF. Owner, 2026-12-08: "why is
+     cascadia code not the default terminal font like we decided?" Shipped
+     by J1959.
 176. **QUIC stays on quinn + rustls + ring (owner, 2026-10-08, #88):** measured
      against OpenSSL's native QUIC on the same harness. rustls + ring
      handshakes in 0.96 ms vs 4.9 ms, holds 44 KB per idle connection vs
@@ -7079,3 +7086,37 @@ access (#341 B19).
        authority (a forged permit reads the shell over the "end-to-end"
        path); keeping D8 with D427 as a goal; a separate web origin for the
        app; a plain-tab notice; any exemption or opt-in server-visible mode.
+493. **`infraternal windows` puts things on your screen (owner, 2026-12-08,
+     #797; amends D314's canvas bullet and its `split`/`close-window`
+     renames, keeps D288's boundaries):** asked with full context, kayg
+     answered "but we still do have a canvas? how do we grill this?" and
+     then, on the name: "the iphone can show splits and calling it canvas
+     right now sounds wrong because we did move from the infinite canvas to
+     the niri like canvas, what other name do you suggest? canvas is i guess
+     for any window, sessions for terminal windows right now right?"
+     - **Name: `windows`** (chosen over `workspace` and `screen`).
+       `sessions` are terminal sessions on a host and run with no screen;
+       `windows` are anything on your screen, the word the app uses for its
+       tiles (D418). Verbs: `infraternal windows` (list), `windows open
+       <host>:<session> [--beside|--below <window>] [--note '…'] [--workspace
+       <name>]`, `windows focus …`, `windows close …`. tmux `split-window`
+       maps to `windows open --beside/--below`. There is no `canvas` command
+       and no alias.
+     - **Which device acts: the last-used device**, the one touched most
+       recently. The others list the new window but keep their layout.
+     - **No device open: queue it and show it later.** The command succeeds
+       with "queued, will show when you next open infraternal". The window
+       and its note appear on the next open. A later command for the same
+       window replaces the queued one.
+     - **Never steal focus.** The window appears beside or below with a
+       short highlight and the note. Only `windows focus` moves the keyboard.
+     - **The iPhone shows splits**, so beside and below apply there too,
+       with no phone special case.
+     - **Where the new window shows (owner, 2026-12-08, follow-up on
+       #797).** Phone: "Next page is fine". The phone keeps one window per
+       page; the new window is the next page and the page on screen stays.
+       Desktop: "Don't scroll, show a nudge". When the new window lands
+       outside the visible part of the row, the row stays where it is and a
+       small badge on that edge points at the window. A click on the badge
+       brings the window into view and does not move the keys. Motion is
+       ease-out, at most 300 ms (TASTE).

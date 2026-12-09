@@ -6,7 +6,7 @@
 .terminal-screen[data-shell] > .top { visibility: hidden !important; pointer-events: none; }
 /* The core screen's own tree measures itself, so its sidebar is made invisible rather than removed from layout. */
 .terminal-screen[data-shell] > .sidebar { visibility: hidden !important; pointer-events: none; }
-.terminal-screen[data-shell] { --sh-sidebar-bg: color-mix(in oklab, var(--fg) 3.5%, var(--bg)); background: var(--bg); }
+.terminal-screen[data-shell] { --sh-sidebar-bg: var(--bg-side, var(--bg)); background: var(--bg); }
 
 /* The sidebar's width is read by the shell's own grid only. It does not inherit: an inherited property on an ancestor of
    everything restyles every element of the page each time a drag writes it (#691, D427). `*` keeps the fallback below. */
@@ -27,6 +27,7 @@
 @media (hover: hover) and (pointer: fine) { .sh-icon-button:hover:not(:disabled) { background: var(--hover); color: var(--fg); } }
 [data-focus-ring="on"] .sh-icon-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
+/* The sidebar's second tone (J1960, `--bg-side` from `sidebarTone` in themes.ts) is for the solid background only: the gradient and shader looks below keep their glass tint. */
 /* ---- sidebar (J1524 sections 8 and 14.5) ------------------------------------------------------------------------ */
 .sh-sidebar { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: var(--sh-sidebar-pad); padding-top: max(var(--sh-sidebar-pad), env(safe-area-inset-top)); padding-left: max(var(--sh-sidebar-pad), env(safe-area-inset-left)); background: var(--sh-sidebar-bg); }
 .sh-root:not([data-phone])[data-sidebar-closed] .sh-sidebar { visibility: hidden; padding: 0; overflow: hidden; }
@@ -89,10 +90,8 @@
 .sh-sidebar > .ui-sidebar-foot { padding-inline: var(--sh-space-8); padding-bottom: env(safe-area-inset-bottom); box-shadow: none; }
 .sh-sidebar-title { display: none; }
 /* The drag handle: faded and always there, on the sidebar's right edge, level with the items (the owner's sketch). */
-/* The handle floats in the middle of the gap beside the sidebar, never on its border (owner, 2026-12-01): between the
-   rows and the border where the windows are flush, between the border and the first window where they stand apart. */
+/* The handle floats in the middle of the gap between the rows and the sidebar's border, never on the border (owner, 2026-12-01). */
 .sh-sidebar > .sh-sidebar-edge { position: absolute; z-index: var(--z-chrome); top: 0; bottom: 0; right: calc((var(--sh-sidebar-pad) - var(--ui-split-hit)) / 2); }
-.sh-root[data-style="cards"] .sh-sidebar > .sh-sidebar-edge { right: calc((var(--sh-window-gap) + var(--ui-split-hit)) / -2); }
 .sh-root[data-sidebar-closed] .sh-sidebar-edge { display: none; }
 /* The sidebar's toggle is a pill like the other buttons (owner, 2026-12-01), both when it hides and when it shows. */
 .sh-root :is(.sh-sidebar-close, .sh-sidebar-open) { width: var(--sh-control); height: var(--sh-control); border: 1px solid var(--overlay-line); border-radius: var(--r-pill); }
@@ -135,6 +134,14 @@
 /* The first group of any page stands right under the H1 (or its tools), at one distance on every page. */
 .sh-root .sh-content > :is(.ui-kv, .ui-grouped-list):not(:is(.ui-kv, .ui-grouped-list) ~ *) > :first-child > .ui-kv-group:first-child,
 .sh-root .sh-content > :is(.sh-group, .ui-grouped-section):not(:is(.sh-group, .ui-grouped-section, .ui-sp) ~ *) > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
+/* D427 for pages that wrap their groups: a Settings page puts its groups one to four wrappers deep (a nest, its pane, a panel and its section), or sets a heading straight in the content (Appearance).
+   Whatever the depth, a heading that is the first thing on the page stands on the content edge, like the heading of any other page (#803). Every wrapper on the way must itself be a first child, so a
+   heading under another group, a toolbar or a note keeps its usual room above. One rule for all pages: a new Settings page needs no line here. */
+.sh-root .sh-content > :is(.ui-kv-group, .ui-ts-title):first-child,
+.sh-root .sh-content > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.ui-kv-group, .ui-ts-title):first-child,
+.sh-root .sh-content > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.ui-kv-group, .ui-ts-title):first-child,
+.sh-root .sh-content > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.ui-kv-group, .ui-ts-title):first-child,
+.sh-root .sh-content > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
 .sh-root .ui-grouped-section + .ui-grouped-section { margin-top: 0; }
 .sh-root .sh-content > .sh-approval-banner { margin: 0 0 var(--sh-space-12); padding: var(--sh-space-12) var(--sh-space-16); border-radius: var(--sh-radius, 0.75rem); background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); font-size: var(--text-body); line-height: 1.45; }
 .sh-root .sh-content > .sh-approval-banner[data-state="approved"] { background: color-mix(in oklab, var(--ok) 14%, transparent); }
@@ -227,9 +234,6 @@
 :is(.sh-root, .palette) .ui-edge { --ui-edge-blur: 9px; } /* short and soft (D432) */
 /* A top edge (under a window's heading, under the sidebar's wordmark) is lighter still (owner, 2026-12-06: "you made the progressive blur too strong again and why is there a fade at the top again"): 4 px at the strongest, no wash. */
 :is(.sh-root, .palette) .ui-edge[data-side="top"] { --ui-edge-blur: 4px; --ui-edge-wash: 0%; }
-/* An edge at the top or bottom of a window follows the window's rounded corners: it blurs nothing outside them. */
-.sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="top"] { border-radius: var(--sh-radius-window) var(--sh-radius-window) 0 0; }
-.sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="bottom"] { border-radius: 0 0 var(--sh-radius-window) var(--sh-radius-window); }
 /* Plain words and buttons of a page take the row text, and a page's parts keep one distance. */
 .sh-root .sh-content > p { margin: 0 0 var(--sh-group-gap); color: var(--ui-text-secondary); font: var(--sh-type-row); }
 .sh-root .sh-content > p:empty, .sh-root .sh-content > p[hidden] { display: none; }
@@ -257,6 +261,9 @@
    screen less a strip of the page (--sh-panel-peek), never wider than --sh-panel-max, over a dimmed scrim that closes it on a tap.
    The page stays where it is; nothing is pushed aside. */
 .sh-root[data-phone] .sh-sidebar { position: absolute; z-index: var(--z-sidebar); inset: 0 auto 0 0; width: min(calc(100% - var(--sh-panel-peek)), var(--sh-panel-max)); border-right: 1px solid var(--sh-line); background: color-mix(in oklab, var(--bg) 88%, transparent); -webkit-backdrop-filter: blur(var(--sh-bar-blur)); backdrop-filter: blur(var(--sh-bar-blur)); visibility: hidden; transform: translateX(-100%); padding-top: max(var(--sh-sidebar-pad), env(safe-area-inset-top)); transition: transform var(--t-panel) var(--ease-drawer), visibility 0s linear var(--t-panel); }
+/* On a solid background the drawer is the sidebar's second tone (J1960), nearly opaque so the page behind never fights the rows; the
+   gradient and shader looks keep the glass above. */
+.terminal-screen[data-shell]:not([data-shader-bg]) .sh-root[data-phone] .sh-sidebar { background: color-mix(in oklab, var(--sh-sidebar-bg) 94%, transparent); }
 .sh-root[data-phone-sidebar] .sh-sidebar { visibility: visible; transform: none; transition: transform var(--t-panel) var(--ease-drawer); }
 .sh-root[data-phone]::after { content: ""; position: absolute; z-index: calc(var(--z-sidebar) - 1); inset: 0; background: color-mix(in oklab, #000 38%, transparent); opacity: 0; pointer-events: none; transition: opacity var(--t-panel) var(--ease-out); }
 .sh-root[data-phone-sidebar]::after { opacity: 1; pointer-events: auto; }
@@ -268,9 +275,22 @@
 .sh-root[data-phone] :is(.sh-content, .sh-live-body) { overscroll-behavior-x: none; }
 .sh-root .ui-window-mark > svg.is-line { fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
 
-.sh-main[data-style="lines"] .sh-column > .ui-window { border-radius: 0; }
-.sh-main[data-style="cards"] .sh-column > .ui-window { border-radius: var(--sh-radius-window); }
-.sh-main[data-style="cards"] .ui-window[data-active] { border-color: color-mix(in oklab, var(--accent) 55%, transparent); }
+/* A window `infraternal windows open` put on screen (D493): a ring that fades in and out on the product ease-out. It never takes the keys. */
+.sh-main .ui-window { transition: border-color calc(var(--t-pop) * var(--ui-motion-scale, 1)) var(--ease-out), box-shadow var(--t-panel) var(--ease-out); }
+.sh-main .ui-window[data-arrived] { box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--accent) 70%, transparent), var(--shadow); }
+@media (prefers-reduced-motion: reduce) { .sh-main .ui-window { transition-duration: var(--t-press), var(--t-press); } }
+/* The nudge for a window that arrived out of sight (D493, owner 2026-12-08: "Don't scroll, show a nudge"): the shared pill on
+   the row's edge, centred on it, pointing at the window. It slides a few pixels in from its edge on the product ease-out
+   and fades out when it goes; reduced motion keeps only the fade. */
+.sh-arrival { --pill-h: 2rem; position: absolute; z-index: calc(var(--z-content) + 3); top: 50%; gap: var(--sh-space-4); max-width: min(16rem, 40%); padding-inline: var(--sh-space-12); color: var(--fg); font: inherit; font-size: var(--ui-size-button); cursor: pointer; translate: 0 -50%; animation: sh-arrival-in var(--t-panel) var(--ease-out) both; transition: opacity var(--t-pop) var(--ease-out), transform var(--t-press) var(--ease-out); }
+.sh-arrival[data-side="right"] { right: var(--sh-space-8); --sh-arrival-from: 0.75rem; }
+.sh-arrival[data-side="left"] { left: var(--sh-space-8); --sh-arrival-from: -0.75rem; }
+.sh-arrival > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh-arrival > svg { width: 1rem; height: 1rem; flex: none; color: var(--accent); }
+.sh-arrival[data-leaving] { opacity: 0; pointer-events: none; }
+@keyframes sh-arrival-in { from { opacity: 0; translate: var(--sh-arrival-from) -50%; } }
+@media (prefers-reduced-motion: reduce) { .sh-arrival { animation-name: sh-arrival-fade; } }
+@keyframes sh-arrival-fade { from { opacity: 0; } }
 .sh-main[data-covering] .sh-column > .ui-window { background: var(--bg); backdrop-filter: none; }
 .sh-main[data-covering] .ui-split { visibility: hidden; }
 /* Maximised: the window covers the whole app; its button or Escape brings it back. */

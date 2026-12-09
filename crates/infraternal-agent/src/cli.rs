@@ -13,7 +13,7 @@ pub const ID: &str = "agent";
 pub fn plugin() -> PluginDefinition {
     let mut plugin = PluginDefinition::new(
         ID,
-        "Connect this machine to a server.",
+        "Connect this host to a server.",
         [
             ActionDefinition::new(
                 ["agent"],
