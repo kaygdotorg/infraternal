@@ -104,7 +104,10 @@ jobs:
             -name 'r[0-9]*' -mmin +190 -exec rm -rf -- {} + || :
 
           # Take the first free warm slot of this lane and hold it until the job
-          # ends: the lock lives on fd 9 of this shell.
+          # ends: the lock lives on fd 9 of this shell. Commands that may leave
+          # descendants behind get `9>&-`, so a leftover never keeps the slot
+          # locked (it would then never be swept, and the lane would run out of
+          # slots).
           lane_root="$HOME/.cache/ci/warm/$LANE"
           mkdir -p -m 0700 "$lane_root"
           slot=""
@@ -259,9 +262,9 @@ jobs:
           mkdir -p "$slot_dir/devshell"
           nix develop --profile "$slot_dir/devshell/profile" -c \
             env TMPDIR="$tmp" CARGO_TARGET_DIR="$target" \
-            CARGO_INCREMENTAL="$incremental" scripts/verify lane "$LANE" 2>&1 |
-            tee "$log" || code=$?
-          nix profile wipe-history --profile "$slot_dir/devshell/profile" >/dev/null 2>&1 || :
+            CARGO_INCREMENTAL="$incremental" scripts/verify lane "$LANE" 2>&1 9>&- |
+            tee "$log" 9>&- || code=$?
+          nix profile wipe-history --profile "$slot_dir/devshell/profile" >/dev/null 2>&1 9>&- || :
           echo "VERIFY_LANE=$LANE VERIFY_EXIT=$code VERIFY_SECONDS=$((SECONDS - started))"
           exit "$code"
 
