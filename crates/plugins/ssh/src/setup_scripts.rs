@@ -63,8 +63,10 @@ macro_rules! service_unit {
 /// On NixOS (`/etc/NIXOS`) the root unit is never ours to write: NixOS builds
 /// `/etc/systemd/system` from the person's configuration, read-only, and the
 /// system service comes from the infraternal NixOS module (#795,
-/// `install_scope::NIXOS_MODULE`). There the unit must be a link into
-/// `/nix/store` whose first line is the module's marker. If it is, `$module`
+/// `install_scope::NIXOS_MODULE`). There the unit must be a link to
+/// a regular file in `/nix/store` whose first line is the module's marker,
+/// checked in that order so the marker is never read from anything but a
+/// store file (a link to a FIFO or a device would block it). If it is, `$module`
 /// is set: the unit is kept exactly as it is and never written, backed up,
 /// enabled or disabled, and only `$base` changes. Without the module the step
 /// refuses (exit 71) before anything changes, because the write would fail on
@@ -80,8 +82,9 @@ if [ -e "$launcher" ] || [ -L "$launcher" ]; then
 fi
 module=no
 if [ "$manager" = systemctl ] && [ -e /etc/NIXOS ]; then
-    [ -L "$unit" ] && [ "$(head -n 1 "$unit")" = "# infraternal nixos module" ] || exit 71
-    case "$(readlink -f "$unit")" in /nix/store/*) module=yes ;; *) exit 71 ;; esac
+    [ -L "$unit" ] && [ -f "$unit" ] || exit 71
+    case "$(readlink -f "$unit")" in /nix/store/*) ;; *) exit 71 ;; esac
+    [ "$(head -n 1 "$unit")" = "# infraternal nixos module" ] && module=yes || exit 71
 elif [ -e "$unit" ] || [ -L "$unit" ]; then
     [ -f "$unit" ] && [ ! -L "$unit" ] && grep -Fxq "# infraternal bootstrap $host" "$unit" || exit 71
     cp "$unit" "$stage/previous-unit"
@@ -284,6 +287,81 @@ mod tests {
             assert!(module.contains(&line), "the module lacks {line:?}");
         }
         assert!(module.contains(&"ConditionPathExists=/var/lib/infraternal/bin/current"));
+    }
+
+    /// Run ACTIVATE's NixOS unit check alone, with `/etc/NIXOS` and `/nix/store` moved into
+    /// `root`, against the unit link `unit`. Returns the exit code and the `$module` it set.
+    fn nixos_unit_check(root: &std::path::Path, unit: &std::path::Path) -> (Option<i32>, String) {
+        let start = super::ACTIVATE.find("module=no\n").unwrap();
+        let end = super::ACTIVATE[start..].find("\nelif ").unwrap() + start;
+        let block = super::ACTIVATE[start..end]
+            .replace("/etc/NIXOS", root.join("NIXOS").to_str().unwrap())
+            .replace("/nix/store/", &format!("{}/", root.join("store").display()));
+        let output = std::process::Command::new("timeout")
+            .args([
+                "10",
+                "sh",
+                "-c",
+                &format!("{block}\nfi\nprintf %s \"$module\""),
+            ])
+            .env("manager", "systemctl")
+            .env("unit", unit)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    }
+
+    /// On NixOS the unit must be a link to a regular store file before its first line is
+    /// read: a link to a FIFO, to `/dev/zero` or outside the store is refused (71) at once,
+    /// never read; only the marked store file is the module's (#795).
+    #[test]
+    fn the_nixos_unit_is_checked_before_its_marker_is_read() {
+        let root =
+            std::env::temp_dir().join(format!("infraternal-nixos-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("store")).unwrap();
+        std::fs::write(root.join("NIXOS"), b"").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let module = root.join("store/module.service");
+        std::fs::write(&module, "# infraternal nixos module\n[Unit]\n").unwrap();
+        let unmarked = root.join("store/other.service");
+        std::fs::write(&unmarked, "[Unit]\n").unwrap();
+        let outside = root.join("outside.service");
+        std::fs::write(&outside, "# infraternal nixos module\n").unwrap();
+        let fifo = root.join("store/fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let link = |name: &str, target: &std::path::Path| {
+            let path = root.join(name);
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            path
+        };
+        assert_eq!(
+            nixos_unit_check(&root, &link("ok", &module)),
+            (Some(0), "yes".into())
+        );
+        for (name, target) in [
+            ("unmarked", unmarked.as_path()),
+            ("outside", outside.as_path()),
+            ("fifo", fifo.as_path()),
+            ("zero", std::path::Path::new("/dev/zero")),
+        ] {
+            assert_eq!(
+                nixos_unit_check(&root, &link(name, target)).0,
+                Some(71),
+                "{name}"
+            );
+        }
+        assert_eq!(nixos_unit_check(&root, &module).0, Some(71), "a plain file");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A rootless unit is left as it was: its binary under `~/.local/share` is
