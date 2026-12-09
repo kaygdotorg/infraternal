@@ -16,7 +16,7 @@ native-streams = ["infraternal-plugin-api/native-streams", "infraternal-link/nat
 desktop = ["native-streams", "dep:infraternal-plugin-desktop", "infraternal-shim/desktop-user"]
 # Linux log sources and the SQLite logs role are part of the mesh-enabled build.
 logs = ["dep:infraternal-plugin-logs"]
-remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-roots", "infraternal-plugin-api/name-lookup", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/agent", "infraternal-link/quic", "dep:openssl", "dep:tokio-openssl", "dep:quinn", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:url", "dep:zeroize", "dep:infraternal-browser-peer", "dep:infraternal-sig"]
+remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-roots", "infraternal-plugin-api/name-lookup", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/agent", "infraternal-link/quic", "infraternal-link/public-https-tls12", "dep:openssl", "dep:tokio-openssl", "dep:quinn", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:url", "dep:zeroize", "dep:infraternal-browser-peer", "dep:infraternal-sig"]
 default = ["plugin-host-facts"]
 plugin-host-facts = ["dep:infraternal-plugin-host-facts"]
 
@@ -65,7 +65,7 @@ infraternal-plugin-logs = { path = "../plugins/logs", version = "0.1.0", optiona
 # login-session placement replaces them, so the feature stays Linux-only.
 infraternal-shim = { workspace = true, features = ["async-fd", "host-login"] }
 # Linux nodes relay pairs that cannot go direct and can serve the relay role (D402).
-# Every engine it uses is already in the binary (quinn, rustls, ring, openssl; D176).
+# Every engine it uses is already in the binary (quinn, rustls, AWS-LC and OpenSSL; D434).
 infraternal-plugin-mesh = { path = "../plugins/mesh", version = "0.1.0", optional = true, default-features = false, features = ["agent", "relay"] }
 # `sessions wait --match` compiles the caller's pattern here (D314). The small
 # linear-time engine keeps a hostile pattern from stalling the infraternal agent.
@@ -101,7 +101,7 @@ infraternal-plugin-remote = { path = "../plugins/remote", version = "0.1.0", def
 infraternal-link = { workspace = true, features = ["test-support"] }
 
 # The root upgrade's real-host proof driver seals like the browser (#399).
-ring.workspace = true
+aws-lc-rs.workspace = true
 
 # Real-host proof of the root upgrade's host half (#399); never shipped.
 [[example]]

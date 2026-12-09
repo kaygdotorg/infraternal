@@ -2,6 +2,11 @@
 //! same value to prove the client key against (contracts/node-service.md §3).
 use super::*;
 use crate::{node_fixtures, remote_tls};
+use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
+use std::pin::Pin;
+
+/// The wire-format form used by the OpenSSL test client.
+const ALPN: &[u8] = b"\x12infraternal/node/1";
 
 /// Serve one handshake with `identity` and dial it as the node `expected`.
 async fn handshake(
@@ -58,10 +63,14 @@ async fn another_node_another_ca_or_another_kind_of_certificate_is_refused() {
     assert!(client.is_err());
 }
 
-/// Dial the node at `address` with a plain TLS 1.3 client that offers `alpn` (or none).
-async fn dial_with(address: SocketAddr, alpn: Option<&[u8]>) {
+/// Dial with one TLS 1.3 key exchange group and the chosen ALPN, if any.
+async fn dial_with(address: SocketAddr, alpn: Option<&[u8]>, group: &str) {
     let mut config = SslConnector::builder(SslMethod::tls_client()).unwrap();
     config.set_verify(SslVerifyMode::NONE);
+    config
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .unwrap();
+    config.set_groups_list(group).unwrap();
     if let Some(alpn) = alpn {
         config.set_alpn_protos(alpn).unwrap();
     }
@@ -97,7 +106,7 @@ async fn a_peer_that_does_not_select_the_node_protocol_is_refused() {
             let (socket, _) = listener.accept().await?;
             accept(socket, &config).await
         };
-        let (node, ()) = tokio::join!(node, dial_with(address, offered));
+        let (node, ()) = tokio::join!(node, dial_with(address, offered, "X25519MLKEM768"));
         assert!(node.is_err(), "{offered:?}");
     }
     // The right protocol, on the same dial, is accepted.
@@ -107,6 +116,25 @@ async fn a_peer_that_does_not_select_the_node_protocol_is_refused() {
         let (socket, _) = listener.accept().await?;
         accept(socket, &config).await
     };
-    let (node, ()) = tokio::join!(node, dial_with(address, Some(ALPN)));
+    let (node, ()) = tokio::join!(node, dial_with(address, Some(ALPN), "X25519MLKEM768"));
     assert!(node.is_ok());
+}
+
+/// The right ALPN alone cannot admit a client that only offers classical exchange.
+#[tokio::test]
+async fn a_classical_only_client_is_refused_before_admission() {
+    let ca = node_fixtures::root();
+    let identity = node_fixtures::host(&ca, Uuid::new_v4());
+    let config = acceptor(&identity).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let node = async {
+        let (socket, _) = listener.accept().await?;
+        accept(socket, &config).await
+    };
+    let (node, ()) = tokio::join!(node, dial_with(address, Some(ALPN), "X25519"));
+    assert_eq!(
+        node.err().expect("classical TLS was accepted").to_string(),
+        tls_hybrid::required().to_string()
+    );
 }

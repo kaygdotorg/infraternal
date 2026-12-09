@@ -399,14 +399,14 @@ impl Drop for TerminalPromotionGuard {
 /// Each accepted socket takes the acceptor current at its first byte, so a
 /// replacement applies to new handshakes only and never touches a connection
 /// already established. A read costs one uncontended lock and an `Arc` clone.
-pub(crate) struct ServerTls(std::sync::RwLock<Arc<openssl::ssl::SslAcceptor>>);
+pub(crate) struct ServerTls(std::sync::RwLock<remote_tls::ServerConfig>);
 impl ServerTls {
     /// Hold `acceptor` as the current configuration.
-    pub(crate) fn new(acceptor: openssl::ssl::SslAcceptor) -> Self {
-        Self(std::sync::RwLock::new(Arc::new(acceptor)))
+    pub(crate) fn new(acceptor: remote_tls::ServerConfig) -> Self {
+        Self(std::sync::RwLock::new(acceptor))
     }
     /// The configuration for a handshake starting now.
-    pub(crate) fn current(&self) -> Arc<openssl::ssl::SslAcceptor> {
+    pub(crate) fn current(&self) -> remote_tls::ServerConfig {
         // A poisoned lock still holds a complete Arc; nothing is half-written.
         self.0
             .read()
@@ -414,11 +414,11 @@ impl ServerTls {
             .clone()
     }
     /// Make `acceptor` the configuration for every later handshake.
-    fn replace(&self, acceptor: openssl::ssl::SslAcceptor) {
+    fn replace(&self, acceptor: remote_tls::ServerConfig) {
         *self
             .0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(acceptor);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = acceptor;
     }
 }
 
@@ -513,7 +513,7 @@ impl RemoteHosts {
     /// serves exactly the leaf QUIC and TCP/TLS serve, rotation included
     /// (#559). `None` before the listeners start; the route then admits
     /// nothing.
-    pub(crate) fn current_acceptor(&self) -> Option<Arc<openssl::ssl::SslAcceptor>> {
+    pub(crate) fn current_acceptor(&self) -> Option<remote_tls::ServerConfig> {
         let factory = self.3.lock().ok()?;
         factory.as_ref().map(|factory| factory.tls.current())
     }
@@ -1447,7 +1447,7 @@ fn tcp_acceptor(
     identity: &Identity,
     roots: &[X509],
     recovery: bool,
-) -> io::Result<openssl::ssl::SslAcceptor> {
+) -> io::Result<remote_tls::ServerConfig> {
     if recovery {
         remote_tls::recovery_server_config(identity, roots)
     } else {

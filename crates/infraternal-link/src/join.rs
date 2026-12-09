@@ -33,9 +33,10 @@ use crate::{
         JOIN_REASON_HEADER, JoinInvitation, JoinRefusalReason, JoinRequest, JoinResponse, Mode,
     },
     identity::{ClientIdentity, IdentitySigner, KeyAlgorithm},
+    public_https,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, UnixTime};
 use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
@@ -117,6 +118,8 @@ pub struct Joined {
     /// The server's direct QUIC listener, when it has one. An unspecified IP
     /// means the public origin's host; [`Joined::quic_address`] resolves it.
     pub endpoint: Option<SocketAddr>,
+    /// A classical key exchange was observed during this pinned HTTPS join.
+    pub https_notice: Option<&'static str>,
 }
 
 impl fmt::Debug for Joined {
@@ -253,6 +256,7 @@ impl Joined {
             server_name: record.server_name,
             public_origin: record.public_origin,
             endpoint: record.endpoint,
+            https_notice: None,
         })
     }
 }
@@ -400,6 +404,7 @@ impl PreparedJoin {
             server_name: self.server_name,
             public_origin: self.public_origin,
             endpoint: self.endpoint,
+            https_notice: None,
         })
     }
 }
@@ -418,13 +423,15 @@ pub async fn join(
     let HttpsTrust::Pinned(root) = prepared.trust.clone() else {
         return Err(JoinError::SystemRoots);
     };
-    let body = tokio::time::timeout(
+    let (body, https_notice) = tokio::time::timeout(
         JOIN_DEADLINE,
         post_pinned(&prepared.public_origin, &root, prepared.body()),
     )
     .await
     .map_err(|_| JoinError::Network(io::ErrorKind::TimedOut))??;
-    prepared.finish(&body)
+    let mut joined = prepared.finish(&body)?;
+    joined.https_notice = https_notice;
+    Ok(joined)
 }
 
 /// Verify `leaf` as a client certificate issued under `ca` alone, at the
@@ -443,7 +450,7 @@ fn chains_to_at(
 ) -> Result<(), JoinError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.clone()).map_err(|_| JoinError::Reply)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier =
         rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
@@ -480,35 +487,26 @@ pub fn verify_leaf_at(leaf_der: &[u8], ca_der: &[u8], unix_seconds: u64) -> Resu
 }
 
 /// POST `body` to `<origin>/remote/join` over TLS 1.3 trusting only `root`,
-/// and return the 200 reply's body (at most [`MAX_RESPONSE`] bytes).
+/// and return the bounded 200 reply and the negotiated HTTPS notice.
 async fn post_pinned(
     origin: &str,
     root: &CertificateDer<'static>,
     body: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, JoinError> {
+) -> Result<(Zeroizing<Vec<u8>>, Option<&'static str>), JoinError> {
     use http_body_util::BodyExt;
     let network = |kind: io::ErrorKind| JoinError::Network(kind);
     let (host, port) = origin_host_port(origin)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = Arc::new(PinnedServer::new(root.clone(), provider.clone())?);
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| network(io::ErrorKind::Other))?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let name = ServerName::try_from(host.clone()).map_err(|_| JoinError::Invitation)?;
+    let connector = public_https::pinned(root.clone(), false).map_err(|_| JoinError::Invitation)?;
     let socket = tokio::net::TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|error| network(error.kind()))?;
     socket
         .set_nodelay(true)
         .map_err(|error| network(error.kind()))?;
-    let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
-        .connect(name, socket)
+    let stream = public_https::connect(&connector, &host, socket)
         .await
         .map_err(|error| network(error.kind()))?;
+    let https_notice = public_https::notice(stream.get_ref().1);
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
             .await
@@ -552,118 +550,11 @@ async fn post_pinned(
             .await
             .map_err(|_| JoinError::Reply)?
             .to_bytes();
-        Ok(Zeroizing::new(bytes.to_vec()))
+        Ok((Zeroizing::new(bytes.to_vec()), https_notice))
     }
     .await;
     driver.abort();
     result
-}
-
-/// Trusts the join's HTTPS server through one pinned certificate.
-///
-/// The pin is either an issuer (the invitation's CA, or a self-signed HTTPS
-/// certificate), checked as a trust anchor by rustls's own verifier, or the
-/// server's exact HTTPS leaf, which may be issued by anyone: the CLI's
-/// OpenSSL client accepts that through a partial chain. An exact pin is
-/// still held to the server name and its validity dates, and the handshake
-/// signature is always verified against the presented certificate's key, so
-/// the pin never bypasses anything but the path to a root.
-#[derive(Debug)]
-struct PinnedServer {
-    /// The pinned certificate, as the invitation carried it.
-    pinned: CertificateDer<'static>,
-    /// rustls's verifier with the pin as its only trust anchor.
-    anchored: Arc<rustls::client::WebPkiServerVerifier>,
-    /// The signature algorithms for the handshake signature.
-    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
-}
-
-impl PinnedServer {
-    /// A verifier that trusts `pinned` only.
-    /// # Errors
-    /// [`JoinError::Invitation`] when the pin is not a usable certificate.
-    fn new(
-        pinned: CertificateDer<'static>,
-        provider: Arc<rustls::crypto::CryptoProvider>,
-    ) -> Result<Self, JoinError> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(pinned.clone())
-            .map_err(|_| JoinError::Invitation)?;
-        let algorithms = provider.signature_verification_algorithms;
-        let anchored =
-            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-                .build()
-                .map_err(|_| JoinError::Invitation)?;
-        Ok(Self {
-            pinned,
-            anchored,
-            algorithms,
-        })
-    }
-}
-
-impl rustls::client::danger::ServerCertVerifier for PinnedServer {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let anchored = self.anchored.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        );
-        if anchored.is_ok() || end_entity.as_ref() != self.pinned.as_ref() {
-            return anchored;
-        }
-        // The exact pinned leaf: name and dates still hold.
-        let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
-        rustls::client::verify_server_name(&parsed, server_name)?;
-        let (not_before, not_after) =
-            crate::server_leaf_floor::validity_seconds(end_entity.as_ref()).map_err(|_| {
-                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
-            })?;
-        let now = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
-        if now < not_before {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::NotValidYet,
-            ));
-        }
-        if now > not_after {
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::Expired,
-            ));
-        }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        certificate: &CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, certificate, signature, &self.algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        certificate: &CertificateDer<'_>,
-        signature: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, certificate, signature, &self.algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.algorithms.supported_schemes()
-    }
 }
 
 /// The invitation's canonical public origin and its D168 server name.
@@ -780,8 +671,8 @@ mod tests {
             PreparedJoin::new(invitation("https://example.test", Mode::Rootless), device()).err(),
             Some(JoinError::Invitation)
         );
-        let random = ring::rand::SystemRandom::new();
-        let document = ring::signature::Ed25519KeyPair::generate_pkcs8(&random).unwrap();
+        let random = aws_lc_rs::rand::SystemRandom::new();
+        let document = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&random).unwrap();
         let host: Arc<dyn IdentitySigner> =
             Arc::new(Ed25519Pkcs8::from_pkcs8(document.as_ref()).unwrap());
         assert_eq!(

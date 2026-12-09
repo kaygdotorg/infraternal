@@ -820,8 +820,10 @@ async fn a_revoked_certificate_closes_its_link_within_the_recheck() {
     let endpoint = device_endpoint(&joined);
     let floor = ServerLeafFloor::default();
     let link = open_link(&endpoint, address, &floor).await.unwrap();
-    let fingerprint =
-        ring::digest::digest(&ring::digest::SHA256, joined.identity.chain[0].as_ref());
+    let fingerprint = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        joined.identity.chain[0].as_ref(),
+    );
     sqlx::query("UPDATE remote_certificates SET revoked_at=? WHERE fingerprint=?")
         .bind(unix_now())
         .bind(fingerprint.as_ref())
@@ -847,8 +849,10 @@ async fn an_expiring_certificate_closes_its_link() {
     let floor = ServerLeafFloor::default();
     // The ledger's validity window is what admission reads, and it is always
     // exactly seven days long: move the whole window so it ends in 2 s.
-    let fingerprint =
-        ring::digest::digest(&ring::digest::SHA256, joined.identity.chain[0].as_ref());
+    let fingerprint = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        joined.identity.chain[0].as_ref(),
+    );
     let ends = unix_now() + 2;
     sqlx::query("UPDATE remote_certificates SET not_before=?, not_after=? WHERE fingerprint=?")
         .bind(ends - 604_800)
@@ -965,7 +969,7 @@ async fn the_joined_certificate_is_the_stored_one() {
     let (joined, took) = server.joined_device().await;
     assert!(took < Duration::from_secs(10));
     let leaf: &CertificateDer<'_> = &joined.identity.chain[0];
-    let fingerprint = ring::digest::digest(&ring::digest::SHA256, leaf.as_ref());
+    let fingerprint = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, leaf.as_ref());
     let stored: (String, Option<i64>) = sqlx::query_as(
         "SELECT key_algorithm, execution_uid FROM remote_certificates WHERE fingerprint=?",
     )
@@ -984,7 +988,7 @@ async fn a_removal_between_admission_and_registration_is_caught() {
     let server = device_server().await;
     let (joined, _) = server.joined_device().await;
     let leaf: &CertificateDer<'_> = &joined.identity.chain[0];
-    let digest = ring::digest::digest(&ring::digest::SHA256, leaf.as_ref());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, leaf.as_ref());
     let fingerprint: [u8; 32] = digest.as_ref().try_into().unwrap();
     let authority = crate::remote_device_link::admit(&server.store, &fingerprint)
         .await
@@ -1135,7 +1139,7 @@ async fn a_stalled_admission_is_unavailable_not_refused() {
     let server = device_server().await;
     let (joined, _) = server.joined_device().await;
     let leaf: &CertificateDer<'_> = &joined.identity.chain[0];
-    let digest = ring::digest::digest(&ring::digest::SHA256, leaf.as_ref());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, leaf.as_ref());
     let fingerprint: [u8; 32] = digest.as_ref().try_into().unwrap();
     let authority = crate::remote_device_link::admit(&server.store, &fingerprint)
         .await
@@ -1205,8 +1209,10 @@ async fn expiry_closes_the_link_during_a_stalled_recheck() {
     let floor = ServerLeafFloor::default();
     // As in the expiry test: move the whole seven-day window to end soon, but
     // late enough to stall a recheck first and well before its 5 s deadline.
-    let fingerprint =
-        ring::digest::digest(&ring::digest::SHA256, joined.identity.chain[0].as_ref());
+    let fingerprint = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        joined.identity.chain[0].as_ref(),
+    );
     let ends = unix_now() + 3;
     sqlx::query("UPDATE remote_certificates SET not_before=?, not_after=? WHERE fingerprint=?")
         .bind(ends - 604_800)

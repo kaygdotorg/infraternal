@@ -10,13 +10,13 @@ use crate::{
     node_state::RotationSecret,
     policy::model::PublicKey,
 };
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use gotatun::x25519::{PublicKey as X25519PublicKey, StaticSecret};
 use nix::{
     fcntl::{Flock, FlockArg},
     libc::{O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK},
     unistd::Uid,
 };
-use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, File, OpenOptions},

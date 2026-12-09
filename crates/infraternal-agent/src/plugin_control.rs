@@ -255,6 +255,7 @@ impl Registry {
                 kind: infraternal_plugin_api::server_path::ServerLinkKind::Local,
                 endpoint: None,
                 source_port: None,
+                https_notice: None,
                 reason: infraternal_plugin_api::server_path::ServerLinkReason::Local,
             });
         }
@@ -2110,6 +2111,7 @@ mod tests {
         drop(service);
         let _ = std::fs::remove_dir_all(&directory);
     }
+    /// Apply retained path intent and report the observed transport without starting extra work.
     #[tokio::test]
     async fn retained_path_and_observed_transport_cross_the_lazy_worker() {
         use infraternal_plugin_api::server_path::{ServerLink, ServerLinkKind, ServerLinkReason};
@@ -2126,6 +2128,7 @@ mod tests {
             kind: ServerLinkKind::Fallback,
             endpoint: Some("127.0.0.1:7443".parse().unwrap()),
             source_port: None,
+            https_notice: None,
             reason: ServerLinkReason::MeshRefused,
         };
         registry.set_server_link(observed.clone());

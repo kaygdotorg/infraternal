@@ -22,7 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 GATE_ROWS = [
     "artifact size gate", "release deployment checks", "Nix Cargo vendoring", "Nix release inputs", "fmt", "migration names", "migration tooling tests",
     "migration fixture", "VT native fmt", "CLI plugin compile-out", "clippy", "release feature sets",
-    "macOS compile", "iOS compile", "iOS dependency guard", "Windows compile", "browser core",
+    "macOS compile", "iOS compile", "iOS dependency guard", "native and fuzz crypto providers",
+    "Windows compile", "browser core",
     "SSH runtime test helper", "real-binary fixture paths", "latency report (D375)",
     "latency fixture (D375)", "nightly latency run", "head-to-head kit tests",
     "Traefik component manifest", "release component publication", "release signer",

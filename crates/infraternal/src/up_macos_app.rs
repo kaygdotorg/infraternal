@@ -569,7 +569,8 @@ async fn join(
     let mut install = Install::new(paths, uid, true);
     emit_event(&json!({"event": "step", "step": "requesting"}))
         .map_err(|error| Stop::because("failed", error))?;
-    enroll_and_start(
+    // Keep the enrollment's TLS state out of the app command's own future.
+    let enrollment = enroll_and_start(
         &mut install,
         &server,
         &origin,
@@ -591,8 +592,8 @@ async fn join(
             let _ = emit_event(&json!({"event": "step", "step": "joining"}));
         },
         cancelled,
-    )
-    .await?;
+    );
+    Box::pin(enrollment).await?;
     install.committed = true;
     Ok(json!({"event": "done", "result": "joined", "server": origin, "name": name}))
 }

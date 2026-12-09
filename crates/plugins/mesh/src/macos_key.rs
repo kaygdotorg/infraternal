@@ -19,9 +19,9 @@
 //! and the key never reaches JSON state, argv or logs.
 
 use crate::policy::model::PublicKey;
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use gotatun::x25519::{PublicKey as X25519PublicKey, StaticSecret};
 use nix::unistd::Uid;
-use ring::rand::{SecureRandom as _, SystemRandom};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},

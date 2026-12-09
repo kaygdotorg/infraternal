@@ -218,6 +218,6 @@ fn decode_frame<T: serde::de::DeserializeOwned>(frame: &[u8]) -> io::Result<(usi
 
 /// Truncate the existing SHA-256 primitive for detection of storage corruption.
 fn checksum(body: &[u8]) -> u64 {
-    let digest = ring::digest::digest(&ring::digest::SHA256, body);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body);
     u64::from_be_bytes(std::array::from_fn(|index| digest.as_ref()[index]))
 }

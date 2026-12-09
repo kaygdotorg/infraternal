@@ -1,7 +1,7 @@
 //! The `device` host mode (#580 P5): a phone is a host row with no uid that joins the mesh, renews
 //! and is removed, and is never admitted where terminals, logins or session lists are decided.
 //!
-//! The client in these tests is [`RingDevice`], a P-256 key signed by ring: the stand-in for an
+//! The client in these tests is [`SoftwareDevice`], a software P-256 key that stands in for an
 //! iPhone's Secure Enclave key and for the client core, so the server's OpenSSL checks run against
 //! bytes that it did not produce itself.
 
@@ -29,29 +29,27 @@ pub(crate) fn der(tag: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A software P-256 identity signed by ring: the stand-in for an iPhone's Secure Enclave key and
-/// for the client core that will hold it. Its CSR is built byte by byte, so it is not the server's
-/// own OpenSSL encoding being echoed back.
-pub(crate) struct RingDevice {
-    pair: ring::signature::EcdsaKeyPair,
-    random: ring::rand::SystemRandom,
+/// A software P-256 identity backed by AWS-LC that stands in for the iPhone client.
+/// It builds its CSR byte by byte to exercise the server's OpenSSL parser with an independent encoding.
+pub(crate) struct SoftwareDevice {
+    pair: aws_lc_rs::signature::EcdsaKeyPair,
+    random: aws_lc_rs::rand::SystemRandom,
 }
 
-impl RingDevice {
+impl SoftwareDevice {
     /// A fresh key.
     pub(crate) fn new() -> Self {
-        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
-        let random = ring::rand::SystemRandom::new();
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+        let random = aws_lc_rs::rand::SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random).unwrap();
         let pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &random)
-                .unwrap();
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
         Self { pair, random }
     }
 
     /// The 65-byte uncompressed point.
     pub(crate) fn point(&self) -> Vec<u8> {
-        use ring::signature::KeyPair;
+        use aws_lc_rs::signature::KeyPair;
         self.pair.public_key().as_ref().to_vec()
     }
 
@@ -101,7 +99,7 @@ const NOW: i64 = 1_800_000_000;
 
 /// A migrated database with a device host that has joined with `device`'s key at [`NOW`]:
 /// its store, pool, host id and certificate fingerprint.
-async fn joined(device: &RingDevice) -> (EnrollmentStore, sqlx::SqlitePool, Uuid, [u8; 32]) {
+async fn joined(device: &SoftwareDevice) -> (EnrollmentStore, sqlx::SqlitePool, Uuid, [u8; 32]) {
     let (store, pool, host) = crate::enrollment::authority::tests::device_host().await;
     let secret = crate::enrollment::authority::tests::device_receipt(
         &store,
@@ -131,7 +129,7 @@ fn service(store: &EnrollmentStore) -> RemoteEnrollment<crate::ca::tests::Memory
 /// Checks device certificates are admitted only as devices during their validity window.
 #[tokio::test]
 async fn a_device_certificate_is_admitted_only_as_a_device_and_only_while_live() {
-    let device = RingDevice::new();
+    let device = SoftwareDevice::new();
     let (store, pool, host, fingerprint) = joined(&device).await;
     let admitted = store.admit_device(&fingerprint, NOW).await.unwrap();
     let expected_start = NOW - crate::ca::HOST_CERT_BACKDATE;
@@ -205,10 +203,10 @@ async fn a_device_certificate_is_admitted_only_as_a_device_and_only_while_live()
 /// P-256 key, an Ed25519 key, and a renewal presented after the host's removal.
 #[tokio::test]
 async fn a_device_renews_with_its_own_p256_key_only() {
-    let device = RingDevice::new();
+    let device = SoftwareDevice::new();
     let (store, pool, host, fingerprint) = joined(&device).await;
     let later = NOW + 302_400;
-    let other = RingDevice::new();
+    let other = SoftwareDevice::new();
     assert!(
         service(&store)
             .renew(&fingerprint, &other.csr(), later)

@@ -8,18 +8,27 @@
 //! leg-B ciphertext.
 
 use crate::channel::Channel;
+use infraternal_plugin_api::tls_hybrid;
 use openssl::{
     pkey::{PKey, Private},
-    ssl::{SslAcceptor, SslConnector},
     x509::X509,
 };
+use rustls::{
+    DigitallySignedStruct, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
+    server::danger::{ClientCertVerified, ClientCertVerifier},
+};
 use std::{
+    cell::RefCell,
     io,
     net::SocketAddr,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// An ordered, reliable byte stream that is not a TCP socket, such as the
 /// HTTPS WebSocket adapter, boxed so one [`TcpTls`] type serves every path.
@@ -79,7 +88,13 @@ impl AsyncWrite for Carrier {
 }
 
 /// The TLS stream every leg-B fallback channel holds.
-type Stream = tokio_openssl::SslStream<Carrier>;
+type Stream = tokio_rustls::TlsStream<Carrier>;
+
+/// Shared private TLS server settings for new TCP and WebSocket handshakes.
+pub type ServerConfig = Arc<rustls::ServerConfig>;
+
+/// Shared private TLS client settings for a single pinned deployment.
+pub type ClientConfig = Arc<rustls::ClientConfig>;
 
 /// Configured public identity plus process-local private key; no Debug or serialization.
 pub struct Identity {
@@ -204,14 +219,10 @@ fn denied() -> io::Error {
     )
 }
 
-const ALPN: &[u8] = b"\x0dinfraternal/1";
-const PROTOCOL: &[u8] = b"infraternal/1";
-/// The ALPN wire form of the recovery protocol.
-const RECOVERY_ALPN: &[u8] = b"\x1dinfraternal/remote-recovery/1";
+/// The authenticated leg-B ALPN.
+const PROTOCOL: &[u8] = infraternal_link::quic::ALPN;
 /// The certificate-free recovery protocol (#285). It may only ever reach the recovery service.
 const RECOVERY_PROTOCOL: &[u8] = b"infraternal/remote-recovery/1";
-/// What a recovery-aware listener offers: the normal protocol first, then recovery.
-const ALPN_WITH_RECOVERY: &[u8] = b"\x0dinfraternal/1\x1dinfraternal/remote-recovery/1";
 const HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Bound one step of an outgoing dial. A step that runs out of time is a timeout,
@@ -222,202 +233,211 @@ async fn within<T>(step: impl Future<Output = T>) -> io::Result<T> {
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the server did not answer in time"))
 }
 
-/// A failed outgoing handshake: the socket's own failure when there is one, such as
-/// a reset connection; a connection that just ended; and otherwise a refusal.
-fn handshake_failure(error: openssl::ssl::Error) -> io::Error {
-    use openssl::ssl::ErrorCode;
-    // An end of stream has no socket error. OpenSSL reports it as a system-call
-    // failure without one, or by this reason, depending on its version.
-    let ended = match error.ssl_error() {
-        None => matches!(error.code(), ErrorCode::SYSCALL | ErrorCode::ZERO_RETURN),
-        Some(stack) => stack.errors().iter().any(|entry| {
-            entry
-                .reason()
-                .is_some_and(|reason| reason.contains("unexpected eof"))
-        }),
-    };
-    error.into_io_error().unwrap_or_else(|_| {
-        if ended {
-            io::ErrorKind::UnexpectedEof.into()
-        } else {
-            denied()
+/// Preserve socket failures. Only protocol failures count as a TLS refusal.
+pub(crate) fn handshake_failure(error: io::Error) -> io::Error {
+    match error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<rustls::Error>())
+    {
+        Some(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon)) => {
+            tls_hybrid::required()
         }
-    })
+        Some(_) => denied(),
+        None if error.kind() == io::ErrorKind::InvalidData => denied(),
+        None => error,
+    }
 }
 
-fn configure(
-    context: &mut openssl::ssl::SslContextBuilder,
+/// Convert the deployment CAs to the same bounded trust store as private QUIC.
+fn roots_der(roots: &[X509]) -> io::Result<rustls::RootCertStore> {
+    infraternal_link::quic::root_store(&super::remote_quic::certificates_der(roots)?)
+}
+
+/// Load the local leaf into AWS-LC. The temporary PKCS#8 copy is wiped after import.
+pub(crate) fn certified_identity(
+    identity: &Identity,
+) -> io::Result<Arc<rustls::sign::SingleCertAndKey>> {
+    let certificate = CertificateDer::from(identity.certificate.to_der().map_err(|_| denied())?);
+    let document =
+        zeroize::Zeroizing::new(identity.key.private_key_to_pkcs8().map_err(|_| denied())?);
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(document.as_slice()));
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).map_err(|_| denied())?;
+    let key = rustls::sign::CertifiedKey::new(vec![certificate], signer);
+    key.keys_match().map_err(|_| denied())?;
+    Ok(Arc::new(rustls::sign::SingleCertAndKey::from(key)))
+}
+
+/// Build the private listener. Recovery may omit the client certificate;
+/// dispatch still requires the exact ALPN and the appropriate certificate state.
+fn server_settings(
     identity: &Identity,
     roots: &[X509],
-) -> io::Result<()> {
-    use openssl::{ssl::SslVersion, x509::store::X509StoreBuilder};
-    if roots.is_empty() || roots.len() > 16 {
-        return Err(denied());
+    recovery: bool,
+) -> io::Result<ServerConfig> {
+    let provider = tls_hybrid::provider();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots_der(roots)?),
+        provider.clone(),
+    );
+    let verifier = if recovery {
+        verifier.allow_unauthenticated()
+    } else {
+        verifier
+    };
+    let verifier = verifier.build().map_err(|_| denied())?;
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| denied())?
+        .with_client_cert_verifier(Arc::new(RecordRefusal(verifier)))
+        .with_cert_resolver(certified_identity(identity)?);
+    config.alpn_protocols = vec![PROTOCOL.to_vec()];
+    if recovery {
+        config.alpn_protocols.push(RECOVERY_PROTOCOL.to_vec());
     }
-    context
-        .set_min_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|_| denied())?;
-    context
-        .set_max_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|_| denied())?;
-    context
-        .set_certificate(&identity.certificate)
-        .map_err(|_| denied())?;
-    context
-        .set_private_key(&identity.key)
-        .map_err(|_| denied())?;
-    context.check_private_key().map_err(|_| denied())?;
-    let mut trust = X509StoreBuilder::new().map_err(|_| denied())?;
-    for root in roots {
-        trust.add_cert(root.clone()).map_err(|_| denied())?;
-    }
-    context.set_cert_store(trust.build());
-    // Limit certificate-chain work independently of wire-frame admission.
-    context.set_verify_depth(2);
-    Ok(())
+    // Every admission sees the leaf and verifies it against the current authority.
+    config.send_tls13_tickets = 0;
+    Ok(Arc::new(config))
 }
 
-/// Build the existing OpenSSL fallback stack with mutual certificate verification.
+/// Build AWS-LC TLS 1.3 with mutual certificate verification.
 /// # Errors
 /// Refuses inconsistent identity, empty trust or unsupported TLS configuration.
-pub fn server_config(identity: &Identity, roots: &[X509]) -> io::Result<SslAcceptor> {
-    use openssl::ssl::{AlpnError, SslMethod, SslVerifyMode, select_next_proto};
-    let mut config =
-        SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).map_err(|_| denied())?;
-    configure(&mut config, identity, roots)?;
-    config.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
-    config.set_alpn_select_callback(|_, offered| {
-        select_next_proto(ALPN, offered).ok_or(AlpnError::ALERT_FATAL)
-    });
-    Ok(config.build())
+pub fn server_config(identity: &Identity, roots: &[X509]) -> io::Result<ServerConfig> {
+    server_settings(identity, roots, false)
 }
 
 /// Build the same TLS listener with one isolated recovery ALPN that permits no client leaf.
 /// # Errors
 /// Refuses inconsistent identity, empty trust or unsupported TLS configuration.
-pub fn recovery_server_config(identity: &Identity, roots: &[X509]) -> io::Result<SslAcceptor> {
-    use openssl::ssl::{AlpnError, SslMethod, SslVerifyMode, select_next_proto};
-    let mut config =
-        SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).map_err(|_| denied())?;
-    configure(&mut config, identity, roots)?;
-    // Optional certificate exchange is safe only because accept_recovery_aware
-    // requires a verified leaf before it returns the ordinary-host variant.
-    config.set_verify(SslVerifyMode::PEER);
-    config.set_alpn_select_callback(|_, offered| {
-        select_next_proto(ALPN_WITH_RECOVERY, offered).ok_or(AlpnError::ALERT_FATAL)
-    });
-    Ok(config.build())
+pub fn recovery_server_config(identity: &Identity, roots: &[X509]) -> io::Result<ServerConfig> {
+    server_settings(identity, roots, true)
 }
+
+/// Create a connector for the ordinary or recovery ALPN and disable session resumption.
+fn client_settings(
+    roots: &[X509],
+    identity: Option<&Identity>,
+    alpn: &[u8],
+) -> io::Result<ClientConfig> {
+    let builder = rustls::ClientConfig::builder_with_provider(tls_hybrid::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| denied())?
+        .with_root_certificates(roots_der(roots)?);
+    let mut config = match identity {
+        Some(identity) => builder.with_client_cert_resolver(certified_identity(identity)?),
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = vec![alpn.to_vec()];
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(config))
+}
+
 /// Build pinned trust and the local host identity for an outgoing connection.
 /// # Errors
 /// Refuses inconsistent identity, empty trust or unsupported TLS configuration.
-pub fn client_config(identity: &Identity, roots: &[X509]) -> io::Result<SslConnector> {
-    use openssl::ssl::{SslMethod, SslVerifyMode};
-    let mut config = SslConnector::builder(SslMethod::tls_client()).map_err(|_| denied())?;
-    configure(&mut config, identity, roots)?;
-    config.set_verify(SslVerifyMode::PEER);
-    config.set_alpn_protos(ALPN).map_err(|_| denied())?;
-    Ok(config.build())
+pub fn client_config(identity: &Identity, roots: &[X509]) -> io::Result<ClientConfig> {
+    client_settings(roots, Some(identity), PROTOCOL)
 }
 
-/// Build server-only trust for the one recovery ALPN; this connector sends no client certificate.
+/// Build server-only trust for the recovery ALPN. This client sends no certificate.
 /// # Errors
 /// Refuses empty trust or unsupported TLS configuration.
-pub fn recovery_client_config(roots: &[X509]) -> io::Result<SslConnector> {
-    use openssl::{
-        ssl::{SslMethod, SslVerifyMode, SslVersion},
-        x509::store::X509StoreBuilder,
-    };
-    if roots.is_empty() || roots.len() > 16 {
-        return Err(denied());
-    }
-    let mut config = SslConnector::builder(SslMethod::tls_client()).map_err(|_| denied())?;
-    config
-        .set_min_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|_| denied())?;
-    config
-        .set_max_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|_| denied())?;
-    let mut trust = X509StoreBuilder::new().map_err(|_| denied())?;
-    for root in roots {
-        trust.add_cert(root.clone()).map_err(|_| denied())?;
-    }
-    config.set_cert_store(trust.build());
-    config.set_verify_depth(2);
-    config.set_verify(SslVerifyMode::PEER);
-    config
-        .set_alpn_protos(RECOVERY_ALPN)
-        .map_err(|_| denied())?;
-    Ok(config.build())
+pub fn recovery_client_config(roots: &[X509]) -> io::Result<ClientConfig> {
+    client_settings(roots, None, RECOVERY_PROTOCOL)
 }
+
+/// Open a private TLS 1.3 connection over a TCP socket or an ordered carrier.
+async fn connect_tls(carrier: Carrier, name: &str, config: &ClientConfig) -> io::Result<Stream> {
+    let name = ServerName::try_from(name.to_owned()).map_err(|_| denied())?;
+    within(TlsConnector::from(config.clone()).connect(name, carrier))
+        .await?
+        .map(Into::into)
+        .map_err(handshake_failure)
+}
+
 /// Dial only an outgoing connection and verify the server name before exposing bytes.
 /// # Errors
 /// Fails as [`dial_over`] does, or with the TCP connect's own error or deadline.
 pub async fn dial(
     address: SocketAddr,
     name: &str,
-    config: &SslConnector,
+    config: &ClientConfig,
 ) -> io::Result<Connection> {
     dial_over(Carrier::Tcp(dial_socket(address).await?), name, config).await
 }
 
-/// Run the outgoing mutual TLS handshake over an existing carrier and verify
-/// the server name, exactly as [`dial`] does on a fresh TCP socket. The
-/// HTTPS fallback uses it inside its WebSocket (#559).
+/// Run mutual TLS over an existing carrier, checking name and deployment trust.
+/// The HTTPS fallback uses it inside its WebSocket (#559).
 /// # Errors
-/// Fails with [`io::ErrorKind::TimedOut`] at the deadline and with the socket's error
-/// when the connection breaks; refuses failed mutual certificate/name verification.
+/// Refuses failed verification or reports the socket's error or handshake deadline.
 pub async fn dial_over(
     carrier: Carrier,
     name: &str,
-    config: &SslConnector,
+    config: &ClientConfig,
 ) -> io::Result<Connection> {
-    let ssl = config
-        .configure()
-        .map_err(|_| denied())?
-        .into_ssl(name)
-        .map_err(|_| denied())?;
-    let mut stream = tokio_openssl::SslStream::new(ssl, carrier).map_err(|_| denied())?;
-    within(std::pin::Pin::new(&mut stream).connect())
-        .await?
-        .map_err(handshake_failure)?;
-    finish(stream, true)
+    finish(connect_tls(carrier, name, config).await?, true)
 }
 
-/// Check that `carrier` reaches a leg-B TLS listener, without sending a
-/// certificate and without trusting the answer.
-///
-/// Enrollment preflight uses this inside the HTTPS WebSocket before the host
-/// has a certificate (and, for SSH joins, before it knows the CA). It proves
-/// only that something answers TLS 1.3 with the `infraternal/1` ALPN; it
-/// proves nothing about who answers, which is why it trusts nothing and the
-/// real link ([`dial_over`]) checks everything again. The server refuses the
-/// session after its first flight, because no client certificate is sent.
+/// Enrollment preflight checks protocol reachability before it has deployment trust.
+/// This verifier still checks the handshake signature with the certificate's key.
+#[derive(Debug)]
+struct ProbeVerifier(rustls::crypto::WebPkiSupportedAlgorithms);
+
+impl ServerCertVerifier for ProbeVerifier {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, certificate, signature, &self.0)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, certificate, signature, &self.0)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_schemes()
+    }
+}
+
+/// Check that the carrier reaches a private TLS listener offering the hybrid group and leg-B ALPN.
+/// This preflight sends no certificate and exposes no authenticated channel.
 /// # Errors
-/// Returns `InvalidData` when the peer does not complete a TLS 1.3 server
-/// flight with that ALPN within the handshake deadline.
+/// Returns `InvalidData` if the peer cannot complete the server flight within the deadline.
 pub async fn probe_over(carrier: Carrier, name: &str) -> io::Result<()> {
-    use openssl::ssl::{SslMethod, SslVerifyMode, SslVersion};
     let unexpected = || io::Error::from(io::ErrorKind::InvalidData);
-    let mut config = SslConnector::builder(SslMethod::tls_client()).map_err(|_| unexpected())?;
-    config
-        .set_min_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|_| unexpected())?;
-    config.set_verify(SslVerifyMode::NONE);
-    config.set_alpn_protos(ALPN).map_err(|_| unexpected())?;
-    let ssl = config
-        .build()
-        .configure()
+    let provider = tls_hybrid::provider();
+    let verifier = Arc::new(ProbeVerifier(provider.signature_verification_algorithms));
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| unexpected())?
-        .verify_hostname(false)
-        .into_ssl(name)
-        .map_err(|_| unexpected())?;
-    let mut stream = tokio_openssl::SslStream::new(ssl, carrier).map_err(|_| unexpected())?;
-    tokio::time::timeout(HANDSHAKE, std::pin::Pin::new(&mut stream).connect())
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![PROTOCOL.to_vec()];
+    config.resumption = rustls::client::Resumption::disabled();
+    let stream = connect_tls(carrier, name, &Arc::new(config))
         .await
-        .map_err(|_| unexpected())?
         .map_err(|_| unexpected())?;
-    if stream.ssl().selected_alpn_protocol() != Some(PROTOCOL) {
+    if stream.get_ref().1.alpn_protocol() != Some(PROTOCOL) {
         return Err(unexpected());
     }
     Ok(())
@@ -429,28 +449,13 @@ pub async fn probe_over(carrier: Carrier, name: &str) -> io::Result<()> {
 pub async fn dial_recovery(
     address: SocketAddr,
     name: &str,
-    config: &SslConnector,
+    config: &ClientConfig,
 ) -> io::Result<RecoveryConnection> {
-    use openssl::x509::X509VerifyResult;
-
-    let socket = Carrier::Tcp(dial_socket(address).await?);
-    let ssl = config
-        .configure()
-        .map_err(|_| denied())?
-        .into_ssl(name)
-        .map_err(|_| denied())?;
-    let mut stream = tokio_openssl::SslStream::new(ssl, socket).map_err(|_| denied())?;
-    within(std::pin::Pin::new(&mut stream).connect())
-        .await?
-        .map_err(handshake_failure)?;
-    if stream.ssl().verify_result() != X509VerifyResult::OK
-        || stream.ssl().selected_alpn_protocol() != Some(RECOVERY_PROTOCOL)
-    {
+    let stream = connect_tls(Carrier::Tcp(dial_socket(address).await?), name, config).await?;
+    if stream.get_ref().1.alpn_protocol() != Some(RECOVERY_PROTOCOL) {
         return Err(denied());
     }
-    // This connector is built without a local identity; its peer certificate is
-    // the verified server leaf and cannot prove which client certificate was sent.
-    let server_leaf = stream.ssl().peer_certificate().ok_or_else(denied)?;
+    let server_leaf = peer_leaf(&stream)?;
     Ok(RecoveryConnection {
         channel: channel(stream),
         server_leaf: Some(server_leaf),
@@ -465,7 +470,7 @@ async fn connected<T>(connect: impl Future<Output = io::Result<T>>) -> io::Resul
 
 /// Keep connection construction separate so OS liveness can be verified on the
 /// actual outgoing socket before the encrypted channel owns its split halves.
-async fn dial_socket(address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
+pub(crate) async fn dial_socket(address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
     let socket = connected(tokio::net::TcpStream::connect(address)).await?;
     socket.set_nodelay(true)?;
     #[cfg(feature = "agent")]
@@ -554,7 +559,10 @@ pub fn bound_silence(socket: &tokio::net::TcpStream) {
 /// Authenticate a server-side accepted socket before handing it to host admission.
 /// # Errors
 /// Refuses failed mutual verification or a handshake deadline.
-pub async fn accept(socket: tokio::net::TcpStream, config: &SslAcceptor) -> io::Result<Connection> {
+pub async fn accept(
+    socket: tokio::net::TcpStream,
+    config: &ServerConfig,
+) -> io::Result<Connection> {
     socket.set_nodelay(true)?;
     accept_over(Carrier::Tcp(socket), config).await
 }
@@ -571,7 +579,7 @@ pub async fn accept(socket: tokio::net::TcpStream, config: &SslAcceptor) -> io::
 /// pins this.
 /// # Errors
 /// Refuses failed mutual verification or a handshake deadline.
-pub async fn accept_over(socket: Carrier, config: &SslAcceptor) -> io::Result<Connection> {
+pub async fn accept_over(socket: Carrier, config: &ServerConfig) -> io::Result<Connection> {
     accept_over_explained(socket, config)
         .await
         .map(|(connection, _)| connection)
@@ -601,7 +609,7 @@ pub enum RefusalReason {
     NotYetValid,
     /// No trusted authority of this server signed the certificate.
     UnknownAuthority,
-    /// The certificate failed another check; the text is OpenSSL's fixed description.
+    /// The certificate or protocol failed another check. The reason uses fixed local text.
     Rejected(&'static str),
     /// The handshake ended before a certificate could be judged.
     Incomplete,
@@ -615,14 +623,6 @@ pub struct Refusal {
     /// The first check that failed.
     pub reason: RefusalReason,
 }
-
-/// OpenSSL's `X509_V_ERR_CERT_NOT_YET_VALID`.
-const NOT_YET_VALID: i32 = 9;
-/// OpenSSL's `X509_V_ERR_CERT_HAS_EXPIRED`.
-const HAS_EXPIRED: i32 = 10;
-/// OpenSSL's verification results that mean no trusted authority signed the leaf: a missing
-/// or self-signed issuer, or a signature our authority's key does not verify.
-const UNTRUSTED_ISSUER: [i32; 6] = [2, 7, 18, 19, 20, 21];
 
 /// The two printable names of a presented leaf.
 fn presented(certificate: &openssl::x509::X509Ref) -> Option<PresentedCertificate> {
@@ -643,140 +643,185 @@ fn presented(certificate: &openssl::x509::X509Ref) -> Option<PresentedCertificat
     })
 }
 
-/// [`accept_over`], also saying which certificate the peer presented and, on a refusal, why.
-///
-/// The verify callback only records what OpenSSL decided and returns that decision
-/// unchanged, so the checks are exactly those of [`accept_over`].
-///
+tokio::task_local! {
+    /// A certificate refusal belongs to the one handshake that polled the verifier.
+    static REFUSED_LEAF: RefCell<Option<Refusal>>;
+}
+
+/// Record failures for the explained WebSocket accept without changing `WebPKI`'s verdict.
+#[derive(Debug)]
+struct RecordRefusal(Arc<dyn ClientCertVerifier>);
+
+/// Record fixed local diagnostics and public certificate identifiers.
+fn record_refusal(leaf: &CertificateDer<'_>, error: &rustls::Error) {
+    use rustls::CertificateError as Cert;
+    let reason = match error {
+        rustls::Error::InvalidCertificate(Cert::Expired | Cert::ExpiredContext { .. }) => {
+            RefusalReason::Expired
+        }
+        rustls::Error::InvalidCertificate(Cert::NotValidYet | Cert::NotValidYetContext { .. }) => {
+            RefusalReason::NotYetValid
+        }
+        rustls::Error::InvalidCertificate(Cert::UnknownIssuer | Cert::BadSignature) => {
+            RefusalReason::UnknownAuthority
+        }
+        _ => RefusalReason::Rejected("client certificate verification failed"),
+    };
+    let _ = REFUSED_LEAF.try_with(|slot| {
+        let certificate = X509::from_der(leaf.as_ref())
+            .ok()
+            .as_deref()
+            .and_then(presented);
+        slot.replace(Some(Refusal {
+            certificate,
+            reason,
+        }));
+    });
+}
+
+impl ClientCertVerifier for RecordRefusal {
+    fn client_auth_mandatory(&self) -> bool {
+        self.0.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.0.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let result = if intermediates.len() > 2 {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ))
+        } else {
+            self.0.verify_client_cert(leaf, intermediates, now)
+        };
+        result.inspect_err(|error| record_refusal(leaf, error))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0
+            .verify_tls12_signature(message, certificate, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0
+            .verify_tls13_signature(message, certificate, signature)
+            .inspect_err(|error| record_refusal(certificate, error))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
+/// Finish the server handshake before application bytes or a peer identity can escape.
+async fn accept_tls(socket: Carrier, config: &ServerConfig) -> io::Result<Stream> {
+    within(TlsAcceptor::from(config.clone()).accept(socket))
+        .await?
+        .map(Into::into)
+}
+
+/// The peer's verified leaf, parsed for the enrollment and revocation callers.
+fn peer_leaf(stream: &Stream) -> io::Result<X509> {
+    let leaf = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .ok_or_else(denied)?;
+    X509::from_der(leaf.as_ref()).map_err(|_| denied())
+}
+
+/// Describe a handshake that ended before `WebPKI` recorded a certificate verdict.
+fn refused_handshake(error: &io::Error) -> Refusal {
+    let reason = match error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<rustls::Error>())
+    {
+        Some(rustls::Error::NoCertificatesPresented) => RefusalReason::NoCertificate,
+        Some(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon)) => {
+            RefusalReason::Rejected("the infraternal link requires X25519MLKEM768 key exchange")
+        }
+        _ => RefusalReason::Incomplete,
+    };
+    Refusal {
+        certificate: None,
+        reason,
+    }
+}
+
+/// [`accept_over`], also saying which certificate the peer presented and why it was refused.
 /// # Errors
 /// As [`accept_over`], with the [`Refusal`] beside the error.
 pub async fn accept_over_explained(
     socket: Carrier,
-    config: &SslAcceptor,
+    config: &ServerConfig,
 ) -> Result<(Connection, PresentedCertificate), (io::Error, Refusal)> {
-    use std::sync::{Arc, Mutex};
-    let incomplete = || {
-        (
-            denied(),
-            Refusal {
-                certificate: None,
-                reason: RefusalReason::Incomplete,
-            },
-        )
-    };
-    let mut ssl = openssl::ssl::Ssl::new(config.context()).map_err(|_| incomplete())?;
-    let failed = Arc::new(Mutex::new(None::<Refusal>));
-    let record = failed.clone();
-    let mode = ssl.verify_mode();
-    ssl.set_verify_callback(mode, move |accepted, context| {
-        if !accepted && let Ok(mut failed) = record.lock() {
-            let error = context.error();
-            failed.get_or_insert_with(|| Refusal {
-                certificate: context
-                    .chain()
-                    .and_then(|chain| chain.get(0))
-                    .or_else(|| context.current_cert())
-                    .and_then(presented),
-                reason: match error.as_raw() {
-                    NOT_YET_VALID => RefusalReason::NotYetValid,
-                    HAS_EXPIRED => RefusalReason::Expired,
-                    code if UNTRUSTED_ISSUER.contains(&code) => RefusalReason::UnknownAuthority,
-                    _ => RefusalReason::Rejected(error.error_string()),
-                },
-            });
-        }
-        accepted
-    });
-    let mut stream = tokio_openssl::SslStream::new(ssl, socket).map_err(|_| incomplete())?;
-    let handshake = tokio::time::timeout(HANDSHAKE, std::pin::Pin::new(&mut stream).accept()).await;
-    let no_certificate = matches!(&handshake, Ok(Err(error)) if error.ssl_error().is_some_and(|stack| {
-        stack.errors().iter().any(|error| {
-            error
-                .reason()
-                .is_some_and(|reason| reason.contains("did not return a certificate"))
+    let (handshake, refusal) = REFUSED_LEAF
+        .scope(RefCell::new(None), async {
+            let handshake = accept_tls(socket, config).await;
+            (handshake, REFUSED_LEAF.with(RefCell::take))
         })
-    }));
-    let refusal = || {
-        failed
-            .lock()
-            .ok()
-            .and_then(|failed| failed.clone())
-            .unwrap_or_else(|| Refusal {
-                certificate: stream
-                    .ssl()
-                    .peer_certificate()
-                    .as_deref()
-                    .and_then(presented),
-                reason: if no_certificate {
-                    RefusalReason::NoCertificate
-                } else {
-                    RefusalReason::Incomplete
-                },
-            })
-    };
-    if !matches!(handshake, Ok(Ok(()))) {
-        return Err((denied(), refusal()));
-    }
-    // A listener that also offers recovery completes a handshake without a certificate;
-    // `finish` refuses it below.
-    let Some(certificate) = stream
-        .ssl()
-        .peer_certificate()
+        .await;
+    let stream = handshake.map_err(|error| {
+        let refusal = refusal.unwrap_or_else(|| refused_handshake(&error));
+        (handshake_failure(error), refusal)
+    })?;
+    let certificate = peer_leaf(&stream)
+        .ok()
         .as_deref()
         .and_then(presented)
-    else {
-        let mut refused = refusal();
-        refused.reason = RefusalReason::NoCertificate;
-        return Err((denied(), refused));
-    };
-    match finish(stream, false) {
-        Ok(connection) => Ok((connection, certificate)),
-        Err(error) => Err((
+        .ok_or_else(|| {
+            (
+                denied(),
+                Refusal {
+                    certificate: None,
+                    reason: RefusalReason::NoCertificate,
+                },
+            )
+        })?;
+    let connection = finish(stream, false).map_err(|error| {
+        (
             error,
             Refusal {
-                certificate: Some(certificate),
+                certificate: Some(certificate.clone()),
                 reason: RefusalReason::Rejected("the peer did not select the agent protocol"),
             },
-        )),
-    }
+        )
+    })?;
+    Ok((connection, certificate))
 }
 
-/// Accept either unchanged mTLS host transport or the certificate-free recovery ALPN.
+/// Accept ordinary mutual TLS or the separate certificate-free recovery ALPN.
 /// # Errors
-/// Refuses missing/invalid ALPN, invalid certificate, non-recovery certificate omission or timeout.
+/// Refuses an invalid TLS handshake, ALPN or certificate state.
 pub async fn accept_recovery_aware(
     socket: tokio::net::TcpStream,
-    config: &SslAcceptor,
+    config: &ServerConfig,
 ) -> io::Result<AcceptedConnection> {
-    use openssl::{hash::MessageDigest, x509::X509VerifyResult};
-
     socket.set_nodelay(true)?;
-    let ssl = openssl::ssl::Ssl::new(config.context()).map_err(|_| denied())?;
-    let mut stream =
-        tokio_openssl::SslStream::new(ssl, Carrier::Tcp(socket)).map_err(|_| denied())?;
-    tokio::time::timeout(HANDSHAKE, std::pin::Pin::new(&mut stream).accept())
+    let stream = accept_tls(Carrier::Tcp(socket), config)
         .await
-        .map_err(|_| denied())?
-        .map_err(|_| denied())?;
-    if stream.ssl().verify_result() != X509VerifyResult::OK {
-        return Err(denied());
-    }
-    match stream.ssl().selected_alpn_protocol() {
-        Some(PROTOCOL) => {
-            let peer = stream.ssl().peer_certificate().ok_or_else(denied)?;
-            let peer_fingerprint = peer
-                .digest(MessageDigest::sha256())
-                .map_err(|_| denied())?
-                .as_ref()
-                .try_into()
-                .map_err(|_| denied())?;
-            Ok(AcceptedConnection::Host(Connection {
-                channel: channel(stream),
-                peer_fingerprint,
-                peer_leaf: None,
-            }))
-        }
-        Some(RECOVERY_PROTOCOL) if stream.ssl().peer_certificate().is_none() => {
+        .map_err(handshake_failure)?;
+    match stream.get_ref().1.alpn_protocol() {
+        Some(PROTOCOL) => finish(stream, false).map(AcceptedConnection::Host),
+        Some(RECOVERY_PROTOCOL) if stream.get_ref().1.peer_certificates().is_none() => {
             Ok(AcceptedConnection::Recovery(RecoveryConnection {
                 channel: channel(stream),
                 server_leaf: None,
@@ -786,21 +831,14 @@ pub async fn accept_recovery_aware(
     }
 }
 
-/// Finish an accepted TLS connection: require the negotiated ALPN and a verified client certificate.
-/// `dialed` keeps the verified peer leaf (the server's) for the caller's
-/// server-leaf check; an accepted connection keeps only its fingerprint.
+/// Require ordinary ALPN and the authenticated leaf before exposing a channel.
 fn finish(stream: Stream, dialed: bool) -> io::Result<Connection> {
-    use openssl::{hash::MessageDigest, x509::X509VerifyResult};
-    // Missing ALPN and missing client certificates cannot silently downgrade
-    // this endpoint to another protocol. No application bytes escape this check.
-    if stream.ssl().verify_result() != X509VerifyResult::OK
-        || stream.ssl().selected_alpn_protocol() != Some(PROTOCOL)
-    {
+    if stream.get_ref().1.alpn_protocol() != Some(PROTOCOL) {
         return Err(denied());
     }
-    let peer = stream.ssl().peer_certificate().ok_or_else(denied)?;
+    let peer = peer_leaf(&stream)?;
     let peer_fingerprint = peer
-        .digest(MessageDigest::sha256())
+        .digest(openssl::hash::MessageDigest::sha256())
         .map_err(|_| denied())?
         .as_ref()
         .try_into()
@@ -926,6 +964,137 @@ pub mod tests {
             key,
         }
     }
+    /// Serve a trusted leaf with the requested ALPN and one classical group.
+    #[cfg(test)]
+    fn classical_server(server: &Identity, protocol: &'static [u8]) -> openssl::ssl::Ssl {
+        use openssl::ssl::{AlpnError, Ssl, SslAcceptor, SslMethod, SslVersion, select_next_proto};
+        let mut peer = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        peer.set_min_proto_version(Some(SslVersion::TLS1_3))
+            .unwrap();
+        peer.set_groups_list("X25519").unwrap();
+        peer.set_certificate(&server.certificate).unwrap();
+        peer.set_private_key(&server.key).unwrap();
+        peer.set_alpn_select_callback(move |_, offered| {
+            select_next_proto(protocol, offered).ok_or(AlpnError::ALERT_FATAL)
+        });
+        Ssl::new(peer.build().context()).unwrap()
+    }
+
+    /// A generic TLS alert can have several causes and carries no group verdict.
+    #[test]
+    fn generic_handshake_alert_does_not_claim_a_group_mismatch() {
+        let alert = rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure);
+        let error = handshake_failure(io::Error::new(io::ErrorKind::InvalidData, alert));
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), denied().to_string());
+    }
+
+    /// The private tunnel dial refuses a trusted server that offers only X25519.
+    #[tokio::test]
+    async fn private_tls_refuses_classical_only_server() {
+        let ca = root();
+        let server = leaf(&ca, true);
+        let client = leaf(&ca, false);
+        let (near, far) = tokio::io::duplex(16 * 1024);
+        let ssl = classical_server(&server, b"\x0dinfraternal/1");
+        let mut peer = tokio_openssl::SslStream::new(ssl, far).unwrap();
+        let client = client_config(&client, &[ca.certificate]).unwrap();
+        let (result, _) = tokio::join!(
+            dial_over(Carrier::Tunnel(Box::new(near)), "localhost", &client),
+            Pin::new(&mut peer).accept(),
+        );
+        assert!(
+            result.is_err(),
+            "private TLS accepted a classical-only peer"
+        );
+    }
+
+    /// Recovery uses the same mandatory hybrid even though it omits client identity.
+    #[tokio::test]
+    async fn recovery_tls_refuses_classical_only_server() {
+        let ca = root();
+        let server = leaf(&ca, true);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let ssl = classical_server(&server, b"\x1dinfraternal/remote-recovery/1");
+        let client = recovery_client_config(&[ca.certificate]).unwrap();
+        let (dial, accept) = tokio::join!(dial_recovery(address, "localhost", &client), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut peer = tokio_openssl::SslStream::new(ssl, socket).unwrap();
+            Pin::new(&mut peer).accept().await
+        });
+        assert!(
+            dial.is_err() && accept.is_err(),
+            "recovery accepted a classical-only peer"
+        );
+    }
+
+    /// Offer only X25519 with valid trust and the identity state required by the ALPN.
+    #[cfg(test)]
+    fn classical_client(ca: &Identity, identity: Option<&Identity>, alpn: &[u8]) -> ClientConfig {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider
+            .kx_groups
+            .retain(|group| group.name() == rustls::NamedGroup::X25519);
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots_der(std::slice::from_ref(&ca.certificate)).unwrap());
+        let mut config = match identity {
+            Some(identity) => {
+                builder.with_client_cert_resolver(certified_identity(identity).unwrap())
+            }
+            None => builder.with_no_client_auth(),
+        };
+        config.alpn_protocols = vec![alpn.to_vec()];
+        Arc::new(config)
+    }
+
+    /// Private TCP rejects an otherwise trusted client at key exchange.
+    #[tokio::test]
+    async fn private_tls_refuses_classical_only_client() {
+        let ca = root();
+        let identity = leaf(&ca, false);
+        let client = classical_client(&ca, Some(&identity), PROTOCOL);
+        let server = server_config(&leaf(&ca, true), &[ca.certificate]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (dial, accepted) = tokio::join!(dial(address, "localhost", &client), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            accept(socket, &server).await
+        });
+        assert!(dial.is_err());
+        assert_eq!(
+            accepted
+                .err()
+                .expect("classical client was accepted")
+                .to_string(),
+            tls_hybrid::required().to_string()
+        );
+    }
+
+    /// Recovery rejects a classical-only client even when it may omit its certificate.
+    #[tokio::test]
+    async fn recovery_tls_refuses_classical_only_client() {
+        let ca = root();
+        let client = classical_client(&ca, None, RECOVERY_PROTOCOL);
+        let server = recovery_server_config(&leaf(&ca, true), &[ca.certificate]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (dial, accepted) = tokio::join!(dial_recovery(address, "localhost", &client), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            accept_recovery_aware(socket, &server).await
+        });
+        assert!(dial.is_err());
+        assert_eq!(
+            accepted
+                .err()
+                .expect("classical client was accepted")
+                .to_string(),
+            tls_hybrid::required().to_string()
+        );
+    }
+
     /// No application traffic is required for the kernel to retire a vanished
     /// server. Exercise the real socket, rather than transport configuration data.
     #[cfg(all(feature = "agent", target_os = "linux"))]
@@ -1113,9 +1282,7 @@ pub mod tests {
             let mut hello = [0; 4_096];
             let _ = socket.read(&mut hello).await;
         });
-        let config = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls_client())
-            .unwrap()
-            .build();
+        let config = recovery_client_config(&[root().certificate]).unwrap();
         let error = dial_recovery(address, "localhost", &config)
             .await
             .err()

@@ -19,9 +19,9 @@
 use super::{
     kernel_bound, process_identity, read_session_frame, same, session_id, session_sockets,
 };
+use aws_lc_rs::digest::{Context, SHA256};
 use infraternal_shim::frame::Frame;
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
-use ring::digest::{Context, SHA256};
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
@@ -552,7 +552,7 @@ fn members_digest(
     processes: &[Process],
     shims: &[i32],
     leader: Option<i32>,
-) -> ring::digest::Digest {
+) -> aws_lc_rs::digest::Digest {
     let mut hash = Context::new(&SHA256);
     hash.update(&inode.to_be_bytes());
     hash.update(root.as_os_str().as_encoded_bytes());
