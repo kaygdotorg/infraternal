@@ -415,6 +415,12 @@ final class TerminalInputView: MTKView, UIKeyInput {
     var smartQuotesType: UITextSmartQuotesType = .no
     /// Leave shell option prefixes unchanged.
     var smartDashesType: UITextSmartDashesType = .no
+    /// No spelling marks: commands and paths are not words.
+    var spellCheckingType: UITextSpellCheckingType = .no
+    /// No word suggestions above the keyboard or inline: a terminal sends each key as typed.
+    var inlinePredictionType: UITextInlinePredictionType = .no
+    /// Leave spacing around pasted or deleted words unchanged.
+    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
 
     /// Install one tap for the keyboard and one pan for scrollback.
     func installInput() {
