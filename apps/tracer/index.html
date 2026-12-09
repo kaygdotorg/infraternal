@@ -30,8 +30,11 @@
     <script>
       (function () {
         // Approval links reach main.js before auth requests so it can clear the code from the address bar.
+        // A server-move handoff (D478) is spent before the first session read, so an early read would
+        // answer for the signed-out browser it was before the handoff.
         if ((location.search && new URLSearchParams(location.search).has("device_code")) ||
-            (location.hash && new URLSearchParams(location.hash.slice(1)).has("join"))) return;
+            (location.hash && new URLSearchParams(location.hash.slice(1)).has("join")) ||
+            location.hash.indexOf("#move-handoff=") === 0) return;
         var opt = { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json" }, body: "{}" };
         var status = fetch("/auth/status", opt);
         var session = fetch("/auth/session", opt);

@@ -3,14 +3,20 @@
  * Steps shared by the real-server Add host specs: making the first-run owner with a virtual passkey that supports PRF,
  * and unlocking host connections from the palette.
  */
-import { expect, type BrowserContext, type Page } from "playwright/test";
+import { expect, type BrowserContext, type CDPSession, type Page } from "playwright/test";
 import { personName, type RealServer } from "./server";
 
-/** Signs up the first-run owner `name` on `server` in `page` (virtual PRF authenticator) and waits for the shell (#691). */
-export async function enrolOwner(context: BrowserContext, page: Page, server: RealServer, name: string): Promise<void> {
+/** The page's virtual authenticator: the DevTools session that made it and its id, to read the passkeys it holds. */
+export interface VirtualAuthenticator { cdp: CDPSession; authenticatorId: string }
+
+/**
+ * Signs up the first-run owner `name` on `server` in `page` (virtual PRF authenticator) and waits for the shell (#691).
+ * Returns the authenticator, so a spec can count the passkeys made later.
+ */
+export async function enrolOwner(context: BrowserContext, page: Page, server: RealServer, name: string): Promise<VirtualAuthenticator> {
   const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable");
-  await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true } });
+  const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true } });
   await page.goto(server.origin);
   await page.locator("#setup-token").evaluate((element, token) => {
     (element as HTMLInputElement).value = token;
@@ -25,6 +31,7 @@ export async function enrolOwner(context: BrowserContext, page: Page, server: Re
   await page.locator(".auth-check").click();
   await page.getByRole("button", { name: "Open infraternal" }).click();
   await page.locator(".sh-root").waitFor();
+  return { cdp, authenticatorId };
 }
 
 /**

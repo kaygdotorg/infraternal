@@ -58,6 +58,11 @@ use super::{Auth, Error, Result, Row, SESSION, Serialize, hash};
 use infraternal_db::rusqlite::{OptionalExtension, Transaction, params};
 use std::sync::Arc;
 
+/// The one definition of "a session of the primary address" (D478, #784), shared with the
+/// plugins: see [`infraternal_plugin_api::primary_address`]. Re-exported here so the server's
+/// queries keep writing `crate::auth::primary_address!()`.
+pub(crate) use infraternal_plugin_api::primary_address;
+
 /// The columns a `Session` is built from, shared by the read and the slide so
 /// both return exactly the same row. A macro, so `concat!` can splice it into
 /// each statement at compile time.
@@ -68,16 +73,24 @@ macro_rules! session_columns {
 }
 /// The read that comes first: the token's row, live or not, with its
 /// deadline and lock state so `next_step` can judge it. Binds: token hash.
+///
+/// Every statement here that authenticates a session also requires
+/// [`primary_address`]: a session of the old address of an open move (D478,
+/// #784) is stamped with that address and authenticates nothing, whatever
+/// `Origin` it is sent with. Only the move's handoff reads it, by its address.
 const SQL_READ: &str = concat!(
     "SELECT ",
     session_columns!(),
-    " FROM sessions WHERE token_hash=?"
+    " FROM sessions WHERE token_hash=? AND ",
+    primary_address!()
 );
 /// The session slide: extend a live, unlocked session by `SESSION` (or only
 /// confirm a pending one) and return what the `Session` needs, in one
 /// statement. Binds: new expiry, token hash, now, whether pending is allowed.
 const SQL_SLIDE: &str = concat!(
-    "UPDATE sessions SET expires=CASE WHEN unlocked=1 THEN ? ELSE expires END WHERE token_hash=? AND expires>? AND (unlocked=1 OR ?) RETURNING ",
+    "UPDATE sessions SET expires=CASE WHEN unlocked=1 THEN ? ELSE expires END WHERE token_hash=? AND expires>? AND (unlocked=1 OR ?) AND ",
+    primary_address!(),
+    " RETURNING ",
     session_columns!()
 );
 /// Cleanup after a refused slide: drop the token's expired pending login.
@@ -86,16 +99,25 @@ const SQL_DROP_EXPIRED_PENDING: &str =
     "DELETE FROM sessions WHERE token_hash=? AND unlocked=0 AND expires<=?";
 /// The socket renewal: slide by `SESSION` from SQLite's own clock, only while
 /// still live. Binds: `SESSION`, token hash, user.
-const SQL_RENEW: &str = "UPDATE sessions SET expires=unixepoch()+?1 WHERE token_hash=?2 AND user_id=?3 AND unlocked=1 AND expires>unixepoch() AND expires<unixepoch()+?1";
+const SQL_RENEW: &str = concat!(
+    "UPDATE sessions SET expires=unixepoch()+?1 WHERE token_hash=?2 AND user_id=?3 AND unlocked=1 AND expires>unixepoch() AND expires<unixepoch()+?1 AND ",
+    primary_address!()
+);
 /// A live row's cookie ordering and deadline. Binds: token hash, now.
-const SQL_COOKIE_STATE: &str =
-    "SELECT login_sequence,expires,unlocked FROM sessions WHERE token_hash=? AND expires>?";
+const SQL_COOKIE_STATE: &str = concat!(
+    "SELECT login_sequence,expires,unlocked FROM sessions WHERE token_hash=? AND expires>? AND ",
+    primary_address!()
+);
 /// The indexed admission check requires a live, fully unlocked browser session.
-const SQL_ADMISSION_SESSION: &str =
-    "SELECT 1 FROM sessions WHERE token_hash=? AND unlocked=1 AND expires>?";
+const SQL_ADMISSION_SESSION: &str = concat!(
+    "SELECT 1 FROM sessions WHERE token_hash=? AND unlocked=1 AND expires>? AND ",
+    primary_address!()
+);
 /// A socket's live deadline. Binds: token hash, user, now.
-const SQL_LIVE_EXPIRY: &str =
-    "SELECT expires FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>?";
+const SQL_LIVE_EXPIRY: &str = concat!(
+    "SELECT expires FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>? AND ",
+    primary_address!()
+);
 
 /// The row `SQL_READ` and `SQL_SLIDE` return, read the same way from either
 /// driver.
@@ -277,7 +299,7 @@ impl Auth {
     /// No credential, recovery verifier or ciphertext is selected. Presence is not proof
     /// that the person still holds their recovery key; verification history is unavailable.
     pub(super) async fn account_summary(&self, token: &str, now: i64) -> Result<serde_json::Value> {
-        let row = sqlx::query("SELECT users.id AS user_id,CASE WHEN users.owner=1 THEN 'owner' WHEN users.admin=1 THEN 'admin' ELSE 'member' END AS role,(SELECT COUNT(*) FROM passkeys WHERE user_id=users.id) AS passkeys,(users.recovery_hash<>'' AND EXISTS(SELECT 1 FROM wraps WHERE user_id=users.id AND kind='recovery')) AS recovery_set_up FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND sessions.unlocked=1 AND sessions.expires>?")
+        let row = sqlx::query(concat!("SELECT users.id AS user_id,CASE WHEN users.owner=1 THEN 'owner' WHEN users.admin=1 THEN 'admin' ELSE 'member' END AS role,(SELECT COUNT(*) FROM passkeys WHERE user_id=users.id) AS passkeys,(users.recovery_hash<>'' AND EXISTS(SELECT 1 FROM wraps WHERE user_id=users.id AND kind='recovery')) AS recovery_set_up FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND sessions.unlocked=1 AND sessions.expires>? AND ", primary_address!("sessions")))
             .bind(hash(token)).bind(now).fetch_optional(&self.pool).await?.ok_or(Error::Denied)?;
         Ok(serde_json::json!({
             "user_id": row.get::<String, _>("user_id"),
@@ -515,7 +537,7 @@ impl Auth {
     pub async fn unlock_finish(&self, token: &str, transaction: &str, now: i64) -> Result<()> {
         require_pending_transaction(token, transaction)?;
         let now = self.session_time(now);
-        let changed = sqlx::query("UPDATE sessions SET expires=CASE WHEN unlocked=0 THEN ? ELSE expires END,unlocked=1 WHERE token_hash=? AND expires>?")
+        let changed = sqlx::query(concat!("UPDATE sessions SET expires=CASE WHEN unlocked=0 THEN ? ELSE expires END,unlocked=1 WHERE token_hash=? AND ", crate::auth::primary_address!(), " AND expires>?"))
             .bind(now + SESSION).bind(hash(token)).bind(now).execute(&self.pool).await?.rows_affected();
         if changed != 1 {
             return Err(Error::Denied);
@@ -581,20 +603,23 @@ impl Auth {
     ) -> Result<Option<String>> {
         if let Some(selected) = selected {
             // Never infer an account from the other bearers once a cookie was selected (#285).
-            return Ok(sqlx::query_scalar::<_, String>(
-                "SELECT user_id FROM sessions WHERE token_hash=?",
-            )
+            return Ok(sqlx::query_scalar::<_, String>(concat!(
+                "SELECT user_id FROM sessions WHERE token_hash=? AND ",
+                crate::auth::primary_address!()
+            ))
             .bind(hash(selected))
             .fetch_optional(&self.pool)
             .await?);
         }
         let mut owners = Vec::new();
         for token in tokens {
-            if let Some(user) =
-                sqlx::query_scalar::<_, String>("SELECT user_id FROM sessions WHERE token_hash=?")
-                    .bind(hash(token))
-                    .fetch_optional(&self.pool)
-                    .await?
+            if let Some(user) = sqlx::query_scalar::<_, String>(concat!(
+                "SELECT user_id FROM sessions WHERE token_hash=? AND ",
+                crate::auth::primary_address!()
+            ))
+            .bind(hash(token))
+            .fetch_optional(&self.pool)
+            .await?
                 && !owners.contains(&user)
             {
                 owners.push(user);
@@ -827,8 +852,12 @@ impl Auth {
 }
 
 /// Transaction-local authority check shared by the two database drivers.
-const SQL_REQUIRE_LIVE_TX: &str = "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 \
-     AND expires>MAX(?,unixepoch()))";
+const SQL_REQUIRE_LIVE_TX: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 \
+     AND expires>MAX(?,unixepoch()) AND ",
+    primary_address!(),
+    ")"
+);
 
 /// Require a live and unlocked session inside the workspace read or write transaction.
 #[cfg(feature = "secrets")]

@@ -6866,9 +6866,16 @@ access (#341 B19).
      - Hosted instances start only after the untrusted-server work (D432)
        removes the path through the server, so the operator sees no
        terminal or window traffic.
-     - Open: whether the chosen name is the permanent address (Q4).
+     - Open: whether the chosen name is the permanent address (Q4); settled
+       by the amendment below.
      - **Rejected:** keeping D2 as written; waiting for the PSL; one wildcard
        certificate at a decrypting edge; starting before D432.
+     - **Amendment (owner, 2026-12-09, #784, G3):** "agreed" to Q4 (a). The
+       name a person picks is the address (for example
+       `kayg.my.infraternal.cloud`). A rename is a move to a new address
+       (D478). A released name is never given to anyone else.
+       - **Rejected:** a permanent random address with the chosen name only
+         inside the app.
 478. **"Move to a new address" (owner, 2026-12-07, #784):** "agreed" to
      J1961 Q7 and Q8, for self-hosted and hosted servers. Each browser hands
      its keys and session over through the old address during the move
@@ -6880,6 +6887,26 @@ access (#341 B19).
      - **Rejected:** Related Origin Requests only (the old address would serve
        its list forever); a clean break (D113's 24-hour wait for everyone);
        a fixed 30-day window.
+     - **Amendment (owner, 2026-12-08, #784, J1971 mockup Q1-Q5):** our own
+       instance moves from ssh.kayg.org to kayg.my.infraternal.cloud with this
+       feature ("build the D478 feature and move with it"; no manual move).
+       - **M1, early end:** "Allow early end." The owner can end the move
+         window at any time, after seeing who would lose access, with one
+         passkey tap. This replaces "at the earliest when everyone has moved
+         or after 30 days".
+       - **M2, new passkey at once:** "Required at once." The first sign-in at
+         the new address makes you create the new passkey before anything
+         else. No "Later", no reminder banner. Related Origin Requests still
+         carry that first sign-in. Restated by the owner on 2026-12-09
+         (#784, G2): "agreed on all except M2, we shouldn't delay making new
+         passkeys".
+       - **M3, recovery wait stays:** "Keep D113's 24 h wait" for a
+         recovery-key sign-in during a move. The QR from a signed-in device
+         is the quick path.
+       - **M4, handoff screen:** the old address shows a short handoff screen
+         naming the new address, not a silent redirect.
+       - **M5, two taps:** one owner passkey tap to start the move and one to
+         end it.
 479. **Jumbo tunnel MTU gets a later study (owner, 2026-12-07, #787):**
      "agreed" to J1970 Q3. A larger tunnel MTU gave +44% (MTU 8920: 9.0
      against 6.24 Gbit/s on the perf VM), but only where the path carries

@@ -183,13 +183,15 @@ impl Promotions {
 
     /// Check ownership on probe and status. The writer spends a tap for the exact try.
     async fn admin(&self, session_hash: &str, host: Uuid, now: i64) -> bool {
-        sqlx::query_scalar::<_, bool>(
+        sqlx::query_scalar::<_, bool>(concat!(
             "SELECT EXISTS(SELECT 1 FROM remote_hosts h JOIN sessions s ON s.user_id = h.owner_id \
              JOIN users u ON u.id = s.user_id WHERE h.id = ? AND h.revoked_at IS NULL \
              AND h.mode IN ('rootless', 'rootful') \
-             AND s.token_hash = ? AND s.unlocked = 1 AND s.expires > ? AND u.owner = 1 \
-             AND u.removed_at IS NULL)",
-        )
+             AND s.token_hash = ? AND s.unlocked = 1 AND s.expires > ? AND u.owner = 1 AND ",
+            crate::auth::primary_address!("s"),
+            " \
+             AND u.removed_at IS NULL)"
+        ))
         .bind(host.as_bytes().as_slice())
         .bind(session_hash)
         .bind(now)
@@ -293,13 +295,15 @@ impl Promotions {
             )
             .await;
         if let Err(PromotionError::Locked { retry_after }) = begun {
-            let person: Option<String> =
-                sqlx::query_scalar("SELECT user_id FROM sessions WHERE token_hash = ?")
-                    .bind(session_hash)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .ok()
-                    .flatten();
+            let person: Option<String> = sqlx::query_scalar(concat!(
+                "SELECT user_id FROM sessions WHERE token_hash = ? AND ",
+                crate::auth::primary_address!()
+            ))
+            .bind(session_hash)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten();
             if let Some(person) = person {
                 let _ = self
                     .record(host, &person, Kind::Locked, Some(way), None, None, now)
@@ -564,8 +568,8 @@ impl Promotions {
         now: i64,
     ) -> Result<Value, Refused> {
         let row: Option<(String, Vec<u8>)> = sqlx::query_as(
-            "SELECT p.state, p.host_id FROM remote_host_promotions p JOIN sessions s ON s.user_id = p.person \
-             WHERE p.attempt = ? AND s.token_hash = ? AND s.unlocked = 1 AND s.expires > ?",
+            concat!("SELECT p.state, p.host_id FROM remote_host_promotions p JOIN sessions s ON s.user_id = p.person \
+             WHERE p.attempt = ? AND s.token_hash = ? AND ", crate::auth::primary_address!("s"), " AND s.unlocked = 1 AND s.expires > ?"),
         )
         .bind(attempt.as_bytes().as_slice())
         .bind(session_hash)
@@ -886,7 +890,7 @@ impl Promotions {
             .map_err(|_| "payload")?;
         self.still_bound(host, generation).await?;
         let key_digest = install
-            .prepare_join_key(&binary, self.issuer.origin())
+            .prepare_join_key(&binary, &self.issuer.origin())
             .await
             .map_err(|failure| logged("stage", &failure))?;
         self.set(attempt, generation, Stage::Installing);
