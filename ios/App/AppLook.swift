@@ -168,11 +168,16 @@ struct AppLook: Decodable {
         return found.grid ? .grid(found.colours) : .palette(found.colours)
     }
 
-    /// Whether a string is a `#rrggbb` or `#rrggbbaa` colour, the only form an account's
-    /// own colours take. Anything else falls back to the theme.
+    /// Whether a string is a `#rrggbb` colour, the only form the canvas document accepts
+    /// for an account's own colours (no alpha, ASCII digits only). Anything else falls
+    /// back to the theme.
     static func isColour(_ value: String) -> Bool {
-        guard value.hasPrefix("#"), value.count == 7 || value.count == 9 else { return false }
-        return value.dropFirst().allSatisfy(\.isHexDigit)
+        guard value.hasPrefix("#"), value.utf8.count == 7 else { return false }
+        return value.utf8.dropFirst().allSatisfy { byte in
+            (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
+                || (UInt8(ascii: "a")...UInt8(ascii: "f")).contains(byte)
+                || (UInt8(ascii: "A")...UInt8(ascii: "F")).contains(byte)
+        }
     }
 }
 
