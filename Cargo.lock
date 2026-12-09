@@ -2393,13 +2393,16 @@ dependencies = [
 name = "infraternal-browser-peer"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "getrandom 0.3.4",
  "getrandom 0.4.3",
  "gotatun",
  "hkdf",
+ "infraternal-roster",
  "infraternal-sig",
  "libcrux-ml-kem",
+ "serde_json",
  "sha2",
  "thiserror 2.0.21",
  "wasm-bindgen",

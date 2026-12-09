@@ -215,6 +215,29 @@ impl JoinKeys {
         }
     }
 
+    /// One page of the signed chain for a browser catching up (#580): genesis when `after` is
+    /// `None`, then up to [`super::roster::ROSTER_PAGE`] changes after the generation. The
+    /// browser verifies every byte, so this only reads.
+    pub(super) async fn roster_page(
+        &self,
+        after: Option<u64>,
+    ) -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
+        let keeper = self.keeper.clone();
+        tokio::task::spawn_blocking(move || {
+            let keeper = keeper.lock().map_err(|_| Error::RemoteUnavailable)?;
+            let genesis = match after {
+                None => Some(keeper.genesis().map_err(|_| Error::RemoteUnavailable)?),
+                Some(_) => None,
+            };
+            let changes = keeper
+                .changes_page(after.unwrap_or(0), super::roster::ROSTER_PAGE)
+                .map_err(|_| Error::RemoteUnavailable)?;
+            Ok((genesis, changes))
+        })
+        .await
+        .map_err(|_| Error::RemoteUnavailable)?
+    }
+
     /// Order a setup policy change from an admin device belonging to the tapped account.
     async fn order_admin_policy_change(
         &self,
