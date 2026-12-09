@@ -49,9 +49,10 @@ export interface VaultSource {
   retry(): void;
   /**
    * Stores an item's fields as they are now: their order, names, types and values, added ones included and deleted ones gone.
-   * Absent when the account can only read. A rejected promise means nothing changed.
+   * `name` is the item's new name when the person changed it in Edit (D495); absent keeps the name it has. Absent when the
+   * account can only read. A rejected promise means nothing changed.
    */
-  save?(vaultId: string, itemId: string, fields: readonly VaultField[]): Promise<void>;
+  save?(vaultId: string, itemId: string, fields: readonly VaultField[], name?: string): Promise<void>;
   /** Asks for the passkey tap that unlocks Secrets on this device. Resolves once the source is `ready`; rejects when the person cancels. */
   unlock?(): Promise<void>;
   /** Makes an empty personal vault with this name and resolves with its id. Absent when the account cannot make vaults. */

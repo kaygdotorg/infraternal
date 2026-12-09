@@ -73,6 +73,15 @@ test("a save keeps the fields as given (order, names, types, deletions), says wh
   expect(heard).toBe(1);
 });
 
+test("a save with a name renames the item and one without keeps its name (D495)", async () => {
+  const { source } = setup();
+  const fields = itemByRef(source, "personal/wifi")!.item.fields;
+  await source.save!("personal", "wifi", fields, "Flat Wi-Fi");
+  expect(itemByRef(source, "personal/wifi")!.item.name).toBe("Flat Wi-Fi");
+  await source.save!("personal", "wifi", fields);
+  expect(itemByRef(source, "personal/wifi")!.item.name).toBe("Flat Wi-Fi");
+});
+
 test("the preview carries one field of every type, so each row and view can be tried", () => {
   const { source } = setup();
   const mail = itemByRef(source, "personal/mail")!.item;

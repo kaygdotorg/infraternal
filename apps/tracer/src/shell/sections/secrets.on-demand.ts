@@ -259,16 +259,17 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
   /**
    * Stores an item's new field list and owns what follows: on success the `done` words and a redraw from the source (a
    * source that does not tell its listeners is still shown right); on a refusal an error, and nothing on screen changes.
-   * A draft is created instead, and the window turns into the stored item. Resolves true when it was kept.
+   * A draft is created instead, and the window turns into the stored item. `name` is the item's new name from the Name field,
+   * when there is one. Resolves true when it was kept.
    */
-  const store = async (next: readonly ItemField[], done = "Saved. The old version is in the history."): Promise<boolean> => {
+  const store = async (next: readonly ItemField[], done = "Saved. The old version is in the history.", name?: string): Promise<boolean> => {
     const found = current();
     if (!found || saving) return false;
     if (draft) {
       if (!source.createItem) return false;
       saving = true;
       try {
-        const id = await source.createItem(found.vault.id, loginFromDraft(next));
+        const id = await source.createItem(found.vault.id, loginFromDraft(next, name));
         toast.show({ message: "Saved.", tone: "ok" });
         if (!signal.aborted) context.replaceTarget({ section: "secrets", kind: "item", ref: `${found.vault.id}/${id}` });
         return true;
@@ -280,7 +281,7 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
     if (!source.save) return false;
     saving = true;
     try {
-      await source.save(found.vault.id, found.item.id, next);
+      await source.save(found.vault.id, found.item.id, next, name !== found.item.name ? name : undefined);
       toast.show({ message: done, tone: "ok" });
       // The window may have closed while the save was in flight: a closed page is not drawn again, or its one-time codes
       // would keep a renewal timer for the rest of the session.
@@ -297,6 +298,9 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
     deleteField: (next) => { void store(next, "Field deleted. The old version is in the history."); },
     onState: () => render(),
     canEdit: Boolean(draft ? source.createItem : source.save),
+    // Edit starts with a Name field (D495); a new login that is left unnamed is named from its website.
+    canRename: true,
+    namePlaceholder: draft ? "Taken from the website" : "Name",
   });
   /** Cancel and Save on the page while editing: a phone's window keeps few actions in view, so they would be a menu away (J1911). */
   const editBar = el("div", "sh-edit-bar");
@@ -317,7 +321,7 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
   /** Keeps the edit when the source takes it; a refusal leaves the edit open with the person's values. */
   const saveEdit = async (): Promise<void> => {
     const next = draft && !fields.edited() ? draft.fields : fields.edited();
-    if (!next || !(await store(next)) || signal.aborted) return;
+    if (!next || !(await store(next, undefined, fields.editedName())) || signal.aborted) return;
     if (draft) return; // the window now shows the stored item
     fields.stopEdit(true);
     context.focus();
@@ -362,7 +366,7 @@ function mountItem(context: ViewContext, source: VaultSource, toast: ToastContro
     status.hidden = status.textContent === "";
     if (found) {
       // The key is the item's reference, so another item (even one of the same name) starts masked and closes any open view.
-      fields.set(found.item.fields, { key: target.ref, item: found.item.name, heading: found.item.kind === "login" ? "Sign-in" : "Note" });
+      fields.set(found.item.fields, { key: target.ref, item: draft ? "" : found.item.name, heading: found.item.kind === "login" ? "Sign-in" : "Note" });
     } else {
       // set() with another key ends an edit without drawing the old fields again (a Cancel would redraw them first).
       fields.set([], { key: "", item: "", heading: "" });

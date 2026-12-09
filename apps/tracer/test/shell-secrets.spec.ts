@@ -125,6 +125,47 @@ test("Escape cancels an edit and Return in a field saves it", async ({ page }) =
   await expect(fieldRow(page, "Username")).toContainText("kept@example.com");
 });
 
+test("Edit starts with a Name field; Save stores the new name and Escape keeps the old one (#830, D495)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await expect(shown(page).getByText("Bank", { exact: true }).first()).toBeVisible();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const name = page.getByLabel("Name", { exact: true });
+  await expect(name).toHaveValue("Bank");
+  // It leads the fields: above the first field row, and it is not one of them (no title to drag, no delete).
+  const order = await page.locator(".ui-fields .ui-kv-rows > *").evaluateAll((rows) => rows.map((row) => row.className.includes("ui-item-name") ? "name" : (row as HTMLElement).dataset.id ?? "add"));
+  expect(order).toEqual(["name", "user", "password", "site", "add"]);
+  await name.fill("Savings bank");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("textbox")).toHaveCount(0);
+  await expect(shown(page).getByText("Savings bank", { exact: true })).toHaveCount(0);
+  await expect(shown(page).getByText("Bank", { exact: true }).first()).toBeVisible();
+  // The old name is back in the field when Edit opens again.
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(name).toHaveValue("Bank");
+  await name.fill("Savings bank");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByRole("textbox")).toHaveCount(0);
+  await expect(shown(page).getByText("Savings bank", { exact: true }).first()).toBeVisible();
+  await expect(shown(page).getByText("Today", { exact: true })).toBeVisible();
+  // An emptied Name keeps the name there is.
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await name.fill("   ");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(shown(page).getByText("Savings bank", { exact: true }).first()).toBeVisible();
+});
+
+test("a new login's Name field starts empty and an unnamed login is named from its website (#830, D495)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/+new");
+  const name = page.getByLabel("Name", { exact: true });
+  await expect(name).toHaveValue("");
+  await expect(name).toHaveAttribute("placeholder", "Taken from the website");
+  await page.getByLabel("Value of Website").fill("https://www.example.org/login");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(shown(page).getByText("example.org", { exact: true }).first()).toBeVisible();
+});
+
 test("every type has its row: a live six-digit code, a masked value, a file with no Copy or views (D471)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/secrets/vault/personal/mail");
@@ -586,7 +627,7 @@ test("a field deleted from its menu is reported only once it is stored; a refuse
 });
 
 /** The ids of the edit rows in order, with "Add field" last, as a person sees them. */
-const fieldOrder = (page: Page) => page.locator(".ui-fields .ui-kv-rows > *").evaluateAll((rows) => rows.map((row) => (row as HTMLElement).dataset.id ?? row.className));
+const fieldOrder = (page: Page) => page.locator(".ui-fields .ui-kv-rows > :not(.ui-item-name)").evaluateAll((rows) => rows.map((row) => (row as HTMLElement).dataset.id ?? row.className));
 
 test("dragging a field by its title to the last place puts it last, still above Add field (#830, D495)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });

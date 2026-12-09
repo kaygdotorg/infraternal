@@ -120,12 +120,12 @@ export function createPreviewVaultSource(): PreviewVaultSource {
     vaults: () => vaults,
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     retry() { /* the preview never fails */ },
-    async save(vaultId, itemId, fields) {
+    async save(vaultId, itemId, fields, name) {
       if (held) { const queue = held; await new Promise<void>((release) => { queue.push(release); }); }
       if (failing) throw new Error("The preview refused this save.");
       vaults = vaults.map((vault) => vault.id !== vaultId ? vault : {
         ...vault,
-        items: vault.items.map((item) => item.id !== itemId ? item : { ...item, changed: "Today", fields: fields.map((field) => ({ ...field })) }),
+        items: vault.items.map((item) => item.id !== itemId ? item : { ...item, ...(name ? { name } : {}), changed: "Today", fields: fields.map((field) => ({ ...field })) }),
       });
       tell();
     },

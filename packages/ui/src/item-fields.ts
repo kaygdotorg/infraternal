@@ -8,7 +8,8 @@
  * revealed; a one-time code shows its live code with a ring that counts the seconds left (`otp-ring.ts`, `totp.ts`); a file
  * shows its name and size. A file has no Copy, Show large or QR (D471); it can be saved only where the page can fetch it.
  *
- * Editing. Edit turns the rows into inputs, each with a name, a value that fits its type (a date picker for a date, a phone
+ * Editing. Edit turns the rows into inputs, led (where the page lets the item be renamed, D495) by a Name field for the item
+ * itself; then each field has a name, a value that fits its type (a date picker for a date, a phone
  * keyboard for a phone) and a delete button. A row has no drag handle (D495): press and drag its name or its empty space to put
  * it in place, or press Alt and an arrow key in any of its inputs. Rows move only here, never in reading (D471). "Add field" at the end opens the types (File only where the page can store a file). Nothing is kept
  * until Save; Cancel returns every field, even a deleted one.
@@ -52,6 +53,10 @@ export interface ItemFieldsOptions {
   canAttachFiles?: boolean;
   /** True where this account may change the item: absent or false leaves out Edit and Delete from every field's menu. */
   canEdit?: boolean;
+  /** True where the item's own name may be changed: Edit then starts with a Name field above the fields (D495). */
+  canRename?: boolean;
+  /** What the empty Name field says it will become, for an item that has no name yet. Default: "Name". */
+  namePlaceholder?: string;
 }
 
 /** A built list of fields. */
@@ -74,6 +79,11 @@ export interface ItemFields {
   startEdit(focusId?: string): void;
   /** The edited fields in their new order, without leaving the edit (for a save that may fail); undefined when not editing. */
   edited(): ItemField[] | undefined;
+  /**
+   * The item's name as typed in the Name field, trimmed; undefined when not editing, when the list cannot rename, or when the
+   * field is empty (an empty name means "keep what there is", like a field with no name).
+   */
+  editedName(): string | undefined;
   /** Leaves editing; with `save` keeps and returns the edited fields, without it puts back the fields from before the edit. */
   stopEdit(save: boolean): ItemField[] | undefined;
   /** Opens the type menu under `anchor`; the chosen type adds a row that is being edited. */
@@ -309,6 +319,23 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
 
   // ---- editing ---------------------------------------------------------------------------------------------------------
 
+  /**
+   * The Name field of the item, above the field rows while editing. It is made once and kept across redraws of the rows, so a
+   * Reveal pressed mid-edit does not throw away what was typed; it is not a field row, so it never drags or counts as one.
+   */
+  const nameInput = el("input", "ui-field-input");
+  const nameRow = el("div", "ui-kv-row ui-list-tint ui-item-name");
+  if (options.canRename) {
+    nameInput.id = `ui-item-name-${counter++}`;
+    nameInput.autocomplete = "off";
+    nameInput.spellcheck = false;
+    nameInput.placeholder = options.namePlaceholder ?? "Name";
+    nameInput.setAttribute("aria-label", "Name");
+    const label = el("label", "ui-field-kind", "Name");
+    label.htmlFor = nameInput.id;
+    nameRow.append(label, nameInput);
+  }
+
   /** The inputs of the rows being edited, by field id. */
   let editors = new Map<string, { name: HTMLInputElement; value: HTMLInputElement | HTMLTextAreaElement | undefined; field: ItemField }>();
 
@@ -494,7 +521,7 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     stopClock = undefined;
     rings = [];
     editors = new Map();
-    card.replaceChildren(...fields.map(editRow), addRow());
+    card.replaceChildren(...(options.canRename ? [nameRow] : []), ...fields.map(editRow), addRow());
   };
 
   /** The fields as they were when the edit began: Cancel puts them back, added rows included. */
@@ -506,6 +533,7 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     beforeEdit = fields.slice();
     menu?.close();
     root.dataset.editing = "";
+    nameInput.value = item;
     drawEdit();
     options.onState();
     const target = focusId ? editors.get(focusId) : [...editors.values()][0];
@@ -522,6 +550,12 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       if (editor.value) next.value = editor.value.value;
       return [next];
     });
+  }
+
+  /** The Name field's words, trimmed; see {@link ItemFields.editedName}. */
+  function editedName(): string | undefined {
+    if (!editing || !options.canRename) return undefined;
+    return nameInput.value.trim() || undefined;
   }
 
   function stopEdit(save: boolean): ItemField[] | undefined {
@@ -639,6 +673,7 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     },
     startEdit,
     edited,
+    editedName,
     stopEdit,
     addField,
     dispose() {

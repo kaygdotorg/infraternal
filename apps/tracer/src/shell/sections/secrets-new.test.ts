@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The generated password and the name of a new login (#830). */
 import { describe, expect, test } from "bun:test";
-import { generatePassword, loginName, newLoginFields, PASSWORD_ALPHABET, PASSWORD_LENGTH } from "./secrets-new";
+import { generatePassword, loginFromDraft, loginName, newLoginFields, PASSWORD_ALPHABET, PASSWORD_LENGTH } from "./secrets-new";
 
 describe("generatePassword", () => {
   test("has the default length and only alphabet characters", () => {
@@ -34,5 +34,14 @@ describe("loginName", () => {
   test("falls back to Login for an empty or unreadable website", () => {
     expect(loginName(withSite(""))).toBe("Login");
     expect(loginName(withSite("http://"))).toBe("Login");
+  });
+});
+
+describe("loginFromDraft", () => {
+  test("uses the name the person typed, else the website's", () => {
+    const fields = newLoginFields("x").map((field) => field.id === "site" ? { ...field, value: "https://www.example.com" } : field);
+    expect(loginFromDraft(fields, "  Work mail ").name).toBe("Work mail");
+    expect(loginFromDraft(fields, "   ").name).toBe("example.com");
+    expect(loginFromDraft(fields).name).toBe("example.com");
   });
 });

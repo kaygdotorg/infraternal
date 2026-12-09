@@ -1787,6 +1787,7 @@
 .ui-field-edit .ui-field-name { cursor: grab; }
 .ui-field-edit .ui-field-name:focus { cursor: text; }
 .ui-fields[data-reordering] { user-select: none; -webkit-user-select: none; cursor: grabbing; }
+.ui-item-name { display: flex; flex-direction: column; align-items: stretch; gap: 0.25rem; padding-block: 0.5rem; padding-inline: var(--ui-row-separator-inset) 0.5rem; }
 .ui-field-edit-body { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
 .ui-field-edit-head { display: flex; align-items: baseline; gap: 0.5rem; min-width: 0; }
 .ui-field-kind { flex: none; color: var(--fg-3); font: var(--ui-type-label); font-size: var(--ui-size-eyebrow); }

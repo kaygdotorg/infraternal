@@ -62,7 +62,7 @@ export function loginName(fields: readonly VaultField[]): string {
   }
 }
 
-/** The new item a draft becomes when it is saved. */
-export const loginFromDraft = (fields: readonly VaultField[]): Omit<VaultItem, "id" | "changed"> => ({
-  name: loginName(fields), kind: "login", fields: fields.map((field) => ({ ...field })),
+/** The new item a draft becomes when it is saved: named as the person typed in Name, else from its website. */
+export const loginFromDraft = (fields: readonly VaultField[], name?: string): Omit<VaultItem, "id" | "changed"> => ({
+  name: name?.trim() || loginName(fields), kind: "login", fields: fields.map((field) => ({ ...field })),
 });
