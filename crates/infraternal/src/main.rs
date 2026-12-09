@@ -616,6 +616,41 @@ fn run_mesh_service(
         let operation = action.command.last().map_or("", String::as_str);
         let system_service = system_service_requested(matches);
         let command = action.command.join(" ");
+        // In user mode (the Mac default) the mesh runs inside the infraternal agent's LaunchAgent;
+        // there is no system job for `mesh up`/`mesh down` to start or stop. Say so and give the
+        // commands that do work, instead of "PermissionDenied" from the system job (#802, D311).
+        // The printed step names the job detection found (label and plist under the account's
+        // registered home), quoted for the shell, so it never disagrees with what was detected.
+        if matches!(operation, "up" | "down")
+            && !system_service
+            && let Some(job) =
+                infraternal_status::macos_user_job(&infraternal_status::Roots::detect())
+            && job.status.is_ok()
+        {
+            let step = if operation == "down" {
+                job.stop_step()
+            } else {
+                job.start_step()
+            };
+            return emit(
+                CommandResult::new(
+                    command,
+                    CommandState::Refused,
+                    format!(
+                        "This Mac runs infraternal in user mode, where the mesh is part of the infraternal agent, so mesh {operation} does not apply."
+                    ),
+                    json!({"mode": "user"}),
+                )
+                .with_details(if operation == "down" {
+                    "Stopping the infraternal agent also stops remote access to this Mac until it starts again."
+                } else {
+                    "Starting the infraternal agent brings the mesh up with it."
+                })
+                .with_next_step(step),
+                json_output,
+                Exit::NotAllowed,
+            );
+        }
         if operation == "status" && !system_service {
             let roots = infraternal_status::Roots::detect();
             match infraternal_status::macos_user_service(&roots) {
@@ -631,6 +666,30 @@ fn run_mesh_service(
                         Ok(Some(status)),
                         infraternal_status::Scope::User,
                         json_output,
+                    );
+                }
+                // Neither a user-mode agent nor the root-mode Mesh job is installed: this Mac
+                // has not joined, so there is no service to call stopped (#802).
+                Ok(None)
+                    if std::fs::symlink_metadata(
+                        infraternal_plugin_mesh::macos_user_mode::DAEMON_PLIST,
+                    )
+                    .is_err() =>
+                {
+                    return emit(
+                        CommandResult::new(
+                            command,
+                            CommandState::Stopped,
+                            "Mesh is not set up on this Mac.",
+                            json!({"loaded": false, "running": false, "pid": null, "mode": "none"}),
+                        )
+                        .with_next_step("infraternal up <server>")
+                        .with_text_next(vec![
+                            "Join a server with infraternal up <server>; the mesh starts with it."
+                                .to_owned(),
+                        ]),
+                        json_output,
+                        Exit::Ok,
                     );
                 }
                 Ok(None) => {}
@@ -720,12 +779,13 @@ fn report_mesh_service_status_result(
         Ok(Some(status)) => {
             let (state, message, exit) =
                 mesh_status_result(operation, status.loaded, status.running, scope);
-            emit(
-                CommandResult::new(command, state, message, mesh_status_data(status, scope))
-                    .with_details(MESH_ENFORCEMENT_DETAILS),
-                json_output,
-                exit,
-            )
+            let mut result =
+                CommandResult::new(command, state, message, mesh_status_data(status, scope));
+            // Where access rules are enforced matters only while the mesh carries traffic.
+            if status.running {
+                result = result.with_details(MESH_ENFORCEMENT_DETAILS);
+            }
+            emit(result, json_output, exit)
         }
         Ok(None) => report_failure_as(
             &command,
@@ -885,6 +945,7 @@ fn run_up(matches: &ArgMatches, json_output: bool) -> ExitCode {
     )))]
     let host_firewall_allow = Vec::new();
     up::with_cancellation(
+        Some(server.as_str()),
         |cancelled| async move {
             // User mode is the Mac default (#146, owner 2026-11-20); --system keeps root mode.
             #[cfg(target_os = "macos")]
@@ -978,7 +1039,10 @@ fn parse_failure(registry: &ActionRegistry, error: &clap::Error, json: bool) -> 
             }
             error.exit()
         }
-        _ => emit(cli::usage::result(&tree, &args, error), json, Exit::Usage),
+        _ => match cli::usage::server_elsewhere(&tree, &args, error) {
+            Some(refusal) => emit(refusal, json, Exit::NotAllowed),
+            None => emit(cli::usage::result(&tree, &args, error), json, Exit::Usage),
+        },
     }
 }
 
@@ -1040,9 +1104,20 @@ fn status_result(
     let mut components: Vec<_> = node
         .components
         .iter()
-        .filter(|c| c.state != "Not available yet")
+        .filter(|c| status_row_shown(c))
         .map(|c| {
-            let mut component = json!({"name": c.name, "state": c.state, "state_detail": c.detail});
+            // JSON keeps the stable state word; only the people's table puts the version there.
+            let detail = match status_row_text(c) {
+                (version, channel) if c.name == "release" && c.state == "Ready" => {
+                    if channel.is_empty() {
+                        format!("version {version}")
+                    } else {
+                        format!("version {version}, {channel}")
+                    }
+                }
+                (_, detail) => detail,
+            };
+            let mut component = json!({"name": c.name, "state": c.state, "state_detail": detail});
             if c.publish_assigned {
                 component["publish_assigned"] = json!(true);
             }
@@ -1058,8 +1133,11 @@ fn status_result(
     let mut rows: Vec<Vec<String>> = node
         .components
         .iter()
-        .filter(|c| c.state != "Not available yet")
-        .map(|c| vec![c.name.clone(), c.state.clone(), c.detail.clone()])
+        .filter(|c| status_row_shown(c))
+        .map(|c| {
+            let (state, detail) = status_row_text(c);
+            vec![c.name.clone(), state, detail]
+        })
         .collect();
     #[cfg(all(feature = "remote", feature = "plugin-server"))]
     if let Some(status) = ca_status {
@@ -1113,6 +1191,30 @@ fn status_result(
     }
     let down = node.confirmed_down_count();
     (result, down)
+}
+
+/// Whether `status` lists this component row (#794).
+///
+/// Left out: components with no runtime yet; `host`, the machine facts the infraternal agent
+/// serves, whose row only repeated the `agent` row word for word; and `ssh` on a machine
+/// without a server, where "Server only" told a host nothing it could act on.
+fn status_row_shown(component: &infraternal_status::Component) -> bool {
+    !matches!(
+        (component.name.as_str(), component.state.as_str()),
+        (_, "Not available yet") | ("host", _) | ("ssh", "Server only")
+    )
+}
+
+/// The state and detail `status` shows for a row. The release row answers with the version
+/// and its channel instead of a bare "Ready" (#794).
+fn status_row_text(component: &infraternal_status::Component) -> (String, String) {
+    if component.name == "release" && component.state == "Ready" {
+        let version = infraternal_plugin_api::VERSION;
+        let channel = infraternal_plugin_api::release_version::channel(version)
+            .map_or_else(String::new, |channel| format!("{channel} channel"));
+        return (version.to_owned(), channel);
+    }
+    (component.state.clone(), component.detail.clone())
 }
 
 /// The CA line `infraternal status` prints: lock state, root generation and expiry warning, or why it is unknown.
@@ -1194,6 +1296,73 @@ fn ca_status_display(status: &infraternal_server::ca_status::CaStatus) -> (Strin
     )
 }
 
+/// Pins which component rows `infraternal status` shows and how (#794).
+#[cfg(test)]
+mod status_row_tests {
+    use super::{status_row_shown, status_row_text};
+    use infraternal_status::Component;
+
+    /// One component row for the fixtures below.
+    fn row(name: &str, state: &str, detail: &str) -> Component {
+        Component {
+            name: name.to_owned(),
+            state: state.to_owned(),
+            detail: detail.to_owned(),
+            publish_assigned: false,
+        }
+    }
+
+    /// The host facts row repeated the agent row, and "Server only" told a host nothing.
+    #[test]
+    fn duplicate_and_empty_rows_are_left_out() {
+        let detail = "user service, joined to https://infra.example.org";
+        assert!(status_row_shown(&row("agent", "Running", detail)));
+        assert!(!status_row_shown(&row("host", "Running", detail)));
+        assert!(!status_row_shown(&row("ssh", "Server only", "")));
+        assert!(status_row_shown(&row(
+            "ssh",
+            "Ready",
+            "adds hosts over SSH"
+        )));
+        assert!(!status_row_shown(&row("relay", "Not available yet", "")));
+    }
+
+    /// The release row shows the version where the state word was.
+    #[test]
+    fn the_release_row_shows_the_version() {
+        let (state, _) = status_row_text(&row("release", "Ready", "version x"));
+        assert_eq!(state, infraternal_plugin_api::VERSION);
+        let (state, detail) = status_row_text(&row("mesh", "Stopped", "interface is down"));
+        assert_eq!(
+            (state.as_str(), detail.as_str()),
+            ("Stopped", "interface is down")
+        );
+    }
+}
+
+/// Pins what `infraternal skill` says for a command that does not exist (#794).
+#[cfg(test)]
+mod skill_message_tests {
+    use super::skill_not_found_message;
+
+    /// Command words are named so a typo is easy to spot; a pasted token, a mixed-case
+    /// secret or a long path is never repeated.
+    #[test]
+    fn unknown_commands_are_named_only_when_they_look_like_commands() {
+        assert_eq!(
+            skill_not_found_message(&["hosts", "lsit"]),
+            "There is no command `infraternal hosts lsit`."
+        );
+        for pasted in [
+            &["q3Vt7x_9ZkLm2Pn8Rs4Tw6Yb1Cd5Ef0GhJiKlMnOpQr"][..],
+            &["hosts", "Hunter2"],
+            &["a", "b", "c", "d"],
+        ] {
+            assert_eq!(skill_not_found_message(pasted), "There is no such command.");
+        }
+    }
+}
+
 /// How `infraternal status` renders CA lock and expiry.
 #[cfg(all(test, feature = "remote", feature = "plugin-server"))]
 mod ca_status_tests {
@@ -1244,10 +1413,14 @@ mod ca_status_tests {
     }
 }
 
+/// `infraternal status`: what runs on this machine, or the signed-in server's status with `--server`.
+///
+/// A stored device key alone does not switch the command to the server. Before #802 signing in
+/// once (on a Mac, the usual first step) made `status` print "The server status was read. Role
+/// server", so the Mac's own agent and mesh were only visible through bare `infraternal`.
 fn run_status(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool) -> ExitCode {
     #[cfg(feature = "remote")]
-    if (matches.get_one::<String>("server_override").is_some()
-        || sign_in::has_stored_api_credentials())
+    if matches.get_one::<String>("server_override").is_some()
         && let Some(action) = registry
             .find(&["status"])
             .map(|registered| registered.action)
@@ -1334,6 +1507,7 @@ fn run_group(registry: &ActionRegistry, path: &[&str], json_output: bool) -> Opt
     ))
 }
 
+/// List the commands, print one command's skill, or write every skill to a folder.
 fn run_skill(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool) -> ExitCode {
     // Preserve hosted dotted action IDs alongside generated command paths.
     let command = matches
@@ -1396,10 +1570,15 @@ fn run_skill(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool)
     }
     let path = command.join(" ");
     let Some(registered) = registry.find(&command).filter(|r| r.action.is_public()) else {
-        return report_failure_as(
-            "skill",
-            "The requested command has no generated skill in this build.",
-            "The command path supplied to skill is not a public action.".to_owned(),
+        let message = skill_not_found_message(&command);
+        return emit(
+            CommandResult::new(
+                "skill",
+                CommandState::Failed,
+                message,
+                json!({"commands": [], "skill": "", "files": []}),
+            )
+            .with_next_step("infraternal skill"),
             json_output,
             Exit::NotFound,
         );
@@ -1432,6 +1611,16 @@ fn run_skill(registry: &ActionRegistry, matches: &ArgMatches, json_output: bool)
         );
     }
     ExitCode::SUCCESS
+}
+
+/// What `skill` says for a command that does not exist. It names the command when every
+/// word looks like a command word, so a typo is easy to spot; anything else could be a
+/// pasted key or token and is not repeated (#794, D299).
+fn skill_not_found_message(command: &[&str]) -> String {
+    match cli::usage::command_words(command) {
+        Some(path) => format!("There is no command `infraternal {path}`."),
+        None => "There is no such command.".to_owned(),
+    }
 }
 
 // Component groups list enabled actions from the same registry as help.
@@ -3184,7 +3373,7 @@ mod dispatch_tests {
     use super::mesh_status_result;
 
     #[cfg(all(feature = "plugin-mesh", target_os = "macos"))]
-    /// Mac mesh status reports that GotaTun enforces D164 rules in userspace.
+    /// Mac mesh status reports that `GotaTun` enforces D164 rules in userspace.
     #[test]
     fn mesh_status_reports_userspace_access_enforcement() {
         let data = super::mesh_status_data(
@@ -3427,6 +3616,31 @@ fn run_remote_agent(
             Exit::Usage,
         );
     }
+    // A plain `agent run` on a Mac uses the install's own identity (see `default_data`). While
+    // the LaunchAgent already runs that identity, a second copy would fight it for the server
+    // link, so refuse and point at `status` instead (#802). The LaunchAgent itself always passes
+    // --data, so it never meets this check.
+    #[cfg(all(target_os = "macos", feature = "plugin-mesh"))]
+    if matches!(action, AgentAction::Run)
+        && data.is_none()
+        && let Some(job) = infraternal_status::macos_user_job(&infraternal_status::Roots::detect())
+        && let Ok(service) = job.status
+        && service.running
+    {
+        return output::refuse(
+            json,
+            operation,
+            &format!(
+                "The infraternal agent already runs on this Mac as {}{}.",
+                job.label,
+                service
+                    .pid
+                    .map_or_else(String::new, |pid| format!(" (process {pid})"))
+            ),
+            "infraternal status",
+            Exit::NotAllowed,
+        );
+    }
     let Ok(data) = data.map_or_else(remote::default_data, Ok) else {
         return output::refuse(
             json,
@@ -3436,6 +3650,23 @@ fn run_remote_agent(
             Exit::Failed,
         );
     };
+    // `agent run` needs an enrolled identity. Without one, say so and name the folder that was
+    // checked, instead of starting and failing with a generic link error (#802, D311).
+    if matches!(action, AgentAction::Run)
+        && std::fs::symlink_metadata(data.join("identity.json"))
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        return output::refuse(
+            json,
+            operation,
+            &format!(
+                "This machine has not joined a server: there is no infraternal agent identity in {}.",
+                data.display()
+            ),
+            "infraternal up <server>",
+            Exit::NotFound,
+        );
+    }
     // D356: access records persist beside the identity, inside the install
     // (an installed root agent's data directory is under /var/lib/infraternal).
     infraternal_agent::access_files::keep_records_in(&data.join("access-records"));
