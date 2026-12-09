@@ -244,22 +244,36 @@ fn without_test_modules(pieces: Vec<Piece>) -> Vec<Piece> {
     out
 }
 
-/// The statements of a file, each as (its code, its string literals joined by spaces). A
-/// statement ends at `;`, `{` or `}` in code, so one query call or one `const` is one statement.
+/// The statements of a file, each as (its code, its string literals joined). A statement ends
+/// at `;`, `{` or `}` in code, so one query call or one `const` is one statement.
+///
+/// Two literals are joined by a space only when nothing but commas and whitespace separates
+/// them, as in `concat!("SELECT 1 FROM ", "sessions")`, where they really are one piece of SQL.
+/// Anything else between them (a field name, a bracket, a macro call) is marked with `;`, so
+/// words from unrelated literals never meet: `&["from"], invocation: "sessions watch"` in a
+/// command table is not `FROM sessions`.
 fn statements(pieces: &[Piece]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let (mut code, mut sql) = (String::new(), String::new());
+    // Whether the code since the last literal is only commas and whitespace.
+    let mut glue = true;
     for piece in pieces {
         match piece {
             Piece::Str(text) => {
+                if !sql.is_empty() && !glue {
+                    sql.push_str("; ");
+                }
                 sql.push_str(text);
                 sql.push(' ');
+                glue = true;
             }
             Piece::Code(text) => {
                 for c in text.chars() {
                     if matches!(c, ';' | '{' | '}') {
                         out.push((std::mem::take(&mut code), std::mem::take(&mut sql)));
+                        glue = true;
                     } else {
+                        glue &= c == ',' || c.is_whitespace();
                         code.push(c);
                     }
                 }
@@ -282,7 +296,7 @@ fn session_references(sql: &str) -> usize {
             if !word.is_empty() {
                 words.push(std::mem::take(&mut word));
             }
-            if matches!(c, ',' | '.') {
+            if matches!(c, ',' | '.' | ';') {
                 words.push(c.to_string());
             }
         }
@@ -547,6 +561,17 @@ fn the_scanner_counts_every_reference() {
     );
     assert_eq!(
         flagged(r#"const A: &str = "INSERT OR REPLACE INTO sessions VALUES(?)";"#),
+        0
+    );
+    // Literals split only by commas are one piece of SQL; across anything else they are not.
+    assert_eq!(
+        flagged(r#"const A: &str = concat!("SELECT 1 FROM ", "sessions");"#),
+        1
+    );
+    assert_eq!(
+        flagged(
+            r#"const V: Verb = Verb { optional: &["timeout", "from"], hidden: &[], invocation: "sessions wait local:build" };"#
+        ),
         0
     );
 }
