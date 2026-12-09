@@ -894,7 +894,9 @@ private struct ContentView: View {
                 PhoneConsole(model: console, places: places, path: $consolePath, keys: keys)
             case .mesh:
                 NavigationStack(path: $meshPath) {
-                    Form { meshSections(exporting: false) }
+                    // Row modifiers on the sections reach every row: the account's card material.
+                    Form { meshSections(exporting: false).appRow() }
+                        .appListLook()
                         .canvasTitle("Mesh")
                         .toolbar {
                             if model.standing == .joining {
@@ -1204,6 +1206,7 @@ private struct DeviceSettings: View {
     var body: some View {
         NavigationStack {
             Form {
+                Group {
                 Section("This device") {
                     LabeledContent("Name", value: model.kept?.deviceName ?? model.deviceName)
                     if let kept = model.kept {
@@ -1241,7 +1244,11 @@ private struct DeviceSettings: View {
                 } else if model.standing == .forgetting {
                     Section { Text("Removing this iPhone…") }
                 }
+                }
+                // Row modifiers on the group reach every row: the account's card material.
+                .appRow()
             }
+            .appListLook()
             .canvasTitle("Settings")
             // The system keeps both choices visible above the tab bar.
             .alert("Remove this iPhone?", isPresented: $confirmingForget) {
