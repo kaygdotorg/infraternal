@@ -69,7 +69,7 @@ const fn action(id: &'static str, summary: &'static str, effect: Effect) -> Acti
         instructions: &[
             "Sign in as the owner.",
             "Confirm with your passkey to add or widen access.",
-            "Changes reach every connected machine at once.",
+            "Changes reach every connected host at once.",
         ],
         input: SchemaRef("Object"),
         output: SchemaRef("Object"),
@@ -101,7 +101,7 @@ pub static DESCRIPTOR: PluginDescriptor = PluginDescriptor {
     actions: &[
         action(
             "mesh-ssh.set",
-            "Turn mesh SSH on or off for a machine",
+            "Turn mesh SSH on or off for a host",
             Effect::Write,
         ),
         action(
@@ -121,7 +121,7 @@ pub static DESCRIPTOR: PluginDescriptor = PluginDescriptor {
         ),
         action(
             "mesh-ssh.names-match",
-            "Mark whether names match people on a machine",
+            "Mark whether names match people on a host",
             Effect::Write,
         ),
     ],

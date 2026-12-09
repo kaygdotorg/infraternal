@@ -13,7 +13,7 @@
  * table says where a setting LIVES and what values it allows; it does not say whether the server can store it. That is
  * `backing.ts`: a setting nobody backs shows no control, and a window with nothing to show is hidden (`visibleMap`,
  * #568) until its source can show something. The table holds no invented data: lists of facts and keys come from the source, never from here.
- * Defaults and ranges the owner gave: 7 d connection keys, 7 d machine identity, 90 d renewal grace, 30 d keys last (1–365,
+ * Defaults and ranges the owner gave: 7 d connection keys, 7 d host identity, 90 d renewal grace, 30 d keys last (1–365,
  * the server's own rule), 30 d browser sign-in (1–90), 15 min add link, 10 min join code. The other ranges are my proposals.
  *
  * Plain words (TASTE): titles and explanations say what changes for the person, in one line. The technical term, where an
@@ -46,6 +46,8 @@ export interface GroupDef {
   admin?: boolean;
   /** The ids of the settings in this window; what each is (title, help, allowed values) is in `definitions.on-demand.ts`. */
   settings?: readonly string[];
+  /** Settings whose row is drawn by this window's own editor instead of the generic list (for example Ligatures, under the Terminal font in Appearance, D472). They are defined and found by ⌘K like the rest. */
+  embedded?: readonly string[];
   /** Existing Settings panels shown in this window, in order. */
   panel?: PanelId | readonly PanelId[];
   /** Keeps just the blocks of the panels whose heading is listed, so one panel can fill several windows. */
@@ -70,7 +72,7 @@ export interface ComponentDef {
   id: string;
   title: string;
   /** Key into `ICON_OF` (settings-rows/model.ts). */
-  icon: "appearance" | "terminal" | "you" | "people" | "machines" | "mesh" | "sharing" | "about";
+  icon: "appearance" | "terminal" | "you" | "people" | "hosts" | "mesh" | "sharing" | "about";
   admin?: boolean;
   groups: GroupDef[];
 }
@@ -80,14 +82,12 @@ export interface ComponentDef {
 export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "appearance", title: "Appearance", icon: "appearance", groups: [
     // A theme holds Colour, backgrounds, tint, blur, grain, font and UI size, so one window edits all of them (D322, D338): the Font and Size windows are part of it.
-    { id: "themes", title: "Presets", themes: true },
+    { id: "themes", title: "Presets", themes: true, embedded: ["ligatures"] },
     { id: "layout", title: "Layout", panel: "windows" },
   ] },
   { id: "terminal", title: "Terminal", icon: "terminal", groups: [
     { id: "typing", title: "Typing", panel: ["shortcuts", "toolbar"] },
     { id: "hosts", title: "Hosts", panel: "hosts" },
-    // Display: how the terminal draws text. Ligatures are the first row (J1854, #691); it is stored in the account's look, so every device follows.
-    { id: "display", title: "Display", settings: ["ligatures"], rowCard: true },
     { id: "scrollback", title: "Scrollback", settings: ["scrollback-lines"], rowCard: true },
     { id: "multiplexer", title: "Multiplexer", docs: { page: "terminal/multiplexer", heading: "offer-to-switch" }, settings: ["multiplexer-offer"], rowCard: true },
   ] },
@@ -103,13 +103,13 @@ export const SETTINGS_MAP: readonly ComponentDef[] = [
   { id: "people", title: "People", icon: "people", admin: true, groups: [
     { id: "everyone", title: "Everyone", people: true },
   ] },
-  { id: "machines", title: "Machines", icon: "machines", admin: true, groups: [
-    { id: "new-machines", title: "New Machines", docs: { page: "reference/keys", heading: "add-link-lasts" }, settings: ["add-link", "join-code", "install-mode", "sign-in-account", "join-mesh"], rowCard: true },
+  { id: "hosts", title: "Hosts", icon: "hosts", admin: true, groups: [
+    { id: "new-hosts", title: "New Hosts", docs: { page: "reference/keys", heading: "add-link-lasts" }, settings: ["add-link", "join-code", "install-mode", "sign-in-account", "join-mesh"], rowCard: true },
     { id: "updates", title: "Updates", updates: true },
     { id: "app-windows", title: "Screen Sharing", settings: ["app-windows"], rowCard: true },
   ] },
   { id: "mesh", title: "Mesh", icon: "mesh", admin: true, groups: [
-    { id: "keys", title: "Keys", docs: { page: "reference/keys", heading: "connection-keys" }, settings: ["connection-keys", "machine-identity", "renewal-window"], rowCard: true },
+    { id: "keys", title: "Keys", docs: { page: "reference/keys", heading: "connection-keys" }, settings: ["connection-keys", "host-identity", "renewal-window"], rowCard: true },
     { id: "names", title: "Names", settings: ["name-suffix"], rowCard: true },
     { id: "access", title: "Access" },
     { id: "networks", title: "Networks", networks: true },

@@ -55,8 +55,25 @@ pub fn public(
 }
 
 /// Trust only the first protected system bundle, with no environment overrides.
+///
+/// A test-only `test-trust-anchor` build also trusts the anchor file that
+/// `tls_roots` names (#795). A named file that is unreadable, empty or not PEM
+/// returns an empty store, so nothing verifies: the same fail-closed rule as
+/// the OpenSSL store.
 fn system_roots() -> io::Result<rustls::RootCertStore> {
     let mut roots = rustls::RootCertStore::empty();
+    if let Some(anchor) = infraternal_plugin_api::tls_roots::test_trust_anchor_file() {
+        let Some(anchors) = CertificateDer::pem_file_iter(&anchor)
+            .ok()
+            .and_then(|certificates| certificates.collect::<Result<Vec<_>, _>>().ok())
+            .filter(|certificates| !certificates.is_empty())
+        else {
+            return Ok(roots);
+        };
+        for root in anchors {
+            roots.add(root).map_err(io::Error::other)?;
+        }
+    }
     if let Some(bundle) = infraternal_plugin_api::tls_roots::first_present() {
         for root in CertificateDer::pem_file_iter(bundle).map_err(io::Error::other)? {
             roots

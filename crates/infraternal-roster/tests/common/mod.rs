@@ -101,3 +101,47 @@ pub fn junk_signature() -> RawSignature {
     let secret = infraternal_sig::SecretKey::generate().unwrap();
     RawSignature::from_sig(&secret.sign("infraternal/test/v1", b"junk").unwrap())
 }
+
+/// A clock with real monotonic time and no trusted wall time, for keeper
+/// calls such as `order` that only check the settle window.
+#[cfg(feature = "keeper")]
+pub struct SystemClock;
+
+#[cfg(feature = "keeper")]
+impl infraternal_roster::keeper::TrustedClock for SystemClock {
+    fn now(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// Confirm a reopened keeper's head the way live peers do after a normal
+/// restart: every member reports the head and the settle window passes.
+#[cfg(feature = "keeper")]
+pub fn confirm_restart(keeper: &mut infraternal_roster::keeper::Keeper) {
+    use infraternal_roster::keeper::{Continuity, PEER_SETTLE, TrustedClock};
+    use std::time::Instant;
+
+    /// A clock that only supplies the monotonic instant for the window.
+    struct At(Instant);
+    impl TrustedClock for At {
+        fn now(&self) -> Option<u64> {
+            None
+        }
+        fn monotonic_now(&self) -> Instant {
+            self.0
+        }
+    }
+
+    let head = keeper.head();
+    let members: Vec<_> = keeper
+        .view()
+        .machines()
+        .map(|m| m.installation_id)
+        .collect();
+    let start = Instant::now();
+    for id in &members {
+        keeper.peer_head(*id, head, &At(start));
+    }
+    keeper.peer_head(members[0], head, &At(start + PEER_SETTLE));
+    assert_eq!(keeper.continuity(), &Continuity::Proven);
+}

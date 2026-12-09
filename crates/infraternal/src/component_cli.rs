@@ -214,13 +214,13 @@ fn refuse(json_output: bool, command: &str, accepts_state: bool, error: &io::Err
             Exit::Usage,
         ),
         (None, io::ErrorKind::NotFound) => (
-            "The infraternal agent on this machine is not running.",
+            "The infraternal agent on this host is not running.",
             "No socket was found in the infraternal agent's runtime directory.",
             "infraternal status",
             Exit::Unreachable,
         ),
         (None, io::ErrorKind::ConnectionRefused) => (
-            "The infraternal agent on this machine is not running.",
+            "The infraternal agent on this host is not running.",
             "Its socket is there, but nothing answers on it.",
             "infraternal status",
             Exit::Unreachable,
@@ -246,7 +246,7 @@ fn refuse(json_output: bool, command: &str, accepts_state: bool, error: &io::Err
     };
     let text = match (cause, error.kind()) {
         (None, io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
-            "The infraternal agent isn't running on this machine."
+            "The infraternal agent isn't running on this host."
         }
         (None, io::ErrorKind::TimedOut) => "The infraternal agent didn't answer in 5 seconds.",
         (Some(Cause::NoRuntimeDirectory), _) => {

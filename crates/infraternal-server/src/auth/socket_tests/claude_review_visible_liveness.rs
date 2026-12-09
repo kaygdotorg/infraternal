@@ -5,7 +5,6 @@ use super::*;
 /// a real admin window (#733).
 #[tokio::test(start_paused = true)]
 async fn claude_review_watch_expires_host_made_visible_by_membership_edit() {
-    let _guard = SERIAL.lock().await;
     let clock = FrozenSocketTime::new().await;
     let (f, address, server) =
         socket_fixture_from_fixture(fixture().await, Some(Duration::from_secs(2))).await;

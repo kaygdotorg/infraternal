@@ -5,7 +5,6 @@ use infraternal_plugin_ssh::model::FailureKind;
 /// Only an unlocked server key and a live owner session can offer shared SSH credentials.
 #[tokio::test]
 async fn key_export_rechecks_role_session_and_cold_lock() {
-    let _serial = crate::auth::tests::SERIAL.lock().await;
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")

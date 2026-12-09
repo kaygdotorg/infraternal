@@ -84,10 +84,11 @@ tower-http = { version = "0.7", features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 futures-util = "0.3"
-# Both mesh crates use the same pinned engine and AWS-LC backend (D434). The pin
-# includes the pure-Rust AEAD backend that gotatun-noise selects for the
-# browser target, so no target pulls in ring (#755).
-gotatun = { version = "0.11.0", git = "https://github.com/kaygdotorg/gotatun", rev = "e9fc584a298fc283f25847f80a38c9122abc9662", default-features = false, features = ["device", "aws-lc-rs"] }
+# Both mesh crates use the same pinned engine and AWS-LC backend (D434). The pin is
+# j1880c-validated-handoff (#260, J1880c, G8), which sits on top of the AWS-LC and
+# browser AEAD pin e9fc584a298f. That pin's pure-Rust AEAD backend is what
+# gotatun-noise selects for the browser target, so no target pulls in ring (#755).
+gotatun = { version = "0.11.0", git = "https://github.com/kaygdotorg/gotatun", rev = "e475e3726a2ce9b6a6e00c673e8fd681579c5ce7", default-features = false, features = ["device", "aws-lc-rs"] }
 # Secrets plugin KDBX 4.1 engine pinned to our hardened fork (D405, #609).
 keepass = { version = "=0.0.0-placeholder-version", git = "https://github.com/kaygdotorg/keepass-rs", rev = "7f78e90a15651d4a6210b0f10f292557d33c9304", features = ["save_kdbx4"] }
 hickory-proto = { version = "=0.26.4", default-features = false, features = ["std"] }
@@ -184,6 +185,25 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.blake2]
+opt-level = 3
+
+# The mesh guard's flood tests (`handshake_admission::flood_fairness`, #483) push about 1.8 million
+# MAC1-valid initiations and up to 90,000 X25519 key agreements through the real guard per
+# simulation. Unoptimised, X25519 (curve25519-dalek) and the MAC1 hashing that GotaTun's handshake
+# crate instantiates from the generic BLAKE2s code took about 85% of their CPU: on build-std
+# (aarch64) the six tests fell from 404 to 69 CPU-seconds, and they took 1,300-2,400 s each on a
+# loaded gate host (#798). Release builds already optimise both crates. Only codegen changes:
+# debug assertions and overflow checks still follow the profile, and every test keeps its packets.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.test.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.gotatun-noise]
+opt-level = 3
+
+[profile.test.package.gotatun-noise]
 opt-level = 3
 
 # The secrets plugin's vault file (KDBX) path: key derivation (rust-argon2, blake2b_simd),

@@ -35,7 +35,7 @@ pub fn plugin() -> PluginDefinition {
             .with_group("server release", "Look at the server's releases.")
             .with_group(
                 "server update",
-                "Update the running server to a signed release, or go back, from the server machine.",
+                "Update the running server to a signed release, or go back, from the server host.",
             );
     }
     plugin
@@ -61,7 +61,7 @@ pub fn plugin() -> PluginDefinition {
         plugin.actions.extend(server_mesh_routes_actions());
         plugin = plugin.with_group(
             "server mesh routes",
-            "Approve and revoke the networks machines advertise, from the server machine.",
+            "Approve and revoke the networks hosts advertise, from the server host.",
         );
     }
     #[cfg(all(feature = "release", feature = "mesh", feature = "proxy"))]
@@ -83,7 +83,7 @@ pub fn plugin() -> PluginDefinition {
 fn publish_node_actions() -> [ActionDefinition; 3] {
     use infraternal_plugin_mesh::descriptor::{PUBLISH_LIST, PUBLISH_MARK, PUBLISH_UNMARK};
     use infraternal_plugin_mesh::publish_node_api::{LIST, MARK, UNMARK};
-    const WHERE: &str = "Run this on the server machine as root or as the account that runs the server, or from another machine with --server and a signed-in key.";
+    const WHERE: &str = "Run this on the server host as root or as the account that runs the server, or from another host with --server and a signed-in key.";
     let data = || {
         (
             "data".to_owned(),
@@ -160,7 +160,7 @@ fn publish_node_actions() -> [ActionDefinition; 3] {
 
 /// What every `infraternal server mesh routes` command says about who may run it (D400).
 #[cfg(all(feature = "cli-plugin", feature = "release", feature = "mesh"))]
-const ROUTES_WHO: &str = "Run it on the server machine as root or as the account that runs the server; it needs no passkey there. From any other device, the owner approves with a fresh passkey.";
+const ROUTES_WHO: &str = "Run it on the server host as root or as the account that runs the server; it needs no passkey there. From any other device, the owner approves with a fresh passkey.";
 
 /// The `infraternal server mesh routes …` commands (D197 M3, #580): list, approve and revoke the
 /// networks machines advertise, through the running server's private control socket (D400).
@@ -172,8 +172,8 @@ fn server_mesh_routes_actions() -> [ActionDefinition; 3] {
     [
         ActionDefinition::new(
             ["server", "mesh", "routes"],
-            "List the networks machines advertise and whether each is approved.",
-            "Use this command on the server machine before approving or revoking a subnet route.",
+            "List the networks hosts advertise and whether each is approved.",
+            "Use this command on the server host before approving or revoking a subnet route.",
             [
                 ROUTES_WHO,
                 "A waiting network shows why its approval would be refused, such as an overlap.",
@@ -189,11 +189,11 @@ fn server_mesh_routes_actions() -> [ActionDefinition; 3] {
         ),
         ActionDefinition::new(
             ["server", "mesh", "routes", "approve"],
-            "Approve a network a machine advertises, so the mesh routes it.",
+            "Approve a network a host advertises, so the mesh routes it.",
             "Use this command after `server mesh routes` shows the network waiting for approval.",
             [
                 ROUTES_WHO,
-                "Name the machine by its mesh name or node number, then the network.",
+                "Name the host by its mesh name or node number, then the network.",
                 "Forwarded traffic is masqueraded unless --keep-source is given.",
                 "Who may reach the network follows Access: the mesh default, or arrows to it.",
             ],
@@ -202,7 +202,7 @@ fn server_mesh_routes_actions() -> [ActionDefinition; 3] {
                     (
                         "node".to_owned(),
                         JsonSchema::string(
-                            "The machine that advertises the network: its name or node number.",
+                            "The host that advertises the network: its name or node number.",
                         ),
                     ),
                     (
@@ -225,7 +225,7 @@ fn server_mesh_routes_actions() -> [ActionDefinition; 3] {
         .with_cli_positionals(["node", "network"])
         .with_example(
             "server mesh routes approve nas 192.168.1.0/24",
-            "Route the LAN behind the machine named nas.",
+            "Route the LAN behind the host named nas.",
         ),
         ActionDefinition::new(
             ["server", "mesh", "routes", "revoke"],
@@ -338,7 +338,7 @@ fn server_init_action() -> ActionDefinition {
         (
             "system".to_owned(),
             JsonSchema::boolean(
-                "Install for the whole machine (needs root) instead of your account.",
+                "Install for the whole host (needs root) instead of your account.",
             ),
         ),
         (
@@ -371,7 +371,7 @@ fn server_init_action() -> ActionDefinition {
     ActionDefinition::new(
         ["server", "init"],
         "Install the server as a service and start it.",
-        "Use this the first time you set up a server on this machine.",
+        "Use this the first time you set up a server on this host.",
         [
             "Choose where it listens, its data folder and its public address.",
             "A system install also takes over infraternal-firewall.service and writes the configured default-drop host policy.",
@@ -598,7 +598,7 @@ fn server_input_fields() -> Vec<(String, JsonSchema)> {
         (
             "relay_port".to_owned(),
             JsonSchema::string(
-                "UDP port for the mesh relay on this server's machine. Needs --remote-listen.",
+                "UDP port for the mesh relay on this server's host. Needs --remote-listen.",
             ),
         ),
         (

@@ -34,7 +34,7 @@ pub const ACCESS_ENDED_REASON: &str = "access ended, sign in again";
 /// The reason sent with [`CLOSE_ACCESS_ENDED`] when the rules cannot be applied because
 /// the terminal started before the account it runs as was recorded. It says what to do:
 /// there is nothing to sign in again for, and a new terminal records its account.
-pub const ACCESS_UNCONFIRMED_REASON: &str = "This terminal started before the update, so its access can't be confirmed. Open a new terminal on this machine.";
+pub const ACCESS_UNCONFIRMED_REASON: &str = "This terminal started before the update, so its access can't be confirmed. Open a new terminal on this host.";
 
 const MAX_VARINT_BYTES: usize = 5;
 

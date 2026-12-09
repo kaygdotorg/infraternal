@@ -16,12 +16,21 @@ interface ApiKey {
   id: string;
   device: string;
   scopes: string[];
-  expires_at: number;
-  active: boolean;
+  /** Unix seconds, or null when no expiry applies to the key. */
+  expires_at: number | null;
+}
+
+/**
+ * One page of the server's key inventory (`POST /auth/api-list`, contracts/keywrap.md). It holds active keys and
+ * recently ended ones; `next_cursor` is null on the last page.
+ */
+interface KeyPage {
+  keys: Array<ApiKey & { state: "active" | "ended" }>;
+  next_cursor: number | null;
 }
 
 /** The write route always carries the exact key ID and the label shown for confirmation. */
-type KeyRequest = [action: "api-list"] | [action: "api-revoke", confirmation: { id: string; confirm_name: string }];
+type KeyRequest = [action: "api-list", page: { after?: number }] | [action: "api-revoke", confirmation: { id: string; confirm_name: string }];
 
 /** Stable resource target. The revoke confirmation has its own URL. */
 function keyTarget(kind: "api-keys" | "api-key" | "api-key-revoke", ref = ""): WindowTarget {
@@ -63,13 +72,37 @@ async function keyRequest<T>(signal: AbortSignal, ...[action, input]: KeyRequest
   throw new Error("The server couldn’t complete this key request. Try again.");
 }
 
-/** Return validated active metadata only. Legacy or malformed replies never expose a revoke control. */
+/** The most pages one read follows. Ended keys share the cursor, so an account with many of them needs more than one. */
+const MAX_KEY_PAGES = 32;
+
+/** True when `page` has the shape the server documents: a list of well-formed keys and a cursor or null. */
+function isKeyPage(page: unknown): page is KeyPage {
+  if (!page || typeof page !== "object") return false;
+  const { keys, next_cursor: cursor } = page as Partial<KeyPage>;
+  return Array.isArray(keys) && (cursor === null || Number.isSafeInteger(cursor))
+    && keys.every((key) => !!key && typeof key.id === "string" && typeof key.device === "string"
+      && Array.isArray(key.scopes) && key.scopes.every((scope: unknown) => typeof scope === "string")
+      && (key.expires_at === null || Number.isSafeInteger(key.expires_at))
+      && (key.state === "active" || key.state === "ended"));
+}
+
+/**
+ * Return the active keys, following the server's cursor through every page. An account with no keys is a valid, empty
+ * answer. A reply of any other shape throws, so a malformed one never offers a revoke control.
+ */
 async function readKeys(signal: AbortSignal): Promise<ApiKey[]> {
-  const keys = await keyRequest<ApiKey[]>(signal, "api-list");
-  if (!Array.isArray(keys) || keys.some((key) => !key || typeof key.id !== "string" || typeof key.device !== "string"
-    || !Array.isArray(key.scopes) || !key.scopes.every((scope: unknown) => typeof scope === "string")
-    || !Number.isSafeInteger(key.expires_at) || typeof key.active !== "boolean")) throw new Error("Couldn’t read your API keys.");
-  return keys.filter((key) => key.active);
+  const active: ApiKey[] = [];
+  let after: number | undefined;
+  for (let pages = 0; pages < MAX_KEY_PAGES; pages += 1) {
+    const page = await keyRequest<unknown>(signal, "api-list", after === undefined ? {} : { after });
+    if (!isKeyPage(page)) throw new Error("Couldn’t read your API keys.");
+    active.push(...page.keys.filter((key) => key.state === "active"));
+    if (page.next_cursor === null) return active;
+    // The cursor only moves forward; a stuck or backward one would loop, so fail closed at once.
+    if (page.next_cursor < 0 || (after !== undefined && page.next_cursor <= after)) throw new Error("Couldn’t read your API keys.");
+    after = page.next_cursor;
+  }
+  throw new Error("Couldn’t read your API keys.");
 }
 
 /** Show a plain status in the window that initiated the request. */
@@ -80,9 +113,9 @@ function loading(body: HTMLElement, label: string): HTMLParagraphElement {
   return status;
 }
 
-/** The month and day follow the device's format. The server owns the expiry. */
+/** The month and day follow the device's format. The server owns the expiry; a key without one says so. */
 function expiry(key: ApiKey): string {
-  return new Date(key.expires_at * 1000).toLocaleDateString();
+  return key.expires_at === null ? "Never" : new Date(key.expires_at * 1000).toLocaleDateString();
 }
 
 /** What revoking takes away, said wherever the answer is one press away. */
@@ -102,7 +135,7 @@ function expiryMark(key: ApiKey): HTMLElement {
   const mark = el("span", "sh-key-exp", expiry(key));
   const tomorrow = new Date();
   tomorrow.setDate(tomorrow.getDate() + 1);
-  if (new Date(key.expires_at * 1000).toDateString() === tomorrow.toDateString()) {
+  if (key.expires_at !== null && new Date(key.expires_at * 1000).toDateString() === tomorrow.toDateString()) {
     mark.textContent = "Expires tomorrow";
     mark.dataset.tone = "warn";
   }

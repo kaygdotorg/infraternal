@@ -17,7 +17,7 @@ Every terminal you open in Infraternal is a **session**. A session keeps your sh
 - **The same session on every device.** Start a build on the laptop, look at it from the phone.
 - **Windows, not prefix keys.** You open sessions as windows in Console. There is no prefix key to learn, and no status bar drawn inside the terminal.
 
-![Console showing the example machines, with a home-server terminal beside the list on desktop.](figure:sessions-windows "Open a session from Console to give it its own window.")
+![Console showing the example hosts, with a home-server terminal beside the list on desktop.](figure:sessions-windows "Open a session from Console to give it its own window.")
 
 ## Why you may want to switch
 
@@ -102,20 +102,55 @@ The app is where you use sessions. The `infraternal` command is for automation: 
 
 | Command | What it does |
 |---|---|
-| `infraternal sessions [<machine>]` | List sessions |
-| `infraternal sessions new <machine> --name <n> [-- cmd]` | Start a session |
-| `infraternal sessions send <machine>:<session> '<text>'` | Type into a session |
-| `infraternal sessions read <machine>:<session> --last N` | Read recent output |
-| `infraternal sessions wait … --until-idle <d>` or `--match <re>` | Wait for a quiet moment or for text |
-| `infraternal sessions watch …` | Follow output, read-only |
-| `infraternal sessions rename …` and `close …` | Rename or end a session |
+| `infraternal sessions [<host>]` | List sessions |
+| `infraternal sessions new <host> --name <n> [-- cmd]` | Start a session |
+| `infraternal sessions send <host>:<session> '<text>'` | Type into a session |
+| `infraternal sessions read <host>:<session> --last N` | Read recent output |
+| `infraternal sessions wait <host>:<session> --until-idle 2s` or `--match '<regex>'` | Wait for a quiet moment, for text, or for either |
+| `infraternal sessions watch <host>:<session>` | Follow the output as it comes, read-only |
+| `infraternal sessions rename <host>:<session> <name>` | Give a session another name |
+| `infraternal sessions close <host>:<session>` | End a session |
 | `infraternal sessions mcp` | Offer sessions to AI agents as an MCP server. These tools will move into [`infraternal mcp`](/docs/reference/remote-actions/)[^mcp] |
 
-Every command takes `--json`. To put a session on your screen, use `infraternal canvas open <machine>:<session>`.
+Every command takes `--json`, and `infraternal skill sessions wait` (or any other command) prints a short guide to it. Use `local` for the host you are on.
+
+> [!TIP] Run a command and wait for it
+> `sessions send` prints the output cursor before what you typed. Pass it to `sessions wait --from <cursor>` and the wait looks only at output that came after, so an old prompt cannot end it early.
+
+### Put a session on your screen
+
+`infraternal windows` puts sessions on the screen of the device you are using, from a terminal on the host.
+
+| Command | What it does |
+|---|---|
+| `infraternal windows` | List the windows on your screen |
+| `infraternal windows open <host>:<session> [--beside \| --below [<window>]] [--note '…'] [--workspace <name>]` | Show a session in a window. `--beside` or `--below` alone places it next to the window you ran the command in |
+| `infraternal windows focus <host>:<session>` | Give that window the keys |
+| `infraternal windows close <host>:<session>` | Close its window. The session keeps running |
+
+> [!FACTS]
+> Only the device you used last acts. A new window never takes the keys. With no device open, the request waits for the next one you open.
+
+- **The device you used last.** Your other devices list the window too, but keep their own layout.
+- **Nothing steals the keys.** A new window shows a short highlight and its note, and the window you are typing in keeps the keyboard. Only `windows focus` moves it.
+- **No device open?** The command says "Queued, will show when you next open infraternal." A later command for the same session replaces the waiting one.
+- **Out of sight? A nudge, not a scroll.** When the new window lands past the edge of the row, the row stays where it is and a small badge on that edge points at it. Click the badge to bring the window into view. The keys stay where they were.
+- **On a phone too.** A phone places the window the same way. The page you are on stays; swipe or press › to see the new one.
 
 ### The tmux commands it understands
 
-AI agents already know tmux commands, so the same sessions answer to a small subset of them: `new-session`, `send-keys`, `capture-pane`, `list-sessions`, `kill-session` and `split-window`. Anything else fails with a clear "not supported", and attaching is never part of it.
+AI agents already know tmux commands, so `infraternal tmux` answers a small subset of them on the same sessions:
+
+| tmux command | What runs |
+|---|---|
+| `new-session -d -s <name> [cmd]` | `sessions new local --name <name>` |
+| `send-keys -t <name> '<text>' Enter` | `sessions send`; key names such as `Enter`, `Tab`, `Escape`, `C-c` and the arrows are typed as keys, and `-l` sends every word as text |
+| `capture-pane -p -t <name> [-S -<lines>]` | `sessions read --last <lines>` |
+| `list-sessions` | `sessions` |
+| `kill-session -t <name>` | `sessions close` |
+| `split-window [-h \| -v] [cmd]` | A new session, put beside (`-h`) or below (`-v`) the window you ran it in |
+
+Anything else fails with a clear "not supported", and attaching is never part of it.
 
 ### What needs approval
 
@@ -125,7 +160,7 @@ AI agents already know tmux commands, so the same sessions answer to a small sub
 ### What works today
 
 > [!WARNING] Under review
-> A command appears in `infraternal --help` only once it works. The startup question and its ✓ ✗ ? buttons are live. The `sessions` and `canvas` commands are being built in the order of the list above, so this page describes where they are going. Run `infraternal --help` on your machine to see what is available today.
+> A command appears in `infraternal --help` only once it works. The startup question and its ✓ ✗ ? buttons are live. Access rules and approval for another host or account are not built yet, so those requests are refused. Run `infraternal --help` on your host to see what is available today.
 
 [^tmux]: [tmux, a terminal multiplexer](https://github.com/tmux/tmux/wiki): the multiplexer many people start from their shell's startup file.
 [^zellij]: [Zellij, a terminal workspace](https://zellij.dev/): the other multiplexer the question looks for.
@@ -133,4 +168,4 @@ AI agents already know tmux commands, so the same sessions answer to a small sub
 
 ---
 
-Behind this page: D44 and D223 (the docs are served by each instance), D314 (the `sessions` commands and the tmux subset), D315 (the startup question and its buttons). Tracked on issue #251.
+Behind this page: D44 and D223 (the docs are served by each instance), D314 (the `sessions` commands and the tmux subset), D493 (`infraternal windows`), D315 (the startup question and its buttons). Tracked on issues #251 and #797.

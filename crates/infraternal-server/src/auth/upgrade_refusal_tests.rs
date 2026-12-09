@@ -121,7 +121,6 @@ async fn reasons_while_upgrading(
 /// The host's owner is told the host is being upgraded, even though its rootless link is gone.
 #[tokio::test]
 async fn owner_hears_the_host_is_being_upgraded() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let host = remote_host(&f.auth.pool, &f.user).await;
     let reasons = reasons_while_upgrading(&f, host, &[host]).await;
@@ -131,7 +130,6 @@ async fn owner_hears_the_host_is_being_upgraded() {
 /// Another account's host that is being upgraded reads exactly like a host that does not exist.
 #[tokio::test]
 async fn non_owner_learns_nothing_about_an_upgrade() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let other = other_person(&f.auth.pool).await;
     let theirs = remote_host(&f.auth.pool, other).await;

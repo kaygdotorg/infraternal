@@ -191,6 +191,13 @@ because the original file and its checksum are already in deployment history.
 - Small, frequent merges to `dev`. The gate runs on the merge result every
   time. Integration fixes are part of the merge commit, and they are
   explained.
+- Branches reach `dev` through the merge train (D481,
+  [merge-train](operations/merge-train.md)). A job gates its own head once
+  and marks it ready with `scripts/merge-train ready`. The train merges up
+  to 4 ready branches onto `dev`, gates the result once, and on green moves
+  `dev` and tags `green/<n>`. A red batch is bisected, and only the branch
+  that broke it is dropped. Jobs do not re-merge `dev` into their branch to
+  re-gate.
 - Each merge to `dev` deploys a preview (infraternal-dev now, monitor01 when
   the tracer runs). The owner tests the real build.
 - Each change that the owner can see has a three-line "how to test" note on

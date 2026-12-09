@@ -274,7 +274,7 @@ fn running_conflict(process: &Path, arguments: &[u8]) -> io::Result<()> {
                         && shares_machine_runtime(process)?))
             {
                 return Err(refused(
-                    "A root infraternal agent is already running. Only one service can own the machine runtime state and host mesh. Manage the existing service before retrying infraternal up.",
+                    "A root infraternal agent is already running. Only one service can own the host runtime state and host mesh. Manage the existing service before retrying infraternal up.",
                 ));
             }
             Ok(())
@@ -1362,7 +1362,7 @@ ExecStartPostEx={ path=/usr/bin/false ; argv[]=/usr/bin/false ; flags= ; }
             processes(&proc, &recovery)
                 .unwrap_err()
                 .to_string()
-                .contains("machine runtime")
+                .contains("host runtime")
         );
         fs::remove_file(embedded.join("root")).unwrap();
         let private = fixture.0.join("private-root");

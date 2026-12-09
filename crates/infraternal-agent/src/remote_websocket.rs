@@ -461,7 +461,7 @@ pub async fn connect_probed(
     let config = remote_tls::client_config(identity, server.roots).map_err(|error| {
         io::Error::new(
             error.kind(),
-            "Check that this machine's saved enrollment is readable and belongs to this account.",
+            "Check that this host's saved enrollment is readable and belongs to this account.",
         )
     })?;
     let probe = WebSocketProbe::default();
@@ -476,7 +476,7 @@ pub async fn connect_probed(
     .map_err(|error| {
         io::Error::new(
             error.kind(),
-            "The server could not verify the machine link, or the connection was interrupted. Ask the server administrator to check the enrollment and HTTPS link log.",
+            "The server could not verify the host link, or the connection was interrupted. Ask the server administrator to check the enrollment and HTTPS link log.",
         )
     })?;
     // Dropping a refused connection closes it before any frame is sent.
@@ -521,15 +521,15 @@ fn preflight_io(error: PreflightFailure) -> io::Error {
     let (kind, advice) = match error {
         PreflightFailure::InvalidOrigin => (
             io::ErrorKind::InvalidInput,
-            "Check the server address used to enroll this machine.",
+            "Check the server address used to enroll this host.",
         ),
         PreflightFailure::Dns => (
             io::ErrorKind::AddrNotAvailable,
-            "Check that this machine can resolve the server's name.",
+            "Check that this host can resolve the server's name.",
         ),
         PreflightFailure::Connect => (
             io::ErrorKind::NotConnected,
-            "Check that this machine can reach the server over HTTPS.",
+            "Check that this host can reach the server over HTTPS.",
         ),
         PreflightFailure::Tls => (
             io::ErrorKind::PermissionDenied,

@@ -16,7 +16,7 @@ export async function mockApprovalReview(page: Page): Promise<string[]> {
   await page.route("**/auth/action-approval-review", (route) => route.fulfill({ json: {
     user_id: "fixture-owner", requester: "owner", device: "Build runner", reported_surface: "CLI", observed_source: null,
     user_code: "AAAA-AAAA", expires: 2_000_000_000,
-    action: { kind: "role", username: "operator", role: "admin", effect: "Can manage machines." },
+    action: { kind: "role", username: "operator", role: "admin", effect: "Can manage hosts." },
   } }));
   await page.route("**/auth/action-approve-start", (route) => route.fulfill({
     json: { ceremony: "fixture", user_id: "fixture-owner", options: { publicKey: { challenge: "AQ" } } },

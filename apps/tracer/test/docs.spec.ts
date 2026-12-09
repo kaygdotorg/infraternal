@@ -49,7 +49,7 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
       await expect(page.locator(".doc .lede")).toHaveText("Guides for using Infraternal, written for the people who use it.");
       // The sections of D317, in Settings order; the pages of a section are listed on its own overview.
       const listed = await page.locator(".pages a strong").allTextContents();
-      expect(listed).toEqual(["Get started", "Console", "Machines", "Mesh", "Access", "You", "Sharing", "Appearance", "Reference"]);
+      expect(listed).toEqual(["Get started", "Console", "Hosts", "Mesh", "Access", "You", "Sharing", "Appearance", "Reference"]);
       // By the title line, not by any text: the summaries mention other sections by name.
       for (const name of listed) await expect(page.locator(".pages a").filter({ has: page.locator("strong", { hasText: new RegExp(`^${name}$`) }) }).locator("span")).not.toHaveText("");
       await page.screenshot({ path: `${OUT}/${size.name}-${scheme}-index.png` });
@@ -158,7 +158,7 @@ for (const size of SIZES) for (const scheme of ["dark", "light"] as const) {
       await page.goto("/docs/reference/keys/");
       if (size.touch) await asPhone(page);
       await expect(page.getByRole("heading", { level: 1, name: "Keys and how long they last" })).toBeVisible();
-      expect(await page.evaluate(() => [...document.querySelectorAll(".doc-body h2")].map((h) => h.textContent))).toEqual(["The short version", "Signing in", "Adding and trusting hosts", "Between machines", "References"]);
+      expect(await page.evaluate(() => [...document.querySelectorAll(".doc-body h2")].map((h) => h.textContent))).toEqual(["The short version", "Signing in", "Adding and trusting hosts", "Between hosts", "References"]);
       await page.screenshot({ path: `${OUT}/${size.name}-${scheme}-keys.png` });
 
       // The flat addresses that shipped before the sections still arrive, and keep the heading the old link named.

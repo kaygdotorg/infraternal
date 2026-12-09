@@ -555,7 +555,7 @@ async fn wait_for_local_network(state: &Path, json_output: bool) -> Option<Local
         json_output,
     );
     let steps = vec![
-        "Click Allow in the macOS Local Network prompt to connect directly to nearby mesh machines."
+        "Click Allow in the macOS Local Network prompt to connect directly to nearby mesh hosts."
             .to_owned(),
     ];
     eprint!(
@@ -575,7 +575,7 @@ async fn wait_for_local_network(state: &Path, json_output: bool) -> Option<Local
     if last == Some(LocalNetwork::Allowed) {
         eprintln!("\nLocal Network access allowed.\n");
     } else {
-        let message = "Local Network access is off. To connect directly to nearby mesh machines, turn on infraternal in System Settings > Privacy & Security > Local Network.";
+        let message = "Local Network access is off. To connect directly to nearby mesh hosts, turn on infraternal in System Settings > Privacy & Security > Local Network.";
         eprintln!(
             "\n{}\n",
             infraternal_plugin_api::present::wrap(message, 80).join("\n")

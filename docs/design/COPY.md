@@ -80,8 +80,9 @@ Check every new or edited UI string against these eight rules before shipping:
 7. **Consistent vocabulary.** Follow `CLAUDE.md` and `TASTE.md`:
    - `infraternal agent` for the host daemon; `AI agent` for Claude/Codex/etc.
      (never bare "agent" where it could be ambiguous).
-   - `machine` or `host` consistently within a screen; name hosts by their
-     hostname, never internal IDs.
+   - `host` is the one word for a computer a person manages, in the app, the
+     CLI and the docs (owner, 2026-12-07, J1958). Never `machine` for it.
+     Name hosts by their hostname, never internal IDs.
    - Sentence case for sentences, descriptions, error messages, and buttons.
 8. **No redundant captions or repeated labels.** Do not repeat a heading in a
    row, a button label in its hint, or a switch/choice default ("Default On",

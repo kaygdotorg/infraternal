@@ -48,7 +48,7 @@ fn masked_server_beside_a_running_host_has_a_partial_setup_headline() {
     assert_eq!(status.components[1].state, "Running");
     assert_eq!(
         status.headline().1,
-        "Part of this machine's setup is not running.",
+        "Part of this host's setup is not running.",
         "a healthy host daemon must not make the masked server healthy"
     );
 }

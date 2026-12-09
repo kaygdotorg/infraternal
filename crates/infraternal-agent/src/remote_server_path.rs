@@ -1474,7 +1474,7 @@ async fn https_once(
         result => result.err().map(|error| error.kind()),
     };
     if let Some(line) = notes.note(started, || {
-        format!("Infraternal agent HTTPS server link closed (error {retry_reason:?}). If this keeps happening, ask the server administrator to check this machine's enrollment and the HTTPS link log. Reconnecting.")
+        format!("Infraternal agent HTTPS server link closed (error {retry_reason:?}). If this keeps happening, ask the server administrator to check this host's enrollment and the HTTPS link log. Reconnecting.")
     }) {
         eprintln!("{line}");
     }

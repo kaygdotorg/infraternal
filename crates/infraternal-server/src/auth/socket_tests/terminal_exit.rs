@@ -1,9 +1,9 @@
 //! Uses the migrated database and real passkey session to verify durable unsolicited exits (#87).
 use super::*;
 
+/// Terminal exit persists once under current ownership and session.
 #[tokio::test]
 async fn terminal_exit_persists_once_under_current_ownership_and_session() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let session = [7u8; 16];
     sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen) VALUES(?,?,1,1)")
@@ -55,9 +55,9 @@ async fn terminal_exit_persists_once_under_current_ownership_and_session() {
     );
 }
 
+/// Retired exit preserves status without claiming final output delivery.
 #[tokio::test]
 async fn retired_exit_preserves_status_without_claiming_final_output_delivery() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let session = [9u8; 16];
     sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen) VALUES(?,?,1,1)")

@@ -35,7 +35,6 @@ fn call(call_id: u32) -> Frame<'static> {
 /// rest of the server was promised it can never lose.
 #[tokio::test]
 async fn retries_whose_select_waits_stay_within_the_authority_cap() {
-    let _guard = SERIAL.lock().await;
     let dir = std::env::temp_dir().join(format!(
         "infraternal-review240-r2-{}",
         rand::random::<u64>()
@@ -105,7 +104,6 @@ async fn retries_whose_select_waits_stay_within_the_authority_cap() {
 /// is still a terminal fail-closed outcome.
 #[tokio::test]
 async fn every_socket_in_a_full_place_storm_fails_closed_without_a_reply() {
-    let _guard = SERIAL.lock().await;
     let (f, address, server) =
         socket_fixture_from_fixture(fixture().await, Some(Duration::from_millis(25))).await;
     let browsers = futures_util::future::join_all((0..16).map(|_| async {

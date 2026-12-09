@@ -12,8 +12,11 @@ start_setup_lease() {
  exec 7< "$stage"
  flock -n 7 || exit 73
  # The lease protects slow uploads for as long as the authored reader moves
- # bytes. It checks consumption every 180 seconds, so an abandoned lease
- # retires within two checks; the caller detects transfer inactivity after 30 seconds. Sleep children own no lock descriptors.
+ # bytes. It checks consumption every 30 seconds and retires after six checks
+ # in a row without progress: an idle lease lives at least 180 seconds (well
+ # past the caller's 30-second transfer-inactivity limit), and an abandoned one
+ # is gone within 210 seconds of its last step, so the card can promise
+ # "within 4 minutes" (#807). Sleep children own no lock descriptors.
  (
   # Progress output belongs to the upload command, never its background lease.
   exec 3>&-
@@ -27,8 +30,9 @@ start_setup_lease() {
   fi
   case "$lease_consumed" in ''|*[!0-9]*) exit 0;; esac
   [ "${#lease_consumed}" -le 18 ] || exit 0
+  lease_idle=0
   while :; do
-   (exec 7<&-; exec 6<&-; exec sleep 180) &
+   (exec 7<&-; exec 6<&-; exec sleep 30) &
    lease_sleeper=$!
    wait "$lease_sleeper" || exit 0
    lease_sleeper=
@@ -37,8 +41,14 @@ start_setup_lease() {
     IFS= read -r lease_next < "$stage/transfer-progress" || exit 0
    fi
    case "$lease_next" in ''|*[!0-9]*) exit 0;; esac
-   [ "${#lease_next}" -le 18 ] && [ "$lease_next" -gt "$lease_consumed" ] || exit 0
-   lease_consumed=$lease_next
+   [ "${#lease_next}" -le 18 ] || exit 0
+   if [ "$lease_next" -gt "$lease_consumed" ]; then
+    lease_consumed=$lease_next
+    lease_idle=0
+   else
+    lease_idle=$((lease_idle + 1))
+    [ "$lease_idle" -lt 6 ] || exit 0
+   fi
   done
  ) >/dev/null 2>&1 &
  lease_pid=$!

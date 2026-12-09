@@ -105,12 +105,17 @@ precedence when both are enabled. Only the browser mesh peer turns on
 `rustcrypto` alone. Rebase this commit onto the next pin when syncing.
 [docs/upstream/gotatun.md](../upstream/gotatun.md) §3.0 lists the groups.
 
-On 2026-12-06 (J1861, #755) the product pin moved to `j1861-wasm-aead-pin`
-(`e9fc584a298f`): `7eaa24f385f5` plus one commit that adds the pure-Rust
-`rustcrypto` AEAD backend to `gotatun-crypto` and selects it for
-gotatun-noise's WebAssembly target. That removes the last ring edge
-(the owner removed ring everywhere). The next sync carries that commit
-on top of the ordered branch.
+On 2026-12-08 (J1880c, #260 G8) three commits went on top of `e9fc584a298f`
+as `j1880c-validated-handoff`: the admission guard hands its validated
+initiation first half to the device (`UdpRecv::take_validated_init`, queued
+next to the initiation in the handshake backlog), so an admitted initiation
+runs one X25519 + static-key decryption instead of two. The hook's default
+hands nothing, so it is upstreamable after exp3's `ValidatedInit` and the
+J1112 backlog. Linux only: `BufferedUdpReceive` keeps the default. A
+`test-counters` feature counts first halves per responder key for tests;
+never enable it in a shipped build. Rebase these three onto the next pin
+when syncing.
+The product pins `e475e3726a2c` with the `aws-lc-rs` backend (D434).
 
 ## Syncing with upstream
 

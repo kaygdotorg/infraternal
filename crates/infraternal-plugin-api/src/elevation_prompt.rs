@@ -128,7 +128,7 @@ impl ElevationPrompt {
                 ],
                 benefits: &[
                     "This Mac joins your mesh and stays connected across restarts",
-                    "Other machines on your mesh can reach it by name",
+                    "Other hosts on your mesh can reach it by name",
                 ],
                 loss: "join this Mac to your mesh",
             },
@@ -148,29 +148,29 @@ impl ElevationPrompt {
             } => PromptCopy {
                 actions: &[
                     "Install the infraternal binary and commands under /usr/local/bin",
-                    "Save this machine's enrollment under /var/lib/infraternal",
+                    "Save this host's enrollment under /var/lib/infraternal",
                     "Install and start the infraternal-agent systemd service",
                     "Enable the infraternal-firewall boot service for mesh input",
                 ],
                 benefits: &[
-                    "This machine joins your server and stays connected after reboot",
+                    "This host joins your server and stays connected after reboot",
                     "Authorised people can open shells and reach it on your mesh",
                 ],
-                loss: "join this machine or install its service",
+                loss: "join this host or install its service",
             },
             Self::LinuxSystemInstall {
                 host_firewall: false,
             } => PromptCopy {
                 actions: &[
                     "Install the infraternal binary and commands under /usr/local/bin",
-                    "Save this machine's enrollment under /var/lib/infraternal",
+                    "Save this host's enrollment under /var/lib/infraternal",
                     "Install and start the infraternal-agent systemd service",
                 ],
                 benefits: &[
-                    "This machine joins your server and stays connected after reboot",
-                    "Authorised people can open shells on this machine",
+                    "This host joins your server and stays connected after reboot",
+                    "Authorised people can open shells on this host",
                 ],
-                loss: "join this machine or install its service",
+                loss: "join this host or install its service",
             },
             Self::MacosSystemInstall => PromptCopy {
                 actions: &[
@@ -327,7 +327,7 @@ mod tests {
                 "→ Add private DNS entries for your mesh\n",
                 "If you grant it, you get:\n",
                 "→ This Mac joins your mesh and stays connected across restarts\n",
-                "→ Other machines on your mesh can reach it by name\n",
+                "→ Other hosts on your mesh can reach it by name\n",
                 "If you don't, you won't be able to join this Mac to your mesh.\n",
             )
         );
@@ -361,13 +361,13 @@ mod tests {
             concat!(
                 "Infraternal needs administrator privileges just once for the following:\n",
                 "→ Install the infraternal binary and commands under /usr/local/bin\n",
-                "→ Save this machine's enrollment under /var/lib/infraternal\n",
+                "→ Save this host's enrollment under /var/lib/infraternal\n",
                 "→ Install and start the infraternal-agent systemd service\n",
                 "→ Enable the infraternal-firewall boot service for mesh input\n",
                 "If you grant it, you get:\n",
-                "→ This machine joins your server and stays connected after reboot\n",
+                "→ This host joins your server and stays connected after reboot\n",
                 "→ Authorised people can open shells and reach it on your mesh\n",
-                "If you don't, you won't be able to join this machine or install its service.\n",
+                "If you don't, you won't be able to join this host or install its service.\n",
             )
         );
     }
@@ -383,12 +383,12 @@ mod tests {
             concat!(
                 "Infraternal needs administrator privileges just once for the following:\n",
                 "→ Install the infraternal binary and commands under /usr/local/bin\n",
-                "→ Save this machine's enrollment under /var/lib/infraternal\n",
+                "→ Save this host's enrollment under /var/lib/infraternal\n",
                 "→ Install and start the infraternal-agent systemd service\n",
                 "If you grant it, you get:\n",
-                "→ This machine joins your server and stays connected after reboot\n",
-                "→ Authorised people can open shells on this machine\n",
-                "If you don't, you won't be able to join this machine or install its service.\n",
+                "→ This host joins your server and stays connected after reboot\n",
+                "→ Authorised people can open shells on this host\n",
+                "If you don't, you won't be able to join this host or install its service.\n",
             )
         );
     }

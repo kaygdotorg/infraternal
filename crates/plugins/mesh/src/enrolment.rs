@@ -39,11 +39,11 @@ impl MachineBindingError {
             Self::MissingId => "This Mac's hardware identity could not be read.",
             #[cfg(target_os = "linux")]
             Self::ForeignMachine => {
-                "Saved Mesh state belongs to a different machine or an earlier Linux installation."
+                "Saved Mesh state belongs to a different host or an earlier Linux installation."
             }
             #[cfg(target_os = "macos")]
             Self::ForeignMachine => {
-                "Saved Mesh state belongs to a different machine or an earlier macOS installation."
+                "Saved Mesh state belongs to a different host or an earlier macOS installation."
             }
             Self::UnboundRecord => "Saved Mesh state has no machine binding.",
         }

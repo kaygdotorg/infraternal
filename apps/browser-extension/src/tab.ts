@@ -5,6 +5,11 @@ import { EXTENSION_CHANNEL, isMuxBuffer, isProfileId, readRequest, record, type 
 /** Configuration and account actions available through the browser profile. */
 export type ProfileRequest = Exclude<Request, { type: "open" }>;
 
+/** How long the page waits for the bridge to acknowledge a request. No answer means no extension on this page. */
+const BRIDGE_MS = 2500;
+/** How long an acknowledged request may wait for the extension's worker, which the browser may have to wake first. */
+const WORKER_MS = 15_000;
+
 /** The enrolling document knows this ID before it asks the worker to commit. */
 let enrollmentReceipt: string | undefined;
 
@@ -13,6 +18,20 @@ function requestPort(request: Request): MessagePort {
   const { port1, port2 } = new MessageChannel();
   window.postMessage({ channel: EXTENSION_CHANNEL, request }, location.origin, [port2]);
   return port1;
+}
+
+/**
+ * Calls `listener` each time the extension's bridge arrives in this page after it loaded: access was just granted
+ * from the toolbar or the browser's site menu, or the extension was reloaded. Only the page's own window, on its own
+ * origin, carrying the channel marker counts. Returns the remover. Idle cost: one message listener, no timer.
+ */
+export function onExtensionPresent(listener: () => void): () => void {
+  const heard = (event: MessageEvent<unknown>): void => {
+    const data = record(event.data);
+    if (event.source === window && event.origin === location.origin && data?.channel === EXTENSION_CHANNEL && data.present === true) listener();
+  };
+  window.addEventListener("message", heard);
+  return () => window.removeEventListener("message", heard);
 }
 
 /** Before requesting a key for approval, check whether a saved profile still exists on the server. */
@@ -42,8 +61,9 @@ function runProfileRequest(request: ProfileRequest): Promise<unknown> {
   }
   const port = requestPort(scoped);
   return new Promise((resolve, reject) => {
-    // This one-shot deadline exists only while a user action is waiting for its response.
-    const deadline = setTimeout(() => finish(new Error("Browser extension unavailable")), 2500);
+    // Two one-shot deadlines, alive only while a check or a press waits: the bridge must say "bridged" quickly, or
+    // there is no extension on this page; once it has, the worker gets longer to wake and answer.
+    let deadline = setTimeout(() => finish(new Error("Browser extension unavailable")), BRIDGE_MS);
     /** Dispose the bridge on success, denial, or timeout. */
     function finish(error?: Error, result?: unknown): void {
       clearTimeout(deadline);
@@ -54,6 +74,11 @@ function runProfileRequest(request: ProfileRequest): Promise<unknown> {
     }
     port.onmessage = ({ data }) => {
       const message = record(data);
+      if (message?.type === "bridged") {
+        clearTimeout(deadline);
+        deadline = setTimeout(() => finish(new Error("Browser extension did not answer")), WORKER_MS);
+        return;
+      }
       if (request.type === "redeem" && message?.type === "prepared" && isProfileId(message.id)) {
         // Keep this receipt if the worker closes before the final reply reaches the page.
         enrollmentReceipt = message.id;

@@ -2,6 +2,7 @@
 /** Gives the existing live host enrollment wizard a window in the app shell. */
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import type { ToastController } from "../../../../../packages/ui/src/toast";
+import type { AuthorityControl } from "../../canvas/addhost/authority-unlock";
 import type { EnrolledHost, ProvisioningService } from "../../canvas/addhost/service";
 import type { LiveSessions } from "../../canvas/sessions/live";
 import { lineIcon } from "../../canvas/views/icons";
@@ -33,6 +34,8 @@ export interface AddHostServices {
   /** Keeps the host admitted while the server finishes moving its setup to the ordinary catalog. */
   readonly setupPendingHostIds: Set<string>;
   readonly setupHandoffs: HostSetupHandoffs;
+  /** The page's one view of the host-connection lock; the wizard's own unlock refreshes it (#807). */
+  readonly authority?: Pick<AuthorityControl, "refresh">;
   /** The same Forget/Remove action used on a host elsewhere in the app. */
   readonly removal?: {
     label(): string | undefined;
@@ -126,6 +129,7 @@ async function mountAddHosts(context: ViewContext, services: AddHostServices): P
       enrolled(hosts) { for (const host of hosts) admit(host); },
       openHost: (id) => context.open(newTerminalTarget(id), "beside"),
       hasHost: (id) => services.sessions.hosts().some((host) => host.id === id && !host.state),
+      unlocked() { void services.authority?.refresh(); },
     },
     onClosed() {},
   });
