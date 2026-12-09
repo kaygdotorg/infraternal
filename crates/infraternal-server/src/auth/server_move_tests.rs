@@ -8,6 +8,7 @@
 //! - an old passkey never satisfies a new-address ceremony, nor the reverse;
 //! - a handoff code is single use, needs a live old-origin session and moves that session;
 //! - a registration finishes only under the RP ID it started with;
+//! - reading the roster never pushes, and a machine's confirmation counts for its move only;
 //! - the old origin may only read the move and start a handoff over HTTP;
 //! - the end (either way) needs its own tap and cleans the address it gives up;
 //! - a restart reads the committed move.
@@ -636,4 +637,71 @@ async fn a_registration_started_on_the_new_address_cannot_finish_after_moving_ba
         Err(Error::Conflict)
     ));
     assert_eq!(passkeys_of(&f.auth, str_field(&racing, "user_id")).await, 0);
+}
+
+/// Reading the roster never pushes the address to machines: the page polls it, and the push
+/// retries on its own while the move is open.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn reading_the_roster_never_pushes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let pushes = Arc::new(AtomicUsize::new(0));
+    let counter = pushes.clone();
+    f.auth.on_move(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    start_move(&f, NOW).await;
+    assert_eq!(pushes.load(Ordering::SeqCst), 1);
+    let owner = tapped_session(&f.auth, &f.user, json!({"kind":"passkey.add"}), NOW + 1).await;
+    for _ in 0..5 {
+        f.auth.move_roster(&owner, NOW + 1).await.unwrap();
+    }
+    assert_eq!(pushes.load(Ordering::SeqCst), 1);
+}
+
+/// A machine's confirmation counts only for the move it was sent for, and the push target is
+/// always the committed move with its own address.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn a_confirmation_counts_only_for_the_move_it_was_sent_for() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let push = f.auth.move_push();
+    let host = uuid::Uuid::from_bytes([7; 16]);
+    assert_eq!(
+        push.target().await.unwrap(),
+        server_move::PushTarget {
+            origin: ORIGIN.into(),
+            open: None
+        }
+    );
+    let first = str_field(&start_move(&f, NOW).await, "move").to_owned();
+    assert_eq!(
+        push.target().await.unwrap(),
+        server_move::PushTarget {
+            origin: NEW.into(),
+            open: Some(first.clone())
+        }
+    );
+    push.confirmed(&first, host, NOW).await.unwrap();
+    assert!(push.is_confirmed(&first, host).await.unwrap());
+
+    end_move(&f, server_move::Keep::Old, NOW + 1).await.unwrap();
+    let second = str_field(&start_move(&f, NOW + 2).await, "move").to_owned();
+    // A late answer to the first move's push does not count toward the second.
+    push.confirmed(&first, host, NOW + 3).await.unwrap();
+    assert!(!push.is_confirmed(&second, host).await.unwrap());
+    let roster = f
+        .auth
+        .move_roster(
+            &tapped_session(&f.auth, &f.user, json!({"kind":"passkey.add"}), NOW + 3).await,
+            NOW + 3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(roster["move"]["id"], second);
+    push.confirmed(&second, host, NOW + 4).await.unwrap();
+    assert!(push.is_confirmed(&second, host).await.unwrap());
 }

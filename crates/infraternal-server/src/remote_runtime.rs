@@ -1563,31 +1563,87 @@ mod cleanup_fairness_tests {
 /// authenticated leg-B control stream, so only the pinned server can make it; the agent saves
 /// the origin as its HTTPS fallback address. It needs no Hello feature bit: an agent that
 /// predates the call refuses it as an unknown action, and it simply stays "not moved" on the
-/// owner's roster. Pushes run when the addresses change and again whenever the owner reads the
-/// roster, which reaches hosts that were offline at the start; the agent's write is idempotent.
+/// owner's roster.
+///
+/// One worker does every push, one machine at a time, so two pushes can never overlap or land
+/// out of order. A change of the addresses only wakes it (a `watch`, so a burst of changes
+/// coalesces into one more round). Before each machine it reads the target again, so it never
+/// sends an origin the server has since left, and a confirmation counts only for the move it
+/// was sent for. While a move is open it retries every [`MOVE_PUSH_RETRY`], skipping machines
+/// that already confirmed; that reaches machines that were offline when the move started.
+/// The worker ends when the last `Auth` is dropped.
 pub(crate) fn install_move_push(auth: &crate::auth::Auth, hosts: &RemoteHosts) {
-    let push = auth.move_push();
-    let hosts = hosts.clone();
+    let (wake, woken) = tokio::sync::watch::channel(());
     auth.on_move(Arc::new(move || {
-        let push = push.clone();
-        let hosts = hosts.clone();
-        tokio::spawn(async move {
-            let origin = push.origin();
-            let Ok(input) = serde_json::to_vec(&serde_json::json!({"origin": &*origin})) else {
-                return;
-            };
-            for (id, actor) in hosts.connected().await {
-                let confirmed = actor
-                    .call("transport.server.origin".to_owned(), input.clone())
-                    .await
-                    .is_ok();
-                if confirmed
-                    && let Ok(now) = crate::runtime::unix_seconds()
-                    && let Err(error) = push.confirmed(id, now).await
-                {
-                    tracing::warn!(%error, "could not record a machine's new address");
-                }
-            }
-        });
+        wake.send_replace(());
     }));
+    tokio::spawn(push_moves(auth.move_push(), hosts.clone(), woken));
+}
+
+/// How often the push retries machines that have not confirmed while a move is open.
+const MOVE_PUSH_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long one machine may take to answer `transport.server.origin` before the push moves on.
+/// The worker is shared, so one stuck machine must not hold back the others.
+const MOVE_PUSH_CALL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The push worker behind [`install_move_push`].
+async fn push_moves(
+    push: crate::auth::server_move::MovePush,
+    hosts: RemoteHosts,
+    mut woken: tokio::sync::watch::Receiver<()>,
+) {
+    // A restart in the middle of a move pushes at once; otherwise the first change wakes it.
+    let mut due = push
+        .target()
+        .await
+        .is_ok_and(|target| target.open.is_some());
+    loop {
+        let open = due && push_round(&push, &hosts).await;
+        let changed = if open {
+            tokio::select! {
+                changed = woken.changed() => changed,
+                () = tokio::time::sleep(MOVE_PUSH_RETRY) => Ok(()),
+            }
+        } else {
+            woken.changed().await
+        };
+        if changed.is_err() {
+            return;
+        }
+        due = true;
+    }
+}
+
+/// Push the current address to every connected machine once. Returns whether a move is still
+/// open (or the state could not be read), so the worker knows to retry.
+async fn push_round(push: &crate::auth::server_move::MovePush, hosts: &RemoteHosts) -> bool {
+    for (id, actor) in hosts.connected().await {
+        // Read again before every machine: a move that started or ended during the last call
+        // changes both what to send and which move a confirmation counts for.
+        let Ok(target) = push.target().await else {
+            return true;
+        };
+        if let Some(open) = &target.open
+            && push.is_confirmed(open, id).await.unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(input) = serde_json::to_vec(&serde_json::json!({"origin": &*target.origin})) else {
+            return true;
+        };
+        let answered = tokio::time::timeout(
+            MOVE_PUSH_CALL,
+            actor.call("transport.server.origin".to_owned(), input),
+        )
+        .await;
+        if matches!(answered, Ok(Ok(_)))
+            && let Some(open) = &target.open
+            && let Ok(now) = crate::runtime::unix_seconds()
+            && let Err(error) = push.confirmed(open, id, now).await
+        {
+            tracing::warn!(%error, "could not record a machine's new address");
+        }
+    }
+    !matches!(push.target().await, Ok(target) if target.open.is_none())
 }

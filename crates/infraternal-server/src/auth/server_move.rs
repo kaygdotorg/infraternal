@@ -577,10 +577,8 @@ impl Auth {
                    "mode": row.get::<String,_>("mode"), "moved": row.get::<bool,_>("moved")})
         })
         .collect::<Vec<_>>();
-        // Reach machines that were offline when the move started (see `install_move_push`).
-        if open {
-            self.moved();
-        }
+        // A read never pushes: the page polls this, and the push retries machines on its own
+        // while a move is open (see `install_move_push`).
         Ok(json!({"move": record, "people": people, "browsers": browsers, "machines": machines}))
     }
 
@@ -643,6 +641,7 @@ impl Auth {
     pub(crate) fn move_push(&self) -> MovePush {
         MovePush {
             addresses: self.addresses.clone(),
+            address_change: self.address_change.clone(),
             pool: self.pool.clone(),
         }
     }
@@ -676,28 +675,62 @@ impl Auth {
 #[derive(Clone)]
 pub(crate) struct MovePush {
     addresses: super::addresses::SharedAddresses,
+    /// `Auth::address_change`, so a target is never read between a move's commit and its swap.
+    address_change: std::sync::Arc<tokio::sync::RwLock<()>>,
     pool: SqlitePool,
+}
+
+/// What the push sends to one machine: the origin to save and, while a move is open, the move
+/// a confirmation counts for. Both come from one consistent read (`MovePush::target`).
+#[cfg(feature = "remote")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PushTarget {
+    /// The origin the server answers on now.
+    pub(crate) origin: std::sync::Arc<str>,
+    /// The id of the open move, or `None` when no move is open.
+    pub(crate) open: Option<String>,
 }
 
 #[cfg(feature = "remote")]
 impl MovePush {
-    /// The origin the server answers on now.
-    pub(crate) fn origin(&self) -> std::sync::Arc<str> {
-        self.addresses
+    /// The origin to push and the open move it belongs to. Read under `address_change`, so a
+    /// move that committed is always seen together with its new addresses, never half.
+    pub(crate) async fn target(&self) -> Result<PushTarget> {
+        let _settled = self.address_change.read().await;
+        let open = sqlx::query_scalar("SELECT id FROM server_moves WHERE state='open'")
+            .fetch_optional(&self.pool)
+            .await?;
+        let origin = self
+            .addresses
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .primary
-            .clone()
+            .clone();
+        Ok(PushTarget { origin, open })
     }
 
-    /// Record that a machine confirmed the address of the open move. Nothing when none is open.
-    pub(crate) async fn confirmed(&self, host: uuid::Uuid, now: i64) -> Result<()> {
+    /// Whether `host` already confirmed the address of move `id`, so the push can skip it.
+    pub(crate) async fn is_confirmed(&self, id: &str, host: uuid::Uuid) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM server_move_hosts WHERE move_id=? AND host_id=?)",
+        )
+        .bind(id)
+        .bind(host.as_bytes().as_slice())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Record that `host` confirmed the address of move `id`. Nothing when that move is no
+    /// longer open: a confirmation of an address the server has since left must never count
+    /// toward a later move.
+    pub(crate) async fn confirmed(&self, id: &str, host: uuid::Uuid, now: i64) -> Result<()> {
         sqlx::query(
             "INSERT OR IGNORE INTO server_move_hosts(move_id,host_id,confirmed_at)
-             SELECT id,?,? FROM server_moves WHERE state='open'",
+             SELECT id,?,? FROM server_moves WHERE id=? AND state='open'",
         )
         .bind(host.as_bytes().as_slice())
         .bind(now)
+        .bind(id)
         .execute(&self.pool)
         .await?;
         Ok(())
