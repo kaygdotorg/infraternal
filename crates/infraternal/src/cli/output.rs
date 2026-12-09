@@ -551,14 +551,26 @@ pub fn render_pretty<T: Serialize>(
     sections.push(headline);
 
     let mut body_sections = Vec::new();
+    // A framed block laid out for the full width keeps its frame: it moves back to the left
+    // edge instead of losing the frame to the indent.
+    let mut unindented = None;
     if let Some(body) = &result.body {
         if !body.is_empty() {
-            let body = if result.frame_body {
-                present::panel(body, 0, body_width, options.terminal)
+            let content = body.lines().map(present::visible_width).max().unwrap_or(0);
+            let body = if result.frame_body && content + 4 > body_width && content + 4 <= width {
+                unindented = Some(present::style_preformatted(
+                    &present::panel(body, 0, width, options.terminal),
+                    options.color,
+                ));
+                None
+            } else if result.frame_body {
+                Some(present::panel(body, 0, body_width, options.terminal))
             } else {
-                body.clone()
+                Some(body.clone())
             };
-            body_sections.push(present::style_preformatted(&body, options.color));
+            if let Some(body) = body {
+                body_sections.push(present::style_preformatted(&body, options.color));
+            }
         }
     } else {
         let data = serde_json::to_value(&result.data)?;
@@ -573,6 +585,7 @@ pub fn render_pretty<T: Serialize>(
             options.color,
         ));
     }
+    sections.extend(unindented);
     sections.extend(
         body_sections
             .iter()
@@ -1359,6 +1372,39 @@ mod tests {
             colored.contains("\u{1b}[1mK7QM4XTR9PLW2HDN\u{1b}[0m"),
             "{colored:?}"
         );
+    }
+
+    /// A framed block laid out for the full width keeps its frame by moving back to the left
+    /// edge rather than losing the frame to the indent under the headline.
+    #[test]
+    fn full_width_frames_keep_their_frame() {
+        let wide = "x".repeat(75);
+        let result = CommandResult::new("status", CommandState::Ready, "Ready.", json!({}))
+            .with_panel(wide.clone());
+        let output = render_pretty(
+            &result,
+            RenderOptions {
+                terminal: true,
+                color: present::ColorDepth::None,
+                hyperlinks: false,
+                width: 80,
+            },
+        )
+        .expect("render wide panel");
+        assert!(output.contains(&format!("\n│ {wide} │\n")), "{output}");
+        let narrow = CommandResult::new("status", CommandState::Ready, "Ready.", json!({}))
+            .with_panel("short");
+        let output = render_pretty(
+            &narrow,
+            RenderOptions {
+                terminal: true,
+                color: present::ColorDepth::None,
+                hyperlinks: false,
+                width: 80,
+            },
+        )
+        .expect("render narrow panel");
+        assert!(output.contains("\n  │ short │\n"), "{output}");
     }
 
     /// Failed and waiting results use the two other shared state marks.

@@ -486,6 +486,26 @@ pub fn typed_word_question(text: &str, word: &str, unicode: bool, depth: ColorDe
     output
 }
 
+/// Render one outcome line outside the result renderer: `✓ Done.`, `✗ Could not …`.
+///
+/// The mark takes its tone's color and the text stays plain. Without Unicode there is no
+/// mark and the line is the text alone, as in every other plain output. No newline.
+#[must_use]
+pub fn status_line(
+    mark: Glyph,
+    tone: Tone,
+    text: &str,
+    unicode: bool,
+    depth: ColorDepth,
+) -> String {
+    let symbol = glyph(mark, unicode);
+    if symbol.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{} {text}", tone_text(symbol, tone, depth))
+    }
+}
+
 /// Make text bold, such as a command to type or a code to compare. Plain when color is off.
 #[must_use]
 pub fn bold(text: &str, depth: ColorDepth) -> String {
@@ -773,11 +793,15 @@ pub fn style_preformatted(text: &str, depth: ColorDepth) -> String {
     }
     let mut output = String::with_capacity(text.len());
     let mut table_header: Option<Vec<(String, usize)>> = None;
-    for line in text.split_inclusive('\n') {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    for (index, line) in lines.iter().enumerate() {
         let (line, newline) = line
             .strip_suffix('\n')
-            .map_or((line, ""), |line| (line, "\n"));
-        if let Some(header) = parse_table_header(line) {
+            .map_or((*line, ""), |line| (line, "\n"));
+        let next = lines.get(index + 1).copied().unwrap_or("");
+        if is_group_heading(line, next) {
+            output.push_str(&label(line, depth));
+        } else if let Some(header) = parse_table_header(line) {
             output.push_str(&tone_header(line, depth));
             table_header = Some(header);
         } else if is_table_rule(line) || line.trim().is_empty() {
@@ -791,6 +815,17 @@ pub fn style_preformatted(text: &str, depth: ColorDepth) -> String {
         output.push_str(newline);
     }
     output
+}
+
+/// Return whether a line names the group of indented lines under it, such as "Removes".
+///
+/// Only one unindented word followed by an indented line counts, so ordinary one-word
+/// answers stay plain.
+fn is_group_heading(line: &str, next: &str) -> bool {
+    !line.is_empty()
+        && line.chars().all(char::is_alphabetic)
+        && next.starts_with("  ")
+        && !next.trim().is_empty()
 }
 
 /// Put a frame part (margin, then `│`, a rule, or a corner) in the label tone.
@@ -969,6 +1004,17 @@ fn style_preformatted_line(line: &str, depth: ColorDepth) -> String {
         .position(|pair| pair == b"  ")
         .map(|offset| label_start + offset);
     let Some(separator) = separator else {
+        // A line that is only a path, like an item in a list of files, takes the path color.
+        let item = content.trim();
+        if looks_like_path(item) && !item.contains("  ") {
+            let start = content.len() - content.trim_start().len();
+            return framed(format!(
+                "{}{}{}",
+                &content[..start],
+                wrap_style(item, role_color_prefix(ColorRole::Path, depth)),
+                &content[start + item.len()..]
+            ));
+        }
         return framed(content.to_owned());
     };
     let mut value_start = separator;
@@ -1503,6 +1549,12 @@ pub fn panel(body: &str, indent: usize, width: usize, unicode: bool) -> String {
     out
 }
 
+/// Count the columns a line of text takes on screen, ignoring ANSI and OSC controls.
+#[must_use]
+pub fn visible_width(text: &str) -> usize {
+    terminal_width(text)
+}
+
 /// Count display columns while ignoring ANSI and OSC terminal controls.
 fn terminal_width(text: &str) -> usize {
     let mut width = 0;
@@ -1620,8 +1672,9 @@ mod tests {
         role_color_prefix, styled_pairs, table, terminal_table, tone_color_prefix, truncate, wrap,
     };
     use super::{
-        bold, label, label_prefix, link, link_card, question, state_tone, style_preformatted,
-        styled_next_steps, styled_terminal_table, terminal_width, typed_word_question,
+        bold, label, label_prefix, link, link_card, question, state_tone, status_line,
+        style_preformatted, styled_next_steps, styled_terminal_table, terminal_width,
+        typed_word_question,
     };
 
     fn rows(items: &[&[&str]]) -> Vec<Vec<String>> {
@@ -2120,6 +2173,20 @@ mod tests {
             )
             .contains("yes-host? Type \u{1b}[0m\u{1b}[91myes\u{1b}[0m")
         );
+        assert_eq!(
+            status_line(Glyph::Done, Tone::Good, "Linked.", true, ColorDepth::Ansi16),
+            "\u{1b}[92m✓\u{1b}[0m Linked."
+        );
+        assert_eq!(
+            status_line(
+                Glyph::Failed,
+                Tone::Failure,
+                "Could not link.",
+                false,
+                ColorDepth::None
+            ),
+            "Could not link."
+        );
         assert_eq!(glyph(Glyph::Question, true), "?");
         assert_eq!(glyph(Glyph::Question, false), "");
     }
@@ -2152,6 +2219,13 @@ mod tests {
         assert_eq!(
             style_preformatted("Code    K7QM\n", ColorDepth::Ansi16),
             "\u{1b}[2mCode\u{1b}[0m    \u{1b}[1mK7QM\u{1b}[0m\n"
+        );
+        assert_eq!(
+            style_preformatted(
+                "Removes\n  ~/Library/Logs/x\n  Mesh tunnel\nReady\n",
+                ColorDepth::Ansi16
+            ),
+            "\u{1b}[2mRemoves\u{1b}[0m\n  \u{1b}[93m~/Library/Logs/x\u{1b}[0m\n  Mesh tunnel\nReady\n"
         );
         assert_eq!(state_tone("● running"), Some(Tone::Good));
         assert_eq!(state_tone("✗ failed"), Some(Tone::Failure));

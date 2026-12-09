@@ -1059,13 +1059,24 @@ fn status_result(
         .components
         .iter()
         .filter(|c| c.state != "Not available yet")
-        .map(|c| vec![c.name.clone(), c.state.clone(), c.detail.clone()])
+        .map(|c| {
+            vec![
+                c.name.clone(),
+                // A state cell carries its mark on a capable terminal (#833); JSON keeps the word.
+                infraternal_plugin_api::present::mark_state(&c.state, options.terminal),
+                c.detail.clone(),
+            ]
+        })
         .collect();
     #[cfg(all(feature = "remote", feature = "plugin-server"))]
     if let Some(status) = ca_status {
         let (state, detail) = ca_status_display(&status);
         components.push(json!({"name":"CA", "state":state, "state_detail":detail}));
-        rows.push(vec!["CA".to_owned(), state, detail]);
+        rows.push(vec![
+            "CA".to_owned(),
+            infraternal_plugin_api::present::mark_state(&state, options.terminal),
+            detail,
+        ]);
     }
     let mut result = CommandResult::new(
         command,
