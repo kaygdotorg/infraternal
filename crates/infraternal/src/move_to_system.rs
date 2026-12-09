@@ -166,6 +166,42 @@ pub(crate) fn run(dry_run: bool, json_output: bool) -> ExitCode {
     }
 }
 
+/// `infraternal agent nixos-module`: print the NixOS module that declares the system
+/// service (#795).
+///
+/// The plain output is the module file and nothing else, so the person can save it with
+/// `| sudo tee /etc/nixos/infraternal-agent.nix`. With `--json` the module and the import line
+/// travel in the usual envelope. It reads nothing and changes nothing; writing under
+/// `/etc/nixos` and editing the configuration stay with the person.
+pub(crate) fn print_nixos_module(json_output: bool) -> ExitCode {
+    use infraternal_plugin_api::install_scope::{
+        NIXOS_MODULE, NIXOS_MODULE_COMMAND, NIXOS_MODULE_IMPORT,
+    };
+    use std::io::Write as _;
+    if json_output {
+        return emit(
+            CommandResult::new(
+                NIXOS_MODULE_COMMAND.trim_start_matches("infraternal "),
+                CommandState::Ready,
+                "The NixOS module for the infraternal agent system service.",
+                json!({ "module": NIXOS_MODULE, "import": NIXOS_MODULE_IMPORT }),
+            ),
+            true,
+            Exit::Ok,
+        );
+    }
+    let mut out = std::io::stdout().lock();
+    if out
+        .write_all(NIXOS_MODULE.as_bytes())
+        .and_then(|()| out.flush())
+        .is_ok()
+    {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 /// How a move ended, for the shared output envelope.
 pub(crate) struct Ended {
     /// What happened, in one sentence.
