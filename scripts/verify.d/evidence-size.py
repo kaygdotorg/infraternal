@@ -81,6 +81,10 @@ def is_forbidden_receipt(path: str) -> bool:
             return True
         if path.endswith("-observed.nft"):
             return True
+    # An Xcode asset catalog's images are app source that the build compiles in (the
+    # iPhone's App Store icon, #726), not receipts. They still answer to the size cap.
+    if any(part.endswith(".xcassets") for part in parts):
+        return False
     return suffix in EVIDENCE_SUFFIXES
 
 
