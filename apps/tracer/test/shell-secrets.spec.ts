@@ -265,7 +265,8 @@ test("a lock during an edit draws nothing of the item again, not even its one-ti
   });
   expect(imports).toBe(0);
   await expect(page.locator(".ui-fields .ui-field")).toHaveCount(0);
-  await expect(page.locator(".sh-edit-bar")).toBeHidden();
+  // The bar is never drawn on a wide screen, so its own attribute is what says the page left the edit.
+  await expect(page.locator(".sh-edit-bar")).toHaveAttribute("hidden", "");
 });
 
 test("a vault's page drops the vault's name from its title and heading when the vaults lock (#830)", async ({ page }) => {
