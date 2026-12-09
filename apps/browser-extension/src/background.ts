@@ -116,11 +116,15 @@ async function openProduct(from?: string): Promise<void> {
 /**
  * The product's Disconnect: give back the host access for `deployment`, unregister its page script and forget the
  * choice, so nothing of this server stays granted (#784, owner 2026-12-09: "unpairing removes the permission"). Only
- * while it is still the chosen server, so a late Disconnect from an old address cannot undo a newer choice. The
- * storage change that follows stops every port admitted for it (`choiceChanged`).
+ * while it is still the chosen server, so a late Disconnect from an old address cannot undo a newer choice.
+ *
+ * The worker stops treating it as chosen at once, before the first await of the forget: every port admitted for it
+ * closes, and a tab of it that connects meanwhile is refused (Neon review of jext-perm2, P2-1). The storage change that
+ * follows confirms "none", or names the newer server if one was chosen meanwhile (`forgetDeployment` keeps that one).
  */
 async function forgetIfChosen(deployment: Deployment): Promise<void> {
   if ((await readDeployment())?.origin !== deployment.origin || !stillChosen(deployment.origin)) return;
+  choiceChanged(undefined);
   await forgetDeployment(deployment).catch(() => {});
 }
 

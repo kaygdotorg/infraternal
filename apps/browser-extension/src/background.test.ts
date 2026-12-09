@@ -29,6 +29,8 @@ const forgotten: string[] = [];
 const writes: (Profile | undefined)[] = [];
 /** While set, every profile write waits for it, so later controls queue behind it. */
 let saveGate: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+/** While set, forgetting a server waits for it: the browser calls of a forget still in flight. */
+let forgetGate: Promise<void> | undefined;
 /** How often the worker asked for the page bridge. */
 let bridgeRuns = 0;
 /** The browser's "access granted" listener the worker registered. */
@@ -40,7 +42,7 @@ let choiceChanged: ((changes: Record<string, { oldValue?: unknown; newValue?: un
 mock.module("./deployment", () => ({
   readDeployment: async () => { await deploymentRead; return { origin, grant: { origins: [origin + "/*"] } }; },
   ensureBridge: async () => { bridgeRuns++; return undefined; },
-  forgetDeployment: async (deployment: { origin: string }) => { forgotten.push(deployment.origin); },
+  forgetDeployment: async (deployment: { origin: string }) => { forgotten.push(deployment.origin); await forgetGate; },
 }));
 mock.module("./browser", () => ({
   exactPortGrants: false,
@@ -468,6 +470,28 @@ test("Disconnect gives back the access even when the extension holds no key for 
   expect(await tab.response).toEqual({ type: "result", result: {} });
   for (let turn = 0; turn < 5; turn++) await drain();
   expect(forgotten).toEqual([origin]);
+});
+
+test("once Disconnect replied, the server's tabs are cut off before the forget finishes (P2-1)", async () => {
+  await choose(origin, moved);
+  stored = { ...key, id: profileId, paused: false };
+  forgotten.length = 0;
+  const release = Promise.withResolvers<void>();
+  forgetGate = release.promise;
+  const idle = port();
+  const tab = port();
+  tab.send({ type: "disconnect", id: profileId });
+  expect(await tab.response).toEqual({ type: "result", result: {} });
+  for (let turn = 0; turn < 5; turn++) await drain();
+  expect(forgotten).toEqual([origin]);
+  // The forget is still in flight. An open port of the server is closed, and a new one gets no answer.
+  expect(await settled(idle.stopped)).toBe(true);
+  const late = port();
+  late.send({ type: "status" });
+  for (let turn = 0; turn < 5; turn++) await drain();
+  expect(await settled(late.response)).toBe(false);
+  release.resolve();
+  forgetGate = undefined;
 });
 
 test("a Disconnect queued from an old address cannot forget the newer choice (#784)", async () => {
