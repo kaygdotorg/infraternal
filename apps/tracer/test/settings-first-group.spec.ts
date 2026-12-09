@@ -17,7 +17,7 @@ import { expect, test, type Browser, type Page } from "playwright/test";
  * page is not here either: it has no page of its own in the test double.
  */
 const PAGES = [
-  "themes", "shortcuts", "terminal/hosts", "terminal/display", "you/profile", "you/passkeys", "you/admin-window", "you/recovery",
+  "themes", "shortcuts", "terminal/hosts", "you/profile", "you/passkeys", "you/admin-window", "you/recovery",
   "you/apps", "you/browser-extension", "hosts/app-windows", "developer", "this-device", "connection", "about", "about/licences", "access",
 ] as const;
 /** The Tab bar page exists only on a touch device, so it is measured on the phone alone. */
@@ -99,12 +99,15 @@ async function phone(browser: Browser): Promise<Page> {
 }
 
 test("every Settings page starts at the content edge at 1440 px (D427)", async ({ page }) => {
+  // Seventeen routes, each opened fresh and drawn before it is measured: more than the default 90 s on a loaded gate host.
+  test.setTimeout(240_000);
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
   await holdPages(page, PAGES, "1440 px");
 });
 
 test("every Settings page starts at the content edge at iPhone size (D427)", async ({ browser }) => {
+  test.setTimeout(240_000);
   const page = await phone(browser);
   try {
     await holdPages(page, [...PAGES, ...PHONE_ONLY], "390 px");

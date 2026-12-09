@@ -1080,6 +1080,41 @@ fn write_enrollment(fixture: &Fixture, directory: &str, identity: &str) {
     }
 }
 
+/// `joined_server` finds the user-scope infraternal agent's server, `enrolled_server` reads
+/// one data folder for one scope, and an empty machine names no server (#794).
+#[test]
+fn joined_server_reads_the_installed_agents_enrollment() {
+    let empty = Fixture::new();
+    assert_eq!(super::joined_server(&empty.roots()), None);
+
+    let fixture = Fixture::new();
+    let data = fixture.root.join("enrollment");
+    write_enrollment(
+        &fixture,
+        "enrollment",
+        r#"{"server_name":"legacy.example","public_origin":"https://mesh.example:8443","key_der":"private-fixture"}"#,
+    );
+    fixture.write(
+        "user/infraternal-agent.service",
+        &format!(
+            "[Service]\nExecStart=/home/u/.local/share/infraternal/bin/current agent run --data \"{}\"\n",
+            data.display()
+        ),
+    );
+    assert_eq!(
+        super::joined_server(&fixture.roots()).as_deref(),
+        Some("https://mesh.example:8443")
+    );
+    assert_eq!(
+        super::enrolled_server(&data, Scope::User).as_deref(),
+        Some("https://mesh.example:8443")
+    );
+    if !nix::unistd::Uid::effective().is_root() {
+        // A system install's enrollment must be root's; this account's copy does not count.
+        assert_eq!(super::enrolled_server(&data, Scope::System), None);
+    }
+}
+
 /// Linux discovers the system unit from `up` and the per-user unit from remote installation.
 #[test]
 fn linux_installs_report_scope_enrollment_and_mesh() {
@@ -1220,12 +1255,62 @@ fn macos_installs_report_scope_service_and_their_own_tunnel() {
         let stopped = status(missing.activity());
         assert_eq!(stopped.confirmed_down_count(), 1);
         assert_eq!(state(&stopped, "mesh").0, "Stopped");
-        assert_eq!(
-            stopped.headline().2,
-            [format!("launchctl print {}", macos::target(&units[0]))]
-        );
+        // The next step starts the job again from its own plist, not `launchctl print` (#802).
+        let loaded_plist = fixture.root.join(&plist);
+        let start = if scope == Scope::User {
+            format!(
+                "launchctl bootstrap gui/{} {}",
+                nix::unistd::Uid::effective(),
+                loaded_plist.display()
+            )
+        } else {
+            format!("sudo launchctl bootstrap system {}", loaded_plist.display())
+        };
+        assert_eq!(stopped.headline().2, [start]);
         assert!(macos::observed(false, b"", b"Could not find domain").is_err());
     }
+}
+
+/// A Mac joined with `--root` keeps its plist readable by root alone. Without
+/// sudo, status still reports the running root-mode service (and says its details
+/// need root) instead of "isn't set up" (#799).
+#[test]
+fn an_unreadable_root_mode_plist_still_reports_the_service() {
+    use super::macos;
+    if nix::unistd::Uid::effective().is_root() {
+        // Root reads a 0600 file anyway; the case only exists for other accounts.
+        return;
+    }
+    let fixture = Fixture::new();
+    let plist = "Library/LaunchDaemons/kayg.infraternal.mesh.plist";
+    fixture.write(plist, "<?xml version=\"1.0\"?><plist version=\"1.0\"/>");
+    fs::set_permissions(fixture.root.join(plist), fs::Permissions::from_mode(0o000)).unwrap();
+    let units = macos::units(
+        &fixture.root.join("Library/LaunchDaemons"),
+        Some(&fixture.root.join("home/Library/LaunchAgents")),
+        |_| panic!("an unreadable plist is never parsed"),
+    );
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0].scope, Scope::System);
+    assert_eq!(units[0].name, "kayg.infraternal.mesh");
+    let ids = ["agent".to_owned(), "mesh".to_owned()];
+    let running = super::assemble(
+        &fixture.roots(),
+        &ids,
+        vec![(units[0].clone(), Activity::Active)],
+    );
+    assert_eq!(running.role, Role::Host);
+    let (state_word, detail) = state(&running, "agent");
+    assert_eq!(state_word, "Running");
+    assert_eq!(
+        detail,
+        "root mode (kayg.infraternal.mesh), details unavailable to this account"
+    );
+    assert_eq!(
+        state(&running, "mesh"),
+        ("Unknown", "mesh details unavailable to this account")
+    );
+    fs::set_permissions(fixture.root.join(plist), fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 /// An enrollment containing URL credentials or a link to another identity supplies no server.
@@ -1242,4 +1327,62 @@ fn enrollment_rejects_credentials_and_symlinks() {
     fs::rename(data.join("identity.json"), data.join("old-identity.json")).unwrap();
     std::os::unix::fs::symlink("old-identity.json", data.join("identity.json")).unwrap();
     assert!(super::enrollment::server(&data, Scope::User).is_err());
+}
+
+/// A copy-pasted start command keeps a path with spaces or quotes as one shell word (#802).
+#[test]
+fn launchd_start_step_quotes_unsafe_paths() {
+    use super::macos;
+    use std::path::Path;
+    assert_eq!(
+        macos::shell_word(Path::new(
+            "/Users/a/Library/LaunchAgents/kayg.infraternal.agent.plist"
+        )),
+        "/Users/a/Library/LaunchAgents/kayg.infraternal.agent.plist"
+    );
+    assert_eq!(
+        macos::shell_word(Path::new("/Users/O'Neil/My Agents/x.plist")),
+        r"'/Users/O'\''Neil/My Agents/x.plist'"
+    );
+}
+
+/// `mesh up`/`mesh down` print the job detection found: its own label (current or older) and
+/// its plist under the registered home, quoted for an apostrophe in the account folder (#802).
+#[test]
+fn user_job_steps_name_the_detected_label_and_quoted_plist() {
+    let fixture = Fixture::new();
+    let agents = fixture.root.join("O'Neil/Library/LaunchAgents");
+    fs::create_dir_all(&agents).unwrap();
+    let system = fixture.root.join("LaunchDaemons");
+    fs::create_dir_all(&system).unwrap();
+    let plist = agents.join("org.infraternal.agent.plist");
+    fs::write(&plist, "").unwrap();
+    let units = super::macos::units(&system, Some(&agents), |_| {
+        Some(vec!["/usr/local/bin/infraternal".into(), "agent".into()])
+    });
+    let job = super::macos::MacosUserJob::from_unit(
+        &units[0],
+        Ok(super::macos::LaunchdStatus::default()),
+    )
+    .unwrap();
+    let uid = nix::unistd::Uid::effective();
+    assert_eq!(job.label, "org.infraternal.agent");
+    assert_eq!(job.status, Ok(super::macos::LaunchdStatus::default()));
+    assert_eq!(job.plist, plist);
+    assert_eq!(
+        job.start_step(),
+        format!(
+            "launchctl bootstrap gui/{uid} {}",
+            super::macos::shell_word(&plist)
+        )
+    );
+    assert!(
+        job.start_step().contains(r"O'\''Neil"),
+        "{}",
+        job.start_step()
+    );
+    assert_eq!(
+        job.stop_step(),
+        format!("launchctl bootout gui/{uid}/org.infraternal.agent")
+    );
 }

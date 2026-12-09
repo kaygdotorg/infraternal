@@ -24,6 +24,9 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(feature = "ssh")]
 #[path = "client_host_setup.rs"]
 mod client_host_setup;
+/// The no-echo terminal prompt, shared with `infraternal agent move-to-system` (#795), whose driver needs both features.
+#[cfg(all(feature = "release", feature = "ssh"))]
+pub(crate) use client_host_setup::prompt_tty;
 /// A governed action may download and verify a release; wait a little longer than the server does.
 #[cfg(feature = "release")]
 const GOVERNED_TIMEOUT: Duration = Duration::from_secs(160);
@@ -31,19 +34,24 @@ const MAX_RESPONSE: usize = 256 * 1024;
 const MAX_DIAGNOSTIC: usize = 16 * 1024;
 const MAX_HOST_PAGES: usize = 24;
 
+/// Why a server action failed, ready for the shared result envelope.
 struct ActionFailure {
     exit: Exit,
     message: String,
     details: Option<String>,
+    /// The one command or step that fixes it, when there is one to give.
+    next: Option<String>,
     data: Value,
 }
 
 impl ActionFailure {
+    /// A failure with its exit code and message, and no details or next step yet.
     fn new(exit: Exit, message: impl Into<String>) -> Self {
         Self {
             exit,
             message: message.into(),
             details: None,
+            next: None,
             data: json!({}),
         }
     }
@@ -108,7 +116,14 @@ pub fn run(
     let credential = match sign_in::load_api_credential(server_override) {
         Ok(credential) => credential,
         Err(error) => {
-            return emit_failure(&command, credential_failure(error), json_output);
+            // Name the server the person meant: the one they passed, or the one this
+            // machine joined. A placeholder such as `<server>` leaves them guessing.
+            let server = named_server(server_override);
+            return emit_failure(
+                &command,
+                credential_failure(error, server.as_deref()),
+                json_output,
+            );
         }
     };
     let Some(scope) = definition.api_scope else {
@@ -178,10 +193,33 @@ pub fn run(
                 && matches!(definition.id, "mesh.rule.explain" | "mesh.rule.preview")
             {
                 Some(access_points(&data))
+            } else if !json_output && definition.id == "remote.host.list" {
+                Some(host_list_body(
+                    &data,
+                    unix_now(),
+                    RenderOptions::detect(std::io::stdout().is_terminal()),
+                ))
+            } else if !json_output && definition.id == "people.list" {
+                Some(people_body(
+                    &data,
+                    unix_now(),
+                    RenderOptions::detect(std::io::stdout().is_terminal()),
+                ))
             } else {
                 None
             };
+            // The admin-window headline already states the window; printing `data` under it
+            // would only repeat `admin_window_minutes` as a raw row (#794).
+            let headline_only = matches!(
+                definition.id,
+                "security.admin-window.read" | "security.admin-window.update"
+            );
             let message = match definition.id {
+                "remote.host.list" => host_list_message(&data),
+                "people.list" => people_message(&data),
+                "security.admin-window.read" | "security.admin-window.update" => {
+                    admin_window_message(&data, definition.id)
+                }
                 "keys.list" if data["keys"].as_array().is_some_and(Vec::is_empty) => {
                     "No API keys.".to_owned()
                 }
@@ -210,16 +248,22 @@ pub fn run(
             };
             let result = if let Some(body) = body {
                 result.with_body(body)
+            } else if headline_only {
+                result.with_exact_panel(String::new())
             } else {
                 result
             };
             emit(result, json_output, Exit::Ok)
         }
-        Err(failure) => {
+        Err(mut failure) => {
             #[cfg(feature = "ssh")]
             if failure.exit == Exit::Interrupted {
                 client_host_setup::interrupted(&command, json_output);
             }
+            // Shared refusals such as "your key expired … `infraternal sign-in <server>`"
+            // cannot know the server; this one does, so the step can be copied as is (#794).
+            let server = terminal_safe(&credential.server);
+            failure.message = failure.message.replace("<server>", &server);
             emit_failure(
                 &command,
                 scrub_failure(failure, credential.api_key.as_str()),
@@ -229,12 +273,35 @@ pub fn run(
     }
 }
 
-fn credential_failure(error: sign_in::ApiCredentialError) -> ActionFailure {
+/// The server a person means: the one passed with `--server`, or else the one this machine joined.
+fn named_server(server_override: Option<&str>) -> Option<String> {
+    server_override
+        .map(str::to_owned)
+        .or_else(|| infraternal_status::joined_server(&infraternal_status::Roots::detect()))
+}
+
+/// Say why no server key could be used, naming `server` (the one asked for, or the one this
+/// machine joined) so the next step can be copied as is.
+fn credential_failure(error: sign_in::ApiCredentialError, server: Option<&str>) -> ActionFailure {
     match error {
-        sign_in::ApiCredentialError::Missing => ActionFailure::new(
-            Exit::NotAllowed,
-            "This device is not signed in to that server. Run `infraternal sign-in <server>` and approve with your passkey.",
-        ),
+        sign_in::ApiCredentialError::Missing => {
+            let (message, next) = match server.map(terminal_safe) {
+                Some(server) => (
+                    format!(
+                        "This device is not signed in to {server}. Sign in once and approve with your passkey."
+                    ),
+                    format!("infraternal sign-in {server}"),
+                ),
+                None => (
+                    "This device is not signed in to a server. Sign in once and approve with your passkey."
+                        .to_owned(),
+                    "infraternal sign-in https://<your server>".to_owned(),
+                ),
+            };
+            let mut failure = ActionFailure::new(Exit::NotAllowed, message);
+            failure.next = Some(next);
+            failure
+        }
         sign_in::ApiCredentialError::Ambiguous => ActionFailure::new(
             Exit::Usage,
             "More than one server key is stored. Add `--server https://…` to choose one.",
@@ -307,20 +374,25 @@ fn command_input(
             "after": matches.get_one::<String>("after").cloned(),
         })),
         "remote.host.remove" | "remote.host.forget" => {
-            let host = matches
+            let raw = matches
                 .get_one::<String>("host_id")
-                .and_then(|value| uuid::Uuid::parse_str(value).ok())
-                .ok_or_else(|| {
-                    ActionFailure::new(
-                        Exit::Usage,
-                        "The host ID is invalid. Choose an ID from `infraternal hosts list`.",
-                    )
-                })?;
-            Ok(json!({
-                "host_id": host,
-                "dry_run": matches.get_flag("dry_run"),
-                "yes": matches.get_flag("yes"),
-            }))
+                .map_or("", String::as_str);
+            // An ID goes to the server as is; a name is looked up in `hosts list` by
+            // `dispatch` first, because the server's removal takes only IDs (#794).
+            let host = if let Ok(id) = uuid::Uuid::parse_str(raw) {
+                json!({"host_id": id})
+            } else if is_host_name(raw) {
+                json!({"host_name": raw})
+            } else {
+                return Err(ActionFailure::new(
+                    Exit::Usage,
+                    "Name the host by its name or ID from `infraternal hosts list`.",
+                ));
+            };
+            let mut input = host;
+            input["dry_run"] = json!(matches.get_flag("dry_run"));
+            input["yes"] = json!(matches.get_flag("yes"));
+            Ok(input)
         }
         "ssh.start" => {
             #[cfg(feature = "ssh")]
@@ -433,9 +505,11 @@ async fn dispatch(
         #[cfg(feature = "ssh")]
         "ssh.start" => client_host_setup::run(server, api_key, &input, json_output).await,
         "remote.host.list" => list_hosts(server, api_key, input).await,
-        "remote.host.remove" | "remote.host.forget" | "keys.revoke" => {
+        "remote.host.remove" | "remote.host.forget" => {
+            let input = resolve_host_name(server, api_key, input).await?;
             review_change(server, api_key, action.id, input, json_output).await
         }
+        "keys.revoke" => review_change(server, api_key, action.id, input, json_output).await,
         "people.invite.request"
         | "people.role.request"
         | "people.cancel.request"
@@ -489,6 +563,72 @@ async fn dispatch(
             .await
         }
         _ => post_action(server, api_key, action.id, &input).await,
+    }
+}
+
+/// Whether `raw` can be a host name: what `hosts list` shows in its Name column.
+/// Anything else (spaces, slashes, escape characters) is refused before any lookup.
+fn is_host_name(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 253
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+/// Turn `{"host_name": …}` into the `{"host_id": …}` the server's removal takes, by reading
+/// the host list. Input that already names an ID passes through unchanged.
+async fn resolve_host_name(
+    server: &Url,
+    api_key: &str,
+    mut input: Value,
+) -> Result<Value, ActionFailure> {
+    let Some(name) = input
+        .as_object_mut()
+        .and_then(|input| input.remove("host_name"))
+    else {
+        return Ok(input);
+    };
+    let name = name.as_str().unwrap_or_default().to_owned();
+    let list = list_hosts(server, api_key, json!({"after": null})).await?;
+    input["host_id"] = json!(host_id_by_name(&list, &name)?);
+    Ok(input)
+}
+
+/// Find the one host called `name` in a `hosts list` reply. Names compare without case, as
+/// host names do. No match is not-found; several matches refuse and list their IDs, so the
+/// person picks one instead of the CLI guessing. The name itself is never echoed (D299).
+fn host_id_by_name(list: &Value, name: &str) -> Result<String, ActionFailure> {
+    let matches: Vec<&str> = list["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|host| {
+            host["name"]
+                .as_str()
+                .is_some_and(|host_name| host_name.eq_ignore_ascii_case(name))
+        })
+        .filter_map(|host| host["id"].as_str())
+        .collect();
+    match matches.as_slice() {
+        [id] => Ok((*id).to_owned()),
+        [] => {
+            let mut failure =
+                ActionFailure::new(Exit::NotFound, "No host on this server has that name.");
+            failure.next = Some("infraternal hosts list".to_owned());
+            Err(failure)
+        }
+        ids => {
+            let ids: Vec<String> = ids.iter().map(|id| terminal_safe(id)).collect();
+            Err(ActionFailure::new(
+                Exit::Usage,
+                format!(
+                    "{} hosts have that name. Run the command again with one of their IDs.",
+                    ids.len()
+                ),
+            )
+            .with_details(ids.join("\n"), json!({"host_ids": ids})))
+        }
     }
 }
 
@@ -861,6 +1001,201 @@ fn confirm_removal(review: &Value, yes: bool, json_output: bool) -> bool {
         && answer.trim() == "yes"
 }
 
+/// Seconds since the Unix epoch, for turning the server's timestamps into "3 h ago".
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// The `hosts list` headline: how many hosts there are and how many are online now.
+fn host_list_message(data: &Value) -> String {
+    let hosts = data["hosts"].as_array().map_or(&[][..], Vec::as_slice);
+    match hosts.len() {
+        0 => "No hosts yet. Add one with `infraternal up` on the machine, or `infraternal hosts add`."
+            .to_owned(),
+        count => {
+            let online = hosts.iter().filter(|host| host["online"] == true).count();
+            let noun = if count == 1 { "host" } else { "hosts" };
+            format!("{count} {noun}, {online} online.")
+        }
+    }
+}
+
+/// One host's state in words: online, offline with when it was last seen, or its pending cleanup.
+fn host_state(host: &Value, now: u64) -> String {
+    if let Some(cleanup) = host["state"].as_str() {
+        return format!("removed, {}", terminal_safe(&cleanup.replace('_', " ")));
+    }
+    if host["online"] == true {
+        return "online".to_owned();
+    }
+    match host["last_seen"].as_u64() {
+        Some(seen) => format!(
+            "offline, seen {}",
+            infraternal_plugin_api::present::age(now.saturating_sub(seen))
+        ),
+        None => "offline".to_owned(),
+    }
+}
+
+/// The `hosts list` table: what a person recognises a host by first, its ID last so it stays copyable.
+/// JSON keeps every field, including the raw timestamps.
+fn host_list_body(data: &Value, now: u64, options: RenderOptions) -> String {
+    let Some(hosts) = data["hosts"].as_array().filter(|hosts| !hosts.is_empty()) else {
+        return String::new();
+    };
+    let text = |value: &Value| terminal_safe(value.as_str().unwrap_or_default());
+    let rows: Vec<Vec<String>> = hosts
+        .iter()
+        .map(|host| {
+            let kind = if host["device"] == true {
+                "device".to_owned()
+            } else {
+                text(&host["mode"])
+                    .replace("rootful", "root")
+                    .replace("rootless", "user")
+            };
+            vec![
+                text(&host["name"]),
+                text(&host["user"]),
+                text(&host["os"]),
+                host_state(host, now),
+                kind,
+                text(&host["id"]),
+            ]
+        })
+        .collect();
+    infraternal_plugin_api::present::styled_terminal_table(
+        &["Name", "User", "System", "State", "Install", "ID"],
+        &rows,
+        0,
+        options.usable_width().max(47),
+        options.terminal,
+        options.color,
+    )
+}
+
+/// The `people` headline: how many people, open invites and places there are.
+fn people_message(data: &Value) -> String {
+    let people = data["people"].as_array().map_or(0, Vec::len);
+    let invites = data["invites"].as_array().map_or(0, Vec::len);
+    let noun = if people == 1 { "person" } else { "people" };
+    let mut message = format!("{people} {noun}");
+    if invites > 0 {
+        let invite_noun = if invites == 1 {
+            "open invite"
+        } else {
+            "open invites"
+        };
+        let _ = write!(message, ", {invites} {invite_noun}");
+    }
+    if let Some(max) = data["max"].as_u64() {
+        let _ = write!(message, " ({max} places)");
+    }
+    message.push('.');
+    message
+}
+
+/// The `people` table: username, name and one role word, then open invites with their expiry.
+/// Account IDs stay in JSON; people know each other by username.
+fn people_body(data: &Value, now: u64, options: RenderOptions) -> String {
+    let text = |value: &Value| terminal_safe(value.as_str().unwrap_or_default());
+    let width = options.usable_width().max(47);
+    let mut rows: Vec<Vec<String>> = data["people"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|person| {
+            let mut role = if person["owner"] == true {
+                "Owner"
+            } else if person["admin"] == true {
+                "Admin"
+            } else {
+                "Member"
+            }
+            .to_owned();
+            if person["id"] == data["caller"] {
+                role.push_str(" (you)");
+            }
+            if person["ca_pending"] == true {
+                role.push_str(", CA key copy pending");
+            }
+            vec![
+                text(&person["username"]),
+                text(&person["display_name"]),
+                role,
+            ]
+        })
+        .collect();
+    rows.extend(
+        data["invites"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|invite| {
+                let role = if invite["admin"] == true {
+                    "Admin"
+                } else {
+                    "Member"
+                };
+                vec![
+                    text(&invite["username"]),
+                    invite_state(invite["expires"].as_u64().unwrap_or(0), now),
+                    role.to_owned(),
+                ]
+            }),
+    );
+    if rows.is_empty() {
+        return String::new();
+    }
+    infraternal_plugin_api::present::styled_terminal_table(
+        &["Username", "Name", "Role"],
+        &rows,
+        0,
+        width,
+        options.terminal,
+        options.color,
+    )
+}
+
+/// An open invite's state in words: when it expires, or that it already has. An invite
+/// whose time is up says "expired", never "expires in 0 min" (#794).
+fn invite_state(expires: u64, now: u64) -> String {
+    let left = expires.saturating_sub(now);
+    if left < 60 {
+        return "invite expired".to_owned();
+    }
+    let expires = if left >= 86_400 {
+        format!("{} d", left / 86_400)
+    } else if left >= 3_600 {
+        format!("{} h", left / 3_600)
+    } else {
+        format!("{} min", left / 60)
+    };
+    format!("invited, expires in {expires}")
+}
+
+/// The admin window as an answer: how long a browser keeps admin rights after a passkey.
+fn admin_window_message(data: &Value, id: &str) -> String {
+    let Some(minutes) = data["admin_window_minutes"].as_u64() else {
+        return success_message(id).to_owned();
+    };
+    let length = if minutes % 60 == 0 {
+        let hours = minutes / 60;
+        format!("{hours} {}", if hours == 1 { "hour" } else { "hours" })
+    } else {
+        format!("{minutes} minutes")
+    };
+    let verb = if id == "security.admin-window.update" {
+        "now keeps"
+    } else {
+        "keeps"
+    };
+    format!("A browser {verb} admin rights for {length} after a passkey sign-in.")
+}
+
 /// Render the inventory with the shared terminal table while keeping absolute timestamps in JSON.
 /// The final column preserves whole IDs even when the table falls back to labeled rows.
 fn key_list_body(data: &Value, options: RenderOptions) -> String {
@@ -1195,9 +1530,13 @@ impl Remote {
         server: Option<&str>,
         surface: Surface,
     ) -> Result<Self, (String, Exit)> {
-        let refusal = |failure: ActionFailure| (failure.message, failure.exit);
+        // This caller keeps only a sentence, so the sign-in step goes into it.
+        let refusal = |failure: ActionFailure| match failure.next {
+            Some(next) => (format!("{} Run `{next}`.", failure.message), failure.exit),
+            None => (failure.message, failure.exit),
+        };
         let credential = sign_in::load_api_credential(server)
-            .map_err(|error| refusal(credential_failure(error)))?;
+            .map_err(|error| refusal(credential_failure(error, named_server(server).as_deref())))?;
         let server = Url::parse(&credential.server).map_err(|_| {
             (
                 "The saved server address is invalid. Run sign-in again with an HTTPS origin."
@@ -1258,9 +1597,19 @@ impl Remote {
         } else {
             format!("/v1/actions/{action_id}")
         };
+        self.post(&path, &body).await
+    }
+
+    /// Post `body` to the server route `path` with the saved key, as [`Self::call`] does for
+    /// a governed action. For the routes that are not actions, such as the steps of
+    /// `infraternal agent move-to-system` (#795).
+    ///
+    /// # Errors
+    /// See [`RemoteFailure`].
+    pub(crate) async fn post(&self, path: &str, body: &Value) -> Result<Value, RemoteFailure> {
         let (status, bytes) = tokio::time::timeout(
             GOVERNED_TIMEOUT,
-            exchange(&self.server, &self.api_key, &path, &body, self.surface),
+            exchange(&self.server, &self.api_key, path, body, self.surface),
         )
         .await
         .map_err(|_| RemoteFailure::NoAnswer)?
@@ -1421,6 +1770,7 @@ fn success_message(action_id: &str) -> &'static str {
     }
 }
 
+/// Print a failed server action in the shared envelope, with its details and next step.
 fn emit_failure(command: &str, failure: ActionFailure, json_output: bool) -> ExitCode {
     let state = match failure.exit {
         Exit::NotAllowed => CommandState::Refused,
@@ -1431,6 +1781,9 @@ fn emit_failure(command: &str, failure: ActionFailure, json_output: bool) -> Exi
     let mut result = CommandResult::new(command, state, failure.message, failure.data);
     if let Some(details) = failure.details {
         result = result.with_details(details.clone()).with_body(details);
+    }
+    if let Some(next) = failure.next {
+        result = result.with_next_step(next);
     }
     emit(result, json_output, failure.exit)
 }
@@ -1545,6 +1898,175 @@ mod tests {
     };
     use hyper::StatusCode;
     use serde_json::json;
+
+    /// Plain text rendering options for the list fixtures below.
+    fn plain(width: usize) -> super::RenderOptions {
+        super::RenderOptions {
+            terminal: false,
+            color: infraternal_plugin_api::present::ColorDepth::None,
+            hyperlinks: false,
+            width,
+        }
+    }
+
+    /// `hosts list` answers with counts and shows names, states in words and the ID last,
+    /// never raw Unix timestamps (#794).
+    #[test]
+    fn host_list_names_hosts_and_says_when_they_were_seen() {
+        let data = json!({"hosts": [
+            {"id": "11111111-1111-4111-8111-111111111111", "name": "hd01", "user": "kayg",
+             "os": "Rocky Linux 10", "online": true, "mode": "rootless", "added_at": 1_000},
+            {"id": "22222222-2222-4222-8222-222222222222", "name": "nas", "user": "root",
+             "os": "Debian", "online": false, "mode": "rootful", "last_seen": 10_000 - 7_200},
+        ], "next": null});
+        assert_eq!(super::host_list_message(&data), "2 hosts, 1 online.");
+        let text = super::host_list_body(&data, 10_000, plain(160));
+        for expected in [
+            "hd01",
+            "kayg",
+            "online",
+            "user",
+            "offline, seen 2 h ago",
+            "root",
+            "nas",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(!text.contains("2800"), "raw timestamp: {text}");
+        let header = text.lines().next().unwrap_or_default();
+        assert!(header.to_lowercase().starts_with("name"), "{header}");
+        assert!(header.trim_end().ends_with("ID"), "{header}");
+        assert!(super::host_list_message(&json!({"hosts": []})).starts_with("No hosts yet."));
+    }
+
+    /// `people` says one role per person and marks the caller, without account IDs (#794).
+    #[test]
+    fn people_list_shows_roles_in_words_and_hides_account_ids() {
+        let data = json!({
+            "caller": "acct-1",
+            "people": [
+                {"id": "acct-1", "username": "kayg", "display_name": "K", "owner": true, "admin": false, "ca_pending": false},
+                {"id": "acct-2", "username": "sam", "display_name": "Sam", "owner": false, "admin": false, "ca_pending": false},
+            ],
+            "invites": [{"id": "inv-1", "username": "alex", "admin": true, "expires": 10_000 + 2 * 86_400}],
+            "max": 6,
+        });
+        assert_eq!(
+            super::people_message(&data),
+            "2 people, 1 open invite (6 places)."
+        );
+        let text = super::people_body(&data, 10_000, plain(120));
+        for expected in [
+            "Owner (you)",
+            "Member",
+            "alex",
+            "invited, expires in 2 d",
+            "Admin",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        for hidden in ["acct-1", "acct-2", "inv-1"] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+    }
+
+    /// `hosts remove <name>` finds the one host with that name, says not found for none,
+    /// and refuses several, listing their IDs, without echoing the name (#794).
+    #[test]
+    fn host_names_resolve_to_exactly_one_id() {
+        let list = json!({"hosts": [
+            {"id": "11111111-1111-4111-8111-111111111111", "name": "hd01"},
+            {"id": "22222222-2222-4222-8222-222222222222", "name": "nas"},
+            {"id": "33333333-3333-4333-8333-333333333333", "name": "NAS"},
+        ]});
+        assert_eq!(
+            super::host_id_by_name(&list, "HD01").ok().as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        let Err(none) = super::host_id_by_name(&list, "ghost") else {
+            panic!("an unknown name must not resolve");
+        };
+        assert_eq!(none.exit, super::Exit::NotFound);
+        assert!(!none.message.contains("ghost"), "{}", none.message);
+        assert_eq!(none.next.as_deref(), Some("infraternal hosts list"));
+        let Err(several) = super::host_id_by_name(&list, "nas") else {
+            panic!("an ambiguous name must not resolve");
+        };
+        assert_eq!(several.exit, super::Exit::Usage);
+        assert_eq!(
+            several.message,
+            "2 hosts have that name. Run the command again with one of their IDs."
+        );
+        let details = several.details.unwrap_or_default();
+        assert!(
+            details.contains("22222222-2222-4222-8222-222222222222"),
+            "{details}"
+        );
+        assert!(
+            details.contains("33333333-3333-4333-8333-333333333333"),
+            "{details}"
+        );
+        assert!(super::is_host_name("build-std.vpn"));
+        assert!(!super::is_host_name("rm -rf"));
+        assert!(!super::is_host_name(""));
+    }
+
+    /// An invite whose time is up reads "invite expired", never "expires in 0 min" (#794).
+    #[test]
+    fn an_expired_invite_says_so() {
+        assert_eq!(super::invite_state(10_000, 10_000), "invite expired");
+        assert_eq!(super::invite_state(9_000, 10_000), "invite expired");
+        assert_eq!(
+            super::invite_state(10_000 + 600, 10_000),
+            "invited, expires in 10 min"
+        );
+        assert_eq!(
+            super::invite_state(10_000 + 2 * 3_600, 10_000),
+            "invited, expires in 2 h"
+        );
+    }
+
+    /// The admin window answers in a sentence with its length.
+    #[test]
+    fn admin_window_is_an_answer() {
+        assert_eq!(
+            super::admin_window_message(
+                &json!({"admin_window_minutes": 60}),
+                "security.admin-window.read"
+            ),
+            "A browser keeps admin rights for 1 hour after a passkey sign-in."
+        );
+        assert_eq!(
+            super::admin_window_message(
+                &json!({"admin_window_minutes": 45}),
+                "security.admin-window.update"
+            ),
+            "A browser now keeps admin rights for 45 minutes after a passkey sign-in."
+        );
+    }
+
+    /// Not signed in names the server and gives the exact sign-in command (#794).
+    #[test]
+    fn missing_key_names_the_server_and_the_sign_in_command() {
+        let failure = super::credential_failure(
+            crate::sign_in::ApiCredentialError::Missing,
+            Some("https://infra.example.org"),
+        );
+        assert_eq!(
+            failure.message,
+            "This device is not signed in to https://infra.example.org. Sign in once and approve with your passkey."
+        );
+        assert_eq!(
+            failure.next.as_deref(),
+            Some("infraternal sign-in https://infra.example.org")
+        );
+        let unknown = super::credential_failure(crate::sign_in::ApiCredentialError::Missing, None);
+        assert!(
+            unknown
+                .next
+                .is_some_and(|next| next.starts_with("infraternal sign-in"))
+        );
+    }
 
     /// The public command can preview a key revoke without sending confirmation.
     #[test]
