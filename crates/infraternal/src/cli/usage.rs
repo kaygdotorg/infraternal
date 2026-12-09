@@ -190,6 +190,17 @@ pub fn help_result(root: &Command, args: &[String], error: &clap::Error) -> Comm
     )
 }
 
+/// Whether `word` under `path` is a command this build leaves out only because the host
+/// is not Linux.
+///
+/// The mesh node actions (`peers`, `routes`) are bound on Linux only for now; elsewhere
+/// the mesh plugin has just its service actions (status, up, down). Without this, a person
+/// who runs `infraternal mesh peers` on a Mac reads that the command does not exist
+/// (#833, docs/CLI 18073a877b). `linux` is passed in so tests cover both answers.
+fn linux_only_here(path: &[String], word: &str, linux: bool) -> bool {
+    !linux && matches!(path, [only] if only == "mesh") && matches!(word, "peers" | "routes")
+}
+
 /// Build the envelope for a parse failure of the typed `args` (without the program name).
 ///
 /// The result is `Refused` and carries a plain sentence naming the command and the argument at
@@ -231,6 +242,11 @@ pub fn result(root: &Command, args: &[String], error: &clap::Error) -> CommandRe
             (None, None) => format!("{shown} was given an argument it does not accept."),
         },
         ErrorKind::InvalidSubcommand => match (&word, &suggestion) {
+            (Some(word), _) if linux_only_here(&path, word, cfg!(target_os = "linux")) => {
+                format!(
+                    "{shown} {word} works on Linux only for now. On this host, use {shown} status, up or down."
+                )
+            }
             (Some(word), Some(suggestion)) => {
                 format!("{shown} has no command {word}. Did you mean {suggestion}?")
             }
@@ -285,7 +301,7 @@ mod tests {
 
     use clap::{Arg, ArgAction, Command};
 
-    use super::{asks_for_missing_server, result};
+    use super::{asks_for_missing_server, linux_only_here, result};
 
     /// Plain text output for checking what a person would read.
     const PLAIN: super::super::output::RenderOptions = super::super::output::RenderOptions {
@@ -468,5 +484,39 @@ mod tests {
             &["server".to_owned()],
             error.kind()
         ));
+    }
+
+    /// `mesh peers` and `mesh routes` on a host without them say they are Linux-only,
+    /// instead of claiming the command does not exist (#833). Other words and Linux
+    /// keep the usual answer.
+    #[test]
+    fn linux_only_mesh_commands_say_so_elsewhere() {
+        let mesh = ["mesh".to_owned()];
+        assert!(linux_only_here(&mesh, "peers", false));
+        assert!(linux_only_here(&mesh, "routes", false));
+        assert!(!linux_only_here(&mesh, "peers", true));
+        assert!(!linux_only_here(&mesh, "pears", false));
+        assert!(!linux_only_here(&["hosts".to_owned()], "peers", false));
+
+        let root = Command::new("infraternal").subcommand(
+            Command::new("mesh")
+                .subcommand(Command::new("status"))
+                .subcommand(Command::new("up"))
+                .subcommand(Command::new("down")),
+        );
+        let args = vec!["mesh".to_owned(), "peers".to_owned()];
+        let error = root
+            .clone()
+            .try_get_matches_from(std::iter::once("infraternal".to_owned()).chain(args.clone()))
+            .expect_err("peers is not bound in this tree");
+        let message = result(&root, &args, &error).message;
+        if cfg!(target_os = "linux") {
+            assert_eq!(message, "infraternal mesh has no command peers.");
+        } else {
+            assert_eq!(
+                message,
+                "infraternal mesh peers works on Linux only for now. On this host, use infraternal mesh status, up or down."
+            );
+        }
     }
 }
