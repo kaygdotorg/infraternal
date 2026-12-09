@@ -234,6 +234,10 @@ const LEASE_TTL_SECS: i64 = 60;
 const NODE_CALL_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 /// Time a lease's pair has to link on the relay before the bridge gives the node link up.
 const LINK_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+/// Node datagrams queued for one browser while its relay stream has no room. A browser that lets
+/// this fill has stopped reading; its pair is unlinked so it cannot hold up the bridge's other
+/// pairs (each at most 1,500 bytes, so at most ~384 KiB per pair).
+const TO_BROWSER_QUEUE: usize = 256;
 
 /// Leases issued and datagrams carried, for the proof counters and the operator log.
 pub(crate) static LEASES_ISSUED: AtomicUsize = AtomicUsize::new(0);
@@ -628,6 +632,11 @@ struct Pair {
     agent: crate::embedded::EmbeddedAgent,
     /// The relay link once both ends asked for the token.
     relay: Option<LinkId>,
+    /// The browser's own queue once linked; its writer task waits for the relay's room so the
+    /// bridge loop never does.
+    to_browser: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    /// Stops that writer task.
+    writer: Option<tokio::task::AbortHandle>,
     /// When the pair must have linked by.
     deadline: tokio::time::Instant,
     /// Stops the task that reads the node's datagrams for this pair.
@@ -657,7 +666,7 @@ async fn run_bridge(
                     None => break,
                     Some(BridgeCommand::Add { token, link, agent, mut from_node }) => {
                         if !peer.link(token) {
-                            close_pair(Pair { link, agent, relay: None, deadline: tokio::time::Instant::now(), reader: tokio::spawn(async {}).abort_handle() });
+                            close_pair(Pair { link, agent, relay: None, to_browser: None, writer: None, deadline: tokio::time::Instant::now(), reader: tokio::spawn(async {}).abort_handle() });
                             continue;
                         }
                         let forward = to_relay.clone();
@@ -671,7 +680,7 @@ async fn run_bridge(
                             let _ = forward.send((token, Vec::new())).await;
                         })
                         .abort_handle();
-                        pairs.insert(token, Pair { link, agent, relay: None, deadline: tokio::time::Instant::now() + LINK_TIME, reader });
+                        pairs.insert(token, Pair { link, agent, relay: None, to_browser: None, writer: None, deadline: tokio::time::Instant::now() + LINK_TIME, reader });
                     }
                     Some(BridgeCommand::Remove(token)) => {
                         if let Some(pair) = pairs.remove(&token) {
@@ -686,6 +695,20 @@ async fn run_bridge(
                         if let Some(pair) = pairs.get_mut(&token) {
                             pair.relay = Some(id);
                             by_relay.insert(id.0, token);
+                            let (queue, mut queued) = tokio::sync::mpsc::channel::<Vec<u8>>(TO_BROWSER_QUEUE);
+                            let sender = peer.sender();
+                            pair.writer = Some(
+                                tokio::spawn(async move {
+                                    while let Some(bytes) = queued.recv().await {
+                                        // Waits for this browser's room only; ends with the link.
+                                        if !sender.send_datagram_async(id, &bytes).await {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .abort_handle(),
+                            );
+                            pair.to_browser = Some(queue);
                         }
                     }
                     Some(LocalRelayEvent::Notice(Notice::Unlinked { token })) => {
@@ -721,9 +744,21 @@ async fn run_bridge(
                         }
                         continue;
                     }
-                    if let Some(id) = pairs.get(&token).and_then(|pair| pair.relay) {
+                    let Some(queue) = pairs.get(&token).and_then(|pair| pair.to_browser.as_ref()) else {
+                        // Not linked yet: the browser has not reached the relay, nothing to carry.
+                        continue;
+                    };
+                    // Never waits here: one browser that stops reading must not stall the
+                    // others, new leases or teardown. A full (or ended) queue unlinks its pair.
+                    if queue.try_send(bytes).is_ok() {
                         DATAGRAMS_TO_BROWSERS.fetch_add(1, Ordering::Relaxed);
-                        peer.send_datagram_async(id, &bytes).await;
+                    } else if let Some(pair) = pairs.remove(&token) {
+                        if let Some(id) = pair.relay {
+                            by_relay.remove(&id.0);
+                        }
+                        eprintln!("Browser mesh link {} unlinked: its browser stopped reading", pair.link);
+                        let _ = peer.unlink(token);
+                        close_pair(pair);
                     }
                 }
                 () = async {
@@ -762,6 +797,9 @@ async fn run_bridge(
 #[cfg(feature = "remote")]
 fn close_pair(pair: Pair) {
     pair.reader.abort();
+    if let Some(writer) = &pair.writer {
+        writer.abort();
+    }
     pair.agent.forget_browser_link(pair.link);
     tokio::spawn(async move {
         let input = serde_json::to_vec(&json!({ "link": pair.link })).unwrap_or_default();
@@ -1472,5 +1510,75 @@ mod tests {
             .unwrap();
         assert!(matches!(reply, ClientMessage::Binary(bytes) if bytes.ends_with(b"reply")));
         server.abort();
+    }
+
+    /// Wait until `browser` hears that its pair linked.
+    #[cfg(feature = "remote")]
+    async fn linked(browser: &mut LocalRelayPeer) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    browser.recv_notice().await,
+                    Some(Notice::Linked { .. }) | None
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the pair links");
+    }
+
+    /// One browser that stops reading its relay stream must not hold up the node's other mesh
+    /// terminals: a live browser on the same node keeps receiving, the stalled one is unlinked,
+    /// and a pair that ends afterwards is still torn down. Before per-pair queues the bridge
+    /// waited inside its loop for the stalled browser's room and every pair froze.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn a_stalled_browser_is_unlinked_without_stalling_the_others() {
+        let relay = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let bridge = NodeBridge::start(relay.attach_local_peer(HostId([1; 16])).unwrap());
+        let (local, _node_end) = tokio::net::UnixStream::pair().unwrap();
+        let agent = crate::embedded::EmbeddedAgent::from_test_socket(local);
+        let mut stalled = relay.attach_local_peer(HostId([2; 16])).unwrap();
+        let mut live = relay.attach_local_peer(HostId([3; 16])).unwrap();
+        let (stalled_tx, stalled_rx) = tokio::sync::mpsc::channel(8_192);
+        let (live_tx, live_rx) = tokio::sync::mpsc::channel(64);
+        assert!(bridge.add(Token([2; 16]), 2, agent.clone(), stalled_rx));
+        assert!(bridge.add(Token([3; 16]), 3, agent.clone(), live_rx));
+        assert!(stalled.link(Token([2; 16])));
+        assert!(live.link(Token([3; 16])));
+        linked(&mut stalled).await;
+        linked(&mut live).await;
+
+        // The stalled browser never reads a datagram; send it far more than every queue holds.
+        for _ in 0..4_096 {
+            stalled_tx.try_send(vec![0xaa; 1_200]).unwrap();
+        }
+        for round in 0..32_u8 {
+            live_tx.send(vec![round; 100]).await.unwrap();
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), live.recv_datagram())
+                .await
+                .expect("the live browser keeps receiving")
+                .unwrap();
+            assert_eq!(&got[4..], &[round; 100][..]);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !matches!(
+                stalled.recv_notice().await,
+                Some(Notice::Unlinked { .. }) | None
+            ) {}
+        })
+        .await
+        .expect("the stalled browser is unlinked");
+        tokio::time::timeout(std::time::Duration::from_secs(5), stalled_tx.closed())
+            .await
+            .expect("the stalled pair's node link is closed");
+
+        // Teardown still runs: the live browser leaving ends its pair on the node.
+        assert!(live.unlink(Token([3; 16])));
+        tokio::time::timeout(std::time::Duration::from_secs(5), live_tx.closed())
+            .await
+            .expect("the live pair is torn down after it ends");
     }
 }

@@ -1828,12 +1828,18 @@ impl LocalRelayPeer {
 
     /// Forward one `WireGuard` ciphertext datagram with async backpressure to stream peers.
     pub async fn send_datagram_async(&self, link_id: LinkId, ciphertext: &[u8]) -> bool {
-        let mut frame = Vec::with_capacity(wire::HEADER + ciphertext.len());
-        frame.extend_from_slice(&link_id.0.to_be_bytes());
-        frame.extend_from_slice(ciphertext);
-        self.shared
-            .forward_async(self.id, bytes::Bytes::from(frame))
-            .await
+        self.sender().send_datagram_async(link_id, ciphertext).await
+    }
+
+    /// A handle that forwards this peer's datagrams from other tasks, so one slow link can wait
+    /// for its own room while the peer keeps receiving and serving its other links. It forwards
+    /// only while this peer is registered and only over links this peer is part of.
+    #[must_use]
+    pub fn sender(&self) -> LocalRelaySender {
+        LocalRelaySender {
+            shared: Arc::clone(&self.shared),
+            id: self.id,
+        }
     }
 
     /// Wait for the next control notice (`Linked` / `Unlinked`), or `None` if closed.
@@ -1860,6 +1866,28 @@ impl LocalRelayPeer {
             packet = self.datagrams.recv() => packet.map(LocalRelayEvent::Datagram),
             _ = self.closing.changed() => None,
         }
+    }
+}
+
+/// The sending half of a [`LocalRelayPeer`], cloneable into per-link tasks
+/// ([`LocalRelayPeer::sender`]). It carries no authority of its own: the relay checks every
+/// datagram against the peer's links, and once the peer is dropped nothing it sends is forwarded.
+#[derive(Clone)]
+pub struct LocalRelaySender {
+    shared: Arc<Shared>,
+    id: ConnectionId,
+}
+
+impl LocalRelaySender {
+    /// Forward one `WireGuard` ciphertext datagram over `link_id`, waiting for the receiving
+    /// leg's room (no silent drop). Returns `false` once the link ended or the target closed.
+    pub async fn send_datagram_async(&self, link_id: LinkId, ciphertext: &[u8]) -> bool {
+        let mut frame = Vec::with_capacity(wire::HEADER + ciphertext.len());
+        frame.extend_from_slice(&link_id.0.to_be_bytes());
+        frame.extend_from_slice(ciphertext);
+        self.shared
+            .forward_async(self.id, bytes::Bytes::from(frame))
+            .await
     }
 }
 
