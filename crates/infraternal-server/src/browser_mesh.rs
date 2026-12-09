@@ -439,6 +439,14 @@ async fn issue_for_node(
     lease: Lease<'_>,
 ) -> Result<serde_json::Value, StatusCode> {
     let host = lease.host;
+    // Read before the checks below: a revision applied after this point is re-checked when the
+    // pair reaches its bridge.
+    let revision = *terminals
+        .remote_hosts()
+        .grant_keys()
+        .ends()
+        .subscribe_applied()
+        .borrow();
     let terminal =
         crate::websocket::browser_terminal(terminals, lease.user, lease.token, host, lease.attach)
             .await
@@ -492,6 +500,7 @@ async fn issue_for_node(
         Holder {
             person: lease.user.to_owned(),
             session: terminal.session,
+            revision,
         },
     ) else {
         close_node(agent, opened.link).await;
@@ -639,6 +648,10 @@ pub(crate) struct Holder {
     pub(crate) person: String,
     /// The terminal session the link opened or attached.
     pub(crate) session: uuid::Uuid,
+    /// The rule revision already applied when the lease began its checks. A pair that reaches
+    /// its bridge after a newer one was applied is checked again at once, so a rule withdrawn
+    /// while the lease was being issued is never missed.
+    pub(crate) revision: i64,
 }
 
 /// The login rules a bridge follows: a receiver that changes each time a rule revision has been
@@ -793,6 +806,13 @@ async fn run_bridge(
                             let _ = forward.send((token, Vec::new())).await;
                         })
                         .abort_handle();
+                        // A rule revision applied since the lease began its checks may already
+                        // withdraw this terminal: check it now rather than wait for the next one.
+                        if let (Some(applied), Some(ends)) = (applied.as_ref(), ends.as_ref())
+                            && *applied.borrow() != holder.revision
+                        {
+                            check_rules(Arc::clone(ends), host, vec![(token, holder.clone())], withdraw.clone());
+                        }
                         pairs.insert(token, Pair { link, agent, relay: None, to_browser: None, writer: None, holder, deadline: tokio::time::Instant::now() + LINK_TIME, reader });
                     }
                     Some(BridgeCommand::Remove(token)) => {
@@ -818,19 +838,7 @@ async fn run_bridge(
                     // A verdict that could not be read changes nothing until the next revision.
                     let checks: Vec<(Token, Holder)> =
                         pairs.iter().map(|(token, pair)| (*token, pair.holder.clone())).collect();
-                    let ends = Arc::clone(ends);
-                    let withdraw = withdraw.clone();
-                    let host = uuid::Uuid::from_bytes(host);
-                    tokio::spawn(async move {
-                        for (token, holder) in checks {
-                            let verdict = ends
-                                .account_verdict(&holder.person, host, holder.session.into_bytes())
-                                .await;
-                            if verdict == Some(false) && withdraw.send(token).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
+                    check_rules(Arc::clone(ends), host, checks, withdraw.clone());
                 }
                 Some(token) = withdrawn.recv() => {
                     // The host's login rules no longer allow this terminal: end it, as the server
@@ -953,6 +961,30 @@ async fn run_bridge(
         drop(peer);
         drop(bridges);
     }
+}
+
+/// Ask, for each pair in `checks`, whether the person's login rules still allow the account its
+/// shell on `host` runs as (`account_verdict`, the server path's question), and send the token of
+/// every pair answered "no" to `withdraw`. Runs in its own task so database reads never hold up
+/// the bridge loop; a verdict that could not be read withdraws nothing.
+#[cfg(feature = "remote")]
+fn check_rules(
+    ends: Arc<crate::node_sign_in::NodeEnds>,
+    host: [u8; 16],
+    checks: Vec<(Token, Holder)>,
+    withdraw: tokio::sync::mpsc::Sender<Token>,
+) {
+    let host = uuid::Uuid::from_bytes(host);
+    tokio::spawn(async move {
+        for (token, holder) in checks {
+            let verdict = ends
+                .account_verdict(&holder.person, host, holder.session.into_bytes())
+                .await;
+            if verdict == Some(false) && withdraw.send(token).await.is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// End a pair on the node: stop reading its datagrams and close its link there.
@@ -1680,6 +1712,7 @@ mod tests {
         Holder {
             person: uuid::Uuid::nil().to_string(),
             session: uuid::Uuid::nil(),
+            revision: 0,
         }
     }
 
@@ -1810,38 +1843,49 @@ mod tests {
         );
     }
 
-    /// When the host's login rules change, a mesh terminal whose account the person may no
-    /// longer use ends, as a server-path terminal does, while one whose account is still allowed
-    /// keeps flowing (#580 Q4, owner 2026-12-09: "yup"). Before, a mesh terminal outlived every
-    /// rule change until its tab closed.
+    /// A person who owns one host with two shells on record, running as "kayg" and "other",
+    /// and whose login rules allow exactly those two named accounts.
     #[cfg(feature = "remote")]
-    #[tokio::test]
-    async fn a_login_rule_change_ends_the_mesh_terminals_it_withdraws() {
-        let (auth, person, _, _) = test_auth_and_session().await;
-        let pool = auth.pool().clone();
-        let host = uuid::Uuid::new_v4();
-        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES (?,?,'rootful',0,unixepoch())")
-            .bind(host.as_bytes().as_slice())
-            .bind(&person)
-            .execute(&pool)
-            .await
-            .unwrap();
-        // Two shells: one runs as "kayg", one as "other"; the person may use both for now.
-        let (kayg, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        for (session, account) in [(kayg, "kayg"), (other, "other")] {
-            sqlx::query("INSERT INTO node_shells(session,host,person,account,created_at) VALUES (?,?,?,?,unixepoch())")
-                .bind(session.as_bytes().as_slice())
+    struct RuleFixture {
+        pool: sqlx::SqlitePool,
+        person: String,
+        host: uuid::Uuid,
+        /// The shell running as "kayg".
+        kayg: uuid::Uuid,
+        /// The shell running as "other".
+        other: uuid::Uuid,
+    }
+
+    #[cfg(feature = "remote")]
+    impl RuleFixture {
+        /// Create the person, the host, both shells and the two rules.
+        async fn new() -> Self {
+            let (auth, person, _, _) = test_auth_and_session().await;
+            let pool = auth.pool().clone();
+            let host = uuid::Uuid::new_v4();
+            sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES (?,?,'rootful',0,unixepoch())")
                 .bind(host.as_bytes().as_slice())
                 .bind(&person)
-                .bind(account)
                 .execute(&pool)
                 .await
                 .unwrap();
-        }
-        let allow = |account: &'static str| {
-            let pool = pool.clone();
-            let person = person.clone();
-            async move {
+            let (kayg, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+            for (session, account) in [(kayg, "kayg"), (other, "other")] {
+                sqlx::query("INSERT INTO node_shells(session,host,person,account,created_at) VALUES (?,?,?,?,unixepoch())")
+                    .bind(session.as_bytes().as_slice())
+                    .bind(host.as_bytes().as_slice())
+                    .bind(&person)
+                    .bind(account)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("DELETE FROM login_rules WHERE subject=?")
+                .bind(&person)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for account in ["kayg", "other"] {
                 sqlx::query("INSERT INTO login_rules (subject, account_kind, account, host_id, created_at) VALUES (?, 'named', ?, NULL, unixepoch())")
                     .bind(&person)
                     .bind(account)
@@ -1849,15 +1893,35 @@ mod tests {
                     .await
                     .unwrap();
             }
-        };
-        sqlx::query("DELETE FROM login_rules WHERE subject=?")
-            .bind(&person)
-            .execute(&pool)
-            .await
-            .unwrap();
-        allow("kayg").await;
-        allow("other").await;
+            Self {
+                pool,
+                person,
+                host,
+                kayg,
+                other,
+            }
+        }
 
+        /// Take the "kayg" account away from the person.
+        async fn withdraw_kayg(&self) {
+            sqlx::query("DELETE FROM login_rules WHERE subject=? AND account='kayg'")
+                .bind(&self.person)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// When the host's login rules change, a mesh terminal whose account the person may no
+    /// longer use ends, as a server-path terminal does, while one whose account is still allowed
+    /// keeps flowing (#580 Q4, owner 2026-12-09: "yup"). Before, a mesh terminal outlived every
+    /// rule change until its tab closed.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn a_login_rule_change_ends_the_mesh_terminals_it_withdraws() {
+        let fixture = RuleFixture::new().await;
+        let (pool, person, host) = (fixture.pool.clone(), fixture.person.clone(), fixture.host);
+        let (kayg, other) = (fixture.kayg, fixture.other);
         let ends = crate::node_sign_in::NodeEnds::on(pool.clone());
         let (revision, applied) = tokio::sync::watch::channel(0_i64);
         let relay = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
@@ -1879,6 +1943,7 @@ mod tests {
             let holder = |session| Holder {
                 person: person.clone(),
                 session,
+                revision: 0,
             };
             assert!(bridge.add(Token([2; 16]), 2, agent.clone(), withdrawn_rx, holder(kayg)));
             assert!(bridge.add(Token([3; 16]), 3, agent, kept_rx, holder(other)));
@@ -1890,11 +1955,7 @@ mod tests {
         linked(&mut kept).await;
 
         // The owner takes "kayg" away; the rule engine applies the new revision.
-        sqlx::query("DELETE FROM login_rules WHERE subject=? AND account='kayg'")
-            .bind(&person)
-            .execute(&pool)
-            .await
-            .unwrap();
+        fixture.withdraw_kayg().await;
         revision.send(1).unwrap();
 
         tokio::time::timeout(std::time::Duration::from_secs(5), withdrawn_tx.closed())
@@ -1916,5 +1977,50 @@ mod tests {
             .unwrap();
         assert_eq!(&got[4..], b"still here");
         assert!(!kept_tx.is_closed());
+    }
+
+    /// A rule revision applied while a lease was being issued (after its checks, before its pair
+    /// reached the bridge) still ends that terminal: the pair carries the revision its lease saw,
+    /// and the bridge checks it again when a newer one has been applied. Before, such a pair was
+    /// checked only at the next revision, so it could live on under a withdrawn rule.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn a_rule_withdrawn_while_the_lease_was_issued_still_ends_the_terminal() {
+        let fixture = RuleFixture::new().await;
+        // The lease checked under revision 0; "kayg" is withdrawn and revision 1 applied before
+        // the pair reaches a bridge that subscribed only after that.
+        fixture.withdraw_kayg().await;
+        let (revision, _) = tokio::sync::watch::channel(0_i64);
+        revision.send_replace(1);
+        let applied = revision.subscribe();
+        let ends = crate::node_sign_in::NodeEnds::on(fixture.pool.clone());
+        let relay = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let registry = Bridges::default();
+        let (local, _node_end) = tokio::net::UnixStream::pair().unwrap();
+        let agent = crate::embedded::EmbeddedAgent::from_test_socket(local);
+        let browser = relay.attach_local_peer(HostId([2; 16])).unwrap();
+        let (node_tx, node_rx) = tokio::sync::mpsc::channel(8);
+        {
+            let mut bridges = registry.lock().unwrap();
+            let bridge = NodeBridge::start(
+                relay
+                    .attach_local_peer(HostId(fixture.host.into_bytes()))
+                    .unwrap(),
+                Arc::clone(&registry),
+                fixture.host.into_bytes(),
+                Some(RuleWatch { applied, ends }),
+            );
+            let holder = Holder {
+                person: fixture.person.clone(),
+                session: fixture.kayg,
+                revision: 0,
+            };
+            assert!(bridge.add(Token([2; 16]), 2, agent, node_rx, holder));
+            bridges.insert(fixture.host.into_bytes(), bridge);
+        }
+        assert!(browser.link(Token([2; 16])));
+        tokio::time::timeout(std::time::Duration::from_secs(5), node_tx.closed())
+            .await
+            .expect("the terminal the newer revision withdrew ends");
     }
 }
