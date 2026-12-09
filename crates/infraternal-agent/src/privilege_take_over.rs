@@ -87,7 +87,7 @@ pub async fn execute(input: &[u8]) -> io::Result<Vec<u8>> {
         .arg(COMMAND)
         .arg(&request.host)
         .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("PATH", crate::privilege_relay_host::ROOT_PATH)
         .env("LANG", "C")
         .env("LC_ALL", "C")
         .env("HOME", &account.dir)
@@ -181,14 +181,20 @@ async fn run_cleanup_unit(
                 "--wait",
                 "--service-type=exec",
                 "--property=RuntimeMaxSec=240s",
-                "--unit",
             ])
+            // The cleanup's uninstall steps are shell: on NixOS the manager's
+            // own PATH has no coreutils (#795).
+            .arg(format!(
+                "--setenv=PATH={}",
+                crate::privilege_relay_host::ROOT_PATH
+            ))
+            .arg("--unit")
             .arg(unit)
             .arg("--")
             .arg(executable)
             .args(args)
             .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("PATH", crate::privilege_relay_host::ROOT_PATH)
             .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

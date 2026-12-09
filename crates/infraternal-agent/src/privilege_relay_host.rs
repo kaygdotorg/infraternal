@@ -679,6 +679,9 @@ impl GuardCommandRunner for SystemdGuardCommandRunner {
                         OsString::from("--quiet"),
                         OsString::from("--collect"),
                         OsString::from("--service-type=exec"),
+                        // The undo runs the install's rollback, a shell script:
+                        // the manager's own PATH has no coreutils on NixOS.
+                        OsString::from(format!("--setenv=PATH={ROOT_PATH}")),
                         OsString::from("--unit"),
                         watcher,
                         OsString::from("/bin/sh"),
@@ -699,6 +702,17 @@ impl GuardCommandRunner for SystemdGuardCommandRunner {
         checked_status(systemctl, args, operation).await
     }
 }
+
+/// The `PATH` that every root step of a root upgrade runs with (#795).
+///
+/// Root steps never search the account's `PATH`. They get this fixed list of
+/// root-owned folders instead. The usual folders come first, so nothing changes
+/// on other distributions. NixOS has none of the usual tools there: its
+/// coreutils, util-linux and systemd sit behind `/run/current-system/sw/bin`, a
+/// link to the active system generation that only root can change. It comes
+/// last, so it is used only where the usual folders lack a tool. Elsewhere it
+/// does not exist, and only root could create it, because `/run` is root's.
+pub const ROOT_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin";
 
 /// Resolve a small fixed set of root-owned systemd executables.
 pub(crate) fn fixed_root_binary(name: &str) -> io::Result<PathBuf> {
@@ -758,7 +772,7 @@ async fn checked_status(program: PathBuf, args: Vec<OsString>, operation: &str) 
         tokio::process::Command::new(program)
             .args(args)
             .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("PATH", ROOT_PATH)
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .current_dir("/")
@@ -791,7 +805,7 @@ async fn checked_output(
         tokio::process::Command::new(program)
             .args(args)
             .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("PATH", ROOT_PATH)
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .current_dir("/")
@@ -1228,7 +1242,7 @@ async fn run_rollback(script: &str) -> io::Result<()> {
         .arg("-c")
         .arg(script)
         .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("PATH", ROOT_PATH)
         .env("HOME", "/root")
         .env("LANG", "C")
         .env("LC_ALL", "C")
@@ -1301,7 +1315,7 @@ fn open(channel: u32, script: &str, out: mpsc::Sender<Frame>) -> Channel {
         .arg("-c")
         .arg(script)
         .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("PATH", ROOT_PATH)
         .env("HOME", "/root")
         .env("LANG", "C")
         .env("LC_ALL", "C")

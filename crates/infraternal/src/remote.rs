@@ -2393,7 +2393,7 @@ pub(crate) fn promotion_abandon_if_requested() -> Option<std::process::ExitCode>
             .arg("-c")
             .arg(&rollback)
             .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("PATH", infraternal_agent::privilege_relay_host::ROOT_PATH)
             .env("HOME", "/root")
             .env("LANG", "C")
             .env("LC_ALL", "C")

@@ -178,7 +178,7 @@ async fn quiet(program: &str, args: &[&str]) -> Option<(bool, String)> {
         tokio::process::Command::new(program)
             .args(args)
             .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("PATH", crate::privilege_relay_host::ROOT_PATH)
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .stdin(std::process::Stdio::null())

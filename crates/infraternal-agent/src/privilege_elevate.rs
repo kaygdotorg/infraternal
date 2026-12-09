@@ -316,12 +316,13 @@ fn trim_end(bytes: &[u8]) -> &[u8] {
 /// the disk (P3-1); either refusal reads as a digest mismatch.
 #[must_use]
 pub fn snippet() -> String {
+    use crate::privilege_relay_host::ROOT_PATH;
     format!(
         r#"set -eu
 printf '%s_%s\n' INFRATERNAL_PRIVILEGE ROOT
 cd /
 umask 077
-PATH=/usr/sbin:/usr/bin:/sbin:/bin
+PATH={ROOT_PATH}
 export PATH LANG=C LC_ALL=C
 base=/run
 while read -r _ point _ options _; do
@@ -587,7 +588,7 @@ async fn run(
     command
         .args(argv)
         .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("PATH", crate::privilege_relay_host::ROOT_PATH)
         .env("LANG", "C")
         .env("LC_ALL", "C")
         .stdin(slave(&pty.slave)?)
