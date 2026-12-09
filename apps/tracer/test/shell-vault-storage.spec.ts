@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+/**
+ * Where a vault is kept (#830 S3, the D452 mockup): New vault's "Store on" choice and a host page's "Store vaults on this host"
+ * switch. It runs against the preview build with `?storage=`, whose in-memory stand-in says which hosts store vaults:
+ * `none`, `one` (build-01, keeping 3 vaults) or `two` (build-01 and nix-cache, which keeps none).
+ *
+ * The rules it holds: the choice offers only hosts that store vaults; one such host comes chosen; with two nothing is chosen and
+ * Create waits for the owner's pick, so the app never picks between them; with none the form says so and offers the hosts' pages.
+ * On the host page, turning storage off while vaults are kept there asks first and Keep on leaves it on, and an offline host's
+ * switch cannot change. The pure rule is unit-tested in `store-on-choice.test.ts`.
+ */
+import { expect, test, type Page } from "playwright/test";
+
+/** Opens the shell at `hash` with the mesh served and the storage scene `scene`, optionally with `offline` already dropped. */
+async function open(page: Page, scene: "none" | "one" | "two", hash: string, offline = ""): Promise<void> {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("about:blank");
+  await page.request.post("/__mock/reset");
+  await page.request.post("/__mock/mesh", { data: { grants: [] } });
+  if (offline) await page.request.post("/__mock/mesh/node", { data: { name: offline, state: "offline" } });
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.goto(`/?mock=1&proto=product&fresh=1&theme=ink&storage=${scene}${hash}`);
+  await expect(page.locator(".sh-content").first()).toBeVisible({ timeout: 20_000 });
+}
+
+/** Opens New vault from the Secrets page and waits for its form. */
+async function newVault(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "New vault" }).first().click();
+  await expect(page.getByText("Store on", { exact: true }).first()).toBeVisible();
+}
+
+/** The "Store on" rows, as hosts by name. */
+const storeOnRows = (page: Page) => page.locator(".ui-grouped-section").filter({ has: page.getByText("Store on", { exact: true }) }).locator(".ui-grouped-row");
+const create = (page: Page) => page.locator(".sh-new-vault-actions").getByRole("button", { name: "Create" });
+/** The chosen "Store on" row: the list's one selected row. */
+const selected = (page: Page) => storeOnRows(page).and(page.locator("[data-selected=\"true\"]"));
+
+test("with two hosts storing vaults nothing is chosen and Create waits for the owner's pick", async ({ page }) => {
+  await open(page, "two", "#/secrets");
+  await newVault(page);
+  await expect(storeOnRows(page)).toHaveCount(2);
+  await expect(storeOnRows(page).filter({ hasText: "build-01" })).toHaveCount(1);
+  await expect(storeOnRows(page).filter({ hasText: "nix-cache" })).toHaveCount(1);
+  // Hosts that do not store vaults are not offered.
+  await expect(storeOnRows(page).filter({ hasText: "edge-arm" })).toHaveCount(0);
+  await page.getByLabel("Vault name").fill("Family");
+  await expect(selected(page)).toHaveCount(0);
+  await expect(create(page)).toBeDisabled();
+  await storeOnRows(page).filter({ hasText: "nix-cache" }).click();
+  await expect(selected(page)).toHaveCount(1);
+  await expect(selected(page)).toContainText("nix-cache");
+  await expect(create(page)).toBeEnabled();
+});
+
+test("with one host storing vaults it comes chosen, and Create needs only a name", async ({ page }) => {
+  await open(page, "one", "#/secrets");
+  await newVault(page);
+  await expect(storeOnRows(page)).toHaveCount(1);
+  await expect(selected(page)).toContainText("build-01");
+  await expect(create(page)).toBeDisabled();
+  await page.getByLabel("Vault name").fill("Family");
+  await expect(create(page)).toBeEnabled();
+});
+
+test("with no host storing vaults the form says so, offers the hosts' pages and no Create", async ({ page }) => {
+  await open(page, "none", "#/secrets");
+  await newVault(page);
+  await expect(page.getByText("No host stores vaults yet.")).toBeVisible();
+  await expect(page.getByText("Turn it on for a host", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Vault name")).toHaveCount(0);
+  await expect(create(page)).toBeHidden();
+  // A host's row opens its page, where the storage switch is.
+  await page.locator(".sh-content .ui-grouped-row").filter({ hasText: "nix-cache" }).first().click();
+  await expect(page.locator(".ui-setting[data-setting=\"host-role-vaults\"]")).toBeVisible();
+});
+
+test("a host keeping vaults asks before storage turns off, and Keep on leaves it on", async ({ page }) => {
+  await open(page, "one", "#/mesh/nodes/1");
+  const row = page.locator(".ui-setting[data-setting=\"host-role-vaults\"]");
+  await expect(row).toContainText("Keeps 3 of your vaults.");
+  const box = row.locator("input[type=checkbox]");
+  await expect(box).toBeChecked();
+  await row.locator(".ui-switch").click();
+  await expect(page.getByText("Stop storing vaults on build-01?")).toBeVisible();
+  await expect(page.getByText("Your 3 vaults stay on build-01, but no device can open or change them until you turn this back on.")).toBeVisible();
+  await page.getByRole("button", { name: "Keep on" }).click();
+  await expect(box).toBeChecked();
+  // The question leaves with its closing motion before it is asked again.
+  await expect(page.locator("[id^=ui-confirm-tip]")).toHaveCount(0);
+  await row.locator(".ui-switch").click();
+  await page.getByRole("button", { name: "Turn off" }).click();
+  await expect(box).not.toBeChecked();
+  await expect(row).toContainText("3 of your vaults are still here, closed until you turn this on.");
+});
+
+test("an offline host's storage switch cannot change and says why", async ({ page }) => {
+  await open(page, "one", "#/mesh/nodes/1", "build-01");
+  const row = page.locator(".ui-setting[data-setting=\"host-role-vaults\"]");
+  await expect(row).toContainText("build-01 is offline, so this can't change now.");
+  await expect(row.locator("input[type=checkbox]")).toBeDisabled();
+});
