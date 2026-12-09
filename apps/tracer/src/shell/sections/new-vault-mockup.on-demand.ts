@@ -49,11 +49,16 @@ export interface NewVaultFormOptions {
 /** A form in progress: `finish(false)` takes it away without making anything. */
 export interface NewVaultForm { finish(commit: boolean): void }
 
-/** The few rules this mockup adds, injected while a form is open so none of it ships in the product's stylesheet. */
+/**
+ * The few rules this mockup adds, injected while a form is open so none of it ships in the product's stylesheet. The last one
+ * keeps "Turn it on for a host" one group gap under "Store on": inside one grouped list the flex gap already spaces the groups,
+ * and the heading's own top margin would double it (TASTE "a group heading adds no space of its own").
+ */
 const STYLE = `
 .sh-root .sh-content > .sh-new-vault-actions { display: flex; justify-content: flex-end; gap: var(--sh-space-8); margin: var(--sh-space-12) 0 var(--sh-group-gap); }
 .sh-root[data-phone] .sh-content > .sh-new-vault-actions .ui-btn { min-height: 2.75rem; min-width: 5.5rem; }
 .sh-root .sh-content > .sh-new-vault-name .ui-item-name { padding-inline: var(--sh-row-pad, 0.75rem); }
+.sh-root .sh-content > .sh-new-vault-hosts > .ui-grouped-section + .ui-grouped-section > .ui-kv-group:first-child { margin-top: 0; }
 `;
 
 /** The id prefix of a "turn it on" row, ahead of the host's node id. */
@@ -95,6 +100,7 @@ export function startNewVaultForm(options: NewVaultFormOptions): NewVaultForm {
     onOpen: (id) => { if (id.startsWith(TURN_ON)) openAt(id.slice(TURN_ON.length)); },
   });
 
+  picker.root.classList.add("sh-new-vault-hosts");
   const actions = el("div", "sh-new-vault-actions");
   const cancel = el("button", "ui-btn ui-btn-secondary", "Cancel");
   const create = el("button", "ui-btn ui-btn-primary", "Create");
