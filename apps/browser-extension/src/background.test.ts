@@ -23,6 +23,10 @@ let fetchStarted: ReturnType<typeof Promise.withResolvers<AbortSignal | null | u
 /** Separate the storage commit from its acknowledgment to the caller. */
 let finalWrite: { committed: ReturnType<typeof Promise.withResolvers<void>>; acknowledge: ReturnType<typeof Promise.withResolvers<void>> } | undefined;
 
+/** Every profile write, in order, so a test can see a write that a later one overwrote. */
+const writes: (Profile | undefined)[] = [];
+/** While set, every profile write waits for it, so later controls queue behind it. */
+let saveGate: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 /** How often the worker asked for the page bridge. */
 let bridgeRuns = 0;
 /** The browser's "access granted" listener the worker registered. */
@@ -56,8 +60,10 @@ mock.module("./browser", () => ({
 mock.module("./profile", () => ({
   async readProfile() { return stored; },
   async saveProfile(value?: Profile, signal?: AbortSignal) {
+    if (saveGate) await saveGate.promise;
     signal?.throwIfAborted();
     stored = value;
+    writes.push(value);
     if (finalWrite && value?.id && !value.paused) {
       finalWrite.committed.resolve();
       await finalWrite.acknowledge.promise;
@@ -381,3 +387,60 @@ test("choosing the same server again keeps the link; only a real change forgets 
   await drain();
   expect(stored).toBeUndefined();
 });
+
+/** Whether `promise` settles before pending callbacks drain. */
+async function settled(promise: Promise<unknown>): Promise<boolean> {
+  return Promise.race([promise.then(() => true), drain().then(() => false)]);
+}
+
+/** The chosen server becomes `next`, as the setup page's storage write tells the worker. */
+async function choose(next: string | undefined, before?: string): Promise<void> {
+  choiceChanged!({ deployment: { oldValue: before, newValue: next } }, "local");
+  await drain();
+}
+
+/** The address a server moves to in these tests. */
+const moved = "https://moved.example.test";
+
+test("a server change closes the old address's ports that have not named an action yet (review P2)", async () => {
+  await choose(origin, moved);
+  const idle = port();
+  await drain();
+  expect(await settled(idle.stopped)).toBe(false);
+  await choose(moved, origin);
+  expect(await settled(idle.stopped)).toBe(true);
+});
+
+test("after a server change, a port admitted for the old address cannot send another request (review P2)", async () => {
+  await choose(origin, moved);
+  const tab = port();
+  await drain();
+  // Forgetting the server altogether ends it the same way.
+  await choose(undefined, origin);
+  tab.send({ type: "identity" });
+  expect(await settled(tab.stopped)).toBe(true);
+  expect(await settled(tab.response)).toBe(false);
+  expect(stored).toBeUndefined();
+});
+
+test("a control from the old address queued behind a profile write cannot act after a server change (review P2)", async () => {
+  await choose(origin, moved);
+  stored = { ...key, id: profileId, paused: true };
+  saveGate = Promise.withResolvers<void>();
+  const resume = port();
+  resume.send({ type: "resume", id: profileId });
+  await drain();
+  // Queued behind the held resume write: a pause from the old address.
+  const pause = port();
+  pause.send({ type: "pause", id: profileId });
+  await drain();
+  writes.length = 0;
+  choiceChanged!({ deployment: { oldValue: origin, newValue: moved } }, "local");
+  saveGate.resolve();
+  saveGate = undefined;
+  for (let turn = 0; turn < 5; turn++) await drain();
+  expect(await settled(pause.response)).toBe(false);
+  // The resume already writing finished and the move wiped the key; the old address's pause never wrote.
+  expect(writes.map((profile) => profile && profile.paused)).toEqual([false, undefined]);
+});
+

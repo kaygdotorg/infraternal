@@ -10,6 +10,29 @@ import { createProfile, readProfile, saveProfile, sign, type Profile } from "./p
 /** Stop callbacks for open and still-admitting terminal ports. */
 const terminals = new Map<() => void, string>();
 
+/** Stop callbacks for every admitted port, with the server origin it was admitted for. */
+const admitted = new Map<() => void, string>();
+
+/**
+ * The chosen server's origin as this worker last learned it, kept in step synchronously so every message can be checked
+ * without a storage read. `known` turns true on the first read; from then on storage changes are the only writer.
+ */
+const chosen: { known: boolean; origin?: string } = { known: false };
+
+/** Whether ports admitted for `origin` may still act: false once the chosen server is known to be another, or none. */
+const stillChosen = (origin: string): boolean => !chosen.known || chosen.origin === origin;
+
+/**
+ * The chosen server changed to `origin` (or to none). Stop every port admitted for another origin: terminals, ports
+ * still naming their first action inside the opening deadline, and controls waiting behind a profile write. The
+ * per-message and per-control checks in `admit` cover work already past this sweep.
+ */
+function choiceChanged(origin: string | undefined): void {
+  chosen.known = true;
+  chosen.origin = origin;
+  for (const [stop, admittedFor] of [...admitted]) if (admittedFor !== origin) stop();
+}
+
 /** Serialize profile writes from multiple tabs so pause and sign-out cannot be lost. */
 let profileChange: Promise<unknown> = Promise.resolve();
 
@@ -221,7 +244,9 @@ function accept(port: Port): void {
   port.onDisconnect.addListener(() => { gone = true; release(); onDisconnect?.(); });
   void readDeployment().then((deployment) => {
     if (gone) return;
-    if (!deployment || sender !== deployment.origin) { drop(); return; }
+    // The first read seeds the synchronous copy; later reads may be an older cached answer, so they never overwrite it.
+    if (!chosen.known) { chosen.known = true; chosen.origin = deployment?.origin; }
+    if (!deployment || sender !== deployment.origin || !stillChosen(deployment.origin)) { drop(); return; }
     // `admit` takes over the count (`opening`) in the same turn, so the cap never sees a gap or a double count.
     release();
     admit({
@@ -258,15 +283,19 @@ function admit(port: Port, deployment: Deployment): void {
     else if (!holdLane) active[lane]--;
     cancel?.();
     terminals.delete(stop);
+    admitted.delete(stop);
     if (current) current.stop();
     else if (!disconnected) port.disconnect();
   };
+  admitted.set(stop, approvedOrigin);
   port.onDisconnect.addListener(() => {
     disconnected = true;
     stop();
   });
   port.onMessage.addListener((raw) => {
     if (closed) return;
+    // Checked on every message: the chosen server may have changed since this port was admitted.
+    if (!stillChosen(approvedOrigin)) { stop(); return; }
     const message = record(raw);
     if (!message) return;
     if (lane) {
@@ -299,6 +328,7 @@ function admit(port: Port, deployment: Deployment): void {
           if (!closed && lane) active[lane]--;
           closed = true;
           terminals.delete(stop);
+          admitted.delete(stop);
         }
         if (disconnected) return;
         try { port.postMessage(event); }
@@ -378,7 +408,12 @@ function admit(port: Port, deployment: Deployment): void {
       if (id !== undefined) stopTerminals(id);
     }
     holdLane = true;
-    const change = changeProfile(() => control(request, stoppedReceipt));
+    // A control can wait behind earlier profile writes. A server change among them ends its authority, even though an
+    // ordinary close of its tab does not (a sign-out from a closing tab must still apply).
+    const change = changeProfile(() => {
+      if (!stillChosen(approvedOrigin)) throw new Error("Browser profile changed");
+      return control(request, stoppedReceipt);
+    });
     void change.then(
       (result) => { if (!closed) port.postMessage({ type: "result", result }); },
       () => { if (!closed) port.postMessage({ type: "refused" }); },
@@ -417,8 +452,10 @@ extension.storage.onChanged.addListener((changes, area) => {
   if (area !== "local" || !("deployment" in changes)) return;
   // Saving the same server again is not a change: the link stays.
   if (changes.deployment?.oldValue === changes.deployment?.newValue) return;
+  const next = changes.deployment?.newValue;
   enrollment?.controller.abort();
   stopTerminals();
+  choiceChanged(typeof next === "string" ? next : undefined);
   void changeProfile(() => saveProfile()).catch(() => {});
   void ensureBridge().catch(() => {});
 });
