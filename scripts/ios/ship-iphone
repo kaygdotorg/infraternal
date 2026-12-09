@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# Build a signed ad hoc iPhone app from a pushed commit and deliver it (#726).
+#
+# One command for the whole path. Run it from any checkout:
+#
+#   scripts/ios/ship-iphone                  # HEAD, delivered through Speedflight
+#   scripts/ios/ship-iphone --deliver none   # build and export only
+#   scripts/ios/ship-iphone --deliver device # install with devicectl (phone on std)
+#
+# On Linux it copies `git archive` of HEAD to kayg@std over `netbird ssh` and
+# runs itself there, because Apple work happens only on std. On std it:
+#
+#   1. builds the Rust XCFrameworks (`build-xcframework`, which also runs the
+#      tunnel tests and a Simulator build);
+#   2. archives the app and its PacketTunnel extension for devices, signed
+#      with the team's development identity;
+#   3. exports an ad hoc IPA ("release-testing") with Xcode cloud signing
+#      through the App Store Connect key in ~/.config/asc;
+#   4. checks that both bundles carry the packet-tunnel entitlement and a
+#      profile that lists registered devices;
+#   5. delivers it.
+#
+# Secrets never pass through argv, logs or the repository:
+#   - the ASC key stays in ~/.config/asc; only its path reaches xcodebuild.
+#     Its key and issuer identifiers are read from files there and passed to
+#     xcodebuild (they are identifiers, not the key) but never printed;
+#   - the team identifier is read from the installed provisioning profile;
+#   - the Speedflight upload secret lives in ~/.config/infraternal/speedflight
+#     on std (mode 600, minted on first use). It travels to curl inside a
+#     config file on stdin, never on the command line. This secret belongs to
+#     infraternal alone; never reuse another app's.
+# xcodebuild's full output goes to a private log in the output directory;
+# stdout gets only the result lines.
+#
+# The source must be committed and pushed: the build page names the commit,
+# so it has to exist for everyone else too.
+set -euo pipefail
+
+deliver=speedflight
+commit=""
+branch=""
+while (($#)); do
+    case "$1" in
+    --deliver) deliver="$2"; shift 2 ;;
+    --commit) commit="$2"; shift 2 ;;
+    --branch) branch="$2"; shift 2 ;;
+    -h | --help) sed -n '2,35p' "$0"; exit 0 ;;
+    *) printf 'ship-iphone: unknown argument %s\n' "$1" >&2; exit 2 ;;
+    esac
+done
+case "$deliver" in speedflight | device | none) ;; *)
+    printf 'ship-iphone: --deliver takes speedflight, device or none\n' >&2; exit 2 ;;
+esac
+
+app_bundle_id="org.kayg.infraternal.ios"
+std_host="${INFRATERNAL_STD_HOST:-kayg@std}"
+
+# ---- Linux side: ship the pushed commit to std and run there --------------
+if [[ "$(uname -s)" != Darwin ]]; then
+    repo="$(git rev-parse --show-toplevel)"
+    cd "$repo"
+    if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+        printf 'ship-iphone: commit your changes first; the build names its commit\n' >&2
+        exit 1
+    fi
+    commit="$(git rev-parse HEAD)"
+    branch="$(git rev-parse --abbrev-ref HEAD)"
+    if [[ -z "$(git branch -r --contains "$commit" 2>/dev/null)" ]]; then
+        printf 'ship-iphone: push %s first; the build page links a commit others can fetch\n' "$commit" >&2
+        exit 1
+    fi
+    remote_dir="infraternal-jobs/ship-iphone/${commit:0:10}"
+    printf '==> copying %s (%s) to %s:~/%s\n' "${commit:0:10}" "$branch" "$std_host" "$remote_dir"
+    # netbird ssh: copying with scp fails silently on these hosts, so the
+    # archive goes through the session's stdin.
+    git archive --format=tar "$commit" | netbird ssh "$std_host" \
+        "rm -rf ~/$remote_dir && mkdir -p ~/$remote_dir/src && tar -x -C ~/$remote_dir/src"
+    exec netbird ssh "$std_host" \
+        "cd ~/$remote_dir/src && scripts/ios/ship-iphone --commit $commit --branch $branch --deliver $deliver"
+fi
+
+# ---- std side ---------------------------------------------------------------
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+[[ -n "$commit" ]] || { printf 'ship-iphone: on std, pass --commit (the Linux side does)\n' >&2; exit 2; }
+asc_dir="$HOME/.config/asc"
+out="$HOME/.cache/codex-scratch/ship-iphone/${commit:0:10}"
+mkdir -p "$out"
+chmod 700 "$out"
+log="$out/xcodebuild.log"
+: > "$log"
+
+asc_key="$(find "$asc_dir" -maxdepth 1 -name 'AuthKey_*.p8' -print -quit)"
+[[ -n "$asc_key" && -s "$asc_dir/key-id.txt" && -s "$asc_dir/issuer-id.txt" ]] || {
+    printf 'ship-iphone: the App Store Connect key is missing from %s\n' "$asc_dir" >&2; exit 1; }
+asc_key_id="$(tr -d '[:space:]' < "$asc_dir/key-id.txt")"
+asc_issuer="$(tr -d '[:space:]' < "$asc_dir/issuer-id.txt")"
+asc_args=(-allowProvisioningUpdates -authenticationKeyPath "$asc_key"
+    -authenticationKeyID "$asc_key_id" -authenticationKeyIssuerID "$asc_issuer")
+
+# The team comes from the installed profile for this app, never from a file
+# in the repository.
+team=""
+for profile in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"/* \
+    "$HOME/Library/MobileDevice/Provisioning Profiles"/*; do
+    [[ -f "$profile" ]] || continue
+    plist="$(security cms -D -i "$profile" 2>/dev/null)" || continue
+    app_id="$(plutil -extract Entitlements.application-identifier raw - <<<"$plist" 2>/dev/null)" || continue
+    if [[ "${app_id#*.}" == "$app_bundle_id" ]]; then
+        team="$(plutil -extract TeamIdentifier.0 raw - <<<"$plist")"
+        break
+    fi
+done
+[[ -n "$team" ]] || { printf 'ship-iphone: no provisioning profile for %s on std\n' "$app_bundle_id" >&2; exit 1; }
+
+printf '==> Rust XCFrameworks, tunnel tests and the Simulator build\n'
+mkdir -p "$HOME/.t"
+sim_id="${INFRATERAL_SIMULATOR_ID:-}"
+if [[ -z "$sim_id" ]]; then
+    # Any available iPhone Simulator will do; build-xcframework's default
+    # device id is from another job and may no longer exist.
+    sim_id="$(xcrun simctl list devices available | grep -E '^ +iPhone' \
+        | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}' | head -1)"
+fi
+if ! TMPDIR="$HOME/.t" INFRATERAL_SIMULATOR_ID="$sim_id" \
+    "$repo/scripts/ios/build-xcframework" "$out/xcframework" > "$out/xcframework.log" 2>&1; then
+    tail -30 "$out/xcframework.log" >&2
+    exit 1
+fi
+grep -E 'TUNNEL_TESTS|BUILD SUCCEEDED' "$out/xcframework.log" || true
+
+printf '==> archive for iPhone (Release, signed)\n'
+archive="$out/InfraternalIOS.xcarchive"
+rm -rf "$archive"
+if ! lockf -k /tmp/infraternal-std-sim.lock xcodebuild archive \
+    -project "$repo/ios/Infraternal.xcodeproj" -scheme InfraternalIOS \
+    -configuration Release -destination generic/platform=iOS \
+    -archivePath "$archive" -derivedDataPath "$out/DerivedData" \
+    "${asc_args[@]}" DEVELOPMENT_TEAM="$team" CODE_SIGN_STYLE=Automatic >> "$log" 2>&1; then
+    grep -E 'error:|ARCHIVE FAILED' "$log" | grep -v -- "$team" | tail -20 >&2
+    exit 1
+fi
+grep -E 'ARCHIVE SUCCEEDED' "$log"
+
+printf '==> ad hoc export\n'
+options="$out/ExportOptions.plist"
+cat > "$options" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>method</key><string>release-testing</string>
+    <key>signingStyle</key><string>automatic</string>
+    <key>teamID</key><string>$team</string>
+    <key>destination</key><string>export</string>
+    <key>thinning</key><string>&lt;none&gt;</string>
+</dict>
+</plist>
+EOF
+chmod 600 "$options"
+rm -rf "$out/export"
+if ! xcodebuild -exportArchive -archivePath "$archive" -exportPath "$out/export" \
+    -exportOptionsPlist "$options" "${asc_args[@]}" >> "$log" 2>&1; then
+    grep -E 'error:|EXPORT FAILED' "$log" | grep -v -- "$team" | tail -20 >&2
+    exit 1
+fi
+grep -E 'EXPORT SUCCEEDED' "$log"
+ipa="$(find "$out/export" -maxdepth 1 -name '*.ipa' -print -quit)"
+[[ -n "$ipa" ]] || { printf 'ship-iphone: export produced no IPA\n' >&2; exit 1; }
+
+printf '==> check the signed bundles\n'
+check="$out/check"
+rm -rf "$check"
+mkdir -p "$check"
+ditto -x -k "$ipa" "$check"
+app="$(find "$check/Payload" -maxdepth 1 -name '*.app' -print -quit)"
+for bundle in "$app" "$app"/PlugIns/*.appex; do
+    name="$(basename "$bundle")"
+    codesign --verify --strict "$bundle"
+    ents="$(codesign -d --entitlements - --xml "$bundle" 2>/dev/null)"
+    grep -q 'packet-tunnel-provider' <<<"$ents" || {
+        printf 'ship-iphone: %s lacks the packet-tunnel entitlement\n' "$name" >&2; exit 1; }
+    debug="$(plutil -extract get-task-allow raw - <<<"$ents" 2>/dev/null || echo absent)"
+    devices="$(security cms -D -i "$bundle/embedded.mobileprovision" | plutil -extract ProvisionedDevices raw - 2>/dev/null || echo 0)"
+    printf '%s: signature ok, packet-tunnel-provider, get-task-allow=%s, profile devices=%s\n' \
+        "$name" "$debug" "$devices"
+done
+version="$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist") ($(plutil -extract CFBundleVersion raw "$app/Info.plist"))"
+printf 'IPA: %s (%s bytes), version %s, commit %s\n' "$ipa" "$(stat -f %z "$ipa")" "$version" "$commit"
+
+case "$deliver" in
+none) exit 0 ;;
+device)
+    # INFRATERNAL_PHONE names the phone as `devicectl list devices` shows it.
+    [[ -n "${INFRATERNAL_PHONE:-}" ]] || {
+        printf 'ship-iphone: set INFRATERNAL_PHONE to the phone name for --deliver device\n' >&2; exit 2; }
+    xcrun devicectl device install app --device "$INFRATERNAL_PHONE" "$app" >> "$log" 2>&1 || {
+        printf 'ship-iphone: devicectl install failed; is the phone connected and unlocked?\n' >&2; exit 1; }
+    printf 'installed on %s\n' "$INFRATERNAL_PHONE"
+    exit 0
+    ;;
+esac
+
+# Speedflight: one page per app. The page id is derived from the bundle id
+# and the secret, so the link stays the same for every build.
+secret_file="$HOME/.config/infraternal/speedflight"
+if [[ ! -s "$secret_file" ]]; then
+    mkdir -p "$(dirname "$secret_file")"
+    (umask 077 && openssl rand -hex 24 > "$secret_file")
+fi
+chmod 600 "$secret_file"
+api="https://speedflight.dev/api/apps/$(tr -d '[:space:]' < "$secret_file")/$app_bundle_id"
+# curl reads the URL from a config on stdin, so the secret never shows in ps.
+sf_curl() {
+    local url="$1"
+    shift
+    printf 'url = "%s"\n' "$url" | curl --fail-with-body --silent --show-error --config - "$@"
+}
+notes="Commit ${commit:0:10} on ${branch:-dev}.
+Install: open this page in Safari on the iPhone and tap Install."
+body="$(jq -n --arg title "infraternal ${commit:0:10}" --arg notes "$notes" \
+    --arg branch "${branch:-dev}" --arg commit "$commit" \
+    '{title: $title, notes: $notes, deepLink: "infraternal://", branch: $branch, commit: $commit, author: "infraternal-build"}')"
+created="$(sf_curl "$api/builds" -X POST -H 'Content-Type: application/json' --data-binary "$body")"
+build_id="$(jq -r .buildId <<<"$created")"
+[[ -n "$build_id" && "$build_id" != null ]] || { printf 'ship-iphone: Speedflight did not create a build\n' >&2; exit 1; }
+uploaded="$(sf_curl "$api/builds/$build_id/app.ipa" -X PUT -H 'Content-Type: application/octet-stream' --data-binary "@$ipa")"
+page="$(jq -r .pageUrl <<<"$uploaded")"
+printf 'Speedflight: %s (version %s)\n' "$page" "$(jq -r '"\(.shortVersion) (\(.buildVersion))"' <<<"$uploaded")"
+printf 'Build link: %s/%s\n' "${page%/}" "$build_id"
