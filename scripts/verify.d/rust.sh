@@ -795,6 +795,10 @@ rust_lane_host() {
 # the workspace run builds neither. Its shim lib tests are the gate.
 rust_lane_host_shim_ppu() {
     rust_run_gate "shim process-per-user" cargo test --locked --package infraternal-shim --features process-per-user --lib
+    # The workspace clippy row never builds this feature set, so its lints went unchecked
+    # and 10 errors reached dev (T798-rust-rest, #798).
+    rust_run_gate "shim process-per-user clippy" cargo clippy --locked --package infraternal-shim \
+        --features process-per-user --lib --tests -- -D warnings
 }
 
 # Host lane, group 2.
