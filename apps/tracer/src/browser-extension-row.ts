@@ -8,10 +8,12 @@
  * `browser-extension-connect.on-demand.ts`, a double in the mockup) tells it the state and receives the two actions.
  *
  * States (D191: a plain name, the detail in the subtitle):
- * - `missing`: the page cannot reach the extension. Either it is not installed, or it was never allowed on this site.
+ * - `missing`: the page cannot reach the extension. Either it is not installed, or it was never allowed on this server.
+ *   A browser cannot tell a page which extensions exist, so the two look the same here; the note names the one step
+ *   that fixes the second (press the toolbar button, allow), and the row turns to Connect on its own when that happens.
  * - `ready`: the extension answers and no profile is linked. The value is the action, "Connect this browser".
  * - `connecting`: the key is being approved and saved. The value shows the quiet busy mark; nothing else moves.
- * - `connected`: the profile is linked. A second row offers "Disconnect this browser".
+ * - `connected`: the profile is linked. A row offers "Disconnect this browser"; a paused link also offers "Resume this browser".
  * - `error`: one plain sentence says what went wrong and the value is "Try again".
  *
  * Motion is the kv-list's own: a changed value fades out and back in, the busy mark turns. This file adds no animation,
@@ -47,6 +49,8 @@ export interface ExtensionActions {
   disconnect(): void;
   /** Ask the extension again (after an install, or a refused check). */
   recheck(): void;
+  /** Let a paused link work again. Optional so older doubles still type-check; the row is left out without it. */
+  resume?(): void;
   /** The page that explains how to load the unpacked build; opened in a new tab. */
   readonly downloadUrl: string;
 }
@@ -77,9 +81,9 @@ export function extensionRows(state: ExtensionState, actions: ExtensionActions):
     case "missing":
       return [
         { key, value: "Not found", mark: "off", press: { run: () => actions.recheck(), tip: "Look for the extension again" } },
-        note("Load the extension unpacked, then click its toolbar button on this site once."),
-        { key: "", value: "Steps to load it unpacked", wide: true,
-          press: { run: () => { window.open(actions.downloadUrl, "_blank", "noopener"); }, tip: "Open the steps to load the unpacked build" } },
+        note("Installed already? Press its toolbar button on this page and allow this server. This row updates by itself."),
+        { key: "", value: "How to install it", wide: true,
+          press: { run: () => { window.open(actions.downloadUrl, "_blank", "noopener"); }, tip: "Open the steps to install the extension" } },
       ];
     case "ready":
       return [
@@ -91,7 +95,9 @@ export function extensionRows(state: ExtensionState, actions: ExtensionActions):
     case "connected":
       return [
         { key, value: state.paused ? "Paused" : "Connected", mark: state.paused ? "warn" : "ok" },
-        note(`${state.browser}, connected ${state.since}.`),
+        note(state.paused ? `${state.browser}, connected ${state.since}. Paused: it opens nothing until you resume it.` : `${state.browser}, connected ${state.since}.`),
+        ...(state.paused && actions.resume ? [{ key: "", value: "Resume this browser", wide: true,
+          press: { run: () => actions.resume!(), tip: "Let this browser use its link again" } }] : []),
         { key: "", value: "Disconnect this browser", wide: true,
           press: { run: () => actions.disconnect(), tip: "Unlink this browser. You can connect it again." } },
       ];
@@ -118,7 +124,18 @@ export interface ExtensionController {
 export function createExtensionList(controller: ExtensionController, options: { heading?: boolean } = {}): KeyValueList {
   const list = createKeyValueList(EXTENSION_TITLE);
   const group = options.heading === false ? {} : { group: EXTENSION_TITLE };
-  const draw = (): void => list.set(extensionRows(controller.state(), controller.actions).map((row) => ({ ...row, ...group })));
+  let shown: ExtensionState["kind"] | undefined;
+  /**
+   * A new state writes its rows at once. The list's fade suits a value that changes within one state; between states
+   * the rows mean different things ("How to install it" becomes "Disconnect this browser" in the same place),
+   * and a fade there showed blank status rows beside a live Disconnect action while the page was busy loading.
+   */
+  const draw = (): void => {
+    const state = controller.state();
+    const instant = state.kind !== shown;
+    shown = state.kind;
+    list.set(extensionRows(state, controller.actions).map((row) => ({ ...row, ...group })), instant);
+  };
   draw();
   const stop = controller.subscribe(draw);
   return { root: list.root, set: list.set, dispose: () => { stop(); list.dispose(); } };

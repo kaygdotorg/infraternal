@@ -76,7 +76,7 @@ mod wraps;
 pub(crate) use action_tap::{TapAction, require_tap_tx};
 /// 32 random bytes, base64url: an unguessable single-use capability id.
 pub(crate) use crypto::random as random_capability;
-use crypto::{constant_prf_input, prf_salt, random, recovery_hash};
+use crypto::{constant_prf_input, prf_salt, random};
 pub(crate) use crypto::{hash, session_incarnation};
 #[cfg(feature = "remote")]
 pub(crate) use http::cookie as session_cookie_from_headers;
@@ -353,6 +353,8 @@ pub struct Auth {
     inbox_role_changes: Arc<account_events::AccountEvents>,
     /// Cap long requests even when clients reuse a valid capability.
     join_approval_waiters: Arc<tokio::sync::Semaphore>,
+    /// How many Argon2 recovery hashes and checks may run at once; every clone shares it.
+    kdf: crypto::KdfBudget,
     /// Budget for unattended joins, independent of sign-in and approvals.
     #[cfg(feature = "remote")]
     join_key_rate: Arc<Mutex<join_key_rate::JoinKeyRate>>,
@@ -539,6 +541,7 @@ impl Auth {
             inbox_changes: Arc::default(),
             inbox_role_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
+            kdf: crypto::KdfBudget::new(),
             #[cfg(feature = "remote")]
             join_key_rate: Arc::default(),
             #[cfg(feature = "remote")]

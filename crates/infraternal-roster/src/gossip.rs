@@ -74,7 +74,9 @@ pub enum Next {
         after: u64,
     },
     /// The remote is ahead: ask for the changes after ours. Its claim
-    /// authorizes nothing until the changes verify.
+    /// authorizes nothing until the changes verify. The remote answers
+    /// with [`crate::Verifier::changes_for_peer`], which still sends its
+    /// newest changes when the suffix is gone.
     RequestSuffix {
         /// Local generation; request changes after it.
         after: u64,

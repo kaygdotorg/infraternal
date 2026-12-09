@@ -9,7 +9,6 @@ fn rotation_tap() -> String {
 #[tokio::test]
 /// Verify that an authorized recovery rotation replaces the legacy envelope with 24-word material.
 async fn recovery_rotation_requires_session_and_replaces_legacy_envelope() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     sqlx::query("UPDATE sessions SET fresh=unixepoch(),tap_action=?")
         .bind(rotation_tap())
@@ -86,9 +85,9 @@ async fn recovery_rotation_requires_session_and_replaces_legacy_envelope() {
     assert_eq!(state["recovery_words_need_replacing"], false);
 }
 
+/// Recovery phrase routes are removed and words fail closed.
 #[tokio::test]
 async fn recovery_phrase_routes_are_removed_and_words_fail_closed() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = router(f.auth.clone());
     for action in ["recovery-start", "recovery-resume", "recovery-upgrade"] {
@@ -111,7 +110,6 @@ async fn recovery_phrase_routes_are_removed_and_words_fail_closed() {
 #[tokio::test]
 /// Keep pending, expired and stale sessions from rotating recovery material.
 async fn recovery_rotation_denies_pending_expired_and_stale_sessions() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = router(f.auth.clone());
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -160,7 +158,6 @@ async fn recovery_rotation_denies_pending_expired_and_stale_sessions() {
 #[tokio::test]
 /// Verify that concurrent signed-in recovery rotations produce exactly one committed replacement.
 async fn reviewer_concurrent_signed_in_rotations_commit_once() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (old, ready) = f
         .auth
@@ -251,7 +248,6 @@ async fn rotation_post(
 #[tokio::test]
 /// Keep recovery rotation bound to its original account when the browser cookie changes.
 async fn recovery_rotation_cannot_follow_a_cookie_account_switch() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let other = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES (?,'other',0,'unused','other','Other')").bind(&other).execute(&f.auth.pool).await.unwrap();

@@ -36,7 +36,6 @@ async fn login_rule_add_refused_when_freshness_expires_during_writer_wait() {
 /// Send `action` while another writer holds the database, let the admin window close during
 /// the wait, and require a refusal that leaves no node, revision, rule or audit change.
 async fn refused_when_freshness_expires_during_writer_wait(action: &str, input_json: &[u8]) {
-    let _guard = SERIAL.lock().await;
     // Live SQLite data must not contend with compiler artifacts on the build disk.
     let root = std::env::temp_dir();
     let path = root.join(format!("mesh-fresh-wait-{}.sqlite", Uuid::new_v4()));

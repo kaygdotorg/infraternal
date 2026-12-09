@@ -62,9 +62,9 @@ async fn browser_input_overload_retires_only_the_terminal_stream() {
     browser_credit_case(true).await;
 }
 
+/// Browser output credit refusal logs the stream reason.
 #[tokio::test]
 async fn browser_output_credit_refusal_logs_the_stream_reason() {
-    let _serial = SERIAL.lock().await;
     let (capture, _subscriber) = Capture::start();
     let f = fixture().await;
     let session = [72_u8; 16];
@@ -184,7 +184,6 @@ async fn browser_output_credit_refusal_logs_the_stream_reason() {
 
 /// Share the actual full-window setup between progress and stream-overload checks.
 async fn browser_credit_case(overload: bool) {
-    let _guard = SERIAL.lock().await;
     // These assert frame ordering under backpressure, not the host's ability
     // to schedule SQLite and multi-megabyte writes inside a learned lease.
     // Keep production deadlines stationary across the real I/O, as in the
@@ -290,7 +289,6 @@ async fn browser_credit_case(overload: bool) {
 /// not retired by that silence; becoming visible again restarts native probing [#317, D300].
 #[tokio::test(start_paused = true)]
 async fn browser_route_probes_natively_while_visible_and_not_at_all_while_hidden() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let session = [73_u8; 16];
@@ -417,7 +415,6 @@ async fn browser_route_probes_natively_while_visible_and_not_at_all_while_hidden
 /// silence still retires a dead browser within two D300 allowances after one idle gap [#727, D300].
 #[tokio::test(start_paused = true)]
 async fn browser_route_suppresses_probes_while_data_flows_and_uses_compact_payload() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let session = [74_u8; 16];
@@ -946,7 +943,6 @@ async fn fill_browser_input(
 /// A cached content-free proof must neither renew idle authority nor poll a busy database.
 #[tokio::test]
 async fn idle_server_probes_do_not_renew_session_authority() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (socket, _peer) = UnixStream::pair().unwrap();
     let state = crate::websocket::WebSocketState::new(
@@ -992,7 +988,6 @@ async fn idle_server_probes_do_not_renew_session_authority() {
 /// A committed logout cancels an already waiting proof before its write can resume.
 #[tokio::test]
 async fn idle_probe_authority_cancels_waiting_write_on_committed_revocation() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (socket, _peer) = UnixStream::pair().unwrap();
     let state = std::sync::Arc::new(
@@ -1046,7 +1041,6 @@ async fn idle_probe_authority_cancels_waiting_write_on_committed_revocation() {
 #[tokio::test(start_paused = true)]
 async fn idle_probe_authority_refreshes_expiry_after_authorized_activity() {
     use futures_util::FutureExt;
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let (socket, _peer) = UnixStream::pair().unwrap();
@@ -1095,7 +1089,6 @@ async fn idle_probe_authority_refreshes_expiry_after_authorized_activity() {
 /// Incoming content-free proofs keep the real socket responsive without renewing or polling SQL.
 #[tokio::test]
 async fn idle_browser_probes_do_not_renew_or_poll_session_authority() {
-    let _guard = SERIAL.lock().await;
     let (f, address, server) =
         socket_fixture_from_fixture(fixture().await, Some(Duration::from_secs(5))).await;
     let cookie = format!("__Host-infraternal={}", f.session);

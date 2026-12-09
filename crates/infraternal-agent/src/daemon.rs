@@ -1598,6 +1598,8 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
     let mut events = plugins
         .as_ref()
         .map(crate::plugin_control::Registry::subscribe);
+    // `infraternal windows` requests made on this host go up this link (D493).
+    let mut window_requests = crate::plugin_control::window_link(plugins.as_ref());
     #[cfg(feature = "mesh")]
     let mut relay_wakes = plugins
         .as_ref()
@@ -1757,6 +1759,21 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                         Err(tokio::sync::broadcast::error::RecvError::Closed)=>return Err(sessions::invalid("plugin events stopped")),
                     };
                     reply(&control,Message::Event(0,event))?;
+                }
+                up = crate::plugin_control::next_window_request(&mut window_requests), if !SESSION_ONLY && control_ready => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(up) = up {
+                        // List a session made by `sessions new` in the census before the
+                        // request that shows it, so the server never treats it as ended.
+                        if let Some(session) = up.adopt {
+                            let _ = registry.insert(&session);
+                            drop(session);
+                            census_pending = !publish_session_snapshot(&control, &registry, &mut published_sessions)?;
+                        }
+                        reply(&control, Message::Event(0, up.json))?;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = up;
                 }
                 wake = async {
                     match relay_wakes.as_mut() {
@@ -2007,6 +2024,12 @@ async fn run_channel_inner<const SESSION_ONLY: bool>(
                             } else {
                                 reply(&control, Message::Result(0, call_id, false, b"{}".to_vec()))?;
                             }
+                        }
+                        // The server's answer to an `infraternal windows` request made on this host (D493).
+                        #[cfg(target_os = "linux")]
+                        Frame::Call {call_id, action_id: "windows.reply", input_json} if !SESSION_ONLY && stream == 0 => {
+                            let answered = plugins.as_ref().is_some_and(|plugins| plugins.answer_window_request(input_json));
+                            reply(&control, Message::Result(0, call_id, answered, b"{}".to_vec()))?;
                         }
                         Frame::Call {call_id, action_id, input_json} if !SESSION_ONLY && plugin_calls.is_some() && stream == 0 => {
                             let plugin_calls = plugin_calls.as_mut().ok_or_else(|| sessions::invalid("missing node control"))?;

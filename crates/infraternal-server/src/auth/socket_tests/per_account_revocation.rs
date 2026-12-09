@@ -12,8 +12,10 @@ async fn account_recovery_wakes_only_its_16_sockets_among_256() {
     account_isolation_at_capacity(true).await;
 }
 
+/// Fill the server's 256 sockets across 61 accounts, end one account (by recovery or logout), and check only its 16 sockets wake and close.
 async fn account_isolation_at_capacity(recovery: bool) {
-    let _guard = SERIAL.lock().await;
+    // 256 sockets use half of a usual descriptor limit; see `SOCKET_FLEET`.
+    let _fleet = SOCKET_FLEET.lock().await;
     let clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let now = crate::websocket::now_seconds().unwrap();
@@ -181,9 +183,9 @@ async fn application_barrier(
     }
 }
 
+/// Coalesced session logout cannot hide an earlier revoked proof lease.
 #[tokio::test(start_paused = true)]
 async fn coalesced_session_logout_cannot_hide_an_earlier_revoked_proof_lease() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let (socket, _peer) = UnixStream::pair().unwrap();
@@ -218,9 +220,9 @@ async fn coalesced_session_logout_cannot_hide_an_earlier_revoked_proof_lease() {
     assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
 }
 
+/// Another live session on the affected account keeps its proof lease.
 #[tokio::test(start_paused = true)]
 async fn another_live_session_on_the_affected_account_keeps_its_proof_lease() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let another_session = random();

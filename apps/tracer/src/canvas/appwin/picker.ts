@@ -99,7 +99,7 @@ export class Picker {
       // On a phone the key tray (and the canvas row it carries) sits at the foot of the screen: the card stops above it.
       bottomLimit: () => { const tray = stage.querySelector<HTMLElement>("#keybar"); return tray && getComputedStyle(tray).display !== "none" ? tray.getBoundingClientRect().top - 8 : undefined; } }, () => { this.dispose(); onClosed(); });
     const root = this.popover.root;
-    root.innerHTML = `<header class="cl-sx-head aw-head"><span class="cl-sx-logo"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS.search}</svg></span><input class="aw-search" type="text" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="aw-list" placeholder="Search windows and machines" spellcheck="false" autocomplete="off" aria-label="Search windows and machines"></header><div class="cl-sx-scroll aw-list" id="aw-list" role="listbox" aria-label="Windows you can open"></div>`;
+    root.innerHTML = `<header class="cl-sx-head aw-head"><span class="cl-sx-logo"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS.search}</svg></span><input class="aw-search" type="text" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="aw-list" placeholder="Search windows and hosts" spellcheck="false" autocomplete="off" aria-label="Search windows and hosts"></header><div class="cl-sx-scroll aw-list" id="aw-list" role="listbox" aria-label="Windows you can open"></div>`;
     this.input = root.querySelector<HTMLInputElement>(".aw-search")!;
     this.input.value = initialQuery;
     this.query = initialQuery;

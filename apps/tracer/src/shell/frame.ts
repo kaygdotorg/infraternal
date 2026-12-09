@@ -8,6 +8,7 @@ import { ICONS } from "../../../../packages/ui/src/icons";
 import type { RowAction } from "../../../../packages/ui/src/row-menu";
 import { createToolbarCapsule, type CapsuleAction } from "../../../../packages/ui/src/toolbar-capsule";
 import { createWindowCard } from "../../../../packages/ui/src/window-card";
+import { controlHasEffect, type ControlContext } from "../../../../packages/ui/src/window-controls";
 import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-demand";
 import type { MountedView, ViewContext, WindowDefinition } from "./registry";
 import { createTitlePill } from "./title-pill";
@@ -44,6 +45,8 @@ export interface WindowFrame {
   setPreview(on: boolean): void;
   /** Shows whether the window covers the app: the maximise button then restores it. */
   setMaximised(on: boolean): void;
+  /** Hides the header controls that would do nothing in this situation, by the one rule in `window-controls.ts`. */
+  setControls(context: ControlContext): void;
   dispose(): void;
 }
 
@@ -332,6 +335,9 @@ export function createWindowFrame(
       button.dataset.tip = on ? "Restore" : "Maximise";
       button.setAttribute("aria-label", button.dataset.tip);
       button.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${on ? ICONS.restore : ICONS.expand}</svg>`;
+    },
+    setControls(controls) {
+      for (const id of ["maximise", "split-right", "split-down", "close"]) card.setActionAvailable(id, controlHasEffect(id, controls));
     },
     dispose() {
       life.abort();

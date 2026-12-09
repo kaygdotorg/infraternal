@@ -122,7 +122,7 @@ impl GenesisBuilder {
     /// Check invariants, limits and every key's encoding.
     fn check(&self) -> Result<(), RosterError> {
         if self.state.machines.len() > crate::limits::MAX_MACHINES {
-            return Err(RosterError::OverLimit("machines"));
+            return Err(RosterError::OverLimit("hosts"));
         }
         if self.state.admins.len() > crate::limits::MAX_ADMINS {
             return Err(RosterError::OverLimit("admins"));
@@ -135,7 +135,7 @@ impl GenesisBuilder {
         if self.state.by_identity.len() != self.state.machines.len()
             || self.state.by_mldsa.len() != self.state.machines.len()
         {
-            return Err(RosterError::Refused("duplicate machine identity key"));
+            return Err(RosterError::Refused("duplicate host identity key"));
         }
         let with_wireguard = self
             .state

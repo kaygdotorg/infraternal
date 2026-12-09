@@ -5,7 +5,6 @@ use super::*;
 /// One tap opens the default 60-minute window. Ordinary requests do not extend its end.
 #[tokio::test]
 async fn one_tap_opens_a_sixty_minute_admin_window() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     for elapsed in [0, 299, 900, 1800, 3599] {
         assert!(
@@ -26,7 +25,6 @@ async fn one_tap_opens_a_sixty_minute_admin_window() {
 #[tokio::test]
 async fn shortening_the_admin_window_applies_to_an_existing_session() {
     use axum::http::StatusCode;
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let now = NOW + 600;
     f.auth.set_test_http_time(now);
@@ -110,7 +108,6 @@ async fn shortening_the_admin_window_applies_to_an_existing_session() {
 /// sign-in ceremony made just now does not approve it.
 #[tokio::test]
 async fn per_action_changes_still_need_their_own_tap_inside_the_window() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let approval = f
         .auth
@@ -163,7 +160,6 @@ const FRESH_ROUTES: &[(&str, &str)] = &[
 #[tokio::test]
 async fn every_fresh_session_route_answers_428_when_the_window_has_closed() {
     use axum::http::StatusCode;
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     // A tap long ago: the browser stays signed in, only the admin window is closed.
     sqlx::query("UPDATE sessions SET fresh=1")
@@ -331,7 +327,6 @@ fn every_admin_window_caller_reads_the_shared_policy() {
 #[tokio::test]
 async fn cli_change_issues_a_bound_link_without_changing_the_window() {
     use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     f.auth.set_test_http_time(NOW);
     let scope = infraternal_sign_in::ADMIN_WINDOW_SCOPE;
@@ -490,7 +485,6 @@ async fn cli_change_issues_a_bound_link_without_changing_the_window() {
 /// Raise the limit durably, then fail a shorter write after its tap is spent.
 #[tokio::test]
 async fn a_failed_edit_rolls_back_the_policy_audit_and_tap() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let token = |minutes| {
         tapped_session(
@@ -540,7 +534,6 @@ async fn a_failed_edit_rolls_back_the_policy_audit_and_tap() {
 /// Concurrent changes leave the cached value and audit in SQLite commit order.
 #[tokio::test]
 async fn concurrent_edits_publish_in_commit_order() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let editor = |minutes| {
         tapped_session(
@@ -574,7 +567,6 @@ async fn concurrent_edits_publish_in_commit_order() {
 #[cfg(feature = "ssh")]
 #[tokio::test]
 async fn root_promotion_tap_is_bound_to_one_attempt() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let attempt = Uuid::new_v4();
     let start = f

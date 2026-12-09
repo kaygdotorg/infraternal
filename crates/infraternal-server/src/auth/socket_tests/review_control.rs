@@ -4,7 +4,6 @@ use super::*;
 /// Control frames remain responsive while a real SQLite writer is held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_pending_mesh_write_keeps_control_dispatch_available() {
-    let _guard = SERIAL.lock().await;
     // Live SQLite data must not contend with compiler artifacts on the build disk.
     let root = std::env::temp_dir();
     let path = root.join(format!("mesh-control-{}.sqlite", Uuid::new_v4()));
@@ -152,7 +151,6 @@ async fn review_pending_mesh_write_keeps_control_dispatch_available() {
 /// Keep shared control authority available while Mesh writers wait on SQLite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_mesh_writers_preserve_authority_pool_capacity() {
-    let _guard = SERIAL.lock().await;
     // Live SQLite data must not contend with compiler artifacts on the build disk.
     let root = std::env::temp_dir();
     let path = root.join(format!("mesh-control-{}.sqlite", Uuid::new_v4()));

@@ -532,21 +532,22 @@ fn the_headline_says_how_to_join_when_nothing_is_installed() {
     let fixture = Fixture::new();
     let (activity, message, next) = fixture.status(&[]).headline();
     assert_eq!(activity, Activity::Inactive);
-    assert_eq!(message, "This machine is not set up yet.");
+    assert_eq!(message, "This host is not set up yet.");
     assert_eq!(next, ["infraternal up <server>"]);
 }
 
+/// Checks that the headline names what is down and how to look at it.
 #[test]
 fn the_headline_names_what_is_down_and_how_to_look() {
     let fixture = Fixture::new();
     production_server(&fixture);
     let running = fixture.status(&[(Scope::System, "infraternal-server.service")]);
     let (_, message, next) = running.headline();
-    assert_eq!(message, "The server is running on this machine.");
+    assert_eq!(message, "The server is running on this host.");
     assert!(next.is_empty() && running.down().is_empty());
     let stopped = fixture.status(&[]);
     let (_, message, next) = stopped.headline();
-    assert_eq!(message, "The server is not running on this machine.");
+    assert_eq!(message, "The server is not running on this host.");
     assert_eq!(next, ["systemctl status infraternal-server.service"]);
     assert_eq!(stopped.down().len(), 1);
 }
@@ -706,6 +707,7 @@ fn consecutive_observations_detect_restart_count_and_pid_churn() {
     );
 }
 
+/// Checks that a restarting role is never described as a stopped or failed one.
 #[test]
 fn a_restarting_role_does_not_describe_a_stopped_or_failed_role_as_restarting() {
     let fixture = Fixture::new();
@@ -726,7 +728,7 @@ fn a_restarting_role_does_not_describe_a_stopped_or_failed_role_as_restarting() 
             });
             assert_eq!(
                 status.headline().1,
-                "Part of this machine's setup is restarting repeatedly."
+                "Part of this host's setup is restarting repeatedly."
             );
             let (restarting_role, other_role) = if restarting_scope == Scope::System {
                 ("server", "agent")
@@ -743,7 +745,7 @@ fn a_restarting_role_does_not_describe_a_stopped_or_failed_role_as_restarting() 
     });
     assert_eq!(
         both.headline().1,
-        "The server and the infraternal agent are restarting repeatedly on this machine."
+        "The server and the infraternal agent are restarting repeatedly on this host."
     );
 }
 
@@ -764,6 +766,7 @@ fn restart_age_uses_only_comparable_monotonic_microseconds() {
     );
 }
 
+/// Checks that retained data gets an honest headline and a repair step.
 #[test]
 fn retained_data_has_an_honest_headline_and_repair_step() {
     for masked in [false, true] {
@@ -784,7 +787,7 @@ fn retained_data_has_an_honest_headline_and_repair_step() {
             let status = fixture.status(&[]);
             let (activity, headline, next) = status.headline();
             assert_eq!(activity, Activity::Inactive);
-            assert_eq!(headline, "The server is not running on this machine.");
+            assert_eq!(headline, "The server is not running on this host.");
             assert_eq!(state(&status, "server").0, "Stopped");
             if masked {
                 assert_eq!(
@@ -889,26 +892,24 @@ fn configured_role_state_table_controls_headline_and_exit() {
             let expected = if agent_index == 3 {
                 assert_eq!(node.role, Role::Server);
                 match server_index {
-                    0 => "The server is running on this machine.",
-                    1 => "The server is restarting repeatedly on this machine.",
-                    2 => "The server has failed on this machine.",
-                    6 => "The status of part of this machine's setup is unknown.",
-                    _ => "The server is not running on this machine.",
+                    0 => "The server is running on this host.",
+                    1 => "The server is restarting repeatedly on this host.",
+                    2 => "The server has failed on this host.",
+                    6 => "The status of part of this host's setup is unknown.",
+                    _ => "The server is not running on this host.",
                 }
             } else {
                 match label {
-                    'R' => "The server and the infraternal agent are running on this machine.",
+                    'R' => "The server and the infraternal agent are running on this host.",
                     'L' => {
-                        "The server and the infraternal agent are restarting repeatedly on this machine."
+                        "The server and the infraternal agent are restarting repeatedly on this host."
                     }
-                    'F' => "The server and the infraternal agent have failed on this machine.",
-                    'D' => "The server and the infraternal agent are not running on this machine.",
-                    'Q' => "Part of this machine's setup is restarting repeatedly.",
-                    'U' => "The status of part of this machine's setup is unknown.",
-                    'X' => {
-                        "Part of this machine's setup is not running; another status is unknown."
-                    }
-                    _ => "Part of this machine's setup is not running.",
+                    'F' => "The server and the infraternal agent have failed on this host.",
+                    'D' => "The server and the infraternal agent are not running on this host.",
+                    'Q' => "Part of this host's setup is restarting repeatedly.",
+                    'U' => "The status of part of this host's setup is unknown.",
+                    'X' => "Part of this host's setup is not running; another status is unknown.",
+                    _ => "Part of this host's setup is not running.",
                 }
             };
             assert_eq!(
@@ -957,9 +958,9 @@ fn configured_role_state_table_controls_headline_and_exit() {
             assert_eq!(
                 node.headline().1,
                 if index == 6 {
-                    "The status of part of this machine's setup is unknown.".to_owned()
+                    "The status of part of this host's setup is unknown.".to_owned()
                 } else {
-                    format!("The {role} {phrase} on this machine.")
+                    format!("The {role} {phrase} on this host.")
                 }
             );
             assert_eq!(

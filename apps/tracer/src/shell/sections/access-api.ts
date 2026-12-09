@@ -123,9 +123,9 @@ export async function previewRule(actions: AccessActions, change: RuleDraft | st
   }
   const next = record(reply.next_cursor);
   if (reply.next_cursor !== undefined && (!next || !natural(next.revision) || !natural(next.offset))) {
-    throw new Error("Couldn’t read more affected machines.");
+    throw new Error("Couldn’t read more affected hosts.");
   }
-  if (reply.total_pairs !== undefined && (!natural(reply.total_pairs) || reply.total_pairs < reply.pairs.length)) throw new Error("Couldn’t read how many machines are affected.");
+  if (reply.total_pairs !== undefined && (!natural(reply.total_pairs) || reply.total_pairs < reply.pairs.length)) throw new Error("Couldn’t read how many hosts are affected.");
   const effects = reply.pairs.flatMap((pair: unknown) => points(record(pair)?.points));
   if ((reply.review !== undefined && typeof reply.review !== "string") || (reply.continuation !== undefined && typeof reply.continuation !== "string")) {
     throw new Error("Couldn’t read the review receipt.");

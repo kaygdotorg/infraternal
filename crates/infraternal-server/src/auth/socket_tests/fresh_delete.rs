@@ -25,7 +25,6 @@ async fn a_pending_mesh_delete_is_refused_after_disable_and_enable() {
 /// The same approved operation must fail when the issuing Mesh generation ends.
 #[cfg(feature = "remote")]
 async fn mesh_delete_with_plugin_change(changes: &[bool]) {
-    let _guard = SERIAL.lock().await;
     let (mut f, address, server) = socket_fixture().await;
     sqlx::query("UPDATE sessions SET fresh=0")
         .execute(&f.auth.pool)
@@ -249,7 +248,6 @@ async fn mesh_delete_with_plugin_change(changes: &[bool]) {
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn mesh_disable_preserves_an_accepted_deletion_commit() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let now = crate::runtime::unix_seconds().unwrap();
     sqlx::query("INSERT INTO mesh_nodes(id,name,public_key) VALUES (1,'protected-host',?)")
@@ -359,7 +357,6 @@ async fn mesh_disable_preserves_an_accepted_deletion_commit() {
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn mesh_disable_releases_commit_guard_before_persisting() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let state = crate::websocket::WebSocketState::new(
         f.auth.clone(),

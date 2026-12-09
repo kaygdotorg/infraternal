@@ -1,7 +1,7 @@
 //! Adapts shared session actions to the bounded local control socket and D303 envelope (#251).
 use super::output::{CommandResult, CommandState, Exit, emit};
 use clap::ArgMatches;
-use infraternal_agent::automation::{Reply, validate};
+use infraternal_agent::automation::{Reply, validate_action};
 use infraternal_plugin_api::ActionDefinition;
 use serde_json::{Value, json};
 use std::{io, path::PathBuf, process::ExitCode};
@@ -10,6 +10,9 @@ use std::{io, path::PathBuf, process::ExitCode};
 // Keep this cold adapter out of the shared top-level command dispatch.
 #[inline(never)]
 pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -> ExitCode {
+    if action.command == ["tmux"] {
+        return super::tmux::run(matches, json_output);
+    }
     let verb = action.command.get(1).map_or("list", String::as_str);
     let mut input = json!({});
     for (name, schema) in &action.input_schema.properties {
@@ -30,44 +33,15 @@ pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -
         }
     }
     let command = action.command.join(" ");
-    if let Err(reply) = validate(verb, &input) {
+    let family = action.command.first().map_or("sessions", String::as_str);
+    let action_id = format!("{family}.{verb}");
+    if let Err(reply) = validate_action(&action_id, &input) {
         return output(&command, reply, json_output);
     }
-    let result = (|| {
-        // The same lookup as component commands, so a user service's own --state is found (#795).
-        let state = crate::component_cli::action_state(
-            matches.get_one::<String>("state").map(PathBuf::from),
-            &infraternal_status::Roots::detect(),
-            nix::unistd::Uid::effective().is_root(),
-        )?;
-        let bytes = serde_json::to_vec(&input)?;
-        if bytes.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let mut reply = None;
-        infraternal_agent::block_on_io(
-            &runtime,
-            Box::pin(async {
-                reply = Some(execute(&state, verb, &input, &bytes).await?);
-                Ok(())
-            }),
-        )?;
-        reply.ok_or_else(|| io::ErrorKind::InvalidData.into())
-    })();
-    let mut reply = result.unwrap_or_else(|error: io::Error| {
-        let code = match error.kind() {
-            io::ErrorKind::InvalidInput => 2,
-            io::ErrorKind::PermissionDenied => 3,
-            _ => 5,
-        };
-        Reply { code,
-            message: if code == 2 { "The session request is too large." } else { "The local infraternal agent could not accept this request." }.into(),
-            next: "Use a saved session on this account and machine; check that the infraternal agent is running, then list sessions before retrying.".into(),
-            data: json!({}) }
-    });
+    if action_id == "sessions.watch" {
+        return watch(&command, &input, matches, json_output);
+    }
+    let mut reply = request(matches.get_one::<String>("state"), &action_id, &input);
     if let Some(hint) = typo_hint(
         verb,
         input["target"].as_str(),
@@ -79,6 +53,122 @@ pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -
         reply.next = hint;
     }
     output(&command, reply, json_output)
+}
+
+/// The state folder of this account's infraternal agent, or `state` when given. It is the
+/// same lookup as component commands, so a user service's own `--state` is found (#795).
+fn agent_state(state: Option<&String>) -> io::Result<PathBuf> {
+    crate::component_cli::action_state(
+        state.map(PathBuf::from),
+        &infraternal_status::Roots::detect(),
+        nix::unistd::Uid::effective().is_root(),
+    )
+}
+
+/// Send one validated request (`sessions.read`, `windows.open`, …) to this
+/// account's infraternal agent and return its reply, with the fix to try when
+/// the agent cannot be reached. `state` overrides the agent's state folder.
+pub(crate) fn request(state: Option<&String>, action_id: &str, input: &Value) -> Reply {
+    let result = (|| {
+        let state = agent_state(state)?;
+        let bytes = serde_json::to_vec(input)?;
+        if bytes.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut reply = None;
+        infraternal_agent::block_on_io(
+            &runtime,
+            Box::pin(async {
+                reply = Some(execute(&state, action_id, input, &bytes).await?);
+                Ok(())
+            }),
+        )?;
+        reply.ok_or_else(|| io::ErrorKind::InvalidData.into())
+    })();
+    result.unwrap_or_else(|error: io::Error| {
+        let code = match error.kind() {
+            io::ErrorKind::InvalidInput => 2,
+            io::ErrorKind::PermissionDenied => 3,
+            _ => 5,
+        };
+        Reply { code,
+            message: if code == 2 { "The session request is too large." } else { "The local infraternal agent could not accept this request." }.into(),
+            next: "Use a saved session on this account and host; check that the infraternal agent is running, then list sessions before retrying.".into(),
+            data: json!({}) }
+    })
+}
+
+/// Follow a session read-only (`sessions watch`). People see the session's
+/// readable text as it arrives, with terminal controls removed so watching can
+/// never drive this terminal; `--json` prints one envelope per chunk, each
+/// carrying the raw text and the cursor to continue from.
+fn watch(command: &str, input: &Value, matches: &ArgMatches, json_output: bool) -> ExitCode {
+    use std::io::Write as _;
+    let mut last = None;
+    let mut visible = infraternal_agent::automation::Visible::new();
+    let result = (|| {
+        let state = agent_state(matches.get_one::<String>("state"))?;
+        let bytes = serde_json::to_vec(input)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        infraternal_agent::block_on_io(
+            &runtime,
+            Box::pin(infraternal_agent::plugin_control::stream(
+                &state,
+                "sessions.watch",
+                &bytes,
+                |json| {
+                    let Ok(reply) = Reply::decode(&json) else {
+                        return false;
+                    };
+                    if reply.code != 0 {
+                        last = Some(reply);
+                        return false;
+                    }
+                    if !json_output && let Some(text) = reply.data["text"].as_str() {
+                        let mut shown = String::new();
+                        visible.push(text.as_bytes(), &mut shown);
+                        let mut out = io::stdout().lock();
+                        let _ = out.write_all(shown.as_bytes());
+                        let _ = out.flush();
+                    }
+                    if reply.data["ended"].as_bool().unwrap_or(true) {
+                        last = Some(reply);
+                        return false;
+                    }
+                    if json_output {
+                        let _ = output(command, reply, true);
+                    }
+                    true
+                },
+            )),
+        )
+    })();
+    let reply = match (result, last) {
+        (_, Some(reply)) => reply,
+        (Ok(()), None) => Reply {
+            code: 5,
+            message: "The infraternal agent stopped the watch.".into(),
+            next: "Check that the infraternal agent is running, then watch again.".into(),
+            data: json!({}),
+        },
+        (Err(_), None) => Reply {
+            code: 5,
+            message: "The local infraternal agent could not accept this request.".into(),
+            next: "Run this from a saved session on this host and account, and check that the infraternal agent is running.".into(),
+            data: json!({}),
+        },
+    };
+    let mut reply = reply;
+    if !json_output && reply.code == 0 {
+        // The text was already printed as it arrived.
+        reply.data = json!({});
+    }
+    output(command, reply, json_output)
 }
 
 /// Offer a copyable read, or a target to confirm before repeating a write.
@@ -138,7 +228,8 @@ fn retry_argument(argument: &str) -> String {
     format!("$'{escaped}'")
 }
 
-fn output(command: &str, reply: Reply, json_output: bool) -> ExitCode {
+/// Prints a reply as the CLI's version-1 envelope (`--json`) or as text, with its D303 exit code.
+pub(crate) fn output(command: &str, reply: Reply, json_output: bool) -> ExitCode {
     let exit = match reply.code {
         0 => Exit::Ok,
         2 => Exit::Usage,
@@ -154,12 +245,20 @@ fn output(command: &str, reply: Reply, json_output: bool) -> ExitCode {
         CommandState::Failed
     };
     let body = pretty(&reply.data);
-    let mut result = CommandResult::new(command, state, reply.message, reply.data).with_body(body);
+    // A `windows` change says everything in its message ("Opened side beside your window.",
+    // "Queued, …"); its `queued` flag is for scripts, so people do not see it as a field.
+    let data = if !json_output && body.is_empty() && command.starts_with("windows") {
+        json!({})
+    } else {
+        reply.data
+    };
+    let mut result = CommandResult::new(command, state, reply.message, data).with_body(body);
     if !reply.next.is_empty() {
         result = result.with_next_step(reply.next);
     }
     emit(result, json_output, exit)
 }
+/// The human body of a reply: session text with controls escaped, session rows or window rows.
 fn pretty(data: &Value) -> String {
     // Retained terminal output is data. Escape control bytes in human output so
     // merely reading it cannot send terminal control sequences to this caller.
@@ -187,7 +286,30 @@ fn pretty(data: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n");
     }
-    if let Some(row) = data.get("session") {
+    if let Some(matched) = data["matched"].as_str() {
+        return format!("matched  {}", pretty(&json!({"text": matched})));
+    }
+    if let Some(rows) = data["windows"].as_array() {
+        // Window titles come from the device; escape controls like session text.
+        return rows
+            .iter()
+            .map(|row| {
+                let mark = if row["focused"].as_bool() == Some(true) {
+                    "*"
+                } else {
+                    " "
+                };
+                let title = pretty(&json!({"text": row["title"].as_str().unwrap_or("")}));
+                format!(
+                    "{mark} {:<12} {:<10} {title}",
+                    pretty(&json!({"text": row["place"].as_str().unwrap_or("")})),
+                    pretty(&json!({"text": row["kind"].as_str().unwrap_or("")})),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if let Some(row) = data.get("session").filter(|row| row.is_object()) {
         return format!("local:{}", row["name"].as_str().unwrap_or(""));
     }
     String::new()
@@ -196,14 +318,13 @@ fn pretty(data: &Value) -> String {
 /// The transport stays bounded while a list can contain any number of sessions.
 async fn execute(
     state: &std::path::Path,
-    verb: &str,
+    action: &str,
     input: &Value,
     bytes: &[u8],
 ) -> io::Result<Reply> {
-    let action = format!("sessions.{verb}");
-    let bytes = infraternal_agent::plugin_control::call(state, &action, bytes).await?;
+    let bytes = infraternal_agent::plugin_control::call(state, action, bytes).await?;
     let mut reply = Reply::decode(&bytes)?;
-    if verb != "list" || reply.code != 0 {
+    if action != "sessions.list" || reply.code != 0 {
         return Ok(reply);
     }
     let mut rows = reply.data["sessions"]
@@ -219,7 +340,7 @@ async fn execute(
         let mut page = input.clone();
         page["after"] = json!(after);
         let result =
-            infraternal_agent::plugin_control::call(state, &action, &serde_json::to_vec(&page)?)
+            infraternal_agent::plugin_control::call(state, action, &serde_json::to_vec(&page)?)
                 .await;
         let next = result.and_then(|bytes| Reply::decode(&bytes));
         match next {

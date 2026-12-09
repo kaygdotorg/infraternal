@@ -87,12 +87,12 @@ async function standInSource(audience: Exclude<Audience, "user">, scratch: strin
 /** A copyable block of shell text, in the markup the docs' code blocks use, so `doc.js` copies it on a click. */
 const command = (text: string): string => `<div class="doc"><div class="doc-code"><pre tabindex="0"><code>${escapeHtml(text)}</code></pre></div></div>`;
 
-/** The landing page. Everything it says is built today (D45): terminals on every device, machines and the mesh, access and sharing. */
+/** The landing page. Everything it says is built today (D45): terminals on every device, hosts and the mesh, access and sharing. */
 function landing(figureHtml: string): string {
   return `<section class="hero">
 <p class="eyebrow">Open source · AGPL-3.0-only</p>
 <h1>Infrastructure you fully own</h1>
-<p class="lede">One server you run, on hardware you choose. Open a terminal on any of your machines from any of your devices, join the machines into a private mesh, and decide who gets in.</p>
+<p class="lede">One server you run, on hardware you choose. Open a terminal on any of your hosts from any of your devices, join the hosts into a private mesh, and decide who gets in.</p>
 <div class="hero-actions"><a class="button primary" href="/install/">Install</a><a class="button" href="/docs/">Read the docs</a></div>
 ${command(installCommandFor(DEFAULT_SITE_ORIGIN, "stable"))}
 <p class="hint">Linux, x86-64 and arm64. The installer checks the build\u2019s signature before it installs anything. To check by hand first, see <a href="/install/">Install</a>.</p>
@@ -101,8 +101,8 @@ ${command(installCommandFor(DEFAULT_SITE_ORIGIN, "stable"))}
 <section class="band" aria-labelledby="today">
 <h2 id="today">What works today</h2>
 <ul class="cards">
-<li class="card"><h3>Terminals on every device</h3><p>Every terminal keeps running on its machine. Close the tab, move from your laptop to your phone, and pick it up where you left it.</p><a href="/docs/user/terminal/multiplexer/">How sessions work</a></li>
-<li class="card"><h3>Machines and mesh</h3><p>Add a computer from the app and the server sets it up over SSH. Your machines then reach each other over a private WireGuard mesh whose keys renew by themselves.</p><a href="/docs/user/mesh/">About the mesh</a></li>
+<li class="card"><h3>Terminals on every device</h3><p>Every terminal keeps running on its host. Close the tab, move from your laptop to your phone, and pick it up where you left it.</p><a href="/docs/user/terminal/multiplexer/">How sessions work</a></li>
+<li class="card"><h3>Hosts and mesh</h3><p>Add a computer from the app and the server sets it up over SSH. Your hosts then reach each other over a private WireGuard mesh whose keys renew by themselves.</p><a href="/docs/user/mesh/">About the mesh</a></li>
 <li class="card"><h3>Your account</h3><p>Sign in with a passkey and keep recovery words for the day you lose it. Choose which devices are signed in as you, and attach several of them to one terminal.</p><a href="/docs/user/you/">Your account</a></li>
 </ul>
 </section>
@@ -130,7 +130,7 @@ function downloads(): string {
 function install(): string {
   return `<div class="plain" data-install-page data-site-origin="${DEFAULT_SITE_ORIGIN}" data-install-script="/docs/install-links.js">
 <h1>Install Infraternal</h1>
-<p class="lede">Install the server on a Linux x86-64 machine, or build a customised command to join a Linux or macOS host.</p>
+<p class="lede">Install the server on a Linux x86-64 host, or build a customised command to join a Linux or macOS host.</p>
 <div class="note" data-install-notice hidden></div>
 <h2>1. Build your command</h2>
 <p>Choose what you are setting up. The installer reads the signed release, checks its signature and checksum, and runs safely in <code>zsh</code>, <code>bash</code>, and <code>sh</code>.</p>
@@ -143,11 +143,11 @@ ${downloads()}
 <p>Every file has a checksum and a signature next to it. Download <a href="/allowed_signers">allowed_signers</a> and check them before you run anything.</p>
 ${command("ssh-keygen -Y verify -f allowed_signers -I release@infraternal.com -n infraternal-release -s SHA256SUMS.sig < SHA256SUMS\nsha256sum --check --ignore-missing SHA256SUMS")}
 <h2>2. Run the server</h2>
-<p>Set it up as a service on the machine that will be your server. <code>--dry-run</code> prints the plan first. The server then prints a one-time setup code you use to create the first account.</p>
+<p>Set it up as a service on the host that will be your server. <code>--dry-run</code> prints the plan first. The server then prints a one-time setup code you use to create the first account.</p>
 ${command("chmod +x infraternal\n./infraternal server init --dry-run")}
 <h2>3. Open the app</h2>
 <p>There is nothing to install on your devices: open your server's address in a browser. On an iPhone, choose Share, then Add to Home Screen.</p>
-<p>Then add your first machine. <a href="/docs/user/start/">Get started</a> · <a href="/docs/admin/">Admin guide</a></p>
+<p>Then add your first host. <a href="/docs/user/start/">Get started</a> · <a href="/docs/admin/">Admin guide</a></p>
 </div>
 `;
 }

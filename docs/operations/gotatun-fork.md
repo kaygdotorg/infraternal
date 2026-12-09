@@ -105,6 +105,17 @@ precedence when both are enabled. Only the browser mesh peer turns on
 `rustcrypto` alone. Rebase this commit onto the next pin when syncing.
 [docs/upstream/gotatun.md](../upstream/gotatun.md) §3.0 lists the groups.
 
+On 2026-12-08 (J1880c, #260 G8) three commits went on top of `e9fc584a298f`
+as `j1880c-validated-handoff`: the admission guard hands its validated
+initiation first half to the device (`UdpRecv::take_validated_init`, queued
+next to the initiation in the handshake backlog), so an admitted initiation
+runs one X25519 + static-key decryption instead of two. The hook's default
+hands nothing, so it is upstreamable after exp3's `ValidatedInit` and the
+J1112 backlog. Linux only: `BufferedUdpReceive` keeps the default. A
+`test-counters` feature counts first halves per responder key for tests;
+never enable it in a shipped build. Rebase these three onto the next pin
+when syncing.
+
 ## Syncing with upstream
 
 `scripts/gotatun-upstream-sync` does the mechanical part. Keep one long-lived

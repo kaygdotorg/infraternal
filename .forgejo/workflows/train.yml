@@ -1,0 +1,110 @@
+# The merge train (#790, D481, slice 3 of the CI plan).
+#
+# What it does: merges the branches marked `ready/<name>` onto `dev` in
+# batches of up to 4, runs the full gate once per batch, and on green moves
+# `dev` and adds a `green/<n>` tag. A red batch is split in halves until the
+# failing branch is found; that branch is dropped and its issue is told. All
+# logic is `scripts/merge-train run`; docs/operations/merge-train.md has the
+# whole picture.
+#
+# When it runs: whenever a `ready/*` tag is pushed (a job or the orchestrator
+# ran `scripts/merge-train ready`), or by hand (`workflow_dispatch`, on `dev`).
+# Not on a schedule: Forgejo runs schedules only from the default branch, which
+# is `main`, and `main` holds stable builds only. A tag push runs this file as
+# it is in the tagged commit, so a branch older than this file starts no train
+# by itself; dispatch it on `dev` then.
+#
+# One at a time: the concurrency group queues a second train behind the first
+# instead of running both (dry runs queue in a group of their own). The pushes are compare-and-swap anyway (the `dev`
+# lease and the new `green/<n>` tag), so two trains could never both win.
+#
+# Secrets: none. The train pushes `dev`, the green tag and the ready-tag
+# deletions with the automatic per-run token, which reaches only this
+# repository and expires with the run. Pushes made with that token start no
+# other workflow, so moving `dev` does not re-run the gate on it. The GitHub
+# mirror needs a GitHub credential and so stays with the orchestrator
+# (`scripts/merge-train mirror`).
+name: Merge train
+
+on:
+  push:
+    tags: ['ready/**']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Gate for real, but move nothing and post nothing'
+        type: boolean
+        default: false
+
+# Dry runs get their own group: they move nothing shared (only a private ref in
+# their own workspace), and a dispatched measurement must never sit in the live
+# train's queue or push a queued live train out of it. A dispatch input may
+# arrive as a boolean or as the string 'true', so both are checked.
+concurrency:
+  group: ${{ (inputs.dry_run == true || inputs.dry_run == 'true') && 'merge-train-dry' || 'merge-train' }}
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: x86_64
+    # Below the runner's 3 h job limit. The train itself starts no gate that
+    # might not finish inside its 160-minute budget (the estimate is the
+    # latest warm gate), so this is the backstop. The 15 minutes between them
+    # cover the fetch, the merges, the pushes and a gate that runs a little
+    # long. A run that spends its budget without landing or dropping anything
+    # exits 3 (`train_stalled` in the log).
+    timeout-minutes: 175
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Run the merge train
+        env:
+          # The token goes to git through its environment and to the API in a
+          # request header, never in argv or the log.
+          FORGEJO_TOKEN: ${{ forgejo.token }}
+          FORGEJO_SERVER_URL: ${{ forgejo.server_url }}
+          FORGEJO_REPOSITORY: ${{ forgejo.repository }}
+          MERGE_TRAIN_RUN_URL: ${{ forgejo.server_url }}/${{ forgejo.repository }}/actions/runs/${{ forgejo.run_number }}
+          # Branches whose merge message names no issue are reported here.
+          MERGE_TRAIN_ISSUE: '790'
+          RUN_ID: ${{ forgejo.run_id }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          umask 022
+          export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+          git init --quiet .
+          git remote set-url origin "${FORGEJO_SERVER_URL%/}/$FORGEJO_REPOSITORY.git" 2>/dev/null ||
+            git remote add origin "${FORGEJO_SERVER_URL%/}/$FORGEJO_REPOSITORY.git"
+          # Scoped to this server, so the header cannot follow a redirect or a
+          # submodule URL to another host. Every git the train runs inherits it.
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.${FORGEJO_SERVER_URL%/}/.extraheader"
+          export GIT_CONFIG_VALUE_0="Authorization: token $FORGEJO_TOKEN"
+          # The train runs the script from `dev`, never from a ready branch:
+          # a branch must not be able to change the rules it is judged by.
+          # Python reads the whole script before it starts, so the merges
+          # the train checks out in this work tree cannot change it either.
+          git fetch --quiet --no-tags origin "+refs/heads/dev:refs/remotes/origin/dev"
+          git checkout --quiet --force --detach refs/remotes/origin/dev
+          git clean -ffdxq
+          # The same short private TMPDIR and build folder as the Gate
+          # workflow. One build folder serves all of this run's gates, so a
+          # split batch rebuilds only what changed. Both go when it ends.
+          extra=()
+          [ "${DRY_RUN:-false}" = true ] && extra+=(--dry-run)
+          python3 scripts/merge-train --repo . run --batch 4 --budget-minutes 160 \
+            --tmp "$HOME/.t/train-r$RUN_ID" --target "$HOME/.cache/ci/train-r$RUN_ID" "${extra[@]}"
+
+      - name: Remove this run's scratch directories
+        # A cancelled or timed-out run never reaches the train's own cleanup.
+        if: always()
+        env:
+          RUN_ID: ${{ forgejo.run_id }}
+        run: |
+          for d in "$HOME/.cache/ci/train-r$RUN_ID" "$HOME/.t/train-r$RUN_ID"; do
+            # Test fixtures leave read-only files; make them removable first.
+            chmod -R u+w -- "$d" 2>/dev/null || true
+            rm -rf -- "$d"
+          done

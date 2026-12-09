@@ -68,7 +68,7 @@ const presence = {
   grants: [],
 };
 
-test("a node the server sees passing traffic is online, on its path, under its machine's name", () => {
+test("a node the server sees passing traffic is online, on its path, under its host's name", () => {
   const s = parseSnapshot(presence)!;
   expect(s.nodes.map((n) => [n.name, n.state, n.path])).toEqual([["monitor01", "online", undefined], ["minipc01", "online", "direct"]]);
 });

@@ -6,6 +6,12 @@ import type { SearchIndex, SearchRow } from "./search-contract";
 /** The result window requested at a time as the user reads or steps through the list. */
 const PAGE_SIZE = 64;
 
+/** The palette group that lists hosts (J1958). */
+const HOSTS_GROUP = "Hosts";
+
+/** Hidden search words: a person who types "machine" still finds hosts. They are never shown. */
+const OTHER_WORD_FOR_HOSTS = " machine machines";
+
 /** One palette open owns one catalogue and releases it on close. */
 export function createPaletteIndex(index: SearchIndex, labelOf: (entry: PaletteEntry) => string) {
   let previousKeys = new Map<string, number>();
@@ -29,7 +35,7 @@ export function createPaletteIndex(index: SearchIndex, labelOf: (entry: PaletteE
       values.set(id, entry);
       return {
         id, group: entry.group, title: entry.title ?? label,
-        text: `${entry.group} ${label} ${entry.search ?? entry.hint}`,
+        text: `${entry.group} ${label} ${entry.search ?? entry.hint}${entry.group === HOSTS_GROUP ? OTHER_WORD_FOR_HOSTS : ""}`,
         ...(entry.queryOnly ? { queryOnly: true } : {}),
       };
     });

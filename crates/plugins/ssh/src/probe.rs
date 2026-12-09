@@ -113,7 +113,7 @@ impl Check {
         match *init {
             "systemd" => Ok(check),
             "other" => Err(Failure::unsupported(
-                "This machine can't keep the infraternal agent running in the background, so it can't be added over SSH. Add a supported Linux machine instead.",
+                "This host can't keep the infraternal agent running in the background, so it can't be added over SSH. Add a supported Linux host instead.",
             )),
             _ => Err(invalid()),
         }
@@ -148,6 +148,6 @@ fn flag(value: &str) -> Result<bool, Failure> {
 /// The user-facing error for any unparsable check; also hints at noisy shell startup files.
 fn invalid() -> Failure {
     Failure::unsupported(
-        "This machine did not return the information needed to add it. Check that the SSH shell does not print messages when it starts, then try again.",
+        "This host did not return the information needed to add it. Check that the SSH shell does not print messages when it starts, then try again.",
     )
 }

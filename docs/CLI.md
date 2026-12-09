@@ -45,24 +45,24 @@ flags and wording. This is the map:
 
 | Command | For |
 |---------|-----|
-| `status` | what runs on this machine; exits 5 when an installed service is down |
+| `status` | what runs on this host; exits 5 when an installed service is down |
 | `skill` | the generated instructions for AI agents (below) |
 | `sign-in <server>` | authorise this device on a server with a passkey |
 | `hosts list`, `hosts add`, `hosts remove`, `hosts forget` | manage the hosts a server admits |
 | `remove-host <HOST>` | remove a host (needs `--server`) |
-| `sessions` | saved-session automation on this machine (below) |
-| `up <server>` | join this Linux machine or Mac to a server |
+| `sessions` | saved-session automation on this host (below) |
+| `up <server>` | join this Linux host or Mac to a server |
 | `uninstall` | review and remove the local install, with `--system` for system installs in scripts |
-| `agent join`, `agent run` | enrol this machine and keep the infraternal agent connected |
+| `agent join`, `agent run` | enrol this host and keep the infraternal agent connected |
 | `agent move-to-system` | move this account's Linux user service to the system service, keeping the host: approve the printed link with your passkey, then type the password for sudo, doas or su (sealed in the terminal, never sent readable). Needs a `hosts:write` sign-in and closed terminals; the session directory is kept, not moved. `--dry-run` only checks and shows the steps (#795) |
-| `mesh status`, `mesh peers`, `mesh up`, `mesh down` | this machine's Mesh node |
+| `mesh status`, `mesh peers`, `mesh up`, `mesh down` | this host's Mesh node |
 | `publish`, `unpublish` | expose a local service through the node proxy |
 | `server` and `server init`, `setup-token`, `channel`, `release`, `restart`, `mesh` | run and manage the server |
 
 ## Command shape
 
 Bare `infraternal` is the same overview as `infraternal status`, plus one line
-pointing to `--help` (a machine with nothing installed is told how to join or
+pointing to `--help` (a host with nothing installed is told how to join or
 to run a server). A group typed alone, such as `infraternal mesh`, lists its
 commands. `status` exits 5 when an installed service is not running.
 A service in an automatic restart loop reports `restarting`, with
@@ -318,8 +318,8 @@ plugin descriptors and bounded action routing do not need those dependencies.
 
 Run `secrets identity init` as the Unix user who will use the proxy. The
 command creates a private proof file and prints the numeric Unix user ID and
-public verifier for the grant request. The app device signs the key, machine and
-user. The proxy needs a trusted device verifier to activate the grant. The proxy checks the enrolled machine and the private proof. All
+public verifier for the grant request. The app device signs the key, host and
+user. The proxy needs a trusted device verifier to activate the grant. The proxy checks the enrolled host and the private proof. All
 processes with access to that user's proof can share the grant.
 
 Use the grant ID and proxy TLS fingerprint from the approved receipt:
@@ -358,7 +358,7 @@ fingerprint.
 ## Saved-session automation (D314, #251)
 
 On Linux builds with `plugin-agent`, run these commands from a saved shell in
-this machine's app terminal, using the same operating-system account:
+this host's app terminal, using the same operating-system account:
 
 ```sh
 infraternal sessions [local]
@@ -366,10 +366,15 @@ infraternal sessions new local --name build
 infraternal sessions new local --name check -- /bin/sh -c 'make check'
 infraternal sessions send local:build 'make check'
 infraternal sessions read local:build --last 20
+infraternal sessions wait local:build --until-idle 2s --match 'passed|failed'
+infraternal sessions watch local:build
+infraternal sessions rename local:build release
 infraternal sessions close local:build
+infraternal windows open local:build --beside --note 'tests running'
+infraternal tmux send-keys -t build 'make check' Enter
 ```
 
-The machine's exact hostname also works. A target accepts its saved name or
+The host's exact hostname also works. A target accepts its saved name or
 stable UUID after the colon. Lists retain stable UUID order across pages.
 Names contain 1–64 ASCII letters, digits, dots,
 dashes or underscores, excluding `.` and `..`. Names survive daemon restarts
@@ -397,7 +402,7 @@ Every operation accepts `--json` and uses the existing version-1 envelope.
 The CLI combines bounded local pages into one complete list; if a later page
 fails, exit 6 preserves the rows already received. Listings reflect live discovery
 rather than a snapshot across concurrent creation/closure.
-Data fields are `sessions` (rows with `id`, `name`, `machine`), `session` for
+Data fields are `sessions` (rows with `id`, `name`, `host`), `session` for
 creation, `bytes_sent` for send, `text`/`truncated`/`snapshot` for read, and
 `session`/`close_requested` for close. Errors retain D303 exit codes and name
 the next step. A mistyped session name can suggest a nearby available name.
@@ -407,7 +412,54 @@ installations using a non-default path.
 
 The daemon checks kernel peer credentials and live saved-shell ancestry before
 running an operation. An environment marker or a matching UID alone grants no
-session automation authority. Requests across machine or account boundaries
-are refused. Remote device credentials and approvals, wait/watch/rename/MCP,
-the compatible command subset, and canvas commands are later slices. There is
-no CLI attach operation; interactive use belongs in the app.
+session automation authority. Requests across host or account boundaries
+are refused. Remote device credentials and approvals, and MCP, are later
+slices. There is no CLI attach operation; interactive use belongs in the app.
+
+### wait, watch and rename (#797)
+
+`wait` needs `--until-idle <duration>` (no output for that long), `--match
+<regex>` (the regex appears in the visible text, with escape sequences
+removed, within the last 64 KiB), or both; the first to happen ends it.
+`--timeout` (default 5m, at most 24h) ends it with exit 1. Durations take
+`ms`, `s`, `m` or `h`; a bare number is seconds. Regexes are at most 512 bytes
+and compiled with size and nesting limits. `send` returns `from`, the output
+cursor before the typed text; `wait --from <cursor>` looks only at output after
+it. Data: `reason` (`idle`, `match` or `exited`), `matched`, `from`. A session
+that exits counts as idle for `--until-idle` and fails a `--match` wait.
+
+`watch` follows output read-only until the session ends or the command is
+interrupted. Human output prints the visible text as it arrives; `--json`
+prints one envelope per chunk with `text`, `from`, `gap` (output was dropped
+before the agent could send it) and `ended`. Waits, watches and windows requests together are
+limited to 32 per infraternal agent; more are refused with exit 5.
+
+`rename <target> <name>` saves a new unique name; data is the session row.
+
+### windows (D493, #797)
+
+`infraternal windows [open|focus|close] <host>:<session>` reaches the person's
+last-used device through the server: the infraternal agent checks the caller as
+above and sends the request up its link; the server finds the account that
+owns the calling session and hands the request to that account's device that
+was touched most recently. That device changes its own (end-to-end encrypted)
+layout and answers. With no device open, or none answering within 6 s, the
+request is queued in the server's memory (16 per account, a later request for
+the same session replaces the earlier one) and the command prints "Queued,
+will show when you next open infraternal." with `queued: true`. A server
+restart forgets queued requests. `open --beside`/`--below` with no value means
+beside or below the caller's own window; `--note` (≤280 characters) is shown
+with the window's short highlight; `--workspace` names an existing workspace.
+A new window never takes the keys; only `focus` does. On a desktop, a window
+that lands past the edge of the row does not scroll it: an edge badge points at
+the window and its click scrolls it into view, still without the keys. A phone
+shows one window per page, so the new window is the next page. A target session made by
+`sessions new` is recorded for the caller's account on first use; a session
+owned by another account is refused with exit 3.
+
+### tmux subset
+
+`infraternal tmux <command> …` accepts `new-session`, `send-keys`,
+`capture-pane`, `list-sessions`, `kill-session` and `split-window`, runs each
+as the verbs above on `local`, and prints what tmux would. Other commands, and
+every attach, exit 2 with "not supported".

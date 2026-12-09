@@ -44,7 +44,7 @@ impl ServerChannel {
         };
         if data.is_some() {
             return Err((
-                "Use --data for the server on this machine or --server for another one, not both."
+                "Use --data for the server on this host or --server for another one, not both."
                     .into(),
                 "Leave out --data to use your signed-in key.",
                 Exit::Usage,
@@ -70,7 +70,7 @@ impl ServerChannel {
             let _ = server;
             Err((
                 "This build cannot manage another server.".into(),
-                "Run the command on the server machine.",
+                "Run the command on the server host.",
                 Exit::NotAllowed,
             ))
         }
@@ -94,7 +94,7 @@ impl ServerChannel {
                 let Some(scope) = definition.api_scope else {
                     return Err((
                         "This action has no API-key scope.".into(),
-                        "Run the command on the server machine.",
+                        "Run the command on the server host.",
                         Exit::NotAllowed,
                     ));
                 };
