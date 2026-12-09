@@ -398,8 +398,18 @@ pub(crate) mod copy {
     }
 
     /// Says which pane was opened.
+    ///
+    /// Local Network's address lands on the Privacy & Security page itself (seen on macOS
+    /// 26.5.2 with both known address forms, #580), so the line names that page and the row to
+    /// choose there instead of claiming the pane opened.
     pub(crate) fn opened(permission: Permission, major: Option<u32>) -> String {
-        format!("Opened {}.", pane(permission, major))
+        match permission {
+            Permission::LocalNetwork => {
+                "Opened System Settings > Privacy & Security. Choose Local Network there."
+                    .to_owned()
+            }
+            _ => format!("Opened {}.", pane(permission, major)),
+        }
     }
 
     /// The manual step, when the pane could not be opened.
@@ -625,6 +635,14 @@ mod tests {
         assert_eq!(
             lines[0],
             Line::Next(copy::why(Permission::LocalNetwork).into())
+        );
+        // macOS 26 opens the Privacy & Security page, not the Local Network pane, so the line
+        // names the page that opened and the row to choose there.
+        assert_eq!(
+            lines[1],
+            Line::Next(
+                "Opened System Settings > Privacy & Security. Choose Local Network there.".into()
+            )
         );
         assert_eq!(
             lines.last(),
