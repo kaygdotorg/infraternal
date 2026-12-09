@@ -102,7 +102,7 @@ struct PhoneConsole: View {
             } header: {
                 Text("Server")
             } footer: {
-                Text(model.signInBlockedReason ?? "Sign in to open terminals on your hosts.")
+                Text(model.signInBlockedReason ?? signInWords)
             }
             Section {
                 Button {
@@ -122,6 +122,15 @@ struct PhoneConsole: View {
                 statusFooter
             }
         }
+    }
+
+    /// Why the passkey is asked for. A joined iPhone asks again because approving the device
+    /// and signing in are separate steps for now; kayg chose one tap when the approval
+    /// happens on this phone (#726, 2026-12-09), and until that lands the screen says so.
+    private var signInWords: String {
+        model.enrollment.hostId != nil
+            ? "This iPhone is approved. Sign in once more to open terminals."
+            : "Sign in to open terminals on your hosts."
     }
 
     /// One section for the server's own terminals and one for each host that can run one.
