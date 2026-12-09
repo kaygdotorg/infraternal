@@ -268,6 +268,17 @@ test("a lock during an edit draws nothing of the item again, not even its one-ti
   await expect(page.locator(".sh-edit-bar")).toBeHidden();
 });
 
+test("a vault's page drops the vault's name from its title and heading when the vaults lock (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  const region = page.getByRole("region", { name: /Personal/ }).first();
+  await expect(region.getByRole("heading", { name: "Personal" })).toBeVisible();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("error"));
+  // The source still holds the vaults in memory; only the status says they are gone, so the page must read it.
+  await expect(page.getByRole("heading", { name: "Personal" })).toHaveCount(0);
+  expect(await page.title()).not.toContain("Personal");
+});
+
 test("an open field menu closes when the vaults stop being ready, so it cannot copy or show a locked secret (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/secrets/vault/personal/mail");

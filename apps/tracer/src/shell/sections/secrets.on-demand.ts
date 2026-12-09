@@ -119,7 +119,8 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
   const update = (): void => {
     const state = source.status();
     retry.hidden = state !== "error";
-    const vault: Vault | undefined = kind === "items" ? vaultById(source, ref) : undefined;
+    // Only a ready source names its vaults: a locked one may still hold them in memory, and its name must go with its rows.
+    const vault: Vault | undefined = state === "ready" && kind === "items" ? vaultById(source, ref) : undefined;
     const items: ListItem[] = state !== "ready" ? [] : kind === "vaults"
       ? source.vaults().map((entry) => ({ id: entry.id, title: entry.name, ...(entry.shared ? { detail: entry.shared } : {}), trailing: String(entry.items.length), icon: ICONS.vault }))
       : (vault?.items ?? []).map((item) => ({ id: item.id, title: item.name, detail: itemDetail(item), icon: item.kind === "login" ? ICONS.key : ICONS.note }));
