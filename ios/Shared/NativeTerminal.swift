@@ -412,6 +412,13 @@ final class TerminalInputView: MTKView {
         else if let text = insertString as? NSAttributedString { send(text.string) }
     }
 
+    /// Draws once on joining a window: the renderer skips draws while the view has none,
+    /// and a terminal whose output is all in already gets nothing else to draw it.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { draw() }
+    }
+
     /// The usual paste action, without reading the clipboard automatically.
     @objc func paste(_ sender: Any?) {
         if let text = NSPasteboard.general.string(forType: .string) { send(text) }
@@ -460,6 +467,13 @@ final class TerminalInputView: MTKView, UIKeyInput {
     var accessory: UIView?
     /// UIKit asks for the row each time the keyboard appears.
     override var inputAccessoryView: UIView? { accessory }
+
+    /// Draws once on joining a window: the renderer skips draws while the view has none,
+    /// and a terminal whose output is all in already gets nothing else to draw it.
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { draw() }
+    }
 
     /// Install one tap for the keyboard and one pan for scrollback.
     func installInput() {
