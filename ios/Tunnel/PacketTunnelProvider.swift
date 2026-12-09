@@ -10,6 +10,13 @@ import os
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Records why a join stopped, in the words the app shows.
     private let logger = Logger(subsystem: "org.kayg.infraternal.ios", category: "join")
+    /// Every start, join step, connection attempt and stop, with how long each took, in
+    /// a file that outlives the extension so "Share diagnostics" still has the run that
+    /// went wrong after a restart (#726). Each line also goes to the system log.
+    private let journal = DiagnosticJournal(
+        file: URL.applicationSupportDirectory.appending(path: "Diagnostics/tunnel.log"),
+        echo: { Logger(subsystem: "org.kayg.infraternal.ios", category: "tunnel").notice("\($0, privacy: .public)") }
+    )
     /// Rejects redirects so the one-time invitation stays on its approved origin.
     private let redirectDelegate = NoHTTPRedirects()
     /// Uses temporary networking state without inheriting app or browser cookies.
@@ -77,20 +84,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let forget = (options?["forget"] as? NSNumber)?.boolValue ?? false
         let join = (options?["join"] as? NSNumber)?.boolValue ?? false
         let plan = StartPlan.of(join: join, forget: forget, savedHere: !forget && holdsSavedJoin(profile))
+        journal.note("tunnel start: plan \(plan), join asked \(join), forget asked \(forget)")
         if plan == .joinFresh {
             do {
                 try eraseSavedJoin()
             } catch {
+                journal.note("tunnel start failed: the old join could not be erased")
                 completionHandler(error)
                 return
             }
         }
+        let settingUp = journal.begin("tunnel.settings")
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         let ipv4 = NEIPv4Settings(addresses: ["10.7.0.2"], subnetMasks: ["255.255.255.0"])
         ipv4.includedRoutes = []
         settings.ipv4Settings = ipv4
         setTunnelNetworkSettings(settings) { [weak self] error in
+            settingUp.end(error == nil ? "ok" : "refused: \(error.map { String(describing: $0) } ?? "")")
             completionHandler(error)
             if error == nil && plan == .resume { self?.resumeSavedEnrolment() }
         }
@@ -125,9 +136,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func resumeSavedEnrolment() {
         let profile = sessionLock.withLock { self.profile }
         Task {
+            var phase = journal.begin("resume.load")
             let saved: SavedEnrolment
             do {
                 guard !profile.isEmpty, let found = try vault.load(profile: profile) else {
+                    phase.end("nothing saved")
                     endResume(.notJoined, keyHandle: nil)
                     return
                 }
@@ -135,9 +148,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let parsedHostId = Self.extractHostId(from: saved.enrolment)
                 sessionLock.withLock { self.cachedHostId = parsedHostId }
             } catch {
+                phase.end("unreadable")
                 endResume(.savedEnrolmentUnreadable, keyHandle: nil)
                 return
             }
+            phase = phase.next("resume.restore")
             let restored: Enrolled
             do {
                 let join = try DeviceJoin.restore(
@@ -149,31 +164,41 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 restored = Enrolled(join: join, keyHandle: saved.keyHandle)
             } catch TunnelError.Join {
                 // Expired, altered or issued to another key: it can never work again.
+                phase.end("unusable, forgotten")
                 forgetSavedJoin(keyHandle: saved.keyHandle)
                 endResume(.savedEnrolmentUnusable, keyHandle: saved.keyHandle)
                 return
             } catch {
                 // The key or runtime failed this time. Keep the record; a new join
                 // replaces it if the failure lasts.
+                phase.end("failed: \(error)")
                 endResume(.savedEnrolmentUnreadable, keyHandle: saved.keyHandle)
                 return
             }
+            phase = phase.next("resume.mesh")
             let wanted = sessionLock.withLock {
                 guard !stopping, enrolled == nil else { return false }
                 enrolled = restored
                 return true
             }
-            guard wanted else { return }
+            guard wanted else {
+                phase.end("superseded")
+                return
+            }
             do {
                 let mesh = try restored.join.meshSession(
                     directory: Self.meshDirectory(),
                     settings: PacketFlowSettings(provider: self)
                 )
                 guard installMesh(mesh, for: restored), startControl(mesh, connection: nil) else {
+                    phase.end("superseded")
                     teardowns.begin(mesh)
                     return
                 }
+                // The control loop logs its own attempts from here.
+                phase.end()
             } catch {
+                phase.end("failed: \(error)")
                 endResume(.savedEnrolmentUnreadable, keyHandle: saved.keyHandle)
             }
         }
@@ -185,6 +210,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let current = sessionLock.withLock {
             !stopping && (enrolled == nil || enrolled?.keyHandle == keyHandle)
         }
+        journal.note("resume ended: \(reason)\(current ? "" : " (ignored, superseded)")")
         if current { cancelTunnelWithError(reason) }
     }
 
@@ -193,6 +219,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
+        journal.note("tunnel stop: system reason \(reason.rawValue)")
         // Stopping removes the settings, so no worker needs to wait for a clear.
         settingsClears.tunnelStopping()
         sessionLock.withLock { endSession() }?.close()
@@ -226,6 +253,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         if message.command == "report" {
             answerReport(completionHandler)
+            return
+        }
+        if message.command == DiagnosticsBundle.command {
+            answerDiagnostics(completionHandler)
             return
         }
 #if INFRATERNAL_RELAY_DIAGNOSTICS
@@ -274,10 +305,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             var startedConnection: HTTPSDeviceControl?
             var startedMesh: DeviceMeshSession?
             var step = JoinStop.Step.request
+            var phase = journal.begin("join.request")
             do {
                 let request = try join.prepareJoin(invitationJson: invitation)
                 samples.append(MemorySample(phase: "csr_ready", bytes: processFootprint()))
                 guard let url = URL(string: request.url) else {
+                    phase.end("no server address")
                     completionHandler(errorReply(JoinStop.failed(at: step, by: TunnelError.Join)))
                     return
                 }
@@ -288,20 +321,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 urlRequest.httpBody = request.body
                 urlRequest.httpShouldHandleCookies = false
                 step = .server
+                phase = phase.next("join.server")
                 let (body, response) = try await httpSession.data(for: urlRequest)
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                     let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    phase.end("refused with HTTP \(status)")
                     completionHandler(errorReply(JoinStop.refused(status: status)))
                     return
                 }
                 samples.append(MemorySample(phase: "http_reply", bytes: processFootprint()))
                 step = .certificate
+                phase = phase.next("join.certificate")
                 try join.finishJoin(response: body)
                 samples.append(MemorySample(phase: "certificate_verified", bytes: processFootprint()))
 #if targetEnvironment(simulator)
                 let carrier = try join.startHttpsCarrier()
 #else
                 step = .mesh
+                phase = phase.next("join.mesh")
                 let mesh = try join.meshSession(
                     directory: Self.meshDirectory(),
                     settings: PacketFlowSettings(provider: self)
@@ -313,6 +350,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let carrier = try mesh.startHttps()
 #endif
                 step = .link
+                phase = phase.next("join.link", "waiting for the server's policy")
                 let connection = try openControl(carrier)
                 startedConnection = connection
                 let replaced = sessionLock.withLock {
@@ -331,6 +369,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 #else
                 try await carrier.waitForMesh()
                 step = .packets
+                phase = phase.next("join.packets")
                 _ = try mesh.packetFlow()
                 guard startControl(mesh, connection: connection) else {
                     throw TunnelError.Network
@@ -340,9 +379,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let rtt: UInt64? = nil
 #endif
                 guard sessionLock.withLock({ control === connection }) else {
+                    phase.end("superseded")
                     completionHandler(errorReply())
                     return
                 }
+                phase.end()
                 samples.append(MemorySample(phase: "control_connected", bytes: processFootprint()))
                 let reply = JoinStatusReply(
                     status: "Connected",
@@ -358,6 +399,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                     connection.close()
                 }
+                phase.end("failed: \(JoinStop.failed(at: step, by: error))")
                 // Answer the app first: retiring a revoked enrolment takes the tunnel down.
                 completionHandler(errorReply(JoinStop.failed(at: step, by: error)))
                 if let mesh = startedMesh { retireMesh(mesh) }
@@ -385,6 +427,47 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             completionHandler(try? JSONEncoder().encode(
                 MeshReport(keepsJoin: mesh != nil, signedIn: signedIn, peers: peers, hostId: hostId)
             ))
+        }
+    }
+
+    /// Answer "Share diagnostics" (#726): this extension's journal and system log, the
+    /// Rust workers' record, and a snapshot of the tunnel's state, all redacted. Reading
+    /// the system log takes a moment, so it runs off the message queue.
+    private func answerDiagnostics(_ completionHandler: @escaping (Data?) -> Void) {
+        let (mesh, controlReady, state, path) = sessionLock.withLock {
+            (meshSession, control?.isReady ?? false,
+             "profile set \(!profile.isEmpty), enrolled \(enrolled != nil), mesh installed \(meshSession != nil), "
+                + "control \(control == nil ? "none" : (control?.isReady == true ? "ready" : "not ready")), "
+                + "reconnect loop \(reconnect != nil), packets \(packetPump != nil), stopping \(stopping)",
+             pathMonitor?.currentPath)
+        }
+        let journal = journal
+        let footprint = processFootprint()
+        Task.detached {
+            var lines = ["provider: \(state)", "signed in: \(controlReady)"]
+            if let path {
+                let kinds = path.availableInterfaces.map { "\($0.name) (\($0.type))" }.joined(separator: ", ")
+                lines.append("network: \(path.status), interfaces \(kinds), expensive \(path.isExpensive), "
+                    + "constrained \(path.isConstrained), IPv4 \(path.supportsIPv4), IPv6 \(path.supportsIPv6)")
+            } else {
+                lines.append("network: not watched (no mesh installed)")
+            }
+            if let mesh {
+                lines.append("mesh: \(mesh.diagnosticState())")
+                for peer in mesh.peerPaths() ?? [] {
+                    let handshake = peer.handshakeAgeSecs.map { "\($0) s ago" } ?? "never"
+                    lines.append("peer \(peer.name ?? "unnamed") \(peer.address): path \(peer.endpoint ?? "none"), "
+                        + "handshake \(handshake), received \(peer.receivedBytes) B, sent \(peer.sentBytes) B")
+                }
+            }
+            lines.append("memory footprint: \(footprint.map { "\($0) B" } ?? "unknown")")
+            let bundle = DiagnosticsBundle(files: [
+                "tunnel-state.txt": Redaction.scrub(lines.joined(separator: "\n")) + "\n",
+                "tunnel-journal.txt": journal.contents(),
+                "tunnel-rust.txt": Redaction.scrub(tunnelDiagnosticLines().joined(separator: "\n")) + "\n",
+                "tunnel-system-log.txt": LogExport.recent(),
+            ])
+            completionHandler(try? JSONEncoder().encode(bundle))
         }
     }
 
@@ -556,7 +639,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 connected: { [weak self] _ in
                     guard let self else { return }
                     self.sessionLock.withLock { self.startPackets(for: mesh) }
-                }
+                },
+                note: { [journal] in journal.note($0) }
             )
             watchUnderlay(for: keeper, mesh: mesh)
             reconnect = Task { [weak self] in
@@ -575,8 +659,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         do {
             try mesh.startRelay(platform: PlatformRelayWebSocket(session: httpSession))
+            journal.note("relay worker started")
         } catch {
             logger.error("The relay worker could not start.")
+            journal.note("relay worker could not start: \(error)")
         }
         packetPump = PacketPump(system: packetFlow, endpoint: endpoint, refused: { [weak self, weak mesh] in
             guard let mesh else { return }
@@ -619,6 +705,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// End relay dials and sockets while the system suspends the provider.
     override func sleep(completionHandler: @escaping () -> Void) {
+        journal.note("system sleep")
         sessionLock.withLock {
             relayUnderlay.suspend()
             meshSession?.setRelayUnderlay(available: false)
@@ -628,6 +715,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// Recheck the physical network after sleep even when the interface stayed the same.
     override func wake() {
+        journal.note("system wake")
         sessionLock.withLock {
             let path = pathMonitor.map { Underlay($0.currentPath) }
             if let available = relayUnderlay.resume(on: path) {
@@ -641,6 +729,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let keyHandle = sessionLock.withLock {
             meshSession === mesh ? meshEnrolment?.keyHandle : nil
         }
+        journal.note("mesh retired: access ended \(mesh.isRetired()), reason \(failure.map { "\($0)" } ?? "none")")
         retireEnrolment(mesh, because: failure, teardowns: teardowns, detach: {
             sessionLock.withLock {
                 guard meshSession === mesh else { return false }
