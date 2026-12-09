@@ -7,6 +7,9 @@ step for every profile, so these tests pin the intent of each rule instead.
 Run: python3 scripts/test_mesh_nat_censorship_proof.py
 """
 
+import argparse
+import contextlib
+import io
 import sys
 import unittest
 from pathlib import Path
@@ -169,6 +172,49 @@ class Percentile(unittest.TestCase):
         """p99 of 1..100 is 99; no samples is None."""
         self.assertEqual(proof.percentile([float(v) for v in range(1, 101)], 0.99), 99.0)
         self.assertIsNone(proof.percentile([], 0.99))
+
+
+class Functional(unittest.TestCase):
+    """`--functional` drops latency limits from the verdict, never the events (#798)."""
+
+    def tearDown(self):
+        """Every test leaves the module in measuring mode."""
+        proof.FUNCTIONAL = False
+
+    def judge(self, case, cut, functional):
+        """The exit code for one direct-cut row of `case` with `cut` as its result."""
+        proof.FUNCTIONAL = functional
+        args = argparse.Namespace(quic_cuts=0, direct_cuts=1, direct_case=case, relay_https_fixture=None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return proof.verdict(args, [{"direct_cut": cut}])
+
+    def test_event_waits_grow_only_in_functional_mode(self):
+        """A measuring run keeps the case's budget; functional mode waits the long timeout."""
+        self.assertEqual(proof.event_wait(2), 2)
+        proof.FUNCTIONAL = True
+        self.assertEqual(proof.event_wait(2), proof.FUNCTIONAL_EVENT_TIMEOUT_SECONDS)
+
+    def test_a_late_restart_reply_fails_only_a_measuring_run(self):
+        """2.3 s to the first reply after a restart (seen under load) is slow, not broken."""
+        replacement = {"kept_list_after_startup_replay": True, "committed_replacement": True,
+                       "via": [proof.replacement_relay_name] * 2, "restart_reply_ms": 2300.0}
+        self.assertEqual(self.judge("restart-dead-saved-relay", {"replacement": replacement}, False), 1)
+        self.assertEqual(self.judge("restart-dead-saved-relay", {"replacement": replacement}, True), 0)
+
+    def test_a_missing_reply_fails_both_modes(self):
+        """No reply at all is a failure however long the harness waited."""
+        replacement = {"kept_list_after_startup_replay": True, "committed_replacement": True,
+                       "via": [proof.replacement_relay_name] * 2, "restart_reply_ms": None}
+        for functional in (False, True):
+            self.assertEqual(self.judge("restart-dead-saved-relay", {"replacement": replacement}, functional), 1)
+
+    def test_a_late_first_reply_after_a_cut_fails_only_a_measuring_run(self):
+        """The default cut verdict keeps its relay and wake checks in functional mode."""
+        late = {"first_reply_ms": 2500.0, "via": [proof.RELAY_NAME] * 2, "control_wakes": [1, 0]}
+        self.assertEqual(self.judge("one-sided", late, False), 1)
+        self.assertEqual(self.judge("one-sided", late, True), 0)
+        direct = {**late, "via": [None, None]}
+        self.assertEqual(self.judge("one-sided", direct, True), 1)
 
 
 if __name__ == "__main__":
