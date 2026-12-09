@@ -1053,7 +1053,7 @@ async function unwrapDek(ikm: Uint8Array, wrap: Wrap, userId: string, kind: "pas
       tagLength: 128,
     }, key, toArrayBuffer(ciphertext)));
   } catch {
-    throw new AuthError("This passkey could not open your account.");
+    throw new AuthError(kind === "recovery" ? "Your recovery key could not open your account. Check the words and try again." : "This passkey could not open your account.");
   }
 }
 
