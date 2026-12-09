@@ -210,6 +210,8 @@ const PUSH_TITLES = {
   "device-join": "A phone wants to join",
   finished: "Command finished",
 } as const;
+/** A tap id: what the server hands out (16 random bytes, base64url), with room to spare. */
+const PUSH_ID = /^[A-Za-z0-9_-]{1,64}$/;
 /** One notice word from {@link PUSH_TITLES}. */
 type PushNotice = keyof typeof PUSH_TITLES;
 /**
@@ -224,7 +226,7 @@ function pushMessage(data: PushMessageData | null): PushMessage | undefined {
     if (!value || typeof value !== "object") return undefined;
     const { kind, id } = value as Record<string, unknown>;
     if (typeof kind !== "string" || !Object.hasOwn(PUSH_TITLES, kind) || typeof id !== "string") return undefined;
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return undefined;
+    if (!PUSH_ID.test(id)) return undefined;
     return { kind: kind as PushNotice, id };
   } catch { return undefined; }
 }
@@ -248,7 +250,9 @@ worker.addEventListener("push", (event) => {
 worker.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const data: unknown = event.notification.data;
-  const id = data && typeof data === "object" && "id" in data && typeof data.id === "string" ? data.id : undefined;
+  // Checked again here, not only when the push arrived: the id goes into a URL, and a notification's data is only as
+  // trustworthy as whatever showed it.
+  const id = data && typeof data === "object" && "id" in data && typeof data.id === "string" && PUSH_ID.test(data.id) ? data.id : undefined;
   const url = new URL(id ? `/#push=${id}` : "/", worker.location.origin).href;
   event.waitUntil((async () => {
     const windows = await worker.clients.matchAll({ type: "window", includeUncontrolled: true });
