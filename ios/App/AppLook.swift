@@ -154,8 +154,11 @@ struct AppLook: Decodable {
                 return gradient(defaultBackground, in: theme)
             }
             return .linear(account.customStops, angle: account.customAngle)
+        case _ where id.hasPrefix("solid-"):
+            // A role whose colour repeats an earlier one is left out of the theme's
+            // solids; the web paints the plain theme background for it, and so does this.
+            return .solid(theme.solids.first { $0.id == id }?.colour ?? theme.bg)
         default:
-            if let solid = theme.solids.first(where: { $0.id == id }) { return .solid(solid.colour) }
             return gradient(id, in: theme)
         }
     }
