@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Bundle the same source for both MV3 targets and produce stable, unsigned release inputs. */
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import pkg from "./package.json";
 import { pageStyles } from "./page-styles";
 
@@ -74,12 +74,12 @@ if (extra.length || (!release && releaseVersion) || !version || (!release && out
 const root = resolve(output);
 await mkdir(root, { recursive: true });
 
+/** The files every package holds besides the bundled scripts, which `build` lists from the bundler's output. */
+const STATIC_ENTRIES = ["icon-192.png", "icon-32.png", "manifest.json", FONT, "setup.css", "setup.html", "signature-core_bg.wasm"];
+
 /** Pin ZIP entry order, timestamps, modes and compression so time and directory do not change the archive. */
-async function archive(directory: string, finalPath: string): Promise<void> {
-  const entries = [
-    "background.js", "content.js", "icon-192.png", "icon-32.png", "manifest.json", FONT, "faulty-terminal.worker.js", "scheme.js",
-    "setup.css", "setup.html", "setup.js", "signature-core_bg.wasm",
-  ];
+async function archive(directory: string, finalPath: string, scripts: string[]): Promise<void> {
+  const entries = [...scripts, ...STATIC_ENTRIES].sort();
   const epoch = new Date("2000-01-01T00:00:00Z");
   for (const entry of entries) {
     const path = join(directory, entry);
@@ -103,23 +103,41 @@ async function archive(directory: string, finalPath: string): Promise<void> {
 async function build(browser: Browser, signature: string): Promise<void> {
   const outdir = join(root, browser);
   await mkdir(outdir, { recursive: true });
-  const result = await Bun.build({
-    entrypoints: ["src/background.ts", "src/content.ts", "src/scheme.ts", "src/setup.ts", "../../packages/ui/src/faulty-terminal.worker.ts"],
-    target: "browser",
+  /** What both bundles share: the browser, the minifier and the locally built signer. */
+  const common = {
+    target: "browser" as const,
     outdir,
-    format: "iife",
     minify: true,
-    // Flat names: the sign-in backdrop loads its worker as `faulty-terminal.worker.js` next to the page.
-    naming: { entry: "[name].[ext]", asset: "[name].[ext]" },
     plugins: [{
       name: "extension-signature",
-      setup(builder) {
+      setup(builder: Bun.PluginBuilder) {
         builder.onResolve({ filter: /^#extension-signature$/ }, () => ({ path: join(signature, "signature-core.js") }));
       },
     }],
     define: { TARGET_BROWSER: JSON.stringify(browser) },
+  };
+  // Classic scripts: the content script and the head scheme script cannot be modules (a content script is never a
+  // module; a module in the head would run after the first paint). The background worker stays with them.
+  const classic = await Bun.build({
+    ...common,
+    entrypoints: ["src/background.ts", "src/content.ts", "src/scheme.ts"],
+    format: "iife",
+    naming: "[name].[ext]",
   });
-  if (!result.success) throw new AggregateError(result.logs, `${browser} build failed`);
+  if (!classic.success) throw new AggregateError(classic.logs, `${browser} build failed`);
+  // The setup page and its backdrop worker as modules split into shared chunks: both use the glyph-field renderer,
+  // which the page needs for its no-worker fallback and the worker for drawing, so it ships once instead of twice.
+  // Flat entry names: the backdrop loads its worker as `faulty-terminal.worker.js` next to the page.
+  const page = await Bun.build({
+    ...common,
+    entrypoints: ["src/setup.ts", "../../packages/ui/src/faulty-terminal.worker.ts"],
+    format: "esm",
+    splitting: true,
+    naming: { entry: "[name].[ext]", chunk: "shared-[hash].[ext]", asset: "[name].[ext]" },
+  });
+  if (!page.success) throw new AggregateError(page.logs, `${browser} build failed`);
+  /** Every bundled script, as a path inside the package. */
+  const scripts = [...classic.outputs, ...page.outputs].map((output) => relative(outdir, output.path));
   await Bun.write(join(outdir, "manifest.json"), JSON.stringify(manifest(browser, version!, release), null, 2) + "\n");
   await Promise.all([
     copyFile("../tracer/icons/dark-32.png", join(outdir, "icon-32.png")),
@@ -132,7 +150,7 @@ async function build(browser: Browser, signature: string): Promise<void> {
   ]);
   if (release) {
     const channel = browser === "chromium" ? "chrome-private" : "firefox-signing";
-    await archive(outdir, join(root, `infraternal-${channel}-${version}.zip`));
+    await archive(outdir, join(root, `infraternal-${channel}-${version}.zip`), scripts);
   }
 }
 
