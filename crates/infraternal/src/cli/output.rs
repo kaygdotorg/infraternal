@@ -620,6 +620,24 @@ pub fn render_pretty<T: Serialize>(
     Ok(present::hyperlink_urls(&output, options.hyperlinks))
 }
 
+/// One outcome line for stderr outside a command's result: `✓ Done.`, `✗ Could not …`,
+/// `● Nothing was installed.`
+///
+/// Join and install steps say what happened between prompts with the same marks and
+/// colors as results (#833). Styling follows stderr, so a redirected log stays plain.
+#[must_use]
+pub fn stderr_status(mark: present::Glyph, text: &str) -> String {
+    use std::io::IsTerminal as _;
+    let style = present::OutputStyle::detect(std::io::stderr().is_terminal());
+    let tone = match mark {
+        present::Glyph::Done => present::Tone::Good,
+        present::Glyph::Failed => present::Tone::Failure,
+        present::Glyph::State => present::Tone::Idle,
+        _ => present::Tone::Attention,
+    };
+    present::status_line(mark, tone, text, style.unicode, style.color)
+}
+
 /// Render a passkey approval request: a waiting headline, the link in its own card, and
 /// the values the person compares with the approval page.
 ///
