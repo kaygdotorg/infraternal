@@ -32,7 +32,7 @@ interface Seen { url: string; init: RequestInit | undefined }
  * Build an opener with a recording fetch and a mesh-socket stand-in that drives the lease fetch the way the real one
  * does (the WASM first, then the lease), then reports what it was given.
  */
-function fixture(pin: { status?: number; hostId?: Uint8Array } = {}) {
+function fixture(pin: { status?: number; hostId?: Uint8Array; reply?: () => Response } = {}) {
   const seen: Seen[] = [];
   const proofs: Array<[string, string]> = [];
   let options: Parameters<OpenerDeps["openSocket"]>[0] | undefined;
@@ -41,6 +41,7 @@ function fixture(pin: { status?: number; hostId?: Uint8Array } = {}) {
     fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
       seen.push({ url: String(input), init });
       if (String(input).endsWith("/v1/mesh/browser-extension/pin")) {
+        if (pin.reply) return pin.reply();
         return Response.json({ host_id: b64(pin.hostId ?? hostBytes), identity: b64(identity) }, { status: pin.status ?? 200 });
       }
       return new Response("ok");
@@ -87,6 +88,7 @@ test("the opener pins the host with a signed request, then signs the exact lease
   expect(header(lease, "authorization")).toBe(`Infraternal-Extension ${ticket}`);
   expect(header(lease, "x-infraternal-proof")).toBe("proof-lease");
   expect(header(lease, "content-type")).toBe("application/json");
+  expect(lease.init?.redirect).toBe("error");
   expect(run.proofs).toEqual([["pin", pin.init?.body as string], ["lease", lease.init?.body as string]]);
 
   // The socket is opened against the chosen server with the pinned key, never with cookies.
@@ -140,4 +142,77 @@ test("an aborted open asks the server for nothing", async () => {
   await expect(run.open(origin, { ticket, host }, run.prove, abort.signal)).rejects.toThrow();
   expect(run.seen).toEqual([]);
   expect(run.proofs).toEqual([]);
+});
+
+// Review fixes (#784 U7a, Neon P2 and P3).
+
+test("a pin reply that is too big, not an object or a wrong-size key never opens a socket", async () => {
+  const replies: Array<() => Response> = [
+    // A real pin reply is about 2.7 kB; this one is padded past the 8 kB cap.
+    () => Response.json({ host_id: b64(hostBytes), identity: b64(identity), pad: "x".repeat(16_384) }),
+    () => Response.json(null),
+    () => Response.json({ host_id: b64(hostBytes), identity: b64(identity.subarray(0, 32)) }),
+    () => Response.json({ host_id: 7, identity: b64(identity) }),
+    () => Response.json({ host_id: "not base64!", identity: b64(identity) }),
+  ];
+  for (const reply of replies) {
+    const run = fixture({ reply });
+    await expect(run.open(origin, { ticket, host }, run.prove, new AbortController().signal)).rejects.toThrow();
+    expect(run.options()).toBeUndefined();
+  }
+});
+
+test("the socket's fetch refuses a GET, a non-text body or a Request for the lease", async () => {
+  const run = fixture();
+  const attempts: Array<(fetchImpl: typeof fetch) => Promise<Response>> = [
+    (f) => f(`${origin}/v1/mesh/browser-lease`, { method: "GET" }),
+    (f) => f(`${origin}/v1/mesh/browser-lease`, { method: "POST", body: new Uint8Array([1]) }),
+    (f) => f(new Request("https://elsewhere.example/v1/mesh/browser-lease", { method: "POST", body: "{}" })),
+  ];
+  for (const attempt of attempts) {
+    let signedLease = false;
+    const deps: OpenerDeps = {
+      wasmUrl,
+      fetch: (async (input: RequestInfo | URL) => {
+        if (String(input).endsWith("/pin")) return Response.json({ host_id: b64(hostBytes), identity: b64(identity) });
+        signedLease = true;
+        return new Response("ok");
+      }) as typeof fetch,
+      openSocket: (async (given: { fetchImpl?: typeof fetch }) => attempt(given.fetchImpl!)) as never,
+    };
+    await expect(createOpener(deps)(origin, { ticket, host }, run.prove, new AbortController().signal)).rejects.toThrow();
+    expect(signedLease).toBe(false);
+  }
+});
+
+test("an abort that lands while the pin is answered opens no socket and signs no lease", async () => {
+  const abort = new AbortController();
+  const run = fixture({ reply: () => { abort.abort(); return Response.json({ host_id: b64(hostBytes), identity: b64(identity) }); } });
+  await expect(run.open(origin, { ticket, host }, run.prove, abort.signal)).rejects.toThrow();
+  expect(run.options()).toBeUndefined();
+  expect(run.proofs.map(([action]) => action)).toEqual(["pin"]);
+});
+
+test("a pin that never answers ends at the opener's own deadline", async () => {
+  const run = fixture();
+  const deps: OpenerDeps = {
+    wasmUrl,
+    pinTimeoutMs: 20,
+    fetch: ((_input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    })) as typeof fetch,
+    openSocket: (async () => { throw new Error("no socket expected"); }) as never,
+  };
+  const started = performance.now();
+  await expect(createOpener(deps)(origin, { ticket, host }, run.prove, new AbortController().signal)).rejects.toThrow();
+  expect(performance.now() - started).toBeLessThan(5_000);
+});
+
+test("an opener called with a host or session that is not a lower-case UUID asks for nothing", async () => {
+  for (const bad of [{ ticket, host: "zz".repeat(18) }, { ticket, host: host.toUpperCase() }, { ticket, host, session: "x" }]) {
+    const run = fixture();
+    await expect(run.open(origin, bad, run.prove, new AbortController().signal)).rejects.toThrow();
+    expect(run.seen).toEqual([]);
+    expect(run.proofs).toEqual([]);
+  }
 });
