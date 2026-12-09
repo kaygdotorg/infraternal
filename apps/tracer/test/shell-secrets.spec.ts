@@ -720,3 +720,36 @@ test("moving between items of two vaults by address keeps one list and one item 
   await expect(shown(page).getByText("Recovery phone", { exact: true })).toBeVisible();
   await expect.poll(titles).toEqual(["Secrets → Personal", "Personal → Mail"]);
 });
+
+test("a menu that opens above its anchor grows from the anchor's side (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const add = page.locator(".ui-field-add");
+  await add.evaluate((element) => element.scrollIntoView({ block: "end" }));
+  // The open motion is read where it ends up, not after it has run: on a loaded host 200 ms is gone before a read comes back.
+  await page.evaluate(() => {
+    const motions = new Map<Element, Animation>();
+    (window as unknown as { popoverMotions: Map<Element, Animation> }).popoverMotions = motions;
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (this: Element, ...args: Parameters<Element["animate"]>) {
+      const animation = animate.apply(this, args);
+      if (this.classList.contains("ui-anchored-popover") && !motions.has(this)) { animation.pause(); motions.set(this, animation); }
+      return animation;
+    };
+  });
+  await add.click();
+  const menu = page.getByRole("menu", { name: "Add field" });
+  await expect(menu.getByRole("menuitem").first()).toBeAttached();
+  const placed = await menu.evaluate((element) => {
+    const anchor = document.querySelector(".ui-field-add")!.getBoundingClientRect();
+    const popover = element.closest(".ui-anchored-popover") ?? element;
+    const motion = (window as unknown as { popoverMotions: Map<Element, Animation> }).popoverMotions.get(popover);
+    const start = String((motion?.effect as KeyframeEffect | undefined)?.getKeyframes()[0]?.transform ?? "");
+    motion?.finish();
+    return { above: popover.getBoundingClientRect().bottom <= anchor.top, start };
+  });
+  expect(placed.above).toBe(true);
+  // Above its anchor, it starts a little lower (toward the anchor) and rises into place.
+  expect(placed.start).toMatch(/translateY\(4px\)/);
+});
