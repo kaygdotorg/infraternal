@@ -99,3 +99,15 @@ test("an offline host's storage switch cannot change and says why", async ({ pag
   await expect(row).toContainText("build-01 is offline, so this can't change now.");
   await expect(row.locator("input[type=checkbox]")).toBeDisabled();
 });
+
+test("on a phone the vaults list's + is New vault, and it opens the same form", async ({ browser }) => {
+  const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 393, height: 852 } });
+  const page = await context.newPage();
+  await page.request.post("/__mock/reset");
+  await page.request.post("/__mock/mesh", { data: { grants: [] } });
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.goto("/?mock=1&proto=product&fresh=1&theme=ink&storage=one#/secrets");
+  await page.locator(".sh-accessory").getByRole("button", { name: "New vault" }).tap();
+  await expect(selected(page)).toContainText("build-01");
+  await context.close();
+});

@@ -58,12 +58,13 @@ const COLLAPSE_FROM = 56;
 const STRIP_ACTIONS: ReadonlySet<string> = new Set(["all-keys", "controls"]);
 
 /**
- * The page action that gets a round + at the right end of the page bar, next to Close: making a new thing in the window on
- * screen (Secrets: New login, D495). The same action stays in the window menu, so search and the menu still list it.
+ * The page actions that get a round + at the right end of the page bar, next to Close: making a new thing in the window on
+ * screen (Secrets: New login in a vault, D495; New vault in the vaults list). A window offers at most one of them. The same
+ * action stays in the window's actions, so search still lists it.
  * D487 (one tab bar: the window bar) moves Close into the pill's menu, which leaves this + as the right-most button; the
  * bar is not rebuilt for D487 yet, so it sits at the right end of today's page bar.
  */
-const ADD_ACTION = "new-login";
+const ADD_ACTIONS: ReadonlySet<string> = new Set(["new-login", "new-vault"]);
 
 /** One 44 px button of the dock, wired to its command. */
 function dockButton(label: string, icon: string, run: () => void): HTMLButtonElement {
@@ -111,10 +112,9 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
   const stopFade = watchScrollFade(actionsStrip, "x");
   /** The + for the window's add action; it shows only while the page has one, and takes that action's own words as its label. */
   const add = dockButton("New", ICONS.plus, () => {
-    const action = (host.actions?.() ?? []).find(({ id }) => id === ADD_ACTION);
+    const action = (host.actions?.() ?? []).find(({ id }) => ADD_ACTIONS.has(id));
     action?.run(add, add.matches(":focus-visible") ? "keyboard" : "pointer");
   });
-  add.dataset.action = ADD_ACTION;
   add.hidden = true;
   accessory.append(dockButton("Show sidebar", ICONS.sidebar, () => host.toggleSidebar()), pill, actionsStrip, add, close);
   const row = document.createElement("div");
@@ -195,9 +195,9 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
     if (key === controlSignature) return;
     controlSignature = key;
     capsule.set(actions.filter(({ id }) => STRIP_ACTIONS.has(id)));
-    const adder = actions.find(({ id }) => id === ADD_ACTION);
+    const adder = actions.find(({ id }) => ADD_ACTIONS.has(id));
     add.hidden = !adder;
-    if (adder) { add.setAttribute("aria-label", adder.label); add.dataset.tip = adder.label; }
+    if (adder) { add.setAttribute("aria-label", adder.label); add.dataset.tip = adder.label; add.dataset.action = adder.id; }
   }
 
   /** Only top-level places are in the bar, with Settings always last when available. */
