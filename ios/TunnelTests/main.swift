@@ -1376,11 +1376,18 @@ func serverAnswersDecideTheErase() {
     for status in [nil, 200, 202, 408, 500, 503] {
         report.expect(ServerRetirement.of(status: status) == .unreachable, "\(String(describing: status))")
     }
+    // Only a server answer may say the server removed this iPhone (#726 P3).
+    report.expect(ServerRetirement.retired.doneDetail?.contains("removed from the server") == true, "retired wording")
+    for server in [ServerRetirement.nothingSaved, .skipped] {
+        report.expect(server.doneDetail?.contains("is removed from the server") == false, "\(server) claims the server removed it")
+    }
     for server in [ServerRetirement.retired, .nothingSaved, .skipped] {
         report.expect(server.allowsErase && server.problem == nil, "\(server)")
+        report.expect(server.doneDetail != nil, "\(server) has no done wording")
     }
     for server in [ServerRetirement.unknown, .unreachable, .unreadable] {
         report.expect(!server.allowsErase && server.problem != nil, "\(server)")
+        report.expect(server.doneDetail == nil, "\(server) claims an erase")
     }
     let reply = ForgetMessage.Reply(erased: true, server: .retired)
     let decoded = try? JSONDecoder().decode(ForgetMessage.Reply.self, from: JSONEncoder().encode(reply))

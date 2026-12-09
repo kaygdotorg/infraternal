@@ -168,6 +168,11 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         guard standing == .off, !preparingConnect, let saved = kept else { return }
         preparingConnect = true
         defer { preparingConnect = false }
+        // A Forget that failed earlier is over once the person connects again:
+        // its message and the "Clear this iPhone's VPN setup" offer would
+        // otherwise stay under a working connection.
+        forgetFailure = nil
+        serverKeptDevice = false
         status = "Connecting"
         detail = "Starting the VPN."
         do {
@@ -561,9 +566,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             dropJoin()
             tunnelUp = false
             status = "Not joined"
-            detail = server == .skipped
-                ? "This iPhone's key is erased. Remove it on the web to end its access."
-                : "This iPhone is removed from the server and its key is erased."
+            detail = server.doneDetail ?? "This iPhone's key is erased."
         } catch let error as ForgetDevice.NotRetired {
             status = "Not forgotten"
             detail = error.description
