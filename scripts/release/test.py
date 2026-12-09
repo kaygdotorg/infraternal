@@ -777,7 +777,10 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             # An unprovable ETag with other bytes is caught by the download.
             store[f'{version}/VERSION'] = bytes(len(bundle['VERSION']))
             multipart.add(f'{version}/VERSION')
-            refused(run('publish'), 'VERSION: the stored object differs from the bundle file')
+            result = run('publish')
+            refused(result, 'VERSION: the stored object differs from the bundle file')
+            # Nothing is called matching before the download proved it (#820 review P3-b).
+            self.assertNotIn('resumable', result.stderr)
         elif scenario == 'extra':
             keep('VERSION', 'MACOS-BUILD')
             for stray in ('infraternal.old', 'components/other/proxy/x.tar.gz', 'SHA256SUMS.csig'):

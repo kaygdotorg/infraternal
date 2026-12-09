@@ -12,8 +12,9 @@ Modes:
 * ``plan VERSION BUNDLE NAMES LISTING``: classify the whole prefix.
   - Exit 0, stdout one line per remaining step: ``upload NAME`` for an object that
     is absent, ``fetch NAME`` for a small object whose listing cannot prove its
-    content (the publisher downloads it and compares bytes). Objects whose size and
-    single-part MD5 ETag match the local file are skipped. A summary goes to stderr.
+    content (the publisher downloads it and compares bytes), and ``stored N TOTAL``
+    when N objects are already there. Objects whose size and single-part MD5 ETag
+    match the local file are skipped.
   - Exit 1 (conflict): an object outside the upload list, a size or content
     mismatch, an object that cannot be verified, or an interrupted signature.
     stderr names the object.
@@ -125,8 +126,8 @@ def plan(version, bundle, names_file, listing_file):
         if name not in objects:
             print(f"upload {name}")
     if present:
-        print(f"release {version} is partial but resumable: {len(present)} of {len(names)} objects "
-              f"already stored and match the bundle (by checksum or by download)", file=sys.stderr)
+        # Not a claim yet: publish reports it only after every "fetch" step proved its bytes.
+        print(f"stored {len(present)} {len(names)}")
     return 0
 
 

@@ -83,6 +83,10 @@ stored=0
 while read -r step name; do
     [[ "$step" != fetch ]] || same_bytes "$name" || exit 1
 done < "$staging/plan"
+# Only now, with every stored object proven, is the release called resumable.
+while read -r step count total; do
+    [[ "$step" != stored ]] || printf 'release %s is partial but resumable: %s of %s objects already stored and match the bundle\n' "$version" "$count" "$total" >&2
+done < "$staging/plan"
 # R2 honours If-None-Match: * on PutObject atomically (a second writer gets 412):
 # https://developers.cloudflare.com/r2/api/s3/conditional-operations/
 # A 412 only says some object holds the key, so it is checked like a resumed one.
