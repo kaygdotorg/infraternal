@@ -52,10 +52,51 @@ export interface ProductShellServices {
   refreshInbox(): void;
 }
 
+/** The shell's style sheets, in cascade order. */
+const SHELL_SHEETS = ["shell-tokens.css", "ui-shell.css", "shell.css", "shell-workspaces.css"] as const;
+
+/** Load every section module the frame needs. They start together and each stays within the per-chunk transfer budget. */
+const importSections = () => Promise.all([
+  import("./appearance.on-demand"), import("./backdrop.on-demand"),
+  import("./sections/add-host.on-demand"), import("./sections/console.on-demand"),
+  import("./sections/mesh.on-demand"), import("./sections/secrets.on-demand"), import("./sections/publish.on-demand"), import("./sections/containers.on-demand"), import("./sections/quick-terminal.on-demand"), import("./sections/settings.on-demand"),
+  import("./phone.on-demand"), import("./window-strip.on-demand"),
+]);
+
+/** The section modules once asked for. Cleared on failure, so that the next mount asks the network again instead of reusing the error. */
+let sections: ReturnType<typeof importSections> | undefined;
+
+/** The section modules, started on the first call and shared by every later one. */
+function loadSections(): ReturnType<typeof importSections> {
+  if (!sections) {
+    sections = importSections();
+    sections.catch(() => { sections = undefined; });
+  }
+  return sections;
+}
+
+/** Whether the sheets have been asked for already on this page. */
+let sheetsFetched = false;
+
+/**
+ * Starts fetching the shell's code and style sheets without running or applying any of it (#580).
+ *
+ * Every step of the shell's start used to wait for the one before it: this module, then the sheets, then the sections.
+ * Each wait is a network round trip, so on a phone link a Settings page took seconds to show its first row. The caller
+ * runs this as soon as it knows the shell will open; {@link loadShellStyles} and {@link mountProductShell} then find their
+ * files already on the way. The sheets are only preloaded here: applying them before the frame exists could restyle the
+ * screen that is still showing. A failed fetch is left for those two to report.
+ */
+export function prefetchShell(): void {
+  void loadSections().catch(() => undefined);
+  if (sheetsFetched) return;
+  sheetsFetched = true;
+  for (const name of SHELL_SHEETS) document.head.append(Object.assign(document.createElement("link"), { rel: "preload", as: "style", href: `./${name}` }));
+}
+
 /** Load shell styles in cascade order and release them when the owner leaves this frame. */
 export async function loadShellStyles(): Promise<() => void> {
-  const files = ["shell-tokens.css", "ui-shell.css", "shell.css", "shell-workspaces.css"];
-  const entries = files.map((name) => {
+  const entries = SHELL_SHEETS.map((name) => {
     const link = Object.assign(document.createElement("link"), { rel: "stylesheet", href: `./${name}` });
     const ready = new Promise<void>((resolve, reject) => {
       link.addEventListener("load", () => resolve(), { once: true });
@@ -81,17 +122,12 @@ function cssPixels(element: HTMLElement, name: string, fallback: number): number
 
 /** Creates the frame, registers live views and retains only event-driven subscriptions. */
 export async function mountProductShell(services: ProductShellServices, isCurrent?: () => boolean): Promise<Shell> {
-  // Section chunks start together on the opt-in path and stay within the per-chunk transfer budget.
+  // Usually already loaded or on the way: prefetchShell started them while the canvas and the sheets were loading.
   const [
     { mountShellAppearance }, { mountShellBackdrop },
     { addHostTarget, registerAddHosts }, { consoleNavigation, registerConsole },
     { meshNavigation, registerMesh }, { registerSecrets, secretsNavigation }, { registerPublish }, { registerContainers }, { mountQuickTerminal, paletteAnchor }, { registerSettings }, { mountShellPhone }, { mountShellStrip },
-  ] = await Promise.all([
-    import("./appearance.on-demand"), import("./backdrop.on-demand"),
-    import("./sections/add-host.on-demand"), import("./sections/console.on-demand"),
-    import("./sections/mesh.on-demand"), import("./sections/secrets.on-demand"), import("./sections/publish.on-demand"), import("./sections/containers.on-demand"), import("./sections/quick-terminal.on-demand"), import("./sections/settings.on-demand"),
-    import("./phone.on-demand"), import("./window-strip.on-demand"),
-  ]);
+  ] = await loadSections();
   if (isCurrent?.() === false) throw new Error("The signed-in screen changed while the shell was loading.");
   const { core, connection, mesh } = services;
   // The address `#install` is read now: the shell rewrites the address to the page it shows a moment after it starts.
