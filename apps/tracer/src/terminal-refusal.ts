@@ -75,3 +75,16 @@ export function identityChangedRefusal(hostName?: string): TerminalRefusal {
   const host = hostName?.trim() || "this host";
   return { message: `Connection stopped: ${host}'s identity doesn't match. Reinstalled it?`, sessionList: false, action: "add-again" };
 }
+
+/**
+ * The stop for a host this browser could not confirm before opening the terminal (D491, #580 review P1.4).
+ *
+ * Shown when this browser checks host identities and the check fails, the host is missing from the list it checks
+ * against, or the machine answering cannot prove the identity it should hold. The window stays in its usual refusal
+ * state and never falls back to a path the check does not cover, so there is nothing to retry from here (action
+ * `none`). The copy names the outcome, never how the check works.
+ */
+export function identityUnconfirmedRefusal(hostName?: string): TerminalRefusal {
+  const host = hostName?.trim() || "host";
+  return { message: `Connection stopped: couldn't confirm this is the real ${host}.`, sessionList: false, action: "none" };
+}

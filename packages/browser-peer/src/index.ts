@@ -53,6 +53,23 @@ const WASM_TAG_NETWORK = 0;
 /** WASM `receive_datagram` output tag: complete decrypted leg-A application message. */
 const WASM_TAG_MESSAGE = 1;
 
+/** The text the WASM handshake throws for `PqError::NodeProof` (crates/infraternal-browser-peer/src/pq.rs). */
+const NODE_PROOF_REFUSED = "node identity proof refused";
+
+/**
+ * The node could not prove the identity key the caller pinned: the post-quantum handshake
+ * refused its proof (`PqError::NodeProof`). When the key came from the signed roster, this means
+ * the machine answering is not the one the administrators approved, so the caller must stop
+ * rather than try another path (D491, #580).
+ */
+export class NodeIdentityRefusedError extends Error {
+  /** A refusal for the host the caller pinned. */
+  constructor() {
+    super("The node could not prove the pinned identity");
+    this.name = "NodeIdentityRefusedError";
+  }
+}
+
 /** Domain label hashed before the one-time relay connection secret (matches the relay's `PROOF_DOMAIN`). */
 export const PROOF_DOMAIN_LABEL = "infraternal.browser.relay.proof.v2";
 /** {@link PROOF_DOMAIN_LABEL} as the bytes that go into the hash. */
@@ -1158,7 +1175,15 @@ function driveRelayAndWireGuardHandshake(
               fail(new Error("Node sent WireGuard traffic before the post-quantum exchange"));
               return;
             }
-            if (!pq!.receive(datagram)) continue;
+            let finished: boolean;
+            try {
+              finished = pq!.receive(datagram);
+            } catch (error) {
+              // Keep the node proof refusal distinct from transport failures: callers fail closed on it.
+              fail(String(error) === NODE_PROOF_REFUSED ? new NodeIdentityRefusedError() : error instanceof Error ? error : new Error(String(error)));
+              return;
+            }
+            if (!finished) continue;
             pqMs = performance.now() - pqStart;
             peer = input.makePeer(pq!);
             pq!.free();

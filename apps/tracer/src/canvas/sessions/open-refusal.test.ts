@@ -126,3 +126,13 @@ test("a host whose identity doesn't match names the host and offers adding it ag
   // Outcome words only (COPY.md §2a): no mechanism in the sentence.
   expect(identityChangedRefusal("x").message).not.toMatch(/roster|key|sign|seal|certificate|server|approve/i);
 });
+
+test("a host this browser could not confirm stops with one plain line and nothing to retry (#580 JPIN review P1.4, D491)", async () => {
+  const { identityUnconfirmedRefusal } = await import("../../terminal-refusal");
+  expect(identityUnconfirmedRefusal("build-01")).toEqual({
+    message: "Connection stopped: couldn't confirm this is the real build-01.",
+    sessionList: false, action: "none",
+  });
+  expect(identityUnconfirmedRefusal(undefined).message).toBe("Connection stopped: couldn't confirm this is the real host.");
+  expect(identityUnconfirmedRefusal("x").message).not.toMatch(/roster|key|sign|seal|certificate|server|approve|mesh/i);
+});
