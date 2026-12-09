@@ -6,12 +6,23 @@
  * - the chip writes in the Interface font, at the size and weight of the sentence, and never upper-cases a name;
  * - its icon is drawn as big as the sentence's capitals: its longer side, height or width, is one cap height (within
  *   12 %), so a wide mark is as big as a tall one;
- * - the icon's centre is within half a pixel of the text's optical centre (half a cap above the baseline).
+ * - the icon's centre is within half a pixel of the text's optical centre (half a cap above the baseline);
+ * - a tag says "#" or "tag", not both: its chip shows `ci` after the `#`, and "tag" is only spoken.
  */
 import { expect, test } from "playwright/test";
 
 /** One chip's measurements: its font against its sentence's, its icon against the text's capitals. */
 type Row = { where: string; kind: string; family: string; ui: string; weight: string; aroundWeight: string; size: string; aroundSize: string; transform: string; inkOverCap: number; centreOff: number };
+
+test("a tag chip shows its bare name after the # and speaks the word tag", async ({ page }) => {
+  await page.request.post("/__mock/reset");
+  await page.request.post("/__mock/mesh", { data: { grants: [{ id: "g2", from: "tag:ci", to: "studio-mac" }], rules: true } });
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/mesh/access-rules");
+  const chip = page.locator(".sh-content .ui-entity[data-kind='tag']").first();
+  await expect(chip.locator(".ui-entity-name")).toHaveText("ci", { timeout: 15_000 });
+  await expect(chip).toHaveText("tag ci");
+});
 
 test("every chip's icon is cap-height and optically centred, and its text uses the sentence's font", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
