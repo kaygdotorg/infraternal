@@ -184,6 +184,11 @@
    "blurred or doubled" label of the disabled and enabled primary alike (TASTE: button text is crisp in every state). */
 .ui-button[data-button="primary"] { background: var(--ui-button-background, var(--fg)); color: var(--ui-button-color, var(--bg)); text-shadow: none; }
 .ui-button[data-button="secondary"] { background: var(--ui-button-background, none); color: var(--ui-button-color, var(--fg-2, var(--fg))); }
+/* A label beside an icon is centred on its capitals, not on its line box: a font's ascent and descent differ, so a centred
+   line box leaves the words about 1.3 px above the icon (Maple Mono, 13 px; "fix alignment please", owner, 2026-12-09,
+   #580). Trimming the label's box to cap height and baseline makes the flex centring optical. A browser without
+   `text-box` keeps today's layout. */
+.ui-button[data-button] > span { text-box: trim-both cap alphabetic; }
 .ui-button[data-button]:active:not(:disabled) { transform: scale(var(--ui-press-scale)); }
 .ui-button[data-button]:disabled { cursor: default; }
 /* Lower emphasis comes from the quiet fill. The label keeps the normal text contrast line over that opaque fill, including on glass. */
