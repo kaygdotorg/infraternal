@@ -13,8 +13,8 @@
  *   attributes are written at the end (reading them after each `change` forced a layout per frame).
  * - Soft snaps: while a pointer drags, a value close to one of `snaps()` lands on it. Keys do not snap.
  *
- * Two looks, chosen by the caller: `faded` is always drawn as a short quiet bar (the sidebar's edge), `hover` is only
- * drawn while the pointer is on it, it has focus or it is dragged (dividers between windows).
+ * The mark is drawn only while the pointer is on it, it has focus or it is dragged; at rest it is invisible, the sidebar's
+ * edge included (owner, 2026-12-09, #691: the grip at rest was agreed away). The hit area is the same either way.
  */
 
 import { raiseDragShield } from "./drag-shield";
@@ -25,8 +25,6 @@ export interface SplitHandleOptions {
   axis: "x" | "y";
   /** The accessible name ("Sidebar width"). */
   label: string;
-  /** `faded` is always visible; `hover` (default) appears on hover, focus and drag. */
-  variant?: "faded" | "hover";
   /** The current value (the size before the handle). */
   value(): number;
   min(): number;
@@ -60,7 +58,6 @@ export function createSplitHandle(options: SplitHandleOptions): SplitHandle {
   const root = document.createElement("div");
   root.className = "ui-split";
   root.dataset.axis = options.axis;
-  root.dataset.variant = options.variant ?? "hover";
   root.tabIndex = 0;
   root.setAttribute("role", "separator");
   root.setAttribute("aria-label", options.label);

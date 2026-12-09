@@ -89,7 +89,8 @@
 /* The person and search, on the same left edge. */
 .sh-sidebar > .ui-sidebar-foot { padding-inline: var(--sh-space-8); padding-bottom: env(safe-area-inset-bottom); box-shadow: none; }
 .sh-sidebar-title { display: none; }
-/* The drag handle: faded and always there, on the sidebar's right edge, level with the items (the owner's sketch). */
+/* The drag handle, on the sidebar's right edge, level with the items (the owner's sketch): invisible at rest, shown on hover, focus and drag
+   (owner, 2026-12-09, #691: the always-there grip was agreed away; ui/shell.css draws the mark). */
 /* The handle floats in the middle of the gap between the rows and the sidebar's border, never on the border (owner, 2026-12-01). */
 .sh-sidebar > .sh-sidebar-edge { position: absolute; z-index: var(--z-chrome); top: 0; bottom: 0; right: calc((var(--sh-sidebar-pad) - var(--ui-split-hit)) / 2); }
 .sh-root[data-sidebar-closed] .sh-sidebar-edge { display: none; }
