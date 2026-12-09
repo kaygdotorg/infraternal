@@ -602,4 +602,21 @@ for (const width of [1440, 1000]) {
     await expect(shown(page).getByText("Bank", { exact: true })).toBeVisible();
     await expect(page.getByText("This vault is unavailable.")).toHaveCount(0);
   });
+
+  test(`a window opened from a list is scrolled fully into view, so its actions can be pressed, at ${width} px (#830)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await open(page, "#/secrets");
+    await shown(page).getByText("Personal", { exact: true }).first().click();
+    await shown(page).getByText("Mail", { exact: true }).first().click();
+    const item = page.locator(".sh-root .ui-window:visible", { hasText: "Recovery phone" });
+    await expect(item).toBeVisible();
+    // The strip's scroll may glide: wait for the window to come to rest inside the screen.
+    await expect.poll(async () => item.evaluate((element) => {
+      const box = element.getBoundingClientRect();
+      return box.left >= -0.5 && box.right <= innerWidth + 0.5;
+    })).toBe(true);
+    // A person's press reaches Edit: no script click.
+    await item.getByRole("button", { name: "Edit", exact: true }).click({ timeout: 5_000 });
+    await expect(page.getByLabel("Value of Username")).toBeVisible();
+  });
 }

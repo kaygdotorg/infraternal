@@ -443,6 +443,10 @@ export function mountShell(options: ShellOptions): Shell {
       if (list && child) layout.commit({ type: "arrange", place: layout.current().current, operation: { type: "resize", divider: { type: "columns", first: list.id, second: child.id }, first: 0.3, second: 0.5 } });
     }
     if (from) edit({ type: "focus", id: from });
+    // The choice is what the person asked to see: bring its window fully on screen, even where the row is wider than the screen
+    // (a third column at 1000 px opened 150 px past the edge, with its actions out of reach, #830). The list keeps the keys.
+    const chosen = layout.active().columns.flatMap((column) => column.windows).find((item) => sameTarget(item.target, target));
+    if (chosen) strip.reveal(chosen.id, true);
     writeAddress(true);
   };
 
