@@ -521,8 +521,12 @@ async fn refresh_session_cookie(
     // D478: the start stamps this browser's session with the old address, and the old address's
     // page then reads the move and starts its handoff with that cookie. Here such a session reads
     // as gone, so a refresh would expire the very cookie the handoff carries. Leave it alone; the
-    // handoff deletes the session, and the end of the move deletes any left.
-    if action == "move-start" || auth.addresses().is_previous(origin_header(headers)) {
+    // handoff deletes the session, and the end of the move deletes any left. The redeem's own
+    // reply sets the moved sign-in's cookie; a cookie the browser still sent for the new address
+    // must not be refreshed or expired beside it.
+    if matches!(action, "move-start" | "move-handoff-redeem")
+        || auth.addresses().is_previous(origin_header(headers))
+    {
         return response;
     }
     if action == "registration-finish" {

@@ -983,6 +983,52 @@ async fn the_starting_browser_keeps_its_cookie_for_the_handoff() {
     );
 }
 
+/// Redeeming a handoff sets the moved sign-in's cookie and nothing else: a stale cookie the
+/// browser still sends for the new address must not get a refresh or an expiry on that reply,
+/// which could undo or shadow the cookie the redeem just set.
+#[tokio::test]
+async fn the_handoff_reply_sets_only_the_moved_cookie() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    start_move(&f, NOW).await;
+    let handoff = f
+        .auth
+        .move_handoff_start(&f.session, NOW + 1)
+        .await
+        .unwrap();
+    f.auth.set_test_http_time(NOW + 1);
+    let source = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 80));
+    let response = crate::runtime::test_auth_admission_router(f.auth.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/move-handoff-redeem")
+                .header("Origin", NEW)
+                // A cookie for the new address that no longer names a live sign-in.
+                .header("Cookie", format!("__Host-infraternal={}", random()))
+                .header("Content-Type", "application/json")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                    source, 5000,
+                )))
+                .extension(crate::runtime::ClientAddress(source))
+                .body(Body::from(
+                    json!({"token": str_field(&handoff, "code")}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookies: Vec<&str> = response
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect();
+    assert_eq!(cookies.len(), 1, "{cookies:?}");
+    assert!(!cookies[0].contains("Max-Age=0"), "{cookies:?}");
+}
+
 /// An API-key client reaching the old address over HTTP/2 sends `:authority`, not `Host`; it
 /// still gets the moved notice, signed with its own key.
 #[cfg(feature = "remote")]
