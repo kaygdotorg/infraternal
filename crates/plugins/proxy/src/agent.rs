@@ -117,6 +117,7 @@ impl ComponentPlugin for ProxyAgentPlugin {
     }
 }
 
+/// Present `infraternal publish` with no port: the published services, or how to publish one.
 fn present_publications(value: Value) -> Result<Presented, PluginError> {
     let services = value
         .get("services")
@@ -125,7 +126,10 @@ fn present_publications(value: Value) -> Result<Presented, PluginError> {
     let message = if services.is_empty() {
         "No services are published.".to_owned()
     } else {
-        format!("{} published service(s).", services.len())
+        match services.len() {
+            1 => "1 published service.".to_owned(),
+            count => format!("{count} published services."),
+        }
     };
     let body = services
         .iter()
@@ -140,9 +144,11 @@ fn present_publications(value: Value) -> Result<Presented, PluginError> {
                 .unwrap_or("Mesh access unavailable");
             format!("{url} · {access}")
         })
+        // How the proxy is contained matters only once something is published (#794).
         .chain(
             value["containment"]["detail"]
                 .as_str()
+                .filter(|_| !services.is_empty())
                 .map(|detail| format!("Containment: {detail}")),
         )
         .collect::<Vec<_>>()
@@ -162,7 +168,12 @@ fn present_publications(value: Value) -> Result<Presented, PluginError> {
         } else {
             format!("{body}\n")
         },
-        next: Vec::new(),
+        next: if services.is_empty() {
+            vec!["infraternal publish <port>".to_owned()]
+        } else {
+            Vec::new()
+        },
+        // JSON keeps the whole reply, containment included, even with nothing published.
         data: value,
     })
 }
@@ -182,4 +193,45 @@ fn present_unpublish(value: &Value) -> Result<Presented, PluginError> {
         next: Vec::new(),
         data,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! Pins what `infraternal publish` prints for an empty and a non-empty list (#794).
+    #![allow(clippy::expect_used)]
+
+    use super::present_publications;
+    use serde_json::json;
+
+    /// With nothing published, the answer is the headline and how to publish, not the
+    /// proxy's containment details.
+    #[test]
+    fn an_empty_list_says_how_to_publish_and_hides_containment() {
+        let shown = present_publications(json!({
+            "services": [],
+            "containment": {"kind": "cgroup-rootless", "detail": "each proxy process runs in its own cgroup"}
+        }))
+        .expect("empty list");
+        assert_eq!(shown.message, "No services are published.");
+        assert!(shown.body.is_empty(), "{}", shown.body);
+        assert_eq!(shown.next, ["infraternal publish <port>"]);
+        assert_eq!(shown.data["containment"]["kind"], "cgroup-rootless");
+    }
+
+    /// A published service is listed with its access, and the containment line follows it.
+    #[test]
+    fn a_published_service_shows_its_url_and_containment() {
+        let shown = present_publications(json!({
+            "services": [{"url": "https://port-3000.example.org", "access": "mesh grant", "reachable": true}],
+            "containment": {"kind": "cgroup", "detail": "contained"}
+        }))
+        .expect("one service");
+        assert!(
+            shown
+                .body
+                .contains("https://port-3000.example.org · mesh grant")
+        );
+        assert!(shown.body.contains("Containment: contained"));
+        assert_eq!(shown.next, Vec::<String>::new());
+    }
 }

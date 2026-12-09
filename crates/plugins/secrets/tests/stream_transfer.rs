@@ -25,11 +25,15 @@ use infraternal_plugin_secrets::{
     },
     store::{SecretsNodeStore, StorageError},
     stream::{
-        MAX_ACTIVE_READ_STREAMS_PER_ACTOR, MAX_STREAM_ENVELOPE_BYTES,
-        MAX_STREAM_STAGED_BYTES_PER_ACTOR, STREAM_FRAME_BYTES, STREAM_READ_IDLE_SECS,
+        MAX_STREAM_ENVELOPE_BYTES, MAX_STREAM_STAGED_BYTES_PER_ACTOR, STREAM_FRAME_BYTES,
         STREAM_WRITE_IDLE_SECS, VaultReadStream, VaultReadStreamHeader, VaultWriteStream,
-        active_read_stream_count, active_write_stream_stats, read_stream_frame, write_stream_frame,
+        active_write_stream_stats, read_stream_frame, write_stream_frame,
     },
+};
+// Only the Linux-only sweep tests use these at file scope; elsewhere they would be unused.
+#[cfg(target_os = "linux")]
+use infraternal_plugin_secrets::stream::{
+    MAX_ACTIVE_READ_STREAMS_PER_ACTOR, STREAM_READ_IDLE_SECS, active_read_stream_count,
 };
 use std::{
     io::{BufReader, BufWriter, Read as _, Write as _},
