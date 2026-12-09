@@ -761,10 +761,10 @@ impl MovePush {
 pub(crate) const MOVED_TO_HEADER: &str = "infraternal-moved-to";
 
 /// Middleware for the API-key routes: a request that reached the server through an address it
-/// moved away from (the `Host` names the old address of the open or finished move) gets
-/// [`MOVED_TO_HEADER`] on its reply, signed with the caller's own key ([`cli_statement`]). The
-/// reply itself is unchanged, so an old client simply keeps working during the window. A
-/// request with no single well-formed bearer gets nothing.
+/// moved away from (its `Host`, or on HTTP/2 its `:authority`, names the old address of the
+/// open or finished move) gets [`MOVED_TO_HEADER`] on its reply, signed with the caller's own
+/// key ([`cli_statement`]). The reply itself is unchanged, so an old client simply keeps
+/// working during the window. A request with no single well-formed bearer gets nothing.
 #[cfg(feature = "remote")]
 pub(crate) async fn moved_to_header(
     axum::extract::State(auth): axum::extract::State<Auth>,
@@ -772,10 +772,18 @@ pub(crate) async fn moved_to_header(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let addresses = auth.addresses();
+    // HTTP/1.1 names the address in `Host`; HTTP/2 sends `:authority` instead, which arrives
+    // as the URI's authority and no `Host` header.
     let statement = request
         .headers()
         .get(axum::http::header::HOST)
         .and_then(|host| host.to_str().ok())
+        .or_else(|| {
+            request
+                .uri()
+                .authority()
+                .map(axum::http::uri::Authority::as_str)
+        })
         .and_then(|host| {
             addresses
                 .moved_from(&format!("https://{host}"))

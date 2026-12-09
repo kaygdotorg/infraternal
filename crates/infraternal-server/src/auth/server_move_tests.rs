@@ -12,6 +12,7 @@
 //! - a registration finishes only under the RP ID it started with;
 //! - keeping the new address needs the owner's new passkey;
 //! - reading the roster never pushes, and a machine's confirmation counts for its move only;
+//! - the moved notice reaches HTTP/2 clients, which send no `Host`;
 //! - the old origin may only read the move and start a handoff over HTTP;
 //! - the end (either way) needs its own tap and cleans the address it gives up;
 //! - a restart reads the committed move.
@@ -735,6 +736,58 @@ async fn a_handoff_code_dies_with_its_move() {
             .is_err()
     );
     assert!(f.auth.move_handoff_start(&f.session, NOW + 4).await.is_ok());
+}
+
+/// An API-key client reaching the old address over HTTP/2 sends `:authority`, not `Host`; it
+/// still gets the moved notice, signed with its own key.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn the_moved_notice_reaches_http2_clients() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    start_move(&f, NOW).await;
+    let app = axum::Router::new()
+        .route("/v1/x", axum::routing::post(|| async { "ok" }))
+        .layer(axum::middleware::from_fn_with_state(
+            f.auth.clone(),
+            server_move::moved_to_header,
+        ));
+    let key = "fixture-move-key-never-print";
+    let call = |uri: &'static str, host: Option<&'static str>| {
+        let app = app.clone();
+        async move {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("Authorization", format!("Bearer {key}"));
+            if let Some(host) = host {
+                request = request.header("Host", host);
+            }
+            app.oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .headers()
+                .get(server_move::MOVED_TO_HEADER)
+                .map(|value| value.to_str().unwrap().to_owned())
+        }
+    };
+    let expected = format!(
+        "{NEW}; mac={}",
+        server_move::cli_statement(key, ORIGIN, NEW).unwrap()
+    );
+    // HTTP/2: the address is only in the URI's authority.
+    assert_eq!(
+        call("https://auth.example.test/v1/x", None).await,
+        Some(expected.clone())
+    );
+    // HTTP/1.1: the `Host` header.
+    assert_eq!(
+        call("/v1/x", Some("auth.example.test")).await,
+        Some(expected)
+    );
+    // The new address, either way, gets nothing.
+    assert_eq!(call("https://new.example.test/v1/x", None).await, None);
+    assert_eq!(call("/v1/x", Some("new.example.test")).await, None);
 }
 
 /// Reading the roster never pushes the address to machines: the page polls it, and the push
