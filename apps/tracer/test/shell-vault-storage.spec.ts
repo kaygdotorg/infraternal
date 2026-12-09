@@ -105,6 +105,31 @@ test("a host keeping vaults asks before storage turns off, and Keep on leaves it
   await expect(row).toContainText("3 of your vaults are still here, closed until you turn this on.");
 });
 
+for (const view of [{ width: 1440, height: 900 }, { width: 393, height: 852 }, { width: 320, height: 640 }]) {
+  test(`at ${view.width} px the turn-off question leaves its row readable and keeps the host's name whole`, async ({ page }) => {
+    await open(page, "one", "#/mesh/nodes/1");
+    await page.setViewportSize(view);
+    const row = page.locator(".ui-setting[data-setting=\"host-role-vaults\"]");
+    await row.scrollIntoViewIfNeeded();
+    await row.locator(".ui-switch").click();
+    const card = page.locator(".ui-confirm-tip");
+    await expect(card).toBeVisible();
+    // The host is its entity chip, one unit on one line, in the question and in the effect.
+    const chips = card.locator(".ui-entity");
+    await expect(chips).toHaveCount(2);
+    for (const chip of await chips.all()) {
+      await expect(chip).toHaveText("build-01");
+      const lines = await chip.evaluate((el) => el.getClientRects().length);
+      expect(lines).toBe(1);
+    }
+    // The card opens above or below the row, never over its title or description (polled: it grows in from its tail).
+    await expect.poll(async () => {
+      const a = (await row.boundingBox())!, b = (await card.boundingBox())!;
+      return b.y + b.height <= a.y + 0.5 || b.y >= a.y + a.height - 0.5;
+    }).toBe(true);
+  });
+}
+
 test("an offline host's storage switch cannot change and says why", async ({ page }) => {
   await open(page, "one", "#/mesh/nodes/1", "build-01");
   const row = page.locator(".ui-setting[data-setting=\"host-role-vaults\"]");

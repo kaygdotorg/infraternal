@@ -7,8 +7,8 @@
  * description making the row taller. The states it shows:
  * - off, and on: "Only your devices can open them, never this host." (COPY.md §2a: the outcome, never how it is done);
  * - on with vaults kept here: the count in words ("Keeps 3 of your vaults.");
- * - turning off while vaults are kept here: the shared confirmation, anchored on the switch, says exactly what happens,
- *   with the host as its entity chip. The host stops serving at once and the files stay on it until
+ * - turning off while vaults are kept here: the shared confirmation, pointing at the switch and opening clear of its row, says
+ *   exactly what happens, with the host as its entity chip. The host stops serving at once and the files stay on it until
  *   storage is turned on again (jsec-node-host 5c8d33b3fa, `set_role`); nothing is moved or deleted, so the confirmation
  *   promises neither. With no vault here it turns off at once;
  * - off with vaults still here: the description says they are closed until it is turned on;
@@ -120,7 +120,8 @@ export function mountHostRoles(mesh: MeshSource, ref: string, storage: VaultStor
     const effect = say(words.effect, { host: node.name });
     asking = mountConfirmTip(rows.store.root.querySelector<HTMLElement>(".ui-setting-switch"), {
       title: title.plain, titleNode: title.node, effect: effect.plain, effectNode: effect.node, named: true,
-      confirmLabel: "Turn off", cancelLabel: "Keep on",
+      // The question opens clear of the row, so its title and description stay readable beside it on every width.
+      avoid: rows.store.root, confirmLabel: "Turn off", cancelLabel: "Keep on",
       onConfirm: () => { asking = undefined; storage.set(node.name, false); },
       onCancel: keep, onReplace: keep,
     });
