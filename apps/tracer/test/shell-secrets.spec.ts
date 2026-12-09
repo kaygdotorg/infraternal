@@ -321,6 +321,35 @@ test("on a phone, the Add field sheet closes when the vaults stop being ready (#
   await context.close();
 });
 
+test("a save that lands after its window closed draws nothing, so no one-time code keeps working (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await expect(fieldRow(page, "One-time code")).toBeVisible();
+  // Every one-time code drawn imports its key: counting the imports shows whether anything was drawn after the close.
+  await page.evaluate(() => {
+    const subtle = crypto.subtle;
+    const importKey = subtle.importKey.bind(subtle);
+    const counter = window as unknown as { __importKeys: number };
+    counter.__importKeys = 0;
+    subtle.importKey = ((...args: Parameters<SubtleCrypto["importKey"]>) => { counter.__importKeys += 1; return importKey(...args); }) as SubtleCrypto["importKey"];
+    window.__tracerSecretsPreviewDouble!.holdSaves(true);
+  });
+  const toasts = await recordToasts(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.getByLabel("Value of Username").fill("held-save");
+  await page.keyboard.press("Enter");
+  await page.getByRole("region", { name: "Personal, Mail" }).getByRole("button", { name: "Close", exact: true }).first().click();
+  await expect(page.locator(".ui-fields")).toHaveCount(0);
+  await page.evaluate(async () => {
+    (window as unknown as { __importKeys: number }).__importKeys = 0;
+    window.__tracerSecretsPreviewDouble!.holdSaves(false);
+    for (let frame = 0; frame < 6; frame += 1) await new Promise((done) => requestAnimationFrame(done));
+  });
+  // The save was kept, and says so; the closed page is not drawn again.
+  await expect.poll(toasts.seen).toContain("Saved. The old version is in the history.");
+  expect(await page.evaluate(() => (window as unknown as { __importKeys: number }).__importKeys)).toBe(0);
+});
+
 /** Deletes a field from its row menu and answers the row's question. */
 async function deleteField(page: Page, name: string): Promise<void> {
   await fieldAction(page, name, "Delete field…");

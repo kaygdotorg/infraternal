@@ -19,6 +19,11 @@ export interface SecretsPreviewDouble {
   setStatus(status: VaultSourceStatus): void;
   /** While on, every save is refused and changes nothing, as a store that cannot be reached would. */
   failSaves(on: boolean): void;
+  /**
+   * While on, a save waits instead of finishing, as one over a slow link would; turning it off lets every waiting save
+   * finish. A spec uses it to close a window while its save is still in flight.
+   */
+  holdSaves(on: boolean): void;
 }
 
 /** The preview source and its spec controls. */
@@ -82,15 +87,27 @@ export function createPreviewVaultSource(): PreviewVaultSource {
   let vaults = seed();
   let status: VaultSourceStatus = "ready";
   let failing = false;
+  /** The saves held by `holdSaves`, each waiting for its release; undefined while saves run straight through. */
+  let held: (() => void)[] | undefined;
   const listeners = new Set<() => void>();
   const tell = (): void => { for (const listener of [...listeners]) listener(); };
   return {
-    double: { setStatus(next) { status = next; tell(); }, failSaves(on) { failing = on; } },
+    double: {
+      setStatus(next) { status = next; tell(); },
+      failSaves(on) { failing = on; },
+      holdSaves(on) {
+        if (on) { held ??= []; return; }
+        const waiting = held ?? [];
+        held = undefined;
+        for (const release of waiting) release();
+      },
+    },
     status: () => status,
     vaults: () => vaults,
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     retry() { /* the preview never fails */ },
     async save(vaultId, itemId, fields) {
+      if (held) { const queue = held; await new Promise<void>((release) => { queue.push(release); }); }
       if (failing) throw new Error("The preview refused this save.");
       vaults = vaults.map((vault) => vault.id !== vaultId ? vault : {
         ...vault,
