@@ -196,7 +196,7 @@ async fn refusal_ends_subscription(case: Refusal) {
             } => {
                 filler_results += 1;
             }
-            _ => panic!("replacement refusal missing"),
+            other => panic!("replacement refusal missing; the server sent {other:?} first"),
         }
     }
     // A control fence works even before the pending writer is released.
