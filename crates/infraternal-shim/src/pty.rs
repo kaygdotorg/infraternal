@@ -2028,7 +2028,7 @@ mod descriptor_allowlist_tests {
     }
 
     /// The pre-5.11 fallback finds a descriptor above the (lowered) descriptor
-    /// limit: the child lowers its soft `RLIMIT_NOFILE` below the planted
+    /// limit: the child lowers its soft `RLIMIT_NOFILE` to the planted
     /// number, runs the fallback, and the shell must not see it (J215 P3-3).
     #[cfg(target_os = "linux")]
     #[test]
@@ -2042,12 +2042,19 @@ mod descriptor_allowlist_tests {
         let _high = unsafe { File::from_raw_fd(high) };
         let mut command = Command::new("/bin/sh");
         command.args(["-c", &format!("[ -e /dev/fd/{high} ]")]);
+        // The child's soft limit becomes the planted number itself, so the
+        // planted descriptor sits at the limit (outside 0..limit) and only the
+        // listing can find it. A fixed small limit such as 64 is not safe:
+        // parallel tests can leave this process holding 64 or more low
+        // descriptors at fork time, and then the fallback's own
+        // `/proc/self/fd` open fails with EMFILE (#798, JREMOTEFIX).
+        let limit = nix::libc::rlim_t::try_from(high).unwrap();
         // SAFETY: setrlimit and the listing fallback are async-signal-safe
         // syscalls on stack storage.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 let lowered = nix::libc::rlimit {
-                    rlim_cur: 64,
+                    rlim_cur: limit,
                     rlim_max: nix::libc::RLIM_INFINITY,
                 };
                 let mut current = nix::libc::rlimit {
