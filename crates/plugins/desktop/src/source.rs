@@ -249,6 +249,47 @@ impl Default for FreshCheck {
         }
     }
 }
+/// What the clock does with the live helper's status while a session's input is refused (#580).
+#[derive(Debug, PartialEq)]
+pub(super) enum Recheck {
+    /// The live helper sees the grant: the refusal is cleared and this status is the answer.
+    Allowed(Value),
+    /// Still refused; nothing more to do now.
+    Refused,
+    /// The live helper still says no but a fresh one sees the grant: retire the live helper, and
+    /// the server's lane reconnect starts a new one that can post input.
+    RetireHelper,
+}
+/// Decides [`Recheck`] from the live helper's status `live` at `now`, asking a fresh helper
+/// through `fresh` only when [`FreshCheck`] says a question is due. Kept apart from
+/// [`SourceBridge::clock`] so the decision is tested without a native helper.
+pub(super) async fn recheck_refused<F, Fut>(
+    metadata: &Metadata,
+    live: Value,
+    now: tokio::time::Instant,
+    fresh: F,
+) -> Recheck
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, PluginError>>,
+{
+    if live["input"]["accessibility"] == true {
+        metadata.clear_input_refusal();
+        return Recheck::Allowed(live);
+    }
+    if !metadata.fresh_check_due(now) {
+        return Recheck::Refused;
+    }
+    let Ok(fresh) = fresh().await else {
+        return Recheck::Refused;
+    };
+    metadata.fresh_check_answered(now);
+    if stale_helper(&live, &fresh) {
+        Recheck::RetireHelper
+    } else {
+        Recheck::Refused
+    }
+}
 /// True when the live helper's status refuses remote input but a newly started helper's
 /// status allows it: the live process cannot see a grant made after it started (#580).
 pub(super) fn stale_helper(live: &Value, fresh: &Value) -> bool {
@@ -883,23 +924,21 @@ impl SourceBridge {
         let Some(metadata) = input_refused else {
             return reply;
         };
-        let value = reply?;
-        if value["input"]["accessibility"] == true {
-            metadata.clear_input_refusal();
-            return Ok(value);
-        }
         let now = tokio::time::Instant::now();
-        if metadata.fresh_check_due(now)
-            && let Ok(fresh) = self.idle_request(Kind::Status, b"{}".to_vec()).await
+        match recheck_refused(&metadata, reply?, now, || {
+            self.idle_request(Kind::Status, b"{}".to_vec())
+        })
+        .await
         {
-            metadata.fresh_check_answered(now);
-            if stale_helper(&value, &fresh) {
+            Recheck::Allowed(value) => Ok(value),
+            Recheck::Refused => Ok(refused("accessibility")),
+            Recheck::RetireHelper => {
                 // Cancelling releases the lane; the server reconnects it, and attaching to a
                 // finished worker starts a new helper that sees the grant.
                 worker.cancel();
+                Ok(refused("accessibility"))
             }
         }
-        Ok(refused("accessibility"))
     }
     /// Decodes and runs one `desktop.*` source action, returning its JSON result.
     async fn execute(&self, action: &str, input: &[u8]) -> Result<Value, PluginError> {
