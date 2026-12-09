@@ -65,8 +65,16 @@ export const SECTION_ICON: Record<string, string> = {
   users: '<circle cx="9" cy="8" r="3"/><path d="M3 19c.8-3.4 3.2-5 6-5s5.2 1.6 6 5M16 5.5a3 3 0 0 1 0 5.5M18 14.5c1.7.6 2.7 2 3 4.5"/>',
   grants: '<circle cx="8" cy="12" r="3.5"/><path d="M11.5 12H21M18 12v3M15 12v2"/>',
   discovery: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4M11 8v3l2 1.5"/>',
-  /** A puzzle piece, the usual picture of something a browser adds on: Settings → Browser Extension. Round tabs on narrow necks, top and right, so it still reads as a piece at 16 px; centred on the grid. */
-  extension: '<path d="M4.2 7.3h5.8a2 2 0 1 1 2.4 0h4.8v4.3a2 2 0 1 1 0 2.4v6.3H4.2z"/>',
+  /**
+   * A puzzle piece, the usual picture of something a browser adds on: Settings → Browser Extension. Round tabs on narrow necks
+   * in the middle of the top and right edges, so it still reads as a piece at 16 px. The body and tabs span 3.7 to 20.3 both ways.
+   */
+  extension: '<path d="M3.7 7.3h5.3a2 2 0 1 1 2.4 0h5.3v5.3a2 2 0 1 1 0 2.4v5.3H3.7z"/>',
+  /**
+   * A certificate: a card with two lines of writing and a seal with ribbons at its lower right (Settings → Certificates).
+   * Not the shield, which is Access's mark, nor a lock, which reads as Secrets in the same sidebar.
+   */
+  certificate: '<path d="M13 18.5H5.5a2 2 0 0 1-2-2v-10a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v4"/><path d="M7 9h7M7 12.5h4"/><circle cx="17.5" cy="14" r="2.5"/><path d="m16 16.2-.7 3.8 2.2-1.2 2.2 1.2-.7-3.8"/>',
 };
 
 /** The icon in a window's pill: the host's OS mark for a terminal (the machine glyph until the system is known; never a terminal glyph), a glyph for the other kinds. */

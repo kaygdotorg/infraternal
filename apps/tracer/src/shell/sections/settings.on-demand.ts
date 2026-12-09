@@ -67,8 +67,10 @@ function pathFor({ comp, group }: Spot): readonly string[] {
 /**
  * Each Settings page's own mark in the sidebar, the phone drawer, the overview and the palette, by page kind ({@link kindFor}).
  * A component's mark alone made all its pages look the same (seven person marks in a row under You, #840), so every catalog
- * page names a picture of what it holds. All come from glyphs the product already ships except the puzzle piece. A page
- * the catalog adds later falls back to its component's mark until it gets a line here; settings-icons.test.ts catches the repeat.
+ * page is listed with a picture of what it holds, including the pages whose picture is their component's own (Profile, Published
+ * Services, Version). Glyphs the product already ships come first; the puzzle piece and the certificate were drawn for this.
+ * A page the catalog adds later falls back to its component's mark until it gets a line here; settings-icons.test.ts catches
+ * the repeat.
  */
 const PAGE_ICON: Readonly<Record<string, string>> = {
   "terminal-typing": SECTION_ICON.shortcuts!,
@@ -89,7 +91,9 @@ const PAGE_ICON: Readonly<Record<string, string>> = {
   "mesh-names": ICON.tag,
   "mesh-networks": ICON.network,
   "mesh-connections": ICONS.link,
-  "sharing-certificates": ICONS.shield,
+  "sharing-published-services": ICON_OF.sharing,
+  "sharing-certificates": SECTION_ICON.certificate!,
+  "about-version": ICON_OF.about,
   "about-licences": ICONS.note,
 };
 
