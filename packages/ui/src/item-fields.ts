@@ -490,6 +490,8 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       fields = result;
       for (const id of [...revealed]) if (!byId(id)) revealed.delete(id);
     } else fields = beforeEdit;
+    // The edit's copy of the old values is done with either way: a saved edit must not keep the values it replaced.
+    beforeEdit = [];
     editors = new Map();
     drawRead();
     options.onState();
@@ -603,8 +605,14 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       menu?.dispose();
       menu = undefined;
       closeAdder();
+      // Nothing of the item outlives the list: the closure forgets its fields, its codes' rings and what was revealed.
       beforeEdit = [];
       editors = new Map();
+      fields = [];
+      rings = [];
+      revealed.clear();
+      item = "";
+      stopClock = undefined;
       root.remove();
     },
   };
