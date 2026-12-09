@@ -1292,8 +1292,6 @@ fn print_approval(
     use infraternal_plugin_api::present;
     let options =
         crate::cli::output::RenderOptions::detect(approval_display_is_terminal(json_output));
-    let details = format!("Code         {user_code}\nMachine key  {short_key}");
-    let codes = present::panel(&details, 0, options.usable_width(), options.terminal);
     let qr = if options.terminal {
         let qr = approval_qr(link)?;
         if qr
@@ -1313,11 +1311,17 @@ fn print_approval(
     } else {
         String::new()
     };
-    let link = present::style_role_value(link, present::ColorRole::Address, options.color);
-    let link = present::hyperlink_urls(&link, options.hyperlinks);
-    let out = format!(
-        "Open this link to approve the host with your passkey.\n{link}\n\n{codes}\n{qr}\n\n"
+    // "Host key", never "machine": a computer a person manages is a host (J1958).
+    let approval = crate::cli::output::render_approval(
+        "Open this link to approve the host with your passkey.",
+        link,
+        &[
+            ("Code", user_code.to_owned()),
+            ("Host key", short_key.to_owned()),
+        ],
+        options,
     );
+    let out = format!("{approval}\n{qr}\n\n");
     let write = |stream: &mut dyn Write| {
         stream
             .write_all(out.as_bytes())

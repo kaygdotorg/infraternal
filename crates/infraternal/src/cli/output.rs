@@ -607,6 +607,48 @@ pub fn render_pretty<T: Serialize>(
     Ok(present::hyperlink_urls(&output, options.hyperlinks))
 }
 
+/// Render a passkey approval request: a waiting headline, the link in its own card, and
+/// the values the person compares with the approval page.
+///
+/// `up`, sign-in style API actions and host removal all ask for approval the same way, so
+/// they share this layout (#833). The rows are aligned pairs under the headline; a row
+/// labelled Code is bold. Plain output keeps every word and the full URL in an ASCII card.
+#[must_use]
+pub fn render_approval(
+    headline: &str,
+    link: &str,
+    rows: &[(&str, String)],
+    options: RenderOptions,
+) -> String {
+    let width = options.usable_width();
+    let mark = present::glyph(present::Glyph::Waiting, options.terminal);
+    let indent = if mark.is_empty() { 0 } else { 2 };
+    let mut out = String::new();
+    if !mark.is_empty() {
+        out.push_str(&present::tone_text(
+            mark,
+            present::Tone::Attention,
+            options.color,
+        ));
+        out.push(' ');
+    }
+    out.push_str(&present::bold(headline, options.color));
+    out.push('\n');
+    out.push_str(&present::link_card(
+        link,
+        indent,
+        width,
+        options.terminal,
+        options.color,
+        options.hyperlinks,
+    ));
+    if !rows.is_empty() {
+        out.push('\n');
+        out.push_str(&present::styled_pairs(rows, indent, width, options.color));
+    }
+    out
+}
+
 /// Make one headline line bold, with any URL in it in the link style.
 ///
 /// The headline takes weight, not color (#833); state words in it stay plain, so a
@@ -1077,8 +1119,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CommandResult, CommandState, Exit, RenderOptions, emit_to, progress_line, render_json,
-        render_pretty, static_progress_line,
+        CommandResult, CommandState, Exit, RenderOptions, emit_to, progress_line, render_approval,
+        render_json, render_pretty, static_progress_line,
     };
 
     /// Plain output used by pipe and fallback snapshots.
@@ -1256,6 +1298,67 @@ mod tests {
         let json = serde_json::to_value(&result).expect("serialize");
         assert!(json.get("link_card").is_none(), "{json}");
         assert_eq!(json["data"]["url"], "https://example.org/approve#K7QM");
+    }
+
+    /// Every approval request has the same shape: waiting headline, link card, compared
+    /// values; plain output keeps the words and the full URL (#833, J1958 "Host key").
+    #[test]
+    fn approval_requests_share_one_layout() {
+        let rows = [
+            ("Code", "K7QM4XTR9PLW2HDN".to_owned()),
+            ("Host key", "Xy12 ab34 Cd56 Ef78".to_owned()),
+        ];
+        let link = "https://example.org/approve#K7QM";
+        let terminal = RenderOptions {
+            terminal: true,
+            color: present::ColorDepth::None,
+            hyperlinks: false,
+            width: 80,
+        };
+        assert_eq!(
+            render_approval("Open this link to approve.", link, &rows, terminal),
+            concat!(
+                "… Open this link to approve.\n",
+                "  ┌──────────────────────────────────┐\n",
+                "  │ https://example.org/approve#K7QM │\n",
+                "  └──────────────────────────────────┘\n\n",
+                "  Code      K7QM4XTR9PLW2HDN\n",
+                "  Host key  Xy12 ab34 Cd56 Ef78\n",
+            )
+        );
+        assert_eq!(
+            render_approval("Open this link to approve.", link, &rows, PLAIN),
+            concat!(
+                "Open this link to approve.\n",
+                "+----------------------------------+\n",
+                "| https://example.org/approve#K7QM |\n",
+                "+----------------------------------+\n\n",
+                "Code      K7QM4XTR9PLW2HDN\n",
+                "Host key  Xy12 ab34 Cd56 Ef78\n",
+            )
+        );
+        let colored = render_approval(
+            "Open this link to approve.",
+            link,
+            &rows,
+            RenderOptions {
+                color: present::ColorDepth::Ansi16,
+                hyperlinks: true,
+                ..terminal
+            },
+        );
+        assert!(
+            colored.starts_with("\u{1b}[93m…\u{1b}[0m \u{1b}[1mOpen"),
+            "{colored:?}"
+        );
+        assert!(
+            colored.contains(&format!("\u{1b}]8;;{link}\u{1b}\\")),
+            "{colored:?}"
+        );
+        assert!(
+            colored.contains("\u{1b}[1mK7QM4XTR9PLW2HDN\u{1b}[0m"),
+            "{colored:?}"
+        );
     }
 
     /// Failed and waiting results use the two other shared state marks.

@@ -442,6 +442,12 @@ fn wrap_style(text: &str, prefix: &str) -> String {
     }
 }
 
+/// Color text with one state tone, such as a mark before a line. Plain when color is off.
+#[must_use]
+pub fn tone_text(text: &str, tone: Tone, depth: ColorDepth) -> String {
+    wrap_style(text, tone_color_prefix(tone, depth))
+}
+
 /// Make text bold, such as a command to type or a code to compare. Plain when color is off.
 #[must_use]
 pub fn bold(text: &str, depth: ColorDepth) -> String {
