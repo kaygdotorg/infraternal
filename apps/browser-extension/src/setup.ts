@@ -29,6 +29,7 @@ import { createAuthScheme } from "../../../packages/ui/src/auth-scheme";
 import { BACKDROP_START_MS } from "../../../packages/ui/src/backdrop-start";
 import { mountFaultyTerminal, type FaultyTerminal } from "../../../packages/ui/src/faulty-terminal";
 import { installFocusRing } from "../../../packages/ui/src/focus-ring";
+import { connectedServer, openTarget, type SetupApi } from "./setup-view";
 
 // The product's mark on the card, the same glyph as on the sign-in card. A fixed string, never page input.
 document.querySelector("#mark")!.outerHTML = BRAND_MARK;
@@ -46,6 +47,13 @@ setTimeout(() => {
   // The scheme as it is now: the system may have switched during the wait.
   backdrop = mountFaultyTerminal(document.querySelector<HTMLCanvasElement>("#faulty-field")!, scheme.isLight());
 }, BACKDROP_START_MS);
+
+/** The browser calls behind what the page shows and where Open goes (setup-view.ts). */
+const pairing: SetupApi = {
+  read: readDeployment,
+  allowed: (chosen) => extension.permissions.contains(chosen.grant),
+  bridge: ensureBridge,
+};
 
 /** The address form; its submit is the press that may ask the browser for access. */
 const form = document.querySelector<HTMLFormElement>("#setup")!;
@@ -88,18 +96,27 @@ function showForm(): void {
 
 /** The address the toolbar passed in (`#<origin>`): the tab the person was on, or the server chosen before. */
 field.value = suggestedServer(location.hash);
-void readDeployment().then(async (chosen) => {
-  if (!field.value && chosen) field.value = chosen.origin;
+// Any failure on the way shows the form: the card is never left blank.
+void (async () => {
+  const saved = await readDeployment();
+  if (!field.value && saved) field.value = saved.origin;
   await showCurrent();
   // Chosen and allowed, and no other server suggested: this browser is connected. Otherwise, the form.
-  if (chosen && field.value === chosen.origin && await extension.permissions.contains(chosen.grant)) {
-    document.querySelector("#connected-origin")!.textContent = new URL(chosen.origin).host;
-    document.querySelector("#open")!.addEventListener("click", () => {
-      location.assign(new URL("/?browser-extension", chosen.origin).href);
-    });
-    connected.hidden = false;
-  } else showForm();
-}, showForm);
+  const chosen = await connectedServer(pairing, field.value);
+  if (!chosen) { showForm(); return; }
+  document.querySelector("#connected-origin")!.textContent = new URL(chosen.origin).host;
+  connected.hidden = false;
+})().catch(showForm);
+
+// The pairing is read again at the press: another tab may have changed or removed it since this page loaded.
+document.querySelector("#open")!.addEventListener("click", () => {
+  void openTarget(pairing).then((target) => {
+    if (target) { location.assign(target); return; }
+    showForm();
+    void showCurrent().catch(() => undefined);
+    field.focus();
+  });
+});
 
 document.querySelector("#change")!.addEventListener("click", () => {
   showForm();
