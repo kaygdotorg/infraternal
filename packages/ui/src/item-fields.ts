@@ -518,7 +518,14 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
    */
   let adderTurn = 0;
   /** Closes the "Add field" menu or sheet, including one whose code is still on its way. */
-  const closeAdder = (): void => { adderTurn += 1; adder?.close("keyboard"); adder = undefined; };
+  const closeAdder = (): void => {
+    adderTurn += 1;
+    // Forgotten before it closes: a close without motion calls back at once, and that callback must see a close of ours,
+    // not the person dismissing the menu (which would hand the focus to Add field).
+    const open = adder;
+    adder = undefined;
+    open?.close("keyboard");
+  };
 
   function addField(anchor: HTMLElement, source: "pointer" | "keyboard"): void {
     closeAdder();

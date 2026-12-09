@@ -279,6 +279,25 @@ test("a vault's page drops the vault's name from its title and heading when the 
   expect(await page.title()).not.toContain("Personal");
 });
 
+test("a keyboard-opened Add field menu closed by a lock does not move the focus to Add field (#830)", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.locator(".ui-field-add").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("menuitem").first()).toBeFocused();
+  // A close of ours is not the person dismissing the menu: Add field must not take the focus on the way out.
+  const focused = await page.locator(".ui-field-add").evaluate((add) => {
+    let count = 0;
+    add.addEventListener("focus", () => { count += 1; });
+    window.__tracerSecretsPreviewDouble!.setStatus("error");
+    return count;
+  });
+  expect(focused).toBe(0);
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
 test("an open field menu closes when the vaults stop being ready, so it cannot copy or show a locked secret (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/secrets/vault/personal/mail");
