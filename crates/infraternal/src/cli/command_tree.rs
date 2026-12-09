@@ -417,6 +417,7 @@ mod tests {
     use super::{build, selected};
     use crate::cli::actions::registry;
 
+    /// `sign-in` takes the server as its first word.
     #[test]
     fn sign_in_accepts_a_server_as_its_positional_argument() {
         let registry = registry().expect("action registry");
@@ -431,6 +432,64 @@ mod tests {
                 .get_one::<String>("server")
                 .map(String::as_str),
             Some("https://mesh.example.org")
+        );
+    }
+
+    /// Every command group has its own description: four groups used to share the CLI
+    /// plugin's "Run and manage infraternal on this machine." (#794).
+    #[test]
+    fn command_groups_have_distinct_descriptions() {
+        let registry = registry().expect("action registry");
+        let root = build(&registry);
+        let mut seen = std::collections::BTreeMap::new();
+        for command in root
+            .get_subcommands()
+            .filter(|command| !command.is_hide_set())
+        {
+            let about = command
+                .get_about()
+                .map_or_else(String::new, ToString::to_string);
+            assert!(
+                !about.is_empty(),
+                "{} has no description",
+                command.get_name()
+            );
+            if let Some(other) = seen.insert(about.clone(), command.get_name().to_owned()) {
+                panic!("{other} and {} share {about:?}", command.get_name());
+            }
+        }
+    }
+
+    /// Server commands say when to use them, and their help names the CLI's own flags
+    /// rather than API fields such as `dry_run` or `review_token` (#794).
+    #[cfg(all(feature = "remote", feature = "plugin-server"))]
+    #[test]
+    fn server_command_help_uses_terminal_words() {
+        let registry = registry().expect("action registry");
+        for registered in registry.actions().filter(|entry| entry.action.is_public()) {
+            let action = registered.action;
+            if action.cli_handler != infraternal_plugin_api::CliHandler::HostedAction {
+                continue;
+            }
+            let help = super::long_about(action, action.instructions.iter().map(String::as_str));
+            let command = action.command.join(" ");
+            assert!(
+                !help.contains("perform the registered action"),
+                "{command}: {help}"
+            );
+            assert!(!help.contains("review_token"), "{command}: {help}");
+            assert!(!help.contains("dry_run"), "{command}: {help}");
+        }
+        let window = registry
+            .find(&["security", "admin-window"])
+            .expect("admin window");
+        assert!(
+            !window
+                .action
+                .instructions
+                .iter()
+                .any(|step| step.contains("People")),
+            "the admin window read borrowed the People steps"
         );
     }
 

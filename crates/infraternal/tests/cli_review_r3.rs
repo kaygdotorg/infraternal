@@ -7,13 +7,17 @@ use std::{
     os::fd::AsFd,
     os::unix::process::ExitStatusExt,
     process::{Command, Stdio},
-    time::Duration,
 };
+// The pipe-size test (Linux only) is the one user of these three.
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 use nix::poll::{PollFd, PollFlags, poll};
 use nix::sys::signal::{SigSet, Signal, raise};
+#[cfg(target_os = "linux")]
 use serde_json::Value;
 
+#[cfg(target_os = "linux")]
 const BIN: &str = env!("CARGO_BIN_EXE_infraternal");
 const FIXTURE: &str = "INFRATERNAL_REVIEW_R3_SIGNAL";
 
@@ -102,6 +106,7 @@ fn a_pending_interrupt_during_final_output_preserves_result_and_sigint_status() 
     assert!(!stdout.contains("interrupted"), "{stdout}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn inherited_ignored_sigint_stays_ignored_during_cli_output() {
     // An asynchronous shell command inherits SIG_IGN. A full pipe holds the CLI in its

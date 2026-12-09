@@ -127,7 +127,9 @@ pub(super) fn validate_desktop_source(source: &Path) -> io::Result<()> {
 }
 
 /// Keep the terminal-only path available in builds compiled without the desktop feature.
+/// It cannot fail there; the `Result` keeps one signature for callers.
 #[cfg(not(feature = "desktop"))]
+#[allow(clippy::unnecessary_wraps)]
 pub(super) fn validate_desktop_source(_source: &Path) -> io::Result<()> {
     Ok(())
 }

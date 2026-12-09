@@ -38,10 +38,29 @@ pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -
     if let Err(reply) = validate_action(&action_id, &input) {
         return output(&command, reply, json_output);
     }
+    // Find the infraternal agent the way every other local command does: through the
+    // installed unit, so a user install with its own state folder is found (#794), and a
+    // failure names its reason. `sessions watch` streams from the same agent.
+    let state = match crate::component_cli::agent_state(
+        matches.get_one::<String>("state").map(PathBuf::from),
+    ) {
+        Ok(state) => state,
+        Err(error) => return crate::component_cli::refuse(json_output, &command, true, &error),
+    };
     if action_id == "sessions.watch" {
-        return watch(&command, &input, matches, json_output);
+        return watch(&command, &input, &state, json_output);
     }
-    let mut reply = request(matches.get_one::<String>("state"), &action_id, &input);
+    let mut reply = match send(&state, &action_id, &input) {
+        Ok(reply) => reply,
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Reply {
+            code: 2,
+            message: "The session request is too large.".into(),
+            next: "Send less text at a time.".into(),
+            data: json!({}),
+        },
+        // Not running, no socket, wrong account, no answer: the shared refusal names which.
+        Err(error) => return crate::component_cli::refuse(json_output, &command, true, &error),
+    };
     if let Some(hint) = typo_hint(
         verb,
         input["target"].as_str(),
@@ -57,27 +76,11 @@ pub fn run(action: &ActionDefinition, matches: &ArgMatches, json_output: bool) -
 
 /// Send one validated request (`sessions.read`, `windows.open`, …) to this
 /// account's infraternal agent and return its reply, with the fix to try when
-/// the agent cannot be reached. `state` overrides the agent's state folder.
+/// the agent cannot be reached. `state` overrides the agent's state folder; without it the
+/// agent is found like every local command finds it ([`crate::component_cli::agent_state`]).
 pub(crate) fn request(state: Option<&String>, action_id: &str, input: &Value) -> Reply {
-    let result = (|| {
-        let state = infraternal_agent::sessions::state_path(state.map(PathBuf::from))?;
-        let bytes = serde_json::to_vec(input)?;
-        if bytes.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let mut reply = None;
-        infraternal_agent::block_on_io(
-            &runtime,
-            Box::pin(async {
-                reply = Some(execute(&state, action_id, input, &bytes).await?);
-                Ok(())
-            }),
-        )?;
-        reply.ok_or_else(|| io::ErrorKind::InvalidData.into())
-    })();
+    let result = crate::component_cli::agent_state(state.map(PathBuf::from))
+        .and_then(|state| send(&state, action_id, input));
     result.unwrap_or_else(|error: io::Error| {
         let code = match error.kind() {
             io::ErrorKind::InvalidInput => 2,
@@ -91,18 +94,39 @@ pub(crate) fn request(state: Option<&String>, action_id: &str, input: &Value) ->
     })
 }
 
+/// Send one validated request to the infraternal agent whose state folder is `state`.
+///
+/// # Errors
+/// `InvalidInput` when the request is larger than one action may carry; otherwise the
+/// error from reaching the agent, which callers turn into a refusal.
+fn send(state: &std::path::Path, action_id: &str, input: &Value) -> io::Result<Reply> {
+    let bytes = serde_json::to_vec(input)?;
+    if bytes.len() > infraternal_plugin_api::MAX_ACTION_BYTES {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut reply = None;
+    infraternal_agent::block_on_io(
+        &runtime,
+        Box::pin(async {
+            reply = Some(execute(state, action_id, input, &bytes).await?);
+            Ok(())
+        }),
+    )?;
+    reply.ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
 /// Follow a session read-only (`sessions watch`). People see the session's
 /// readable text as it arrives, with terminal controls removed so watching can
 /// never drive this terminal; `--json` prints one envelope per chunk, each
 /// carrying the raw text and the cursor to continue from.
-fn watch(command: &str, input: &Value, matches: &ArgMatches, json_output: bool) -> ExitCode {
+fn watch(command: &str, input: &Value, state: &std::path::Path, json_output: bool) -> ExitCode {
     use std::io::Write as _;
     let mut last = None;
     let mut visible = infraternal_agent::automation::Visible::new();
     let result = (|| {
-        let state = infraternal_agent::sessions::state_path(
-            matches.get_one::<String>("state").map(PathBuf::from),
-        )?;
         let bytes = serde_json::to_vec(input)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -110,7 +134,7 @@ fn watch(command: &str, input: &Value, matches: &ArgMatches, json_output: bool) 
         infraternal_agent::block_on_io(
             &runtime,
             Box::pin(infraternal_agent::plugin_control::stream(
-                &state,
+                state,
                 "sessions.watch",
                 &bytes,
                 |json| {

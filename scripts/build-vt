@@ -233,6 +233,21 @@ build_args=(
     --prefix "$cache_dir/native"
     --cache-dir "$cache_dir/zig-cache"
 )
+# On a Mac host, libghostty-vt rewrites its Darwin archive with `/usr/bin/xcrun nmedit`
+# (and xcrun's ar, nm and ranlib) so the engine binds memcpy and libm to libSystem.
+# xcrun looks tools up under $DEVELOPER_DIR, and the macOS nix shell points that at
+# its own SDK package, which has no nmedit: the build stopped with "tool 'nmedit'
+# not found". When the current developer directory cannot supply nmedit, use the
+# installed Apple one, the same toolchain a build outside the nix shell (release
+# builds, the Mac VMs) already uses. Only Apple targets run that step, and only a Mac
+# host has xcrun; other targets built on a Mac keep the environment they were given.
+if [[ "$(uname -s)" == Darwin && "$TARGET" == *-apple-* ]] && ! /usr/bin/xcrun --find nmedit > /dev/null 2>&1; then
+    DEVELOPER_DIR="$(env -u DEVELOPER_DIR /usr/bin/xcode-select -p)" || {
+        printf 'libghostty-vt needs the Apple developer tools (nmedit); run xcode-select --install\n' >&2
+        exit 1
+    }
+    export DEVELOPER_DIR
+fi
 # Zig 0.17 reads the global cache location from the environment.
 ZIG_GLOBAL_CACHE_DIR="$global_cache" "$zig" "${build_args[@]}"
 wire_static_link_dir "$cache_dir/native"

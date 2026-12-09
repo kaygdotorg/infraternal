@@ -67,6 +67,8 @@ fn generated_sessions_skill_does_not_expose_the_private_list_cursor() {
     );
 }
 
+/// Malformed session targets, counts and names are usage errors (exit 2) with a JSON envelope
+/// that says what to do next.
 #[test]
 fn sessions_invalid_targets_have_usage_envelope_and_fix() {
     for args in [
@@ -85,6 +87,37 @@ fn sessions_invalid_targets_have_usage_envelope_and_fix() {
             "{envelope}"
         );
     }
+}
+
+/// A missing infraternal agent is named as not running, with what to check, instead of a
+/// vague "could not accept this request" (#794).
+#[test]
+fn sessions_without_a_running_infraternal_agent_say_so() {
+    let out = run(&[
+        "--json",
+        "sessions",
+        "--state",
+        "/tmp/infraternal-j794-missing-state",
+        "local",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON envelope");
+    assert_eq!(
+        envelope["message"],
+        "The infraternal agent on this host is not running."
+    );
+    assert!(
+        envelope["details"]
+            .as_str()
+            .is_some_and(|d| d.contains("socket")),
+        "{envelope}"
+    );
+    assert_eq!(envelope["next"][0], "infraternal status");
 }
 
 #[test]
