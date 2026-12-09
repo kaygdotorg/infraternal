@@ -154,9 +154,15 @@ held_paths() {
   done | sort -u
 }
 
-# is_held PATH: true when PATH itself or anything below it is in $held. Comparing on a path
-# boundary keeps /x/t3-ab from matching /x/t3-abc.
-is_held() { printf '%s\n' "$held" | awk -v p="$1" '$0 == p || index($0, p "/") == 1 {f=1} END {exit !f}'; }
+# is_held PATH: true when PATH itself or anything below it is in $held. /proc links are
+# canonical, so PATH is canonicalized too (a worktree reached through a symlink still matches).
+# The comparison is a literal prefix on a path boundary: /x/t3-ab never matches /x/t3-abc, and
+# no part of a path is read as a regex. awk reads all its input, so there is no SIGPIPE.
+is_held() {
+  local c
+  c=$(readlink -f -- "$1") || return 0
+  awk -v p="$c" '$0 == p || index($0, p "/") == 1 {f=1} END {exit !f}' <<< "$held"
+}
 
 # Disk usage, before and after, for the summary on the issue.
 df_report() {
@@ -266,6 +272,7 @@ fi
 
 if wants worktrees; then
   say "== worktrees"
+  held=$(held_paths)
   while IFS=$'\x1f' read -r p h b; do
     [ -d "$p" ] || continue
     if [ $include_bb -eq 0 ] && [[ $p == "$HOME"/.bb/* ]]; then continue; fi
@@ -290,6 +297,10 @@ if wants worktrees; then
       fi
     fi
     if [ $apply -eq 1 ]; then
+      # The checks above take a while across many worktrees; look at the processes once more
+      # right before removing, so one that started in the meantime still keeps the worktree.
+      held=$(held_paths)
+      if is_held "$p"; then say "keep  worktree $p (a process started using it)"; continue; fi
       if git -C "$repo" worktree remove "$p"; then
         say "REMOVED worktree $p ${b:-detached} $h"
         if [ -n "$drop_branch" ]; then
@@ -305,21 +316,36 @@ if wants worktrees; then
 fi
 
 if wants targets; then
-  # Runs on each build host as the job account. It prints one line per target directory and
-  # deletes it only when APPLY=1. The checks are repeated right before each delete.
+  # Runs on each build host as the job account, fed on stdin. It prints one line per target
+  # directory it would delete or keeps for a reason, and deletes only when APPLY=1.
   remote_sweep='
     set -u
     [ "$(id -u)" -ne 0 ] || { echo "FAILED refusing root"; exit 0; }
-    held=$(for p in /proc/[0-9]*; do for l in "$p/cwd" "$p/root" "$p/exe" "$p"/fd/*; do
-      readlink "$l" 2>/dev/null; done; done | grep "^$HOME/jobs/" | sort -u)
-    find "$HOME/jobs" -mindepth 2 -maxdepth 4 -type d -name "target*" -prune 2>/dev/null |
-    while read -r t; do
-      if [ -n "$(find "$t" -newermt "-$IDLE hours" -print -quit 2>/dev/null)" ]; then continue; fi
-      if printf "%s\n" "$held" | awk -v p="$t" '"'"'$0 == p || index($0, p "/") == 1 {f=1} END {exit !f}'"'"'; then
-        echo "keep  target $t (held)"; continue
-      fi
-      kb=$(du -sk "$t" | cut -f1)
-      if [ "$APPLY" = 1 ]; then rm -rf -- "$t" && echo "DELETED target $t ${kb}KiB" || echo "FAILED target $t"
+    jobs=$(readlink -f -- "$HOME/jobs") || { echo "FAILED no ~/jobs"; exit 0; }
+    # Processes are read fresh for every check: a build that starts while du runs on a big
+    # target still keeps it. /proc links are canonical, so targets are compared canonicalized,
+    # as literal path prefixes.
+    is_held() {
+      for p in /proc/[0-9]*; do for l in "$p/cwd" "$p/root" "$p/exe" "$p"/fd/*; do
+        readlink "$l" 2>/dev/null; done; done |
+      awk -v p="$1" '"'"'$0 == p || index($0, p "/") == 1 {f=1} END {exit !f}'"'"'
+    }
+    # fresh DIR: true when something in DIR changed within the idle window, or find failed.
+    fresh() { local o; o=$(find "$1" -newermt "-$IDLE hours" -print -quit 2>/dev/null) || return 0; [ -n "$o" ]; }
+    find "$jobs" -mindepth 2 -maxdepth 4 -type d -name "target*" -prune -print0 2>/dev/null |
+    while IFS= read -r -d "" t; do
+      t=$(readlink -f -- "$t") || continue
+      case "$t" in "$jobs"/*/*) ;; *) echo "keep  target $t (not under ~/jobs)"; continue ;; esac
+      fresh "$t" && continue
+      if is_held "$t"; then echo "keep  target $t (held)"; continue; fi
+      kb=$(du -sk -- "$t" | cut -f1)
+      if [ "$APPLY" = 1 ]; then
+        # du can take minutes: repeat every check right before rm, including that the path still
+        # resolves to itself (no directory on the way was swapped for a symlink).
+        if [ "$(readlink -f -- "$t")" != "$t" ] || fresh "$t" || is_held "$t"; then
+          echo "keep  target $t (changed during the check)"; continue
+        fi
+        if rm -rf -- "$t"; then echo "DELETED target $t ${kb}KiB"; else echo "FAILED target $t"; fi
       else echo "would delete target $t ${kb}KiB"; fi
     done'
   for h in "${hosts[@]}"; do
