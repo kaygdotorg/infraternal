@@ -5,7 +5,7 @@
 //! them to this Mac. Local Network is read from the agent's state file (the agent raises macOS's
 //! alert itself and rechecks every 15 s while it is off). Screen Recording and Accessibility are
 //! read by starting the installed capture app with `--check-permissions`, a new process each
-//! time, so a grant made a moment ago is seen (#580).
+//! time, so a grant made a moment ago is seen (#580); one such question answers both.
 
 use super::{Cancellation, Paths};
 use crate::cli::output::{Progress, emit};
@@ -83,34 +83,46 @@ impl MacProbe {
         self.deadline = Instant::now() + PATIENCE;
     }
 
-    /// The capture app's answer for `permission`, from a new process.
+    /// The capture app's answer for both of its permissions ([`Permission::CAPTURE`] order), from
+    /// one new process; with `request`, macOS shows that permission's prompt first.
     #[cfg(feature = "desktop")]
-    fn capture_state(&self, permission: Permission, request: bool) -> State {
+    fn capture_states(&self, request: Option<Permission>) -> [State; 2] {
         let Some(executable) = &self.capture else {
-            return State::Unknown;
+            return [State::Unknown; 2];
         };
-        let answer = if request {
-            infraternal_plugin_desktop::native::request_permission(executable, permission.word())
-        } else {
-            infraternal_plugin_desktop::native::check_permissions(executable)
+        let answer = match request {
+            Some(permission) => infraternal_plugin_desktop::native::request_permission(
+                executable,
+                permission.word(),
+            ),
+            None => infraternal_plugin_desktop::native::check_permissions(executable),
         };
         let Some(event) = answer
             .ok()
             .and_then(|answer| crate::app_report::permissions_event(&answer))
         else {
-            return State::Unknown;
+            return [State::Unknown; 2];
         };
-        match event[permission.word()].as_bool() {
+        Permission::CAPTURE.map(|permission| match event[permission.word()].as_bool() {
             Some(true) => State::Allowed,
             Some(false) => State::Off,
             None => State::Unknown,
-        }
+        })
     }
 
     /// A build without app windows has no capture app to ask.
     #[cfg(not(feature = "desktop"))]
-    fn capture_state(&self, _permission: Permission, _request: bool) -> State {
-        State::Unknown
+    fn capture_states(&self, _request: Option<Permission>) -> [State; 2] {
+        [State::Unknown; 2]
+    }
+
+    /// One capture-app permission's state from `answers` ([`Permission::CAPTURE`] order).
+    fn pick(answers: [State; 2], permission: Permission) -> State {
+        if permission == Permission::Accessibility {
+            answers[1]
+        } else {
+            answers[0]
+        }
     }
 }
 
@@ -126,13 +138,17 @@ impl Probe for MacProbe {
                 Some(LocalNetwork::NoLocalNetwork) => State::NoLocalNetwork,
                 Some(LocalNetwork::Unknown) | None => State::Unknown,
             },
-            _ => self.capture_state(permission, false),
+            _ => Self::pick(self.capture_states(None), permission),
         }
+    }
+
+    fn capture(&mut self) -> [State; 2] {
+        self.capture_states(None)
     }
 
     fn request(&mut self, permission: Permission) {
         // The answer is read again with `state`; a failed request still leads to the pane.
-        let _ = self.capture_state(permission, true);
+        let _ = self.capture_states(Some(permission));
     }
 
     fn open_pane(&mut self, permission: Permission) -> bool {
@@ -248,30 +264,37 @@ pub(super) async fn guide_local_network(
 /// After `up` on a terminal: when screen sharing is installed and a capture-app permission is
 /// off, says why, asks once (default no), and guides each missing one. Declining, or no
 /// terminal, only prints where to do it later. Never runs for `--json`.
+///
+/// The capture app is asked once, in one process that answers both permissions, and Ctrl-C
+/// ends the wait for it at once.
 pub(super) async fn offer_capture(paths: &Paths, json_output: bool, cancelled: &Cancellation) {
     if json_output || cancelled.check().is_err() {
         return;
     }
+    let guided = guided(json_output);
     let stop = Arc::new(AtomicBool::new(false));
     let mut probe = MacProbe::new(paths, Arc::clone(&stop));
     if probe.capture.is_none() {
         return;
     }
-    let Ok((probe, missing)) = tokio::task::spawn_blocking(move || {
-        let missing = Permission::CAPTURE
-            .iter()
-            .any(|permission| probe.state(*permission) != State::Allowed);
-        (probe, missing)
-    })
-    .await
-    else {
+    let task = tokio::task::spawn_blocking(move || {
+        let states = probe.capture();
+        (probe, states)
+    });
+    let Ok(Ok((probe, states))) = cancelled.during(task).await else {
         return;
     };
-    if !missing {
+    let missing: Vec<Permission> = Permission::CAPTURE
+        .into_iter()
+        .zip(states)
+        .filter(|(_, state)| *state != State::Allowed)
+        .map(|(permission, _)| permission)
+        .collect();
+    if missing.is_empty() {
         return;
     }
     let unicode = OutputStyle::detect(io::stderr().is_terminal()).unicode;
-    if !guided(json_output) {
+    if !guided {
         eprint!(
             "\n{}",
             present::next_steps(
@@ -299,7 +322,7 @@ pub(super) async fn offer_capture(paths: &Paths, json_output: bool, cancelled: &
     let mut probe = probe;
     let task = tokio::task::spawn_blocking(move || {
         let mut render = Render::new();
-        for permission in Permission::CAPTURE {
+        for permission in missing {
             guide_one(permission, &mut probe, &mut render);
         }
         render.show(Line::Next(copy::picker_note().to_owned()));

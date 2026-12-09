@@ -139,6 +139,9 @@ impl Terminal {
 pub(crate) trait Probe {
     /// What the process that uses `permission` says now. Never shows a prompt.
     fn state(&mut self, permission: Permission) -> State;
+    /// Both capture-app permissions ([`Permission::CAPTURE`], in that order) from one question
+    /// to the capture app. Never shows a prompt.
+    fn capture(&mut self) -> [State; 2];
     /// Asks macOS to show its prompt for `permission` (only called when it
     /// [`Permission::has_prompt`]). The answer is read again with [`Probe::state`].
     fn request(&mut self, permission: Permission);
@@ -225,14 +228,12 @@ pub(crate) fn report(probe: &mut dyn Probe, capture: bool) -> Vec<(Permission, S
         Permission::LocalNetwork,
         probe.state(Permission::LocalNetwork),
     )];
-    for permission in Permission::CAPTURE {
-        let state = if capture {
-            probe.state(permission)
-        } else {
-            State::Unknown
-        };
-        states.push((permission, state));
-    }
+    let answers = if capture {
+        probe.capture()
+    } else {
+        [State::Unknown; 2]
+    };
+    states.extend(Permission::CAPTURE.into_iter().zip(answers));
     states
 }
 
@@ -463,16 +464,25 @@ mod tests {
                 waits,
             }
         }
-    }
 
-    impl Probe for Script {
-        fn state(&mut self, permission: Permission) -> State {
-            self.calls.push(format!("state {}", permission.word()));
+        /// The next scripted answer; the last one repeats.
+        fn next(&mut self) -> State {
             if self.answers.len() > 1 {
                 self.answers.pop_front().unwrap_or(State::Unknown)
             } else {
                 self.answers.front().copied().unwrap_or(State::Unknown)
             }
+        }
+    }
+
+    impl Probe for Script {
+        fn state(&mut self, permission: Permission) -> State {
+            self.calls.push(format!("state {}", permission.word()));
+            self.next()
+        }
+        fn capture(&mut self) -> [State; 2] {
+            self.calls.push("capture".to_owned());
+            [self.next(), self.next()]
         }
         fn request(&mut self, permission: Permission) {
             self.calls.push(format!("request {}", permission.word()));
@@ -632,8 +642,20 @@ mod tests {
             ["allowed", "unknown", "unknown"]
         );
         let mut script = Script::new(&[State::Allowed, State::Off, State::Allowed], 0);
-        report(&mut script, true);
-        assert!(script.calls.iter().all(|call| call.starts_with("state")));
+        let states = report(&mut script, true);
+        assert_eq!(
+            script.calls,
+            ["state local_network", "capture"],
+            "both capture-app permissions come from one question"
+        );
+        assert_eq!(
+            states,
+            [
+                (Permission::LocalNetwork, State::Allowed),
+                (Permission::ScreenRecording, State::Off),
+                (Permission::Accessibility, State::Allowed),
+            ]
+        );
     }
 
     /// Only a person at a terminal, on every stream, outside CI and without `--json`, is guided:
