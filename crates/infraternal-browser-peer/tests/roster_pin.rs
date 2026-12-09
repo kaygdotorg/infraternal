@@ -8,12 +8,12 @@ use infraternal_browser_peer::pq::{
     self, Binding, PqError,
     providers::{CompositeNodeProver, MlKem1024Initiator, MlKem1024Responder, PinnedNodeVerifier},
 };
-use infraternal_browser_peer::roster::{Anchor, PinError, TabRoster};
+use infraternal_browser_peer::roster::{Anchor, PinError, SavedCopy, TabRoster};
 use infraternal_roster::object::contexts;
 use infraternal_roster::{
     AccountId, CompositeKey, Delta, DeploymentId, GenesisBuilder, GenesisPin, InstallMode,
     InstallationId, LocalAdminKey, MachineKind, MachineRecord, Operation, Role, RoleKey,
-    RosterState, Verifier, propose, prove_possession,
+    RosterError, RosterState, Verifier, propose, prove_possession,
 };
 
 /// A signed deployment the tests grow one change at a time, as admins and the keeper would.
@@ -241,7 +241,11 @@ fn an_older_roster_is_refused() {
     let (checkpoint, pin) = current.saved();
     let reopened = TabRoster::open(
         &deployment.anchor(0),
-        Some((&checkpoint, &pin)),
+        Some(SavedCopy {
+            anchor: sealed,
+            checkpoint: &checkpoint,
+            pin: &pin,
+        }),
         Some(&deployment.genesis),
         &[],
     )
@@ -256,14 +260,14 @@ fn an_older_roster_is_refused() {
 fn a_branch_that_does_not_extend_the_saved_head_is_refused() {
     let mut deployment = Deployment::new();
     deployment.add_host();
-    let saved = TabRoster::open(
+    let opened = TabRoster::open(
         &deployment.anchor(0),
         None,
         Some(&deployment.genesis),
         &deployment.after(0),
     )
-    .unwrap()
-    .saved();
+    .unwrap();
+    let saved = opened.saved();
 
     // Another branch from genesis: same generation 1, then 2. The tab saw a different 1.
     let mut branch = Deployment {
@@ -276,7 +280,11 @@ fn a_branch_that_does_not_extend_the_saved_head_is_refused() {
     branch.remove_host(admitted);
     let result = TabRoster::open(
         &branch.anchor(0),
-        Some((&saved.0, &saved.1)),
+        Some(SavedCopy {
+            anchor: opened.anchor(),
+            checkpoint: &saved.0,
+            pin: &saved.1,
+        }),
         None,
         &branch.after(1),
     );
@@ -285,6 +293,53 @@ fn a_branch_that_does_not_extend_the_saved_head_is_refused() {
         "{:?}",
         result.err()
     );
+}
+
+/// A saved copy is bound to the genesis it was verified from: the same deployment with another
+/// genesis digest is refused inside the verifier, whatever the caller checked (#580 review P3.10).
+#[test]
+fn a_saved_copy_of_another_genesis_is_refused() {
+    let mut deployment = Deployment::new();
+    deployment.add_host();
+    let opened = TabRoster::open(
+        &deployment.anchor(0),
+        None,
+        Some(&deployment.genesis),
+        &deployment.after(0),
+    )
+    .unwrap();
+    let (checkpoint, pin) = opened.saved();
+    let mut other = deployment.anchor(0);
+    other.genesis.digest.0[0] ^= 1;
+    let result = TabRoster::open(
+        &other,
+        Some(SavedCopy {
+            anchor: opened.anchor(),
+            checkpoint: &checkpoint,
+            pin: &pin,
+        }),
+        None,
+        &[],
+    );
+    assert_eq!(
+        result.err(),
+        Some(PinError::Tampered(RosterError::PinMismatch))
+    );
+
+    // The saved anchor's own floor raises the floor too: a copy saved at 1 cannot reopen below it.
+    let mut ahead = opened.anchor();
+    ahead.floor = 5;
+    let result = TabRoster::open(
+        &deployment.anchor(0),
+        Some(SavedCopy {
+            anchor: ahead,
+            checkpoint: &checkpoint,
+            pin: &pin,
+        }),
+        None,
+        &[],
+    );
+    assert_eq!(result.err(), Some(PinError::Rollback { floor: 5, got: 1 }));
 }
 
 /// The one host a branch admitted, to remove it again (any change at generation 2 will do).

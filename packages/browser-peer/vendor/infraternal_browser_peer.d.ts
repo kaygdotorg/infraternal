@@ -131,13 +131,13 @@ export class RosterPin {
      */
     generation(): number;
     /**
-     * Verify a roster; see [`TabRoster::open`]. `saved_checkpoint` and `saved_pin` come
-     * together or not at all, and `changes` is `[u32 BE length][change]...`.
+     * Verify a roster; see [`TabRoster::open`]. `saved_anchor`, `saved_checkpoint` and
+     * `saved_pin` come together or not at all, and `changes` is `[u32 BE length][change]...`.
      *
      * # Errors
      * A `kind: detail` string (see the module docs).
      */
-    constructor(anchor: Uint8Array | number[], saved_checkpoint: Uint8Array | number[] | null | undefined, saved_pin: Uint8Array | number[] | null | undefined, genesis: Uint8Array | number[] | null | undefined, changes: Uint8Array | number[]);
+    constructor(anchor: Uint8Array | number[], saved_anchor: Uint8Array | number[] | null | undefined, saved_checkpoint: Uint8Array | number[] | null | undefined, saved_pin: Uint8Array | number[] | null | undefined, genesis: Uint8Array | number[] | null | undefined, changes: Uint8Array | number[]);
     /**
      * The composite identity key the roster lists for the 16-byte `host_id`, or
      * `undefined` when the host is not a roster member.
@@ -170,7 +170,7 @@ export interface InitOutput {
     readonly rosterpin_anchor: (a: number, b: number) => void;
     readonly rosterpin_checkpoint: (a: number, b: number) => void;
     readonly rosterpin_generation: (a: number) => number;
-    readonly rosterpin_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;
+    readonly rosterpin_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => void;
     readonly rosterpin_node_identity: (a: number, b: number, c: number, d: number) => void;
     readonly rosterpin_pin: (a: number, b: number) => void;
     readonly __wbindgen_export: (a: number) => void;

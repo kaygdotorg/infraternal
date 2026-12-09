@@ -110,6 +110,19 @@ pub enum PinError {
     },
 }
 
+/// The browser's own saved copy of a verified roster (from [`TabRoster::anchor`] and
+/// [`TabRoster::saved`]), handed back to [`TabRoster::open`].
+#[derive(Debug, Clone, Copy)]
+pub struct SavedCopy<'a> {
+    /// The anchor saved with the copy. It names the genesis the copy was verified from, which
+    /// the checkpoint itself no longer carries.
+    pub anchor: Anchor,
+    /// The checkpoint bytes.
+    pub checkpoint: &'a [u8],
+    /// The checkpoint pin bytes.
+    pub pin: &'a [u8],
+}
+
 /// A roster this tab verified from its anchor.
 pub struct TabRoster {
     /// The verified chain and its current view.
@@ -121,7 +134,10 @@ pub struct TabRoster {
 impl TabRoster {
     /// Verify the roster from `anchor`, starting from the saved copy when there is one.
     ///
-    /// - `saved` is this browser's own checkpoint and pin (from [`TabRoster::saved`]). Its
+    /// - `saved` is this browser's own copy. It must name the same deployment and genesis
+    ///   digest as `anchor`: a checkpoint no longer carries the genesis digest, so the copy's
+    ///   saved anchor is what binds it to the roster this account trusts, and this check keeps
+    ///   that binding inside the verifier rather than in each caller (#580 review P3.10). Its
     ///   generation raises the floor.
     /// - `genesis` is the server's genesis, needed only without a saved copy.
     /// - `changes` are the server's changes after the starting generation, in order. A change
@@ -130,23 +146,28 @@ impl TabRoster {
     ///
     /// # Errors
     /// [`PinError::Missing`] with neither a saved copy nor genesis, [`PinError::Tampered`] when
-    /// any check fails (including a saved copy of another deployment), and
+    /// any check fails (including a saved copy of another deployment or genesis), and
     /// [`PinError::Rollback`] when the result is below the floor.
     pub fn open(
         anchor: &Anchor,
-        saved: Option<(&[u8], &[u8])>,
+        saved: Option<SavedCopy<'_>>,
         genesis: Option<&[u8]>,
         changes: &[&[u8]],
     ) -> Result<Self, PinError> {
         let mut floor = anchor.floor;
         let mut verifier = match (saved, genesis) {
-            (Some((checkpoint, pin)), _) => {
-                let pin = Pin::from_bytes(pin).map_err(|_| PinError::Malformed)?;
-                if pin.deployment != anchor.genesis.deployment {
+            (Some(saved), _) => {
+                let pin = Pin::from_bytes(saved.pin).map_err(|_| PinError::Malformed)?;
+                if pin.deployment != anchor.genesis.deployment
+                    || saved.anchor.genesis.deployment != anchor.genesis.deployment
+                {
                     return Err(PinError::Tampered(RosterError::WrongDeployment));
                 }
-                floor = floor.max(pin.generation);
-                Verifier::from_checkpoint(checkpoint, &pin).map_err(PinError::Tampered)?
+                if saved.anchor.genesis.digest != anchor.genesis.digest {
+                    return Err(PinError::Tampered(RosterError::PinMismatch));
+                }
+                floor = floor.max(pin.generation).max(saved.anchor.floor);
+                Verifier::from_checkpoint(saved.checkpoint, &pin).map_err(PinError::Tampered)?
             }
             (None, Some(genesis)) => {
                 Verifier::from_genesis(genesis, &anchor.genesis).map_err(PinError::Tampered)?
@@ -210,7 +231,7 @@ impl TabRoster {
 /// yet" apart from evidence of tampering.
 #[cfg(target_arch = "wasm32")]
 pub mod wasm {
-    use super::{Anchor, PinError, TabRoster};
+    use super::{Anchor, PinError, SavedCopy, TabRoster};
     use wasm_bindgen::prelude::*;
 
     /// A roster the tab verified; see [`TabRoster`].
@@ -247,8 +268,8 @@ pub mod wasm {
 
     #[wasm_bindgen]
     impl RosterPin {
-        /// Verify a roster; see [`TabRoster::open`]. `saved_checkpoint` and `saved_pin` come
-        /// together or not at all, and `changes` is `[u32 BE length][change]...`.
+        /// Verify a roster; see [`TabRoster::open`]. `saved_anchor`, `saved_checkpoint` and
+        /// `saved_pin` come together or not at all, and `changes` is `[u32 BE length][change]...`.
         ///
         /// # Errors
         /// A `kind: detail` string (see the module docs).
@@ -257,15 +278,20 @@ pub mod wasm {
         #[allow(clippy::needless_pass_by_value)]
         pub fn new(
             anchor: &[u8],
+            saved_anchor: Option<Vec<u8>>,
             saved_checkpoint: Option<Vec<u8>>,
             saved_pin: Option<Vec<u8>>,
             genesis: Option<Vec<u8>>,
             changes: &[u8],
         ) -> Result<Self, JsValue> {
             let anchor = Anchor::from_bytes(anchor).map_err(|e| to_js(&e))?;
-            let saved = match (&saved_checkpoint, &saved_pin) {
-                (Some(checkpoint), Some(pin)) => Some((checkpoint.as_slice(), pin.as_slice())),
-                (None, None) => None,
+            let saved = match (&saved_anchor, &saved_checkpoint, &saved_pin) {
+                (Some(saved_anchor), Some(checkpoint), Some(pin)) => Some(SavedCopy {
+                    anchor: Anchor::from_bytes(saved_anchor).map_err(|e| to_js(&e))?,
+                    checkpoint,
+                    pin,
+                }),
+                (None, None, None) => None,
                 _ => return Err(to_js(&PinError::Malformed)),
             };
             let changes = split(changes).map_err(|e| to_js(&e))?;

@@ -153,7 +153,7 @@ export async function verifyRoster(options: VerifyRosterOptions): Promise<Verifi
   const Impl = options.RosterPinImpl ?? RosterPin;
   let roster: RosterPin;
   try {
-    roster = new Impl(anchor, saved?.checkpoint, saved?.pin, genesis, frameChanges(changes));
+    roster = new Impl(anchor, saved?.anchor, saved?.checkpoint, saved?.pin, genesis, frameChanges(changes));
   } catch (error) {
     throw rosterRefusal(error);
   }
