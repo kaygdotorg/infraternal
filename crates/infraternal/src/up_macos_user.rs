@@ -41,7 +41,7 @@ use super::{
 };
 use crate::cli::output::{CommandResult, CommandState, Exit, Progress, emit};
 use crate::install_check;
-use crate::shell_path::LoginShell;
+use crate::shell_path::{self, LoginShell};
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use infraternal_plugin_api::elevation_prompt::ElevationPrompt;
 use infraternal_plugin_mesh::{
@@ -151,7 +151,13 @@ impl Paths {
     }
 }
 
-/// Add the installed command to future interactive shell sessions if the user agrees.
+/// Put the installed command on PATH for future terminals, asking before any change.
+///
+/// Standard locations come first (see [`crate::shell_path`]): when a user command directory
+/// such as `~/.local/bin` is already on PATH, the question offers a link there and no startup
+/// file changes. Otherwise it offers to edit the shell's startup file, but only after checking
+/// the file can be written; when it can't, the file, the reason and the exact line are printed
+/// instead of a question that would fail.
 async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
     if cancelled.check().is_err() {
         return;
@@ -159,55 +165,103 @@ async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
     let Some(directory) = paths.binary.parent() else {
         return;
     };
-    if env::var_os("PATH")
-        .is_some_and(|path| env::split_paths(&path).any(|entry| entry == directory))
+    let search_path = env::var_os("PATH");
+    if search_path
+        .as_ref()
+        .is_some_and(|path| env::split_paths(path).any(|entry| entry == directory))
     {
         return;
     }
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return;
     }
-    let shell = login_shell(nix::unistd::Uid::current().as_raw());
+    let uid = nix::unistd::Uid::current().as_raw();
+    let candidates =
+        shell_path::user_bin_directories(&paths.home, env::var_os("XDG_BIN_HOME").as_deref());
+    match shell_path::link_directory(&candidates, search_path.as_deref(), uid, &paths.binary) {
+        Some(shell_path::CommandLink::Present(_)) => return,
+        Some(shell_path::CommandLink::Missing(link)) => {
+            let folder = link.parent().unwrap_or(&link);
+            let question = format!(
+                "Link infraternal into {}, which is already on your PATH? [y/N] ",
+                shell_path::display_path(folder)
+            );
+            if !ask(&question, cancelled).await {
+                return;
+            }
+            let mut stderr = io::stderr().lock();
+            let _ = match shell_path::link_command(&link, &paths.binary) {
+                Ok(()) => writeln!(stderr, "infraternal is ready in every terminal."),
+                Err(error) => writeln!(
+                    stderr,
+                    "Could not create {}: {error}. Run infraternal with the full path shown above.",
+                    shell_path::display_path(&link)
+                ),
+            };
+            return;
+        }
+        None => {}
+    }
+    let shell = login_shell(uid);
+    let Ok(line) = shell.path_line(directory) else {
+        return;
+    };
     let zdotdir = env::var_os("ZDOTDIR");
     let xdg_config_home = env::var_os("XDG_CONFIG_HOME");
-    let Some(config) =
-        shell.startup_file(&paths.home, zdotdir.as_deref(), xdg_config_home.as_deref())
-    else {
-        if let Ok(line) = shell.path_line(directory) {
-            let mut stderr = io::stderr().lock();
+    let (Some(config), Some(shell_name)) = (
+        shell.startup_file(&paths.home, zdotdir.as_deref(), xdg_config_home.as_deref()),
+        shell.prompt_name(),
+    ) else {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "\nTo run infraternal by name, add this line to your shell configuration:\n  {line}"
+        );
+        return;
+    };
+    let shown = shell_path::display_path(&config);
+    let startup = match shell_path::inspect_startup_file(&config, uid) {
+        Ok(startup) => startup,
+        Err(reason) => {
             let _ = writeln!(
-                stderr,
-                "\nAdd this line to your shell configuration: {line}"
+                io::stderr().lock(),
+                "\n{shown} {reason}, so infraternal leaves it alone.\nTo run infraternal by name, add this line where that file is managed:\n  {line}"
             );
+            return;
         }
-        return;
     };
-    let Some(shell_name) = shell.prompt_name() else {
-        return;
+    let question = if startup.target == config {
+        format!("Add infraternal to PATH in {shown} for new {shell_name} sessions? [y/N] ")
+    } else {
+        format!(
+            "Add infraternal to PATH in {} (linked from {shown}) for new {shell_name} sessions? [y/N] ",
+            shell_path::display_path(&startup.target)
+        )
     };
+    if !ask(&question, cancelled).await {
+        return;
+    }
     let mut stderr = io::stderr().lock();
-    let prompt = format!("Add infraternal to PATH for new {shell_name} sessions? [y/N] ");
-    if write!(stderr, "\n{prompt}")
+    let _ = match shell_path::append_path_line(&startup, &line, uid) {
+        Ok(()) => writeln!(stderr, "Open a new terminal to run infraternal."),
+        Err(error) => writeln!(
+            stderr,
+            "Could not update {}: {error}. Add this line to it yourself:\n  {line}",
+            shell_path::display_path(&startup.target)
+        ),
+    };
+}
+
+/// Print a yes/no question on the terminal and wait for the answer, which defaults to no.
+async fn ask(question: &str, cancelled: &Cancellation) -> bool {
+    let mut stderr = io::stderr().lock();
+    if write!(stderr, "\n{question}")
         .and_then(|()| stderr.flush())
         .is_err()
     {
-        return;
+        return false;
     }
     drop(stderr);
-    if cancelled.confirm_on_terminal().await {
-        let mut stderr = io::stderr().lock();
-        match add_to_shell_path(&config, directory, shell) {
-            Ok(()) => {
-                let _ = writeln!(stderr, "Open a new terminal to run infraternal.");
-            }
-            Err(_) => {
-                let _ = writeln!(
-                    stderr,
-                    "Could not update the shell configuration file. Run infraternal with the full path shown above."
-                );
-            }
-        }
-    }
+    cancelled.confirm_on_terminal().await
 }
 
 /// Find the login shell from the environment, then the account record.
@@ -219,34 +273,11 @@ fn login_shell(uid: u32) -> LoginShell {
     LoginShell::detect(env::var_os("SHELL").as_deref(), account_shell.as_deref())
 }
 
-/// Append one shell-safe PATH line. Refuse special files, links and other users' files.
-fn add_to_shell_path(config: &Path, directory: &Path, shell: LoginShell) -> io::Result<()> {
-    /// Bound the read before scanning for the existing entry.
-    const LIMIT: usize = 1024 * 1024;
-    let line = shell.path_line(directory)?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(config)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.uid() != nix::unistd::Uid::current().as_raw() {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    file.lock()?;
-    let mut previous = String::new();
-    (&file)
-        .take(LIMIT as u64 + 1)
-        .read_to_string(&mut previous)?;
-    if previous.len() > LIMIT {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    if !previous.lines().any(|existing| existing == line) {
-        writeln!(&file, "\n{line}")?;
-    }
-    Ok(())
+/// The `infraternal` links this install placed in standard user command directories.
+fn command_links(paths: &Paths) -> Vec<PathBuf> {
+    let candidates =
+        shell_path::user_bin_directories(&paths.home, env::var_os("XDG_BIN_HOME").as_deref());
+    shell_path::command_links(&candidates, &paths.binary)
 }
 
 /// Whether a path exists, without following a final link.
@@ -2156,6 +2187,7 @@ pub(crate) fn review_uninstall(uid: u32) -> io::Result<UninstallReview> {
     };
     let mut targets = checked_uninstall_paths(&paths, uid)?;
     let helper = macos_helper::registration_for_current_user()?;
+    targets.extend(command_links(&paths));
     targets.push(paths.base.clone());
     targets.extend(infraternal_shim::runtime_dir::review_managed_macos_session_dir(&paths.state)?);
     let foreign_logs = match checked_logs(&paths.logs, uid) {
@@ -2357,6 +2389,11 @@ fn uninstall(paths: &Paths, uid: u32, host: &str, keep_state: bool) -> io::Resul
         }
     }
     infraternal_shim::runtime_dir::remove_managed_macos_session_dir(&paths.state)?;
+    // The PATH link `up` may have placed in `~/.local/bin` or a sibling; only a link that
+    // still points at this install's binary is removed.
+    for link in command_links(paths) {
+        shell_path::remove_command_link(&link, &paths.binary)?;
+    }
     let mut left = Vec::new();
     match checked_logs(&paths.logs, uid) {
         Ok(true) => {
