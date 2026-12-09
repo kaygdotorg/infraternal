@@ -6,8 +6,10 @@ count, which build provides each binary) and, where the host allows
 unprivileged user namespaces, that the sandbox really contains planted escapes
 while the same probes succeed outside it.
 """
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -823,6 +825,67 @@ class Lifecycle(unittest.TestCase):
         """Without one the prefix is empty, so the tmpfs caps are the only bound."""
         with mock.patch.object(p.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)):
             self.assertEqual(p.memory_scope(), [])
+
+    def flaky_manager(self, directory, refusals):
+        """A stand-in for `systemd-run --user --scope … --`: refuses its first `refusals`
+        calls the way an unreachable user manager does, without running the command,
+        then runs it. Returns the scope prefix and the file counting calls."""
+        calls = Path(directory) / 'calls'
+        script = Path(directory) / 'systemd-run'
+        script.write_text(
+            '#!/bin/bash\n'
+            f'n=$(( $(cat {calls} 2>/dev/null || echo 0) + 1 )); echo $n > {calls}\n'
+            f'if (( n <= {refusals} )); then\n'
+            '  echo "Failed to connect to user scope bus via local transport: Connection refused" >&2\n'
+            '  exit 1\nfi\n'
+            'while [[ $1 != -- ]]; do shift; done; shift\nexec "$@"\n')
+        script.chmod(0o700)
+        return [str(script), '--user', '--scope', '--'], calls
+
+    def run_with_manager(self, refusals, command, recovery=5):
+        """run_sandboxed with the flaky manager and `command` as the sandbox; returns
+        (result, scope calls, printed lines)."""
+        with tempfile.TemporaryDirectory() as directory:
+            scope, calls = self.flaky_manager(directory, refusals)
+            out = io.StringIO()
+            with mock.patch.object(p, 'sandboxed', return_value=command), \
+                    mock.patch.object(p, 'SCOPE_RECOVERY_SECONDS', recovery), \
+                    mock.patch.object(p.time, 'sleep'), \
+                    contextlib.redirect_stdout(out):
+                result = p.run_sandboxed(['unused'], {}, '/', Path(directory), Path('/t'), scope,
+                                         capture=True, timeout=30)
+            self.assertEqual(list(Path(directory).glob('.scope-started-*')), [])
+            return result, int(calls.read_text()), out.getvalue()
+
+    def test_scope_that_never_started_waits_for_the_manager_and_retries_once(self):
+        """A refused scope (#6332: the manager re-executing after a libc upgrade) is INFRA:
+        the row waits for the manager, then the test runs and its own result counts (#798)."""
+        result, calls, printed = self.run_with_manager(3, ['sh', '-c', 'echo ran; exit 0'])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, 'ran\n')
+        # run, two refused probes, the probe that answers, the retried run
+        self.assertEqual(calls, 5)
+        self.assertIn('INFRA: the user manager did not start', printed)
+
+    def test_retried_run_keeps_the_tests_own_failure(self):
+        """After the retry a failing test fails as a test, not as INFRA."""
+        result, _, _ = self.run_with_manager(1, ['sh', '-c', 'exit 101'])
+        self.assertEqual(result.returncode, 101)
+
+    def test_started_run_is_never_retried(self):
+        """Once the scope started, any result stands: a test failure is never retried."""
+        result, calls, printed = self.run_with_manager(0, ['sh', '-c', 'exit 1'])
+        self.assertEqual((result.returncode, calls), (1, 1))
+        self.assertNotIn('INFRA', printed)
+
+    def test_manager_that_stays_away_is_reported_as_infra(self):
+        """A manager that never answers within the bound ends the run as SCOPE_UNAVAILABLE,
+        with no second run of the test."""
+        result, calls, printed = self.run_with_manager(99, ['sh', '-c', 'echo ran'], recovery=0)
+        self.assertEqual(result.returncode, p.SCOPE_UNAVAILABLE)
+        self.assertNotIn('ran', result.stdout or '')
+        self.assertEqual(calls, 2)  # the refused run and the refused probe; never a retry
+        self.assertIn('the test did not run', printed)
 
     def test_list_runs_inside_the_sandbox(self):
         """Test discovery executes the branch's binary, so it goes through run_sandboxed (79752 P2-3)."""
