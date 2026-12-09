@@ -18,7 +18,7 @@ import type { SettingsDependencies } from "./settings.on-demand";
  * import throws.
  */
 const { registerSettings } = await (async () => {
-  if (globalThis.matchMedia) return import("./settings.on-demand");
+  if ("matchMedia" in globalThis) return import("./settings.on-demand");
   globalThis.matchMedia = (() => ({ matches: false, addEventListener() {}, removeEventListener() {} })) as unknown as typeof matchMedia;
   try {
     return await import("./settings.on-demand");
