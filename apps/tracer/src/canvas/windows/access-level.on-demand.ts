@@ -34,6 +34,7 @@ import { installTooltipStyles } from "../../../../../packages/ui/src/tooltip";
 import { tick } from "../../../../../packages/ui/src/tick";
 import type { KeyValueRow } from "../../../../../packages/ui/src/kv-list";
 import { el } from "../dom";
+import { markOneOffSecret } from "../../secret-input-attrs";
 import { SESSION_ICON } from "../views/icons";
 import type { Ctx } from "../context";
 import type { Method, Outcome, PrivilegeService, Probe, Stage } from "../sessions/privilege";
@@ -134,7 +135,14 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
   };
   const bar = (...buttons: HTMLElement[]): HTMLElement => { const b = el("div", "ui-confirm-bar cl-pv-actions"); b.append(...buttons); return b; };
   const pane = (...children: HTMLElement[]): HTMLElement => { const p = el("div", "cl-pv-pane"); p.append(...children); return p; };
+  /** Empties every password field the pane holds, including one on a step that is sliding out. */
+  const forgetTyped = (): void => { for (const field of root.querySelectorAll<HTMLInputElement>("input[type=password]")) field.value = ""; };
+  /**
+   * Shows the next step. A password typed on the step being left is dropped first: whatever moved the pane on (a refusal from
+   * `prepare` while the person types, a late answer, a send), that field is about to be detached and nothing reads it again.
+   */
   const go = (next: HTMLElement, direction: 1 | -1 | 0, focus?: () => void): void => {
+    forgetTyped();
     stepper.show(next, direction);
     if (focus) requestAnimationFrame(focus);
   };
@@ -191,12 +199,10 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     const title = text("ui-confirm-tip-message", w.title);
     const detail = text("ui-confirm-tip-detail", [w.note, "Used once, then forgotten. Never stored or logged."].filter(Boolean).join(" "));
     const field = el("input", "ui-field cl-pv-field");
-    field.type = "password";
-    field.autocomplete = "off";
-    field.spellcheck = false;
+    // Used once, for another machine: no "Use Strong Password?", no saving, no keyboard help (secret-input-attrs.ts).
+    markOneOffSecret(field);
     field.placeholder = "Password";
     field.setAttribute("aria-label", w.title);
-    field.setAttribute("autocapitalize", "off");
     const problem = el("div", "cl-pv-error");
     const problemText = el("span");
     problem.append(problemText);
@@ -319,7 +325,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     nextStep();
     // A typed password never outlives the pane, whether it was cancelled, escaped or closed from outside (the outgoing step of a
     // transition may hold a field too).
-    for (const field of root.querySelectorAll<HTMLInputElement>("input[type=password]")) field.value = "";
+    forgetTyped();
     // An attempt opened for this pane and never tried is given back, so the host is free again at once.
     if (!busy && !finished) service.release?.(host);
     // A run in progress goes on on the host by itself; the pane just stops following it (the host list shows the result).
