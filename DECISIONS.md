@@ -7249,3 +7249,7 @@ access (#341 B19).
        parallel, iPhone first in line for review.
      - **Roles.** "agreed, secrets and credential proxies are roles so great
        design".
+     - **Q6, who authorises vault reads and writes (around 17:45 IST).**
+       "both awesome proposals": a per-vault write proof for writes, (b), and
+       owner calls routed by the server for reads, (a). The server cannot
+       forge or replace a vault write.
