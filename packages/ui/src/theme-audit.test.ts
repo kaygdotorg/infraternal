@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** D365 is a gate: every text colour in every scheme passes, and palette repair only moves lightness. */
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { hexToOklab, oklabToHex } from "./color";
 import { docsThemeCss } from "./docs-theme";
 import { glassFills, glassFor, glassRoles, themedBackdrop } from "./glass-rules.on-demand";
@@ -9,7 +10,7 @@ import { DEFAULT_CARD, glassTint } from "./themes";
 import { auditTheme, cardSurface, contrast, repair, rolesOf } from "./theme-audit";
 import { THEMES } from "./themes";
 import { gradientGlass, isTerminalRole } from "../../../apps/tracer/src/canvas/themes/gradient-glass";
-import { gradientsFor, horizonBase, sampleGradientBackdrop, toned } from "../../../apps/tracer/src/canvas/themes/gradients";
+import { gradientsFor, horizonBase, solidsFor, sampleGradientBackdrop, toned } from "../../../apps/tracer/src/canvas/themes/gradients";
 import { modernPaletteOklab } from "./backdrop-colours";
 
 /** The rounded Oklab blend the shared secondary-text token asks the browser to paint. */
@@ -103,6 +104,55 @@ test.each(Object.entries(THEMES))("Medium gradients keep glass and meet D365 in 
     }
   }
   console.log(`${id} Medium gradients: window ${windowWorst.toFixed(3)}, overlay ${overlayWorst.toFixed(3)}, tint ${Math.round(low * 100)}–${Math.round(high * 100)}%`);
+  expect(failures).toEqual([]);
+}, 60_000);
+
+/**
+ * An extra solid background (a hue of the palette, or the person's own colour) under a see-through look is one backdrop colour: the window's text must
+ * keep 4.5:1 over the scheme's colour blended with it (D365, #323). Before the solver took solids, 227 of these combinations fell under 4.5:1 (worst 3.81).
+ */
+test.each(Object.entries(THEMES))("see-through looks over a solid colour keep fg, fg-2 and fg-3 at 4.5:1 in %s", (id, theme) => {
+  const failures: string[] = [];
+  const solids = [...solidsFor(theme).filter((s) => s.id !== "solid").map((s) => ({ id: s.id, colour: s.colour })), { id: "solid-custom", colour: "#3b4252" }, { id: "solid-custom", colour: "#ff3b6b" }, { id: "solid-custom", colour: "#ffffff" }];
+  const windowTint = hexToRgb(theme.bg);
+  for (const { id: background, colour } of solids) {
+    for (const tint of [10, 25, 50, 75]) {
+      const glass = gradientGlass(theme, background, tint, colour)!;
+      expect(glass, `${id} ${background} ${tint}: a solver answer`).toBeDefined();
+      for (const role of ["fg", "fg2", "fg3"]) {
+        const ratio = worstRatio(glass.window.colours[role]!, windowTint, glass.window.alpha, glass.range);
+        if (ratio < 4.5) failures.push(`${id} ${background} ${colour} ${tint}: ${role} ${ratio.toFixed(3)} < 4.5`);
+      }
+    }
+  }
+  expect(failures).toEqual([]);
+}, 60_000);
+
+/**
+ * The shell's sidebar is filled with the solved window tint (`shell.css`), so its text must use the solved window colours too (D365, #323): with the
+ * scheme's own colours, light schemes over a gradient measured 3.74 to 4.10:1. Two halves: the style sheet gives the sidebar every solved role, and the solved
+ * colours reach 4.5:1 over the fill on every light scheme and gradient.
+ */
+test("the sidebar takes the solved window text colours under a gradient look", () => {
+  const css = readFileSync(new URL("../../../apps/tracer/shell.css", import.meta.url), "utf8");
+  const rule = /:root\[data-look-gradient\][^{}]*\.sh-sidebar[^{}]*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+  for (const [name, role] of [["--fg", "fg"], ["--fg-2", "fg2"], ["--fg-3", "fg3"], ["--ui-text-secondary", "secondary"], ["--accent", "accent"], ["--ok", "ok"], ["--danger", "danger"], ["--warn", "warn"]]) {
+    expect(rule, `${name} on the sidebar`).toContain(`${name}: var(--gradient-window-${role})`);
+  }
+});
+
+test.each(Object.entries(THEMES).filter(([, theme]) => !theme.dark))("the sidebar's solved text keeps 4.5:1 over every gradient in light scheme %s", (id, theme) => {
+  const failures: string[] = [];
+  const surface = hexToRgb(theme.bg);
+  for (const { id: gradient } of gradientsFor(theme)) {
+    for (const tint of [50, 75]) {
+      const glass = gradientGlass(theme, gradient, tint)!;
+      for (const role of ["fg", "fg2", "fg3", "secondary", "accent", "ok", "danger", "warn"]) {
+        const ratio = worstRatio(glass.window.colours[role]!, surface, glass.window.alpha, glass.range);
+        if (ratio < 4.5) failures.push(`${id} ${gradient} ${tint}: sidebar ${role} ${ratio.toFixed(3)} < 4.5`);
+      }
+    }
+  }
   expect(failures).toEqual([]);
 }, 60_000);
 
