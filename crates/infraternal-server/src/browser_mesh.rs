@@ -451,10 +451,15 @@ async fn issue_for_node(
         .ends()
         .subscribe_applied()
         .borrow();
-    let terminal =
-        crate::websocket::browser_terminal(terminals, lease.user, lease.token, host, lease.attach)
-            .await
-            .map_err(|_| StatusCode::FORBIDDEN)?;
+    let terminal = crate::websocket::browser_terminal(
+        terminals,
+        lease.user,
+        &crate::auth::hash(lease.token),
+        host,
+        lease.attach,
+    )
+    .await
+    .map_err(|_| StatusCode::FORBIDDEN)?;
     let agent = terminals
         .remote_hosts()
         .actor(host)

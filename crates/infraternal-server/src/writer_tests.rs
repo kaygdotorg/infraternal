@@ -483,12 +483,14 @@ async fn opened_session_row_is_recorded_on_the_d379_writer_under_the_sqlx_rules(
     sqlx::query("INSERT INTO sessions(token_hash,user_id,device,expires,fresh,unlocked) VALUES (?,?,'open',?,?,1)")
         .bind(&hash).bind(&user).bind(now + 3600).bind(now)
         .execute(&pool).await.unwrap();
+    // The record takes the sign-in's hash; these are the two sign-ins this test uses.
+    let other = crate::auth::hash("other-token");
     let new = |id: u8, token: &'static str, host: Option<Vec<u8>>| {
         crate::terminal_session_record::NewSession {
             session_id: [id; 16],
             user_id: &user,
             host,
-            session_token: token,
+            session_token_hash: if token == "open-token" { &hash } else { &other },
             now,
         }
     };
