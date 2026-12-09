@@ -327,3 +327,86 @@ fn a_gap_keeps_what_verified() {
     .unwrap();
     assert_eq!(roster.generation(), 1);
 }
+
+/// Where the tab roster vector lives. The TypeScript tests feed it to the real WASM build.
+const VECTOR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../contracts/vectors/browser-roster/tab-roster-v1.json"
+);
+
+/// Standard base64, as the server's roster route sends bytes.
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Decode standard base64 from the vector.
+fn unb64(value: &serde_json::Value) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(value.as_str().unwrap())
+        .unwrap()
+}
+
+/// Regenerate the vector: `cargo test -p infraternal-browser-peer --test roster_pin --
+/// --ignored write_tab_roster_vector`. Keys are random, so only rerun it on purpose.
+///
+/// Chain: generation 1 adds host A, 2 adds host B, 3 removes host A. `forged` is change 1 with a
+/// flipped byte inside the signed machine record.
+#[test]
+#[ignore = "writes contracts/vectors/browser-roster/tab-roster-v1.json"]
+fn write_tab_roster_vector() {
+    let mut deployment = Deployment::new();
+    let (a, a_key) = deployment.add_host();
+    let (b, b_key) = deployment.add_host();
+    deployment.remove_host(a);
+    let mut forged = deployment.changes[0].clone();
+    forged[129] ^= 1;
+    let vector = serde_json::json!({
+        "description": "A signed roster for the tab roster pin tests (#580 JPIN, D449). Written by crates/infraternal-browser-peer/tests/roster_pin.rs write_tab_roster_vector.",
+        "anchor": b64(&deployment.anchor(0).to_bytes()),
+        "genesis": b64(&deployment.genesis),
+        "changes": deployment.changes.iter().map(|c| b64(c)).collect::<Vec<_>>(),
+        "forged_change": b64(&forged),
+        "host_a": b64(&a),
+        "host_a_identity": b64(&a_key.public_key().to_bytes()),
+        "host_b": b64(&b),
+        "host_b_identity": b64(&b_key.public_key().to_bytes()),
+    });
+    std::fs::create_dir_all(std::path::Path::new(VECTOR).parent().unwrap()).unwrap();
+    std::fs::write(
+        VECTOR,
+        serde_json::to_string_pretty(&vector).unwrap() + "\n",
+    )
+    .unwrap();
+}
+
+/// The committed vector still verifies with this code: genesis and all three changes apply,
+/// host B is listed with its key, removed host A is not, and the forged change is refused.
+#[test]
+fn the_committed_vector_verifies() {
+    let vector: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(VECTOR).unwrap()).unwrap();
+    let anchor = Anchor::from_bytes(&unb64(&vector["anchor"])).unwrap();
+    let genesis = unb64(&vector["genesis"]);
+    let changes: Vec<Vec<u8>> = vector["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(unb64)
+        .collect();
+    let refs: Vec<&[u8]> = changes.iter().map(Vec::as_slice).collect();
+    let roster = TabRoster::open(&anchor, None, Some(&genesis), &refs).unwrap();
+    assert_eq!(roster.generation(), 3);
+    let host = |name: &str| -> [u8; 16] { unb64(&vector[name]).try_into().unwrap() };
+    assert_eq!(roster.node_identity(host("host_a")), None);
+    assert_eq!(
+        roster.node_identity(host("host_b")),
+        Some(unb64(&vector["host_b_identity"]))
+    );
+    let forged = unb64(&vector["forged_change"]);
+    assert!(matches!(
+        TabRoster::open(&anchor, None, Some(&genesis), &[&forged]),
+        Err(PinError::Tampered(_))
+    ));
+}
