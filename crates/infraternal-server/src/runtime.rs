@@ -14,7 +14,6 @@ use axum::{
     routing::get,
     serve::ListenerExt,
 };
-use axum_server::tls_openssl::OpenSSLConfig;
 use infraternal_plugin_api::PluginDescriptor;
 use serde_json::json;
 use sqlx::{
@@ -355,13 +354,15 @@ async fn serve_inner(
     // listener exit. Never infer elapsed credit from wall time or downtime.
     let server = async {
         if let Some(tls) = config.tls {
-            let tls_config = OpenSSLConfig::from_pem_file(&tls.certificate, &tls.private_key)
-                .map_err(|_| {
-                    ServerError::TlsConfiguration(crate::tls_problem::explain_load(
-                        &tls.certificate,
-                        &tls.private_key,
-                    ))
-                })?;
+            let tls_config =
+                crate::server_tls::config_from_files(&tls.certificate, &tls.private_key).map_err(
+                    |_| {
+                        ServerError::TlsConfiguration(crate::tls_problem::explain_load(
+                            &tls.certificate,
+                            &tls.private_key,
+                        ))
+                    },
+                )?;
             let listener = bind_listener_with_retry(config.listen, std::net::TcpListener::bind)
                 .await
                 .map_err(ServerError::Listener)?;
@@ -883,10 +884,10 @@ async fn build_router_core(
     let auth_api_issuer = issuer.clone();
     // A root upgrade's endpoints (D376, #399) share the issuer, the host
     // registry and the promotion ledger.
+    // The terminal's `move-to-system` drives the same promotions through the auth routes (#795).
     #[cfg(all(feature = "ssh", feature = "remote"))]
-    let privilege_api = match issuer.clone() {
-        Some(issuer) => Some(crate::host_privilege_http::router(
-            auth.clone(),
+    let promotions = match issuer.clone() {
+        Some(issuer) => Some(
             crate::host_promotion::Promotions::new(
                 enrollment_store.clone(),
                 pool.clone(),
@@ -897,9 +898,13 @@ async fn build_router_core(
                 config.data_dir.join("privilege"),
             )
             .map_err(|_| ServerError::InvalidConfiguration)?,
-        )),
+        ),
         None => None,
     };
+    #[cfg(all(feature = "ssh", feature = "remote"))]
+    let privilege_api = promotions
+        .clone()
+        .map(|promotions| crate::host_privilege_http::router(auth.clone(), promotions));
     #[cfg(all(feature = "ssh", feature = "remote"))]
     let integration = issuer.map(|issuer| (issuer, hosts.clone()));
     #[cfg(all(feature = "ssh", not(feature = "remote")))]
@@ -1011,6 +1016,8 @@ async fn build_router_core(
         local_node,
         hosts.clone(),
         Some(removal.clone()),
+        #[cfg(all(feature = "ssh", feature = "remote"))]
+        promotions.map(crate::host_promotion_cli::CliPromotions::new),
     );
     #[cfg(not(feature = "remote"))]
     let auth_api = auth::router(auth.clone());
@@ -3856,6 +3863,7 @@ mod device_code_admission_tests {
         })
     }
 
+    /// Device-token guesses from other sources never use up a new source's own budget.
     #[tokio::test]
     async fn device_floods_from_other_sources_leave_a_new_source_its_whole_budget() {
         let app = app().await;
@@ -3875,12 +3883,12 @@ mod device_code_admission_tests {
         // A seventh caller still starts and polls both sign-in and machine join.
         let fresh = "203.0.113.7";
         let (status, started) = post(&app, "device-start", fresh, &join_start()).await;
-        assert_eq!(status, StatusCode::OK, "machine join start was refused");
+        assert_eq!(status, StatusCode::OK, "host join start was refused");
         let poll = json!({"token": started["poll_token"]});
         assert_eq!(
             post(&app, "device-redeem", fresh, &poll).await.0,
             StatusCode::UNAUTHORIZED,
-            "a pending machine join poll must not be throttled by other sources"
+            "a pending host join poll must not be throttled by other sources"
         );
         let sign_in = json!({"device": "laptop", "scopes": ["hosts:read"]});
         let (status, started) = post(&app, "device-start", fresh, &sign_in).await;

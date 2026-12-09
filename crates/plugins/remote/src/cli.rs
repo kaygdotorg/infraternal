@@ -8,12 +8,10 @@ use infraternal_plugin_api::{
 /// Plain words on when each operator command is the right one.
 fn when_to_use(id: &str) -> &'static str {
     match id {
-        "remote.host.remove" => "Use this when a machine should no longer belong to your server.",
-        "remote.host.join" => {
-            "Use this on a machine that should become part of an existing server."
-        }
-        "remote.host.run" => "Use this on an enrolled machine to bring its connection back up.",
-        _ => "Use this on the machine that runs the server, when it should restart.",
+        "remote.host.remove" => "Use this when a host should no longer belong to your server.",
+        "remote.host.join" => "Use this on a host that should become part of an existing server.",
+        "remote.host.run" => "Use this on an enrolled host to bring its connection back up.",
+        _ => "Use this on the host that runs the server, when it should restart.",
     }
 }
 
@@ -112,6 +110,36 @@ pub fn agent_actions() -> Vec<ActionDefinition> {
             JsonSchema::empty_object(),
             CliHandler::RemoteAgent,
         ),
+        // The command word comes from one constant, so renaming the command is one line (#795).
+        ActionDefinition::new(
+            [
+                "agent",
+                infraternal_plugin_api::install_scope::move_to_system_word(),
+            ],
+            "Move this account's infraternal agent user service to the system service.",
+            "Use this when a user service needs what only root can do, such as the mesh.",
+            [
+                "Run it as the account whose user service should move, on Linux.",
+                "Use --dry-run to check the host and see each step.",
+                "The host keeps its identity and enrolment; saved sessions stay in the user service's directory.",
+            ],
+            // `dry_run` is declared so the parser has the `--dry-run` flag the command reads.
+            JsonSchema::object(
+                [(
+                    "dry_run".to_owned(),
+                    JsonSchema::boolean("Only check this host and show each step."),
+                )],
+                [],
+            ),
+            JsonSchema::command_result(),
+            ActionContract::new(
+                ActionTarget::Global,
+                ActionEffect::Write,
+                "agent.move-to-system",
+                DryRun::Supported,
+            ),
+        )
+        .with_cli_handler(CliHandler::RemoteAgent),
         ActionDefinition::new(
             ["agent", "prepare-join-key"],
             "Prepare a private host key for authenticated setup.",
@@ -197,6 +225,18 @@ pub fn remove_action() -> ActionDefinition {
         CliHandler::RemoveHost,
     )
     .with_cli_positionals(["host"]);
+    // This entry point is driven by a signed-in browser session on standard input. The
+    // shared steps name API fields (`dry_run`); say what the terminal actually does (#794).
+    "Use this from a script that holds a browser sign-in. From a terminal, use `infraternal hosts remove`, which takes a host name."
+        .clone_into(&mut action.when_to_use);
+    action.instructions = [
+        "Pass the host's ID from `infraternal hosts list` and pipe the session JSON on standard input.",
+        "The first run is the dry run: it shows what will be removed and returns a review.",
+        "Run it again with --finish and the review on standard input, then approve the removal with your passkey.",
+        "The infraternal agent, its service and its data are removed from the host. An unreachable host still loses its access.",
+    ]
+    .map(str::to_owned)
+    .to_vec();
     action.contract.effect = ActionEffect::Destructive;
     action.contract.dry_run = DryRun::Required;
     action

@@ -11,7 +11,7 @@ import { recordAttachment } from "./attachment-bookkeeping";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import {
@@ -47,6 +47,24 @@ export function personName(name: string): string {
   return process.getuid?.() === 0 ? name : userInfo().username;
 }
 
+/**
+ * How long a stopped server may take to shut down cleanly after SIGTERM before the fixture kills its group.
+ *
+ * A hang guard, not a speed check. On SIGTERM the server closes its database, and its `db-writer` thread waits in the
+ * kernel for that flush. With six writers flushing to the same disk on build-std, clean stops took 0.3 to 10.7 s
+ * (#798); the old 5 s limit sent SIGKILL into the middle of them. A quiet host stops in under 0.1 s.
+ */
+const SERVER_STOP_HANG_MS = 30_000;
+
+/**
+ * How long a group may take to disappear after SIGKILL.
+ *
+ * A hang guard, not a speed check. A process cannot die while one of its threads is inside a disk flush, so a killed
+ * server lives until the flush returns. On a CI host that was busy writing builds that took more than the old 1 s and
+ * failed dev's cross lane (#6221, #798); flush stalls of 30 to 60 s were seen on the same hosts.
+ */
+const KILLED_GROUP_EXIT_HANG_MS = 30_000;
+
 /** A server leader can exit before its embedded children release resources needed by the replacement. */
 function processGroupExists(group: number): boolean {
   try { process.kill(-group, 0); return true; }
@@ -64,6 +82,43 @@ async function waitForProcessGroupExit(group: number, timeoutMs: number): Promis
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   return true;
+}
+
+/**
+ * Describe the processes still in `group`, for a teardown failure message: pid, parent, scheduler state, command name,
+ * subcommand (the first argument, such as `server`), and the names of any threads in `D`, read from /proc. A thread in
+ * `D` is waiting in the kernel, usually for a disk flush, and its process cannot die until that returns; a `Z` process
+ * has exited but nobody has reaped it yet. No argument after the subcommand is read, so no path or secret is printed.
+ */
+function describeProcessGroup(group: number): string {
+  const members: string[] = [];
+  let entries: string[] = [];
+  try { entries = readdirSync("/proc"); } catch { return "(no /proc)"; }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      // The command name is in parentheses and may itself contain spaces or parentheses.
+      const close = stat.lastIndexOf(")");
+      const comm = stat.slice(stat.indexOf("(") + 1, close);
+      const [state, ppid, pgrp] = stat.slice(close + 2).split(" ");
+      if (Number(pgrp) !== group) continue;
+      // The main thread's state hides the others: a process whose main thread sleeps while a worker thread waits in
+      // the kernel for a disk flush (`D`) cannot exit, even on SIGKILL, until that flush completes.
+      const blocked: string[] = [];
+      try {
+        for (const task of readdirSync(`/proc/${entry}/task`)) {
+          const taskStat = readFileSync(`/proc/${entry}/task/${task}/stat`, "utf8");
+          const taskClose = taskStat.lastIndexOf(")");
+          if (taskStat.slice(taskClose + 2).startsWith("D")) blocked.push(taskStat.slice(taskStat.indexOf("(") + 1, taskClose));
+        }
+      } catch { /* exited meanwhile */ }
+      let role = "?";
+      try { role = readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0")[1] ?? ""; } catch { /* exited meanwhile */ }
+      members.push(`${entry} ppid=${ppid} state=${state} comm=${comm} role=${role} threads_in_D=[${blocked.join(",")}]`);
+    } catch { /* the process exited while we read it */ }
+  }
+  return members.length ? members.join("; ") : "(no members left)";
 }
 
 function signalProcessGroup(group: number, signal: NodeJS.Signals): void {
@@ -245,6 +300,8 @@ export interface RealServer {
   token: string;
   binary: string;
   dataDir: string;
+  /** The private runtime folder the server's infraternal agent keeps its sockets in (`<runtime>/infraternal`). */
+  runtime: string;
   pid: number;
   /** Epoch milliseconds from the monotonic clock, for perf-VM-only recovery measurements. */
   recoveredAt?: number;
@@ -536,10 +593,11 @@ export async function startRealServer(options: {
       // keep its listener open while restart() starts a replacement on the same port.
       signalProcessGroup(group, "SIGTERM");
     }
-    if (!await waitForProcessGroupExit(group, 5_000)) {
+    if (!await waitForProcessGroupExit(group, SERVER_STOP_HANG_MS)) {
+      const atKill = describeProcessGroup(group);
       signalProcessGroup(group, "SIGKILL");
-      if (!await waitForProcessGroupExit(group, 1_000)) {
-        throw new Error("real-server fixture process group did not exit within 6 seconds");
+      if (!await waitForProcessGroupExit(group, KILLED_GROUP_EXIT_HANG_MS)) {
+        throw new Error(`real-server fixture process group did not exit after SIGTERM and SIGKILL; at SIGKILL: ${atKill}; now: ${describeProcessGroup(group)}`);
       }
     }
     if (!await waitForChildExit(stoppedChild, 1_000)) {
@@ -830,7 +888,7 @@ export async function startRealServer(options: {
     const fixture: RealServer = {
       ...(remoteListen ? { remoteListen } : {}),
       protocol,
-      origin, backend, bridges, token: setupToken, binary, dataDir: state, get pid() { return child.pid!; },
+      origin, backend, bridges, token: setupToken, binary, dataDir: state, runtime, get pid() { return child.pid!; },
       retainBrowserRoutes() { for (const browser of activeBrowsers) retainedBrowsers.add(browser); },
       async restart(whileStopped) {
         await stop();

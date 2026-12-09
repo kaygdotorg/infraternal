@@ -137,6 +137,11 @@ pub(crate) enum Failure {
     Refused(JoinRefusalReason),
     Expired,
     Unreachable,
+    /// The address answered, but its HTTPS certificate could not be trusted (or it does not
+    /// speak HTTPS), so nothing it says can be believed.
+    Certificate,
+    /// Something answered at the address, but not an infraternal server's health check.
+    NotInfraternal,
     Partial,
     Unsupported,
     Throttled,
@@ -178,11 +183,12 @@ impl Failure {
             | Self::Refused(_)
             | Self::Expired
             | Self::Unsupported
+            | Self::NotInfraternal
             | Self::HostFirewall
             | Self::SudoDenied
             | Self::UntrustedTool
             | Self::InstallConflict => CommandState::Refused,
-            Self::Unreachable => CommandState::Unknown,
+            Self::Unreachable | Self::Certificate => CommandState::Unknown,
             Self::Partial
             | Self::Throttled
             | Self::Runtime
@@ -205,10 +211,12 @@ impl Failure {
             | Self::UntrustedTool
             | Self::InstallConflict
             | Self::HostFirewall => Exit::NotAllowed,
-            Self::Unsupported | Self::SudoUnavailable | Self::NoSystemd | Self::MissingNft(_) => {
-                Exit::NotFound
-            }
-            Self::Unreachable => Exit::Unreachable,
+            Self::Unsupported
+            | Self::NotInfraternal
+            | Self::SudoUnavailable
+            | Self::NoSystemd
+            | Self::MissingNft(_) => Exit::NotFound,
+            Self::Unreachable | Self::Certificate => Exit::Unreachable,
             Self::Partial => Exit::Partial,
             Self::Throttled | Self::Runtime | Self::Failed | Self::LocalState => Exit::Failed,
         }
@@ -220,17 +228,19 @@ impl Failure {
             Self::InvalidServer => {
                 "Use an HTTPS server origin with no path, credentials, query, or fragment."
             }
-            Self::Permission => "The server refused this machine join.",
+            Self::Permission => "The server refused this host join.",
             Self::Refused(reason) => reason.plain_message(),
-            Self::Expired => "The machine join code expired before approval.",
+            Self::Expired => "The host join code expired before approval.",
             Self::Unreachable => "Could not reach the server over HTTPS.",
+            Self::Certificate => "Could not verify the server's HTTPS certificate.",
+            Self::NotInfraternal => "No infraternal server answered at that address.",
             Self::Partial => "Service setup or private-key cleanup did not finish.",
-            Self::Unsupported => "This server does not support machine join.",
-            Self::Throttled => "The server is limiting machine join requests.",
-            Self::Runtime => "Could not start the machine join.",
-            Self::Failed => "The machine join could not be completed.",
+            Self::Unsupported => "This server does not support host join.",
+            Self::Throttled => "The server is limiting host join requests.",
+            Self::Runtime => "Could not start the host join.",
+            Self::Failed => "The host join could not be completed.",
             Self::LocalState => {
-                "Could not access local machine data. Check the infraternal data directory permissions and available disk space."
+                "Could not access local host data. Check the infraternal data directory permissions and available disk space."
             }
             Self::SudoUnavailable => {
                 "The system service needs sudo. Install sudo, then rerun infraternal up."
@@ -265,7 +275,7 @@ impl Failure {
             ),
             Self::Permission => (
                 self.message(),
-                "Check with a server administrator that this machine is allowed to join.",
+                "Check with a server administrator that this host is allowed to join.",
             ),
             Self::Refused(reason) => (reason.plain_message(), reason.recovery_hint()),
             Self::Expired => (
@@ -275,6 +285,14 @@ impl Failure {
             Self::Unreachable => (
                 "Couldn't reach the server over HTTPS.",
                 "Check the address and open it in your browser before retrying.",
+            ),
+            Self::Certificate => (
+                "Couldn't verify the server's HTTPS certificate.",
+                "Open the address in your browser to check its certificate, then run infraternal up again.",
+            ),
+            Self::NotInfraternal => (
+                "No infraternal server answered at that address.",
+                "Use the address you open in your browser to sign in to infraternal.",
             ),
             // An unfinished install is rolled back, so never name a command it removed (#713).
             Self::Partial => (
@@ -287,7 +305,7 @@ impl Failure {
             ),
             Self::Throttled => (self.message(), "Wait before you request a new code."),
             Self::Runtime | Self::Failed => (
-                "Couldn't complete the machine join.",
+                "Couldn't complete the host join.",
                 "Check the server address in your browser, then run infraternal up again.",
             ),
             Self::LocalState => (
@@ -307,11 +325,11 @@ impl Failure {
                 "Ask an administrator to restore ownership before you retry.",
             ),
             Self::InstallConflict => (
-                "Can't install infraternal with this machine's current setup.",
+                "Can't install infraternal with this host's current setup.",
                 "Resolve the conflict shown above, then run infraternal up again.",
             ),
             Self::MissingNft(distribution) => (
-                "This machine does not have nft (nftables), which the mesh firewall needs. Nothing was installed.",
+                "This host does not have nft (nftables), which the mesh firewall needs. Nothing was installed.",
                 distribution.nft_hint(),
             ),
             Self::HostFirewall => (
@@ -319,8 +337,8 @@ impl Failure {
                 "Check the --host-firewall-allow format with infraternal up --help.",
             ),
             Self::NoSystemd => (
-                "This machine doesn't have systemd.",
-                "Run infraternal up on a machine that uses systemd.",
+                "This host doesn't have systemd.",
+                "Run infraternal up on a host that uses systemd.",
             ),
         }
     }
@@ -409,7 +427,7 @@ impl Distribution {
             Self::Arch => "Run sudo pacman -S nftables, then run infraternal up again.",
             Self::Suse => "Run sudo zypper install nftables, then run infraternal up again.",
             Self::Other => {
-                "Install the nftables package with this machine's package manager, then run infraternal up again."
+                "Install the nftables package with this host's package manager, then run infraternal up again."
             }
         }
     }
@@ -541,7 +559,9 @@ impl Drop for ApprovedInvitation {
 }
 
 /// Run a top-level join with cleanup before its final interrupt envelope and exit signal.
+/// A join to `server` names that server when it cannot be reached (#802, D311).
 pub(crate) fn with_cancellation<F: std::future::Future<Output = Result<ExitCode, Failure>>>(
+    server: Option<&str>,
     command: impl FnOnce(Cancellation) -> F,
     json_output: bool,
 ) -> ExitCode {
@@ -561,7 +581,7 @@ pub(crate) fn with_cancellation<F: std::future::Future<Output = Result<ExitCode,
             }
             infraternal_shim::exit_by_signal(signal);
         }
-        Ok((Err(failure), None)) => fail(json_output, failure),
+        Ok((Err(failure), None)) => fail_for(json_output, failure, server),
         Err(_) => fail(json_output, Failure::Runtime),
     }
 }
@@ -610,6 +630,10 @@ thread_local! {
     /// The private machine a test on this thread substitutes.
     static TEST_MACHINE: std::cell::RefCell<Option<Machine>> =
         const { std::cell::RefCell::new(None) };
+    /// The answer [`check_server`] gives on this thread instead of contacting the server,
+    /// so entry tests can stand in for a healthy server without TLS.
+    static TEST_SERVER_CHECK: std::cell::Cell<Option<Result<(), Failure>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl Machine {
@@ -711,6 +735,9 @@ pub(crate) async fn run(
         return Err(Failure::Refused(JoinRefusalReason::LocalExecutable));
     }
     let sudo = sudo_command(&machine, &executable, &origin, json_output)?;
+    // Contact the server before the system-mode refresh asks for administrator access (#802).
+    #[cfg(target_os = "macos")]
+    check_server(&server).await?;
     #[cfg(target_os = "macos")]
     match macos::system_install_exists() {
         Ok(true) => {
@@ -753,6 +780,11 @@ pub(crate) async fn run(
     #[cfg(target_os = "linux")]
     require_system_tools(&machine)?;
     install_preflight(&machine)?;
+    // The local refusals above need neither the network nor privileges, so they still come
+    // first (#713). Everything below asks for administrator access or the server's approval,
+    // so the server must answer before it (#802).
+    #[cfg(target_os = "linux")]
+    check_server(&server).await?;
     // The preflight above cannot read root's install journal. Settle an earlier install
     // now, so a joined machine never costs the owner a passkey approval (#714).
     #[cfg(target_os = "linux")]
@@ -760,7 +792,7 @@ pub(crate) async fn run(
         && install::has_install_records(&machine.root).map_err(|_| Failure::LocalState)?
     {
         eprintln!(
-            "An earlier infraternal install is on this machine. Administrator access is needed to check it before you approve anything."
+            "An earlier infraternal install is on this host. Administrator access is needed to check it before you approve anything."
         );
         let check = sudo_command(&machine, &executable, &origin, json_output)?;
         run_sudo_helper(check, INSTALL_CHECK_REQUEST, cancelled).await?;
@@ -842,9 +874,9 @@ pub(crate) async fn run(
     )))]
     let host_firewall_service: Option<&str> = None;
     let success_message = if host_firewall_service.is_some() {
-        "This machine joined; infraternal-firewall.service admits the mesh's input and blocks nothing else."
+        "This host joined; infraternal-firewall.service admits the mesh's input and blocks nothing else."
     } else {
-        "This machine joined the server and its system service is active."
+        "This host joined the server and its system service is active."
     };
     let mut success_body = format!("Server   {origin}\nCommand  {PATH_BINARY}");
     if host_firewall_service.is_some() {
@@ -870,7 +902,7 @@ pub(crate) async fn run(
         )
         .with_text_message(joined_message(&hostname))
         .with_body(success_body)
-        .with_text_next(vec!["Check this machine with infraternal status.".to_owned()]),
+        .with_text_next(vec!["Check this host with infraternal status.".to_owned()]),
         json_output,
         Exit::Ok,
     ))
@@ -1161,10 +1193,10 @@ pub(crate) async fn settle_join<E>(
     if finished.is_err() {
         let host = host.simple().to_string();
         if crate::remote::retire_unfinished_install(data, &host).await {
-            eprintln!("Removed this machine from the server.");
+            eprintln!("Removed this host from the server.");
         } else {
             eprintln!(
-                "The server may still list this machine. In the web app, open the command palette and choose Forget for it, or Remove host first if it shows offline."
+                "The server may still list this host. In the web app, open the command palette and choose Forget for it, or Remove host first if it shows offline."
             );
         }
     }
@@ -1210,7 +1242,7 @@ fn shown_hostname(name: &str) -> String {
 /// Use the server inventory's hostname normalization for the join confirmation.
 fn joined_message(hostname: &str) -> String {
     let name = infraternal_plugin_api::host_name::machine_name(hostname);
-    let machine = name.as_deref().unwrap_or("This machine");
+    let machine = name.as_deref().unwrap_or("This host");
     format!("{machine} joined the server.")
 }
 
@@ -1271,7 +1303,7 @@ fn needs_terminal(origin: &str, json_output: bool) -> ExitCode {
         CommandResult::new(
             "up",
             CommandState::Pending,
-            "Approving this machine needs a terminal; no join was started.",
+            "Approving this host needs a terminal; no join was started.",
             json!({ "server": origin }),
         )
         .with_next_step(format!(
@@ -1316,7 +1348,7 @@ fn print_approval(
     let link = present::style_role_value(link, present::ColorRole::Address, options.color);
     let link = present::hyperlink_urls(&link, options.hyperlinks);
     let out = format!(
-        "Open this link to approve the machine with your passkey.\n{link}\n\n{codes}\n{qr}\n\n"
+        "Open this link to approve the host with your passkey.\n{link}\n\n{codes}\n{qr}\n\n"
     );
     let write = |stream: &mut dyn Write| {
         stream
@@ -1346,6 +1378,52 @@ async fn start_approval(server: &Url, body: &[u8]) -> Result<DeviceApproval, Fai
         return Err(Failure::Failed);
     }
     Ok(approval)
+}
+
+/// The longest `/healthz` reply [`check_server`] reads.
+const HEALTH_BYTES: usize = 1024;
+
+/// Make sure an infraternal server answers at `server` before anything is asked for or
+/// installed (#802).
+///
+/// `up` used to ask for the administrator password and install the mesh helper first, and
+/// only then learn that the address was wrong, which ended in a rollback. Now one bounded
+/// `/healthz` request over the join's own TLS path decides it up front: a network failure or
+/// timeout is [`Failure::Unreachable`], a certificate that cannot be trusted is
+/// [`Failure::Certificate`], and any other answer is judged by [`health_answer`]. The
+/// macOS app's address check uses the same request.
+async fn check_server(server: &Url) -> Result<(), Failure> {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(answer) = TEST_SERVER_CHECK.get() {
+        return answer;
+    }
+    let reply = match tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        crate::remote::get_health(server, HEALTH_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(crate::remote::ClientFailure::TlsHandshake)) => return Err(Failure::Certificate),
+        Ok(Err(_)) | Err(_) => return Err(Failure::Unreachable),
+    };
+    health_answer(reply.status, &reply.body)
+}
+
+/// Judge a `/healthz` reply: `200 {"status":"ok"}` is a ready infraternal server.
+///
+/// `503 {"status":"unavailable"}` is an infraternal server that cannot serve yet (its
+/// database is not ready), which a person handles like an unreachable one: try again later.
+/// Anything else, such as another web site's page or a 404, is not an infraternal server.
+fn health_answer(status: StatusCode, body: &[u8]) -> Result<(), Failure> {
+    let state = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|body| body.get("status")?.as_str().map(str::to_owned));
+    match (status, state.as_deref()) {
+        (StatusCode::OK, Some("ok")) => Ok(()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")) => Err(Failure::Unreachable),
+        _ => Err(Failure::NotInfraternal),
+    }
 }
 
 /// Redeem as soon as approval arrives and retain the old cadence on polling-only servers.
@@ -1863,7 +1941,7 @@ fn hash_stream(input: &mut impl Read, mut output: Option<&mut fs::File>) -> io::
     }
 }
 
-/// Render the single system service installed by a fresh machine join.
+/// Render the single system service installed by a fresh host join.
 ///
 /// `ExecStartPre` relabels the binary `bin_t` before every start (#401).
 /// Install labels it once, but a later `restorecon` or full relabel puts it
@@ -1875,7 +1953,7 @@ fn hash_stream(input: &mut impl Read, mut output: Option<&mut fs::File>) -> io::
 #[cfg(target_os = "linux")]
 fn systemd_unit() -> String {
     format!(
-        "[Unit]\nDescription=Infraternal machine service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStartPre=-+/bin/sh -c \"[ ! -e /sys/fs/selinux/enforce ] || chcon -t bin_t {SERVICE_BINARY}\"\nExecStart={SERVICE_BINARY} agent run --data {SERVICE_DATA}\nRestart=on-failure\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n"
+        "[Unit]\nDescription=Infraternal host service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStartPre=-+/bin/sh -c \"[ ! -e /sys/fs/selinux/enforce ] || chcon -t bin_t {SERVICE_BINARY}\"\nExecStart={SERVICE_BINARY} agent run --data {SERVICE_DATA}\nRestart=on-failure\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 
@@ -1946,18 +2024,44 @@ fn map_remote_failure(error: &io::Error) -> Failure {
 
 /// Report the join failure with the original script message and a human recovery step.
 fn fail(json_output: bool, failure: Failure) -> ExitCode {
+    fail_for(json_output, failure, None)
+}
+
+/// [`fail`] for a join to `server`: an unreachable server is named in both the text and the
+/// JSON message, so the person sees which address to check (#802, D311).
+fn fail_for(json_output: bool, failure: Failure, server: Option<&str>) -> ExitCode {
     let (message, next) = failure.text();
+    let named = server.and_then(|server| named_failure(failure, server));
     let data = match failure {
         Failure::Refused(reason) => json!({ "reason": reason.as_str() }),
         _ => json!({}),
     };
     emit(
-        CommandResult::new("up", failure.state(), failure.message(), data)
-            .with_text_message(message)
-            .with_text_next(vec![next.to_owned()]),
+        CommandResult::new(
+            "up",
+            failure.state(),
+            named.as_deref().unwrap_or(failure.message()),
+            data,
+        )
+        .with_text_message(named.as_deref().unwrap_or(message))
+        .with_text_next(vec![next.to_owned()]),
         json_output,
         failure.exit(),
     )
+}
+
+/// The sentence for `failure` with the server named, when naming it helps: the failures of
+/// [`check_server`], which are about that address. `None` keeps the generic sentence.
+fn named_failure(failure: Failure, server: &str) -> Option<String> {
+    let server = server.trim_end_matches('/');
+    match failure {
+        Failure::Unreachable => Some(format!("Couldn't reach {server} over HTTPS.")),
+        Failure::Certificate => Some(format!(
+            "Couldn't verify the HTTPS certificate of {server}."
+        )),
+        Failure::NotInfraternal => Some(format!("No infraternal server answered at {server}.")),
+        _ => None,
+    }
 }
 
 /// The two `up` entry points over a private machine (#713, #714).
@@ -1971,8 +2075,59 @@ mod tests {
     use super::{
         Failure, JoinInvitation, MACOS_USER_REFRESH_MESSAGE, Mode, SUDO_CANDIDATES, ToolError,
         approval_qr, encode_handoff, install_system_service, invoke_sudo, machine_key_short,
-        map_remote_failure, read_handoff, sudo_command, trusted_program,
+        map_remote_failure, named_failure, read_handoff, sudo_command, trusted_program,
     };
+
+    /// Only a ready infraternal server's health answer lets `up` go on (#802).
+    #[test]
+    fn health_answers_decide_whether_up_goes_on() {
+        use super::health_answer;
+        use hyper::StatusCode;
+        assert_eq!(health_answer(StatusCode::OK, br#"{"status":"ok"}"#), Ok(()));
+        assert_eq!(
+            health_answer(
+                StatusCode::SERVICE_UNAVAILABLE,
+                br#"{"status":"unavailable"}"#
+            ),
+            Err(Failure::Unreachable)
+        );
+        for (status, body) in [
+            (StatusCode::OK, &b"<html>welcome</html>"[..]),
+            (StatusCode::OK, br#"{"status":"healthy"}"#),
+            (StatusCode::NOT_FOUND, b"not found"),
+        ] {
+            assert_eq!(health_answer(status, body), Err(Failure::NotInfraternal));
+        }
+    }
+
+    /// The probe's failures name the address that failed (#802).
+    #[test]
+    fn server_check_failures_name_the_server() {
+        let origin = "https://infra.example.org";
+        assert_eq!(
+            named_failure(Failure::Certificate, origin).as_deref(),
+            Some("Couldn't verify the HTTPS certificate of https://infra.example.org.")
+        );
+        assert_eq!(
+            named_failure(Failure::NotInfraternal, origin).as_deref(),
+            Some("No infraternal server answered at https://infra.example.org.")
+        );
+        assert_eq!(Failure::Certificate.exit_code(), 5);
+        assert_eq!(Failure::NotInfraternal.exit_code(), 4);
+    }
+
+    /// An unreachable server is named in the failure; other failures keep their sentence (#802).
+    #[test]
+    fn unreachable_join_names_the_server() {
+        assert_eq!(
+            named_failure(Failure::Unreachable, "https://infra.example.org/").as_deref(),
+            Some("Couldn't reach https://infra.example.org over HTTPS.")
+        );
+        assert_eq!(
+            named_failure(Failure::Expired, "https://infra.example.org"),
+            None
+        );
+    }
     use crate::cli::output::Exit;
     use std::{
         fs,
@@ -2081,7 +2236,7 @@ mod tests {
         assert_eq!(super::joined_message("MBP.local"), "mbp joined the server.");
         assert_eq!(
             super::joined_message("localhost"),
-            "This machine joined the server."
+            "This host joined the server."
         );
     }
 
@@ -2658,6 +2813,7 @@ mod tests {
         // End libtest's status line before the CLI emits its JSON envelope.
         println!();
         let _ = super::with_cancellation(
+            None,
             |cancelled| async move {
                 invoke_sudo(sudo, b"", true, &cancelled).await?;
                 Ok(std::process::ExitCode::SUCCESS)

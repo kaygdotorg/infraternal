@@ -93,7 +93,7 @@ impl PreAuthWarnLimiter {
                     reason = reason.as_str(),
                     check,
                     suppressed,
-                    "Machine join refused"
+                    "Host join refused"
                 );
             } else {
                 tracing::warn!(
@@ -101,7 +101,7 @@ impl PreAuthWarnLimiter {
                     reason = reason.as_str(),
                     check,
                     suppressed,
-                    "Machine join refused"
+                    "Host join refused"
                 );
             }
         } else if let Some(host_id) = host {
@@ -110,14 +110,14 @@ impl PreAuthWarnLimiter {
                 host_id = %host_id,
                 reason = reason.as_str(),
                 check,
-                "Machine join refused (pre-auth rate limited)"
+                "Host join refused (pre-auth rate limited)"
             );
         } else {
             tracing::debug!(
                 event = "remote_join_refused",
                 reason = reason.as_str(),
                 check,
-                "Machine join refused (pre-auth rate limited)"
+                "Host join refused (pre-auth rate limited)"
             );
         }
     }
@@ -136,14 +136,14 @@ fn log_join_refusal(host: Option<Uuid>, reason: JoinRefusalReason, check: &'stat
             host_id = %host_id,
             reason = reason.as_str(),
             check,
-            "Machine join refused"
+            "Host join refused"
         );
     } else {
         tracing::warn!(
             event = "remote_join_refused",
             reason = reason.as_str(),
             check,
-            "Machine join refused"
+            "Host join refused"
         );
     }
 }
@@ -278,6 +278,14 @@ impl InvitationIssuer {
             None,
         )
         .await
+    }
+    /// True while the CA source reports itself locked, so no machine
+    /// certificate can be signed (#799). A source with no lock never is.
+    pub(crate) fn ca_locked(&self) -> bool {
+        self.0
+            .source
+            .subscribe_locked()
+            .is_some_and(|locked| *locked.borrow())
     }
     /// Issue the existing one-machine invitation for an owner-approved device-code request.
     pub(crate) async fn issue_approved_machine_join(

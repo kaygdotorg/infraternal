@@ -59,7 +59,7 @@ pub(crate) fn route_json(state: Option<&RouteState>) -> serde_json::Value {
         #[cfg(target_os = "linux")]
         Some(RouteState::Overlaps(other)) => serde_json::json!({
             "state": "not installed",
-            "reason": format!("this machine already routes {other}, which overlaps it"),
+            "reason": format!("this host already routes {other}, which overlaps it"),
         }),
         Some(RouteState::Failed(error)) => {
             serde_json::json!({"state": "failed", "reason": error})
@@ -344,7 +344,7 @@ pub(crate) fn split_by_underlay(
             Some(address) => {
                 left_out.insert(
                     *network,
-                    RouteState::Skipped(holds_endpoint_sentence(address, "this machine")),
+                    RouteState::Skipped(holds_endpoint_sentence(address, "this host")),
                 );
             }
             None => routable.push(*network),
@@ -382,7 +382,7 @@ pub(crate) fn keep_advertised_served(
     if !dropped.is_empty() {
         tracing::warn!(
             networks = dropped.len(),
-            "mesh snapshot asks this machine to route networks it does not advertise; ignored"
+            "mesh snapshot asks this host to route networks it does not advertise; ignored"
         );
     }
 }
@@ -724,7 +724,7 @@ mod tests {
         let state = left_out[&"192.168.1.0/24".parse::<Network>().unwrap()].clone();
         assert_eq!(
             route_json(Some(&state))["reason"],
-            "it holds 192.168.1.9, where this machine reaches a mesh peer; routing it into the \
+            "it holds 192.168.1.9, where this host reaches a mesh peer; routing it into the \
              mesh would send the tunnel's own packets back into it"
         );
         // The Mac says the same thing in its own words.

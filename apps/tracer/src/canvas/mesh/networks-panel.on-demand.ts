@@ -95,8 +95,8 @@ export function renderNetworks(cx: Pick<Ctx, "toast">, pane: HTMLElement, source
     }
 
     const keep: SettingRow = createSettingRow({
-      id: `keep-source-${n.routeId}`, title: "Use machine addresses", spec: KEEP_SOURCE, value: n.keepSource,
-      explain: `Off: the network sees ${n.router}'s address and needs nothing else. On: it sees each machine's own mesh address, and needs a route back to the mesh through ${n.router}.`,
+      id: `keep-source-${n.routeId}`, title: "Use host addresses", spec: KEEP_SOURCE, value: n.keepSource,
+      explain: `Off: the network sees ${n.router}'s address and needs nothing else. On: it sees each host's own mesh address, and needs a route back to the mesh through ${n.router}.`,
       layout: "inline",
       onSave: (v) => { void source.setKeepSource(n.id, v === true).catch(failed); },
     });
@@ -131,7 +131,7 @@ export function renderNetworks(cx: Pick<Ctx, "toast">, pane: HTMLElement, source
     cleanup = [];
     root.replaceChildren();
     if (!list.length) {
-      root.append(el("p", "cl-settings-later", "No networks shared yet. When a machine offers a subnet, it appears here for approval."));
+      root.append(el("p", "cl-settings-later", "No networks shared yet. When a host offers a subnet, it appears here for approval."));
       return;
     }
     for (const n of list) root.append(block(n));

@@ -417,7 +417,7 @@ async fn a_release_without_a_server_image_is_refused_and_nothing_is_staged() {
     let updater = updater(&release, &bucket.origin, OLD);
     assert_eq!(
         updater.check(None, Admission::Forward).await,
-        Err("the release does not publish a server image for this machine")
+        Err("the release does not publish a server image for this host")
     );
     // Pointer, SHA256SUMS, SHA256SUMS.sig and VERSION; no image.
     assert_eq!(image_requests(&bucket), 4, "no image is downloaded");
@@ -426,12 +426,12 @@ async fn a_release_without_a_server_image_is_refused_and_nothing_is_staged() {
     assert_eq!(saved.staged, None);
     assert_eq!(
         saved.last_error.as_deref(),
-        Some("the release does not publish a server image for this machine")
+        Some("the release does not publish a server image for this host")
     );
     // An explicit request for that release is refused the same way.
     assert_eq!(
         updater.check(Some(NEW), Admission::Explicit).await,
-        Err("the release does not publish a server image for this machine")
+        Err("the release does not publish a server image for this host")
     );
     assert_eq!(state(&release, OLD).staged, None);
 }

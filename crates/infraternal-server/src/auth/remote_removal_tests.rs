@@ -1680,7 +1680,6 @@ async fn managed_host_removal_routes_cannot_start_a_writer_without_approval() {
     use crate::auth::people_removal::PeopleRemoval;
     use infraternal_plugin_api::authority::Surface;
 
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let host = owned_host(&f).await;
     let service = removal(&f);
@@ -1792,6 +1791,8 @@ async fn managed_host_removal_routes_cannot_start_a_writer_without_approval() {
             &f.auth,
             &people,
             Some(&service),
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            None,
             &f.session,
             request,
             str_field(&start, "ceremony"),
@@ -1834,7 +1835,6 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
     use crate::auth::people_removal::PeopleRemoval;
     use infraternal_plugin_api::authority::Surface;
 
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let service = removal(&f);
     let bearer = random();
@@ -1893,6 +1893,8 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
                 &f.auth,
                 &people,
                 Some(&service),
+                #[cfg(all(feature = "ssh", feature = "remote"))]
+                None,
                 &f.session,
                 request,
                 str_field(&start, "ceremony"),
@@ -1974,7 +1976,6 @@ async fn completed_host_removals_leave_room_for_new_approvals() {
 #[tokio::test]
 async fn scoped_host_refusal_finishes_the_requested_action_audit() {
     use infraternal_plugin_api::authority::Surface;
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let host = owned_host(&f).await;
     let key_hash = hash(&random());
@@ -2032,7 +2033,6 @@ async fn scoped_host_refusal_finishes_the_requested_action_audit() {
 #[tokio::test]
 async fn browser_host_wait_wakes_on_revocation_and_frees_permit() {
     use infraternal_plugin_api::authority::Surface;
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let host = owned_host(&f).await;
     f.auth.set_test_http_time(NOW);
@@ -2086,7 +2086,6 @@ async fn browser_host_wait_wakes_on_revocation_and_frees_permit() {
 #[tokio::test]
 async fn browser_host_wait_returns_on_deadline_under_paused_clock() {
     use infraternal_plugin_api::authority::Surface;
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let host = owned_host(&f).await;
     f.auth.set_test_http_time(NOW);
@@ -2607,7 +2606,6 @@ async fn approved_host_removal_ends_native_console_session_and_socket() {
     use futures_util::StreamExt as _;
     use infraternal_plugin_api::authority::Surface;
 
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let now = crate::runtime::unix_seconds().unwrap();
     sqlx::query("UPDATE sessions SET expires=?, fresh=? WHERE user_id=?")
@@ -2706,6 +2704,8 @@ async fn approved_host_removal_ends_native_console_session_and_socket() {
             &f.auth,
             &people,
             Some(&service),
+            #[cfg(all(feature = "ssh", feature = "remote"))]
+            None,
             &f.session,
             request,
             str_field(&start, "ceremony"),
@@ -2739,7 +2739,6 @@ async fn approved_host_removal_ends_native_console_session_and_socket() {
 #[tokio::test]
 async fn browser_host_wait_errors_on_closed_channel() {
     use infraternal_plugin_api::authority::Surface;
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let host = owned_host(&f).await;
     f.auth.set_test_http_time(NOW);
@@ -2794,7 +2793,6 @@ async fn browser_host_wait_errors_on_closed_channel() {
 async fn browser_host_wait_denies_closure_with_ready_timeout_and_update() {
     use infraternal_plugin_api::authority::Surface;
 
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let host = owned_host(&f).await;
     f.auth.set_test_http_time(NOW);

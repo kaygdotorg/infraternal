@@ -1088,7 +1088,7 @@ impl Drop for RemoveDir {
 use sha2::Digest as _;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! The operating-system gate of a root upgrade.
     use super::*;
 
@@ -1151,7 +1151,7 @@ mod tests {
     /// and an empty host registry: the host has no live link, so a finish
     /// that gets past its reservation ends at the R7 check. The returned
     /// sender releases a `finish` held right after its reservation.
-    async fn promotions() -> (
+    pub(crate) async fn promotions() -> (
         Promotions,
         EnrollmentStore,
         SqlitePool,

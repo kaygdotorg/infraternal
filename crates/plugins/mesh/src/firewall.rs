@@ -73,6 +73,30 @@ impl Default for KernelGuardStatus {
     }
 }
 
+/// The guard's status after a failed inspection or installation.
+///
+/// Only root can read or change nftables. A user service always fails here, and that is the
+/// permission limit of its install, not a fault: it is reported as `missing` with one plain
+/// reason and the way to get the guard, never as `failed` with the tool's error (#795).
+fn guard_failure(operation: &str, error: &io::Error, root: bool) -> KernelGuardStatus {
+    if root {
+        KernelGuardStatus {
+            state: "failed",
+            missing: MISSING_KERNEL_PROTECTIONS.to_vec(),
+            detail: format!("{operation}: {error}"),
+        }
+    } else {
+        KernelGuardStatus {
+            state: "missing",
+            missing: MISSING_KERNEL_PROTECTIONS.to_vec(),
+            detail: format!(
+                "a user service cannot add it; run {} for it",
+                infraternal_plugin_api::install_scope::MOVE_TO_SYSTEM
+            ),
+        }
+    }
+}
+
 /// Selects whether the kernel owns full peer policy or only guards the host edges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum FirewallMode {
@@ -286,11 +310,8 @@ impl Firewall {
     }
     /// Keep the exact missing protections and tool path in status after a best-effort failure.
     fn report_guard_failure(&mut self, operation: &str, error: &io::Error) {
-        self.guard_status = KernelGuardStatus {
-            state: "failed",
-            missing: MISSING_KERNEL_PROTECTIONS.to_vec(),
-            detail: format!("{operation}: {error}"),
-        };
+        self.guard_status =
+            guard_failure(operation, error, nix::unistd::Uid::effective().is_root());
     }
     /// Report whether the last best-effort guard transaction is active.
     fn refresh_guard_status(&mut self) {
@@ -2024,6 +2045,26 @@ mod tests {
                 status.detail
             );
         }
+    }
+    /// A user service's guard failure is its permission limit: `missing`, with the command that
+    /// moves it to the system service, and no tool error. Root keeps the exact failure (#795).
+    #[test]
+    fn a_user_service_reports_the_guard_as_a_permission_limit() {
+        let error = io::Error::other("the command failed");
+        let user = guard_failure("inspect the kernel-only guard", &error, false);
+        assert_eq!(user.state, "missing");
+        assert_eq!(user.missing, MISSING_KERNEL_PROTECTIONS);
+        assert!(
+            user.detail
+                .contains(infraternal_plugin_api::install_scope::MOVE_TO_SYSTEM)
+        );
+        assert!(!user.detail.contains("the command failed"));
+        let root = guard_failure("inspect the kernel-only guard", &error, true);
+        assert_eq!(root.state, "failed");
+        assert_eq!(
+            root.detail,
+            "inspect the kernel-only guard: the command failed"
+        );
     }
     /// App grants change set elements and the D235 checks add a fixed rule pair per direction.
     #[test]

@@ -426,8 +426,8 @@ export async function mountProductShell(core: CoreScreen, options: ProductShellO
       ...(options.secrets ? { secrets: options.secrets } : {}),
       ...(options.publish ? { publish: options.publish } : {}),
       ...(options.containers ? { containers: options.containers } : {}),
-      console: { sessions, inventory, authority, appWindows, setupHandoffs },
-      addHosts: { core, sessions, setupPendingHostIds, setupHandoffs, removal },
+      console: { sessions, inventory, authority, appWindows, setupHandoffs, canManageHosts: () => removal.label() !== undefined },
+      addHosts: { core, sessions, setupPendingHostIds, setupHandoffs, removal, authority },
       settings: { settings, appWindows, startupHints, authority }, rows: productRows, refreshInbox,
       connectionSource: {
         read: () => shellLink,

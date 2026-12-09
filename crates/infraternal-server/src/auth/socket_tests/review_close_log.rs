@@ -46,7 +46,6 @@ fn closed_lines(capture: &Capture) -> Vec<serde_json::Value> {
 /// the rate limiter keys on the client-chosen session id.
 #[tokio::test]
 async fn attaches_to_unowned_session_ids_cannot_flood_the_close_log() {
-    let _serial = SERIAL.lock().await;
     let capture = Capture::default();
     let subscriber = tracing_subscriber::fmt()
         .json()

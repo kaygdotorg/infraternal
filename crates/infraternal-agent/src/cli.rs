@@ -13,7 +13,7 @@ pub const ID: &str = "agent";
 pub fn plugin() -> PluginDefinition {
     let mut plugin = PluginDefinition::new(
         ID,
-        "Connect this machine to a server.",
+        "Connect this host to a server.",
         [
             ActionDefinition::new(
                 ["agent"],
@@ -130,11 +130,16 @@ mod tests {
     use super::plugin;
     use infraternal_plugin_api::ActionAvailability;
 
+    /// The agent plugin lists exactly the hidden embedded runner, the
+    /// remote-only commands when that feature is built, and the lifecycle
+    /// placeholders, and every placeholder says honestly that it is not
+    /// available yet. The count must change whenever a command is added.
     #[test]
     fn agent_actions_are_complete_and_unavailable_until_lifecycle_exists() {
         let plugin = plugin();
         assert_eq!(plugin.id, "agent");
-        let remote = if cfg!(feature = "remote") { 3 } else { 0 };
+        // join, run, move-to-system (#795) and prepare-join-key.
+        let remote = if cfg!(feature = "remote") { 4 } else { 0 };
         let unbuilt = if infraternal_plugin_api::PLACEHOLDERS {
             3
         } else {

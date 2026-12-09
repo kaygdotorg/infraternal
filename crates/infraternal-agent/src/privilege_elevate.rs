@@ -89,6 +89,16 @@ pub enum Step {
 pub const MISMATCH_CODE: i32 = 70;
 /// The line the snippet prints just before it starts the relay.
 pub const STARTED_LINE: &str = "INFRATERNAL_PRIVILEGE_STARTED";
+/// The line the snippet prints first, as soon as root's shell runs it.
+///
+/// It splits every try in two. Before it, only the elevation command (sudo, doas or su) has
+/// spoken, so a failure after the password is typed is that command refusing the password.
+/// After it, the password was right and root is running the snippet, so any failure is the
+/// snippet's (a read-only or full disk, a missing tool) and never counts toward D376's two
+/// tries (#795).
+pub const ROOT_LINE: &str = "INFRATERNAL_PRIVILEGE_ROOT";
+/// The line the snippet prints when the binary isn't the one the server vouches for.
+pub const MISMATCH_LINE: &str = "INFRATERNAL_DIGEST_MISMATCH";
 /// Bytes of terminal output kept to recognise prompts and refusals.
 const TAIL: usize = 1024;
 
@@ -101,6 +111,8 @@ pub struct Transcript {
     way: Way,
     marker: Vec<u8>,
     typed: bool,
+    /// Root's shell printed [`ROOT_LINE`]: the password was right and the snippet runs.
+    rooted: bool,
     /// Wiped when dropped: should a terminal ever echo, the password could
     /// pass through here (J415 B3).
     tail: zeroize::Zeroizing<Vec<u8>>,
@@ -114,6 +126,7 @@ impl Transcript {
             way,
             marker: marker.as_bytes().to_vec(),
             typed: false,
+            rooted: false,
             tail: zeroize::Zeroizing::new(Vec::new()),
         }
     }
@@ -125,24 +138,51 @@ impl Transcript {
         self.tail.clear();
     }
 
-    /// Whether the password has been typed (so PAM may have counted it).
+    /// Whether this try counts toward D376's two: the password was typed and
+    /// root never ran the snippet. A password root accepted is never counted,
+    /// even when the snippet then fails (#795).
     #[must_use]
-    pub const fn was_typed(&self) -> bool {
-        self.typed
+    pub const fn spent(&self) -> bool {
+        self.typed && !self.rooted
     }
 
     /// Read more terminal output and decide what to do.
+    ///
+    /// The phrases are looked for before the tail is cut back to [`TAIL`]
+    /// bytes, so one read longer than that (sudo quoting the whole snippet in
+    /// "is not allowed to execute '...'") still shows its phrase (#795).
     pub fn feed(&mut self, bytes: &[u8]) -> Step {
         self.tail.extend_from_slice(bytes);
+        let step = self.decide();
         if self.tail.len() > TAIL {
             let excess = self.tail.len() - TAIL;
             self.tail.drain(..excess);
         }
+        step
+    }
+
+    /// Decide the next step from everything read so far.
+    fn decide(&mut self) -> Step {
+        // Only root's shell prints any of the snippet's three lines, so each
+        // one proves root ran. Note that first: one read may carry the root
+        // line together with the started or mismatch line, and the try must
+        // never count as spent after root (#795).
+        if [ROOT_LINE, STARTED_LINE, MISMATCH_LINE]
+            .iter()
+            .any(|line| contains(&self.tail, line.as_bytes()))
+        {
+            self.rooted = true;
+        }
         if contains(&self.tail, STARTED_LINE.as_bytes()) {
             return Step::Done(Outcome::Started);
         }
-        if contains(&self.tail, b"INFRATERNAL_DIGEST_MISMATCH") {
+        if contains(&self.tail, MISMATCH_LINE.as_bytes()) {
             return Step::Done(Outcome::Mismatch);
+        }
+        if self.rooted {
+            // Root's own output: no prompt, refusal or denial phrase in it is
+            // the elevation command's, so only the exit decides (#795).
+            return Step::Wait;
         }
         if self.denied() {
             return Step::Done(Outcome::Denied);
@@ -168,13 +208,19 @@ impl Transcript {
     /// The answer when the command exits before the snippet reported.
     #[must_use]
     pub fn exited(&self, code: Option<i32>) -> Outcome {
-        if code == Some(MISMATCH_CODE) && contains(&self.tail, b"INFRATERNAL_DIGEST_MISMATCH") {
+        if code == Some(MISMATCH_CODE) && contains(&self.tail, MISMATCH_LINE.as_bytes()) {
             Outcome::Mismatch
+        } else if self.rooted {
+            // The password was right and root ran the snippet, which then
+            // failed (a read-only or full disk, a missing tool): the snippet's
+            // fault, never a try spent (#795).
+            Outcome::Failed
         } else if self.denied() {
             Outcome::Denied
         } else if self.typed {
-            // sudo, doas and su all exit non-zero after a refused password;
-            // the phrase may be missing when the terminal closed first.
+            // Root never ran the snippet, so the elevation command ended it:
+            // sudo, doas and su all exit non-zero after a refused password,
+            // and the phrase may be missing when the terminal closed first.
             Outcome::Wrong
         } else {
             Outcome::Failed
@@ -244,43 +290,80 @@ fn trim_end(bytes: &[u8]) -> &[u8] {
 ///
 /// Arguments (all public): `$1` this infraternal agent's binary, `$2` the
 /// SHA-256 the server vouches for, `$3` the relay socket, `$4` the account's
-/// uid. It copies the binary into a fresh 0700 directory under `/run` that
-/// only root can write, hashes *the copy*, and runs it only on a match, so a
-/// file swapped after the check is never run. The relay removes that
-/// directory when it exits. The relay's stdin stays the terminal: it reads
-/// its one-time token from there (see [`elevate`]).
+/// uid. It copies the binary into a fresh 0700 directory that only root can
+/// write, hashes *the copy*, and runs it only on a match, so a file swapped
+/// after the check is never run. The relay removes that directory when it
+/// exits. The relay's stdin stays the terminal: it reads its one-time token
+/// from there (see [`elevate`]).
+///
+/// That directory is made in `/run` (cleared at boot), unless `/run` is
+/// mounted `noexec`, as Debian and Ubuntu mount it: then nothing could run
+/// from there, so it goes in `/var/lib` (#795). Both are root-owned and
+/// writable by root only; the choice reads `/proc/mounts` with shell
+/// builtins, the last `/run` mount (the one on top) deciding.
+///
+/// Its first act is to print [`ROOT_LINE`], so the driver can tell the
+/// elevation command's refusals from the snippet's own failures. The snippet
+/// travels in argv, and sudo repeats argv in some refusals ("is not allowed to
+/// execute '...'"), so it prints each of its three lines from two halves:
+/// none of them is ever written whole in the snippet, and only a running
+/// snippet can show one.
 ///
 /// Root first leaves the account's working directory (`cd /`, J465 P2-4),
 /// sweeps relay copies older than any live relay's lifetime that killed
-/// tries left in `/run`, and copies only a regular file that isn't a link,
-/// so a FIFO or a link to an endless device can't hang root or fill `/run`
-/// (P3-1); either refusal reads as a digest mismatch.
+/// tries left in either place, and copies only a regular file that isn't a
+/// link, so a FIFO or a link to an endless device can't hang root or fill
+/// the disk (P3-1); either refusal reads as a digest mismatch.
 #[must_use]
 pub fn snippet() -> String {
     format!(
         r#"set -eu
+printf '%s_%s\n' INFRATERNAL_PRIVILEGE ROOT
 cd /
 umask 077
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH LANG=C LC_ALL=C
-for old in /run/infraternal-privilege.*; do
+base=/run
+while read -r _ point _ options _; do
+    [ "$point" = /run ] || continue
+    case ",$options," in *,noexec,*) base=/var/lib ;; *) base=/run ;; esac
+done < /proc/mounts
+for old in /run/infraternal-privilege.* /var/lib/infraternal-privilege.*; do
     [ -d "$old" ] && [ ! -L "$old" ] && [ -n "$(find "$old" -maxdepth 0 -mmin +20)" ] && rm -rf -- "$old"
 done
-[ -f "$1" ] && [ ! -L "$1" ] || {{ echo INFRATERNAL_DIGEST_MISMATCH; exit {MISMATCH_CODE}; }}
-dir=$(mktemp -d /run/infraternal-privilege.XXXXXXXX)
+[ -f "$1" ] && [ ! -L "$1" ] || {{ printf '%s_%s\n' INFRATERNAL_DIGEST MISMATCH; exit {MISMATCH_CODE}; }}
+dir=$(mktemp -d "$base/infraternal-privilege.XXXXXXXX")
 cp -- "$1" "$dir/relay"
 if [ "$(sha256sum "$dir/relay" | cut -c1-64)" != "$2" ]; then
     rm -rf -- "$dir"
-    echo INFRATERNAL_DIGEST_MISMATCH
+    printf '%s_%s\n' INFRATERNAL_DIGEST MISMATCH
     exit {MISMATCH_CODE}
 fi
 chmod 0700 "$dir/relay"
 [ ! -e /sys/fs/selinux/enforce ] || chcon -t bin_t "$dir/relay" 2>/dev/null || :
-echo {STARTED_LINE}
+printf '%s_%s\n' INFRATERNAL_PRIVILEGE STARTED
 exec "$dir/relay" __privilege-relay --socket "$3" --uid "$4" --dir "$dir" >/dev/null 2>&1
 "#
     )
 }
+
+/// Where sudo may live, in the order tried. NixOS has no `/usr/bin/sudo`: its setuid copy is
+/// the root-owned wrapper in `/run/wrappers/bin`, so that comes last (#795).
+pub const SUDO_PATHS: [&str; 4] = [
+    "/usr/bin/sudo",
+    "/bin/sudo",
+    "/usr/local/bin/sudo",
+    "/run/wrappers/bin/sudo",
+];
+/// Where doas may live, in the order tried; see [`SUDO_PATHS`] for the NixOS wrapper.
+pub const DOAS_PATHS: [&str; 4] = [
+    "/usr/bin/doas",
+    "/bin/doas",
+    "/usr/local/bin/doas",
+    "/run/wrappers/bin/doas",
+];
+/// Where su may live, in the order tried; see [`SUDO_PATHS`] for the NixOS wrapper.
+pub const SU_PATHS: [&str; 3] = ["/bin/su", "/usr/bin/su", "/run/wrappers/bin/su"];
 
 /// The command for `way`, by absolute path, ready to run `snippet` with its
 /// four public arguments. `None` when the tool isn't installed.
@@ -302,13 +385,13 @@ pub fn command(way: Way, marker: &str, words: [&str; 4]) -> Option<(String, Vec<
     tail.extend(words.iter().map(|word| (*word).to_owned()));
     match way {
         Way::SudoNoPassword => {
-            let sudo = first(&["/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo"])?;
+            let sudo = first(&SUDO_PATHS)?;
             let mut argv = vec!["-n".to_owned(), "--".to_owned()];
             argv.extend(tail);
             Some((sudo, argv))
         }
         Way::Sudo => {
-            let sudo = first(&["/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo"])?;
+            let sudo = first(&SUDO_PATHS)?;
             // -k: always check the password, never a cached timestamp, so each
             // try is a real check. -p: our own prompt, which nothing can fake.
             let mut argv = vec![
@@ -321,13 +404,13 @@ pub fn command(way: Way, marker: &str, words: [&str; 4]) -> Option<(String, Vec<
             Some((sudo, argv))
         }
         Way::Doas => {
-            let doas = first(&["/usr/bin/doas", "/bin/doas", "/usr/local/bin/doas"])?;
+            let doas = first(&DOAS_PATHS)?;
             let mut argv = vec!["--".to_owned()];
             argv.extend(tail);
             Some((doas, argv))
         }
         Way::Su => {
-            let su = first(&["/bin/su", "/usr/bin/su"])?;
+            let su = first(&SU_PATHS)?;
             // su passes one string to root's shell, so quote each word.
             let line = tail
                 .iter()
@@ -399,7 +482,9 @@ pub struct Try {
     /// The answer.
     pub outcome: Outcome,
     /// Whether the password reached the prompt, so PAM may have counted the
-    /// try even when the outcome isn't [`Outcome::Wrong`] (J415 B2).
+    /// try even when the outcome isn't [`Outcome::Wrong`] (J415 B2). False
+    /// once root ran the snippet: that password was right, so a later
+    /// failure spends no try (#795).
     pub typed: bool,
     /// The running relay, on [`Outcome::Started`].
     pub elevated: Option<Elevated>,
@@ -458,6 +543,22 @@ pub async fn elevate(
     let marker = format!("[infraternal-{:032x}] ", uuid::Uuid::new_v4().as_u128());
     let (program, argv) =
         command(way, &marker, words).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    run(way, &program, &argv, &marker, secret, token, bound).await
+}
+
+/// The part of [`elevate`] after the command is chosen: open the private
+/// terminal, run `program` with `argv` on it and answer its prompt for `way`
+/// (`marker` is the sudo prompt). Split out so a test can run a stand-in
+/// program through exactly this code without starting PAM (#798).
+async fn run(
+    way: Way,
+    program: &str,
+    argv: &[String],
+    marker: &str,
+    secret: Option<&[u8]>,
+    token: &[u8; 32],
+    bound: Duration,
+) -> io::Result<Try> {
     // J569 P1-2: a terminal that no other process of this account can open,
     // so nothing but the elevation command can read the line typed to it.
     // A terminal someone tried to get into is refused before anything runs,
@@ -482,9 +583,9 @@ pub async fn elevate(
     // J701 F1: sudo, doas or su is executed directly, and the forked copy of
     // this process takes the session and the controlling terminal itself, so
     // no ordinary (dumpable) program ever holds the terminal.
-    let mut command = std::process::Command::new(&program);
+    let mut command = std::process::Command::new(program);
     command
-        .args(&argv)
+        .args(argv)
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("LANG", "C")
@@ -504,7 +605,7 @@ pub async fn elevate(
     // The shim's audited readiness wrapper owns the descriptor for the
     // reactor (tokio's own safe constructors are deprecated as unsound).
     let master = infraternal_shim::readiness::Registration::new(pty.master)?;
-    let mut transcript = Transcript::new(way, &marker);
+    let mut transcript = Transcript::new(way, marker);
     let outcome = tokio::time::timeout(bound, async {
         let mut buffer = [0u8; 512];
         loop {
@@ -560,7 +661,7 @@ pub async fn elevate(
             return Err(error);
         }
     };
-    let typed = transcript.was_typed();
+    let typed = transcript.spent();
     if outcome == Outcome::Started {
         // B5: type the relay's one-time token to its terminal, with echo off
         // on our side. The relay reads it, then requires it as the first
@@ -620,7 +721,7 @@ const REAP_BOUND: Duration = Duration::from_secs(5);
 /// `kill_on_drop` and tokio's reaper of orphaned children.
 ///
 /// A cancelled try (the caller drops the `elevate` future) gets the same
-/// hangup: `master` is declared after `child` in `elevate`, so it is
+/// hangup: `master` is declared after `child` in `run`, so it is
 /// dropped, and the terminal hung up, before the child's `kill_on_drop`.
 async fn end_session(
     mut child: tokio::process::Child,
@@ -653,6 +754,13 @@ mod tests {
 
     /// A stand-in for the random sudo prompt marker.
     const MARK: &str = "[infraternal-0123] ";
+
+    /// The two tests that watch every password terminal and child of this
+    /// process take turns here. Each one's own tries are exactly what the
+    /// other forbids (a terminal another process of the account opened, or a
+    /// non-setuid child holding the terminal), so run side by side they would
+    /// fail each other (#798). Nothing else shares this.
+    static PASSWORD_TERMINAL_WATCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Feed `chunks` in order and collect each step.
     fn steps(way: Way, chunks: &[&str], type_after_first: bool) -> Vec<Step> {
@@ -827,6 +935,110 @@ mod tests {
         assert_eq!(mismatch.exited(Some(MISMATCH_CODE)), Outcome::Mismatch);
     }
 
+    /// What root's shell prints first, as the snippet does it.
+    const ROOT: &str = "\r\nINFRATERNAL_PRIVILEGE_ROOT\r\n";
+
+    /// Without the root line, a failure after the password is the elevation
+    /// command refusing it: a wrong password, counted toward D376 (#795).
+    #[test]
+    fn a_failure_before_root_ran_is_a_wrong_password() {
+        let mut refused = Transcript::new(Way::Su, MARK);
+        refused.typed();
+        refused.feed(b"\r\nsu: Authentication failure\r\n");
+        assert_eq!(refused.exited(Some(1)), Outcome::Wrong);
+        // A PAM module's message that says "not found" is still the
+        // elevation command speaking, so it still counts.
+        let mut pam = Transcript::new(Way::Sudo, MARK);
+        pam.typed();
+        assert_eq!(
+            pam.feed(b"\r\nsudo: pam_sss: user record not found\r\n"),
+            Step::Wait
+        );
+        assert_eq!(pam.exited(Some(1)), Outcome::Wrong);
+        // Exit 127 before the root line: root never ran the snippet.
+        let mut missing = Transcript::new(Way::Su, MARK);
+        missing.typed();
+        missing.feed(b"\r\nsh: 1: /bin/sh: not found\r\n");
+        assert_eq!(missing.exited(Some(127)), Outcome::Wrong);
+    }
+
+    /// After the root line, the password was right: any failure of the
+    /// snippet (a full or read-only disk, a missing tool, exit 127) is a
+    /// failure and spends no try, whatever it prints (#795).
+    #[test]
+    fn a_failure_after_root_ran_is_not_a_wrong_password() {
+        for (way, output, code) in [
+            (
+                Way::Sudo,
+                "cp: error writing '/var/lib/infraternal-privilege.Ab12Cd34/relay': No space left on device\r\n",
+                1,
+            ),
+            (
+                Way::Su,
+                "mktemp: failed to create directory via template '/var/lib/infraternal-privilege.XXXXXXXX': Read-only file system\r\n",
+                1,
+            ),
+            (Way::Doas, "/bin/sh: 6: mktemp: not found\r\n", 127),
+            // Phrases that would mean a refusal or a denial before root ran.
+            (
+                Way::Su,
+                "Password: Sorry, try again\r\nPermission denied\r\n",
+                1,
+            ),
+        ] {
+            let mut transcript = Transcript::new(way, MARK);
+            transcript.typed();
+            assert_eq!(transcript.feed(ROOT.as_bytes()), Step::Wait, "{output}");
+            assert_eq!(transcript.feed(output.as_bytes()), Step::Wait, "{output}");
+            assert_eq!(transcript.exited(Some(code)), Outcome::Failed, "{output}");
+        }
+        let mut accepted = Transcript::new(Way::Su, MARK);
+        accepted.typed();
+        assert!(accepted.spent());
+        accepted.feed(ROOT.as_bytes());
+        assert!(!accepted.spent(), "a password root accepted spends no try");
+        // Passwordless sudo: root ran, then failed; still no wrong password.
+        let mut quiet = Transcript::new(Way::SudoNoPassword, MARK);
+        quiet.feed(ROOT.as_bytes());
+        assert_eq!(quiet.exited(Some(1)), Outcome::Failed);
+        // Root's line and the started line in one read: root ran, so even a
+        // relay that fails after that spends no try.
+        let mut fast = Transcript::new(Way::Sudo, MARK);
+        fast.typed();
+        assert_eq!(
+            fast.feed(b"\r\nINFRATERNAL_PRIVILEGE_ROOT\r\nINFRATERNAL_PRIVILEGE_STARTED\r\n"),
+            Step::Done(Outcome::Started)
+        );
+        assert!(!fast.spent(), "root ran, so the try is not spent");
+        let mut mismatch = Transcript::new(Way::Su, MARK);
+        mismatch.typed();
+        mismatch.feed(b"\r\nINFRATERNAL_PRIVILEGE_ROOT\r\nINFRATERNAL_DIGEST_MISMATCH\r\n");
+        assert!(!mismatch.spent());
+        // The root line may arrive split across two reads.
+        let mut split = Transcript::new(Way::Sudo, MARK);
+        split.typed();
+        split.feed(b"\r\nINFRATERNAL_PRIV");
+        split.feed(b"ILEGE_ROOT\r\n");
+        assert_eq!(split.exited(Some(1)), Outcome::Failed);
+    }
+
+    /// The snippet rides in argv, and sudo repeats argv in some refusals, so
+    /// no line the driver trusts may appear whole in it (#795).
+    #[test]
+    fn the_snippet_never_spells_its_own_lines() {
+        let script = snippet();
+        for line in [ROOT_LINE, STARTED_LINE, MISMATCH_LINE] {
+            assert!(!script.contains(line), "{line}");
+        }
+        // A refusal quoting the whole command is a denial, not a start.
+        let mut refusal = Transcript::new(Way::Sudo, MARK);
+        refusal.typed();
+        let quoted = format!(
+            "\r\nSorry, user kayg is not allowed to execute '/bin/sh -c {script}' as root on host.\r\n"
+        );
+        assert_eq!(refusal.feed(quoted.as_bytes()), Step::Done(Outcome::Denied));
+    }
+
     /// The sudo command checks the password every time and runs the snippet
     /// with its four public arguments; no secret is ever in argv.
     #[test]
@@ -859,12 +1071,69 @@ mod tests {
     /// `scratch`, and the relay's `exec` replaced by printing the working
     /// directory, so a matching digest shows where root would run.
     fn test_snippet(scratch: &Path) -> String {
+        relocated(scratch, "/dev/null").replace("exec \"$dir/relay\"", "pwd; : \"$dir/relay\"")
+    }
+
+    /// The snippet with its two root-only places moved under `scratch`
+    /// (`/run`'s to `scratch/p.*`, `/var/lib`'s to `scratch/q.*`) and its
+    /// mount table read from `mounts` (`/dev/null`: no `/run` mount, so `p`).
+    fn relocated(scratch: &Path, mounts: &str) -> String {
+        let s = scratch.display();
         snippet()
             .replace(
-                "/run/infraternal-privilege",
-                &format!("{}/p", scratch.display()),
+                "\"$base/infraternal-privilege.XXXXXXXX\"",
+                "\"$base.XXXXXXXX\"",
             )
-            .replace("exec \"$dir/relay\"", "pwd; : \"$dir/relay\"")
+            .replace("base=/var/lib ;;", &format!("base={s}/q ;;"))
+            .replace("base=/run", &format!("base={s}/p"))
+            .replace("/run/infraternal-privilege", &format!("{s}/p"))
+            .replace("/var/lib/infraternal-privilege", &format!("{s}/q"))
+            .replace("< /proc/mounts", &format!("< {mounts}"))
+    }
+
+    /// #795: with `/run` mounted `noexec` (Debian, Ubuntu) the relay's copy
+    /// goes where it can run; otherwise it stays in `/run`. The last `/run`
+    /// mount decides, as it is the one on top.
+    #[test]
+    fn the_snippet_avoids_a_noexec_run() {
+        let scratch = std::env::temp_dir().join(format!("j795-noexec-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let where_root_runs = |table: &str| {
+            let mounts = scratch.join("mounts");
+            std::fs::write(&mounts, table).unwrap();
+            // The relay's `exec` becomes printing the directory root would run it from.
+            let program = relocated(&scratch, &mounts.display().to_string())
+                .replace("exec \"$dir/relay\"", "echo \"$dir\"; : \"$dir/relay\"");
+            let output = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &program,
+                    "sh",
+                    "/bin/true",
+                    &digest_of("/bin/true"),
+                    "/nonexistent",
+                    "1",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let shown = String::from_utf8(output.stdout).unwrap();
+            let directory = shown.lines().last().unwrap().to_owned();
+            let _ = std::fs::remove_dir_all(&directory);
+            directory
+        };
+        let noexec = "tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime,mode=755 0 0\n";
+        let exec = "tmpfs /run tmpfs rw,nosuid,nodev,relatime,mode=755 0 0\n";
+        let under = |name: &str| format!("{}/{name}.", scratch.display());
+        assert!(where_root_runs(noexec).starts_with(&under("q")));
+        assert!(where_root_runs(exec).starts_with(&under("p")));
+        assert!(where_root_runs(&format!("{noexec}{exec}")).starts_with(&under("p")));
+        assert!(where_root_runs(&format!("{exec}{noexec}")).starts_with(&under("q")));
+        // A `noexec` mount elsewhere doesn't count.
+        assert!(
+            where_root_runs("tmpfs /run/user/1000 tmpfs rw,noexec 0 0\n").starts_with(&under("p"))
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// Hex SHA-256 of a file, as the server vouches for it.
@@ -888,6 +1157,8 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(text.lines().any(|line| line == "/"), "{text}");
+        // #795: root's first output is the root line, before anything can fail.
+        assert_eq!(text.lines().next(), Some(ROOT_LINE), "{text}");
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
@@ -972,10 +1243,7 @@ mod tests {
     fn the_snippet_mismatch_case() {
         let scratch = std::env::temp_dir().join(format!("j410-snippet-{}", std::process::id()));
         std::fs::create_dir_all(&scratch).unwrap();
-        let program = snippet().replace(
-            "/run/infraternal-privilege",
-            &format!("{}/p", scratch.display()),
-        );
+        let program = relocated(&scratch, "/dev/null");
         let output = std::process::Command::new("/bin/sh")
             .args([
                 "-c",
@@ -989,9 +1257,10 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(MISMATCH_CODE));
+        // Root's line comes first (#795), then the refusal.
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
-            "INFRATERNAL_DIGEST_MISMATCH"
+            format!("{ROOT_LINE}\n{MISMATCH_LINE}")
         );
         assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
         std::fs::remove_dir_all(&scratch).unwrap();
@@ -1009,20 +1278,32 @@ mod tests {
     /// local race on hd01 won 19 of 20 times against a reader already blocked
     /// with echo off (`/tmp/j569/ptyrace.py`, J569 evidence).
     ///
-    /// This drives the real su path with no secret, so nothing ever reaches
-    /// PAM: `elevate` stops at the prompt. Meanwhile a thread of this account
-    /// opens every terminal device of ours that appears. It must not get one.
-    /// (Run it alone: another test's terminal could also be seen.)
+    /// The terminal is made by `elevate`'s own code ([`run`]), the same for
+    /// every way, so the test runs a stand-in for su there: a `/bin/sh` that
+    /// notes which terminal it got, prints su's prompt and waits. Nothing
+    /// starts PAM and nothing runs as root, so the host's authentication log
+    /// and any lockout counter stay untouched (real su logged a failed
+    /// attempt for each try). With no secret, the try stops at the prompt.
+    ///
+    /// Meanwhile a thread of this account opens every new terminal device it
+    /// can. Other tests (in this binary or beside it in the pool) open their
+    /// own, ordinary terminals at the same time, and device numbers are
+    /// reused, so an open counts only when it hit the stand-in's terminal
+    /// while that try was running: the terminal is allocated to the try for
+    /// that whole time, so nothing else can have its number (#798). No such
+    /// open may succeed, and every try must have reported its terminal, so a
+    /// check that saw nothing can't pass.
     #[tokio::test]
     async fn another_process_of_the_account_cannot_open_the_password_terminal() {
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
         use std::sync::atomic::{AtomicBool, Ordering};
-        let posix =
-            root_shell_is_posix(&std::fs::read_to_string("/etc/passwd").unwrap_or_default());
-        if !posix || command(Way::Su, MARK, ["", "", "", ""]).is_none() {
-            eprintln!("no su with a POSIX root shell here; nothing to check");
-            return;
-        }
+        use std::time::Instant;
+        let _watch = PASSWORD_TERMINAL_WATCH.lock().await;
+        let notes = std::env::temp_dir().join(format!(
+            "infraternal-pty-probe-{:032x}",
+            uuid::Uuid::new_v4().as_u128()
+        ));
+        std::fs::create_dir(&notes).unwrap();
         let uid = nix::unistd::getuid().as_raw();
         let names = || -> std::collections::HashSet<std::ffi::OsString> {
             std::fs::read_dir("/dev/pts").map_or_default(|entries| {
@@ -1035,6 +1316,7 @@ mod tests {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let watching = stop.clone();
         let scanner = std::thread::spawn(move || {
+            let mut opened = Vec::new();
             while !watching.load(Ordering::Acquire) {
                 for name in names() {
                     if before.contains(&name) || name == "ptmx" {
@@ -1048,37 +1330,57 @@ mod tests {
                             .open(&path)
                             .is_ok()
                     {
-                        return Some(path);
+                        opened.push((Instant::now(), path));
                     }
                 }
                 std::thread::yield_now();
             }
-            None
+            opened
         });
-        for _ in 0..3 {
-            let attempt = elevate(
+        // Each try's terminal, with the time span the try held it.
+        let mut tries = Vec::new();
+        for index in 0..3 {
+            let note = notes.join(index.to_string());
+            let argv = vec![
+                "-c".to_owned(),
+                "tty > \"$1\"; printf 'Password: '; read line".to_owned(),
+                "su-stand-in".to_owned(),
+                note.to_string_lossy().into_owned(),
+            ];
+            let started = Instant::now();
+            let attempt = run(
                 Way::Su,
+                "/bin/sh",
+                &argv,
+                "",
                 None,
                 &[0; 32],
-                [
-                    "/nonexistent/j569",
-                    &"0".repeat(64),
-                    "/nonexistent/j569.sock",
-                    "65534",
-                ],
                 Duration::from_secs(5),
             )
             .await;
+            let ended = Instant::now();
             assert!(attempt.is_ok_and(|done| done.elevated.is_none()));
-            if scanner.is_finished() {
-                break;
-            }
+            let terminal = std::fs::read_to_string(&note).unwrap_or_default();
+            assert!(
+                terminal.starts_with("/dev/"),
+                "try {index} never reported its terminal ({terminal:?}); the check did not run"
+            );
+            tries.push((started, ended, std::path::PathBuf::from(terminal.trim())));
         }
         stop.store(true, Ordering::Release);
         let opened = scanner.join().unwrap();
+        std::fs::remove_dir_all(&notes).unwrap();
+        let breached: Vec<_> = opened
+            .iter()
+            .filter(|(at, path)| {
+                tries.iter().any(|(started, ended, terminal)| {
+                    path == terminal && started <= at && at <= ended
+                })
+            })
+            .collect();
         assert!(
-            opened.is_none(),
-            "another process of this account opened the password terminal {opened:?}"
+            breached.is_empty(),
+            "another process of this account opened the password terminal {breached:?}"
         );
     }
 
@@ -1308,6 +1610,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_agent_and_the_setuid_command_hold_the_password_terminal() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        let _watch = PASSWORD_TERMINAL_WATCH.lock().await;
         // J716 C: every way in that prompts here, not only su. They share
         // the spawn code, but each setuid program is checked for itself.
         let ways: Vec<Way> = [Way::Su, Way::Sudo, Way::Doas]

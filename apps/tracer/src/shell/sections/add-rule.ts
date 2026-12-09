@@ -154,7 +154,7 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
   const choose = (items: Choice[], part: "from" | "to", next: Step): void => {
     const filter = el("input", "sh-access-search");
     filter.type = "search";
-    filter.placeholder = part === "from" ? "Find a machine or tag" : "Find a machine, tag or network";
+    filter.placeholder = part === "from" ? "Find a host or tag" : "Find a host, tag or network";
     filter.setAttribute("aria-label", filter.placeholder);
     content.append(filter);
     const select = (id: string): void => {
@@ -272,7 +272,7 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
         ],
         actions: [
           { label: "Back", tone: "secondary", run: () => go("conditions") },
-          next ? { label: "Review more machines", tone: "primary", run: () => { review?.dispose(); void check(rule, next); } }
+          next ? { label: "Review more hosts", tone: "primary", run: () => { review?.dispose(); void check(rule, next); } }
             : { label: "Add rule", tone: "primary", run: () => { void save(); } },
         ],
       });
@@ -315,7 +315,7 @@ function mountAdd(context: ViewContext, mesh: MeshSource, actions: AccessActions
       move("who", "where");
       return;
     }
-    if (step === "where") { heading(`Which machine can ${from.chip.name} reach?`); choose(items.filter(({ id }) => id !== from.id), "to", "conditions"); return; }
+    if (step === "where") { heading(`Which host can ${from.chip.name} reach?`); choose(items.filter(({ id }) => id !== from.id), "to", "conditions"); return; }
     if (!to || to.id === from.id) { status.textContent = "Choose a different destination first."; content.append(button("Choose a destination", () => go("where"), true)); return; }
     if (step === "conditions") { heading(`When can ${from.chip.name} reach ${to.chip.name}?`); conditions(from, to); return; }
     heading("Review rule");

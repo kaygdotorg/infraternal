@@ -25,7 +25,7 @@ brackets). The contracts in `contracts/` are written before S1 code starts.
 
 ## Mesh data plane
 
-Machines join one WireGuard mesh [163]. Every node runs the userspace GotaTun
+Hosts join one WireGuard mesh [163]. Every node runs the userspace GotaTun
 engine from our fork, inside the infraternal agent: on a TUN link on Linux, on
 a utun on macOS, and in the Network Extension on iOS [169, 346]. GotaTun is the
 only engine. The kernel WireGuard fallback was removed (owner, 2026-12-05,

@@ -21,7 +21,7 @@ export type Audience = "user" | "admin" | "dev";
 
 /** What each audience is called, and the one sentence that says who it is for. */
 export const AUDIENCES: Record<Audience, { label: string; blurb: string }> = {
-  user: { label: "User guide", blurb: "For the people who use Infraternal: terminals, machines, the mesh and your account." },
+  user: { label: "User guide", blurb: "For the people who use Infraternal: terminals, hosts, the mesh and your account." },
   admin: { label: "Admin guide", blurb: "For whoever runs a server: installing, updating, rolling back and the command line." },
   dev: { label: "Developer docs", blurb: "For people who build on or contribute to Infraternal: how it is put together." },
 };

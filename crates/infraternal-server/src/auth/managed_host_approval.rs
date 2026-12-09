@@ -52,7 +52,7 @@ impl HostRemoveIntent {
             "effect": if self.uninstall {
                 "The host loses access. Its infraternal agent, service and data are removed."
             } else {
-                "The host loses access. Its local infraternal installation stays on the machine."
+                "The host loses access. Its local infraternal installation stays on the host."
             },
         })
     }

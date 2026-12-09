@@ -83,9 +83,9 @@ pub(super) async fn closes_without_application_data(socket: &mut Browser) {
     }
 }
 
+/// Review hidden socket cannot park logout revocation.
 #[tokio::test(start_paused = true)]
 async fn review_hidden_socket_cannot_park_logout_revocation() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, mut socket, server, _) = parked_socket(false).await;
     f.auth.logout(&f.session).await.unwrap();
@@ -101,9 +101,9 @@ async fn review_hidden_socket_cannot_park_logout_revocation() {
     );
 }
 
+/// Review hidden socket cannot park absolute session expiry.
 #[tokio::test(start_paused = true)]
 async fn review_hidden_socket_cannot_park_absolute_session_expiry() {
-    let _guard = SERIAL.lock().await;
     let clock = FrozenSocketTime::new().await;
     let (f, mut socket, server, expiry) = parked_socket(true).await;
     let expiry = expiry.unwrap();

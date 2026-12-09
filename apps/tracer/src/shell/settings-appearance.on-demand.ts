@@ -5,6 +5,8 @@ import { fontById, fontStack, loadFont, type MonoFont } from "../../../../packag
 import { loadUiFont, uiFontStack } from "../../../../packages/ui/src/ui-fonts";
 import { createInsetGroup } from "../../../../packages/ui/src/inset-group";
 import { createSelect } from "../../../../packages/ui/src/select";
+import { createSettingRow } from "../../../../packages/ui/src/setting-row";
+import { SETTING_DEFS } from "../canvas/settings-rows/definitions.on-demand";
 import { heading } from "../../../../packages/ui/src/settings-panels";
 import { lookBridge, themeStore } from "../canvas/themes/controller";
 import { renderThemeEditor } from "../canvas/themes/editor.on-demand";
@@ -34,6 +36,13 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
   const fonts = createInsetGroup();
   fonts.root.dataset.settingsAnchor = "fonts";
   fonts.root.prepend(heading("Fonts"));
+  const def = SETTING_DEFS["ligatures"]!;
+  const ligatures = createSettingRow({
+    id: def.id, title: def.title, explain: def.explain, spec: def.spec, value: look.ligatures(), layout: "inline",
+    onSave: (value) => { look.setLigatures(value === true); },
+  });
+  // Inline, like the font rows: the label on the left, the switch on the right. Its help sits in the card's footer, as in the other settings cards.
+  ligatures.root.classList.add("ui-list-tint");
   const catalog = FONT_IDS.map(fontById).filter((font): font is MonoFont => Boolean(font));
   const selects = ROLES.map(({ id, label, standard }) => {
     const current = id === "terminal" ? store.selected().font : look.shellAppearance()[id];
@@ -42,9 +51,8 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
     const select = createSelect({
       label, stage, value: current ?? standard, inline: true,
       choices: choices.map((font) => ({
+        // No ligature tag on a row: the Ligatures switch under the Terminal picker is the one place ligatures show up (owner, 2026-12-08, #691).
         id: font.id, label: font.label, fontFamily: id === "terminal" ? fontStack(font) : uiFontStack(font),
-        // Only the terminal's list says which fonts have coding ligatures: they matter there and nowhere else (#691).
-        ...(id === "terminal" && font.ligatures ? { note: "ligatures" } : {}),
       })),
       onOpen: () => { for (const font of choices) void (id === "terminal" ? loadFont : loadUiFont)(font).catch(() => undefined); },
       onChange: (value) => {
@@ -54,6 +62,9 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
     });
     select.root.classList.add("ui-list-tint");
     fonts.card.append(select.root);
+    // Ligatures belong to the terminal font, so their switch sits directly under that picker (D472, J1959). It is the account's look
+    // setting (J1854); the shared definition supplies its title, help and default.
+    if (id === "terminal") fonts.card.append(ligatures.root);
     return { id, select };
   });
   const off = store.onChange(() => selects.find(({ id }) => id === "terminal")?.select.set(store.selected().font));
@@ -64,10 +75,30 @@ export function mountShellThemeEditor(pane: HTMLElement, stage: HTMLElement): ()
     for (const { id, select } of selects) if (id !== "terminal") select.set(saved[id]);
   };
   const offAppearance = look.onShellAppearance(sync);
+  // The switch stays usable for every font: it is the account's setting and still applies after a later font change. When the chosen
+  // terminal font has no ligatures the footer says so, so the switch never looks like it does something it cannot (#691).
+  const noLigatures = document.createElement("span");
+  noLigatures.className = "sh-no-ligatures";
+  const showNoLigatures = (): void => {
+    const font = fontById(store.selected().font);
+    noLigatures.hidden = !font || font.ligatures === true;
+    noLigatures.textContent = font ? ` ${font.label} has none, so this changes nothing until you pick a font that has them.` : "";
+  };
+  showNoLigatures();
+  const offLigatures = store.onChange(() => { ligatures.set(look.ligatures()); showNoLigatures(); });
+  if (ligatures.note) {
+    const footer = document.createElement("div");
+    footer.className = "ui-row-card-note";
+    ligatures.note.firstChild?.after(noLigatures);
+    footer.append(ligatures.note);
+    fonts.root.append(footer);
+  }
   pane.append(accent.root, fonts.root);
   return () => {
     off();
     offAppearance();
+    offLigatures();
+    ligatures.dispose();
     for (const { select } of selects) select.dispose();
     accent.root.remove();
     fonts.root.remove();

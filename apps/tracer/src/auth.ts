@@ -281,7 +281,7 @@ export async function inspectDeviceApproval(code: string, expected: ApprovalRevi
         return { ...facts, matchWords: [...words] as string[], account: review.account };
       }
     }
-    throw new AuthError("Couldn't review the request to add this machine. Check that the server is up to date, then start the join again.");
+    throw new AuthError("Couldn't review the request to add this host. Check that the server is up to date, then start the join again.");
   }
   const scopes = review?.scopes;
   if ((review?.kind !== undefined && review.kind !== "sign_in")
@@ -323,10 +323,13 @@ export async function approveDeviceApproval(code: string, kind: ApprovalReview["
   }
 }
 
+/** What the approver reads when a machine join is refused because host connections are locked (#799). */
+export const JOIN_CA_LOCKED = "Not approved: host connections are locked, so the server can't add this host yet. Unlock host connections, then approve again. This link still works.";
+
 /** The sentence for a link whose code or entry is not whole, which never reaches the server. */
 function invalidDeviceApprovalLink(kind: ApprovalReview["kind"]): AuthError {
   return new AuthError(kind === "join_machine"
-    ? "This link is incomplete. Run infraternal up again on the machine, or tap Join device again on the phone."
+    ? "This link is incomplete. Run infraternal up again on the host, or tap Join device again on the phone."
     : "This sign-in link is incomplete. Ask the person who started it to run infraternal sign-in again.");
 }
 
@@ -335,12 +338,17 @@ function deviceApprovalError(error: unknown, kind: ApprovalReview["kind"]): unkn
   const join = kind === "join_machine";
   if (error instanceof AuthError && error.status === 401) {
     return new AuthError(join
-      ? "This request expired or was already used. Run infraternal up again on the machine, or tap Join device again on the phone."
+      ? "This request expired or was already used. Run infraternal up again on the host, or tap Join device again on the phone."
       : "This sign-in request expired or was already used. Ask the person who started it to run infraternal sign-in again.", 401);
+  }
+  // 423: host connections are locked, so the server could not sign the machine's certificate. The join was not
+  // approved, and the link stays open: unlocking and approving again is enough (#799).
+  if (join && error instanceof AuthError && error.status === 423) {
+    return new AuthError(JOIN_CA_LOCKED, 423);
   }
   if (error instanceof AuthError && error.status === 404) {
     return new AuthError(join
-      ? "This server cannot add machines this way yet. Upgrade the server, then run infraternal up again."
+      ? "This server cannot add hosts this way yet. Upgrade the server, then run infraternal up again."
       : "This server does not support device sign-in yet. Upgrade the server, then ask for a new link.", 404);
   }
   return error;
@@ -637,7 +645,7 @@ export interface ActionApprovalReview {
   user_code: string;
   expires: number;
   action: {
-    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "mesh.node.delete" | "security.admin-window.update";
+    kind: "invite" | "role" | "cancel" | "remove" | "remote.host.remove" | "remote.host.promote" | "mesh.node.delete" | "security.admin-window.update";
     username?: string;
     role?: "admin" | "member";
     host?: string;

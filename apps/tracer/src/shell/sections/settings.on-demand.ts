@@ -3,8 +3,7 @@
 import { createGroupedList, type ListGroup } from "../../../../../packages/ui/src/grouped-list";
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import { createInsetGroup } from "../../../../../packages/ui/src/inset-group";
-import { createSettingRow } from "../../../../../packages/ui/src/setting-row";
-import { heading as settingsHeading } from "../../../../../packages/ui/src/settings-panels";
+import { SETTING_FOUND_EVENT, createSettingRow } from "../../../../../packages/ui/src/setting-row";
 import { onRoutesSource } from "../../canvas/mesh/networks";
 import { SETTINGS_MAP } from "../../canvas/settings-rows/catalog";
 import { ICON_OF, spots, type Spot } from "../../canvas/settings-rows/model";
@@ -34,8 +33,6 @@ export interface SettingsDependencies extends SettingsPanelContext {
   createSearchIndex?(): SearchIndex;
   open(target: WindowTarget, where?: WindowPlacement): void;
   refreshNavigation?(): void;
-  /** The shell owns the material used at the edges of its windows. */
-  readonly windowEdges?: { get(): "lines" | "cards"; set(value: "lines" | "cards"): void };
   /** Present only when the shell can configure its phone tab list. */
   readonly phoneBar?: {
     readonly choices: readonly { id: string; title: string }[];
@@ -46,8 +43,11 @@ export interface SettingsDependencies extends SettingsPanelContext {
   };
 }
 
-/** Access, People and Developer each have a dedicated shell registration. */
-const owned = ({ comp, group }: Spot): boolean => comp.id !== "developer" && group.id !== "access" && !group.people;
+/**
+ * Access, People and Developer each have a dedicated shell registration. Layout is not a shell page: the shell's windows
+ * always use the Lines edges (owner, 2026-12-08, #803), and the catalogue's Layout group only holds the canvas's Window Sizes.
+ */
+const owned = ({ comp, group }: Spot): boolean => comp.id !== "developer" && group.id !== "access" && group.id !== "layout" && !group.people;
 
 /** One definition per settings page, so the sidebar and the layout address the same live item. */
 const kindFor = ({ comp, group }: Spot): string => `${comp.id}-${group.id}`;
@@ -65,7 +65,7 @@ function pathFor({ comp, group }: Spot): readonly string[] {
 
 /** A page's own mark where its component's mark would repeat its neighbour's. */
 const iconFor = ({ comp, group }: Spot): string =>
-  group.id === "layout" ? ICON.views : group.id === "typing" ? SECTION_ICON.shortcuts! : group.id === "hosts" ? ICON.host : ICON_OF[comp.icon];
+  group.id === "typing" ? SECTION_ICON.shortcuts! : group.id === "hosts" ? ICON.host : ICON_OF[comp.icon];
 
 /** Appearance first, then the pages in their catalog order, and what the app is at the end. */
 const orderFor = ({ comp }: Spot): number => comp.id === "appearance" ? 10 : comp.id === "about" ? 90 : 60;
@@ -80,21 +80,6 @@ const THEME_GROUPS = new Map([
   ["ui-size", "UI size"], ["colour", "Colour"], ["backgrounds", "Backgrounds"],
   ["windows", "Window materials"], ["accent", "Accent colour"], ["fonts", "Fonts"],
 ]);
-
-/** Lets the shell choose window edges through a shared setting row. */
-function mountWindowEdges(body: HTMLElement, edges: NonNullable<SettingsDependencies["windowEdges"]>): () => void {
-  const group = createInsetGroup();
-  group.root.prepend(settingsHeading("Windows"));
-  const row = createSettingRow({
-    id: "window-edges", title: "Window edges", explain: "", layout: "inline", value: edges.get(),
-    spec: { kind: "choice", default: "lines", options: [{ id: "lines", label: "Lines" }, { id: "cards", label: "Cards" }] },
-    onSave: (value) => edges.set(value === "cards" ? "cards" : "lines"),
-  });
-  row.root.classList.add("ui-list-tint");
-  group.card.append(row.root);
-  body.append(group.root);
-  return () => { row.dispose(); group.root.remove(); };
-}
 
 /** The most tabs the phone's bar shows beside Settings. */
 const MAX_TABS = 4;
@@ -159,10 +144,8 @@ function mountPhoneTabs(body: HTMLElement, bar: NonNullable<SettingsDependencies
 
 /** Mounts supported Settings targets and publishes the same targets to the command palette. */
 export function registerSettings(registry: WindowRegistry, deps: SettingsDependencies): () => void {
-  /** Layout is offered when this shell can apply its window-edge choice. */
-  const supported = (spot: Spot): boolean => owned(spot) && (spot.group.id !== "layout" || deps.windowEdges !== undefined);
   /** Reads live visibility from the product source, including account and server capability changes. */
-  const available = (): Spot[] => spots(deps.rows.map()).filter(supported);
+  const available = (): Spot[] => spots(deps.rows.map()).filter(owned);
   let stopMeter: (() => void) | undefined;
   const meterListeners = new Set<() => void>();
   const tabBarTarget = { section: "settings", kind: "tab-bar", ref: "" };
@@ -206,7 +189,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
       const groups: ListGroup[] = deps.rows.map().flatMap((comp) => {
         const items = comp.groups.flatMap((group) => {
           const spot = { comp, group };
-          if (!supported(spot)) return [];
+          if (!owned(spot)) return [];
           const id = kindFor(spot);
           definitions.set(id, targetFor(spot));
           return [{ id, title: titleFor(spot), icon: iconFor(spot) }];
@@ -322,7 +305,7 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
     },
   });
 
-  for (const spot of spots(SETTINGS_MAP).filter(supported)) {
+  for (const spot of spots(SETTINGS_MAP).filter(owned)) {
     const { comp, group } = spot;
     // The Presets page is the Appearance window's first page: the window, its tab and its heading say Appearance, and Presets is the heading of a section
     // inside it (owner, 2026-12-06: "why did appearance become presets instead of presets becoming a nested section?"). The sidebar leaf still says Presets.
@@ -341,6 +324,8 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
           const row = route.parse(parts);
           if (!row) return row;
           if (group.themes && THEME_GROUPS.has(row)) return row;
+          // A setting drawn inside a panel (Ligatures under the terminal font picker) needs no backing: its panel saves it.
+          if (group.embedded?.includes(row)) return row;
           return group.settings?.includes(row) && deps.adapters.settings.backing?.(row) ? row : undefined;
         },
       },
@@ -349,9 +334,6 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
         if (!isAvailable()) {
           status(context.body, "This setting is unavailable.");
           return { dispose() {} };
-        }
-        if (group.id === "layout" && deps.windowEdges) {
-          return { dispose: mountWindowEdges(context.body, deps.windowEdges) };
         }
         const loading = status(context.body, "Loading settings…");
         try {
@@ -367,8 +349,10 @@ export function registerSettings(registry: WindowRegistry, deps: SettingsDepende
             if (context.signal.aborted) return;
             const ref = context.target.ref;
             if (group.themes) {
-              const anchor = context.body.querySelector(`[data-settings-anchor="${CSS.escape(ref)}"]`);
-              anchor?.scrollIntoView({ block: "start", behavior: "instant" });
+              // A section of the panel is a settings anchor; an embedded setting is a row, which also shows the found highlight.
+              const anchor = context.body.querySelector(`[data-settings-anchor="${CSS.escape(ref)}"], [data-setting="${CSS.escape(ref)}"]`);
+              anchor?.scrollIntoView({ block: anchor.hasAttribute("data-setting") ? "center" : "start", behavior: "instant" });
+              anchor?.dispatchEvent(new Event(SETTING_FOUND_EVENT));
             } else body.revealSetting(context.id, ref);
           }) : 0;
           return { dispose() { cancelAnimationFrame(frame); stop(); } };

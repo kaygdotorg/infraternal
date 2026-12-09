@@ -129,7 +129,7 @@ impl MachineKind {
         match byte {
             1 => Ok(Self::Host),
             2 => Ok(Self::Device),
-            _ => Err(DecodeError::InvalidValue("machine kind")),
+            _ => Err(DecodeError::InvalidValue("host kind")),
         }
     }
 }

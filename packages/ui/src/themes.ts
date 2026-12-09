@@ -202,6 +202,40 @@ export const levelName = (level: number): string => LEVEL_NAMES[level - 1] ?? LE
 /** The colour of the glass tint for a theme: the page colour lifted toward white (a little on dark themes, a lot on light). */
 export const glassTint = (active: Theme): string => mix(active.bg, "#ffffff", active.dark ? 0.06 : 0.6);
 
+/** How far the sidebar's tone sits from the page colour, as a change of OKLab lightness. The owner's "soft" option (D488, J1960): calm, but still a second tone. */
+export const SIDEBAR_TONE_STEP = 0.025;
+/** The lowest contrast the quiet text roles (`fg-2`, `fg-3`) may fall to on the sidebar's tone: the AA floor for body text. */
+export const SIDEBAR_TEXT_FLOOR = 4.5;
+/** The page lightness above which a light theme has no room to go lighter, so its sidebar goes darker instead. */
+const SIDEBAR_LIGHT_CEILING = 0.975;
+
+/**
+ * The second tone of the app shell: the colour of the sidebar (and the phone drawer) on a solid background, so the sidebar reads
+ * as its own surface beside the windows (J1960, D488). It is the page colour with its OKLab lightness moved by
+ * {@link SIDEBAR_TONE_STEP}, keeping hue and chroma. A dark theme goes lighter. A light theme also goes lighter, which can only
+ * raise the contrast of its text (the quiet text of every light theme is tuned to sit at the AA floor on the page, so a darker
+ * sidebar would break it); a light theme with no room above it (page lightness over {@link SIDEBAR_LIGHT_CEILING}) goes darker
+ * instead. The move is shortened when needed so that `fg-2` and `fg-3` keep {@link SIDEBAR_TEXT_FLOOR} on the tone, or the
+ * contrast they already have on the page when that is lower: a theme is never made less readable than it was. A theme with no
+ * room either way gets the page colour back, which is no second tone. Gradient, shader and picture backgrounds do not use it:
+ * they keep the glass tint (D365). The result is written as `--bg-side`. Ink gets #121316 and Paper #fefefc.
+ */
+export function sidebarTone(active: Theme): string {
+  const floor = (tone: string): number => Math.min(contrastRatio(active.fg2, tone), contrastRatio(active.fg3, tone));
+  const needed = Math.min(SIDEBAR_TEXT_FLOOR, floor(active.bg));
+  const [lightness, a, b] = hexToOklab(active.bg);
+  const sign = active.dark || lightness < SIDEBAR_LIGHT_CEILING ? 1 : -1;
+  const at = (amount: number): string => oklabToHex([lightness + sign * amount, a, b]);
+  if (floor(at(SIDEBAR_TONE_STEP)) >= needed) return at(SIDEBAR_TONE_STEP);
+  // The contrast falls steadily as the tone moves away from the page colour, so bisection finds the last amount that holds.
+  let [ok, bad] = [0, SIDEBAR_TONE_STEP];
+  for (let i = 0; i < 12; i++) {
+    const middle = (ok + bad) / 2;
+    if (floor(at(middle)) >= needed) ok = middle; else bad = middle;
+  }
+  return at(ok);
+}
+
 /** A level's own opacity for a theme (before any contrast floor, see `glassFor` in `glass-rules.on-demand.ts`). */
 export const levelOpacity = (active: Theme, level: number): number => {
   const glass = CARD_LEVELS[level] ?? CARD_LEVELS[DEFAULT_CARD]!;
@@ -368,6 +402,7 @@ export function applyTheme(active: Theme, root: HTMLElement, cardLevel = DEFAULT
   root.dataset.card = levelName(cardLevel).toLowerCase();
   root.dataset.windowLevel = levelName(windowLevel).toLowerCase();
   style.setProperty("--bg", active.bg);
+  style.setProperty("--bg-side", sidebarTone(active));
   style.setProperty("--fg", active.fg);
   style.setProperty("--fg-2", active.fg2);
   style.setProperty("--fg-3", active.fg3);

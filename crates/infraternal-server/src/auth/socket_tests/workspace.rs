@@ -90,7 +90,6 @@ async fn read_workspace(socket: &mut WorkspaceSocket, id: u32) -> (StateEvent, u
 /// Run the fixture through a real link and report p99 for save and restore.
 #[tokio::test]
 async fn workspace_real_socket_save_restore_and_push() {
-    let _serial = SERIAL.lock().await;
     for nodelay in [false, true] {
         measure_socket(nodelay).await;
     }
@@ -99,7 +98,6 @@ async fn workspace_real_socket_save_restore_and_push() {
 /// Expiry removes both workspace save authority and the live subscription.
 #[tokio::test]
 async fn workspace_socket_expiry_refuses_save_and_closes_subscription() {
-    let _serial = SERIAL.lock().await;
     let (f, path) = workspace_fixture().await;
     let (f, address, server) = socket_fixture_with_tcp(f, None, true).await;
     let (mut socket, incarnation) = connect(address, &f.session).await;
@@ -164,7 +162,6 @@ async fn workspace_socket_expiry_refuses_save_and_closes_subscription() {
 /// Time durable acknowledgment and viewer delivery with interleaved storage orders.
 #[tokio::test]
 async fn workspace_full_save_includes_local_durability() {
-    let _serial = SERIAL.lock().await;
     measure_full_save().await;
 }
 

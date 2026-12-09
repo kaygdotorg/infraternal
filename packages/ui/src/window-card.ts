@@ -82,6 +82,11 @@ export interface WindowCard {
   readonly locked: boolean;
   setLocked(locked: boolean, instant?: boolean): void;
   setActive(active: boolean): void;
+  /**
+   * Shows or hides one header action and its row in the overflow menu. The shell asks `controlHasEffect` (window-controls.ts)
+   * for each action and hides the ones that would do nothing; an unknown id is ignored.
+   */
+  setActionAvailable(id: string, available: boolean): void;
   setTitle(title: WindowTitle): void;
   setStatus(status: WindowStatus): void;
   /**
@@ -160,6 +165,8 @@ export function createWindowCard(options: WindowCardOptions): WindowCard {
   // a narrow card (styles.css, a container query) shows one ⋯ instead, and the ⋯ opens the same actions in the anchored
   // popover. A card with one action never collapses (a phone header keeps its Close).
   const actionList = options.actions ?? [];
+  /** Actions that would do nothing now (window-controls.ts): hidden in the header and left out of the ⋯ menu. */
+  const unavailable = new Set<string>();
   let menu: AnchoredPopover | undefined;
   const more = document.createElement("button");
   more.type = "button";
@@ -173,7 +180,7 @@ export function createWindowCard(options: WindowCardOptions): WindowCard {
     const source = event.detail === 0 ? "keyboard" : "pointer";
     void import("./window-menu.on-demand").then((m) => {
       if (menu) return;
-      const items: WindowMenuItem[] = actionList.map((action) => ({ id: action.id, label: action.label, icon: action.icon, run: (e) => action.onSelect(e) }));
+      const items: WindowMenuItem[] = actionList.filter((action) => !unavailable.has(action.id)).map((action) => ({ id: action.id, label: action.label, icon: action.icon, run: (e) => action.onSelect(e) }));
       menu = m.openWindowMenu(root, more, items, source, () => { menu = undefined; });
     });
   };
@@ -272,6 +279,12 @@ export function createWindowCard(options: WindowCardOptions): WindowCard {
     lock,
     get locked() { return lock.locked; },
     setLocked,
+    setActionAvailable(id, available) {
+      if (available === !unavailable.has(id)) return;
+      if (available) unavailable.delete(id); else unavailable.add(id);
+      const button = actions.querySelector<HTMLButtonElement>(`.ui-window-action[data-action="${CSS.escape(id)}"]`);
+      if (button) button.hidden = !available;
+    },
     setActive(active) {
       // Stepping from window to window by key (Ctrl+Shift+arrows, next and previous) does not fade the border (#427, TASTE).
       if (root.hasAttribute("data-active") !== active) markMotion(root);

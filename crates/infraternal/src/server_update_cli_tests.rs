@@ -62,8 +62,8 @@ fn every_update_command_is_registered_with_its_action_and_skill() {
         let skill = crate::cli::skills::render_action(action).expect("skill");
         // The steps are the local ones; the hosted contract below them keeps the API's own words.
         let (steps, hosted) = skill
-            .split_once("## Hosted action contract")
-            .expect("the skill shows the hosted contract");
+            .split_once("## Server action")
+            .expect("the skill shows the server action");
         assert!(steps.contains("as root"), "{name}: {steps}");
         assert!(
             !steps.contains("needs the owner with a recent passkey tap"),

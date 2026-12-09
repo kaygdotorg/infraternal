@@ -109,7 +109,7 @@ pub(crate) fn run(
             &command,
             json_output,
             "The command could not start its async runtime.",
-            "Free some memory or threads on this machine, then run it again.",
+            "Free some memory or threads on this host, then run it again.",
             Exit::Failed,
         );
     };
@@ -165,8 +165,8 @@ fn classify(error: &'static str) -> (&'static str, &'static str, Exit) {
         )
     } else {
         (
-            "No server was found in that data directory.",
-            "Pass --data with the data directory of the running server.",
+            "No infraternal server was found here: this machine runs none, or its data is in another folder.",
+            "Run this on the server machine, or pass --data with the server's data folder.",
             Exit::NotFound,
         )
     }

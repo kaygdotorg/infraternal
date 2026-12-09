@@ -77,7 +77,6 @@ where
 /// from option A still applies.
 #[tokio::test(start_paused = true)]
 async fn a_full_account_takes_over_its_own_longest_hidden_tab() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let now = crate::websocket::now_seconds().unwrap();

@@ -17,7 +17,7 @@ import type { MeshSource } from "../canvas/mesh/source";
 import type { VaultSource } from "./sections/secrets-source";
 import type { PublishSource } from "./sections/publish.on-demand";
 import type { ContainerSource } from "./sections/containers.on-demand";
-import { mountShell, sectionLabel, type Shell } from "./index";
+import { mountShell, sectionLabel, type NavigationTarget, type Shell } from "./index";
 import { createShellLayout } from "./layout";
 import { createWindowRegistry } from "./registry";
 import type { AddHostServices } from "./sections/add-host.on-demand";
@@ -28,6 +28,7 @@ import type { QuickTerminalController } from "./sections/quick-terminal.on-deman
 import { bindWorkspaceTransport, createWorkspaceCommands, createWorkspaceMenus, type EncryptedWorkspaceBinding } from "./workspaces";
 import { hostPaletteEntries } from "./host-palette";
 import { newTerminalTarget } from "./sections/console-targets";
+import { hostAccessTarget } from "./sections/host-access";
 
 /** True only in the preview build; the build replaces it, so a production build drops the mockup branches. */
 declare const __CLUSTERS_PREVIEW__: boolean;
@@ -107,7 +108,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const savedTabs = readLocal("tracer.shell.phone-tabs");
   let tabs = savedTabs === null ? defaultTabs : savedTabs.split(",").filter((id) => /^[a-z-]+$/.test(id)).slice(0, 4);
   const tabListeners = new Set<() => void>();
-  let windowEdges: "lines" | "cards" = readLocal("tracer.shell.edges") === "cards" ? "cards" : "lines";
   let settleWorkspace: (() => void) | undefined;
   let canSave = false;
   const restored = services.workspace ? new Promise<void>((resolve) => { settleWorkspace = resolve; }) : undefined;
@@ -134,6 +134,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   const offHosts = core.addPaletteProvider(() => hostPaletteEntries({
     sessions: services.addHosts.sessions, removal: services.addHosts.removal,
     openShell: (hostId, where) => shell?.open(newTerminalTarget(hostId), where),
+    ...(services.console.canManageHosts ? { openAccess: { canManage: services.console.canManageHosts, open: (hostId: string) => shell?.open(hostAccessTarget(hostId), "beside") } } : {}),
   }));
   const stopSettings = registerSettings(registry, {
     core, toast: core.toast, adapters: services.settings, rows: services.rows, createSearchIndex,
@@ -148,10 +149,6 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       set(next) { tabs = [...next]; writeLocal("tracer.shell.phone-tabs", tabs.join(",")); for (const redraw of tabListeners) redraw(); },
       onChange(refresh) { tabListeners.add(refresh); return () => tabListeners.delete(refresh); },
     },
-    windowEdges: {
-      get: () => windowEdges,
-      set(value) { windowEdges = value; writeLocal("tracer.shell.edges", value); shell?.refresh(); },
-    },
   });
   registerConnection(registry, services.connectionSource);
 
@@ -160,10 +157,25 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     canPersist: (target) => { const definition = registry.get(target); return Boolean(definition?.route) && definition?.persist !== false; },
     refuse: (message) => { core.toast.show({ message, tone: "error" }); },
   });
+  /**
+   * Gives each host caption of the Console rows its machine page, for the caption's "Open machine" menu row (a tap on the caption
+   * folds its sessions, owner 2026-12-08: "Tap folds"). The mesh knows a machine by its name, as the phone's machine pill does;
+   * a host the mesh does not know (or a mesh that is not ready) gets no such row.
+   */
+  const withMachines = (rows: NavigationTarget[]): NavigationTarget[] => {
+    if (mesh.status() !== "ready" || !mesh.canView()) return rows;
+    const nodes = [...mesh.data().nodes.values()];
+    const hosts = services.console.sessions.hosts();
+    return rows.map((row) => {
+      if (!row.group) return row;
+      const name = hosts.find((host) => host.id === row.group!.id)?.name;
+      const node = name === undefined ? undefined : nodes.find((candidate) => candidate.name === name);
+      return node ? { ...row, group: { ...row.group, machine: { section: "mesh", kind: "node", ref: String(node.id) } } } : row;
+    });
+  };
   const mounted = mountShell({
     core, registry, layout, ...(services.person ? { person: services.person } : {}),
     ...(restored ? { restored } : {}),
-    windowEdges: () => windowEdges,
     float(target, box, radius) {
       if (!quick?.sessions().some(({ ref }) => target.kind === "terminal" && ref === target.ref)) return undefined;
       return () => quick?.show(target.ref, "pointer", { box, radius });
@@ -173,12 +185,10 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       commands, layout, stage: core.stage, canSave: () => canSave,
       say: (message) => { core.toast.show({ message, tone: "ok" }); },
     }),
-    navigation: () => [...consoleNavigation(services.console), ...meshNavigation(mesh), ...(services.secrets ? secretsNavigation(services.secrets) : []), ...(publishNavigation?.() ?? []), ...(containersNavigation?.() ?? [])],
+    navigation: () => [...withMachines(consoleNavigation(services.console)), ...meshNavigation(mesh), ...(services.secrets ? secretsNavigation(services.secrets) : []), ...(publishNavigation?.() ?? []), ...(containersNavigation?.() ?? [])],
     createStrip: (host) => mountShellStrip({
       ...host, layout, stage: core.stage,
       listWidth: () => cssPixels(core.stage, "--sh-min-list", 260),
-      gap: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
-      inset: () => windowEdges === "cards" ? cssPixels(core.stage, "--sh-window-gap", 12) : 0,
       minWidth: (item) => {
         const definition = registry.get(item.target);
         if (definition?.interactive) return cssPixels(core.stage, "--sh-min-terminal", 400);
@@ -273,7 +283,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
       ...(icon ? { icon } : {}),
       open: (where: import("./registry").WindowPlacement) => mounted.open(target, where),
     })),
-    { group: "Machines", title: "Add hosts", label: "Add hosts", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
+    { group: "Hosts", title: "Add hosts", label: "Add hosts", hint: "", glyph: "+", open: (where) => mounted.open(addHostTarget, where) },
     ...(mounted.phone() ? [] : mounted.commands().map(({ label, icon, run }) => ({ group: "Window", title: label, label, hint: "this window", glyph: "", icon, open: run }))),
     ...(quick?.available() ? [
       { group: "Window", title: "Toggle quick terminal", label: "Toggle quick terminal", hint: bindingLabel("toggle-follow-terminal"), glyph: "", icon: ICON.terminal, before: takeAnchor, open: () => quick?.toggle(picked, giveAnchor()) },
@@ -288,9 +298,23 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     ] : []),
   ]);
   phone.update();
+  let gone = false;
+  // `infraternal windows` from a host puts sessions on this screen when this is the device in use (D493).
+  // Loaded when idle, like the nudge below: it adds nothing to the first screen.
+  let stopWindowRequests: (() => void) | undefined;
+  whenIdle(() => {
+    void onDemand(() => import("./window-requests.on-demand")).then(({ startWindowRequests }) => {
+      if (gone) return;
+      stopWindowRequests = startWindowRequests({
+        connection, layout, stage: core.stage, focus: mounted.focus, tile: mounted.tile, reveal: mounted.reveal,
+        say: (message) => { core.toast.show({ message, tone: "ok" }); },
+        title: (target) => consoleNavigation(services.console).find((row) => row.target.ref === target.ref && row.target.kind === target.kind)?.name
+          ?? registry.get(target)?.title ?? target.kind,
+      });
+    }, () => undefined);
+  });
   // The Add to Home Screen nudge (an iPhone Safari tab, from the second visit, at a calm moment) and the `#install` link. Loaded when idle: off the first screen.
   let stopNudge: (() => void) | undefined;
-  let gone = false;
   whenIdle(() => {
     void onDemand(() => import("./home-nudge.on-demand")).then(({ startHomeNudge }) => {
       if (!gone) stopNudge = startHomeNudge(mounted.root, new URLSearchParams(location.search).get("nudge") === "1", openedAtInstall);
@@ -302,6 +326,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     dispose() {
       gone = true;
       stopNudge?.();
+      stopWindowRequests?.();
       offPalette();
       offGo();
       offHosts();

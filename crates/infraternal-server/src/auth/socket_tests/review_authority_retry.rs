@@ -60,7 +60,6 @@ fn wall() -> Duration {
 /// for a full session and then run the frame after the session's end.
 #[tokio::test]
 async fn session_expiring_during_the_wait_is_not_revived_or_served() {
-    let _guard = SERIAL.lock().await;
     let (f, address, server) =
         socket_fixture_from_fixture(fixture().await, Some(Duration::from_millis(25))).await;
     let mut socket = welcome(address, &f, "expiry during wait").await;
@@ -104,7 +103,6 @@ async fn session_expiring_during_the_wait_is_not_revived_or_served() {
 /// abandoning a blocked UPDATE on a fresh connection every retry.
 #[tokio::test]
 async fn renewing_retries_do_not_drain_the_pool_during_a_write_stall() {
-    let _guard = SERIAL.lock().await;
     let dir = std::env::temp_dir().join(format!("infraternal-review240-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let options = SqliteConnectOptions::new()

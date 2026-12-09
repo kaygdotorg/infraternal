@@ -63,7 +63,7 @@ export async function mountDeviceApproval(
   }
   if (!code || !isApprovalName(code, listed)) {
     renderError(host, join, join
-      ? "This link is incomplete. Run infraternal up again on the machine, or tap Join device again on the phone."
+      ? "This link is incomplete. Run infraternal up again on the host, or tap Join device again on the phone."
       : "This sign-in link is incomplete. Ask the person who started it to run infraternal sign-in again.");
     return;
   }
@@ -98,8 +98,8 @@ const BACK = `<button class="auth-text-button" id="device-approval-back" type="b
 export function mountDeviceApprovalSuccess(host: HTMLElement, approved: Approved = { kind: "sign_in" }): void {
   const join = approved.kind === "join_machine";
   const phone = approved.device !== undefined;
-  const title = !join || phone ? "Device approved" : "Machine approved";
-  host.innerHTML = `<section class="auth-screen" aria-label="${phone ? "Device approved" : join ? "Machine approved" : "Device sign-in approved"}">
+  const title = !join || phone ? "Device approved" : "Host approved";
+  host.innerHTML = `<section class="auth-screen" aria-label="${phone ? "Device approved" : join ? "Host approved" : "Device sign-in approved"}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <h1 id="device-approval-title">${title}</h1>
@@ -110,18 +110,18 @@ export function mountDeviceApprovalSuccess(host: HTMLElement, approved: Approved
   host.querySelector<HTMLElement>(".auth-lede")!.textContent = phone
     ? `${approved.device} connects by itself now.`
     : join
-      ? "Return to the terminal. It will finish adding this machine."
+      ? "Return to the terminal. It will finish adding this host."
       : "Return to the terminal. It will finish saving this device's credential.";
   host.querySelector<HTMLButtonElement>("#device-approval-back")?.addEventListener("click", () => approved.back?.());
 }
 
 /** Show the pending request lookup and return the status text for a cooldown. */
 function renderChecking(host: HTMLElement, join: boolean): HTMLElement {
-  host.innerHTML = `<section class="auth-screen" aria-label="${join ? "Add machine approval" : "Device sign-in approval"}">
+  host.innerHTML = `<section class="auth-screen" aria-label="${join ? "Add host approval" : "Device sign-in approval"}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
-      <h1 id="device-approval-title">${join ? "Add a machine" : "Approve device sign-in"}</h1>
-      <p class="auth-lede">${join ? "Checking the machine that asked to join…" : "Checking the requested device and access…"}</p>
+      <h1 id="device-approval-title">${join ? "Add a host" : "Approve device sign-in"}</h1>
+      <p class="auth-lede">${join ? "Checking the host that asked to join…" : "Checking the requested device and access…"}</p>
       <p class="auth-loading" role="status" aria-live="polite">Checking request…</p>
     </section>
   </section>`;
@@ -180,25 +180,25 @@ function renderReview(
  * ever set as text; the server is the page's own address, which the machine cannot choose.
  */
 function renderJoinReview(host: HTMLElement, code: string, review: JoinApprovalReview, hooks: ApprovalHooks): void {
-  host.innerHTML = `<section class="auth-screen" aria-label="Add machine approval">
+  host.innerHTML = `<section class="auth-screen" aria-label="Add host approval">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>
       <h1 id="device-approval-title" class="device-approval-title"></h1>
-      <p class="auth-lede">A machine asked to join. Check it is yours, then approve it with your passkey.</p>
+      <p class="auth-lede">A host asked to join. Check it is yours, then approve it with your passkey.</p>
       ${CODE_BLOCK}
       <div class="device-approval-kv" id="device-approval-facts"></div>
       <label class="auth-check"><input id="device-approval-code-match" type="checkbox" /><span>I checked that the code and key match my terminal</span></label>
-      <p class="device-approval-note">Only approve a machine you started this on. Closing this page leaves it pending until it expires.</p>
+      <p class="device-approval-note">Only approve a host you started this on. Closing this page leaves it pending until it expires.</p>
       ${ACTION_BLOCK}
     </section>
   </section>`;
 
   host.querySelector<HTMLElement>("#device-approval-title")!.textContent = `Add ${review.hostname} to ${location.host}`;
   host.querySelector<HTMLOutputElement>("#device-approval-code")!.textContent = code;
-  const facts = createKeyValueList("Machine to add");
+  const facts = createKeyValueList("Host to add");
   facts.set([
     { key: "Runs as", value: review.mode === "system" ? "System service" : review.mode === "user" ? "User service" : "Phone or tablet (joins the mesh; no terminals)" },
-    { key: "Machine key", value: shortFingerprint(review.keyFingerprint), copy: review.keyFingerprint },
+    { key: "Host key", value: shortFingerprint(review.keyFingerprint), copy: review.keyFingerprint },
   ]);
   host.querySelector<HTMLElement>("#device-approval-facts")!.append(facts.root);
   wireApproval(host, code, { kind: "join_machine" }, hooks, facts.dispose);
@@ -303,7 +303,7 @@ function wireApproval(host: HTMLElement, code: string, approved: Approved, hooks
 
 /** A request that cannot be approved: what happened and what to do, with the way back when the Inbox opened it. */
 function renderError(host: HTMLElement, join: boolean, message: string, back?: () => void): void {
-  const title = join ? "Can't add this machine" : "Device sign-in unavailable";
+  const title = join ? "Can't add this host" : "Device sign-in unavailable";
   host.innerHTML = `<section class="auth-screen" aria-label="${title}">
     <section class="auth-card auth-signin ui-overlay-surface" aria-labelledby="device-approval-title">
       <div class="auth-mark">${BRAND_MARK}<span>infraternal</span></div>

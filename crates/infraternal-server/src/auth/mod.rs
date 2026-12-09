@@ -80,7 +80,7 @@ mod wraps;
 pub(crate) use action_tap::{TapAction, require_tap_tx};
 /// 32 random bytes, base64url: an unguessable single-use capability id.
 pub(crate) use crypto::random as random_capability;
-use crypto::{constant_prf_input, prf_salt, random, recovery_hash};
+use crypto::{constant_prf_input, prf_salt, random};
 pub(crate) use crypto::{hash, session_incarnation};
 #[cfg(feature = "remote")]
 pub(crate) use http::cookie as session_cookie_from_headers;
@@ -145,6 +145,20 @@ impl PromotionApproval {
     /// Credential evidence the writer checks under the SQLite writer lock.
     pub(crate) const fn passkey(&self) -> &VerifiedPasskey {
         &self.passkey
+    }
+
+    /// A test approval for `attempt` by `user`, for tests of what holds and spends one.
+    #[cfg(test)]
+    pub(crate) fn fixture(attempt: Uuid, user: &str) -> Self {
+        Self {
+            attempt,
+            passkey: VerifiedPasskey {
+                user: user.to_owned(),
+                credential: "fixture".to_owned(),
+                verified_at: 0,
+                expires: i64::MAX,
+            },
+        }
     }
 }
 
@@ -239,6 +253,11 @@ pub enum Error {
     Throttled,
     #[error("enrollment unavailable")]
     RemoteUnavailable,
+    /// A machine join cannot be approved while host connections (the CA) are
+    /// locked: nothing could sign its certificate (#799). The request stays
+    /// open, so the same link works after an unlock.
+    #[error("host connections are locked")]
+    JoinCaLocked,
     /// The QR unlock relay refused the call (#609).
     #[cfg(feature = "secrets")]
     #[error("unlock request refused")]
@@ -372,6 +391,8 @@ pub struct Auth {
     inbox_role_changes: Arc<account_events::AccountEvents>,
     /// Cap long requests even when clients reuse a valid capability.
     join_approval_waiters: Arc<tokio::sync::Semaphore>,
+    /// How many Argon2 recovery hashes and checks may run at once; every clone shares it.
+    kdf: crypto::KdfBudget,
     /// Budget for unattended joins, independent of sign-in and approvals.
     #[cfg(feature = "remote")]
     join_key_rate: Arc<Mutex<join_key_rate::JoinKeyRate>>,
@@ -574,6 +595,7 @@ impl Auth {
             inbox_changes: Arc::default(),
             inbox_role_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
+            kdf: crypto::KdfBudget::new(),
             #[cfg(feature = "remote")]
             join_key_rate: Arc::default(),
             #[cfg(feature = "remote")]

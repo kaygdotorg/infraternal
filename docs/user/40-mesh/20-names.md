@@ -1,21 +1,21 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Role: user guide for mesh DNS (machine names, suffixes, privacy/answer codes, Linux split DNS and /etc/hosts fallback, macOS /etc/resolver). Published at /docs/mesh/names/. -->
+<!-- Role: user guide for mesh DNS (host names, suffixes, privacy/answer codes, Linux split DNS and /etc/hosts fallback, macOS /etc/resolver). Published at /docs/mesh/names/. -->
 # Mesh DNS
 
-Every machine on the mesh gets a DNS name so you can reach it by name from any program without remembering IP addresses.
+Every host on the mesh gets a DNS name so you can reach it by name from any program without remembering IP addresses.
 
 > [!NOTE] What works today
-> **Works:** resolving reachable machines under `<host>.<suffix>` and `<host>.internal`, split DNS on Linux (`systemd-resolved`, `NetworkManager` dnsmasq, or `/etc/hosts` fallback) and macOS (`/etc/resolver`), and privacy-preserving answers.
+> **Works:** resolving reachable hosts under `<host>.<suffix>` and `<host>.internal`, split DNS on Linux (`systemd-resolved`, `NetworkManager` dnsmasq, or `/etc/hosts` fallback) and macOS (`/etc/resolver`), and privacy-preserving answers.
 > **Planned:** changing the custom suffix from Settings › Mesh › Names.
 
-## Machine names and suffixes
+## Host names and suffixes
 
-Every mesh node runs a local DNS resolver that answers for the machines it is allowed to reach, as well as its own name.
+Every mesh node runs a local DNS resolver that answers for the hosts it is allowed to reach, as well as its own name.
 
-- **Default suffix:** the domain in the server's configured origin, so a server at `ssh.kayg.org` gives a machine named `web` the name `web.ssh.kayg.org`. If the server has no domain, the default is `internal`, so the name is `web.internal`.
-- **`.internal` names:** every machine also resolves as `<host>.internal`, including when the server domain or a custom suffix is the default.
-- **Custom suffix:** when your mesh uses a custom suffix, every machine resolves under `<host>.<suffix>` as well as `<host>.internal`, so existing scripts and bookmarks keep working.
-- **IPv4 and IPv6:** positive answers carry a 30-second cache lifetime (TTL) and negative answers carry a 5-second TTL so newly added machines become reachable quickly. A machine running IPv4-only returns an `A` record and an empty `AAAA` answer so clients do not stall waiting on an unreachable IPv6 address.
+- **Default suffix:** the domain in the server's configured origin, so a server at `ssh.kayg.org` gives a host named `web` the name `web.ssh.kayg.org`. If the server has no domain, the default is `internal`, so the name is `web.internal`.
+- **`.internal` names:** every host also resolves as `<host>.internal`, including when the server domain or a custom suffix is the default.
+- **Custom suffix:** when your mesh uses a custom suffix, every host resolves under `<host>.<suffix>` as well as `<host>.internal`, so existing scripts and bookmarks keep working.
+- **IPv4 and IPv6:** positive answers carry a 30-second cache lifetime (TTL) and negative answers carry a 5-second TTL so newly added hosts become reachable quickly. A host running IPv4-only returns an `A` record and an empty `AAAA` answer so clients do not stall waiting on an unreachable IPv6 address.
 
 ### Search domain
 
@@ -25,12 +25,12 @@ If you want bare host names (such as `ssh web`) to complete with the mesh suffix
 
 ## Privacy and answer codes
 
-Each machine's resolver holds only the names of peers that Access allows it to reach.
+Each host's resolver holds only the names of peers that Access allows it to reach.
 
 | Query | Answer | Why |
 |---|---|---|
-| A reachable machine in a mesh zone | `A` / `AAAA` record | Normal resolution for peers you may reach. |
-| A missing name, or a machine this node may not reach | `NXDOMAIN` | Hidden names look identical to nonexistent names; nothing reveals that a restricted machine exists. |
+| A reachable host in a mesh zone | `A` / `AAAA` record | Normal resolution for peers you may reach. |
+| A missing name, or a host this node may not reach | `NXDOMAIN` | Hidden names look identical to nonexistent names; nothing reveals that a restricted host exists. |
 | A query from another peer to this node's resolver | `NXDOMAIN` | A peer cannot learn names from another node's view. |
 | Any name outside the mesh zones (or non-`IN` class) | `REFUSED` | Non-authoritative refusal tells your system resolver to move on at once instead of timing out. |
 | Unsupported opcode or malformed question count | `NOTIMP` / `FORMERR` | Every well-formed query receives an immediate answer rather than silence. |

@@ -126,7 +126,7 @@ struct ApprovalStep: View {
         ) {
             if model.screen == .approving, let approval = model.approval {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("The page must show this machine key")
+                    Text("The page must show this host key")
                         .font(TypeRole.label)
                         .foregroundStyle(Ink.secondary)
                     Text(approval.machineKey)

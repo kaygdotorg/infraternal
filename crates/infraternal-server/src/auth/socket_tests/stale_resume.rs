@@ -70,7 +70,6 @@ async fn wait_inactive(pool: &sqlx::SqlitePool, connection_id: &[u8; 16]) {
 /// The right token after the window: one socket, one fresh Welcome with a new id; the old connection is never revived.
 #[tokio::test]
 async fn expired_resume_is_welcomed_fresh_on_the_same_socket() {
-    let _serial = SERIAL.lock().await;
     let (f, address, server) = socket_fixture().await;
     let cookie = format!("__Host-infraternal={}", f.session);
     let (mut first, _) = connect_async(test_ws_request(address, &cookie))
@@ -147,7 +146,6 @@ async fn expired_resume_is_welcomed_fresh_on_the_same_socket() {
 /// zero, not close the socket as an input cursor ahead of the writer.
 #[tokio::test]
 async fn attach_sent_behind_a_stale_resume_gets_the_fresh_writer() {
-    let _serial = SERIAL.lock().await;
     let f = fixture().await;
     let session_id = [0x93; 16];
     sqlx::query("INSERT INTO terminal_sessions(id,user_id,created_at,last_seen) VALUES(?,?,1,1)")

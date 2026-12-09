@@ -1018,7 +1018,7 @@ impl Session {
 fn open_host_sessions(
     configs: Vec<Config>,
     history: usize,
-    host: std::sync::Arc<crate::terminal_memory::HostBudget>,
+    host: &std::sync::Arc<crate::terminal_memory::HostBudget>,
 ) -> io::Result<(Vec<Session>, Vec<io::Error>)> {
     let mut sessions = Vec::with_capacity(configs.len());
     let mut refusals = Vec::new();
@@ -1133,7 +1133,7 @@ pub fn run_host_accounted(
     for config in &mut configs {
         config.ring_capacity = config.ring_capacity.min(ring_budget);
     }
-    let (sessions, refusals) = open_host_sessions(configs, history, native)?;
+    let (sessions, refusals) = open_host_sessions(configs, history, &native)?;
     for error in refusals {
         eprintln!("session open failed: {error}");
     }
@@ -1155,7 +1155,7 @@ fn host_pool_bytes(available: usize, cgroup_limit: Option<usize>) -> usize {
     (usable / HOST_NATIVE_POOL_FRACTION).clamp(HOST_NATIVE_POOL_MIN, HOST_NATIVE_POOL_MAX)
 }
 
-/// MemAvailable, or the tightest cgroup limit when that is lower. Read once
+/// `MemAvailable`, or the tightest cgroup limit when that is lower. Read once
 /// at host start; a missing or unreadable source falls back to the minimum.
 fn usable_memory() -> Option<usize> {
     let available = std::fs::read_to_string("/proc/meminfo")
@@ -1538,11 +1538,12 @@ mod tests {
             ring: Ring,
             terminal: Terminal,
         }
-        fn next(seed: &mut u64) -> u64 {
+        /// One xorshift64 step, as an index source (the host is 64-bit, so nothing is lost).
+        fn next(seed: &mut u64) -> usize {
             *seed ^= *seed << 13;
             *seed ^= *seed >> 7;
             *seed ^= *seed << 17;
-            *seed
+            usize::try_from(*seed).unwrap()
         }
 
         let host = crate::terminal_memory::HostBudget::new(CAP, SESSION_SCREEN_BYTES);
@@ -1571,15 +1572,15 @@ mod tests {
                     }
                 }
                 1 if !sessions.is_empty() => {
-                    let index = next(&mut seed) as usize % sessions.len();
+                    let index = next(&mut seed) % sessions.len();
                     if let Some(session) = sessions[index].as_mut() {
-                        let length = 1 + next(&mut seed) as usize % output.len();
+                        let length = 1 + next(&mut seed) % output.len();
                         session.terminal.process(&output[..length]);
                         session.ring.append(&output[..length]).unwrap();
                     }
                 }
                 _ if !sessions.is_empty() => {
-                    let index = next(&mut seed) as usize % sessions.len();
+                    let index = next(&mut seed) % sessions.len();
                     sessions[index] = None;
                 }
                 _ => {}
@@ -1628,7 +1629,7 @@ mod tests {
         let mut refused_config = config.clone();
         refused_config.session = [0x72; 16];
         let (mut sessions, mut refusals) =
-            open_host_sessions(vec![config, refused_config], 64 * 1024, host.clone()).unwrap();
+            open_host_sessions(vec![config, refused_config], 64 * 1024, &host).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(refusals.len(), 1);
         let error = refusals.pop().unwrap();
@@ -1966,7 +1967,7 @@ mod tests {
             !session.housekeeping().unwrap(),
             "final status was still queued"
         );
-        assert!(!session.peers[0].pending.is_empty());
+        assert_ne!(session.peers[0].pending.len(), 0);
         client.read_exact(&mut vec![0; filled]).unwrap();
         assert!(session.housekeeping().unwrap());
         let expected = Frame::ProgramStatus(session.pty.program_status.records.snapshot())
@@ -2033,7 +2034,7 @@ mod tests {
     fn j1692_session_ledger_counts_retained_status() {
         let (mut session, _client, _state) = ack_fixture(99);
         let before = session.allocated_bytes();
-        let (_, added) = crate::heap_accounting::measure(|| {
+        let ((), added) = crate::heap_accounting::measure(|| {
             scan_program_status(&mut session.pty, b"\x1b]7501;state=done:id=build\x07", true);
         });
         assert!(added.bytes > 0);

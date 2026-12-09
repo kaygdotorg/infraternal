@@ -29,9 +29,9 @@ async fn deadlines(f: &Fixture) -> (i64, i64) {
         .unwrap()
 }
 
+/// Recovery restart after expiry starts a new wait and notifies.
 #[tokio::test]
 async fn recovery_restart_after_expiry_starts_a_new_wait_and_notifies() {
-    let _guard = SERIAL.lock().await;
     for action in ["recovery-start", "recovery-resume"] {
         let f = fixture_v2().await;
         let mut events = f.auth.recovery_events(&f.user);
@@ -69,9 +69,9 @@ async fn recovery_restart_after_expiry_starts_a_new_wait_and_notifies() {
     }
 }
 
+/// Recovery restart while pending preserves both deadlines even with session.
 #[tokio::test]
 async fn recovery_restart_while_pending_preserves_both_deadlines_even_with_session() {
-    let _guard = SERIAL.lock().await;
     for action in ["recovery-start", "recovery-resume"] {
         let f = fixture_v2().await;
         let old = attempt(&f, action, NOW, false).await;
@@ -115,9 +115,9 @@ async fn recovery_restart_while_pending_preserves_both_deadlines_even_with_sessi
     }
 }
 
+/// Recovery restart after cancel starts a new wait and notifies.
 #[tokio::test]
 async fn recovery_restart_after_cancel_starts_a_new_wait_and_notifies() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     let old = attempt(&f, "recovery-start", NOW, false).await;
     f.auth.recovery_cancel(&f.session, NOW + DAY).await.unwrap();
@@ -146,9 +146,9 @@ async fn recovery_restart_after_cancel_starts_a_new_wait_and_notifies() {
     );
 }
 
+/// Recovery restart uses persisted server time after clock rollback.
 #[tokio::test]
 async fn recovery_restart_uses_persisted_server_time_after_clock_rollback() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     attempt(&f, "recovery-start", NOW, false).await;
     // Model a later server observation persisted by API-key authorization before restart.
@@ -169,10 +169,10 @@ async fn recovery_restart_uses_persisted_server_time_after_clock_rollback() {
     assert_eq!(deadlines(&f).await, (NOW + 3 * DAY, NOW + 4 * DAY));
 }
 
+/// Recovery elapsed forward step cannot release the envelope.
 // Separate elapsed time from wall time: advancing wall time must grant no authority.
 #[tokio::test]
 async fn recovery_elapsed_forward_step_cannot_release_the_envelope() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     f.auth
         .test_recovery_elapsed
@@ -187,9 +187,9 @@ async fn recovery_elapsed_forward_step_cannot_release_the_envelope() {
     );
 }
 
+/// Recovery elapsed status and boundaries ignore both clock steps.
 #[tokio::test]
 async fn recovery_elapsed_status_and_boundaries_ignore_both_clock_steps() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     let elapsed = |seconds| {
         f.auth
@@ -243,9 +243,9 @@ async fn recovery_elapsed_status_and_boundaries_ignore_both_clock_steps() {
     );
 }
 
+/// Recovery elapsed restart retains only recorded progress.
 #[tokio::test]
 async fn recovery_elapsed_restart_retains_only_recorded_progress() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     f.auth
         .test_recovery_elapsed
@@ -288,7 +288,6 @@ async fn recovery_elapsed_restart_retains_only_recorded_progress() {
 #[tokio::test]
 /// Verify that recovery completion rechecks its elapsed delay after waiting for the writer.
 async fn recovery_elapsed_completion_rechecks_delay_inside_writer_transaction() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     f.auth
         .test_recovery_elapsed
@@ -365,9 +364,9 @@ async fn recovery_elapsed_completion_rechecks_delay_inside_writer_transaction() 
     assert!(f.auth.session(&f.session, NOW - DAY).await.is_err());
 }
 
+/// Recovery elapsed subsecond start never rounds the wait down.
 #[tokio::test]
 async fn recovery_elapsed_subsecond_start_never_rounds_the_wait_down() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     let elapsed = |ticks| {
         f.auth
@@ -407,9 +406,9 @@ async fn recovery_elapsed_subsecond_start_never_rounds_the_wait_down() {
     );
 }
 
+/// Recovery status never restarts and uses only server elapsed time.
 #[tokio::test]
 async fn recovery_status_never_restarts_and_uses_only_server_elapsed_time() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     f.auth
         .test_recovery_elapsed
@@ -454,9 +453,9 @@ async fn recovery_status_never_restarts_and_uses_only_server_elapsed_time() {
     assert_eq!(rows, 0);
 }
 
+/// Recovery elapsed is checkpointed without client checks.
 #[tokio::test]
 async fn recovery_elapsed_is_checkpointed_without_client_checks() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     f.auth
         .test_recovery_elapsed
@@ -486,9 +485,9 @@ async fn recovery_elapsed_is_checkpointed_without_client_checks() {
     .expect("idle recovery progress must survive a restart");
 }
 
+/// Recovery shutdown flush and restarts credit only measured progress.
 #[tokio::test]
 async fn recovery_shutdown_flush_and_restarts_credit_only_measured_progress() {
-    let _guard = SERIAL.lock().await;
     let f = fixture_v2().await;
     f.auth
         .test_recovery_elapsed

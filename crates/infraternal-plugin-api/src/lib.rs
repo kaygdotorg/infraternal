@@ -38,6 +38,8 @@ macro_rules! primary_address {
 pub mod action;
 #[cfg(unix)]
 pub mod cli_alias;
+/// The words for a user service and the system service, and the command that moves between them (#795).
+pub mod install_scope;
 /// Private enrollment backups for native uninstall.
 #[cfg(unix)]
 pub mod uninstall_state;
@@ -201,7 +203,7 @@ pub const CORE_API_ACTIONS: &[ActionDef] = &[
         summary: "List your terminal sessions on the server.",
         instructions: &[
             "Read the current person's server session snapshot.",
-            "From a saved shell, run `infraternal sessions local --json` to list saved sessions on that machine.",
+            "From a saved shell, run `infraternal sessions local --json` to list saved sessions on that host.",
         ],
         input: SchemaRef("Empty"),
         output: SchemaRef("sessions.snapshot"),

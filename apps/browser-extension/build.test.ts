@@ -38,8 +38,11 @@ test("both unsigned inputs are reproducible and the Firefox website feed can adv
 
     const older = await Bun.file(join(n, "firefox", "manifest.json")).json();
     const newer = await Bun.file(join(next, "firefox", "manifest.json")).json();
-    expect(older.optional_host_permissions).toEqual([]);
-    expect(newer.optional_host_permissions).toEqual([]);
+    // One package for any server: no host access at install, only the bound of what setup may ask for.
+    expect(older.optional_host_permissions).toEqual(["https://*/*"]);
+    expect(newer.optional_host_permissions).toEqual(["https://*/*"]);
+    expect(older.host_permissions).toBeUndefined();
+    expect(older.permissions).toEqual(["scripting", "storage", "activeTab"]);
     expect(older.browser_specific_settings.gecko.update_url).toBe(feed);
     expect(newer.browser_specific_settings.gecko.update_url).toBe(feed);
     expect(older.browser_specific_settings.gecko.id).toBe(addonId);

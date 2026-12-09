@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { describe, expect, test } from "bun:test";
 import { awaitingFresh, foldEvent, pendingTarget, type BootstrapEvent, type FailureDetail, type FailureKind } from "../../provisioning-client";
-import { authLabel, failureDiagnostics, failureLine, guideFor, looksLikeSshConfig, matchListed, parseSshConfig, parseTarget, stagesOf } from "./model";
+import { authLabel, failureDiagnostics, failureLine, guideFor, looksLikeSshConfig, matchListed, parseSshConfig, parseTarget, stagesOf, webInstallWizardUrl } from "./model";
+import { releaseChannel } from "../../build-version";
+import { parseInstallWizardQuery } from "../../../install-release";
 
 const event = (step: BootstrapEvent["step"], extra: Partial<BootstrapEvent> = {}): BootstrapEvent => ({ sequence: 1, target: "h", attempt: 1, step, message: `${step} message`, elapsed_ms: 1, log_tail: [], ...extra });
 const fold = (...events: BootstrapEvent[]) => events.reduce(foldEvent, pendingTarget());
@@ -95,9 +97,12 @@ describe("guideFor", () => {
 });
 
 describe("parseTarget", () => {
-  test("reads user, host and port", () => {
+  test("reads user, host and port: user@host, host, user@host:port, IPv4 and bracketed IPv6", () => {
     expect(parseTarget("kayg@o1.example:2222")).toEqual({ user: "kayg", host: "o1.example", port: 2222 });
     expect(parseTarget("o1")).toEqual({ user: undefined, host: "o1", port: undefined });
+    expect(parseTarget("kayg@o2")).toEqual({ user: "kayg", host: "o2", port: undefined });
+    expect(parseTarget("10.0.0.2")).toEqual({ user: undefined, host: "10.0.0.2", port: undefined });
+    expect(parseTarget("root@[fd00::2]:22")).toEqual({ user: "root", host: "[fd00::2]", port: 22 });
     expect(parseTarget("root@[fe80::1]:22")?.host).toBe("[fe80::1]");
   });
   test("reads a pasted ssh command into the same fields", () => {
@@ -127,11 +132,11 @@ describe("parseTarget", () => {
     expect(parseTarget("http://host")).toBeUndefined();
     expect(parseTarget("sshfoo user@host")).toBeUndefined();
   });
-  test("refuses what cannot name a host", () => {
-    expect(parseTarget("two words")).toBeUndefined();
-    expect(parseTarget("host:99999")).toBeUndefined();
-    expect(parseTarget("-oProxyCommand=x")).toBeUndefined();
-    expect(parseTarget("")).toBeUndefined();
+  // Partial tokens (`kayg@`, `@o2`) must be refused, not guessed, so the wizard waits or shows the hint.
+  test("refuses what cannot name a host, including partial and malformed tokens", () => {
+    for (const token of ["two words", "host:99999", "-oProxyCommand=x", "", "kayg@", "@o2", "o2:0", "o2:70000", "kayg@@o2"]) {
+      expect(parseTarget(token)).toBeUndefined();
+    }
   });
 });
 
@@ -187,20 +192,6 @@ test("only a completed canonical host identity becomes terminal authority", () =
   expect((fold(event("done", { host_id: "worker" } as Partial<BootstrapEvent>)) as { hostId?: string }).hostId).toBeUndefined();
   const ready = fold(event("done", { host_id: id } as Partial<BootstrapEvent>));
   expect((foldEvent(ready, event("check", { attempt: 2 })) as { hostId?: string }).hostId).toBeUndefined();
-});
-
-describe("parseTarget", () => {
-  test("accepts user@host, host, user@host:port, IPv4 and bracketed IPv6 with an optional port", () => {
-    expect(parseTarget("kayg@o2")).toEqual({ user: "kayg", host: "o2", port: undefined });
-    expect(parseTarget("o2")).toEqual({ user: undefined, host: "o2", port: undefined });
-    expect(parseTarget("kayg@o2:2222")).toEqual({ user: "kayg", host: "o2", port: 2222 });
-    expect(parseTarget("10.0.0.2")).toEqual({ user: undefined, host: "10.0.0.2", port: undefined });
-    expect(parseTarget("root@[fd00::2]:22")).toEqual({ user: "root", host: "[fd00::2]", port: 22 });
-  });
-
-  test("rejects partial and malformed tokens, so they wait or show the hint", () => {
-    for (const token of ["kayg@", "@o2", "my host", "o2:0", "o2:70000", "kayg@@o2", ""]) expect(parseTarget(token)).toBeUndefined();
-  });
 });
 
 describe("matchListed", () => {
@@ -287,7 +278,7 @@ test("early terminal publication selects only its canonical host-bound shim sess
 /** #433 P3: the takeover failure page preserves the server's cause and close state. */
 test("takeover failures show the trusted manager and terminal messages unchanged", () => {
   for (const [exit_status, message] of [
-    [73, "This machine has an infraternal agent from an earlier setup, but Take over could not confirm that only its own terminals were using it. No terminal was closed, and the old install's files were kept. Try again."],
+    [73, "This host has an infraternal agent from an earlier setup, but Take over could not confirm that only its own terminals were using it. No terminal was closed, and the old install's files were kept. Try again."],
     [74, "Take over closed the terminals you confirmed, but could not confirm that the old infraternal agent was no longer in use. The old install's files were kept, and those terminals stay closed. Try again."],
     [75, "This install or its open terminals changed since you reviewed them, so no terminal was closed and the old install was left as it was found. Try again to review it before taking over."],
     [79, "A terminal you confirmed would not close, so Take over stopped. Some terminals may already be closed; any that closed stay closed. The old install was put back as it was. Try again."],
@@ -316,4 +307,40 @@ test("manager failures without exit status have a generic setup headline and ret
     expect(failureLine(failure)).toBe("Installing on the host didn't finish");
     expect(guide.fix).toBe("retry");
   }
+});
+
+describe("web install wizard link (#799)", () => {
+  /** What the wizard page starts with when opened from `url`. */
+  const opened = (url: string) => parseInstallWizardQuery(new URL(url).search);
+
+  test("carries the server, and nothing it does not know", () => {
+    const url = webInstallWizardUrl("https://ssh.example.org");
+    expect(url.startsWith("https://infraternal.com/install/?")).toBe(true);
+    expect(opened(url)).toMatchObject({ mode: "join", server: "https://ssh.example.org", channel: "stable", platform: "linux" });
+  });
+
+  test("an edge server sends the person to edge, so the command installs a release that exists", () => {
+    expect(opened(webInstallWizardUrl("https://ssh.example.org:8443", { channel: "edge" }))).toMatchObject({ channel: "edge", server: "https://ssh.example.org:8443" });
+  });
+
+  test("a host found to be a Mac opens the wizard on macOS", () => {
+    expect(opened(webInstallWizardUrl("https://ssh.example.org", { channel: "edge", platform: "macos" }))).toMatchObject({ platform: "macos", channel: "edge" });
+  });
+
+  test("an origin that is not plain https is left out", () => {
+    expect(opened(webInstallWizardUrl("http://ssh.example.org/path")).server).toBe("");
+  });
+});
+
+describe("releaseChannel (#799)", () => {
+  test("names the channel of a signed release version", () => {
+    expect(releaseChannel("edge-20261207T145146Z")).toBe("edge");
+    expect(releaseChannel("1.2.3")).toBe("stable");
+  });
+
+  test("knows nothing outside a release", () => {
+    expect(releaseChannel("")).toBeUndefined();
+    expect(releaseChannel("edge-latest")).toBeUndefined();
+    expect(releaseChannel(undefined)).toBeUndefined();
+  });
 });

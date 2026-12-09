@@ -93,9 +93,9 @@ async fn replacement(f: &Fixture, start: &Value, now: i64) -> Result<String> {
         .await
 }
 
+/// Reviewer disk cancel complete races.
 #[tokio::test]
 async fn reviewer_disk_cancel_complete_races() {
-    let _guard = SERIAL.lock().await;
     for _ in 0..8 {
         let (f, path) = disk_fixture().await;
         let (token, ready, _) = v2_start(&f, NOW).await;
@@ -136,9 +136,9 @@ async fn reviewer_disk_cancel_complete_races() {
     println!("REVIEW disk cancellation/completion: 8 races, exactly one committed outcome each");
 }
 
+/// Reviewer disk restart and concurrent resume.
 #[tokio::test]
 async fn reviewer_disk_restart_and_concurrent_resume() {
-    let _guard = SERIAL.lock().await;
     let (mut f, path) = disk_fixture().await;
     let (old, _, _) = v2_start(&f, NOW).await;
     f.auth.pool.close().await;
@@ -189,7 +189,6 @@ async fn reviewer_http_expired_ceremony_cannot_complete_after_writer_wait() {
 
 /// Check that waiting for the database writer cannot extend a recovery completion deadline.
 async fn expired_finish_after_writer_wait(ceremony_expires: bool) {
-    let _guard = SERIAL.lock().await;
     let (f, path) = disk_fixture().await;
     f.auth
         .test_recovery_elapsed
@@ -303,9 +302,9 @@ async fn expired_finish_after_writer_wait(ceremony_expires: bool) {
     std::fs::remove_file(path).unwrap();
 }
 
+/// Reviewer server clock rollback preserves duration and projects estimated date.
 #[tokio::test]
 async fn reviewer_server_clock_rollback_preserves_duration_and_projects_estimated_date() {
-    let _guard = SERIAL.lock().await;
     let (f, path) = disk_fixture().await;
     let (_, ready, _) = v2_start(&f, NOW).await;
     let (_, again, delay) = v2_start(&f, NOW - 3600).await;
@@ -324,9 +323,9 @@ async fn reviewer_server_clock_rollback_preserves_duration_and_projects_estimate
     );
 }
 
+/// Reviewer HTTP denials and recovery admission.
 #[tokio::test]
 async fn reviewer_http_denials_and_recovery_admission() {
-    let _guard = SERIAL.lock().await;
     let (f, path) = disk_fixture().await;
     let app = router(f.auth.clone());
     let wrong = B64.encode([7u8; 32]);

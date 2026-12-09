@@ -1157,7 +1157,7 @@ func peerGroupsSeparateTheServerLink() async {
     report.expect(groups.reachable.map(\.label) == ["machine-250"], "the last reachable peer leads")
     report.expect(groups.noPath.count == 249, "a configured endpoint is not a working path")
     let byName = MeshPeerGroups(peers: peers, query: " MACHINE-250 ")
-    report.expect(byName.reachable.count == 1 && byName.noPath.isEmpty, "filter on a machine name")
+    report.expect(byName.reachable.count == 1 && byName.noPath.isEmpty, "filter on a host name")
     let byAddress = MeshPeerGroups(peers: peers, query: "10.254.0.2")
     report.expect(byAddress.reachable.count == 1, "a named peer also matches its address")
     report.expect(byName.summary == groups.summary, "retain the unfiltered total")

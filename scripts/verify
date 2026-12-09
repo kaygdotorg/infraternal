@@ -260,6 +260,28 @@ verify_hidden_work() (
             --grep 'settled hidden tab|hidden work probe'
 )
 
+# The browser extension end to end (#580, JEXT2): the real package in a full Chromium (the headless shell cannot load
+# extensions) against the release server, through setup, detection without a reload, connect, pause and disconnect.
+# Unit tests and route probes missed that the page never found the extension in a real browser; this row would not.
+verify_extension_e2e() (
+    local repo_dir="$(cd -- "${script_dir}/.." && pwd)"
+    local native_target assets evidence
+    case "$(uname -m)" in
+        x86_64) native_target=x86_64-unknown-linux-musl ;;
+        aarch64) native_target=aarch64-unknown-linux-musl ;;
+        *) printf 'unsupported extension gate host: %s\n' "$(uname -m)" >&2; return 1 ;;
+    esac
+    export INFRATERNAL_BIN="$VERIFY_TARGET_DIR/$native_target/release/infraternal"
+    assets="$(mktemp -d)" && evidence="$(mktemp -d)" || return $?
+    trap 'rm -rf -- "$assets" "$evidence"' EXIT
+    export INFRATERNAL_EVIDENCE_DIR="$evidence" INFRATERNAL_EXTENSION_SIGNATURE_ASSETS="$assets"
+    cd -- "$repo_dir" &&
+        scripts/build-extension-signature-wasm "$assets" &&
+        cd -- apps/tracer &&
+        bun x playwright install chromium &&
+        bun x playwright test -c playwright.real.config.ts real/extension-connect.spec.ts
+)
+
 usage='usage: scripts/verify {quick|fast|iterate|nightly|integration|browser|latency|bench}, or scripts/verify lane <name>'
 if [[ "${1:-}" == lane ]]; then
     # One lane of `fast`, for CI jobs that spread the gate over runner slots (#798).
