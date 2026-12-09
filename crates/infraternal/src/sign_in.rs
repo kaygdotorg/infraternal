@@ -831,6 +831,8 @@ fn prepare_store(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Add one signed-in key to the private credential file in `directory`, replacing the file
+/// atomically under the directory lock, and return the file's path.
 fn store_credential(directory: &Path, credential: StoredCredential) -> io::Result<PathBuf> {
     // Keep the lock across read, replacement and directory sync so concurrent
     // sign-ins cannot overwrite one another's credentials.
