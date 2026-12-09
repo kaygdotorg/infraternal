@@ -296,3 +296,22 @@ test("dragging a field to the last place puts it last, still above Add field (#8
   await expect.poll(order).toEqual(["password", "site", "user", expect.stringContaining("ui-field-add")]);
   await page.keyboard.press("Escape");
 });
+
+test("a QR drawn while an older one still loads shows one code, not two (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await fieldAction(page, "One-time code", "Show as QR");
+  const view = page.getByRole("dialog", { name: "QR code: One-time code" });
+  // Reveal, lose the focus and come back in one task: the QR encoder is still loading for the first draw when the second
+  // one starts, so both are in flight at once.
+  await view.evaluate((root) => {
+    const button = (label: string) => [...root.querySelectorAll("button")].find((entry) => entry.textContent === label)!;
+    button("Reveal").click();
+    window.dispatchEvent(new Event("blur"));
+    button("Show again").click();
+  });
+  await expect(view.locator(".ui-field-qr").first()).toBeVisible();
+  // Both loads have settled once a frame has passed after the first tile.
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  expect(await view.locator(".ui-field-qr").count()).toBe(1);
+});

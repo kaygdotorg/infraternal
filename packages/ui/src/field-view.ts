@@ -86,14 +86,17 @@ export function openFieldView(options: FieldViewOptions): FieldView {
   root.append(head, body);
 
   let stopWatch: (() => void) | undefined;
+  /** Counts the draws: a QR whose encoder answers after a newer draw (a cover, another QR) is dropped, so the newest wins. */
+  let drawn = 0;
   /** Draws what the view shows now: the cover, the large cells or the QR code. */
   const draw = (): void => {
+    drawn++;
     stopWatch?.();
     stopWatch = undefined;
     body.replaceChildren();
     body.removeAttribute("data-covered");
     if (!revealed || lostFocus) { body.append(cover()); body.dataset.covered = ""; return; }
-    if (mode === "qr") { void drawQr(); return; }
+    if (mode === "qr") { void drawQr(drawn); return; }
     if (field.type === "otp") {
       const ring = createOtpRing();
       const grid = el("div", "ui-field-large");
@@ -146,11 +149,11 @@ export function openFieldView(options: FieldViewOptions): FieldView {
     return box;
   };
 
-  /** Makes the code on the device, then draws it as one path on a light tile. */
-  const drawQr = async (): Promise<void> => {
+  /** Makes the code on the device, then draws it as one path on a light tile; `turn` is the draw that asked for it. */
+  const drawQr = async (turn: number): Promise<void> => {
     const { encodeQr } = await import("./qr-code.on-demand");
-    // The view may have been covered or closed while the encoder loaded.
-    if (!root.isConnected || !revealed || lostFocus) return;
+    // The view may have been covered, drawn again or closed while the encoder loaded: only the newest draw adds a tile.
+    if (turn !== drawn || !root.isConnected || !revealed || lostFocus) return;
     const matrix = encodeQr(options.qrText());
     if (!matrix) { body.append(el("p", "ui-field-cover-text", "Too long for a QR code. Use Show large instead.")); return; }
     const quiet = 4, side = matrix.size + quiet * 2;
