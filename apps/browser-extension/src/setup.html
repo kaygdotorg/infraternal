@@ -1,43 +1,33 @@
 <!doctype html>
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- The extension's setup and options page: choose and allow the one infraternal server it works with (setup.ts). -->
+<!-- The extension's setup and options page: choose and allow the one infraternal server it works with (setup.ts).
+     It is the product's sign-in card (setup.css): the same mark, card, field, notice and button. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>infraternal: choose your server</title>
-<style>
-  :root { color-scheme: light dark; --fg: #1c1c1e; --muted: #6b6b70; --line: #d9d9de; --ok: #1f7a3a; --warn: #a15c00; --bg: #f6f6f4; --card: #fff; }
-  @media (prefers-color-scheme: dark) { :root { --fg: #ececee; --muted: #9a9aa2; --line: #333338; --ok: #5ccf7d; --warn: #f0a648; --bg: #111113; --card: #1a1a1d; } }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg);
-    font: 15px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
-  main { width: min(30rem, calc(100vw - 2rem)); }
-  h1 { font-size: 1.4rem; margin: 0 0 .5rem; }
-  p { margin: 0 0 1rem; color: var(--muted); }
-  form { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 1rem; display: grid; gap: .75rem; }
-  label { font-size: .85rem; color: var(--muted); }
-  input { font: inherit; padding: .6rem .7rem; border: 1px solid var(--line); border-radius: 10px; background: transparent; color: inherit; }
-  button { font: inherit; padding: .6rem .7rem; border: 0; border-radius: 10px; background: var(--fg); color: var(--bg); cursor: pointer;
-    transition: opacity 150ms ease-out; }
-  button:active { opacity: .8; }
-  #status { min-height: 1.5em; margin: .75rem 0 0; color: var(--muted); }
-  #status[data-tone="ok"] { color: var(--ok); }
-  #status[data-tone="warn"] { color: var(--warn); }
-  #current { margin-top: 1rem; font-size: .85rem; }
-</style>
+<link rel="preload" href="maple-mono-nf.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="setup.css">
+<script src="scheme.js"></script>
 </head>
 <body>
-<main>
-  <h1>Choose your server</h1>
-  <p>The extension works with one infraternal server. Your browser asks you once to allow it on that server and nowhere else.</p>
-  <form id="setup">
-    <label for="server">Server address</label>
-    <input id="server" name="server" type="text" inputmode="url" autocomplete="url" spellcheck="false" placeholder="ssh.example.org" required>
-    <button type="submit">Allow and open</button>
-  </form>
-  <p id="status" role="status" aria-live="polite"></p>
-  <p id="current"></p>
-</main>
+<div class="auth-screen">
+  <main class="auth-card">
+    <div class="auth-mark"><span id="mark"></span><span>infraternal</span></div>
+    <h1>Choose your server</h1>
+    <p class="auth-lede">The extension works with one infraternal server. Your browser asks you once to allow it on that server and nowhere else.</p>
+    <form id="setup">
+      <label class="auth-label" for="server">Server address</label>
+      <input class="auth-input" id="server" name="server" type="text" inputmode="url" autocomplete="url" spellcheck="false" placeholder="ssh.example.org" required>
+      <p class="setup-current" id="current"></p>
+      <div class="auth-note"><div><p class="auth-message" id="status" role="status" aria-live="polite"></p></div></div>
+      <div class="auth-footer setup-footer">
+        <button class="auth-primary" type="submit">Allow and open</button>
+      </div>
+    </form>
+  </main>
+</div>
 <script src="setup.js"></script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Bundle the same source for both MV3 targets and produce stable, unsigned release inputs. */
-import { chmod, copyFile, mkdir, mkdtemp, rm, utimes } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import pkg from "./package.json";
 
@@ -72,7 +72,10 @@ await mkdir(root, { recursive: true });
 
 /** Pin ZIP entry order, timestamps, modes and compression so time and directory do not change the archive. */
 async function archive(directory: string, finalPath: string): Promise<void> {
-  const entries = ["background.js", "content.js", "icon-192.png", "icon-32.png", "manifest.json", "setup.html", "setup.js", "signature-core_bg.wasm"];
+  const entries = [
+    "background.js", "content.js", "icon-192.png", "icon-32.png", "manifest.json", "maple-mono-nf.woff2", "scheme.js",
+    "setup.css", "setup.html", "setup.js", "signature-core_bg.wasm",
+  ];
   const epoch = new Date("2000-01-01T00:00:00Z");
   for (const entry of entries) {
     const path = join(directory, entry);
@@ -92,12 +95,21 @@ async function archive(directory: string, finalPath: string): Promise<void> {
   }
 }
 
+/**
+ * The extension pages' stylesheet: the extension's font and tokens (src/setup.css), then the product's own sign-in
+ * card styles unchanged (apps/tracer/auth.css), so the setup page is the same card the person signs in on.
+ */
+async function pageStyles(): Promise<string> {
+  const [own, card] = await Promise.all([readFile("src/setup.css", "utf8"), readFile("../tracer/auth.css", "utf8")]);
+  return `${own}\n${card}`;
+}
+
 /** Package a browser build with the same locally built WASM in both channels. */
 async function build(browser: Browser, signature: string): Promise<void> {
   const outdir = join(root, browser);
   await mkdir(outdir, { recursive: true });
   const result = await Bun.build({
-    entrypoints: ["src/background.ts", "src/content.ts", "src/setup.ts"],
+    entrypoints: ["src/background.ts", "src/content.ts", "src/scheme.ts", "src/setup.ts"],
     target: "browser",
     outdir,
     format: "iife",
@@ -118,6 +130,8 @@ async function build(browser: Browser, signature: string): Promise<void> {
     copyFile("../tracer/icons/dark-192.png", join(outdir, "icon-192.png")),
     copyFile(join(signature, "signature-core_bg.wasm"), join(outdir, "signature-core_bg.wasm")),
     copyFile("src/setup.html", join(outdir, "setup.html")),
+    copyFile("../tracer/fonts/maple-mono-nf/roman.latin.woff2", join(outdir, "maple-mono-nf.woff2")),
+    writeFile(join(outdir, "setup.css"), await pageStyles()),
   ]);
   if (release) {
     const channel = browser === "chromium" ? "chrome-private" : "firefox-signing";

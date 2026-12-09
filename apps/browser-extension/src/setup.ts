@@ -18,17 +18,21 @@
 import { extension } from "./browser";
 import { suggestedServer } from "./channel";
 import { deploymentFor, ensureBridge, forgetDeployment, parseServerAddress, readDeployment, saveDeployment } from "./deployment";
+import { BRAND_MARK } from "../../tracer/src/auth-marks";
+
+// The product's mark on the card, the same glyph as on the sign-in card. A fixed string, never page input.
+document.querySelector("#mark")!.outerHTML = BRAND_MARK;
 
 /** The address form; its submit is the press that may ask the browser for access. */
 const form = document.querySelector<HTMLFormElement>("#setup")!;
 /** The server address field. */
 const field = document.querySelector<HTMLInputElement>("#server")!;
-/** The one-sentence answer under the button: waiting, allowed, or what went wrong. */
+/** The one-sentence answer above the button: waiting, allowed, or what went wrong. */
 const status = document.querySelector<HTMLElement>("#status")!;
 /** Which server is chosen now, and whether it is allowed. */
 const current = document.querySelector<HTMLElement>("#current")!;
 
-/** One plain sentence under the button. `tone` colours it: neutral, done, or a problem. */
+/** One plain sentence above the button. `tone` sets its look (setup.css): neutral, done, or a problem. */
 function say(text: string, tone: "plain" | "ok" | "warn" = "plain"): void {
   status.textContent = text;
   status.dataset.tone = tone;
@@ -39,7 +43,11 @@ async function showCurrent(): Promise<void> {
   const chosen = await readDeployment();
   if (!chosen) { current.textContent = "No server chosen yet."; return; }
   const allowed = await extension.permissions.contains(chosen.grant);
-  current.textContent = allowed ? `Works with ${chosen.origin}.` : `Chosen: ${chosen.origin}. Not allowed yet: press the button to allow it.`;
+  // The address in its own element, as text: it is the person's input, never markup.
+  const address = document.createElement("b");
+  address.textContent = chosen.origin;
+  if (allowed) current.replaceChildren("Works with ", address, ".");
+  else current.replaceChildren("Chosen: ", address, ". Not allowed yet: press the button to allow it.");
 }
 
 /** The address the toolbar passed in (`#<origin>`): the tab the person was on, or the server chosen before. */
