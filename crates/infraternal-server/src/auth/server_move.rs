@@ -677,6 +677,14 @@ impl Auth {
         Ok(self.current_passkey_count(user).await? == 0)
     }
 
+    /// Whether `user`'s signed-in browser may open the app (the terminal socket). During a move
+    /// that needs a passkey for the new address first (M2: "required at once", no "Later"). A
+    /// sign-in carried over by a handoff, or made with an old passkey, does not count. A failed
+    /// read refuses. Outside a move no database is read.
+    pub(crate) async fn may_open_app(&self, user: &str) -> bool {
+        matches!(self.needs_move_passkey(user).await, Ok(false))
+    }
+
     #[cfg(feature = "remote")]
     /// Install the hook told after a move starts or ends (the runtime pushes the address to
     /// machines). Set once; later calls are ignored.

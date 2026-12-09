@@ -647,6 +647,11 @@ async fn upgrade(
     let Ok(session) = state.auth.session(token, now).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    // D478 M2: during a move, the app opens only after this person made a passkey for the new address. The page shows
+    // that step first; this keeps a page or client that skips it out.
+    if !state.auth.may_open_app(&session.user_id).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let owner = session.owner;
     let session_token = token.to_owned();
     let Ok(permit) = state.connections.clone().try_acquire_owned() else {

@@ -5,9 +5,11 @@
 //! - the start needs the owner's exact-address tap, and only one move can be open;
 //! - an old passkey signs in on the new origin through Related Origin Requests, and its tap
 //!   adds the new-address passkey (M2), which then counts on its own;
+//! - no app opens before that passkey exists, whether the sign-in came by handoff or old passkey;
 //! - an old passkey never satisfies a new-address ceremony, nor the reverse;
 //! - a handoff code is single use, needs a live old-origin session, moves that session and
 //!   dies with its move;
+//! - the browser that starts the move keeps its cookie for its handoff;
 //! - an old-origin session authenticates nothing, whatever origin it is sent with;
 //! - a registration finishes only under the RP ID it started with;
 //! - keeping the new address needs the owner's new passkey;
@@ -194,6 +196,52 @@ async fn an_old_passkey_signs_in_on_the_new_origin_and_its_tap_adds_the_new_pass
             .await
             .is_err()
     );
+}
+
+/// The new passkey is required at once (M2, owner 2026-12-09: "we shouldn't delay making new
+/// passkeys"): a sign-in carried over by the handoff, or made with an old passkey, opens no app
+/// until the person made a passkey for the new address. There is no "Later".
+#[tokio::test]
+async fn no_app_opens_before_the_new_passkey_exists() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    // No move: nothing to make first.
+    assert!(f.auth.may_open_app(&f.user).await);
+    start_move(&f, NOW).await;
+
+    // The handoff moves the sign-in, not the requirement.
+    let handoff = f
+        .auth
+        .move_handoff_start(&f.session, NOW + 1)
+        .await
+        .unwrap();
+    let moved = f
+        .auth
+        .move_handoff_redeem(str_field(&handoff, "code"), NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.auth.session(&moved, NOW + 1).await.unwrap().user_id,
+        f.user
+    );
+    assert!(!f.auth.may_open_app(&f.user).await);
+
+    // A plain sign-in with the old passkey (no `passkey.add` tap) does not count either.
+    let start = f
+        .auth
+        .login_start_at(&f.user, None, true, NOW + 2)
+        .await
+        .unwrap();
+    let proof = f.software.login(&start, NEW, true);
+    f.auth
+        .login_finish(str_field(&start, "ceremony"), proof, "phone", NOW + 2)
+        .await
+        .unwrap();
+    assert!(!f.auth.may_open_app(&f.user).await);
+
+    // Once the passkey for the new address exists, the app opens, on every browser of the person.
+    make_new_passkey(&mut f, NOW + 3).await;
+    assert!(f.auth.may_open_app(&f.user).await);
 }
 
 /// A handoff code moves one live old session once, keeping its last tap and deadline (M4).
@@ -865,6 +913,72 @@ async fn a_member_is_refused_every_move_action_and_cannot_starve_the_owner() {
     assert!(refused > 0, "the member's session lane has a limit");
     assert_eq!(
         send(f.session.clone(), "move-roster", json!({})).await,
+        StatusCode::OK
+    );
+}
+
+/// The browser that starts the move keeps its cookie through the start and the old address's
+/// reads, so its handoff can carry it (M4). The start stamps the session with the old address,
+/// where a cookie refresh reads it as gone: it must not expire the cookie then.
+#[tokio::test]
+async fn the_starting_browser_keeps_its_cookie_for_the_handoff() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    bind_tap(
+        &f.auth,
+        &f.session,
+        json!({"kind":"server.move.start","address":NEW}),
+        NOW,
+    )
+    .await;
+    // The HTTP layer reads the same clock as the tap above.
+    f.auth.set_test_http_time(NOW);
+    let app = crate::runtime::test_auth_admission_router(f.auth.clone());
+    let source = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 79));
+    // Every request comes from the browser on the old address, `ORIGIN`, with its one cookie.
+    let send = |action: &'static str, body: Value| {
+        let app = app.clone();
+        let token = f.session.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/auth/{action}"))
+                        .header("Origin", ORIGIN)
+                        .header("Cookie", format!("__Host-infraternal={token}"))
+                        .header("Content-Type", "application/json")
+                        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                            source, 5000,
+                        )))
+                        .extension(crate::runtime::ClientAddress(source))
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let expired = response
+                .headers()
+                .get_all(axum::http::header::SET_COOKIE)
+                .iter()
+                .any(|value| value.to_str().unwrap().contains("Max-Age=0"));
+            (response.status(), expired)
+        }
+    };
+    assert_eq!(
+        send("move-start", json!({"address": NEW})).await,
+        (StatusCode::OK, false)
+    );
+    assert!(f.auth.addresses().is_previous(Some(ORIGIN)));
+    // The old address's page loads: its public reads leave the cookie alone too.
+    assert_eq!(send("status", json!({})).await, (StatusCode::OK, false));
+    assert_eq!(
+        send("move-status", json!({})).await,
+        (StatusCode::OK, false)
+    );
+    // And the handoff, with that cookie, gets its code.
+    assert_eq!(
+        send("move-handoff-start", json!({})).await.0,
         StatusCode::OK
     );
 }

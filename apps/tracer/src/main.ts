@@ -390,6 +390,8 @@ async function showAuthState(status: AuthStatus, fontsReady?: Promise<void>): Pr
     await fontsReady;
     if (session) {
       activeUserId = session.user_id;
+      // The passkey for the new address comes before the approval too (D478 M2), and the approval follows it.
+      if (await requireMovePasskey(session, () => { void showDeviceApproval(kind, code, undefined, listed); })) return;
       await showDeviceApproval(kind, code, undefined, listed);
     } else {
       renderAuth(status.setupRequired, "", status.setupTokenCommand);
@@ -665,6 +667,26 @@ function markLateTerminal(mockMode: boolean, how: "cancelled" | "disposed" | "fa
   if (mockMode) document.documentElement.dataset.lateTerminal = how;
 }
 
+/**
+ * The required passkey for the server's new address (D478 M2). During a move, a person with no passkey for the new
+ * address makes one before any other screen opens: the app, or an approval the page was opened for. The card has no
+ * "Later" and no way around it; every screen that follows a sign-in goes through here.
+ * @param identity the session just read; only a full session read carries `move_passkey`
+ * @param next the screen to open once the passkey exists
+ * @param current false when another screen was asked for while the card's code loaded, so the card is not drawn
+ * @returns true when the card is shown (the caller stops), false when no passkey is needed
+ */
+async function requireMovePasskey(identity: DrawingIdentity | AuthSession, next: () => void, current: () => boolean = () => true): Promise<boolean> {
+  const movePasskey = "move_passkey" in identity ? identity.move_passkey : undefined;
+  if (!movePasskey) return false;
+  authLight();
+  const { mountMovePasskey } = await onDemand(() => import("./move-flow.on-demand"));
+  if (!current()) return true;
+  mountMovePasskey(app, identity.user_id, movePasskey.from, movePasskey.to, next);
+  scheduleBackdrop();
+  return true;
+}
+
 /** Opens the terminal screen for the signed-in person, reusing the startup snapshot, and publishes the test double in mock mode. */
 async function showTerminal(knownSession?: DrawingIdentity, instant = false): Promise<void> {
   // Startup already authenticated this snapshot. Reuse it rather than adding
@@ -682,17 +704,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   // No session at all is a 401: the cookie is gone or no longer valid (another sign-in, a server restart). That sends the
   // person to sign-in, exactly as the background session check does; it is not a server whose name could not be read.
   if (!identity) { endSession("Your session ended. Sign in again to continue."); return; }
-  // D478 M2: during a move, a person with no passkey for the new address makes one before anything else opens.
-  const movePasskey = "move_passkey" in identity ? identity.move_passkey : undefined;
-  if (movePasskey) {
-    const userId = identity.user_id;
-    authLight();
-    const { mountMovePasskey } = await onDemand(() => import("./move-flow.on-demand"));
-    if (generation !== sessionGeneration) return;
-    mountMovePasskey(app, userId, movePasskey.from, movePasskey.to, () => { void showTerminal(undefined, true); });
-    scheduleBackdrop();
-    return;
-  }
+  if (await requireMovePasskey(identity, () => { void showTerminal(undefined, true); }, () => generation === sessionGeneration)) return;
   const hostName = sessionHostname(identity);
   if (!hostName) {
     renderUnavailable("Could not read this server's name. Try again.");
