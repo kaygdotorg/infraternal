@@ -12,7 +12,7 @@
  */
 import { writeFileSync } from "node:fs";
 import { CARD_LEVELS, DEFAULT_CARD, DEFAULT_WINDOW, THEMES, WINDOW_LEVELS, glassTint, levelOpacity, overlayMaterial, sidebarTone } from "../../packages/ui/src/themes";
-import { gradientsFor, sampleGradientBackdrop } from "../../apps/tracer/src/canvas/themes/gradients";
+import { gradientsFor, sampleGradientBackdrop, solidsFor } from "../../apps/tracer/src/canvas/themes/gradients";
 import { DEFAULT_GRADIENT } from "../../apps/tracer/src/canvas/themes/backgrounds";
 
 /** Divisions per side of a sampled background (7 × 7 points), enough for a radial blob's falloff on a phone. */
@@ -41,6 +41,9 @@ const themes = Object.entries(THEMES).map(([id, t]) => {
     ansi: t.ansi, bright: t.bright, sidebar: sidebarTone(t), glassTint: glassTint(t),
     card: { overlay: card.overlay, line: card.overlayLine, solid: card.overlaySolid, surface: card.surface, opacity: levelOpacity(t, DEFAULT_CARD) },
     backgrounds,
+    // The solid backgrounds the web offers this scheme ("solid" itself is the scheme's bg),
+    // so the app follows an account's solid choice without porting the OKLab tinting.
+    solids: solidsFor(t).filter((solid) => solid.colour).map((solid) => ({ id: solid.id, colour: solid.colour })),
   };
 });
 /** The whole token set as one JSON string, embedded in the Swift file. */
