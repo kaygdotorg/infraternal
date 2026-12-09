@@ -65,6 +65,8 @@ export const SECTION_ICON: Record<string, string> = {
   users: '<circle cx="9" cy="8" r="3"/><path d="M3 19c.8-3.4 3.2-5 6-5s5.2 1.6 6 5M16 5.5a3 3 0 0 1 0 5.5M18 14.5c1.7.6 2.7 2 3 4.5"/>',
   grants: '<circle cx="8" cy="12" r="3.5"/><path d="M11.5 12H21M18 12v3M15 12v2"/>',
   discovery: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4M11 8v3l2 1.5"/>',
+  /** A puzzle piece, the usual picture of something a browser adds on: Settings → Browser Extension. Round tabs on narrow necks, top and right, so it still reads as a piece at 16 px; centred on the grid. */
+  extension: '<path d="M4.2 7.3h5.8a2 2 0 1 1 2.4 0h4.8v4.3a2 2 0 1 1 0 2.4v6.3H4.2z"/>',
 };
 
 /** The icon in a window's pill: the host's OS mark for a terminal (the machine glyph until the system is known; never a terminal glyph), a glyph for the other kinds. */

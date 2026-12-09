@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The signed-in shell's Settings pages and their palette destinations. */
 import { createGroupedList, type ListGroup } from "../../../../../packages/ui/src/grouped-list";
-import { ICONS } from "../../../../../packages/ui/src/icons";
+import { ICONS, ICON_CLOCK, ICON_KEY } from "../../../../../packages/ui/src/icons";
 import { createInsetGroup } from "../../../../../packages/ui/src/inset-group";
 import { SETTING_FOUND_EVENT, createSettingRow } from "../../../../../packages/ui/src/setting-row";
 import { onRoutesSource } from "../../canvas/mesh/networks";
 import { SETTINGS_MAP } from "../../canvas/settings-rows/catalog";
 import { ICON_OF, spots, type Spot } from "../../canvas/settings-rows/model";
-import { ICON, SECTION_ICON } from "../../canvas/views/icons";
+import { ICON, SECTION_ICON, SESSION_ICON } from "../../canvas/views/icons";
+import { DOWNLOAD } from "../../../../../packages/ui/src/copy-feedback";
 import type { RowsSource } from "../../canvas/settings-rows/source";
 import { onUpdatesSource } from "../../canvas/updates/source";
 import type { SettingsPanelContext } from "../../canvas/views/settings-body.on-demand";
@@ -63,9 +64,37 @@ function pathFor({ comp, group }: Spot): readonly string[] {
   return [comp.id, group.id];
 }
 
-/** A page's own mark where its component's mark would repeat its neighbour's. */
-const iconFor = ({ comp, group }: Spot): string =>
-  group.id === "typing" ? SECTION_ICON.shortcuts! : group.id === "hosts" ? ICON.host : ICON_OF[comp.icon];
+/**
+ * Each Settings page's own mark in the sidebar, the phone drawer, the overview and the palette, by page kind ({@link kindFor}).
+ * A component's mark alone made all its pages look the same (seven person marks in a row under You, #840), so every catalog
+ * page names a picture of what it holds. All come from glyphs the product already ships except the puzzle piece. A page
+ * the catalog adds later falls back to its component's mark until it gets a line here; settings-icons.test.ts catches the repeat.
+ */
+const PAGE_ICON: Readonly<Record<string, string>> = {
+  "terminal-typing": SECTION_ICON.shortcuts!,
+  "terminal-hosts": ICON.host,
+  "terminal-scrollback": ICON.logs,
+  "terminal-multiplexer": ICONS.splitRight,
+  "you-profile": ICON_OF.you,
+  "you-passkeys": ICONS.key,
+  "you-admin-window": ICON_CLOCK,
+  "you-recovery": ICONS.restart,
+  "you-apps": ICONS.views,
+  "you-browser-extension": SECTION_ICON.extension!,
+  "you-devices": SESSION_ICON.laptop,
+  "hosts-new-hosts": ICONS.plus,
+  "hosts-updates": DOWNLOAD,
+  "hosts-app-windows": SECTION_ICON.windows!,
+  "mesh-keys": ICON_KEY,
+  "mesh-names": ICON.tag,
+  "mesh-networks": ICON.network,
+  "mesh-connections": ICONS.link,
+  "sharing-certificates": ICONS.shield,
+  "about-licences": ICONS.note,
+};
+
+/** A page's own mark from {@link PAGE_ICON}, or its component's mark when the page has none of its own. */
+const iconFor = (spot: Spot): string => PAGE_ICON[kindFor(spot)] ?? ICON_OF[spot.comp.icon];
 
 /** Appearance first, then the pages in their catalog order, and what the app is at the end. */
 const orderFor = ({ comp }: Spot): number => comp.id === "appearance" ? 10 : comp.id === "about" ? 90 : 60;
