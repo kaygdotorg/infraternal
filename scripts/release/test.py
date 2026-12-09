@@ -275,6 +275,10 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             ('empty and truncated', page(extra='<NextContinuationToken>1abc+/=</NextContinuationToken>', truncated='true'), 'next 1abc+/=\n'),
             ('objects', page(extra=entry() + entry('releases/1/components/1/a.tar.gz', '"x-2"', '7'), count='2'),
              'object 0123456789abcdef0123456789abcdef 5 x\nobject - 7 components/1/a.tar.gz\nend\n'),
+            # An unbalanced quote is not an MD5 ETag (#820 review P3-b).
+            ('leading quote only', page(extra=entry(etag='&quot;0123456789abcdef0123456789abcdef'), count='1'), 'object - 5 x\nend\n'),
+            ('trailing quote only', page(extra=entry(etag='0123456789abcdef0123456789abcdef&quot;'), count='1'), 'object - 5 x\nend\n'),
+            ('bare MD5', page(extra=entry(etag='0123456789abcdef0123456789abcdef'), count='1'), 'object 0123456789abcdef0123456789abcdef 5 x\nend\n'),
             ('odd name is encoded', page(extra=entry('releases/1/a b%'), count='1'), 'object 0123456789abcdef0123456789abcdef 5 a%20b%25\nend\n'),
         ):
             with self.subTest(label):

@@ -76,8 +76,9 @@ def listed_object(entry, prefix):
         raise ValueError()
     # A single-part upload's ETag is the MD5 of its bytes. A multipart ETag ends
     # in "-<parts>" and says nothing usable about the content, so it becomes "-".
-    match = re.fullmatch(r'"?([0-9a-fA-F]{32})"?', fields.get("ETag", ""))
-    etag = match.group(1).lower() if match else "-"
+    # Quoted or bare, never half-quoted: an unbalanced quote is not a provider's MD5.
+    match = re.fullmatch(r'(?:"([0-9a-fA-F]{32})"|([0-9a-fA-F]{32}))', fields.get("ETag", ""))
+    etag = (match.group(1) or match.group(2)).lower() if match else "-"
     return etag, int(size), urllib.parse.quote(key[len(prefix):], safe=NAME_BYTES)
 
 
