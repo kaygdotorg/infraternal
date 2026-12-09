@@ -92,6 +92,79 @@ mod tests {
         assert!(NIXOS_MODULE.contains(NIXOS_MODULE_IMPORT));
     }
 
+    /// The undo unit's command as the shell receives it: systemd turns `$$` into `$`.
+    fn undo_command() -> String {
+        let line = NIXOS_MODULE
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("ExecStart=/bin/sh -c 'rc=0;"))
+            .expect("the undo unit's ExecStart");
+        let quoted = line.trim_start_matches("ExecStart=/bin/sh -c '");
+        quoted
+            .strip_suffix('\'')
+            .expect("one quoted command")
+            .replace("$$", "$")
+    }
+
+    /// The undo unit runs before the agent's service, so a boot after a cut-off move never
+    /// starts the half-moved agent first, and it orders itself after local file systems.
+    #[test]
+    fn the_undo_unit_runs_before_the_agent() {
+        let undo = NIXOS_MODULE
+            .split("systemd.units.\"infraternal-agent-undo.service\"")
+            .nth(1)
+            .expect("the undo unit");
+        assert!(undo.contains("Before=infraternal-agent.service"));
+        assert!(undo.contains("After=local-fs.target"));
+    }
+
+    /// The undo command runs every regular undo script, skips a linked one, keeps going after
+    /// a failure and exits with the failure, so `systemctl --failed` shows a move left half
+    /// undone instead of hiding it.
+    #[test]
+    fn the_undo_command_runs_every_script_and_reports_a_failure() {
+        let root = std::env::temp_dir().join(format!("infraternal-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let marks = root.join("marks");
+        std::fs::create_dir_all(&marks).unwrap();
+        let script = |name: &str, body: &str| {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(
+                root.join(name).join("undo"),
+                format!(": > '{}/{name}'\n{body}\n", marks.display()),
+            )
+            .unwrap();
+        };
+        let command =
+            undo_command().replace("/var/lib/infraternal-promotion", root.to_str().unwrap());
+        let run = || {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&command)
+                .status()
+                .unwrap()
+        };
+        script("a", "exit 0");
+        script("b", "exit 3");
+        script("c", "exit 0");
+        // A linked undo must never run, wherever it points.
+        let linked = root.join("linked-undo");
+        std::fs::write(&linked, format!(": > '{}/linked'\n", marks.display())).unwrap();
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::os::unix::fs::symlink(&linked, root.join("d/undo")).unwrap();
+        let status = run();
+        assert_eq!(status.code(), Some(3));
+        for name in ["a", "b", "c"] {
+            assert!(marks.join(name).exists(), "{name} did not run");
+        }
+        assert!(!marks.join("linked").exists(), "a linked undo ran");
+        std::fs::remove_dir_all(root.join("b")).unwrap();
+        std::fs::remove_dir_all(&marks).unwrap();
+        std::fs::create_dir_all(&marks).unwrap();
+        assert!(run().success());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// The hint names the feature and the exact command.
     #[test]
     fn the_hint_names_the_feature_and_the_command() {

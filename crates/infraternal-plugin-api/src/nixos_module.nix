@@ -22,7 +22,9 @@
 # - infraternal-agent-undo.service: at boot, finishes undoing a move to the
 #   system service that a crash or power cut interrupted. Each move leaves
 #   its own undo script in /var/lib/infraternal-promotion and removes it when
-#   the move ends either way.
+#   the move ends either way. It runs before the agent's service, so the agent
+#   never starts from a half-finished move, and it fails visibly (in
+#   `systemctl --failed`) when an undo does.
 #
 # To remove the service: remove the import and rebuild. The host's identity
 # and data stay in /var/lib/infraternal until you delete them, so the host
@@ -65,10 +67,11 @@
         Description=infraternal: undo an interrupted move to the system service
         ConditionDirectoryNotEmpty=/var/lib/infraternal-promotion
         After=local-fs.target
+        Before=infraternal-agent.service
         [Service]
         Type=oneshot
         Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin
-        ExecStart=/bin/sh -c 'for undo in /var/lib/infraternal-promotion/*/undo; do [ -f "$$undo" ] && /bin/sh "$$undo"; done; exit 0'
+        ExecStart=/bin/sh -c 'rc=0; for undo in /var/lib/infraternal-promotion/*/undo; do if [ -f "$$undo" ] && [ ! -L "$$undo" ]; then /bin/sh "$$undo" || rc=$$?; fi; done; exit $$rc'
       '';
     };
   };
