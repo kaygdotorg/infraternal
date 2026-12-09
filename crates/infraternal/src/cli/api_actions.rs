@@ -178,6 +178,7 @@ pub fn run(
         &runtime,
         dispatch(definition, &server, &credential.api_key, input, json_output),
     );
+    crate::block_on(&runtime, follow_move(&server, &credential.api_key));
     match result {
         Ok(data) => {
             let data = scrub_value(data, credential.api_key.as_str());
@@ -1397,6 +1398,49 @@ async fn post_json_inner(
     })
 }
 
+/// After a command: when a reply from `server` said the server moved, and the notice checked out
+/// with this key, confirm the new address and save it in place of the old one (D478). Says so
+/// on stderr in one line, so JSON on stdout stays clean. Any failure changes nothing: the old
+/// address keeps working during the move, and the next command tries again.
+async fn follow_move(server: &Url, api_key: &str) {
+    let old = server.origin().ascii_serialization();
+    let Some(moved) = super::server_move::take(&old) else {
+        return;
+    };
+    let Ok(new) = Url::parse(&moved.new) else {
+        return;
+    };
+    let confirmed = tokio::time::timeout(
+        HTTP_TIMEOUT,
+        exchange(&new, api_key, "/v1/move/confirm", &json!({}), Surface::Cli),
+    )
+    .await;
+    let Ok(Ok((status, bytes))) = confirmed else {
+        eprintln!(
+            "This server is moving to {}. It does not answer there yet; this machine keeps using {old}.",
+            terminal_safe(&moved.new)
+        );
+        return;
+    };
+    let answered = serde_json::from_slice::<Value>(&bytes).ok();
+    if !status.is_success()
+        || answered.as_ref().and_then(|value| value["origin"].as_str()) != Some(moved.new.as_str())
+    {
+        return;
+    }
+    match sign_in::replace_saved_server(&old, &moved.new) {
+        Ok(_) => eprintln!(
+            "This server moved to {}. Saved the new address.",
+            terminal_safe(&moved.new)
+        ),
+        Err(_) => eprintln!(
+            "This server moved to {}. The new address could not be saved; run `infraternal sign-in {}`.",
+            terminal_safe(&moved.new),
+            terminal_safe(&moved.new)
+        ),
+    }
+}
+
 /// A typed challenge is a route result. Error text alone never requests another sign-in.
 fn is_challenge(value: &Value) -> bool {
     value["type"] == "challenge"
@@ -1481,6 +1525,12 @@ async fn exchange(
         .await
         .map_err(|_| Exchange::NoAnswer)?;
     let status = response.status();
+    // A server that moved says so on every reply that reached its old address (D478).
+    super::server_move::note(
+        &server.origin().ascii_serialization(),
+        api_key,
+        response.headers(),
+    );
     let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
         .collect()
         .await

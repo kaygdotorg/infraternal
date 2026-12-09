@@ -337,7 +337,7 @@ async fn issue_lease(
     if headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
-        != Some(state.auth.origin())
+        != Some(&*state.auth.origin())
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -350,6 +350,10 @@ async fn issue_lease(
     let Ok(session) = state.auth.session(token, now).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    // D478 M2: during a move, no terminal path opens before the passkey for the new address.
+    if !state.auth.may_open_app(&session.user_id).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let _source_ip = resolve_source_ip(client_addr, connect);
 
     let (Ok(wg_public_key), Ok(commitment)) = (
@@ -576,6 +580,10 @@ async fn node_pin(
     let Ok(session) = state.auth.session(token, now).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    // D478 M2: during a move, no terminal path opens before the passkey for the new address.
+    if !state.auth.may_open_app(&session.user_id).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if state.local_embedded_host_id.as_deref() == Some(host_id) {
         return refused(StatusCode::FORBIDDEN);
     }
@@ -1062,7 +1070,7 @@ async fn upgrade_relay(
     if headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
-        != Some(state.auth.origin())
+        != Some(&*state.auth.origin())
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -1076,6 +1084,10 @@ async fn upgrade_relay(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let user_id = initial_session.user_id;
+    // D478 M2: during a move, no terminal path opens before the passkey for the new address.
+    if !state.auth.may_open_app(&user_id).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
 
     // Subscribe to Auth's committed revocation bus BEFORE re-reading the session so a concurrent
     // logout, account removal, or rule change cannot race past admission.
@@ -1454,6 +1466,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remote_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// During a move (D478 M2), the lease, the node pin and the relay entrance all refuse a
+    /// signed-in person who has no passkey for the new address yet, and admit them once they do.
+    #[tokio::test]
+    async fn browser_mesh_waits_for_the_new_address_passkey_during_a_move() {
+        const NEW: &str = "https://new.test.example";
+        let _freeze = FREEZE_FLAG.lock().await;
+        let (auth, user_id, _token, cookie) = test_auth_and_session().await;
+        // A move in progress: the new address is primary, and this person has no passkey for it.
+        auth.set_addresses(
+            crate::auth::addresses::Addresses::moving("https://test.example", NEW).unwrap(),
+        );
+        let state = Arc::new(BrowserMeshState::new(auth.clone(), None).unwrap());
+        let app = router_with_state(Arc::clone(&state));
+        let lease = || {
+            Request::builder()
+                .method("POST")
+                .uri(BROWSER_LEASE_PATH)
+                .header(header::ORIGIN, NEW)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "wg_public_key": BASE64.encode([1_u8; 32]),
+                        "proof_commitment": BASE64.encode([2_u8; 32]),
+                        "target_host_id": "remote-host-99",
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap()
+        };
+        let pin = || {
+            Request::builder()
+                .uri(format!("{BROWSER_PIN_PATH}?host_id=remote-host-99"))
+                .header(header::ORIGIN, NEW)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mesh_app = router_with_state(Arc::clone(&state));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                mesh_app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let relay = || {
+            let cookie = cookie.clone();
+            async move {
+                let mut req = format!("ws://{addr}{BROWSER_RELAY_PATH}")
+                    .into_client_request()
+                    .unwrap();
+                req.headers_mut()
+                    .insert(header::ORIGIN, NEW.parse().unwrap());
+                req.headers_mut()
+                    .insert(header::COOKIE, cookie.parse().unwrap());
+                tokio_tungstenite::connect_async(req).await
+            }
+        };
+
+        let status = |response: Response| response.status();
+        assert_eq!(
+            status(app.clone().oneshot(lease()).await.unwrap()),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app.clone().oneshot(pin()).await.unwrap()),
+            StatusCode::FORBIDDEN
+        );
+        let refused = relay().await.unwrap_err();
+        assert!(format!("{refused}").contains("403"), "{refused}");
+
+        // The passkey for the new address exists: every route goes on to its own checks.
+        sqlx::query(
+            "INSERT INTO passkeys(id,user_id,credential,prf_input) VALUES ('new',?,'{}','input')",
+        )
+        .bind(&user_id)
+        .execute(auth.pool())
+        .await
+        .unwrap();
+        assert_ne!(
+            status(app.clone().oneshot(lease()).await.unwrap()),
+            StatusCode::FORBIDDEN
+        );
+        assert_ne!(
+            status(app.clone().oneshot(pin()).await.unwrap()),
+            StatusCode::FORBIDDEN
+        );
+        assert!(relay().await.is_ok());
+        server.abort();
     }
 
     /// Verify `POST /v1/mesh/browser-lease` refuses requests immediately during an update freeze.

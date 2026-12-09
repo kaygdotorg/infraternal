@@ -1191,6 +1191,17 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
         expected.push(("index".into(), index.into()));
     }
     expected.push(("trigger".into(), "api_keys_assign_inventory".into()));
+    // "Move to a new address" (D478): the move record, the machines that confirmed it, and
+    // which address each browser session belongs to.
+    expected.push(("table".into(), "server_moves".into()));
+    expected.push(("table".into(), "server_move_hosts".into()));
+    for index in [
+        "server_moves_one_open",
+        "server_moves_started",
+        "sessions_address",
+    ] {
+        expected.push(("index".into(), index.into()));
+    }
     expected.sort();
     assert_eq!(
         schema_objects(&pool).await,

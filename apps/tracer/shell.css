@@ -662,6 +662,21 @@
   .sh-root[data-phone] .sh-body:not([data-kind="live"], [data-quiet]) :is(.sh-compact-text, .sh-compact-band > i, .sh-compact-band::after) { transition: none; opacity: clamp(0, calc((var(--handoff, 0) - 0.05) * 2.86), 1); }
 }
 
+/* "Move to a new address" page (D478, #784). Cards, rows and buttons are the shared ones; these set the page rhythm. */
+.sh-move { display: grid; gap: var(--sh-space-16); }
+.sh-move > .ui-setting-note, .sh-move > .ui-kv, .sh-move > .ui-grouped-section { margin: 0; }
+.sh-move-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sh-space-8); }
+.sh-move-check { display: flex; align-items: flex-start; gap: var(--sh-space-12); min-height: var(--sh-row-one); padding: var(--sh-space-12) var(--sh-row-pad); }
+.sh-move-check-text { display: grid; gap: 2px; min-width: 0; }
+.sh-move-check-detail { color: var(--danger); font-size: var(--ui-size-small, 0.875rem); }
+.sh-move-tap { display: flex; align-items: center; gap: var(--sh-space-12); min-height: var(--sh-row-two); padding: var(--sh-space-12) var(--sh-row-pad); }
+.sh-move-tap-icon { display: grid; place-items: center; width: 2rem; height: 2rem; flex: none; color: var(--fg-2); }
+.sh-move-tap-icon svg { width: 1.25rem; height: 1.25rem; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.sh-move-tap-text { display: grid; gap: 2px; }
+.sh-move-tap-text span { color: var(--fg-2); }
+/* The address is the one thing typed on its page: give the field room for a full name, never a cut-off one. */
+.sh-move .ui-setting-input { width: min(24rem, 100%); min-width: 14rem; }
+
 /* The "Full access" window (#824): the machine popover's consent pane, one readable column on the heading's left edge. */
 .sh-host-access { display: grid; justify-items: start; }
 .sh-host-access > .cl-pv { width: min(100%, 28rem); }

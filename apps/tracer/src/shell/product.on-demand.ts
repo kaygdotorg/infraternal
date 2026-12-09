@@ -31,6 +31,9 @@ import { newTerminalTarget, terminalTarget } from "./sections/console-targets";
 import { hostAccessTarget } from "./sections/host-access";
 import { PUSH_WINDOW_EVENT } from "../push-link";
 
+/** True only in the preview build; the build replaces it, so a production build drops the mockup branches. */
+declare const __CLUSTERS_PREVIEW__: boolean;
+
 /** Account-owned product dependencies. Both surfaces use one socket and session inventory. */
 export interface ProductShellServices {
   readonly core: CoreScreen;
@@ -154,6 +157,9 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   registerMesh(registry, { core, mesh, actions: connection, peopleAdmin: services.peopleAdmin });
   registerAddHosts(registry, services.addHosts);
   registerDocs(registry, core.toast);
+  // "Move to a new address" (D478): administrators see it; the server allows every move action to the owner only.
+  const move = services.peopleAdmin ? await import("./sections/move-address.on-demand") : undefined;
+  move?.registerMoveAddress(registry);
   if (services.secrets) registerSecrets(registry, services.secrets, core.toast);
   const publishNavigation = services.publish ? registerPublish(registry, services.publish, core.toast) : undefined;
   const containersNavigation = services.containers ? registerContainers(registry, services.containers, core.toast) : undefined;
@@ -169,6 +175,7 @@ export async function mountProductShell(services: ProductShellServices, isCurren
   }));
   const stopSettings = registerSettings(registry, {
     core, toast: core.toast, adapters: services.settings, rows: services.rows, createSearchIndex,
+    ...(move ? { extraPages: [{ id: "move-address", title: "Move to a new address", icon: ICONS.publish, target: move.moveTarget("address") }] } : {}),
     open: (target, where) => shell?.open(target, where),
     refreshNavigation: () => shell?.refreshNavigation(),
     phoneBar: {

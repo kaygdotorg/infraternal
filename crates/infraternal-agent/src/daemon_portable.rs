@@ -154,7 +154,7 @@ async fn dispatch(
                         Frame::Hello { version: 1, .. } if !admitted => {},
                         Frame::Ping { nonce, sent_us } => reply(&tx, Message::Pong(0,nonce,sent_us))?,
                         #[cfg(feature = "remote")]
-                        Frame::Call { call_id, action_id, input_json } if matches!(action_id, "transport.csr" | "transport.certificate") && renewal.is_some() => {
+                        Frame::Call { call_id, action_id, input_json } if matches!(action_id, "transport.csr" | "transport.certificate" | "transport.server.origin") && renewal.is_some() => {
                             if !renewals.is_empty() || input_json.len() > infraternal_plugin_api::channel::MAX_CONTROL_JSON { reply(&tx,Message::Result(0,call_id,false,b"{}".to_vec()))?; }
                             else { let renewal = renewal.ok_or(io::ErrorKind::PermissionDenied)?.clone(); let action=action_id.to_owned(); let input=input_json.to_vec(); renewals.spawn_blocking(move || (call_id,renewal.action(&action,&input))); }
                         }

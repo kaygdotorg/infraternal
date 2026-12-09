@@ -601,13 +601,15 @@ impl EnrollmentStore {
             return Err(EnrollmentError::Denied);
         }
         let mut transaction = self.0.begin().await?;
-        let changed = sqlx::query(
+        let changed = sqlx::query(concat!(
             "UPDATE remote_hosts SET id=id \
              WHERE id=? AND created_at<=? AND EXISTS( \
              SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
-             WHERE s.token_hash=? AND s.user_id=remote_hosts.owner_id \
-             AND s.unlocked=1 AND s.expires>unixepoch() AND u.removed_at IS NULL)",
-        )
+             WHERE s.token_hash=? AND s.user_id=remote_hosts.owner_id AND ",
+            crate::auth::primary_address!("s"),
+            " \
+             AND s.unlocked=1 AND s.expires>unixepoch() AND u.removed_at IS NULL)"
+        ))
         .bind(host.as_bytes().as_slice())
         .bind(now)
         .bind(session_hash)

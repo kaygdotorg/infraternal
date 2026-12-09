@@ -72,9 +72,11 @@ async fn deadline(
         .await
         .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
 }
+/// The signed-in session token behind a removal request and the time it was judged at. Exactly
+/// one `Origin`, the primary address, is accepted.
 fn authority<'a>(api: &Api, headers: &'a HeaderMap) -> Result<(&'a str, i64), StatusCode> {
     let mut origins = headers.get_all(header::ORIGIN).iter();
-    if origins.next().and_then(|v| v.to_str().ok()) != Some(api.auth.origin())
+    if origins.next().and_then(|v| v.to_str().ok()) != Some(&*api.auth.origin())
         || origins.next().is_some()
     {
         return Err(StatusCode::FORBIDDEN);

@@ -18,7 +18,12 @@ pub const OWNER_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND (owner=1 OR admin=1))";
 
 /// Check that the account still holds a live administrator session at the channel write.
-pub const CHANNEL_ADMIN_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND users.id=? AND (users.owner=1 OR users.admin=1) AND sessions.unlocked=1 AND sessions.expires>unixepoch())";
+/// A session of an old address (D478) is not one.
+pub const CHANNEL_ADMIN_SQL: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND ",
+    infraternal_plugin_api::primary_address!("sessions"),
+    " AND users.id=? AND (users.owner=1 OR users.admin=1) AND sessions.unlocked=1 AND sessions.expires>unixepoch())"
+);
 
 /// Read the saved quiet window or NULL when it has not been set.
 pub const QUIET_SQL: &str = "SELECT json_extract(settings,'$.quiet_minutes') FROM plugin_settings WHERE role='server' AND plugin='release'";

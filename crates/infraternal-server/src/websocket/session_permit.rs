@@ -126,8 +126,8 @@ pub(super) async fn permit(
     // A permission never outlives the sign-in session that asked for it.
     // A removed person's sign-in is gone already; the join makes that explicit.
     let signed_in_until: i64 = sqlx::query_scalar(
-        "SELECT s.expires FROM sessions s JOIN users u ON u.id=s.user_id \
-         WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL",
+        concat!("SELECT s.expires FROM sessions s JOIN users u ON u.id=s.user_id \
+         WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND ", crate::auth::primary_address!("s")),
     )
     .bind(crate::auth::hash(token))
     .bind(user)
@@ -401,10 +401,13 @@ pub(crate) async fn browser_terminal(
     let session = grant.terminal_session().ok_or_else(unavailable)?;
     let now = unix_seconds().map_err(|()| unavailable())?;
     // A browser link needs the same unlocked, live sign-in a permission does.
-    let signed_in: bool = sqlx::query_scalar(
+    // An old address's session during a move is not a sign-in (D478).
+    let signed_in: bool = sqlx::query_scalar(concat!(
         "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
-         WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL)",
-    )
+         WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND ",
+        crate::auth::primary_address!("s"),
+        ")",
+    ))
     .bind(crate::auth::hash(token))
     .bind(user)
     .bind(now)

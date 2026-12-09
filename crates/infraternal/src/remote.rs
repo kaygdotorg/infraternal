@@ -2141,6 +2141,17 @@ struct IdentityPublisher {
     data: PathBuf,
 }
 impl infraternal_agent::remote_renewal::CertificatePublisher for IdentityPublisher {
+    /// Save the server's new public origin (D478). The caller validated it as an https origin.
+    fn publish_origin(&self, origin: &str) -> io::Result<()> {
+        let (mut stored, snapshot) = load_snapshot(&self.data)?;
+        if stored.public_origin.as_deref() == Some(origin) {
+            return Ok(());
+        }
+        stored.public_origin = Some(origin.to_owned());
+        let bytes = serialize_identity_document(&stored)?;
+        replace(&self.data, &bytes, Some(&snapshot))
+    }
+
     fn publish(&self, certificate: &X509) -> io::Result<()> {
         let (mut stored, snapshot) = load_snapshot(&self.data)?;
         let certificate_der = B64.encode(certificate.to_der().map_err(|_| refused())?);

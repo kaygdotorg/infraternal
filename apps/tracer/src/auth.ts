@@ -27,6 +27,25 @@ export interface AuthSession {
   passkey_provider?: string | null;
   recovery_words_need_replacing?: boolean;
   recovery_pending?: { ready_at: number } | null;
+  /**
+   * Set while the server is moving to a new address and this person has no passkey for it yet (D478 M2). The page
+   * makes that passkey before it shows anything else. `from` and `to` are the old and the new origin.
+   */
+  move_passkey?: { from: string; to: string };
+}
+
+/** What the server says about a move to a new address (D478), as part of the start-up status. */
+export interface MoveStatus {
+  /** `open` during the move window, `ended` after it, `cancelled` after a move back. */
+  state: "open" | "ended" | "cancelled";
+  /** The origin the server answers on now. */
+  primary: string;
+  /** The old origin while the window is open. */
+  previous: string | null;
+  /** Where this page is: the new address, the old one during the window, the old one after the end, or elsewhere. */
+  here: "primary" | "previous" | "moved" | "other";
+  /** After the end, on the old address: where the server went. */
+  moved_to: string | null;
 }
 
 export interface Wrap {
@@ -115,6 +134,8 @@ export function countDownToRetry(label: HTMLElement, retryAt: number, retry: () 
 export interface AuthStatus {
   setupRequired: boolean;
   setupTokenCommand: string;
+  /** Present when the server has moved or is moving to a new address (D478). */
+  move?: MoveStatus;
 }
 
 /** The exact device identity and access requested by the CLI, before passkey approval. */
@@ -344,13 +365,31 @@ const setupCommand = new RegExp(
 
 /** Reads the public first-run state before choosing an access screen. */
 export async function checkStatus(): Promise<AuthStatus> {
-  const status = await post<{ setup_required: unknown; setup_token_command?: unknown }>("status", {});
+  const status = await post<{ setup_required: unknown; setup_token_command?: unknown; move?: unknown }>("status", {});
   if (typeof status.setup_required !== "boolean") throw new AuthError("Received an invalid response from the server. Reload the page or update the server.");
   const setupTokenCommand = status.setup_token_command ?? "infraternal server setup-token";
   if (typeof setupTokenCommand !== "string" || !setupCommand.test(setupTokenCommand)) {
     throw new AuthError("Received an invalid setup command from the server. Reload the page or update the server.");
   }
-  return { setupRequired: status.setup_required, setupTokenCommand };
+  const move = moveStatusFrom(status.move);
+  return { setupRequired: status.setup_required, setupTokenCommand, ...(move ? { move } : {}) };
+}
+
+/** An https origin with no path, as the server sends it; anything else is dropped. */
+function originOrNull(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  try { return new URL(value).origin === value && value.startsWith("https://") ? value : null; }
+  catch { return null; }
+}
+
+/** Reads the move part of the start-up status; a malformed one is ignored, as if there were no move. */
+function moveStatusFrom(value: unknown): MoveStatus | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const move = value as Record<string, unknown>;
+  const primary = originOrNull(move.primary);
+  if (!primary || (move.state !== "open" && move.state !== "ended" && move.state !== "cancelled")) return undefined;
+  if (move.here !== "primary" && move.here !== "previous" && move.here !== "moved" && move.here !== "other") return undefined;
+  return { state: move.state, primary, previous: originOrNull(move.previous), here: move.here, moved_to: originOrNull(move.moved_to) };
 }
 
 /** Validates first-run authority without starting or consuming owner enrollment. */
@@ -560,7 +599,9 @@ export type TapAction =
   | { kind: "people.remove"; id: string }
   | { kind: "people.command"; request: string }
   | { kind: "native.sign-in"; challenge: string }
-  | { kind: "people.role"; id: string; role: "admin" | "member" };
+  | { kind: "people.role"; id: string; role: "admin" | "member" }
+  | { kind: "server.move.start"; address: string }
+  | { kind: "server.move.end"; keep: "new" | "old" };
 
 /** A new link and the QR modules that encode it. The server returns these once. */
 export interface PeopleLink {
@@ -715,9 +756,26 @@ export async function nativeSignIn(challenge: string): Promise<string> {
 
 /** Adding a key needs the same authenticated local unwrap, without retaining a DEK in the screen. */
 export async function addSecondPasskey(userId: string): Promise<void> {
-  await unlockWithPasskey("Browser", userId, async (dek) => {
+  await addPasskeyAfterTap(userId, false);
+}
+
+/**
+ * Makes this person's passkey for the server's new address (D478 M2). The tap that unlocks the account key is the old
+ * passkey, signing in on the new address through Related Origin Requests; the second tap creates the new passkey. The
+ * browser keeps no account key between sign-ins, so the old passkey's tap cannot be skipped.
+ * @param userId when known (a signed-in page), the person the passkey is for; absent on the sign-in card
+ * @param device the device label of the sign-in the old passkey's tap makes
+ */
+export async function addMovePasskey(userId?: string, device = "Browser"): Promise<string> {
+  return addPasskeyAfterTap(userId, true, device);
+}
+
+/** The shared add-passkey flow: a `passkey.add` tap that unwraps the account key, then the new passkey wrapped with it. */
+async function addPasskeyAfterTap(expectedUser: string | undefined, previous: boolean, device = "Browser"): Promise<string> {
+  return unlockWithPasskey(device, expectedUser, async (dek) => {
     const start = await post<AuthStart>("add-start", {});
-    if (canonicalUuid(start.user_id, "passkey user id") !== userId) throw new AuthError("Your signed-in account changed. Reload and try again.");
+    const startedFor = canonicalUuid(start.user_id, "passkey user id");
+    if (expectedUser && startedFor !== expectedUser) throw new AuthError("Your signed-in account changed. Reload and try again.");
     const publicKey = creationOptions(start.options.publicKey);
     const input = prfInputFrom(publicKey);
     let prf: Uint8Array | undefined;
@@ -726,10 +784,10 @@ export async function addSecondPasskey(userId: string): Promise<void> {
       if (!(created instanceof PublicKeyCredential)) throw new AuthError("Passkey registration was cancelled.");
       if (credentialOutputs(created).prf?.enabled !== true) throw new AuthError("This passkey cannot be used here. Choose another passkey.");
       prf = prfFrom(created) ?? await credentialPrf(created, publicKey.rp.id, input);
-      const wrap = await wrapDek(prf, dek, userId, "passkey");
+      const wrap = await wrapDek(prf, dek, startedFor, "passkey");
       await post("registration-finish", { ceremony: requiredString(start.ceremony, "registration ceremony"), proof: credentialProof(created), passkey_wrap: wrap });
     } finally { prf?.fill(0); input.fill(0); }
-  }, { kind: "passkey.add" });
+  }, { kind: "passkey.add" }, finishUnlock, previous);
 }
 
 /** Runs passkey sign-in and unwraps the account data-encryption key for the browser session or a bound action. */
@@ -739,10 +797,13 @@ async function unlockWithPasskey(
   useKey?: (key: Uint8Array) => Promise<void>,
   action?: TapAction,
   completeUnlock = finishUnlock,
+  /** Use a passkey made for the server's old address, through Related Origin Requests (D478). */
+  previous = false,
 ): Promise<string> {
   const start = await post<AuthStart>("login-start", {
     ...(expectedUser ? { user_id: expectedUser } : {}),
     ...(action ? { action } : {}),
+    ...(previous ? { previous: true } : {}),
   });
   const publicKey = requestOptions(start.options.publicKey);
   let prf: Uint8Array | undefined;
