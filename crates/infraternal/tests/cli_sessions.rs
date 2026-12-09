@@ -109,7 +109,7 @@ fn sessions_without_a_running_infraternal_agent_say_so() {
     let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON envelope");
     assert_eq!(
         envelope["message"],
-        "The infraternal agent on this machine is not running."
+        "The infraternal agent on this host is not running."
     );
     assert!(
         envelope["details"]
