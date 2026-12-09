@@ -890,6 +890,7 @@ function normalizePublicKey(value: Record<string, unknown>, isRegistration: bool
   return options;
 }
 
+/** The PRF input the server put in a passkey request, as bytes. Throws a sign-in error when there is none, because the account cannot be opened without it. */
 function prfInputFrom(options: PublicKeyCredentialCreationOptions | PublicKeyCredentialRequestOptions): Uint8Array {
   const extensions = options.extensions as (AuthenticationExtensionsClientInputs & {
     prf?: { eval?: { first?: BufferSource } };
@@ -901,6 +902,7 @@ function prfInputFrom(options: PublicKeyCredentialCreationOptions | PublicKeyCre
     : new Uint8Array(first.buffer, first.byteOffset, first.byteLength);
 }
 
+/** Asks one passkey a second time for its PRF output on `first`, for when the first prompt gave none: some authenticators answer PRF only on a sign-in, not at creation, and a sign-in may not have asked this credential. Throws a person-facing error when it still gives none. */
 async function credentialPrf(
   credential: PublicKeyCredential,
   rpId: string | undefined,
@@ -928,6 +930,7 @@ function credentialOutputs(credential: PublicKeyCredential): CredentialOutputs {
   return credential.getClientExtensionResults() as CredentialOutputs;
 }
 
+/** The 32-byte PRF output of a passkey answer, or `undefined` when it gave none. A wrong-length output is zeroed and reported as a sign-in error; the bytes are never logged. */
 function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
   const outputs = credentialOutputs(credential).prf?.results;
   const first = outputs?.first;
@@ -1032,6 +1035,7 @@ async function wrapDek(ikm: Uint8Array, dek: Uint8Array, userId: string, kind: "
   return { salt: base64url(salt), nonce: base64url(nonce), ciphertext: base64url(new Uint8Array(ciphertext)) };
 }
 
+/** Opens the account's data key from one stored wrap with the key material of a passkey or the recovery words. The wrap is bound to the user and the kind, so a wrap cannot be used for another account or route. A failure becomes one person-facing error with no detail about why. */
 async function unwrapDek(ikm: Uint8Array, wrap: Wrap, userId: string, kind: "passkey" | "recovery"): Promise<Uint8Array> {
   const salt = decodeBase64url(wrap.salt);
   const nonce = decodeBase64url(wrap.nonce);
