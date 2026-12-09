@@ -1,12 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Checks the key review's read and write requests in the signed-in shell. */
-import { expect, test } from "playwright/test";
+import { expect, test, type Locator, type Page } from "playwright/test";
 
 /** One active fixture key, identified by its public one-way handle, in the shape the server lists it. */
 const key = { id: "fixture-key", device: "Build runner", name: "Build runner", scopes: ["status:read"], state: "active", expires_at: 2_000_000_000, hard_expires_at: null };
 
 /** The server's own reply to `POST /auth/api-list`: a page of keys and the cursor of the next page, or null. */
 const listing = (keys: unknown[], next_cursor: number | null = null) => ({ keys, next_cursor });
+
+/**
+ * The API keys group on Settings, Access, once the shell has mounted it.
+ *
+ * A cold shell takes about 5.7 s to mount here (#580): the page has no cache, the test link has a 300 ms round trip over
+ * HTTP/1.1, and the shell's ~35 chunks queue on six connections. So the mount gets the suite's usual 15 s shell wait.
+ * The group asks for the list the moment it exists, and the caller's checks on its answer keep the default wait. A retry,
+ * back-off or fixed delay inside the group still fails them, whatever the shell's start costs.
+ */
+async function keysGroup(page: Page): Promise<Locator> {
+  const group = page.locator(".sh-access-keys-group");
+  await expect(group).toBeAttached({ timeout: 15_000 });
+  return group;
+}
 
 /** A direct link must be as safe as opening review from a key row. */
 const review = `/?mock=1&proto=product&fresh=1&theme=ink#/settings/access/api-keys/revoke/${key.id}`;
@@ -94,7 +108,7 @@ test("the keys on Access can be asked for again after a failure, and open their 
   await page.route("**/auth/api-list", (route) => fails ? route.fulfill({ status: 500, json: {} }) : route.fulfill({ json: listing([key]) }));
   await page.setViewportSize({ width: 393, height: 852 });
   await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/settings/access");
-  const again = page.locator(".sh-access-keys-group").getByRole("button", { name: "Try again" });
+  const again = (await keysGroup(page)).getByRole("button", { name: "Try again" });
   await expect(again).toBeVisible();
   fails = false;
   await again.click();
@@ -107,7 +121,7 @@ test("an account with no keys sees an empty list, not an error", async ({ page }
   await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
   await page.route("**/auth/api-list", (route) => route.fulfill({ json: listing([]) }));
   await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/settings/access");
-  await expect(page.locator(".sh-access-keys-group")).toContainText("No API keys");
+  await expect(await keysGroup(page)).toContainText("No API keys");
   await expect(page.getByText("Couldn’t read your API keys.")).toHaveCount(0);
   await expect(page.locator(".sh-access-keys-group").getByRole("button", { name: "Try again" })).toHaveCount(0);
 });
@@ -124,7 +138,7 @@ test("the keys list follows the cursor, hides ended keys and shows a key with no
     return route.fulfill({ json: body.after === 7 ? listing([forever]) : listing([ended, key], 7) });
   });
   await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/settings/access");
-  const group = page.locator(".sh-access-keys-group");
+  const group = await keysGroup(page);
   await expect(group).toContainText("Build runner");
   await expect(group).toContainText("Standing key");
   await expect(group).toContainText("Never");
@@ -138,6 +152,6 @@ test("a cursor that does not move forward fails at once instead of looping", asy
   let asked = 0;
   await page.route("**/auth/api-list", (route) => { asked += 1; return route.fulfill({ json: listing([key], 7) }); });
   await page.goto("/?mock=1&proto=product&fresh=1&theme=ink#/settings/access");
-  await expect(page.locator(".sh-access-keys-group")).toContainText("Couldn’t read your API keys.");
+  await expect(await keysGroup(page)).toContainText("Couldn’t read your API keys.");
   expect(asked).toBe(2);
 });
