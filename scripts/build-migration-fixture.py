@@ -763,6 +763,24 @@ def seed_synthetic_data(conn: sqlite3.Connection) -> None:
             "INSERT INTO ca_copy_retirements(user_id, generation) VALUES (?, ?)",
             ("u-alice", 1),
         )
+    if "push_subscriptions" in table_names(conn):
+        # The owner's live phone gets pushes and has turned finished commands on;
+        # Alice keeps the defaults (no row). The keys and the VAPID blob are
+        # filler of the right length, not real keys (#770).
+        conn.execute(
+            "INSERT INTO push_subscriptions(session_hash, user_id, endpoint, p256dh, auth, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("sess-owner-live", "u-owner", "https://web.push.apple.com/fixture-endpoint",
+             "B" + "A" * 86, "A" * 22, T0 + 120),
+        )
+        conn.execute(
+            "INSERT INTO push_preferences(user_id, approvals, commands) VALUES (?, ?, ?)",
+            ("u-owner", 1, 1),
+        )
+        conn.execute(
+            "INSERT INTO push_vapid(id, private_key) VALUES (1, ?)",
+            (b"synthetic-vapid-pkcs8-der",),
+        )
     if "node_authorizations" in table_names(conn):
         # One terminal of Bob's sign-in on a node, with its ordered generation, an
         # unacknowledged cut and the account its shell runs as (#580).

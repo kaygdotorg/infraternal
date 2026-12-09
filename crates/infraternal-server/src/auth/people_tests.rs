@@ -3,12 +3,12 @@ use super::*;
 use crate::auth::{device_approval::can_approve_devices, people::Role};
 
 /// Read the public token as an invitee would, from the fragment rather than the URL path.
-fn invite_secret(link: &Value) -> &str {
+pub(super) fn invite_secret(link: &Value) -> &str {
     str_field(link, "link").split_once("#invite=").unwrap().1
 }
 
 /// Use a new authenticator and browser-made key envelopes to finish one enrollment.
-async fn enroll_member(auth: &Auth, start: &Value) -> Result<String> {
+pub(super) async fn enroll_member(auth: &Auth, start: &Value) -> Result<String> {
     let device = Software::new();
     let user = str_field(start, "user_id");
     let dek = rand::random::<[u8; 32]>();

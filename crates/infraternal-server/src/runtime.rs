@@ -184,6 +184,11 @@ pub enum ServerError {
     /// A certificate, private key or CA file could not be used; the payload names it and the rule it broke.
     #[error("TLS configuration failed: {0}")]
     TlsConfiguration(crate::TlsProblem),
+    /// The Web Push key file or its directory cannot be used (#770). The text
+    /// names the path, the problem and the chmod or chown that fixes it, never
+    /// key bytes; an admin needs the path to act, as with TLS files.
+    #[error("push key file problem: {0}")]
+    PushKey(String),
     /// The configured web root is missing or is not a directory.
     #[error("web root is unavailable")]
     WebRoot,
@@ -736,6 +741,14 @@ async fn build_router_core(
     let auth = auth
         .with_join_keeper(config.data_dir.join("roster-keeper"))
         .await;
+    // The VAPID key lives in a 0600 file beside the database, never in it (#770).
+    auth.push
+        .use_key_file(&config.data_dir)
+        .await
+        .map_err(|error| match error {
+            crate::push::key_file::KeyFileError::Database(error) => ServerError::Storage(error),
+            crate::push::key_file::KeyFileError::Unusable(problem) => ServerError::PushKey(problem),
+        })?;
     #[cfg(not(feature = "remote"))]
     let ca_api = Router::new();
     let now = unix_seconds()?;

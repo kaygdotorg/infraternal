@@ -1151,6 +1151,11 @@ async fn device_host_mode_migration_keeps_every_row_and_admits_devices_only_with
     expected.push(("table".into(), "credential_proxy_grants".into()));
     expected.push(("table".into(), "credential_proxy_nodes".into()));
     expected.push(("index".into(), "credential_proxy_grants_program".into()));
+    // Web Push subscriptions, kinds and the server's VAPID key (#770).
+    expected.push(("table".into(), "push_preferences".into()));
+    expected.push(("table".into(), "push_subscriptions".into()));
+    expected.push(("index".into(), "push_subscriptions_user".into()));
+    expected.push(("table".into(), "push_vapid".into()));
     // The setup-key migration adds the display tables and their retention indexes.
     for table in [
         "api_join_claim_replay",
