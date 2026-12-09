@@ -636,6 +636,45 @@ rust_static_build_check() (
     return "$failed"
 )
 
+# Exit status of a gate that refused to start for lack of disk space: EX_TEMPFAIL, "try again
+# later". It is never a test result, so callers and people can tell it from a red gate.
+RUST_NO_SPACE_EXIT=75
+
+# Refuses to start a heavy gate (a lane, `fast` or `iterate`) when the filesystem that holds
+# <directory> (the Cargo target) has less than VERIFY_MIN_FREE_GIB GiB free (default 40;
+# 0 turns the check off). Usage: rust_require_free_space <what> <directory>.
+#
+# Why (#798): one lane writes tens of GiB into its target. Lanes that started on an almost
+# full build-std filled `/` to 0 bytes several times on 2026-12-09, and every build and test
+# on the host then failed with ENOSPC errors that looked like real failures (spec timeouts,
+# failed saves). Refusing up front gives one clear message instead, and leaves the space to
+# the lanes already running. The default is one lane's target as measured on build-std that
+# day (28-37 GiB per live lane, #798) plus a little headroom.
+# `df -P` is the portable form: it also works on the Macs, where GNU `--output` is missing.
+rust_require_free_space() {
+    local what="$1" directory="$2" minimum="${VERIFY_MIN_FREE_GIB:-40}" available_kib free_gib mount
+    [[ "$minimum" =~ ^[0-9]+$ ]] || {
+        printf 'VERIFY_MIN_FREE_GIB must be a whole number of GiB, not %q\n' "$minimum" >&2
+        return 2
+    }
+    ((minimum > 0)) || return 0
+    # The target may not exist yet: measure the nearest directory that does.
+    while [[ ! -d "$directory" && "$directory" != / ]]; do directory="$(dirname -- "$directory")"; done
+    read -r available_kib mount < <(df -Pk -- "$directory" | awk 'NR == 2 { print $4, $6 }') || :
+    if [[ ! "$available_kib" =~ ^[0-9]+$ ]]; then
+        # An unreadable answer must not block every gate; say so and go on.
+        printf 'WARNING: could not read free space for %s; starting %s without the disk check\n' \
+            "$directory" "$what" >&2
+        return 0
+    fi
+    free_gib=$((available_kib / 1024 / 1024))
+    if ((free_gib < minimum)); then
+        printf 'NOT STARTING %s: %s GiB free on %s (holds %s); it needs at least %s GiB (VERIFY_MIN_FREE_GIB). Free space or wait for running builds, then retry (#798).\n' \
+            "$what" "$free_gib" "$mount" "$directory" "$minimum" >&2
+        return "$RUST_NO_SPACE_EXIT"
+    fi
+}
+
 # Runs a command with a hang bound of <seconds> when `timeout` exists (it is missing on
 # some Macs). Usage: rust_within <seconds> <command>... The exit is 124 or 137 at the bound.
 rust_within() {

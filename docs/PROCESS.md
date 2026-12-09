@@ -103,7 +103,10 @@ Definition of Done (it is in every job prompt):
    per lane and slot (`scripts/verify lane <name>`,
    `.forgejo/workflows/gate.yml`, #798). Every row still runs in every gate,
    and `scripts/test-verify-architecture.py` lists them all and checks that
-   the CI matrix covers every lane. Set
+   the CI matrix covers every lane. A lane, `fast` or `iterate` refuses to
+   start when the filesystem of its target has less than
+   `VERIFY_MIN_FREE_GIB` GiB free (default 40, 0 turns it off). It exits 75
+   and names the free space and the threshold (#798). Set
    `VERIFY_QUICK_BASE` to compare against another ref. Between commits,
    iterate with `scripts/verify iterate` (#204): the
    same fmt, VT fmt, clippy, tests, cargo-deny, plugin compile-out,

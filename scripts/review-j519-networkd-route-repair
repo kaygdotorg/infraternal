@@ -31,6 +31,7 @@ printf '[Match]\nName=infraternal0\n[Network]\nAddress=10.254.0.1/32\nAddress=fd
 ip link set lo up
 trap 'kill "$(cat /run/dbus.pid)" 2>/dev/null || true; test ! -f /run/networkd.log || cat /run/networkd.log' EXIT
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
-cargo test --locked -p infraternal-plugin-mesh --test restart_route_ownership \
+# The mesh integration tests are one binary (#798); the module names the file.
+cargo test --locked -p infraternal-plugin-mesh --test mesh \
     --no-default-features --features agent,server,relay,test-support \
-    "$test_name" -- --ignored --exact --nocapture
+    "restart_route_ownership::$test_name" -- --ignored --exact --nocapture

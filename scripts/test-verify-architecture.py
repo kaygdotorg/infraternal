@@ -174,10 +174,43 @@ def main():
             print(f"{host} {mode}: native tests run; static dispatch PASS")
 
     ci_lanes_cover_gate()
+    free_space_guard()
 
     # Exercise runtime selection without executing a foreign image. The real
     # key-memory dispatcher must call prlimit only for the host's shipping target.
     static_probes()
+
+
+def free_space_guard():
+    """A lane or full gate refuses to start below VERIFY_MIN_FREE_GIB, naming both numbers (#798).
+
+    `df` is replaced by a function that answers with a fixed amount, so the check runs
+    the real helper against any disk state without filling one.
+    """
+    def guard(free_kib, **env):
+        return subprocess.run(
+            ["bash", "-c", 'source "$1"; free=$2; df() { printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n'
+             '/dev/vda1 1 1 %s 99%% /\\n" "$free"; }; rust_require_free_space "lane tests" /nonexistent/target',
+             "free-space", str(ROOT / "scripts/verify.d/rust.sh"), str(free_kib)],
+            cwd=ROOT, capture_output=True, text=True, env=dict(os.environ, **env),
+        )
+    gib = 1024 * 1024
+    low = guard(39 * gib)
+    assert low.returncode == 75, (low.returncode, low.stderr)
+    assert "NOT STARTING lane tests: 39 GiB free on /" in low.stderr, low.stderr
+    assert "at least 40 GiB (VERIFY_MIN_FREE_GIB)" in low.stderr, low.stderr
+    assert guard(40 * gib).returncode == 0
+    lowered = guard(39 * gib, VERIFY_MIN_FREE_GIB="30")
+    assert lowered.returncode == 0, lowered.stderr
+    assert guard(1, VERIFY_MIN_FREE_GIB="0").returncode == 0
+    assert guard(100 * gib, VERIFY_MIN_FREE_GIB="lots").returncode == 2
+    # An unreadable df answer warns and starts: the check must never block every gate.
+    unreadable = guard("n/a")
+    assert unreadable.returncode == 0 and "could not read free space" in unreadable.stderr, unreadable.stderr
+    # Both entry points call it before any work.
+    verify = (ROOT / "scripts/verify").read_text()
+    assert verify.count("rust_require_free_space ") == 2, "lane and fast/iterate must both check free space"
+    print("free-space guard: refuses below the threshold, names both numbers, overridable PASS")
 
 
 def ci_lanes_cover_gate():
