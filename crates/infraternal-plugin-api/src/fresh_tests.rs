@@ -39,14 +39,14 @@ const PEEK: ActionDef = ActionDef {
     fresh_passkey: true,
     ..READ
 };
-/// A machine-only control action that asks for a tap each time.
+/// A link-only control action that asks for a tap each time.
 const ROTATE: ActionDef = ActionDef {
     id: "vault.rotate",
     effect: Effect::Write,
     fresh_passkey: true,
     ..READ
 };
-/// An ordinary machine-only control action.
+/// An ordinary link-only control action.
 const SYNC: ActionDef = ActionDef {
     id: "vault.sync",
     effect: Effect::Write,
@@ -54,7 +54,7 @@ const SYNC: ActionDef = ActionDef {
 };
 /// The fixture plugin's public actions: one plain read and two fresh ones.
 const PUBLIC: &[ActionDef] = &[READ, WIPE, PEEK];
-/// The fixture plugin's machine-only control actions: one fresh, one ordinary.
+/// The fixture plugin's link-only control actions: one fresh, one ordinary.
 const CONTROL: &[ActionDef] = &[ROTATE, SYNC];
 /// The fixture plugin, `vault`, declaring [`PUBLIC`] as its public actions.
 const DESCRIPTOR: PluginDescriptor = PluginDescriptor {

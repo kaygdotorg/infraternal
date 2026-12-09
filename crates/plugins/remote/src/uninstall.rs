@@ -1305,7 +1305,7 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
-    /// #835: the uninstall handoff is a machine-only control action. A same-uid process on
+    /// #835: the uninstall handoff is a link-only control action. A same-uid process on
     /// `plugins.sock` reaches only `call_public`, which no longer finds it, not even a dry run;
     /// the admitted server link (`call_with_reply`) still does.
     #[test]

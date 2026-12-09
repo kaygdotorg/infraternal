@@ -359,7 +359,7 @@ pub const NODE_DESCRIPTOR: PluginDescriptor = PluginDescriptor {
     actions: &[],
     ..DESCRIPTOR
 };
-/// The machine-only control actions every uninstall handler returns from
+/// The link-only control actions every uninstall handler returns from
 /// `AgentPlugin::control_actions`: only the admitted server link dispatches them (#835).
 #[cfg(feature = "agent")]
 pub const NODE_CONTROL_ACTIONS: &[ActionDef] = &[UNINSTALL];

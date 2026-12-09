@@ -1430,7 +1430,7 @@ impl PluginRegistry {
     /// [`Self::begin_call`] (the admitted node link) and [`Self::call_with_tap`].
     ///
     /// - [`Reach::Public`] sees only the plugin's public `descriptor().actions`; [`Reach::Admitted`]
-    ///   also sees its machine-only `control_actions()`.
+    ///   also sees its link-only `control_actions()`.
     /// - An action whose [`ActionDef::proof`] is [`authority::Proof::EachTime`] is refused with
     ///   [`PluginError::TapRequired`] unless `tap` approves exactly that action. It fails closed:
     ///   no handler, no future and no concurrent reader runs.
@@ -1551,7 +1551,7 @@ impl PluginRegistry {
 enum Reach {
     /// Only public `descriptor().actions`: the local `plugins.sock` operator surface.
     Public,
-    /// Public and machine-only `control_actions()`: the admitted server link.
+    /// Public and link-only `control_actions()`: the admitted server link.
     Admitted,
 }
 
