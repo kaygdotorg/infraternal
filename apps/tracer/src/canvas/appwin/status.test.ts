@@ -34,7 +34,7 @@ test("paused and reconnecting keep only a dimmed memory and say so in the pill, 
   expect(Object.keys(paused).concat(Object.keys(re))).not.toContain("strip");
 });
 
-test("a console user change says the person at the machine changed, in one line, and names the app as still open (#146)", () => {
+test("a console user change says the person at the host changed, in one line, and names the app as still open (#146)", () => {
   const card = describe({ kind: "closed", why: "console-user-changed" }, ctx).card!;
   expect(card).toMatchObject({ title: "The person at studio-mac changed", hint: "Editor is still open on studio-mac. Open it again to see it.", action: { id: "close" } });
   expect(card.title).not.toContain("closed");
@@ -93,7 +93,7 @@ test("the control line is quiet text only when there is something to say", () =>
   expect(controlLine({ kind: "paused", untilMs: 1 }, "studio-mac")?.text).toBe("Paused while someone uses studio-mac");
 });
 
-test("the machine's status is read only where it says something, and bounded", () => {
+test("the host's status is read only where it says something, and bounded", () => {
   expect(parseStatus({ state: "capturing" })).toEqual({});
   expect(parseStatus({ state: "gone" })).toEqual({ gone: true });
   expect(parseStatus({ state: "permission_missing", permission: "accessibility" })).toEqual({ permission: "Accessibility" });

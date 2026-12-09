@@ -12,8 +12,8 @@ use uuid::Uuid;
 /// One API action reads a single explicitly granted machine.
 pub(crate) const SEARCH: ActionDef = ActionDef {
     id: infraternal_plugin_logs::SEARCH_ACTION,
-    summary: "Search recent machine logs",
-    instructions: &["Search one machine you have permission to read."],
+    summary: "Search recent host logs",
+    instructions: &["Search one host you have permission to read."],
     input: SchemaRef("logs.search"),
     output: SchemaRef("logs.groups"),
     permission: Permission::One("authenticated"),

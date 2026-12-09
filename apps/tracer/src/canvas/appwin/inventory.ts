@@ -144,7 +144,7 @@ export function parseInventory(value: unknown): Inventory {
 
 /** The line a row shows under the app name: the window's title, or what the window is when it has none. */
 export function entryTitle(entry: Entry): string {
-  if (entry.kind === "screen") return entry.pixels ? `${entry.pixels.width} × ${entry.pixels.height}` : "Everything on this machine's display";
+  if (entry.kind === "screen") return entry.pixels ? `${entry.pixels.width} × ${entry.pixels.height}` : "Everything on this host's display";
   return entry.title || (entry.onScreen ? "Untitled window" : "Minimised");
 }
 

@@ -167,10 +167,7 @@ impl Drop for Monitor {
 
 /// Explain interruption without exposing private enrollment input.
 pub(super) fn interrupted() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Interrupted,
-        "Machine installation interrupted.",
-    )
+    io::Error::new(io::ErrorKind::Interrupted, "Host installation interrupted.")
 }
 
 /// Register termination handling before the operation can create installation paths.

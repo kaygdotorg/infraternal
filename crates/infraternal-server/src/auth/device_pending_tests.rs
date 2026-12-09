@@ -43,7 +43,6 @@ fn sign_in() -> Value {
 #[cfg(feature = "remote")]
 #[tokio::test]
 async fn machine_approval_wait_rechecks_durable_state_with_or_without_a_signal() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -118,9 +117,9 @@ fn v6_in_48(subnet: u16, network: u16) -> IpAddr {
     ))
 }
 
+/// Machine join start deletes expired approvals.
 #[tokio::test]
 async fn machine_join_start_deletes_expired_approvals() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -132,9 +131,9 @@ async fn machine_join_start_deletes_expired_approvals() {
     assert_eq!(rows(&f.auth).await, 1, "expired join approvals were kept");
 }
 
+/// Pending approvals of every kind share one server cap.
 #[tokio::test]
 async fn pending_approvals_of_every_kind_share_one_server_cap() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -161,9 +160,9 @@ async fn pending_approvals_of_every_kind_share_one_server_cap() {
     assert_eq!(rows(&f.auth).await, 1);
 }
 
+/// One source network holds at most five pending approvals.
 #[tokio::test]
 async fn one_source_network_holds_at_most_five_pending_approvals() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -222,7 +221,6 @@ async fn browser(
 /// stops when anonymous callers behind the same address spend it (J1427 P1).
 #[tokio::test]
 async fn the_waiting_list_poll_is_counted_against_its_session() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     f.auth.set_test_http_time(NOW);
     let owner = Some(f.session.as_str());
@@ -270,7 +268,6 @@ async fn the_waiting_list_poll_is_counted_against_its_session() {
 /// Old attempts stay with their code and a restarted runtime can start a fresh machine's passkey.
 #[tokio::test]
 async fn first_machine_review_after_restart_has_its_own_admission() {
-    let _guard = SERIAL.lock().await;
     let (pool, path) = disk_pool("device-admission-restart").await;
     let (auth, setup) = empty_with_pool(pool.clone()).await;
     let fixture = fixture_with_bootstrap(auth, setup).await;
@@ -367,10 +364,10 @@ async fn first_machine_review_after_restart_has_its_own_admission() {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+/// Anonymous flood cannot stop the owner reviewing an approval.
 #[tokio::test]
 async fn anonymous_flood_cannot_stop_the_owner_reviewing_an_approval() {
     // J134 P2-1: anonymous callers spend the browser budget of the owner's network.
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -435,10 +432,10 @@ async fn anonymous_flood_cannot_stop_the_owner_reviewing_an_approval() {
     );
 }
 
+/// One IPv6 allocation cannot fill the server cap.
 #[tokio::test]
 async fn one_ipv6_allocation_cannot_fill_the_server_cap() {
     // J134 P2-2: 205 /64s inside one /48 (each in its own /56), five starts each.
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -458,9 +455,9 @@ async fn one_ipv6_allocation_cannot_fill_the_server_cap() {
     );
 }
 
+/// Nested source caps bound each prefix.
 #[tokio::test]
 async fn nested_source_caps_bound_each_prefix() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -508,10 +505,10 @@ async fn nested_source_caps_bound_each_prefix() {
     assert_eq!(start(&app, v4(29), &sign_in()).await, StatusCode::OK);
 }
 
+/// A machine name outside the CLI set is refused.
 #[tokio::test]
 async fn a_machine_name_outside_the_cli_set_is_refused() {
     // J134 P3-3: bidi overrides, zero-width and look-alike characters.
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -572,10 +569,10 @@ async fn json_body(response: axum::response::Response) -> Value {
     serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }
 
+/// A machine join needs a passkey tap for that approval.
 #[tokio::test]
 async fn a_machine_join_needs_a_passkey_tap_for_that_approval() {
     // J134 P3-2: a fresh login within five minutes used to approve any join.
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -667,9 +664,9 @@ async fn a_machine_join_needs_a_passkey_tap_for_that_approval() {
     );
 }
 
+/// A join ceremony belongs to the session that started it.
 #[tokio::test]
 async fn a_join_ceremony_belongs_to_the_session_that_started_it() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -721,10 +718,10 @@ async fn a_join_ceremony_belongs_to_the_session_that_started_it() {
     );
 }
 
+/// A CLI sign-in needs a passkey tap for that approval.
 #[tokio::test]
 async fn a_cli_sign_in_needs_a_passkey_tap_for_that_approval() {
     // J145 P3-3: any login within 300 s used to approve a CLI sign-in key.
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);
@@ -789,7 +786,6 @@ async fn a_cli_sign_in_needs_a_passkey_tap_for_that_approval() {
 /// refused for both sign-in and machine-join requests, while plain labels still start.
 #[tokio::test]
 async fn device_labels_that_could_mislead_the_approver_are_refused() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let app = super::http::router(f.auth.clone());
     f.auth.set_test_http_time(NOW);

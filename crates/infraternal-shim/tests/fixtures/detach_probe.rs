@@ -1,5 +1,9 @@
 //! Isolated single-threaded descriptor and inherited-signal detachment probe [13][217], #154.
 #![forbid(unsafe_code)]
+/// Closes the standard descriptors named by the mask argument, detaches with
+/// `infraternal_shim::detach`, and has the detached child write one result line:
+/// where fds 0–2 now point, or (with `signals`) its signal mask and how a
+/// child that sends itself SIGHUP ended.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os().nth(1).ok_or("missing result path")?;
     // Open before closing stdin so the result handle cannot alias a standard fd.

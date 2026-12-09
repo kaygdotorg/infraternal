@@ -83,6 +83,18 @@ optional = true
 infraternal-test-support.workspace = true
 vte.workspace = true
 
+# The detachment probe for `tests/detach.rs` (#154). It must be its own single-threaded process,
+# and as a binary target cargo builds it with the integration tests and hands its path over in
+# `CARGO_BIN_EXE_infraternal-shim-detach-probe`. As an example the test had to call `cargo run`,
+# which built the shim and the terminal library a second time under cargo's build lock (#798).
+# Release builds name `-p infraternal`, so no release image carries it.
+[[bin]]
+name = "infraternal-shim-detach-probe"
+path = "tests/fixtures/detach_probe.rs"
+test = false
+bench = false
+doc = false
+
 # The old engines are retained only for reproducible comparison measurements.
 [[example]]
 name = "vt_compare"

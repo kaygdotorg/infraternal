@@ -115,7 +115,7 @@ fn decode_candidate_key(encoded: &str) -> io::Result<Zeroizing<Vec<u8>>> {
 
 /// Public startup refusal for a key that cannot prove its enrolled identity.
 const IDENTITY_MISMATCH: &str =
-    "This machine's saved private key does not match its enrollment certificate.";
+    "This host's saved private key does not match its enrollment certificate.";
 
 /// Public refusal for identity or key files that others can read. No path: it is public text.
 const SHARED_FILE: &str = "A saved identity or key file is readable by other users, so the infraternal agent refuses to use it. Make the files private (`chmod 600`) and their directory `chmod 700`, then try again.";
@@ -126,7 +126,7 @@ const MANAGED_PATHS: &str = "The managed infraternal agent needs its installed i
 
 /// Why `agent join` refused its directories before it contacted the server.
 #[cfg(target_os = "linux")]
-const JOIN_PATHS: &str = "This --data or --state directory is reserved for the infraternal agent that SSH setup installs, so this machine wasn't joined.";
+const JOIN_PATHS: &str = "This --data or --state directory is reserved for the infraternal agent that SSH setup installs, so this host wasn't joined.";
 
 /// The next step after [`JOIN_PATHS`]; the default directories are never reserved.
 #[cfg(target_os = "linux")]
@@ -495,8 +495,9 @@ fn join_csr_der(key: &PKey<openssl::pkey::Private>) -> io::Result<String> {
     Ok(B64.encode(csr.build().to_der().map_err(|_| refused())?))
 }
 
+/// Builds the error for local host state that could not be accessed.
 fn local_state(kind: io::ErrorKind) -> io::Error {
-    io::Error::new(kind, "local machine state could not be accessed")
+    io::Error::new(kind, "local host state could not be accessed")
 }
 
 fn prepared_key_digest(data: &Path) -> io::Result<[u8; 32]> {
@@ -1036,8 +1037,8 @@ pub(crate) fn outbound_tls_connector(root: Option<&X509>) -> Result<SslConnector
             .map_err(|_| ClientFailure::TlsConfiguration)?;
         tls.set_cert_store(trust.build());
     } else {
-        // Replace OpenSSL's initial environment-derived store with only the approved bundle
-        // (plus, in a test-only `test-trust-anchor` build, the throwaway server's CA).
+        // Replace OpenSSL's initial environment-derived store with only the approved bundle.
+        // A `test-trust-anchor` build adds its named test CA inside that shared store (#795).
         tls.set_cert_store(
             infraternal_plugin_api::tls_roots::public_root_store()
                 .map_err(|_| ClientFailure::TlsConfiguration)?,
@@ -1115,7 +1116,7 @@ pub(crate) fn public_recovery(error: &io::Error) -> &'static str {
         return "";
     }
     mesh_restore_failure(error).map_or(
-        "Check the server address and that this machine is still enrolled, then run the command again.",
+        "Check the server address and that this host is still enrolled, then run the command again.",
         |(_, recovery)| recovery,
     )
 }
@@ -2478,7 +2479,7 @@ pub(crate) fn uninstall_if_requested() -> Option<std::process::ExitCode> {
                 println!("{line}");
             }
             if by_hand {
-                println!("infraternal was removed from this machine.");
+                println!("infraternal was removed from this host.");
             }
             std::process::ExitCode::SUCCESS
         }

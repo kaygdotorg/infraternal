@@ -212,7 +212,7 @@ test("with the keyboard up only the page bar is left, sitting on the keyboard", 
   expect(state.bottom, "it sits at the bottom of the page, which ends at the keyboard").toBeLessThanOrEqual(state.view + 1);
 });
 
-test("the machine pill opens the one window menu, and the strip holds only ways to move and input toggles", async ({ browser }) => {
+test("the host pill opens the one window menu, and the strip holds only ways to move and input toggles", async ({ browser }) => {
   const page = await phone(browser);
   await open(page, 390, "#/mesh/access-rules");
   const strip = await page.evaluate(() => [...document.querySelectorAll(".sh-dock .sh-actions-strip button")].map((b) => b.getAttribute("aria-label") ?? b.getAttribute("data-action") ?? ""));
@@ -233,4 +233,32 @@ test("no mask or fade lies over the content, at the top of the page and scrolled
     const masks = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".sh-root .sh-body, .sh-root .sh-content, .sh-root [data-edge-keep]")].filter((el) => el.getClientRects().length).map((el) => getComputedStyle(el).maskImage).filter((m) => m !== "none"));
     expect(masks, `masks over the content at scroll ${top}`).toEqual([]);
   }
+});
+
+/** Whether the shared tooltip surface is on screen now. */
+const tipShown = (page: Page): Promise<boolean> => page.evaluate(() => {
+  const tip = document.querySelector<HTMLElement>(".tip-pos:not(.tip-measure)");
+  return Boolean(tip && getComputedStyle(tip).visibility === "visible");
+});
+
+// J1957 (#691): after a tap on a phone dock button its label stayed on screen. A tap is no hover: no label shows after it, also when
+// the lift never reached the page (a synthetic press), and a finger on the glass ends any label that was up. The dock's place tabs
+// carry labels, so they stand in for every icon button that uses the shared tooltip.
+test("a tap on a labelled dock button leaves no label behind", async ({ browser }) => {
+  const page = await phone(browser);
+  await open(page, 390, "#/mesh/access-rules");
+  const tab = page.locator(".sh-dock .sh-tabbar [data-tab][data-tip]:visible").first();
+  await tab.tap();
+  // sleep: past the 500 ms long press and the 900 ms hide that follows a held press, so a late label would be up by now
+  await page.waitForTimeout(1_200);
+  expect(await tipShown(page), "no label after a plain tap").toBe(false);
+  await page.evaluate(() => {
+    const button = [...document.querySelectorAll<HTMLElement>(".sh-dock .sh-tabbar [data-tab][data-tip]")].find((el) => el.getClientRects().length)!;
+    // A press whose lift is lost, then its click: before the fix the long-press timer still fired and the label stayed for good.
+    button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }));
+    button.click();
+  });
+  // sleep: past the 500 ms long press
+  await page.waitForTimeout(800);
+  expect(await tipShown(page), "no label after a press whose lift was lost").toBe(false);
 });

@@ -254,7 +254,7 @@ test("up is approved in the real page and enrolls over HTTPS without port 7443",
   await page.locator("label.auth-check").click();
   await page.getByRole("button", { name: "Approve with passkey" }).click();
   try {
-    await expect(page.getByRole("heading", { name: "Machine approved" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Host approved" })).toBeVisible();
   } catch (error) {
     const diagnostic = {
       headings: await page.locator("h1, h2").allTextContents(),

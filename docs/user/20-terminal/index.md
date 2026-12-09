@@ -2,7 +2,7 @@
 <!-- Role: the overview of the "Console" section, published at /docs/terminal/ (D317). One screen: what the section is, where its pages are, and a Planned callout for what is not built. The build adds the list of the section's pages under this text. -->
 # Console
 
-Every terminal is a session that keeps running on its machine, and you arrange sessions as windows on the canvas.
+Every terminal is a session that keeps running on its host, and you arrange sessions as windows on the canvas.
 
 ## What is here
 

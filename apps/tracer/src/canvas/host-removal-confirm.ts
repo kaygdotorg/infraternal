@@ -37,7 +37,7 @@ export function confirmHostRemoval(name: string, anchor: HTMLElement | null, onC
 export function confirmHostForget(name: string, anchor: HTMLElement | null, onConfirm: () => void, returnFocus?: () => void): ConfirmTipController {
   return mountConfirmTip(anchor, {
     title: `Forget ${name}?`,
-    effect: "Removes this host from the list and stops uninstall retries. If the infraternal agent is still installed on it, uninstall it on the machine itself.",
+    effect: "Removes this host from the list and stops uninstall retries. If the infraternal agent is still installed on it, uninstall it on the host itself.",
     named: true,
     tone: "danger",
     confirmLabel: "Forget",

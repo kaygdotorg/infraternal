@@ -224,7 +224,7 @@ impl Command {
             }
             Self::Remove { id, username } => {
                 json!({"kind":"remove","target_id":id,"username":username,
-                "effect":"The person loses access. Their sessions close and their personal machines are removed."})
+                "effect":"The person loses access. Their sessions close and their personal hosts are removed."})
             }
             Self::HostRemove { intent } => intent.review(),
             #[cfg(feature = "mesh")]

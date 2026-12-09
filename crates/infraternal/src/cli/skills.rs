@@ -360,7 +360,7 @@ mod tests {
         let registry = registry().expect("registered action metadata");
         let new = registry.find(&["sessions", "new"]).expect("new action");
         let skill = super::render_action(new.action).expect("render new session skill");
-        assert!(skill.contains("`machine` (positional, string, required)"));
+        assert!(skill.contains("`host` (positional, string, required)"));
         assert!(skill.contains("`--name` (option, string, required)"));
         let send = registry.find(&["sessions", "send"]).expect("send action");
         let skill = super::render_action(send.action).expect("render send session skill");

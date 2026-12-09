@@ -42,7 +42,6 @@ async fn public(router: Router, cookie: &str) -> serde_json::Value {
 #[tokio::test]
 /// Enroll an owner and verify the key stays the same and cold-locked across restart.
 async fn configured_startup_generates_once_and_settings_shares_its_cold_lock() {
-    let _serial = crate::auth::tests::SERIAL.lock().await;
     let directory = Directory(
         PathBuf::from("target").join(format!("ssh-startup-{}", uuid::Uuid::new_v4().simple())),
     );

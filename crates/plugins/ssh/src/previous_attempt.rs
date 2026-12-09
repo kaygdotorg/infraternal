@@ -467,14 +467,14 @@ pub fn installed_elsewhere(mode: InstallMode) -> Failure {
 /// Public text for [`installed_elsewhere`]; also pinned by the tracer copy test.
 /// True in every case it covers: an install of another server, of another
 /// person on this server, or of an earlier setup this server retired (J314).
-pub const INSTALLED_ELSEWHERE: &str = "This machine already has an infraternal agent from an earlier setup, so nothing was changed. If an infraternal server still lists it, remove it there to uninstall it, then add it here again.";
+pub const INSTALLED_ELSEWHERE: &str = "This host already has an infraternal agent from an earlier setup, so nothing was changed. If an infraternal server still lists it, remove it there to uninstall it, then add it here again.";
 
 /// The Take over offer's own words: what was found and what Take over does (D359).
-pub const TAKEOVER_OFFER: &str = "This machine already has an infraternal agent from an earlier setup that isn't one of this server's hosts. Take it over to set it up here.";
+pub const TAKEOVER_OFFER: &str = "This host already has an infraternal agent from an earlier setup that isn't one of this server's hosts. Take it over to set it up here.";
 
 /// The check or Take over could not prove that only this install's terminals used it, before any
 /// terminal closed (D359, #433 P2). This includes ambiguous helper attribution, not just known holders.
-pub const TAKEOVER_BUSY: &str = "This machine has an infraternal agent from an earlier setup, but Take over could not confirm that only its own terminals were using it. No terminal was closed, and the old install's files were kept. Try again.";
+pub const TAKEOVER_BUSY: &str = "This host has an infraternal agent from an earlier setup, but Take over could not confirm that only its own terminals were using it. No terminal was closed, and the old install's files were kept. Try again.";
 
 /// The refusal when the final holder check could not prove the old install unused after every terminal the
 /// person confirmed (host exit 74, #433 P2). The host leaves 74 only once all their units stopped;
@@ -556,7 +556,7 @@ impl FinishedInstall {
                     "Its infraternal agent is stopped"
                 }),
                 Cow::Borrowed(
-                    "It is set aside, put back if setup fails, and deleted once this machine has joined",
+                    "It is set aside, put back if setup fails, and deleted once this host has joined",
                 ),
             ],
         };
@@ -1314,7 +1314,7 @@ impl PreviousAttempt {
     pub(crate) fn in_use_failure(&self) -> Failure {
         let mut failure = self.stuck_failure(true).in_use_elsewhere();
         // The step's own text: the public message names the server and terminals.
-        failure.message = "This machine is in use by another server.";
+        failure.message = "This host is in use by another server.";
         failure
     }
 
@@ -1998,7 +1998,7 @@ mod tests {
             failure["message"]
                 .as_str()
                 .unwrap()
-                .contains("set this machine's infraternal agent aside"),
+                .contains("set this host's infraternal agent aside"),
             "{failure}"
         );
         let findings = previous.set_aside_findings(InstallMode::Rootless, uuid::Uuid::nil());

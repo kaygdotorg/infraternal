@@ -21,15 +21,25 @@ const OWN_PROCESS_LIST: [&str; 6] = [
 /// The command that runs the oracle, in its own process list when the host
 /// allows unprivileged namespaces (#798).
 ///
-/// Every ownership check walks `/proc` and runs a few programs for each process
-/// of the account. On a gate host the account also runs every other test, so
-/// the oracle's 126 cases took 1,747 s there against 71 s on a quiet host
-/// (350 s with 600 idle processes added; 30 s in its own process list). Its
-/// fixtures are its own children, so the cases see exactly what they did
-/// before, minus other tests' processes. Interference from processes that
-/// exit mid-scan keeps its own deterministic test in
+/// Two reasons, both from gate hosts, where one account runs every job:
+///
+/// - Correctness. The checks rightly count a hidden process in the account's
+///   `infraternal-agent.service` as the install's own agent: an account has one
+///   user manager and one such unit. A gate host's account may run a real
+///   agent for another job (an add-host proof), and every case that checks for
+///   holders then refused with 73. On build-compute02 that turned 10 cases red
+///   while one ran; a stand-in agent of that shape fails 39 cases here, and
+///   none in the oracle's own process list.
+/// - Time. Each check walks `/proc` and runs a few programs per process of
+///   the account: 126 cases took 1,747 s on a gate host against 71 s on a
+///   quiet one (350 s with 600 idle processes added; 30 s on their own).
+///
+/// The fixtures are the oracle's own children, so the cases see exactly what
+/// they did before, minus everything else the account runs. Processes exiting
+/// mid-scan keep their own deterministic test in
 /// `previous_attempt_liveness_review.rs`. Where namespaces are not allowed the
-/// oracle runs as before.
+/// oracle shares the host's list and refuses to start beside a live agent of
+/// this account, rather than fail with unexplained refusals.
 fn oracle_command() -> Command {
     let isolated = Command::new("unshare")
         .args(OWN_PROCESS_LIST)
@@ -44,8 +54,46 @@ fn oracle_command() -> Command {
         command
     } else {
         eprintln!("unprivileged namespaces unavailable: the oracle shares the host's process list");
+        let foreign = foreign_install_processes();
+        assert!(
+            foreign.is_empty(),
+            "this account runs an infraternal agent (pids {foreign:?}); \
+             the ownership checks would count it as every fixture's own and refuse. \
+             Stop it, or run the oracle where unprivileged namespaces are allowed"
+        );
         Command::new("python3")
     }
+}
+
+/// Processes of this account that the ownership checks attribute to any
+/// install by cgroup alone: those in the agent's unit (`agent_unit_process`
+/// in `previous_attempt.sh`). Terminal scopes count only with an endpoint
+/// under the checked base, so they cannot reach the fixtures.
+fn foreign_install_processes() -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self")
+        .expect("read this process's /proc entry")
+        .uid();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            if entry.metadata().ok()?.uid() != uid {
+                return None;
+            }
+            let cgroup = std::fs::read_to_string(entry.path().join("cgroup")).ok()?;
+            cgroup
+                .lines()
+                .any(|line| {
+                    line.ends_with("/infraternal-agent.service")
+                        || line.contains("/infraternal-agent.service/")
+                })
+                .then_some(pid)
+        })
+        .collect()
 }
 
 /// Runs the Python ownership oracle (`previous_attempt_shell.py`) against the real setup shell: every

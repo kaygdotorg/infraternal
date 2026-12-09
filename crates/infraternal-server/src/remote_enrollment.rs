@@ -42,7 +42,7 @@ fn join_refused(
         host_id = %host,
         reason = reason.as_str(),
         check,
-        "Machine join refused"
+        "Host join refused"
     );
     RemoteEnrollmentError {
         reason: Some(reason),
@@ -63,7 +63,7 @@ fn join_refused_pre_auth(
         host_id = %host,
         reason = reason.as_str(),
         check,
-        "Machine join refused (pre-auth)"
+        "Host join refused (pre-auth)"
     );
     RemoteEnrollmentError {
         reason: Some(reason),

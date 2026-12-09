@@ -68,55 +68,56 @@ pub fn public_root_store() -> Result<X509Store, ErrorStack> {
 #[cfg(feature = "tls-roots")]
 pub fn public_root_store_builder() -> Result<X509StoreBuilder, ErrorStack> {
     let mut store = X509StoreBuilder::new()?;
+    #[cfg(feature = "test-trust-anchor")]
+    if !test_trust_anchor::add(&mut store)? {
+        // A named anchor that cannot be read fails closed: an empty store verifies nothing.
+        return Ok(store);
+    }
     if let Some(bundle) = first_present() {
         store
             .add_lookup(X509Lookup::file())?
             .load_cert_file(bundle, SslFiletype::PEM)?;
     }
-    #[cfg(feature = "test-trust-anchor")]
-    test_trust_anchor::add(&mut store)?;
     Ok(store)
 }
 
-/// A test-only way to trust the CA of a disposable test server (#355, #483, #802).
+/// A test-only way to trust the CA of a disposable test server from every public-root client
+/// (#355, #483, #795).
 ///
-/// Release builds trust only the fixed public bundle, and since #483 they ignore
-/// `SSL_CERT_FILE` and `SSL_CERT_DIR`. A live test that runs the real CLI and its
-/// infraternal agent against a throwaway server needs that server's CA trusted
-/// without touching the host's bundle or keychain. Living here, under the store every
-/// public-root client builds, the anchor reaches the sign-in and join requests and
-/// the infraternal agent's link alike (before #802 only the CLI's own requests had it,
-/// so a Mac could sign in to a test server but not join it).
-///
-/// This module exists only with the non-default `test-trust-anchor` feature, so no
-/// runtime switch exists in a shipped binary: the variable name is not in the image,
-/// and `scripts/release/check-production-trust.py` refuses any image that has it.
-/// The named PEM file's certificates are added to the public store; nothing is
-/// replaced, and an unreadable or invalid file fails closed.
+/// A live test runs real binaries against its own throwaway server, whose certificate no
+/// system bundle holds. With the non-default `test-trust-anchor` feature, the store also holds
+/// the certificates of the PEM file named by `INFRATERNAL_TEST_TRUST_ANCHOR`. This sits here,
+/// in the one store every public-root client builds, so the CLI's join, the infraternal
+/// agent's preflight and its link all trust the same test server. No shipped build has the
+/// feature: the variable name is not in its image, and the production-trust gate
+/// (`scripts/release/check-production-trust.py`) refuses any image that has it.
 #[cfg(feature = "test-trust-anchor")]
 mod test_trust_anchor {
-    use openssl::{error::ErrorStack, x509::X509, x509::store::X509StoreBuilder};
+    use openssl::{
+        error::ErrorStack,
+        x509::{X509, store::X509StoreBuilder},
+    };
 
     /// Names the PEM file whose certificates are trusted in addition to the public bundle.
     const VARIABLE: &str = "INFRATERNAL_TEST_TRUST_ANCHOR";
 
-    /// Adds the certificates of `$INFRATERNAL_TEST_TRUST_ANCHOR`, if set, to `store`.
-    ///
-    /// A set variable whose file cannot be read, holds no certificate or does not parse
-    /// is an error, so a broken test setup never silently falls back to public roots.
-    pub(super) fn add(store: &mut X509StoreBuilder) -> Result<(), ErrorStack> {
+    /// Add the named anchor's certificates. `Ok(true)` when none is named or all were added;
+    /// `Ok(false)` when the named file is unreadable, empty or not PEM, so the caller fails closed.
+    pub(super) fn add(store: &mut X509StoreBuilder) -> Result<bool, ErrorStack> {
         let Some(path) = std::env::var_os(VARIABLE) else {
-            return Ok(());
+            return Ok(true);
         };
-        let pem = std::fs::read(path).map_err(|_| ErrorStack::get())?;
-        let roots = X509::stack_from_pem(&pem)?;
-        if roots.is_empty() {
-            return Err(ErrorStack::get());
-        }
+        let Some(roots) = std::fs::read(path)
+            .ok()
+            .and_then(|pem| X509::stack_from_pem(&pem).ok())
+            .filter(|roots| !roots.is_empty())
+        else {
+            return Ok(false);
+        };
         for root in roots {
             store.add_cert(root)?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 

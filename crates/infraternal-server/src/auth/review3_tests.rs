@@ -2,9 +2,9 @@
 use super::*;
 use crate::auth::http::Ingress;
 
+/// A sign-in cannot skip the key unwrap step and still get a live session.
 #[tokio::test(start_paused = true)]
 async fn review3_unwrap_cannot_be_skipped() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let mut f = fixture().await;
     let app = router(f.auth.clone());
@@ -58,9 +58,10 @@ async fn review3_unwrap_cannot_be_skipped() {
     );
 }
 
+/// Identified sign-in gives known and unknown names the same status, body and no cookie (and prints both latencies),
+/// and its replies stay bound to their ceremony.
 #[tokio::test(start_paused = true)]
 async fn review3_identified_privacy_timing_and_binding_replays() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let mut f = fixture().await;
     let app = router(f.auth.clone());
@@ -181,9 +182,9 @@ async fn review3_socket_with_timeouts(
     (f, addr, server, peer)
 }
 
+/// A socket whose sign-in is revoked during the handshake is never welcomed.
 #[tokio::test(start_paused = true)]
 async fn review3_revoked_handshake_must_not_welcome() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, addr, server, _peer) = review3_socket().await;
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -210,8 +211,8 @@ async fn review3_revoked_handshake_must_not_welcome() {
     );
 }
 
+/// Revoke the review socket's sign-in (`mode` is `logout` or `recovery`) while the socket is busy, and check it loses authority.
 async fn busy_revocation(mode: &str) {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, addr, server, mut peer) = review3_socket().await;
     let mut receive = BytesMut::new();
@@ -316,7 +317,6 @@ async fn busy_revocation(mode: &str) {
 /// Pending login reads stay restricted, and an expired idle socket loses authority.
 #[tokio::test(start_paused = true)]
 async fn review3_pending_routes_and_idle_expiry_recovery() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (mut f, addr, server, _peer) = review3_socket().await;
     let app = router(f.auth.clone());
@@ -489,7 +489,6 @@ async fn review3_busy_expiry() {
 /// A tab's completion and cleanup must leave the replacement cookie's pending row untouched.
 #[tokio::test(start_paused = true)]
 async fn review3_completion_and_cleanup_are_transaction_bound() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     for reverse in [false, true] {
         let mut f = fixture().await;
@@ -634,7 +633,6 @@ async fn review3_completion_and_cleanup_are_transaction_bound() {
 /// An unresponsive real Unix backend cannot monopolize a browser handler indefinitely.
 #[tokio::test(start_paused = true)]
 async fn review3_backend_reply_has_a_deadline() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let connect_timeout = Duration::from_secs(2);
     let (f, addr, server, mut peer) =
@@ -742,7 +740,6 @@ async fn review3_backend_reply_has_a_deadline() {
 /// Resume must not rotate a capability after the authenticating session has been revoked.
 #[tokio::test(start_paused = true)]
 async fn review3_revoked_resume_must_not_welcome() {
-    let _guard = SERIAL.lock().await;
     let clock = FrozenSocketTime::new().await;
     let (f, addr, server, _peer) =
         review3_socket_with_authority_read_timeout(Duration::from_millis(25)).await;
@@ -838,7 +835,6 @@ async fn review3_revoked_resume_must_not_welcome() {
 /// Revocation interrupts the pre-Hello wait itself; a client need not send another frame.
 #[tokio::test(start_paused = true)]
 async fn review3_waiting_handshake_loses_authority() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, addr, server, _peer) = review3_socket().await;
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -859,7 +855,6 @@ async fn review3_waiting_handshake_loses_authority() {
 /// A stored expiry transition between upgrade and Hello cannot mint connection state.
 #[tokio::test(start_paused = true)]
 async fn review3_expired_handshake_must_not_welcome() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, addr, server, _peer) = review3_socket().await;
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -900,7 +895,6 @@ async fn review3_expired_handshake_must_not_welcome() {
 /// A pending live open accepts its reply; committed revocation rejects a later reply.
 #[tokio::test(start_paused = true)]
 async fn review4_open_reply_and_revocation_preserve_authority() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     for revoke in [false, true] {
         let (f, addr, server, mut peer) =
@@ -1118,7 +1112,6 @@ async fn review4_slow_open_at_user_capacity() {
 async fn failed_unwrap_preserves_the_previous_browser_cookie() {
     use axum::http::{StatusCode, header::SET_COOKIE};
 
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (mut f, addr, server, _peer) = review3_socket().await;
     let app = router(f.auth.clone());

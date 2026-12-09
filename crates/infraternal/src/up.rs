@@ -228,19 +228,19 @@ impl Failure {
             Self::InvalidServer => {
                 "Use an HTTPS server origin with no path, credentials, query, or fragment."
             }
-            Self::Permission => "The server refused this machine join.",
+            Self::Permission => "The server refused this host join.",
             Self::Refused(reason) => reason.plain_message(),
-            Self::Expired => "The machine join code expired before approval.",
+            Self::Expired => "The host join code expired before approval.",
             Self::Unreachable => "Could not reach the server over HTTPS.",
             Self::Certificate => "Could not verify the server's HTTPS certificate.",
             Self::NotInfraternal => "No infraternal server answered at that address.",
             Self::Partial => "Service setup or private-key cleanup did not finish.",
-            Self::Unsupported => "This server does not support machine join.",
-            Self::Throttled => "The server is limiting machine join requests.",
-            Self::Runtime => "Could not start the machine join.",
-            Self::Failed => "The machine join could not be completed.",
+            Self::Unsupported => "This server does not support host join.",
+            Self::Throttled => "The server is limiting host join requests.",
+            Self::Runtime => "Could not start the host join.",
+            Self::Failed => "The host join could not be completed.",
             Self::LocalState => {
-                "Could not access local machine data. Check the infraternal data directory permissions and available disk space."
+                "Could not access local host data. Check the infraternal data directory permissions and available disk space."
             }
             Self::SudoUnavailable => {
                 "The system service needs sudo. Install sudo, then rerun infraternal up."
@@ -275,7 +275,7 @@ impl Failure {
             ),
             Self::Permission => (
                 self.message(),
-                "Check with a server administrator that this machine is allowed to join.",
+                "Check with a server administrator that this host is allowed to join.",
             ),
             Self::Refused(reason) => (reason.plain_message(), reason.recovery_hint()),
             Self::Expired => (
@@ -305,7 +305,7 @@ impl Failure {
             ),
             Self::Throttled => (self.message(), "Wait before you request a new code."),
             Self::Runtime | Self::Failed => (
-                "Couldn't complete the machine join.",
+                "Couldn't complete the host join.",
                 "Check the server address in your browser, then run infraternal up again.",
             ),
             Self::LocalState => (
@@ -325,11 +325,11 @@ impl Failure {
                 "Ask an administrator to restore ownership before you retry.",
             ),
             Self::InstallConflict => (
-                "Can't install infraternal with this machine's current setup.",
+                "Can't install infraternal with this host's current setup.",
                 "Resolve the conflict shown above, then run infraternal up again.",
             ),
             Self::MissingNft(distribution) => (
-                "This machine does not have nft (nftables), which the mesh firewall needs. Nothing was installed.",
+                "This host does not have nft (nftables), which the mesh firewall needs. Nothing was installed.",
                 distribution.nft_hint(),
             ),
             Self::HostFirewall => (
@@ -337,8 +337,8 @@ impl Failure {
                 "Check the --host-firewall-allow format with infraternal up --help.",
             ),
             Self::NoSystemd => (
-                "This machine doesn't have systemd.",
-                "Run infraternal up on a machine that uses systemd.",
+                "This host doesn't have systemd.",
+                "Run infraternal up on a host that uses systemd.",
             ),
         }
     }
@@ -427,7 +427,7 @@ impl Distribution {
             Self::Arch => "Run sudo pacman -S nftables, then run infraternal up again.",
             Self::Suse => "Run sudo zypper install nftables, then run infraternal up again.",
             Self::Other => {
-                "Install the nftables package with this machine's package manager, then run infraternal up again."
+                "Install the nftables package with this host's package manager, then run infraternal up again."
             }
         }
     }
@@ -792,7 +792,7 @@ pub(crate) async fn run(
         && install::has_install_records(&machine.root).map_err(|_| Failure::LocalState)?
     {
         eprintln!(
-            "An earlier infraternal install is on this machine. Administrator access is needed to check it before you approve anything."
+            "An earlier infraternal install is on this host. Administrator access is needed to check it before you approve anything."
         );
         let check = sudo_command(&machine, &executable, &origin, json_output)?;
         run_sudo_helper(check, INSTALL_CHECK_REQUEST, cancelled).await?;
@@ -874,9 +874,9 @@ pub(crate) async fn run(
     )))]
     let host_firewall_service: Option<&str> = None;
     let success_message = if host_firewall_service.is_some() {
-        "This machine joined; infraternal-firewall.service admits the mesh's input and blocks nothing else."
+        "This host joined; infraternal-firewall.service admits the mesh's input and blocks nothing else."
     } else {
-        "This machine joined the server and its system service is active."
+        "This host joined the server and its system service is active."
     };
     let mut success_body = format!("Server   {origin}\nCommand  {PATH_BINARY}");
     if host_firewall_service.is_some() {
@@ -902,7 +902,7 @@ pub(crate) async fn run(
         )
         .with_text_message(joined_message(&hostname))
         .with_body(success_body)
-        .with_text_next(vec!["Check this machine with infraternal status.".to_owned()]),
+        .with_text_next(vec!["Check this host with infraternal status.".to_owned()]),
         json_output,
         Exit::Ok,
     ))
@@ -1193,10 +1193,10 @@ pub(crate) async fn settle_join<E>(
     if finished.is_err() {
         let host = host.simple().to_string();
         if crate::remote::retire_unfinished_install(data, &host).await {
-            eprintln!("Removed this machine from the server.");
+            eprintln!("Removed this host from the server.");
         } else {
             eprintln!(
-                "The server may still list this machine. In the web app, open the command palette and choose Forget for it, or Remove host first if it shows offline."
+                "The server may still list this host. In the web app, open the command palette and choose Forget for it, or Remove host first if it shows offline."
             );
         }
     }
@@ -1242,7 +1242,7 @@ fn shown_hostname(name: &str) -> String {
 /// Use the server inventory's hostname normalization for the join confirmation.
 fn joined_message(hostname: &str) -> String {
     let name = infraternal_plugin_api::host_name::machine_name(hostname);
-    let machine = name.as_deref().unwrap_or("This machine");
+    let machine = name.as_deref().unwrap_or("This host");
     format!("{machine} joined the server.")
 }
 
@@ -1303,7 +1303,7 @@ fn needs_terminal(origin: &str, json_output: bool) -> ExitCode {
         CommandResult::new(
             "up",
             CommandState::Pending,
-            "Approving this machine needs a terminal; no join was started.",
+            "Approving this host needs a terminal; no join was started.",
             json!({ "server": origin }),
         )
         .with_next_step(format!(
@@ -1348,7 +1348,7 @@ fn print_approval(
     let link = present::style_role_value(link, present::ColorRole::Address, options.color);
     let link = present::hyperlink_urls(&link, options.hyperlinks);
     let out = format!(
-        "Open this link to approve the machine with your passkey.\n{link}\n\n{codes}\n{qr}\n\n"
+        "Open this link to approve the host with your passkey.\n{link}\n\n{codes}\n{qr}\n\n"
     );
     let write = |stream: &mut dyn Write| {
         stream
@@ -1941,7 +1941,7 @@ fn hash_stream(input: &mut impl Read, mut output: Option<&mut fs::File>) -> io::
     }
 }
 
-/// Render the single system service installed by a fresh machine join.
+/// Render the single system service installed by a fresh host join.
 ///
 /// `ExecStartPre` relabels the binary `bin_t` before every start (#401).
 /// Install labels it once, but a later `restorecon` or full relabel puts it
@@ -1953,7 +1953,7 @@ fn hash_stream(input: &mut impl Read, mut output: Option<&mut fs::File>) -> io::
 #[cfg(target_os = "linux")]
 fn systemd_unit() -> String {
     format!(
-        "[Unit]\nDescription=Infraternal machine service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStartPre=-+/bin/sh -c \"[ ! -e /sys/fs/selinux/enforce ] || chcon -t bin_t {SERVICE_BINARY}\"\nExecStart={SERVICE_BINARY} agent run --data {SERVICE_DATA}\nRestart=on-failure\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n"
+        "[Unit]\nDescription=Infraternal host service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStartPre=-+/bin/sh -c \"[ ! -e /sys/fs/selinux/enforce ] || chcon -t bin_t {SERVICE_BINARY}\"\nExecStart={SERVICE_BINARY} agent run --data {SERVICE_DATA}\nRestart=on-failure\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 
@@ -2236,7 +2236,7 @@ mod tests {
         assert_eq!(super::joined_message("MBP.local"), "mbp joined the server.");
         assert_eq!(
             super::joined_message("localhost"),
-            "This machine joined the server."
+            "This host joined the server."
         );
     }
 

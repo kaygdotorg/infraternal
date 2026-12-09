@@ -256,7 +256,7 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
             CommandResult::new(
                 "uninstall",
                 CommandState::Stopped,
-                "Kept infraternal on this machine.",
+                "Kept infraternal on this host.",
                 json!({}),
             ),
             json,
@@ -430,7 +430,7 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
     }
     // Printed before the progress line starts, which redraws its own line.
     if !plan.retired && !json_output {
-        eprintln!("Asking the server to remove this machine. This can take up to 30 seconds.");
+        eprintln!("Asking the server to remove this host. This can take up to 30 seconds.");
     }
     let progress = Progress::start(
         "Removing infraternal",
@@ -487,7 +487,7 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
     let mut result = CommandResult::new(
         "uninstall",
         CommandState::Ready,
-        "Removed infraternal from this machine.",
+        "Removed infraternal from this host.",
         data,
     );
     if !body.is_empty() {
@@ -546,10 +546,10 @@ fn server_next_step(retirement: crate::remote::LocalRetirement) -> Option<&'stat
     match retirement {
         LocalRetirement::Complete => None,
         LocalRetirement::Pending => Some(
-            "The server still lists this machine as removal pending. In the web app, open the command palette and choose Forget for it.",
+            "The server still lists this host as removal pending. In the web app, open the command palette and choose Forget for it.",
         ),
         LocalRetirement::Unconfirmed => Some(
-            "The server may still list this machine. In the web app, open the command palette and choose Remove host for it, then Forget.",
+            "The server may still list this host. In the web app, open the command palette and choose Remove host for it, then Forget.",
         ),
     }
 }

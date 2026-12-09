@@ -49,7 +49,7 @@ pub(crate) fn run(
             &command,
             json_output,
             "The command could not start its async runtime.",
-            "Free some memory or threads on this machine, then run it again.",
+            "Free some memory or threads on this host, then run it again.",
             Exit::Failed,
         );
     };
@@ -148,7 +148,7 @@ fn from_call(error: CallError) -> (String, &'static str, Exit) {
         ),
         CallError::NotAllowed => (
             "Only root or the account the server runs as may manage subnet routes here.".into(),
-            "Run it as root on the server machine, for example with sudo.",
+            "Run it as root on the server host, for example with sudo.",
             Exit::NotAllowed,
         ),
         CallError::Closed => (
@@ -212,12 +212,12 @@ async fn list(data: &Path) -> Answer {
         .filter(|route| route["state"] == "waiting for approval")
         .count();
     let message = if routes.is_empty() {
-        "No machine advertises a network.".to_owned()
+        "No host advertises a network.".to_owned()
     } else {
         format!("{} networks, {waiting} waiting for approval.", routes.len())
     };
     let body = infraternal_plugin_api::present::table(
-        &["Route", "Machine", "Network", "State"],
+        &["Route", "Host", "Network", "State"],
         &rows,
         2,
         crate::cli::output::RenderOptions::detect(false).usable_width(),
@@ -254,15 +254,15 @@ async fn approve(data: &Path, node: &str, network: &str, keep_source: bool) -> A
             1 => ids.into_iter().next().unwrap_or_default(),
             0 => {
                 return Err((
-                    format!("No machine named {node} advertises a network."),
+                    format!("No host named {node} advertises a network."),
                     "List the routes with infraternal server mesh routes.",
                     Exit::NotFound,
                 ));
             }
             _ => {
                 return Err((
-                    format!("More than one machine is named {node}."),
-                    "Name the machine by its node number from infraternal server mesh routes --json.",
+                    format!("More than one host is named {node}."),
+                    "Name the host by its node number from infraternal server mesh routes --json.",
                     Exit::Usage,
                 ));
             }
@@ -357,7 +357,7 @@ async fn publish_nodes(channel: &ServerChannel) -> Answer {
         })
         .collect();
     let body = infraternal_plugin_api::present::table(
-        &["Node", "Machine", "Operating system"],
+        &["Node", "Host", "Operating system"],
         &rows,
         2,
         crate::cli::output::RenderOptions::detect(false).usable_width(),
@@ -415,7 +415,7 @@ fn from_publish_node_call(
     match error {
         CallError::NotAllowed => (
             "The server refused: not permitted.".into(),
-            "Only root or the account the server runs as may manage publish node assignments. Run it on the server machine as one of them.",
+            "Only root or the account the server runs as may manage publish node assignments. Run it on the server host as one of them.",
             Exit::NotAllowed,
         ),
         CallError::Closed => (

@@ -1,6 +1,6 @@
 /** Verifies publication admission and fail-closed storage response parsing (#157, D184). */
 import { expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 const root = join(import.meta.dir, "../..");
@@ -9,6 +9,15 @@ test("publication with two build directories admits only one writer", async () =
   const scratch = join(process.env.HOME!, ".cache/codex-scratch/release-pipeline-review");
   await mkdir(scratch, { recursive: true });
   const directory = await mkdtemp(join(scratch, "publication-"));
+  // The publish lock lives in the user's state directory, one per version, so every run of
+  // this test on a host shares it. CI runs two lanes at once as one user (#798, gates #6249
+  // and #6254): another run's first publisher, waiting for its admission, held the lock, both
+  // of this run's publishers were refused before listing anything, and the test saw zero
+  // uploads. A private state directory keeps the lock shared by exactly these two publishers.
+  // Made here with 0700 because publish refuses a lock directory with any other mode.
+  const state = join(directory, "state");
+  await mkdir(join(state, "infraternal/release-publish"), { recursive: true });
+  for (const path of [state, join(state, "infraternal"), join(state, "infraternal/release-publish")]) await chmod(path, 0o700);
   const manifest = await Bun.file(join(root, "Cargo.toml")).text();
   const version = manifest.match(/\[workspace\.package\][\s\S]*?^version = "([^"]+)"/m)![1]!;
   // The publisher's own upload list, so the fixture bundle is always complete: a
@@ -71,8 +80,9 @@ test("publication with two build directories admits only one writer", async () =
           R2_SECRET_ACCESS_KEY: "fixture-secret",
           RELEASE_CALLER_TOKEN: "fixture-publication",
           RELEASE_TEST_ORIGIN: `http://127.0.0.1:${server.port}`,
+          XDG_STATE_HOME: state,
         },
-        stdout: "ignore", stderr: "ignore",
+        stdout: "ignore", stderr: "pipe",
       });
       children.push(child);
       // A correctly shared lock can refuse the second process before its GET;
@@ -81,6 +91,9 @@ test("publication with two build directories admits only one writer", async () =
     }
     const exits = await Promise.all(children.map((child) => child.exited));
     expect(exits.every((code) => code !== 0)).toBe(true);
+    // Exactly one publisher was turned away, and by the shared lock: the other one is the writer.
+    const errors = await Promise.all(children.map((child) => new Response(child.stderr as ReadableStream).text()));
+    expect(errors.filter((text) => text.includes("a publisher for this version is already running")).length).toBe(1);
     console.log(`PUBLICATION_ADMISSION same_host=true build_directories=2 list_requests=${lists} uploads=${uploads} replaced_objects=${replacements}`);
     // At least one writer must reach the mutation boundary; a fixture timeout
     // must not count as successful serialization.

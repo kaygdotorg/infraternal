@@ -125,7 +125,6 @@ async fn proxy_tls_registration_session_split_cookies() {
 
 /// Exercise the registration session over the configured TLS fixture with 24-word recovery material.
 async fn registration_session(behind_proxy: bool) {
-    let _serial = SERIAL.lock().await;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();

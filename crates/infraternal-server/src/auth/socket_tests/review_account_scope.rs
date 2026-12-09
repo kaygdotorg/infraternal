@@ -39,9 +39,9 @@ async fn refuses(lease: &mut Lease, state: &WebSocketState, user: &str, token: &
     assert!(!polled, "revoked authority polled guarded work");
 }
 
+/// Two accounts revoked before either cursor runs both refuse.
 #[tokio::test(start_paused = true)]
 async fn two_accounts_revoked_before_either_cursor_runs_both_refuse() {
-    let _serial = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let (b, token_b) = another_account(&f).await;
@@ -63,9 +63,9 @@ async fn two_accounts_revoked_before_either_cursor_runs_both_refuse() {
     assert_eq!(f.auth.authority_reads(&c), c_reads);
 }
 
+/// Lagged cursors survive 65536 overwrites and unknown scope wakes every account.
 #[tokio::test(start_paused = true)]
 async fn lagged_cursors_survive_65536_overwrites_and_unknown_scope_wakes_every_account() {
-    let _serial = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let (b, token_b) = another_account(&f).await;
@@ -96,9 +96,9 @@ async fn lagged_cursors_survive_65536_overwrites_and_unknown_scope_wakes_every_a
     );
 }
 
+/// Recovery of account A and logout of account B at the same moment each wake only their own account's watchers.
 #[tokio::test(start_paused = true)]
 async fn simultaneous_recovery_a_and_logout_b_preserve_both_scopes() {
-    let _serial = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let (b, token_b) = another_account(&f).await;
@@ -133,9 +133,9 @@ async fn simultaneous_recovery_a_and_logout_b_preserve_both_scopes() {
     refuses(&mut a, &state, &f.user, &f.session).await;
 }
 
+/// Reassigned session cannot authorize work for its former account.
 #[tokio::test(start_paused = true)]
 async fn reassigned_session_cannot_authorize_work_for_its_former_account() {
-    let _serial = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let (b, _) = another_account(&f).await;
@@ -163,7 +163,6 @@ async fn reassigned_session_cannot_authorize_work_for_its_former_account() {
 /// Retire the deleted account’s live sockets while keeping another account’s sockets open.
 #[tokio::test(start_paused = true)]
 async fn account_deletion_retires_open_sockets_without_affecting_other_accounts() {
-    let _serial = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let (b, _) = another_account(&f).await;
@@ -210,7 +209,6 @@ async fn account_deletion_retires_open_sockets_without_affecting_other_accounts(
 
 /// Keep proof timers parked so only the lost account notification can stop this socket.
 async fn lost_account_source(recovery: bool) -> (Vec<u16>, bool) {
-    let _serial = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let cookie = format!("__Host-infraternal={}", f.session);
