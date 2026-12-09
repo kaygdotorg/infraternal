@@ -59,6 +59,17 @@ macro_rules! service_unit {
 }
 
 /// Publish the staged image, canonical launcher and optional short CLI symlink.
+///
+/// On NixOS (`/etc/NIXOS`) the root unit is never ours to write: NixOS builds
+/// `/etc/systemd/system` from the person's configuration, read-only, and the
+/// system service comes from the infraternal NixOS module (#795,
+/// `install_scope::NIXOS_MODULE`). There the unit must be a link into
+/// `/nix/store` whose first line is the module's marker. If it is, `$module`
+/// is set: the unit is kept exactly as it is and never written, backed up,
+/// enabled or disabled, and only `$base` changes. Without the module the step
+/// refuses (exit 71) before anything changes, because the write would fail on
+/// the read-only folder. A symlinked unit is refused everywhere else, as before,
+/// so [`START`] can tell the module's unit from ours by the link alone.
 pub(super) const ACTIVATE: &str = concat!(
     r##"
 stage="$base/.bootstrap-lock"
@@ -67,11 +78,15 @@ if [ -e "$launcher" ] || [ -L "$launcher" ]; then
     [ -L "$launcher" ] && [ "$(readlink "$launcher")" = "$base/bin/current" ] || exit 71
     : > "$stage/had-launcher"
 fi
-if [ -e "$unit" ] || [ -L "$unit" ]; then
+module=no
+if [ "$manager" = systemctl ] && [ -e /etc/NIXOS ]; then
+    [ -L "$unit" ] && [ "$(head -n 1 "$unit")" = "# infraternal nixos module" ] || exit 71
+    case "$(readlink -f "$unit")" in /nix/store/*) module=yes ;; *) exit 71 ;; esac
+elif [ -e "$unit" ] || [ -L "$unit" ]; then
     [ -f "$unit" ] && [ ! -L "$unit" ] && grep -Fxq "# infraternal bootstrap $host" "$unit" || exit 71
     cp "$unit" "$stage/previous-unit"
 fi
-$manager is-enabled infraternal-agent.service >/dev/null 2>&1 && : > "$stage/was-enabled" || :
+[ $module = yes ] || ! $manager is-enabled infraternal-agent.service >/dev/null 2>&1 || : > "$stage/was-enabled"
 $manager is-active infraternal-agent.service >/dev/null 2>&1 && : > "$stage/was-active" || :
 # Conventional replacement suffixes may belong to another writer. Refuse them
 # before activation; build all our replacements inside the owned transaction.
@@ -141,11 +156,16 @@ elif [ ! -L "$alias" ] || [ "$(stat -c '%u' "$alias")" != "$(id -u)" ] || [ "$(r
 fi
 "##,
     service_unit!(),
-    r#": > "$stage/replacing-unit"
+    r#"if [ $module = yes ]; then rm -f "$stage/unit"; else
+: > "$stage/replacing-unit"
 mv -f "$stage/unit" "$unit"
+fi
 "#
 );
 
+/// Start the installed service. A symlinked unit here can only be the NixOS
+/// module's, which [`ACTIVATE`] checked: its configuration already enables it,
+/// so it is only started (#795).
 pub(super) const START: &str = r#"
 stage="$base/.bootstrap-lock"
 [ ! -L "$stage" ] && [ "$(cat "$stage/transaction")" = "$transaction" ] || exit 72
@@ -154,7 +174,7 @@ stage="$base/.bootstrap-lock"
 handoff_setup_lease "$base/bin/live" no
 $manager daemon-reload
 exec 6<&-
-$manager enable --now infraternal-agent.service
+if [ -L "$unit" ]; then $manager start infraternal-agent.service; else $manager enable --now infraternal-agent.service; fi
 "#;
 
 pub(super) const LINGER: &str = r#"
@@ -235,6 +255,32 @@ mod tests {
         assert!(lines.contains(&"Wants=network-online.target"));
         // systemd expands `$` and splits commands on a lone `;` in Exec lines.
         assert!(!ROOT_RELABEL.contains('$') && !ROOT_RELABEL.contains(';'));
+    }
+
+    /// The NixOS module's agent unit carries every line of the root unit this
+    /// installer writes, except the per-host bootstrap marker and the
+    /// `[Install]` section that the module's `wantedBy` replaces (#795). So a
+    /// NixOS host runs the same service, and a change to one fails here until
+    /// the other follows.
+    #[test]
+    fn the_nixos_module_runs_the_same_root_service() {
+        use infraternal_plugin_api::install_scope::{NIXOS_MODULE, NIXOS_MODULE_MARKER};
+        let unit = render("/var/lib/infraternal", "systemctl", "multi-user.target");
+        let module = NIXOS_MODULE
+            .split("systemd.units.\"infraternal-agent.service\"")
+            .nth(1)
+            .and_then(|rest| rest.split("'';").next())
+            .unwrap();
+        let module: Vec<&str> = module.lines().map(str::trim).collect();
+        assert!(module.contains(&NIXOS_MODULE_MARKER));
+        let shipped = unit
+            .lines()
+            .filter(|line| !line.starts_with("# infraternal bootstrap "))
+            .take_while(|line| *line != "[Install]");
+        for line in shipped {
+            assert!(module.contains(&line), "the module lacks {line:?}");
+        }
+        assert!(module.contains(&"ConditionPathExists=/var/lib/infraternal/bin/current"));
     }
 
     /// A rootless unit is left as it was: its binary under `~/.local/share` is
