@@ -71,12 +71,13 @@ test("the title row starts below Safari's own top edge", async ({ browser }) => 
   const page = await phone(browser);
   await open(page, 390, "#/settings/themes");
   await scrollTo(page, 400);
-  const top = await page.evaluate(() => {
+  const { top, safari } = await page.evaluate(() => {
     const words = [...document.querySelectorAll<HTMLElement>(".sh-compact-text")].find((el) => el.getClientRects().length)!;
-    return Number.parseFloat(getComputedStyle(words).paddingTop);
+    return { top: Number.parseFloat(getComputedStyle(words).paddingTop), safari: CSS.supports("-webkit-touch-callout", "none") };
   });
-  // No safe area in the emulation: the whole padding is the 18 px (1.125 rem) the row keeps below the status bar.
-  expect(top).toBeCloseTo(18, 0);
+  // No safe area in the emulation. An iPhone Safari tab keeps 18 px (1.125 rem) below its own top edge; every other browser keeps
+  // the 6 px gap, so the blur band is only as tall as the header (#691, owner 2026-12-09: "the progressive blur is too vertically long").
+  expect(top).toBeCloseTo(safari ? 18 : 6, 0);
 });
 
 test("the hand-off from the page's heading to the sticky words is continuous", async ({ browser }) => {

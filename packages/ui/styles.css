@@ -817,11 +817,14 @@
   transition: transform var(--t-press) var(--ease-out, ease-out);
   -webkit-user-select: text; user-select: text; -webkit-tap-highlight-color: transparent; touch-action: manipulation;
 }
-.ui-kv-key { color: var(--ui-text-secondary); font: var(--ui-type-label); letter-spacing: var(--ui-tracking); white-space: normal; }
+/* A row reads as its label first: the label is the text colour and the value beside it recedes by colour, the same in every
+   key-value card (#691, orchestrator 2026-12-09, following kayg's "17 px, like iOS" for the value's size). A wide row has no label,
+   so its value is the row's text: quiet when it is a fact, the text colour when it is a link. */
+.ui-kv-key { color: var(--fg); font: var(--ui-type-label); letter-spacing: var(--ui-tracking); white-space: normal; }
 .ui-kv-key { display: grid; justify-items: start; }
 /* Fit the main text first. A subtitle wraps within the key's width and does not force the value onto another line. */
 .ui-kv-hint { width: min-content; min-width: 100%; color: var(--fg-3); font: var(--ui-type-label); font-size: var(--ui-size-eyebrow); letter-spacing: var(--ui-tracking); white-space: normal; overflow-wrap: anywhere; }
-.ui-kv-value { color: var(--fg); font: var(--ui-type-body); letter-spacing: var(--ui-tracking); }
+.ui-kv-value { color: var(--fg-2); font: var(--ui-type-body); letter-spacing: var(--ui-tracking); }
 .ui-kv-cell:active { transform: scale(var(--ui-press-scale-soft)); }
 /* The highlighted run: 6 px of even padding either side (cancelled by a -6 px margin so the text
    still lines up with the row's edges), cloned across wrapped lines. */
@@ -879,7 +882,8 @@
 @media (prefers-reduced-motion: reduce) { .ui-mark[data-mark="busy"] { animation: none; } }
 /* A wide row (kv-list `wide`): no key, the value runs the whole row; a link ends in a quiet chevron. */
 .ui-kv-wide > .ui-kv-value { flex: 0 0 100%; padding-right: 1.25rem; }
-.ui-kv-wide:not(:has(.ui-kv-press)) > .ui-kv-value { color: var(--ui-text-secondary); padding-right: 0; }
+.ui-kv-wide:not(:has(.ui-kv-press)) > .ui-kv-value { padding-right: 0; }
+.ui-kv-wide:has(.ui-kv-press) > .ui-kv-value { color: var(--fg); }
 .ui-kv-chevron { position: absolute; right: 0; top: calc(50% - 0.5rem); width: var(--ui-icon-sm); height: var(--ui-icon-sm); fill: none; stroke: var(--ui-text-secondary); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .ui-kv-meter { flex: 0 0 100%; position: relative; height: 0.1875rem; margin: 0.25rem 0 2px; overflow: hidden; border-radius: 2px; background: var(--line); }
 .ui-kv-meter::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--accent); transform: scaleX(var(--meter, 0)); transform-origin: left; }

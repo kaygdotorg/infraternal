@@ -119,7 +119,7 @@ export function mountRecovery(host: HTMLElement, back: () => void,
     const remaining = body.querySelector<HTMLElement>("#recovery-ready-time");
     if (remaining) remaining.textContent = serverReady ? "Ready now" : remainingMs() === 0
       ? "Checking recovery time…"
-      : `Available ${new Date(request!.ready_at * 1000).toLocaleString()} · ${Math.ceil(remainingMs() / 60_000)} minutes remaining`;
+      : `Available ${new Date(request!.ready_at * 1000).toLocaleString()}, ${Math.ceil(remainingMs() / 60_000)} minutes remaining`;
     update();
   }
   function scheduleStatus(): void {

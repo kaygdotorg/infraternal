@@ -35,14 +35,14 @@ export function canvasEntries(cx: Ctx): PaletteEntry[] {
       // Settings as rows of windows (#304): the view, then every group, then every single setting that something stores (found by its
       // name, what it does and its technical names), each opening its own window.
       const rows = outline.rows();
-      out.push({ group: "Settings", glyph: "⚙", icon: viewIcon("settings"), label: "Settings", hint: `view · ${rows.slice(0, 4).map((r) => r.title.toLowerCase()).join(" · ")}`, action: `canvas:settings:${rows[0]?.id ?? "appearance"}` });
+      out.push({ group: "Settings", glyph: "⚙", icon: viewIcon("settings"), label: "Settings", hint: `view, ${rows.slice(0, 4).map((r) => r.title.toLowerCase()).join(", ")}`, action: `canvas:settings:${rows[0]?.id ?? "appearance"}` });
       for (const e of outline.entries()) out.push({ group: "Settings", glyph: "⚙", icon: e.icon, label: e.label, hint: e.hint, action: e.action });
     }
     if (cx.sharing) out.push({ group: "Canvas", glyph: "⇪", icon: ICONS.next, label: "Share layout…", hint: "send views to a person or a group", action: "canvas:share" });
     if (views.get(state.currentView)?.view.team) out.push({ group: "Canvas", glyph: "⇪", icon: ICONS.unlock, label: "Unlink team layout to edit", hint: "keep your own copy", action: "canvas:unlink" });
     out.push({ group: "Canvas", glyph: "▦", icon: ICONS.canvas, label: "Canvas lock on", hint: hintWithKeys(state.canvasLock ? "on now" : "", bindingText("canvas-lock")), action: "canvas:canvaslock:on" });
     out.push({ group: "Canvas", glyph: "▦", icon: ICONS.overview, label: "Canvas lock off", hint: "free pan and zoom, in place", action: "canvas:canvaslock:off" });
-    out.push({ group: "Canvas", glyph: "▦", icon: ICONS.overview, label: "All views", hint: "fit every view · Esc", action: "canvas:overview" });
+    out.push({ group: "Canvas", glyph: "▦", icon: ICONS.overview, label: "All views", hint: hintWithKeys("fit every view", "Esc"), action: "canvas:overview" });
     if (state.activeWin && isTerminal(state.activeWin)) {
       const terminal = cx.adapters.activeTerminal?.();
       const targets = new Set<string>();
@@ -68,7 +68,7 @@ export function canvasEntries(cx: Ctx): PaletteEntry[] {
     out.push(...openShellEntries(cx));
     // Remove, rename and full-access rows for hosts.
     out.push(...hostEntries(cx));
-    for (const row of cx.adapters.containers?.rows() ?? []) out.push({ group: "Console", glyph: "›_", icon: ICON.terminal, label: `Open shell on ${row.name}`, hint: "container · terminal · console", action: `canvas:ctr:${row.name}` });
+    for (const row of cx.adapters.containers?.rows() ?? []) out.push({ group: "Console", glyph: "›_", icon: ICON.terminal, label: `Open shell on ${row.name}`, hint: "container, terminal, console", action: `canvas:ctr:${row.name}` });
     // Every session on every host (D178), by name, with its state in the hint so "detached" or "exited" finds them.
     const inv = cx.adapters.inventory;
     if (inv?.status() === "ready") {
@@ -76,8 +76,8 @@ export function canvasEntries(cx: Ctx): PaletteEntry[] {
       const allowed = new Set(cx.adapters.sessions.hosts().map((h) => h.name));
       for (const host of inv.hosts().filter((h) => allowed.has(h))) {
         for (const s of [...inv.list(host)].sort(byFrecency)) {
-          const note = s.state === "exited" ? `${(s.exit?.code ?? 0) === 0 ? "✓" : "✗"} ${s.exit?.code ?? 0}` : s.state === "detached" ? `detached${s.activity === "output" ? " · new output" : s.activity === "ok" ? " · ✓" : s.activity === "fail" ? " · ✗" : ""}` : "open";
-          out.push({ group: "Sessions", glyph: s.state === "open" ? "●" : s.state === "detached" ? "○" : "■", label: s.name, hint: `${host} · ${note}`, action: `canvas:session:${host}/${s.id}` });
+          const note = s.state === "exited" ? `${(s.exit?.code ?? 0) === 0 ? "✓" : "✗"} ${s.exit?.code ?? 0}` : s.state === "detached" ? `detached${s.activity === "output" ? ", new output" : s.activity === "ok" ? " ✓" : s.activity === "fail" ? " ✗" : ""}` : "open";
+          out.push({ group: "Sessions", glyph: s.state === "open" ? "●" : s.state === "detached" ? "○" : "■", label: s.name, hint: `${host}, ${note}`, action: `canvas:session:${host}/${s.id}` });
         }
       }
     }

@@ -82,8 +82,9 @@ export function createWindowFrame(
   /** Writes a page heading with the short words a phone's sticky row shows for it (the shared heading: no long words in the bar). */
   const writeHeading = (words: string): void => setHeading(heading, { text: words, sticky: words.slice(0, STICKY_MAX).trim() });
   writeHeading(definition.title);
+  // The page shell: every page that is read, lists included, shows this one heading at the one shared place (TASTE "One page
+  // shell", 2026-12-09). Only a document draws its own, and a terminal or a shared screen keeps it for assistive technology.
   heading.hidden = definition.ownHeading === true;
-  page.toggleAttribute("data-quiet", definition.quietHeading === true);
   const body = document.createElement("div");
   body.className = definition.interactive ? "sh-live-body" : "sh-content";
   body.tabIndex = definition.interactive ? -1 : 0;
@@ -108,7 +109,7 @@ export function createWindowFrame(
   const compactWords = document.createElement("span");
   compactWords.className = "sh-compact-text";
   compact.append(band, compactWords);
-  const hasCompact = !definition.interactive && !definition.quietHeading;
+  const hasCompact = !definition.interactive;
   if (hasCompact) page.append(compact);
   card.body.append(page);
   // Content passes under the header and the title, and on a phone under the bars, through the shared progressive blur.
@@ -201,7 +202,7 @@ export function createWindowFrame(
     passed = next;
     pill.setHeading(next);
   };
-  if (!definition.interactive && !definition.quietHeading) body.addEventListener("scroll", followHeading, { passive: true, signal });
+  if (!definition.interactive) body.addEventListener("scroll", followHeading, { passive: true, signal });
   // A wheel over the header scrolls the page under it.
   if (!definition.interactive) card.header.addEventListener("wheel", (event) => {
     body.scrollBy({ left: event.deltaX, top: event.deltaY });

@@ -46,7 +46,7 @@ export function statusLine(state: UpdateState, quietMinutes: number, automatic =
 export function historyLine(entry: UpdateHistoryEntry, now: number): { title: string; sub: string } {
   const what = entry.outcome === "applied" ? "installed" : entry.outcome === "rolled-back" ? "undone" : "did not finish";
   const when = ago(entry.at, now);
-  const base = entry.from ? `from ${entry.from} · ${when}` : when;
+  const base = entry.from ? `from ${entry.from}, ${when}` : when;
   return { title: `${entry.version} ${what}`, sub: entry.reason ? `${base}\n${entry.reason}` : base };
 }
 
@@ -60,8 +60,8 @@ export function rollbackConfirm(to: string, lost: string): { title: string; effe
   return { title: `Go back to ${to}?`, effect: lost, confirmLabel: "Roll back", cancelLabel: "Keep this version" };
 }
 
-/** The Inbox item's title (D155 U5 and the plan: "Update ready · <version>"). */
-export const inboxTitle = (version: string): string => `Update ready · ${version}`;
+/** The Inbox item's title (D155 U5: "Update <version> is ready"; the plan's dotted form predates the no-middle-dots rule). */
+export const inboxTitle = (version: string): string => `Update ${version} is ready`;
 
 /** The Inbox item's body: why it waits and what Update now does. */
 export function inboxBody(version: string, quietMinutes: number, automatic = true): string {

@@ -220,15 +220,26 @@ export function fontStack(font: MonoFont): string {
   return [`"${font.family}"`, `"Nerd Symbols"`, ...(font.metricFallback ? [`"${font.metricFallback}"`] : []), "ui-monospace", "monospace"].join(", ");
 }
 
-/** Sets the family and the four role weights on one element (the document root). */
+/**
+ * Marks a root whose four role weights belong to a separate interface font (the app shell sets it while mounted):
+ * {@link applyFontVars} then changes only the family, so picking or previewing a terminal font never puts that font's
+ * weights on interface text drawn in another family (#691).
+ */
+export const INTERFACE_WEIGHTS_ATTR = "data-interface-weights";
+
+/**
+ * Sets the family and the four role weights on one element (the document root). The weights are left alone on a root
+ * marked with {@link INTERFACE_WEIGHTS_ATTR}.
+ */
 export function applyFontVars(font: MonoFont, root: HTMLElement): void {
-  const weights = uiWeights(font);
   root.style.setProperty("--font-face", fontStack(font));
+  root.dataset.font = font.id;
+  if (root.hasAttribute(INTERFACE_WEIGHTS_ATTR)) return;
+  const weights = uiWeights(font);
   root.style.setProperty("--fw-secondary", String(weights.secondary));
   root.style.setProperty("--fw-body", String(weights.body));
   root.style.setProperty("--fw-label", String(weights.label));
   root.style.setProperty("--fw-title", String(weights.title));
-  root.dataset.font = font.id;
 }
 
 /** Font loads already started, by font and slant, so a repeat call shares the same promise. */

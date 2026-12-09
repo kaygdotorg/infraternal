@@ -498,7 +498,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             }
             rememberJoin(hostId: enrolledHostId)
             tunnelUp = true
-            status = "Signed in · no peer path yet"
+            status = "Signed in, no peer path yet"
             detail = "The server accepted this device."
             logger.notice("J1312_JOIN elapsed_ms=\(payload.joinElapsedMilliseconds ?? 0, privacy: .public)")
             busy = false

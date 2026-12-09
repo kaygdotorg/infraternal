@@ -202,3 +202,8 @@ main.site { box-sizing: border-box; max-width: 100rem; margin: 0 auto; padding: 
 .doc-code::after { content: "Click to copy"; position: absolute; top: 0.5rem; right: 0.75rem; color: var(--fg-2); font-size: var(--ui-size-eyebrow); line-height: 1; opacity: 0; pointer-events: none; transition: opacity var(--t-pop) var(--ease-out); }
 @media (hover: hover) and (pointer: fine) { .doc-code:hover::after { opacity: 1; } .doc-code[data-copied]::after { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .doc-code::after { transition: none; } }
+
+/* ---- Link rows ------------------------------------------------------------------------------------------------------------------
+   A few links side by side (Docs home and Search; Download, Checksums and Signature). The gap separates them, never a character
+   between them: TASTE "No middle dots" (owner, 2026-12-09: "no middle dots anywhere"). The row wraps on a narrow screen. */
+.link-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 1.25rem; }

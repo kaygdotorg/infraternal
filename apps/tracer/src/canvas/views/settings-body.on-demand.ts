@@ -52,7 +52,7 @@ function authorityPref(control: AuthorityControl): StatusActionPref {
       if (state === "unknown" && warnings.length === 0) return undefined;
       const lock = state === "locked" ? "Locked until an administrator confirms with a passkey"
         : state === "unlocked" ? "Unlocked" : "Host connection lock state unknown";
-      return [lock, ...warnings].join(" · ");
+      return [lock, ...warnings].join(". ");
     },
     action: () => control.state() === "locked" && control.canUnlock() ? "Unlock"
       : control.expiryWarnings().length ? "Review" : undefined,

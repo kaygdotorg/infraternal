@@ -36,7 +36,6 @@ export function registerConsole(registry: WindowRegistry, services: ConsoleServi
     ...consoleTarget,
     title: "Console",
     icon: ICON.terminal,
-    quietHeading: true,
     navigation: () => "",
     route: suffixRoute([]),
     mount: (context) => mountInventory(context, services),

@@ -142,7 +142,7 @@ fn present_publications(value: Value) -> Result<Presented, PluginError> {
                 .get("access")
                 .and_then(Value::as_str)
                 .unwrap_or("Mesh access unavailable");
-            format!("{url} · {access}")
+            format!("{url}, {access}")
         })
         // How the proxy is contained matters only once something is published (#794).
         .chain(
@@ -229,7 +229,7 @@ mod tests {
         assert!(
             shown
                 .body
-                .contains("https://port-3000.example.org · mesh grant")
+                .contains("https://port-3000.example.org, mesh grant")
         );
         assert!(shown.body.contains("Containment: contained"));
         assert_eq!(shown.next, Vec::<String>::new());

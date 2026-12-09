@@ -126,7 +126,8 @@ export function renderUpdates(pane: HTMLElement, source: UpdatesSource): () => v
     const rows: KeyValueRow[] = [
       { key: "Status", value: line.value, ...(line.mark ? { mark: line.mark } : {}), ...(line.meter !== undefined ? { meter: line.meter } : {}),
         ...(can.check ? { press: { tip: "Check for updates now", run: () => run(() => source.check()) } } : {}) },
-      { key: "Running", value: `${facts.running} · ${facts.channel}` },
+      { key: "Running", value: facts.running },
+      { key: "Channel", value: facts.channel },
     ];
     if (facts.checkedAt !== undefined) rows.push({ key: "Last checked", value: ago(facts.checkedAt, now) });
     status.set(rows);
