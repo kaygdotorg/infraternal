@@ -158,3 +158,61 @@ describe("a password that can't be sealed", () => {
     expect(await sentence(btoa("short"), "hunter2")).toBe("The server's answer for build-07 didn't fit. Nothing was sent.");
   });
 });
+
+describe("a try whose pane closed before it finished", () => {
+  /** A service that records its calls and passkey prompts, with `begin` and the passkey held until opened. */
+  function held() {
+    const calls: string[] = [];
+    let prompts = 0;
+    const beginGate = gate();
+    const passkeyGate = gate();
+    const { live } = service({
+      async post(path: string): Promise<Answer> {
+        calls.push(path);
+        if (path === "begin") { await beginGate.promise; return ready("a1"); }
+        if (path === "finish") return { status: 200, body: { outcome: "started" } };
+        if (path === "status") return { status: 200, body: { step: "done" } };
+        return { status: 204, body: {} };
+      },
+      passkey: async () => { prompts++; await passkeyGate.promise; return {}; },
+    });
+    return { live, calls, prompts: () => prompts, beginGate, passkeyGate };
+  }
+
+  test("closed while the attempt opened: no passkey prompt, the attempt goes back", async () => {
+    const t = held();
+    const stop = new AbortController();
+    const outcome = t.live.attempt(HOST, "sudo", "", undefined, stop.signal);
+    await settle();
+    stop.abort();
+    t.beginGate.open();
+    expect(await outcome).toEqual({ ok: false, reason: "timeout" });
+    expect(t.prompts()).toBe(0);
+    expect(t.calls).toEqual(["begin", "cancel"]);
+  });
+
+  test("closed while the passkey prompt was up: no finish, the attempt goes back", async () => {
+    const t = held();
+    t.beginGate.open();
+    const stop = new AbortController();
+    const outcome = t.live.attempt(HOST, "sudo", "", undefined, stop.signal);
+    await settle();
+    expect(t.prompts()).toBe(1);
+    stop.abort();
+    t.passkeyGate.open();
+    expect(await outcome).toEqual({ ok: false, reason: "timeout" });
+    expect(t.calls).toEqual(["begin", "cancel"]);
+  });
+
+  test("closed before the tap reached the service: nothing is asked, the prepared attempt goes back", async () => {
+    const t = held();
+    t.beginGate.open();
+    await t.live.prepare!(HOST);
+    const stop = new AbortController();
+    stop.abort();
+    expect(await t.live.attempt(HOST, "sudo", "", undefined, stop.signal)).toEqual({ ok: false, reason: "timeout" });
+    await settle();
+    expect(t.prompts()).toBe(0);
+    expect(t.calls).toEqual(["begin", "cancel"]);
+  });
+});

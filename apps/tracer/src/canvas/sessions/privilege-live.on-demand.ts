@@ -232,21 +232,26 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     }
   };
 
+  /** What a try that was stopped resolves with: the pane that asked has closed, so nobody reads it (see `attempt`). */
+  const stopped: Outcome = { ok: false, reason: "timeout" };
+
   /** A try whose password, if any, is already sealed: from here on no plaintext is held. */
   interface SealedTry { ready: Ready; sealed: string | undefined; assertion: Promise<unknown> }
 
   /**
    * Opens the attempt if it isn't open yet, then seals the password to the host's one-use key. This is the only frame that
    * holds the password after `attempt` returns, and it lets go of it (`secret = ""`) as soon as the sealed bytes exist or
-   * sealing failed, so the plaintext never waits through the passkey prompt, `finish` or the minutes of `follow`.
+   * sealing failed, so the plaintext never waits through the passkey prompt, `finish` or the minutes of `follow`. When
+   * `signal` aborts while the attempt is being opened, the attempt is given back and no passkey prompt is shown.
    */
-  const sealTry = async (id: string, secret: string, ready: Ready | undefined, assertion: Promise<unknown> | undefined, gaveBack?: Promise<void>): Promise<SealedTry | Outcome> => {
+  const sealTry = async (id: string, secret: string, ready: Ready | undefined, assertion: Promise<unknown> | undefined, gaveBack: Promise<void> | undefined, signal: AbortSignal | undefined): Promise<SealedTry | Outcome> => {
     if (!ready) {
       // A stale attempt that was given back must be gone on the server before a new one is opened.
       await gaveBack;
       const opened = await (prepared.get(id)?.promise ?? begin(id));
       prepared.delete(id);
       if (!isReady(opened)) { secret = ""; return opened.refusal; }
+      if (signal?.aborted) { secret = ""; void cancel(opened); return stopped; }
       ready = opened;
       assertion = passkey(ready);
     }
@@ -267,7 +272,10 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     return { ready, sealed, assertion: assertion! };
   };
 
-  /** The rest of a sealed try: the passkey's answer, `finish`, then following the upgrade. It never sees the password. */
+  /**
+   * The rest of a sealed try: the passkey's answer, `finish`, then following the upgrade. It never sees the password. A try
+   * whose pane closed while the passkey prompt was up is given back instead of finished: nobody is left to see it run.
+   */
   const completeTry = async (id: string, { ready, sealed, assertion }: SealedTry, stage: ((stage: Stage) => void) | undefined, signal: AbortSignal | undefined): Promise<Outcome> => {
     let proof: Record<string, unknown> | undefined;
     try {
@@ -279,11 +287,21 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
       void cancel(ready);
       return refused("The passkey wasn't confirmed, so nothing was changed. Try again and confirm with your passkey.");
     }
+    if (signal?.aborted) { void cancel(ready); return stopped; }
     stage?.("checking");
     const answer = await post("finish", { attempt: ready.attempt, ceremony: ready.approval.ceremony, proof, ...(sealed ? { sealed } : {}) });
     if (answer.status !== 200) return statusRefusal(id, answer.status);
     if (answer.body.outcome === "started") return follow(id, ready.attempt, stage, signal);
     return refusalFor(id, answer.body) ?? refused(`That didn't work, and nothing was changed on ${nameOf(id)}. Try again.`);
+  };
+
+  /** Gives back what `prepare` opened for `id`, now or once it has opened. */
+  const release = (id: string): void => {
+    const held = prepared.get(id);
+    prepared.delete(id);
+    if (!held) return;
+    if (held.value) { if (isReady(held.value)) void cancel(held.value); }
+    else void held.promise.then((value) => isReady(value) ? cancel(value) : undefined);
   };
 
   return {
@@ -310,14 +328,10 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
       return { method: methodOf(word), denied: body.denied === true, reachable: true, ...(word === "sudo-nopasswd" ? { passwordless: true } : {}) };
     },
     prepare,
-    release(id) {
-      const held = prepared.get(id);
-      prepared.delete(id);
-      if (!held) return;
-      if (held.value) { if (isReady(held.value)) void cancel(held.value); }
-      else void held.promise.then((value) => isReady(value) ? cancel(value) : undefined);
-    },
+    release,
     attempt(id, _method, secret, stage, signal) {
+      // A pane that closed before its tap got here wants nothing: no passkey prompt, and the prepared attempt goes back.
+      if (signal?.aborted) { release(id); return Promise.resolve(stopped); }
       // Start the passkey prompt now, inside the person's tap, when the attempt is ready; otherwise after it is.
       const held = prepared.get(id);
       let ready: Ready | undefined;
@@ -333,7 +347,7 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
         else return Promise.resolve(held.value.refusal);
       }
       // `secret` goes straight into the sealing frame; the continuation below doesn't capture it.
-      return sealTry(id, secret, ready, assertion, gaveBack).then((result) => "ok" in result ? result : completeTry(id, result, stage, signal));
+      return sealTry(id, secret, ready, assertion, gaveBack, signal).then((result) => "ok" in result ? result : completeTry(id, result, stage, signal));
     },
     onChange: (listener) => deps.onHostsChange(listener),
   };
