@@ -343,17 +343,25 @@ struct AppBackground: View {
             LinearGradient(colors: colours.map(Color.init(web:)), startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
         case let .linear(stops, angle):
-            let (start, end) = Self.points(angle: angle)
-            LinearGradient(colors: stops.map(Color.init(web:)), startPoint: start, endPoint: end)
-                .ignoresSafeArea()
+            GeometryReader { proxy in
+                let (start, end) = Self.points(angle: angle, in: proxy.size)
+                LinearGradient(colors: stops.map(Color.init(web:)), startPoint: start, endPoint: end)
+            }
+            .ignoresSafeArea()
         }
     }
 
-    /// A CSS gradient angle as unit points: 0 runs bottom to top, 90 left to right.
-    static func points(angle: Double) -> (UnitPoint, UnitPoint) {
+    /// A CSS gradient angle as unit points in a box of `size`: 0 runs bottom to top, 90
+    /// left to right. As in CSS, the line runs through the centre at the true angle on
+    /// screen, and is just long enough that the corners take the first and last stops,
+    /// so a tall phone neither skews the angle nor crops the ends.
+    static func points(angle: Double, in size: CGSize) -> (UnitPoint, UnitPoint) {
+        guard size.width > 0, size.height > 0 else { return (.top, .bottom) }
         let radians = angle * .pi / 180
-        let dx = sin(radians) / 2, dy = -cos(radians) / 2
-        return (UnitPoint(x: 0.5 - dx, y: 0.5 - dy), UnitPoint(x: 0.5 + dx, y: 0.5 + dy))
+        let dx = sin(radians), dy = -cos(radians)
+        let half = (abs(size.width * dx) + abs(size.height * dy)) / 2
+        let x = half * dx / size.width, y = half * dy / size.height
+        return (UnitPoint(x: 0.5 - x, y: 0.5 - y), UnitPoint(x: 0.5 + x, y: 0.5 + y))
     }
 }
 
