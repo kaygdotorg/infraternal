@@ -524,7 +524,8 @@ impl Drop for PromptTerminal {
 }
 
 /// Read a bounded response using the controlling terminal, with cancellation-safe echo.
-async fn prompt_tty(prompt: &str, hidden: bool, json_output: bool) -> Option<Secret> {
+/// `None` when there is no terminal, `--json` was asked for, or the answer is empty or too long.
+pub(crate) async fn prompt_tty(prompt: &str, hidden: bool, json_output: bool) -> Option<Secret> {
     use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
     if json_output || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return None;
