@@ -175,3 +175,18 @@ test("on a phone, editing shows Cancel and Save on the page and field buttons ar
   await expect(fieldRow(page, "Username")).toContainText("phone-edit");
   await context.close();
 });
+
+/** The whole page as markup: every attribute and text node a script or an extension reading the page could see. */
+const pageMarkup = (page: Page): Promise<string> => page.evaluate(() => document.documentElement.outerHTML);
+
+test("an unrevealed hidden value is nowhere in the page, and a press on it still copies it (#830)", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  const password = fieldRow(page, "Password");
+  await expect(password).toContainText("••••••••");
+  expect(await pageMarkup(page)).not.toContain("example-bank-9f2c");
+  await password.locator(".ui-kv-value").click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("example-bank-9f2c");
+  expect(await pageMarkup(page)).not.toContain("example-bank-9f2c");
+});

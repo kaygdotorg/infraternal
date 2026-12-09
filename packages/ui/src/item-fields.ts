@@ -13,7 +13,8 @@
  * in reading (D471). "Add field" at the end opens the types (File only where the page can store a file). Nothing is kept
  * until Save; Cancel returns every field, even a deleted one.
  *
- * Secrets on screen: a hidden field's value is written into the page only while it is revealed, and a new item starts with
+ * Secrets on screen: a hidden field's value is written into the page only while it is revealed, and then only as the text on
+ * screen, never in an attribute (a copy reads it from memory at the press), and a new item starts with
  * every field masked. An open "Show large" or "Show as QR" view closes at once when the list shows another item or is
  * disposed, so nothing secret outlives the page that showed it.
  *
@@ -151,7 +152,9 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     value.type = "button";
     const run = el("span", "ui-kv-text");
     value.append(run);
-    value.dataset.copy = copyText(field);
+    // A hidden value is never written into an attribute, revealed or not: its copy text is read from memory at the press
+    // (`copyOf` below), so the page holds the value only as visible text while it is revealed.
+    if (field.type !== "hidden") value.dataset.copy = copyText(field);
     value.setAttribute("aria-description", "Copies to the clipboard");
     if (field.type === "hidden") {
       const shown = revealed.has(field.id);
@@ -285,8 +288,14 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     event.stopPropagation();
     menu?.open(row, event.detail === 0 ? "keyboard" : "pointer");
   });
+  /** The copy text of a hidden field's value cell, read from the fields in memory; undefined for every other cell. */
+  const hiddenCopyOf = (cell: HTMLElement): string | undefined => {
+    if (!cell.classList.contains("ui-kv-value")) return undefined;
+    const field = byId(cell.closest<HTMLElement>(".ui-field")?.dataset.id ?? "");
+    return field?.type === "hidden" ? field.value : undefined;
+  };
   // The shared copy gesture of every value: a click on desktop, a double tap on touch, Enter on a focused cell.
-  const copyGesture = installCopyCells(root, () => undefined);
+  const copyGesture = installCopyCells(root, () => undefined, hiddenCopyOf);
 
   // ---- editing ---------------------------------------------------------------------------------------------------------
 
