@@ -72,7 +72,8 @@ const b64url = (bytes: Uint8Array): string => toBase64(bytes).replaceAll("+", "-
 /**
  * Seals `secret` to the host's one-use `sealKey` (32 raw bytes, base64 as the server sends it) for exactly `binding`, and
  * returns the base64 the server's `finish` takes. Throws when the browser lacks X25519, the key is malformed, or the
- * password is empty or longer than the agent accepts. `fixture` exists only for the known-answer test.
+ * password is empty or longer than the agent accepts. The password's bytes and the shared secret are overwritten before it
+ * returns or throws. `fixture` exists only for the known-answer test.
  */
 export async function sealPassword(sealKey: string, binding: SealBinding, secret: string, fixture?: SealFixture): Promise<string> {
   const sealPublic = fromBase64(sealKey);
@@ -81,6 +82,8 @@ export async function sealPassword(sealKey: string, binding: SealBinding, secret
   const attempt = uuidBytes(binding.attempt);
   const method = new TextEncoder().encode(binding.method);
   const plain = new TextEncoder().encode(secret);
+  // The shared X25519 secret, once derived: wiped in `finally` whatever happens after it exists.
+  let shared: Uint8Array<ArrayBuffer> | undefined;
   try {
     if (!plain.length || plain.length > MAX_SECRET_BYTES) throw new Error("The password is empty or too long.");
     const subtle = crypto.subtle;
@@ -95,9 +98,8 @@ export async function sealPassword(sealKey: string, binding: SealBinding, secret
       ephemeralPublic = new Uint8Array(await subtle.exportKey("raw", pair.publicKey));
     }
     const peer = await subtle.importKey("raw", concat(sealPublic), { name: "X25519" }, false, []);
-    const shared = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: peer }, ephemeral, 256));
+    shared = new Uint8Array(await subtle.deriveBits({ name: "X25519", public: peer }, ephemeral, 256));
     const ikm = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
-    shared.fill(0);
     const key = await subtle.deriveKey(
       { name: "HKDF", hash: "SHA-256", salt: concat(ephemeralPublic, sealPublic), info: concat(new TextEncoder().encode(INFO), host, attempt, method) },
       ikm, { name: "AES-GCM", length: 256 }, false, ["encrypt"],
@@ -108,5 +110,6 @@ export async function sealPassword(sealKey: string, binding: SealBinding, secret
     return toBase64(concat(Uint8Array.of(VERSION), ephemeralPublic, nonce, sealed));
   } finally {
     plain.fill(0);
+    shared?.fill(0);
   }
 }

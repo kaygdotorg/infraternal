@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** The browser sealer matches the infraternal agent's pinned format (`privilege_seal.rs`, J415 B7) byte for byte. */
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { fromBase64, sealPassword, toBase64, uuidBytes } from "./privilege-seal";
 
 /** Lowercase hex to bytes. */
@@ -46,4 +46,22 @@ test("the binding changes the ciphertext; bad input is refused", async () => {
   await expect(sealPassword(toBase64(new Uint8Array(31)), BINDING, "hunter2")).rejects.toThrow();
   expect(() => uuidBytes("not-a-uuid")).toThrow();
   expect(uuidBytes("11111111-1111-1111-1111-111111111111")).toEqual(new Uint8Array(16).fill(0x11));
+});
+
+test("the shared X25519 secret is wiped even when a later WebCrypto step throws", async () => {
+  // deriveBits hands back this buffer; the sealer views it in place, so a wipe shows here.
+  const kept = new Uint8Array(32).fill(0xaa);
+  const subtle = crypto.subtle;
+  const realImport = subtle.importKey.bind(subtle);
+  const derive = spyOn(subtle, "deriveBits").mockImplementation(async () => kept.buffer);
+  const passThrough = realImport as (...args: unknown[]) => Promise<CryptoKey>;
+  const importKey = spyOn(subtle, "importKey").mockImplementation(((...args: unknown[]) =>
+    args[2] === "HKDF" ? Promise.reject(new Error("HKDF unavailable")) : passThrough(...args)) as typeof subtle.importKey);
+  try {
+    await expect(sealPassword(toBase64(hex(BOB_PUBLIC)), BINDING, "hunter2")).rejects.toThrow("HKDF unavailable");
+    expect([...kept].every((byte) => byte === 0)).toBe(true);
+  } finally {
+    derive.mockRestore();
+    importKey.mockRestore();
+  }
 });
