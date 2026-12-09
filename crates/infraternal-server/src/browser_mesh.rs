@@ -25,6 +25,22 @@
 //!   `Auth::logout`, account removal, and permission withdrawal close live streams immediately),
 //!   passes the verified `(account_id, session_id)` scope into `StreamAcceptor::serve_browser`,
 //!   and forwards opaque `WireGuard` ciphertext only.
+//!
+//! ## The browser extension's path (#580 U7a-1, #784)
+//!
+//! The extension's worker sends an extension Origin and no cookie, so it cannot use the checks
+//! above. Next to them, and without loosening them, it has its own:
+//! - The product tab mints a one-use terminal ticket for a linked browser profile
+//!   (`POST /v1/mesh/browser-extension/terminal`, `crate::auth` extension profiles).
+//! - `POST /v1/mesh/browser-extension/pin` and `POST /v1/mesh/browser-lease` accept
+//!   `authorization: Infraternal-Extension <ticket>` plus `x-infraternal-proof`, the profile
+//!   key's composite signature over the action, the ticket and the exact body
+//!   (`Auth::extension_terminal`). The pin leaves the ticket; the lease spends it, then runs
+//!   every check a cookie lease runs, against the web session that approved the profile. Its
+//!   lease's session scope is the profile's ([`crate::auth::extension_profile_scope`]).
+//! - `GET /v1/mesh/browser-relay` from an extension Origin carries no cookie: the verified lease
+//!   is the only credential, and the stream is admitted only when its scope is a live profile's.
+//!   It ends when that profile is removed or its approving web session ends.
 
 //!
 //! ## Node carriage (#580 U6/N1)
@@ -98,6 +114,18 @@ const MAX_STREAMS_PER_ACCOUNT: usize = 8;
 
 /// Relay audience name stamped into leases issued by this server.
 const RELAY_AUDIENCE: &str = "infraternal-local-relay";
+
+/// The domain of a lease's account scope, derived from the user id.
+const ACCOUNT_SCOPE_DOMAIN: &[u8] = b"infraternal.browser.account.v1";
+
+/// The domain of a cookie lease's session scope, derived from the session cookie.
+const SESSION_SCOPE_DOMAIN: &[u8] = b"infraternal.browser.session.v1";
+
+/// The header prefix that marks a request authenticated by an extension terminal ticket.
+const EXTENSION_AUTHORIZATION: &str = "Infraternal-Extension ";
+
+/// Public path for the extension's proof-authenticated read of a node's key to pin.
+pub const BROWSER_EXTENSION_PIN_PATH: &str = "/v1/mesh/browser-extension/pin";
 
 /// Bounded per-account active stream counter for `/v1/mesh/browser-relay`.
 #[derive(Default)]
@@ -257,6 +285,7 @@ pub(crate) fn router_with_state(state: Arc<BrowserMeshState>) -> Router {
         .route(BROWSER_LEASE_PATH, post(issue_lease))
         .route(BROWSER_RELAY_PATH, get(upgrade_relay))
         .route(BROWSER_PIN_PATH, get(node_pin))
+        .route(BROWSER_EXTENSION_PIN_PATH, post(extension_pin))
         .with_state(state)
 }
 
@@ -318,21 +347,71 @@ fn refused(status: StatusCode) -> Response {
     (status, Json(json!({ "error": "browser mesh unavailable" }))).into_response()
 }
 
-/// Gate `POST /v1/mesh/browser-lease` behind standard request checks, update freeze and
-/// embedded-host refusal, then the terminal checks; hand the grant to the node and sign the lease.
+/// The answer while the server is being updated.
+fn frozen_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": "server update in progress" })),
+    )
+        .into_response()
+}
+
+/// Whether a request says it is authenticated by an extension terminal ticket. Either header
+/// alone is enough to choose the extension path, which then requires both: a request never
+/// falls back to the cookie checks once it carries a ticket or a proof.
+fn extension_request(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-infraternal-proof")
+        || headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with(EXTENSION_AUTHORIZATION))
+}
+
+/// Whether `origin` is a browser extension's: `chrome-extension://<id>` or `moz-extension://<id>`.
+fn extension_origin(origin: &str) -> bool {
+    ["chrome-extension://", "moz-extension://"]
+        .iter()
+        .filter_map(|scheme| origin.strip_prefix(scheme))
+        .any(|id| !id.is_empty() && !id.contains('/'))
+}
+
+/// Gate `POST /v1/mesh/browser-lease`. A request with an extension ticket goes to
+/// [`issue_extension_lease`]; any other gets the cookie checks below, exactly as before the
+/// extension path existed (the body is read as JSON first, as the extractor did).
 async fn issue_lease(
     State(state): State<Arc<BrowserMeshState>>,
-    headers: HeaderMap,
     client_addr: Option<axum::Extension<ClientAddress>>,
     connect: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    Json(body): Json<LeaseRequest>,
+    request: axum::extract::Request,
+) -> Response {
+    use axum::extract::FromRequest as _;
+    if extension_request(request.headers()) {
+        let headers = request.headers().clone();
+        return match axum::body::Bytes::from_request(request, &()).await {
+            Ok(body) => issue_extension_lease(&state, &headers, client_addr, connect, &body).await,
+            Err(rejection) => rejection.into_response(),
+        };
+    }
+    let headers = request.headers().clone();
+    let body = match Json::<LeaseRequest>::from_request(request, &()).await {
+        Ok(Json(body)) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+    issue_cookie_lease(&state, &headers, client_addr, connect, body).await
+}
+
+/// The in-page peer's lease: standard request checks (same Origin, the session cookie), update
+/// freeze and embedded-host refusal, then the terminal checks; hand the grant to the node and
+/// sign the lease.
+async fn issue_cookie_lease(
+    state: &BrowserMeshState,
+    headers: &HeaderMap,
+    client_addr: Option<axum::Extension<ClientAddress>>,
+    connect: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    body: LeaseRequest,
 ) -> Response {
     if crate::update_activity::frozen() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "server update in progress" })),
-        )
-            .into_response();
+        return frozen_response();
     }
     if headers
         .get(header::ORIGIN)
@@ -341,7 +420,7 @@ async fn issue_lease(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(token) = session_cookie(&headers) else {
+    let Some(token) = session_cookie(headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let Ok(now) = unix_seconds() else {
@@ -390,13 +469,14 @@ async fn issue_lease(
         };
         let lease = Lease {
             user: &session.user_id,
-            token,
+            token_hash: &crate::auth::hash(token),
+            session_scope: derive_scope_id(SESSION_SCOPE_DOMAIN, token),
             host,
             attach,
             wg_public_key,
             commitment,
         };
-        match issue_for_node(&state, terminals, lease).await {
+        match issue_for_node(state, terminals, lease).await {
             Ok(body) => return Json(body).into_response(),
             Err(status) => return refused(status),
         }
@@ -409,14 +489,110 @@ async fn issue_lease(
     }
 }
 
+/// The extension's lease. Instead of the Origin and the cookie, the ticket and the profile key's
+/// proof over the exact body authenticate it (`Auth::extension_terminal`), and the body must name
+/// the host and terminal session the ticket was minted for. The ticket is spent before anything
+/// else is checked; then every check a cookie lease gets runs unchanged, against the web session
+/// that approved the profile. The lease's session scope is the profile's, so only the extension
+/// relay entrance admits it, and only while the profile is live.
+async fn issue_extension_lease(
+    state: &BrowserMeshState,
+    headers: &HeaderMap,
+    client_addr: Option<axum::Extension<ClientAddress>>,
+    connect: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    body: &[u8],
+) -> Response {
+    if crate::update_activity::frozen() {
+        return frozen_response();
+    }
+    let Ok(request) = serde_json::from_slice::<LeaseRequest>(body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let (Ok(wg_public_key), Ok(commitment)) = (
+        decode_key32(&request.wg_public_key),
+        decode_key32(&request.proof_commitment),
+    ) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(Ok(host)) = request.target_host_id.as_deref().map(uuid::Uuid::parse_str) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let attach = match request.session_id.as_deref().map(uuid::Uuid::parse_str) {
+        None => None,
+        Some(Ok(session)) => Some(session),
+        Some(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let terminal = match state
+        .auth
+        .extension_terminal(
+            headers,
+            crate::auth::TerminalUse::Lease { host, attach },
+            body,
+        )
+        .await
+    {
+        Ok(terminal) => terminal,
+        Err(status) => return status.into_response(),
+    };
+    // The ticket is spent. Every check below is the cookie lease's.
+    // D478 M2: during a move, no terminal path opens before the passkey for the new address.
+    if !state.auth.may_open_app(&terminal.user).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let _source_ip = resolve_source_ip(client_addr, connect);
+    if state.local_embedded_host_id.is_some()
+        && request.target_host_id == state.local_embedded_host_id
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "embedded server host uses fallback path under D427/D432" })),
+        )
+            .into_response();
+    }
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    {
+        let Some(terminals) = state.terminals.as_ref() else {
+            return refused(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let lease = Lease {
+            user: &terminal.user,
+            token_hash: &terminal.session_hash,
+            session_scope: crate::auth::extension_profile_scope(&terminal.profile),
+            host,
+            attach,
+            wg_public_key,
+            commitment,
+        };
+        match issue_for_node(state, terminals, lease).await {
+            Ok(body) => return Json(body).into_response(),
+            Err(status) => return refused(status),
+        }
+    }
+    // Without the remote host runtime there is no node to reach.
+    #[allow(unreachable_code)]
+    {
+        let _ = (terminal, host, attach, wg_public_key, commitment);
+        refused(StatusCode::SERVICE_UNAVAILABLE)
+    }
+}
+
 /// What one lease request asks for, after the request checks.
 #[cfg(all(feature = "remote", feature = "mesh"))]
 struct Lease<'a> {
+    /// The account.
     user: &'a str,
-    token: &'a str,
+    /// The hash of the web session the terminal is checked and recorded against.
+    token_hash: &'a str,
+    /// The lease's session scope: the cookie's for the in-page peer, the profile's for the
+    /// extension. The relay entrance that admits the lease derives the same value.
+    session_scope: [u8; 16],
+    /// The host.
     host: uuid::Uuid,
+    /// The terminal session to reattach, if any.
     attach: Option<uuid::Uuid>,
+    /// The browser's `WireGuard` public key.
     wg_public_key: [u8; 32],
+    /// The commitment to the browser's one-time relay connection secret.
     commitment: [u8; 32],
 }
 
@@ -454,7 +630,7 @@ async fn issue_for_node(
     let terminal = crate::websocket::browser_terminal(
         terminals,
         lease.user,
-        &crate::auth::hash(lease.token),
+        lease.token_hash,
         host,
         lease.attach,
     )
@@ -515,12 +691,11 @@ async fn issue_for_node(
         close_node(agent, opened.link).await;
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
-    let account_id = derive_scope_id(b"infraternal.browser.account.v1", lease.user);
-    let session_id = derive_scope_id(b"infraternal.browser.session.v1", lease.token);
+    let account_id = derive_scope_id(ACCOUNT_SCOPE_DOMAIN, lease.user);
     let browser_peer: [u8; 16] = random();
     let Ok((payload, signed)) = state.issuer.issue(
         account_id,
-        session_id,
+        lease.session_scope,
         HostId(host.into_bytes()),
         pair_token,
         HostId(browser_peer),
@@ -589,6 +764,47 @@ async fn node_pin(
     if !state.auth.may_open_app(&session.user_id).await {
         return StatusCode::FORBIDDEN.into_response();
     }
+    pin_reply(&state, &session.user_id, host_id).await
+}
+
+/// The extension's read of a node's key to pin, authenticated like its lease (ticket and proof
+/// over the exact body `{"host_id": "<uuid>"}`, which must name the ticket's host) but without
+/// spending the ticket. Answers what `GET /v1/mesh/browser-pin` answers.
+async fn extension_pin(
+    State(state): State<Arc<BrowserMeshState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    /// The one field the pin body carries.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PinRequest {
+        host_id: String,
+    }
+    let Ok(request) = serde_json::from_slice::<PinRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(host) = uuid::Uuid::parse_str(&request.host_id) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let terminal = match state
+        .auth
+        .extension_terminal(&headers, crate::auth::TerminalUse::Pin { host }, &body)
+        .await
+    {
+        Ok(terminal) => terminal,
+        Err(status) => return status.into_response(),
+    };
+    // D478 M2: during a move, no terminal path opens before the passkey for the new address.
+    if !state.auth.may_open_app(&terminal.user).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    pin_reply(&state, &terminal.user, &request.host_id).await
+}
+
+/// The checks and the answer both pin routes share once the caller is known: the server's own
+/// embedded host is refused, the host must be `user`'s, and its node must report its key.
+async fn pin_reply(state: &BrowserMeshState, user: &str, host_id: &str) -> Response {
     if state.local_embedded_host_id.as_deref() == Some(host_id) {
         return refused(StatusCode::FORBIDDEN);
     }
@@ -600,7 +816,7 @@ async fn node_pin(
         let Ok(host) = uuid::Uuid::parse_str(host_id) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        if !terminals.owns_host(&session.user_id, host).await {
+        if !terminals.owns_host(user, host).await {
             return refused(StatusCode::FORBIDDEN);
         }
         let Some(agent) = terminals.remote_hosts().actor(host).await else {
@@ -631,7 +847,7 @@ async fn node_pin(
     }
     #[allow(unreachable_code)]
     {
-        let _ = session;
+        let _ = user;
         refused(StatusCode::SERVICE_UNAVAILABLE)
     }
 }
@@ -1075,6 +1291,13 @@ async fn upgrade_relay(
     if headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
+        .is_some_and(extension_origin)
+    {
+        return upgrade_extension_relay(state, resolve_source_ip(client_addr, connect), ws);
+    }
+    if headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
         != Some(&*state.auth.origin())
     {
         return StatusCode::FORBIDDEN.into_response();
@@ -1107,8 +1330,8 @@ async fn upgrade_relay(
 
     let source_ip = resolve_source_ip(client_addr, connect);
     let scope = BrowserAdmissionScope {
-        account_id: derive_scope_id(b"infraternal.browser.account.v1", &user_id),
-        session_id: derive_scope_id(b"infraternal.browser.session.v1", &token),
+        account_id: derive_scope_id(ACCOUNT_SCOPE_DOMAIN, &user_id),
+        session_id: derive_scope_id(SESSION_SCOPE_DOMAIN, &token),
     };
 
     ws.max_message_size(RELAY_WS_MAX_MESSAGE)
@@ -1148,6 +1371,88 @@ async fn upgrade_relay(
                 )
                 .await;
             revocation_watcher.abort();
+            if result.is_err() {
+                stream.close_policy("lease refused").await;
+            }
+        })
+}
+
+/// Upgrade a WebSocket from a browser extension, which carries no cookie and no header we could
+/// check: the signed lease it sends first, and the connection secret it reveals, are its only
+/// credentials, as `StreamAcceptor::serve_browser` already enforces for every stream.
+///
+/// The stream is admitted only when the lease's session scope is a live browser profile's and its
+/// account scope is that profile's account (`Auth::extension_relay`); a cookie lease never is.
+/// Admission subscribes the stream to the profile's removal and to the account's revocation
+/// events before the watcher re-checks the profile's approving web session, so a disconnect, a
+/// sign-out or an account removal that lands at any moment ends it. The per-account stream cap
+/// is taken at admission, when the account is first known.
+fn upgrade_extension_relay(
+    state: Arc<BrowserMeshState>,
+    source_ip: IpAddr,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.max_message_size(RELAY_WS_MAX_MESSAGE)
+        .max_frame_size(RELAY_WS_MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            let (revoked_tx, revoked_rx) = watch::channel(false);
+            let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel::<(
+                crate::auth::AccountSubscription,
+                crate::auth::ExtensionRelay,
+            )>();
+            let watcher_auth = state.auth.clone();
+            let revocation_watcher = tokio::spawn(async move {
+                let Ok((mut events, mut relay)) = admitted_rx.await else {
+                    return;
+                };
+                // Both subscriptions were taken at admission, before this first check.
+                while watcher_auth.extension_relay_live(&relay).await {
+                    tokio::select! {
+                        // Never sent on: it returns only when the profile is removed.
+                        _ = relay.ended.changed() => {}
+                        changed = events.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                revoked_tx.send_replace(true);
+            });
+
+            let mut stream_guard = None;
+            let mut stream = WsByteStream::new(socket, PRE_AUTH_READ_BUDGET);
+            let budget_lifted = stream.budget_lifted_flag();
+            let auth = &state.auth;
+            let account_streams = &state.account_streams;
+            let result = state
+                .relay
+                .serve_browser_admitting(
+                    &mut stream,
+                    source_ip,
+                    &state.verifier,
+                    |scope| {
+                        let Some(relay) = auth.extension_relay(scope.session_id) else {
+                            return false;
+                        };
+                        if derive_scope_id(ACCOUNT_SCOPE_DOMAIN, &relay.user) != scope.account_id {
+                            return false;
+                        }
+                        let Some(guard) = account_streams.try_acquire(&relay.user) else {
+                            return false;
+                        };
+                        stream_guard = Some(guard);
+                        let events = auth.revocation_events(&relay.user);
+                        admitted_tx.send((events, relay)).is_ok()
+                    },
+                    revoked_rx,
+                    move || {
+                        budget_lifted.store(true, Ordering::Release);
+                    },
+                )
+                .await;
+            revocation_watcher.abort();
+            drop(stream_guard);
             if result.is_err() {
                 stream.close_policy("lease refused").await;
             }
@@ -1752,6 +2057,358 @@ mod tests {
             ));
         }
 
+        server.abort();
+    }
+
+    /// The extension's origin in these tests.
+    const EXTENSION: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+
+    /// A linked browser profile for the fixture's cookie session: its key and id.
+    fn extension_profile(
+        auth: &Auth,
+        user_id: &str,
+        token: &str,
+    ) -> (infraternal_sig::SecretKey, String) {
+        let key = infraternal_sig::SecretKey::generate().unwrap();
+        let id = auth.test_link_extension_profile(
+            user_id,
+            token,
+            &key.public_key().to_bytes(),
+            unix_seconds().unwrap() + 3600,
+        );
+        (key, id)
+    }
+
+    /// A request from the extension's worker: its Origin, the ticket and proof, and no cookie.
+    fn extension_post(path: &str, proof: &HeaderMap, body: &str) -> Request<Body> {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::ORIGIN, EXTENSION)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        request.headers_mut().extend(proof.clone());
+        request
+    }
+
+    /// The extension's lease is authenticated by its ticket and proof instead of the cookie:
+    /// a body naming another host is refused without spending the ticket, the pin leaves the
+    /// ticket, the lease spends it before the remaining checks (here the missing terminal checks
+    /// answer 503), and a second lease with it is refused. A request carrying a proof never
+    /// falls back to the cookie; one carrying only a cookie still gets the cookie checks.
+    #[tokio::test]
+    async fn extension_lease_spends_its_ticket_once_and_never_falls_back_to_the_cookie() {
+        let _freeze = FREEZE_FLAG.lock().await;
+        let (auth, user_id, token, cookie) = test_auth_and_session().await;
+        let (key, id) = extension_profile(&auth, &user_id, &token);
+        let state = Arc::new(BrowserMeshState::new(auth.clone(), None).unwrap());
+        let app = router_with_state(state);
+        let (host, other_host) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let ticket =
+            auth.test_extension_terminal_ticket(&id, host, None, unix_seconds().unwrap() + 60);
+        let origin = "https://test.example";
+        let lease_body = |host: uuid::Uuid| {
+            json!({
+                "wg_public_key": BASE64.encode([1_u8; 32]),
+                "proof_commitment": BASE64.encode([2_u8; 32]),
+                "target_host_id": host,
+            })
+            .to_string()
+        };
+        let lease = |body: &str, action: &str| {
+            let proof = crate::auth::test_extension_proof(&key, origin, action, &ticket, body);
+            extension_post(BROWSER_LEASE_PATH, &proof, body)
+        };
+        let status = |response: Response| response.status();
+
+        let elsewhere = lease_body(other_host);
+        assert_eq!(
+            status(
+                app.clone()
+                    .oneshot(lease(&elsewhere, "lease"))
+                    .await
+                    .unwrap()
+            ),
+            StatusCode::FORBIDDEN,
+            "a ticket for one host leased another"
+        );
+        let body = lease_body(host);
+        assert_eq!(
+            status(app.clone().oneshot(lease(&body, "pin")).await.unwrap()),
+            StatusCode::UNAUTHORIZED,
+            "a proof for the pin leased"
+        );
+
+        let pin = json!({ "host_id": host }).to_string();
+        let pin_proof = crate::auth::test_extension_proof(&key, origin, "pin", &ticket, &pin);
+        for _ in 0..2 {
+            assert_eq!(
+                status(
+                    app.clone()
+                        .oneshot(extension_post(BROWSER_EXTENSION_PIN_PATH, &pin_proof, &pin))
+                        .await
+                        .unwrap()
+                ),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the verified pin reaches the node lookup, which this fixture does not have"
+            );
+        }
+        let pin_elsewhere = json!({ "host_id": other_host }).to_string();
+        let proof = crate::auth::test_extension_proof(&key, origin, "pin", &ticket, &pin_elsewhere);
+        assert_eq!(
+            status(
+                app.clone()
+                    .oneshot(extension_post(
+                        BROWSER_EXTENSION_PIN_PATH,
+                        &proof,
+                        &pin_elsewhere
+                    ))
+                    .await
+                    .unwrap()
+            ),
+            StatusCode::FORBIDDEN
+        );
+        let cookie_only = Request::builder()
+            .method("POST")
+            .uri(BROWSER_EXTENSION_PIN_PATH)
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, &cookie)
+            .body(Body::from(pin.clone()))
+            .unwrap();
+        assert_eq!(
+            status(app.clone().oneshot(cookie_only).await.unwrap()),
+            StatusCode::UNAUTHORIZED,
+            "the extension pin took a cookie instead of a proof"
+        );
+
+        assert_eq!(
+            status(app.clone().oneshot(lease(&body, "lease")).await.unwrap()),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the verified lease reaches the terminal checks, which this fixture does not have"
+        );
+        assert_eq!(
+            status(app.clone().oneshot(lease(&body, "lease")).await.unwrap()),
+            StatusCode::UNAUTHORIZED,
+            "a ticket leased twice"
+        );
+
+        // A proof header with the product's Origin and a live cookie is still the extension
+        // path: the spent ticket refuses it, the cookie does not rescue it.
+        let mut with_cookie = lease(&body, "lease");
+        with_cookie
+            .headers_mut()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        with_cookie
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        assert_eq!(
+            status(app.clone().oneshot(with_cookie).await.unwrap()),
+            StatusCode::UNAUTHORIZED
+        );
+        let mut proof_only = lease(&body, "lease");
+        proof_only.headers_mut().remove(header::AUTHORIZATION);
+        proof_only
+            .headers_mut()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        proof_only
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        assert_eq!(
+            status(app.clone().oneshot(proof_only).await.unwrap()),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // A cookie with the extension's Origin and no proof gets the cookie checks: refused.
+        let cookie_lease = Request::builder()
+            .method("POST")
+            .uri(BROWSER_LEASE_PATH)
+            .header(header::ORIGIN, EXTENSION)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, &cookie)
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(
+            status(app.oneshot(cookie_lease).await.unwrap()),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// Open the relay from the extension's Origin and send `lease`; `Ok` with the socket once
+    /// admitted, `Err` with the close code when the relay refuses it.
+    async fn extension_relay(
+        addr: SocketAddr,
+        cookie: Option<&str>,
+        lease: &[u8],
+        secret: &[u8],
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        CloseCode,
+    > {
+        let mut req = format!("ws://{addr}{BROWSER_RELAY_PATH}")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert(header::ORIGIN, EXTENSION.parse().unwrap());
+        if let Some(cookie) = cookie {
+            req.headers_mut()
+                .insert(header::COOKIE, cookie.parse().unwrap());
+        }
+        let mut ws = tokio_tungstenite::connect_async(req).await.unwrap().0;
+        let mut hello = vec![HANDSHAKE_LEASE];
+        hello.extend_from_slice(&u16::try_from(lease.len()).unwrap().to_be_bytes());
+        hello.extend_from_slice(lease);
+        hello.extend_from_slice(secret);
+        ws.send(ClientMessage::Binary(hello.into())).await.unwrap();
+        match ws.next().await.unwrap().unwrap() {
+            ClientMessage::Binary(admitted) => {
+                assert_eq!(admitted.as_ref(), &[HANDSHAKE_ADMITTED]);
+                Ok(ws)
+            }
+            ClientMessage::Close(Some(frame)) => Err(frame.code),
+            other => panic!("unexpected relay answer {other:?}"),
+        }
+    }
+
+    /// From an extension Origin the relay admits only a lease whose scope is a live profile's
+    /// (never the cookie's, whatever cookie comes along), and the stream ends when the profile
+    /// is disconnected or its approving web session signs out.
+    #[tokio::test]
+    async fn extension_relay_admits_only_live_profile_leases_and_ends_with_the_profile() {
+        let _freeze = FREEZE_FLAG.lock().await;
+        let (auth, user_id, token, cookie) = test_auth_and_session().await;
+        let state = Arc::new(BrowserMeshState::new(auth.clone(), None).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router_with_state(Arc::clone(&state));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let account = derive_scope_id(ACCOUNT_SCOPE_DOMAIN, &user_id);
+        let node_host = HostId([0xac_u8; 16]);
+        let mut node_peer = state.relay.attach_local_peer(node_host).unwrap();
+        let issue = |session_scope: [u8; 16], pair_token: [u8; 16]| {
+            let secret = random_connection_secret().unwrap();
+            let (_, lease) = state
+                .issuer
+                .issue(
+                    account,
+                    session_scope,
+                    node_host,
+                    pair_token,
+                    HostId(rand::random()),
+                    [0x22_u8; 32],
+                    proof_commitment(&secret),
+                    60,
+                )
+                .unwrap();
+            (lease, secret)
+        };
+
+        // A cookie lease, even with the live cookie, and an unknown profile's lease: refused.
+        let (lease, secret) = issue(derive_scope_id(SESSION_SCOPE_DOMAIN, &token), [1; 16]);
+        assert_eq!(
+            extension_relay(addr, Some(&cookie), &lease, &secret)
+                .await
+                .err(),
+            Some(CloseCode::Policy),
+            "an extension Origin was admitted on a cookie lease"
+        );
+        let (lease, secret) = issue(crate::auth::extension_profile_scope("unknown"), [2; 16]);
+        assert_eq!(
+            extension_relay(addr, None, &lease, &secret).await.err(),
+            Some(CloseCode::Policy)
+        );
+        // A profile's lease under another account's scope: refused.
+        let (_, id) = extension_profile(&auth, &user_id, &token);
+        let secret = random_connection_secret().unwrap();
+        let (_, lease) = state
+            .issuer
+            .issue(
+                derive_scope_id(ACCOUNT_SCOPE_DOMAIN, "someone-else"),
+                crate::auth::extension_profile_scope(&id),
+                node_host,
+                [3; 16],
+                HostId([0xbd; 16]),
+                [0x22_u8; 32],
+                proof_commitment(&secret),
+                60,
+            )
+            .unwrap();
+        assert_eq!(
+            extension_relay(addr, None, &lease, &secret).await.err(),
+            Some(CloseCode::Policy)
+        );
+
+        // A live profile's lease: admitted and carried; disconnecting the profile ends it.
+        let admission = crate::runtime::test_auth_admission_router(auth.clone());
+        for (pair_token, removal) in [([4; 16], "disconnect"), ([5; 16], "sign-out")] {
+            let (_, id) = extension_profile(&auth, &user_id, &token);
+            assert!(node_peer.link(Token(pair_token)));
+            let (lease, secret) = issue(crate::auth::extension_profile_scope(&id), pair_token);
+            let mut ws = extension_relay(addr, None, &lease, &secret)
+                .await
+                .expect(removal);
+            let mut link_frame = vec![0_u8, 0, 17];
+            link_frame.extend_from_slice(&RelayRequest::Link(Token(pair_token)).encode());
+            ws.send(ClientMessage::Binary(link_frame.into()))
+                .await
+                .unwrap();
+            let ClientMessage::Binary(_) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected Linked notice");
+            };
+            // The node also hears the earlier iteration's pairs end; wait for this pair's link.
+            loop {
+                match node_peer.recv_notice().await {
+                    Some(Notice::Linked { token, .. }) if token == Token(pair_token) => break,
+                    Some(_) => {}
+                    None => panic!("the node's relay place closed"),
+                }
+            }
+
+            if removal == "disconnect" {
+                let mut revoke = Request::builder()
+                    .method("POST")
+                    .uri("/v1/mesh/browser-extension/revoke")
+                    .header(header::ORIGIN, "https://test.example")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(json!({ "id": id }).to_string()))
+                    .unwrap();
+                revoke
+                    .extensions_mut()
+                    .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
+                let response = admission.clone().oneshot(revoke).await.unwrap();
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            } else {
+                auth.logout(&token).await.unwrap();
+            }
+            let next = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+                .await
+                .expect("removing the profile must close its live relay promptly");
+            assert!(
+                matches!(next, None | Some(Ok(ClientMessage::Close(_)) | Err(_))),
+                "{removal}"
+            );
+            // Its lease no longer admits a new stream.
+            assert!(node_peer.link(Token([pair_token[0] + 10; 16])));
+            let (lease, secret) = issue(
+                crate::auth::extension_profile_scope(&id),
+                [pair_token[0] + 10; 16],
+            );
+            assert_eq!(
+                extension_relay(addr, None, &lease, &secret).await.err(),
+                Some(CloseCode::Policy),
+                "{removal}"
+            );
+        }
         server.abort();
     }
 
