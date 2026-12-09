@@ -5826,14 +5826,16 @@ access (#341 B19).
 416. **The server becomes the coordinator role (owner, 2026-12-01, #580;
      extends D163, D197, D402; amends D10, D128, D186, D260; opens HA work under D19, D136):**
      - **Coordinator role only.** The server becomes the coordinator role. It
-       only coordinates; other duties are node roles (logs, canvas/UI,
-       publish, relay, Secrets, credential proxy, backup): "the server should
-       become a role coordinator and it should only do coordination while the
-       nodes marked as logs should do logs, marked as canvas should have
-       canvas/ui, marked as publish should be able to publish services".
-     - **Original canvas direction.** Detaching the canvas into the clients
-       was the original idea so that the server does not see the actual
-       traffic.
+       only coordinates; other duties are node roles (logs, UI, publish,
+       relay, Secrets, credential proxy, backup): "the server should become a
+       role coordinator and it should only do coordination while the nodes
+       marked as logs should do logs, marked as canvas should have canvas/ui,
+       marked as publish should be able to publish services". The quote's
+       "canvas" role is the **UI role** (renamed by the owner, 2026-12-09,
+       below); the workspace canvas (D418) is a different thing.
+     - **Original UI direction.** Detaching the UI (then the canvas) into the
+       clients was the original idea so that the server does not see the
+       actual traffic.
      - **Trust model.** The server stays trusted (D8).
        *Superseded on 2026-12-08 by the owner (#801):* see D491.
      - **Order.** Less traffic through the server first, then HA.
