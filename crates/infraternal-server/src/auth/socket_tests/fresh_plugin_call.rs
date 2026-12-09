@@ -119,11 +119,41 @@ async fn the_generic_browser_call_never_forwards_a_fresh_action() {
     let Frame::Result {
         call_id: 1,
         ok: false,
-        ..
+        json: fresh_reply,
     } = decode_muxed_frame(&refused).unwrap().frame
     else {
         panic!("expected the fresh call to be refused");
     };
+    let fresh_reply = fresh_reply.to_vec();
+
+    // The refusal must not reveal that the fresh action exists: it reads exactly like the
+    // answer to an id no plugin declares (#835 review).
+    client_ws_send(
+        &mut browser,
+        0,
+        &Frame::Call {
+            call_id: 3,
+            action_id: "host.no_such_action",
+            input_json: b"{}",
+        },
+    )
+    .await;
+    // timeout: a generous deadlock guard, not a speed claim; the refusal is immediate.
+    let unknown = tokio::time::timeout(Duration::from_secs(5), read_client_frame(&mut browser))
+        .await
+        .expect("no reply to the unknown call");
+    let Frame::Result {
+        call_id: 3,
+        ok: false,
+        json: unknown_reply,
+    } = decode_muxed_frame(&unknown).unwrap().frame
+    else {
+        panic!("expected the unknown call to be refused");
+    };
+    assert_eq!(
+        fresh_reply, unknown_reply,
+        "a fresh action's refusal tells it apart from an unknown id"
+    );
 
     // Calls reach leg B in order, so the first call it now sees proves `host.wipe` never did.
     client_ws_send(

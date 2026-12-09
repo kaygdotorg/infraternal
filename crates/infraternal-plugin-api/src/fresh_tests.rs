@@ -135,6 +135,31 @@ fn call_public_refuses_a_fresh_action_before_its_handler() {
     assert_eq!(calls.load(Ordering::SeqCst), 0, "a fresh handler ran");
 }
 
+/// plugins.sock never sees control actions at all: a fresh one is unknown there, not "approval
+/// needed", so a same-uid process cannot even learn that it exists.
+#[test]
+fn call_public_treats_a_fresh_control_action_as_unknown() {
+    let (mut registry, calls) = registry();
+    assert_eq!(
+        registry.call_public("vault.rotate", b"{}"),
+        Err(PluginError::UnknownAction)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "a control handler ran");
+}
+
+/// The refusal says only "approval needed" (D333's words) and carries nothing from the input.
+#[test]
+fn tap_required_answers_approval_needed_without_the_input() {
+    assert_eq!(
+        PluginError::TapRequired.control_error_message(),
+        "approval needed"
+    );
+    assert_eq!(
+        PluginError::TapRequired.control_error_json(),
+        br#"{"error":"approval needed"}"#
+    );
+}
+
 /// The node link's synchronous paths refuse public and control fresh actions alike.
 #[test]
 fn call_and_call_with_reply_refuse_fresh_actions_before_their_handlers() {

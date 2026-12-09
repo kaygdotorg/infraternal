@@ -2414,13 +2414,21 @@ mod tests {
     /// never entered on either path.
     #[tokio::test]
     async fn fresh_actions_never_run_over_plugins_sock_or_the_server_link() {
-        /// A public action on D333's tap-each-time list.
-        const FRESH: &[ActionDef] = &[ActionDef {
-            id: "fixture.wipe",
-            effect: Effect::Write,
-            fresh_passkey: true,
-            ..READ[0]
-        }];
+        /// Two public actions on D333's tap-each-time list: a write, and a read whose plugin
+        /// offers a concurrent reader, which must not become a way around the tap.
+        const FRESH: &[ActionDef] = &[
+            ActionDef {
+                id: "fixture.wipe",
+                effect: Effect::Write,
+                fresh_passkey: true,
+                ..READ[0]
+            },
+            ActionDef {
+                id: "fixture.peek",
+                fresh_passkey: true,
+                ..READ[0]
+            },
+        ];
         /// The same plugin id as [`DESCRIPTOR`], declaring only the fresh action.
         const FRESH_DESCRIPTOR: PluginDescriptor = PluginDescriptor {
             actions: FRESH,
@@ -2436,6 +2444,17 @@ mod tests {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(input.to_vec())
             }
+            fn concurrent_read(
+                &self,
+                _: &str,
+                _: infraternal_plugin_api::ReadReady,
+            ) -> Option<infraternal_plugin_api::ConcurrentRead> {
+                let calls = self.0.clone();
+                Some(std::sync::Arc::new(move |input: &[u8]| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Some(Ok(input.to_vec()))
+                }))
+            }
         }
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut plugins = PluginRegistry::default();
@@ -2445,15 +2464,17 @@ mod tests {
         let local = Local::bind(directory.path(), registry.clone())
             .await
             .unwrap();
-        assert!(
-            call(directory.path(), "fixture.wipe", b"{}").await.is_err(),
-            "plugins.sock ran a fresh action"
-        );
-        assert_eq!(
-            registry.call("fixture.wipe".into(), b"{}".to_vec()).await,
-            Err(PluginError::TapRequired),
-            "the server link ran a fresh action without a tap"
-        );
+        for id in ["fixture.wipe", "fixture.peek"] {
+            assert!(
+                call(directory.path(), id, b"{}").await.is_err(),
+                "plugins.sock ran {id}"
+            );
+            assert_eq!(
+                registry.call(id.into(), b"{}".to_vec()).await,
+                Err(PluginError::TapRequired),
+                "the server link ran {id} without a tap"
+            );
+        }
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
             0,
