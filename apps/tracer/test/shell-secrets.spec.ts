@@ -279,3 +279,20 @@ test("a field deleted from its menu is reported only once it is stored; a refuse
   await expect.poll(toasts.seen).toContain("Field deleted. The old version is in the history.");
   expect(await toasts.seen()).toEqual(["Field deleted. The old version is in the history."]);
 });
+
+test("dragging a field to the last place puts it last, still above Add field (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const grip = page.getByRole("button", { name: "Move Username" });
+  const from = (await grip.boundingBox())!;
+  const add = (await page.locator(".ui-field-add").boundingBox())!;
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  // Well past the last row: the drag stops at the last place.
+  await page.mouse.move(from.x + from.width / 2, add.y + add.height * 3, { steps: 8 });
+  await page.mouse.up();
+  const order = () => page.locator(".ui-fields .ui-kv-rows > *").evaluateAll((rows) => rows.map((row) => (row as HTMLElement).dataset.id ?? row.className));
+  await expect.poll(order).toEqual(["password", "site", "user", expect.stringContaining("ui-field-add")]);
+  await page.keyboard.press("Escape");
+});

@@ -428,7 +428,8 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
         const lifted = row.getBoundingClientRect();
         // The DOM takes the new order; every transform is dropped, and the dragged row settles from where the pointer left it.
         if (target !== from) {
-          const before = rows[target > from ? target + 1 : target] ?? null;
+          // Past the last field the row goes before "Add field", which always ends the card; never after it.
+          const before = rows[target > from ? target + 1 : target] ?? card.querySelector<HTMLElement>(".ui-field-add");
           card.insertBefore(row, before);
         }
         for (const entry of rows) entry.style.transform = "";
