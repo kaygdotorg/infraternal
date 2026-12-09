@@ -235,7 +235,6 @@ export function attachRowMenu(host: HTMLElement, source: RowMenuSource): RowMenu
   const { signal } = events;
   let swipe: Swipe | undefined;
   let menu: { close(how: "keyboard" | "pointer"): void } | undefined;
-  let menuRow: HTMLElement | undefined;
   let confirm: { close(restore?: boolean): void } | undefined;
   /** A drag, a long press or a wheel gesture that just ended must not become a click on the row. */
   let swallowClickUntil = 0;
@@ -293,10 +292,11 @@ export function attachRowMenu(host: HTMLElement, source: RowMenuSource): RowMenu
       const popover = m.openWindowMenu(source.stage, anchor, actions.map((a) => ({
         id: a.id, label: a.label, icon: a.icon, ...(a.danger ? { danger: true } : {}),
         run: (event) => perform(row, a, event?.detail === 0 ? "keyboard" : how),
-      })), how, () => { if (menuRow === row) { menu = undefined; menuRow = undefined; } },
+      // Only this menu's own close forgets the handle: a menu reopened on the same row replaces it while this one still
+      // fades out, and a fade that ended later must not forget the newer one (it would then outlive a lock or a dispose).
+      })), how, () => { if (menu === popover) menu = undefined; },
       { label: "Row actions", hug: true, align: "start", maxWidth: 260, at: point });
       menu = popover;
-      menuRow = row;
     });
   };
 

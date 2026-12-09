@@ -278,6 +278,21 @@ test("an item menu asked for in the same moment the vaults lock never opens (#83
   await expect(page.getByRole("menuitem")).toHaveCount(0);
 });
 
+test("an item menu opened twice on the same row still closes when the vaults stop being ready (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  const mail = shown(page).getByText("Mail", { exact: true }).first();
+  await mail.click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Copy password" })).toBeVisible();
+  // A second right-click on the same row: the first menu fades out while the second opens.
+  await mail.click({ button: "right" });
+  // Once the first menu has finished fading, only the second is left.
+  await expect(page.locator(".ui-window-menu")).toHaveCount(1);
+  await expect(page.getByRole("menuitem", { name: "Copy password" })).toBeVisible();
+  await page.evaluate(() => window.__tracerSecretsPreviewDouble!.setStatus("error"));
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
 test("the Add field menu closes when the vaults stop being ready (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/secrets/vault/personal/bank");
