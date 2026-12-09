@@ -145,7 +145,6 @@ async fn audit_rows(auth: &Auth) -> Vec<(String, String, Value)> {
 /// The server takes the account, session, address and times from itself.
 #[tokio::test]
 async fn a_request_is_recorded_from_the_session_and_the_address() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (_, record) = started(&b).await;
     assert_eq!(record.account_id, b.f.user);
@@ -160,7 +159,6 @@ async fn a_request_is_recorded_from_the_session_and_the_address() {
 /// A body cannot say who is asking, and unknown fields are refused.
 #[tokio::test]
 async fn a_body_cannot_name_the_account_or_session() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let device = QrNewDevice::start(&b.f.user, &b.laptop_id, "Firefox", NOW).unwrap();
     for field in ["account_id", "device_id", "source_address", "expires_at"] {
@@ -175,7 +173,6 @@ async fn a_body_cannot_name_the_account_or_session() {
 /// cookie, a bearer key, another origin or an ended session are refused.
 #[tokio::test]
 async fn only_a_signed_in_browser_reaches_the_routes() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (_, record) = started(&b).await;
     let body = named(&record);
@@ -232,7 +229,6 @@ async fn only_a_signed_in_browser_reaches_the_routes() {
 /// Another account gets the answer it would get for a request that never was.
 #[tokio::test]
 async fn another_account_sees_no_request() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (_, record) = started(&b).await;
     sqlx::query("INSERT INTO users(id,name,owner,recovery_hash,username,display_name) VALUES ('other','other',0,'unused','other','Other')")
@@ -258,7 +254,6 @@ async fn another_account_sees_no_request() {
 /// The device that asked cannot read its request the way a phone does.
 #[tokio::test]
 async fn the_asking_device_cannot_read_its_own_request() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (_, record) = started(&b).await;
     let (status, reply) = call(&b.app, "secrets-unlock-read", &b.laptop, &named(&record)).await;
@@ -271,7 +266,6 @@ async fn the_asking_device_cannot_read_its_own_request() {
 /// The phone's refusal reaches the new device once and is audited.
 #[tokio::test]
 async fn a_refusal_reaches_the_new_device_and_is_audited() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (_, record) = started(&b).await;
     let (status, _) = call(&b.app, "secrets-unlock-refuse", &b.phone, &named(&record)).await;
@@ -292,7 +286,6 @@ async fn a_refusal_reaches_the_new_device_and_is_audited() {
 /// A cancel by the asking device ends the request without an audit row.
 #[tokio::test]
 async fn a_cancel_ends_the_request() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (_, record) = started(&b).await;
     let (status, _) = call(&b.app, "secrets-unlock-refuse", &b.laptop, &named(&record)).await;
@@ -307,7 +300,6 @@ async fn a_cancel_ends_the_request() {
 /// A request past its minute is gone for both sides.
 #[tokio::test]
 async fn a_request_ends_after_a_minute() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (_, record) = started(&b).await;
     b.f.auth.set_test_http_time(NOW + 61);
@@ -320,7 +312,6 @@ async fn a_request_ends_after_a_minute() {
 /// Three open requests per account; the fourth is told to come back later.
 #[tokio::test]
 async fn open_requests_are_limited() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     for _ in 0..3 {
         started(&b).await;
@@ -366,7 +357,6 @@ async fn open_wait(
 /// A held call returns as soon as the answer comes, and frees the request.
 #[tokio::test]
 async fn a_held_wait_returns_when_the_answer_comes() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (service, record, waiting) = open_wait(&b).await;
     service
@@ -386,7 +376,6 @@ async fn a_held_wait_returns_when_the_answer_comes() {
 /// holds the request's one wait and receives the outcome.
 #[tokio::test]
 async fn a_request_has_one_wait() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (service, record, waiting) = open_wait(&b).await;
     // Bounded, so that a second wait that is let in fails the test at once
@@ -436,7 +425,6 @@ async fn a_request_has_one_wait() {
 /// A login that ends while its call is held receives nothing.
 #[tokio::test]
 async fn a_session_that_ended_while_waiting_receives_nothing() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (service, record, waiting) = open_wait(&b).await;
     sqlx::query("DELETE FROM sessions WHERE token_hash=?")
@@ -497,7 +485,6 @@ fn finish_body(start: &Value, proof: &Value, approval: &QrApproval) -> Value {
 /// key, the approval is audited, and no new sign-in session is made.
 #[tokio::test]
 async fn a_passkey_tap_approves_once_and_the_new_device_opens_the_key() {
-    let _guard = SERIAL.lock().await;
     let mut b = browsers().await;
     let (device, record) = started(&b).await;
     let phone_id = session_label(&b.f.auth, &b.phone).await;
@@ -540,7 +527,6 @@ async fn a_passkey_tap_approves_once_and_the_new_device_opens_the_key() {
 /// wrong use leaves it for the right one.
 #[tokio::test]
 async fn a_ceremony_serves_only_its_session_and_request() {
-    let _guard = SERIAL.lock().await;
     let mut b = browsers().await;
     let (device, record) = started(&b).await;
     let (other_device, other_record) = started(&b).await;
@@ -583,7 +569,6 @@ async fn a_ceremony_serves_only_its_session_and_request() {
 /// that saw a bad proof is spent.
 #[tokio::test]
 async fn nothing_is_approved_without_the_account_passkey() {
-    let _guard = SERIAL.lock().await;
     let mut b = browsers().await;
     let (device, record) = started(&b).await;
     let phone_id = session_label(&b.f.auth, &b.phone).await;
@@ -630,7 +615,6 @@ async fn nothing_is_approved_without_the_account_passkey() {
 /// Starting again replaces the earlier ceremony of the same request.
 #[tokio::test]
 async fn a_new_ceremony_replaces_the_old_one() {
-    let _guard = SERIAL.lock().await;
     let mut b = browsers().await;
     let (device, record) = started(&b).await;
     let phone_id = session_label(&b.f.auth, &b.phone).await;
@@ -662,7 +646,6 @@ async fn a_new_ceremony_replaces_the_old_one() {
 /// another account's, and none finishes after the request ended.
 #[tokio::test]
 async fn only_an_open_request_of_another_session_is_approved() {
-    let _guard = SERIAL.lock().await;
     let mut b = browsers().await;
     let (device, record) = started(&b).await;
     let start_action = "secrets-unlock-approve-start";
@@ -704,7 +687,6 @@ async fn only_an_open_request_of_another_session_is_approved() {
 /// A phone that was signed out between the two steps approves nothing.
 #[tokio::test]
 async fn a_signed_out_phone_approves_nothing() {
-    let _guard = SERIAL.lock().await;
     let mut b = browsers().await;
     let (device, record) = started(&b).await;
     let phone_id = session_label(&b.f.auth, &b.phone).await;
@@ -732,7 +714,6 @@ async fn a_signed_out_phone_approves_nothing() {
 /// read after the wait, not on the time the call came in (#751).
 #[tokio::test]
 async fn an_approval_that_waits_past_the_deadline_is_refused_and_not_audited() {
-    let _guard = SERIAL.lock().await;
     let mut b = browsers().await;
     let (service, device, record) = service_request(&b).await;
     let phone_id = session_label(&b.f.auth, &b.phone).await;
@@ -845,7 +826,6 @@ async fn outcome_for_device(
 /// approval is audited and answered after its request ended (#751).
 #[tokio::test]
 async fn an_approval_audited_after_the_deadline_is_rolled_back() {
-    let _guard = SERIAL.lock().await;
     let mut b = browsers().await;
     let (service, record, pause, finishing) = approval_stopped_before_audit(&mut b).await;
     b.f.auth.set_test_http_time(NOW + 61);
@@ -871,7 +851,6 @@ async fn an_approval_audited_after_the_deadline_is_rolled_back() {
 /// deadline is recorded at the time it was answered, and is answered.
 #[tokio::test]
 async fn an_approval_audited_inside_the_deadline_is_recorded_and_answered() {
-    let _guard = SERIAL.lock().await;
     let mut b = browsers().await;
     let (service, record, pause, finishing) = approval_stopped_before_audit(&mut b).await;
     b.f.auth.set_test_http_time(NOW + 59);
@@ -917,7 +896,6 @@ fn ceremony_id(start: &Value) -> &str {
 /// passkey and after the right one, no ceremony stays open for the request.
 #[tokio::test]
 async fn a_finished_ceremony_is_spent_by_a_bad_proof_and_by_a_good_one() {
-    let _guard = SERIAL.lock().await;
     let mut b = browsers().await;
     let (service, device, record) = service_request(&b).await;
     let phone_id = session_label(&b.f.auth, &b.phone).await;
@@ -960,7 +938,6 @@ async fn a_finished_ceremony_is_spent_by_a_bad_proof_and_by_a_good_one() {
 /// once, not when it expires.
 #[tokio::test]
 async fn a_replaced_ceremony_leaves_the_pending_sign_ins() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (service, device, record) = service_request(&b).await;
     let phone_id = session_label(&b.f.auth, &b.phone).await;
@@ -981,7 +958,6 @@ async fn a_replaced_ceremony_leaves_the_pending_sign_ins() {
 /// A refusal drops the ceremony that was open for the request, the same way.
 #[tokio::test]
 async fn a_refusal_drops_the_open_ceremony() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (service, device, record) = service_request(&b).await;
     let phone_id = session_label(&b.f.auth, &b.phone).await;
@@ -1010,7 +986,6 @@ async fn a_refusal_drops_the_open_ceremony() {
 /// the check in the same transaction as the audit row, not the earlier one.
 #[tokio::test]
 async fn a_phone_signed_out_during_the_approval_approves_nothing() {
-    let _guard = SERIAL.lock().await;
     let mut b = browsers().await;
     let (service, device, record) = service_request(&b).await;
     let phone_id = session_label(&b.f.auth, &b.phone).await;
@@ -1076,7 +1051,6 @@ async fn a_phone_signed_out_during_the_approval_approves_nothing() {
 /// be written, the request stays open and the new device is told nothing.
 #[tokio::test]
 async fn a_refusal_that_cannot_be_recorded_refuses_nothing() {
-    let _guard = SERIAL.lock().await;
     let b = browsers().await;
     let (service, _, record) = service_request(&b).await;
     // The audit table cannot take a row.
@@ -1106,7 +1080,6 @@ async fn a_refusal_that_cannot_be_recorded_refuses_nothing() {
 /// no ceremony.
 #[tokio::test]
 async fn a_tap_serves_only_the_approval_it_was_started_for() {
-    let _guard = SERIAL.lock().await;
     let mut b = browsers().await;
     let (device, record) = started(&b).await;
     let phone_id = session_label(&b.f.auth, &b.phone).await;

@@ -115,9 +115,9 @@ async fn socket_fixture_with_tcp(
     (f, address, server)
 }
 
+/// Revoked idle socket loses all authority.
 #[tokio::test(start_paused = true)]
 async fn revoked_idle_socket_loses_all_authority() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -209,7 +209,6 @@ async fn socket_authority_latency_at_user_capacity() {
 /// Sockets that never send Hello still count against the account's limit, so a 17th is refused with the limit reason.
 #[tokio::test(start_paused = true)]
 async fn half_open_sockets_obey_user_limit() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -265,7 +264,6 @@ async fn assert_refused_over_limit(address: std::net::SocketAddr, cookie: &str) 
 /// refused with the limit reason.
 #[tokio::test(start_paused = true)]
 async fn expired_handshake_releases_user_permits() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -312,9 +310,9 @@ async fn expired_handshake_releases_user_permits() {
     server.abort();
 }
 
+/// Fragmented wire frame has a completion deadline.
 #[tokio::test(start_paused = true)]
 async fn fragmented_wire_frame_has_a_completion_deadline() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -371,9 +369,9 @@ async fn fragmented_wire_frame_has_a_completion_deadline() {
     server.abort();
 }
 
+/// Clean control close is not an internal error.
 #[tokio::test(start_paused = true)]
 async fn clean_control_close_is_not_an_internal_error() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -413,9 +411,9 @@ async fn clean_control_close_is_not_an_internal_error() {
     server.abort();
 }
 
+/// Authenticated idle socket survives the former read timeout.
 #[tokio::test(start_paused = true)]
 async fn authenticated_idle_socket_survives_the_former_read_timeout() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -457,13 +455,13 @@ async fn authenticated_idle_socket_survives_the_former_read_timeout() {
     server.abort();
 }
 
+/// Incomplete RFC message still loses authority on revocation.
 #[tokio::test(start_paused = true)]
 async fn incomplete_rfc_message_still_loses_authority_on_revocation() {
     use tokio_tungstenite::tungstenite::protocol::frame::{
         Frame as WebSocketFrame,
         coding::{Data, OpCode},
     };
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let cookie = format!("__Host-infraternal={}", f.session);
@@ -504,9 +502,9 @@ async fn incomplete_rfc_message_still_loses_authority_on_revocation() {
     server.abort();
 }
 
+/// Recovery subscription updates every signed in socket.
 #[tokio::test(start_paused = true)]
 async fn recovery_subscription_updates_every_signed_in_socket() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let now = crate::websocket::now_seconds().unwrap();
@@ -611,7 +609,6 @@ async fn recovery_subscription_updates_every_signed_in_socket() {
 /// sees each change. The tag member add runs inside a real admin window (#733).
 #[tokio::test(start_paused = true)]
 async fn mesh_calls_and_subscriptions_deliver_scoped_live_inventory() {
-    let _guard = SERIAL.lock().await;
     // Inventory ordering does not test a deadline. Hold runtime time across
     // real I/O; dedicated expiry cases advance it and verify refusal (#118, #173).
     let clock = FrozenSocketTime::new().await;
@@ -865,7 +862,6 @@ where
 /// D29 and plugin.md section 4 require permission checks before host-wide writes reach leg B.
 #[tokio::test(start_paused = true)]
 async fn non_owner_without_host_configure_permission_is_refused_before_leg_b() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     // Keep the real unlocked session but remove owner authority. No role grant exists.
@@ -988,10 +984,10 @@ mod authority_stall_soak;
 #[path = "socket_tests/native_plugin.rs"]
 mod native_plugin;
 
+/// Unanswered login preparation keeps control socket responsive.
 #[cfg(feature = "ssh")]
 #[tokio::test]
 async fn unanswered_login_preparation_keeps_control_socket_responsive() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let (local, mut peer) = UnixStream::pair().unwrap();
     let (observed, preparation) = tokio::sync::oneshot::channel();
@@ -1119,9 +1115,9 @@ mod per_account_revocation;
 #[path = "socket_tests/review_account_scope.rs"]
 mod review_account_scope;
 
+/// Recovery completion notice precedes signed out socket.
 #[tokio::test(start_paused = true)]
 async fn recovery_completion_notice_precedes_signed_out_socket() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     for subscribed in [false, true] {
         let (f, address, server) = socket_fixture().await;
@@ -1192,7 +1188,6 @@ async fn recovery_completion_notice_precedes_signed_out_socket() {
 /// if nothing changed while it was disconnected.
 #[tokio::test(start_paused = true)]
 async fn inbox_waiting_devices_refresh_only_approvers_and_resync_on_reconnect() {
-    let _guard = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let now = crate::websocket::now_seconds().unwrap();

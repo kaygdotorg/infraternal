@@ -399,8 +399,28 @@ async fn a_relayed_pair_moves_to_an_address_listed_later() {
     pair.close().await;
 }
 
+/// Whether end `index` still holds its peer's direct address in back-off, on the end's own
+/// relay-path clock.
+fn backed_off(index: usize, end: &Running) -> bool {
+    let host = HostId([2 - node(index); 16]);
+    let peer = read(&end.paths.shared.peers).get(&host).cloned().unwrap();
+    let state = lock(&peer.state);
+    state
+        .direct
+        .as_ref()
+        .is_some_and(|direct| direct.is_backed_off(end.other, end.paths.shared.now()))
+}
+
 /// J1481 / J1487-1 (P1d): an address that answers probes but completes no handshake is
 /// left again at once for the relay and backed off (not retried immediately).
+///
+/// Each end is watched for 8 s from the moment its own back-off is in place: long enough for
+/// probes to win the pair again, were the address not backed off, and well inside the 30 s
+/// [`crate::pair_path::DIRECT_BACKOFF_INITIAL`]. Through its watch the end must stay backed off
+/// and must not move again, and when the watch ends it must be back on the relay. The ends fail
+/// at different times, and on a loaded host one can fail more than 22 s before the other. One
+/// fixed 8 s watch after the second failure then outlived the first end's back-off, and that
+/// end retried as it should (#798: "the address was tried again during back-off", 2 against 1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_without_a_handshake_goes_back_to_the_relay() {
     let mut pair = Restarted::start(ProofMode::Immediate(false), Listed::Other).await;
@@ -411,14 +431,56 @@ async fn a_move_without_a_handshake_goes_back_to_the_relay() {
             .filter(|to| **to == end.other)
             .count()
     };
-    let moved = |ends: &[Running]| ends.iter().all(|end| tried(end) > 0 && !end.direct);
-    pair.stream(Duration::from_secs(40), moved).await;
-    assert!(moved(&pair.ends), "each end moved once and went back");
-    // Long enough for probes to win the pair again, were the address not backed off.
-    pair.stream(Duration::from_secs(8), |_| false).await;
-    for end in &pair.ends {
-        assert!(!end.direct);
-        assert_eq!(tried(end), 1, "the address was tried again during back-off");
+    // Per end: its move count when its back-off was first seen, when that was, and whether its
+    // watch is done.
+    let mut watched: [Option<(usize, Instant, bool)>; 2] = [None, None];
+    let started = Instant::now();
+    loop {
+        let mut finished = true;
+        for (index, end) in pair.ends.iter().enumerate() {
+            let off = backed_off(index, end);
+            match watched[index] {
+                None if off && tried(end) > 0 => {
+                    watched[index] = Some((tried(end), Instant::now(), false));
+                    finished = false;
+                }
+                None => finished = false,
+                Some((moves, since, false)) => {
+                    assert_eq!(
+                        tried(end),
+                        moves,
+                        "end {index}: the address was tried again during back-off"
+                    );
+                    if since.elapsed() < Duration::from_secs(8) {
+                        assert!(off, "end {index}: the back-off ended within 8 s");
+                        finished = false;
+                    } else {
+                        // The watch ends here, however late this check runs after a stall:
+                        // the end must have reported its return to the relay by now.
+                        assert!(!end.direct, "end {index} never returned to the relay");
+                        watched[index] = Some((moves, since, true));
+                    }
+                }
+                // Watched for 8 s. Its back-off may end while the other end is still watched,
+                // and a retry after that is allowed.
+                Some((_, _, true)) => {}
+            }
+        }
+        if finished {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(48),
+            "each end moved once, went back and backed off: {watched:?}"
+        );
+        // One step of the stand-in data stream, which also paces the probes.
+        pair.stream(Duration::from_millis(100), |_| false).await;
+    }
+    for (index, (moves, _, _)) in watched.iter().flatten().enumerate() {
+        assert_eq!(
+            *moves, 1,
+            "end {index} moved more than once before its back-off"
+        );
     }
     pair.close().await;
 }

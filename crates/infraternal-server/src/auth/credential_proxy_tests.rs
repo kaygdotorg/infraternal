@@ -8,7 +8,6 @@ use infraternal_plugin_secrets::proxy_policy::{
 /// A scoped CLI key can stage, but only the app's exact tap can approve a standing grant.
 #[tokio::test]
 async fn app_tap_is_required_and_a_standing_caller_cannot_become_a_proxy() {
-    let _guard = SERIAL.lock().await;
     let mut f = fixture().await;
     let key = zeroize::Zeroizing::new(random());
     sqlx::query(
@@ -170,7 +169,6 @@ async fn app_tap_is_required_and_a_standing_caller_cannot_become_a_proxy() {
 /// An administrator's proxy key can only manage their own machines and grants.
 #[tokio::test]
 async fn cross_account_proxy_changes_are_refused() {
-    let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let key = zeroize::Zeroizing::new(random());
     sqlx::query(
