@@ -135,6 +135,17 @@
 /* The first group of any page stands right under the H1 (or its tools), at one distance on every page. */
 .sh-root .sh-content > :is(.ui-kv, .ui-grouped-list):not(:is(.ui-kv, .ui-grouped-list) ~ *) > :first-child > .ui-kv-group:first-child,
 .sh-root .sh-content > :is(.sh-group, .ui-grouped-section):not(:is(.sh-group, .ui-grouped-section, .ui-sp) ~ *) > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
+/* One section rhythm (owner, 2026-12-09, #691, on the phone's Secrets list: "can we not reduce this space? generally i mean"). From
+   the end of one group to the next section's heading is `--sh-section-gap` on every page. Where the sections stand in a list with
+   a gap (the grouped list, a settings pane, the shortcut list) or each section after the first has a margin (a key-value
+   card's sections), that space is the section gap and the heading adds no margin of its own. Before, both added up: 48 px in a
+   grouped list (Settings, Console, Secrets) and in a detail card (a published service, a container), 38 px in a settings pane
+   (Appearance) and 36 px in the shortcut list, against 24 px elsewhere. shell-page-rules.spec measures it on every page. */
+.sh-root .ui-grouped-list { gap: var(--sh-section-gap); }
+.sh-root :is(.ui-sp, .ui-shortcuts-settings) { row-gap: var(--sh-section-gap); }
+.sh-root .ui-kv > .ui-kv-section + .ui-kv-section { margin-top: var(--sh-section-gap); }
+.sh-root :is(.ui-grouped-list, .ui-sp, .ui-shortcuts-settings) > :is(.ui-grouped-section, section) > :is(.ui-kv-group, .ui-ts-title):first-child,
+.sh-root .ui-kv > .ui-kv-section > .ui-kv-group:first-child { margin-top: 0; }
 /* D427 for pages that wrap their groups: a Settings page puts its groups one to four wrappers deep (a nest, its pane, a panel and its section), or sets a heading straight in the content (Appearance).
    Whatever the depth, a heading that is the first thing on the page stands on the content edge, like the heading of any other page (#803). Every wrapper on the way must itself be a first child, so a
    heading under another group, a toolbar or a note keeps its usual room above. One rule for all pages: a new Settings page needs no line here. */

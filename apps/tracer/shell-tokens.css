@@ -131,6 +131,7 @@
   --sh-type-group: 600 var(--text-caption)/var(--sh-lh-small) var(--font-ui);
   /* The scale of a page: H1 (the page), H2 (a group), row (an item), caption (small print). */
   --sh-type-h2: 600 calc(var(--text-body) * 1.2)/1.3 var(--sh-heading-font, var(--font-ui));
+  --sh-section-gap: var(--sh-gap-group); /* own: from the end of one group to the next section's heading, the same on every page (owner, 2026-12-09, #691: "can we not reduce this space? generally i mean"). iOS 27 Settings: 17.3 pt to the header's box, 32.6 pt to its capitals; ours 24 px to the box, about 31 px to the capitals. */
   --sh-h2-above: var(--sh-gap-group);   /* a heading's margin above where a page rule still asks for it; the same 24 as the gap between groups */
   --sh-h2-below: var(--sh-gap-heading);
   --sh-group-tracking: 0.05em;
