@@ -190,3 +190,12 @@ test("an unrevealed hidden value is nowhere in the page, and a press on it still
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("example-bank-9f2c");
   expect(await pageMarkup(page)).not.toContain("example-bank-9f2c");
 });
+
+test("Edit keeps every secret masked: a one-time code's setup key is a password input too (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(page.getByLabel("Setup key of One-time code")).toHaveAttribute("type", "password");
+  await expect(page.getByLabel("Value of Password")).toHaveAttribute("type", "password");
+  await expect(page.getByLabel("Value of Username")).toHaveAttribute("type", "text");
+});

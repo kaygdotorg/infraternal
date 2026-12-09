@@ -26,7 +26,7 @@ import { ICONS } from "./icons";
 import { EASE_OUT } from "./motion";
 import { openFieldView, type FieldView } from "./field-view";
 import {
-  FIELD_TYPES, MASK, copyText, displayValue, fieldType, hasCharacters, qrText, spacedCode,
+  FIELD_TYPES, MASK, copyText, displayValue, fieldType, hasCharacters, isSecretType, qrText, spacedCode,
   type FieldType, type ItemField,
 } from "./item-field-types";
 import { totpCode } from "./totp";
@@ -307,7 +307,8 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     const input = field.type === "note" ? el("textarea", "ui-field-input") : el("input", "ui-field-input");
     if (input instanceof HTMLTextAreaElement) input.rows = 3;
     else {
-      input.type = field.type === "hidden" ? (revealed.has(field.id) ? "text" : "password") : field.type === "url" ? "url" : field.type === "email" ? "email" : field.type === "phone" ? "tel" : field.type === "date" ? "date" : "text";
+      // Every secret type is masked until revealed: a hidden value and a one-time code's setup key alike (D471).
+      input.type = isSecretType(field.type) ? (revealed.has(field.id) ? "text" : "password") : field.type === "url" ? "url" : field.type === "email" ? "email" : field.type === "phone" ? "tel" : field.type === "date" ? "date" : "text";
       if (field.type === "phone") input.inputMode = "tel";
       if (field.type === "email") input.inputMode = "email";
     }
