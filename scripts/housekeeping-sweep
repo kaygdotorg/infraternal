@@ -133,6 +133,8 @@ origin_url=$(git -C "$repo" remote get-url origin 2>/dev/null) || die "no origin
 mkdir -p "$log_dir"
 log="$log_dir/sweep-$(date -u +%Y%m%dT%H%M%SZ).log"
 mode=$([ $apply -eq 1 ] && echo apply || echo dry-run)
+scratch=$(mktemp)
+trap 'rm -f -- "$scratch"' EXIT
 failed=0
 
 # say: print a line and append it to the restore log.
@@ -203,15 +205,34 @@ worktree_rows() {
 
 # worktree_busy PATH: true when a process holds the worktree or it changed within the idle
 # window. The index moves on every checkout, commit and status refresh; files cover editors and
-# generators that never touch git.
+# generators that never touch git. Any error (no git dir, an unreadable directory) counts as
+# busy: a check that could not run proves nothing.
 worktree_busy() {
-  local p="$1" idx
+  local p="$1" gd out
   is_held "$p" && return 0
-  idx="$(git -C "$p" rev-parse --absolute-git-dir 2>/dev/null)/index"
-  [ -n "$(find "$idx" -newermt "-$wt_idle hours" 2>/dev/null)" ] && return 0
-  [ -n "$(find "$p" -path "$p/.git" -prune -o \( -name 'target*' -o -name node_modules \) -prune \
-          -o -newermt "-$wt_idle hours" -print -quit 2>/dev/null)" ] && return 0
+  gd=$(git -C "$p" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+  out=$(find "$gd/index" -newermt "-$wt_idle hours" 2>/dev/null) || return 0
+  [ -z "$out" ] || return 0
+  out=$(find "$p" -path "$p/.git" -prune -o \( -name 'target*' -o -name node_modules \) -prune \
+          -o -newermt "-$wt_idle hours" -print -quit 2>/dev/null) || return 0
+  [ -z "$out" ] || return 0
   return 1
+}
+
+# worktree_state PATH: prints "clean", "changes", "foreign-ignored" or "error". It reads
+# `git status -z` from a file because a shell variable cannot hold the NUL separators, and NUL
+# separation is what keeps an ignored name with spaces whole ("target notes.txt" is not
+# "target"). A rename's second NUL field reads as a change, which is the right answer anyway.
+worktree_state() {
+  local p="$1" e state=clean
+  git -C "$p" status --porcelain -z --ignored=matching > "$scratch" 2>/dev/null || { echo error; return; }
+  while IFS= read -r -d '' e; do
+    case "$e" in
+      '!! '*) [[ ${e:3} =~ $build_output_re ]] || { echo foreign-ignored; return; } ;;
+      *) state=changes ;;
+    esac
+  done < "$scratch"
+  echo "$state"
 }
 
 # Ignored files that are not build output may be someone's notes or receipts; a worktree with
@@ -252,10 +273,12 @@ if wants worktrees; then
     if kept "$p" || { [ -n "$b" ] && kept "$b"; }; then say "keep  worktree $p (keep list)"; continue; fi
     if [ -n "$b" ] && protected_branch "$b"; then say "keep  worktree $p (protected branch $b)"; continue; fi
     if worktree_busy "$p"; then say "keep  worktree $p (in use or touched < ${wt_idle} h)"; continue; fi
-    if [ -n "$(git -C "$p" status --porcelain 2>/dev/null | head -1)" ]; then say "keep  worktree $p (changes)"; continue; fi
-    if git -C "$p" status --ignored --porcelain 2>/dev/null | awk '/^!!/{print $2}' | grep -q -v -E "$build_output_re"; then
-      say "keep  worktree $p (ignored files that are not build output)"; continue
-    fi
+    case "$(worktree_state "$p")" in
+      clean) ;;
+      changes) say "keep  worktree $p (changes)"; continue ;;
+      foreign-ignored) say "keep  worktree $p (ignored files that are not build output)"; continue ;;
+      *) say "keep  worktree $p (git status failed)"; continue ;;
+    esac
     # The local branch goes with the worktree only under the same rules as an origin branch:
     # not protected (checked above), not kept, in origin/dev, and not named by a process on any
     # host (which needs every host's process list). Dry run and --apply decide it the same way.
