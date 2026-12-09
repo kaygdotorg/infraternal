@@ -32,6 +32,26 @@ pub(super) fn units(
             if !fs::symlink_metadata(&plist).ok()?.is_file() {
                 return None;
             }
+            // `up --system` writes its plist for root alone (0600) into the
+            // root-owned LaunchDaemons folder. Without sudo its arguments cannot
+            // be read, but the job is still ours and still running; saying
+            // "isn't set up" right after a join was wrong (#799).
+            if scope == Scope::System
+                && fs::File::open(&plist)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+            {
+                return Some(Unit {
+                    scope,
+                    name: label.to_owned(),
+                    kind: Kind::Agent,
+                    data: None,
+                    state: None,
+                    launchd: Some(plist),
+                    masked: false,
+                    query_error: None,
+                    details_need_root: true,
+                });
+            }
             let words = arguments(&plist)?;
             if !Path::new(words.first()?).is_absolute() || words.get(1)?.as_str() != "agent" {
                 return None;
@@ -45,6 +65,7 @@ pub(super) fn units(
                 launchd: Some(plist),
                 masked: false,
                 query_error: None,
+                details_need_root: false,
             })
         })
     })
@@ -351,7 +372,12 @@ pub(super) fn mesh(unit: &Unit, activity: Activity, net_class: &Path) -> crate::
         return crate::row("mesh", "Stopped", "infraternal agent is stopped");
     }
     let Some(state) = &unit.state else {
-        return crate::row("mesh", "Unknown", "mesh state directory unavailable");
+        let detail = if unit.details_need_root {
+            "mesh details unavailable to this account"
+        } else {
+            "mesh state directory unavailable"
+        };
+        return crate::row("mesh", "Unknown", detail);
     };
     let snapshot = fs::OpenOptions::new()
         .read(true)

@@ -231,6 +231,11 @@ pub enum Error {
     Throttled,
     #[error("enrollment unavailable")]
     RemoteUnavailable,
+    /// A machine join cannot be approved while host connections (the CA) are
+    /// locked: nothing could sign its certificate (#799). The request stays
+    /// open, so the same link works after an unlock.
+    #[error("host connections are locked")]
+    JoinCaLocked,
     /// The QR unlock relay refused the call (#609).
     #[cfg(feature = "secrets")]
     #[error("unlock request refused")]

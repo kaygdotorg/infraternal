@@ -1271,6 +1271,48 @@ fn macos_installs_report_scope_service_and_their_own_tunnel() {
     }
 }
 
+/// A Mac joined with `--root` keeps its plist readable by root alone. Without
+/// sudo, status still reports the running root-mode service (and says its details
+/// need root) instead of "isn't set up" (#799).
+#[test]
+fn an_unreadable_root_mode_plist_still_reports_the_service() {
+    use super::macos;
+    if nix::unistd::Uid::effective().is_root() {
+        // Root reads a 0600 file anyway; the case only exists for other accounts.
+        return;
+    }
+    let fixture = Fixture::new();
+    let plist = "Library/LaunchDaemons/kayg.infraternal.mesh.plist";
+    fixture.write(plist, "<?xml version=\"1.0\"?><plist version=\"1.0\"/>");
+    fs::set_permissions(fixture.root.join(plist), fs::Permissions::from_mode(0o000)).unwrap();
+    let units = macos::units(
+        &fixture.root.join("Library/LaunchDaemons"),
+        Some(&fixture.root.join("home/Library/LaunchAgents")),
+        |_| panic!("an unreadable plist is never parsed"),
+    );
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0].scope, Scope::System);
+    assert_eq!(units[0].name, "kayg.infraternal.mesh");
+    let ids = ["agent".to_owned(), "mesh".to_owned()];
+    let running = super::assemble(
+        &fixture.roots(),
+        &ids,
+        vec![(units[0].clone(), Activity::Active)],
+    );
+    assert_eq!(running.role, Role::Host);
+    let (state_word, detail) = state(&running, "agent");
+    assert_eq!(state_word, "Running");
+    assert_eq!(
+        detail,
+        "root mode (kayg.infraternal.mesh), details unavailable to this account"
+    );
+    assert_eq!(
+        state(&running, "mesh"),
+        ("Unknown", "mesh details unavailable to this account")
+    );
+    fs::set_permissions(fixture.root.join(plist), fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 /// An enrollment containing URL credentials or a link to another identity supplies no server.
 #[test]
 fn enrollment_rejects_credentials_and_symlinks() {
