@@ -160,9 +160,16 @@ pub(crate) struct BrowserMeshState {
     /// The terminal checks and enrolled hosts; without them every lease fails closed (`503`).
     #[cfg(all(feature = "remote", feature = "mesh"))]
     terminals: Option<crate::websocket::WebSocketState>,
-    /// One relay bridge per target node, created on its first lease.
-    bridges: Mutex<HashMap<[u8; 16], NodeBridge>>,
+    /// One relay bridge per target node, created on its first lease and gone once idle.
+    bridges: Bridges,
 }
+
+/// Each node's relay bridge by host id. The bridge tasks hold it too, so one that carries no
+/// pair any more removes itself (and its place in the relay table) instead of lingering.
+type Bridges = Arc<Mutex<HashMap<[u8; 16], NodeBridge>>>;
+
+/// Numbers bridges, so an idle one removes only its own registry entry.
+static NEXT_BRIDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl BrowserMeshState {
     /// Create browser mesh relay state with no `WireGuard` keys and a ciphertext-only relay table.
@@ -183,7 +190,7 @@ impl BrowserMeshState {
             local_embedded_host_id,
             #[cfg(all(feature = "remote", feature = "mesh"))]
             terminals: None,
-            bridges: Mutex::new(HashMap::new()),
+            bridges: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -194,20 +201,42 @@ impl BrowserMeshState {
         self
     }
 
-    /// The relay bridge of `host`, started on first use. A bridge whose task ended is replaced.
-    fn bridge(&self, host: [u8; 16]) -> Option<NodeBridge> {
+    /// Hand a new pair to the relay bridge of `host`, starting one when the host has none (or its
+    /// last one stopped). The lookup and the hand-off happen under the registry lock, which an
+    /// idle bridge also holds while it stops, so a pair is never handed to a bridge that is
+    /// leaving. Returns the bridge carrying the pair, or `None` when the relay had no place for
+    /// the host or the bridge no room for the command.
+    #[cfg(feature = "remote")]
+    fn add_pair(
+        &self,
+        host: [u8; 16],
+        token: Token,
+        link: u32,
+        agent: crate::embedded::EmbeddedAgent,
+        from_node: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> Option<NodeBridge> {
         let mut bridges = self
             .bridges
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(bridge) = bridges.get(&host)
-            && !bridge.commands.is_closed()
-        {
-            return Some(bridge.clone());
-        }
-        let peer = self.relay.attach_local_peer(HostId(host))?;
-        let bridge = NodeBridge::start(peer);
-        bridges.insert(host, bridge.clone());
+        let bridge = match bridges.get(&host) {
+            Some(bridge) if !bridge.commands.is_closed() => bridge.clone(),
+            _ => {
+                let peer = self.relay.attach_local_peer(HostId(host))?;
+                let bridge = NodeBridge::start(peer, Arc::clone(&self.bridges), host);
+                bridges.insert(host, bridge.clone());
+                bridge
+            }
+        };
+        bridge
+            .commands
+            .try_send(BridgeCommand::Add {
+                token,
+                link,
+                agent,
+                from_node,
+            })
+            .ok()?;
         Some(bridge)
     }
 }
@@ -443,15 +472,17 @@ async fn issue_for_node(
         )
         .await;
     };
-    let Some(bridge) = state.bridge(host.into_bytes()) else {
+    let from_node = agent.browser_link(opened.link);
+    let Some(bridge) = state.add_pair(
+        host.into_bytes(),
+        Token(pair_token),
+        opened.link,
+        agent.clone(),
+        from_node,
+    ) else {
         close_node(agent, opened.link).await;
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
-    let from_node = agent.browser_link(opened.link);
-    if !bridge.add(Token(pair_token), opened.link, agent.clone(), from_node) {
-        close_node(agent, opened.link).await;
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
     let account_id = derive_scope_id(b"infraternal.browser.account.v1", lease.user);
     let session_id = derive_scope_id(b"infraternal.browser.session.v1", lease.token);
     let browser_peer: [u8; 16] = random();
@@ -588,18 +619,23 @@ enum BridgeCommand {
 #[derive(Clone)]
 pub(crate) struct NodeBridge {
     commands: tokio::sync::mpsc::Sender<BridgeCommand>,
+    /// This bridge's number, so it removes only its own entry from `Bridges`.
+    id: u64,
 }
 
 impl NodeBridge {
-    /// Start the bridge task that owns `peer`, the node's place in the relay table.
-    fn start(peer: LocalRelayPeer) -> Self {
+    /// Start the bridge task that owns `peer`, the node's place in the relay table, as the
+    /// bridge of `host` in `registry` (which the task leaves once it carries no pair).
+    fn start(peer: LocalRelayPeer, registry: Bridges, host: [u8; 16]) -> Self {
         let (commands, receiver) = tokio::sync::mpsc::channel(64);
-        tokio::spawn(run_bridge(peer, receiver));
-        Self { commands }
+        let id = NEXT_BRIDGE.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(run_bridge(peer, receiver, registry, host, id));
+        Self { commands, id }
     }
 
-    /// Ask the bridge to carry a new pair; `false` when the bridge is gone or busy.
-    #[cfg(feature = "remote")]
+    /// Ask the bridge to carry a new pair without the registry lock; `false` when the bridge is
+    /// gone or busy. Tests only: the server hands pairs over with `BrowserMeshState::add_pair`.
+    #[cfg(all(test, feature = "remote"))]
     fn add(
         &self,
         token: Token,
@@ -649,6 +685,9 @@ struct Pair {
 async fn run_bridge(
     mut peer: LocalRelayPeer,
     mut commands: tokio::sync::mpsc::Receiver<BridgeCommand>,
+    registry: Bridges,
+    host: [u8; 16],
+    id: u64,
 ) {
     #[cfg(feature = "remote")]
     {
@@ -656,6 +695,24 @@ async fn run_bridge(
         let mut pairs: HashMap<Token, Pair> = HashMap::new();
         let mut by_relay: HashMap<u32, Token> = HashMap::new();
         loop {
+            if pairs.is_empty() {
+                // Idle: leave unless a pair is already on its way. New pairs are handed over
+                // only under this lock, so once the queue is seen empty and closed here no
+                // pair can be lost. The relay place goes before the lock does, so the next
+                // lease for this host can attach a fresh bridge at once.
+                let mut bridges = registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if commands.is_empty() {
+                    commands.close();
+                    if bridges.get(&host).is_some_and(|bridge| bridge.id == id) {
+                        bridges.remove(&host);
+                    }
+                    drop(peer);
+                    drop(bridges);
+                    return;
+                }
+            }
             let next_deadline = pairs
                 .values()
                 .filter(|pair| pair.relay.is_none())
@@ -786,10 +843,20 @@ async fn run_bridge(
         for (_, pair) in pairs.drain() {
             close_pair(pair);
         }
+        // Stopped for another reason (the relay or the command queue closed): leave the registry
+        // the same way, so the next lease starts a fresh bridge.
+        let mut bridges = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if bridges.get(&host).is_some_and(|bridge| bridge.id == id) {
+            bridges.remove(&host);
+        }
+        drop(peer);
+        drop(bridges);
     }
     #[cfg(not(feature = "remote"))]
     {
-        let _ = (&mut peer, &mut commands);
+        let _ = (&mut peer, &mut commands, registry, host, id);
     }
 }
 
@@ -1537,15 +1604,26 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_browser_is_unlinked_without_stalling_the_others() {
         let relay = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
-        let bridge = NodeBridge::start(relay.attach_local_peer(HostId([1; 16])).unwrap());
+        let registry = Bridges::default();
         let (local, _node_end) = tokio::net::UnixStream::pair().unwrap();
         let agent = crate::embedded::EmbeddedAgent::from_test_socket(local);
         let mut stalled = relay.attach_local_peer(HostId([2; 16])).unwrap();
         let mut live = relay.attach_local_peer(HostId([3; 16])).unwrap();
         let (stalled_tx, stalled_rx) = tokio::sync::mpsc::channel(8_192);
         let (live_tx, live_rx) = tokio::sync::mpsc::channel(64);
-        assert!(bridge.add(Token([2; 16]), 2, agent.clone(), stalled_rx));
-        assert!(bridge.add(Token([3; 16]), 3, agent.clone(), live_rx));
+        {
+            // As `add_pair` does: the registry holds the bridge, and pairs are handed over under
+            // its lock.
+            let mut bridges = registry.lock().unwrap();
+            let bridge = NodeBridge::start(
+                relay.attach_local_peer(HostId([1; 16])).unwrap(),
+                Arc::clone(&registry),
+                [1; 16],
+            );
+            assert!(bridge.add(Token([2; 16]), 2, agent.clone(), stalled_rx));
+            assert!(bridge.add(Token([3; 16]), 3, agent.clone(), live_rx));
+            bridges.insert([1; 16], bridge);
+        }
         assert!(stalled.link(Token([2; 16])));
         assert!(live.link(Token([3; 16])));
         linked(&mut stalled).await;
@@ -1580,5 +1658,49 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), live_tx.closed())
             .await
             .expect("the live pair is torn down after it ends");
+    }
+
+    /// A bridge whose last pair ended stops: it leaves the registry and gives its host's place in
+    /// the relay table back, so the next lease for that host starts a fresh one. Before, every
+    /// node that ever had a mesh terminal kept a task and a relay place until the server stopped.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn an_idle_bridge_leaves_the_registry_and_the_relay() {
+        let relay = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let registry = Bridges::default();
+        let (local, _node_end) = tokio::net::UnixStream::pair().unwrap();
+        let agent = crate::embedded::EmbeddedAgent::from_test_socket(local);
+        let mut browser = relay.attach_local_peer(HostId([2; 16])).unwrap();
+        let (node_tx, node_rx) = tokio::sync::mpsc::channel(8);
+        {
+            let mut bridges = registry.lock().unwrap();
+            let bridge = NodeBridge::start(
+                relay.attach_local_peer(HostId([1; 16])).unwrap(),
+                Arc::clone(&registry),
+                [1; 16],
+            );
+            assert!(bridge.add(Token([2; 16]), 2, agent, node_rx));
+            bridges.insert([1; 16], bridge);
+        }
+        assert!(browser.link(Token([2; 16])));
+        linked(&mut browser).await;
+        assert!(registry.lock().unwrap().contains_key(&[1; 16]));
+
+        // The pair ends (the browser leaves): the bridge carries nothing and stops.
+        assert!(browser.unlink(Token([2; 16])));
+        tokio::time::timeout(std::time::Duration::from_secs(5), node_tx.closed())
+            .await
+            .expect("the pair is torn down");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while registry.lock().unwrap().contains_key(&[1; 16]) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the idle bridge leaves the registry");
+        assert!(
+            relay.attach_local_peer(HostId([1; 16])).is_some(),
+            "the host's relay place is free for a fresh bridge"
+        );
     }
 }
