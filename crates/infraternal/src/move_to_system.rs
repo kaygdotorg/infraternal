@@ -39,6 +39,11 @@ pub(crate) struct Facts {
     pub user_unit: Option<(Option<PathBuf>, Option<PathBuf>)>,
     /// A system infraternal agent unit is already installed on this machine.
     pub system_unit: bool,
+    /// This is NixOS (`/etc/NIXOS`), where the system service comes from the infraternal
+    /// NixOS module, never from a unit file the move writes (#795).
+    pub nixos: bool,
+    /// The configuration already declares the module's agent unit (first line is its marker).
+    pub nixos_module: bool,
 }
 
 impl Facts {
@@ -53,14 +58,38 @@ impl Facts {
                 unit.scope == scope && unit.kind == infraternal_status::Kind::Agent
             })
         };
+        let nixos = std::path::Path::new("/etc/NIXOS").exists();
+        let nixos_module = nixos && module_unit_declared();
+        // The module's unit is there from the rebuild on, but until a move fills
+        // /var/lib/infraternal it waits: that is not a system service yet.
+        let waiting_module =
+            nixos_module && !std::path::Path::new("/var/lib/infraternal/bin/current").exists();
         Self {
             linux: cfg!(target_os = "linux"),
             root: nix::unistd::Uid::effective().is_root(),
             user_unit: agent(infraternal_status::Scope::User)
                 .map(|(unit, _)| (unit.data.clone(), unit.state.clone())),
-            system_unit: agent(infraternal_status::Scope::System).is_some(),
+            system_unit: agent(infraternal_status::Scope::System).is_some() && !waiting_module,
+            nixos,
+            nixos_module,
         }
     }
+}
+
+/// Whether the system unit is the infraternal NixOS module's: its first line is the module's
+/// marker. Reading follows the link into the store; the root install checks the same line and
+/// that the link really ends in `/nix/store` before it relies on it.
+fn module_unit_declared() -> bool {
+    use std::io::{BufRead as _, Read as _};
+    let Ok(file) = std::fs::File::open("/etc/systemd/system/infraternal-agent.service") else {
+        return false;
+    };
+    let mut first = String::new();
+    std::io::BufReader::new(file.take(256))
+        .read_line(&mut first)
+        .is_ok_and(|_| {
+            first.trim_end() == infraternal_plugin_api::install_scope::NIXOS_MODULE_MARKER
+        })
 }
 
 /// Why the move cannot start here, with the one next step that helps.
@@ -101,6 +130,12 @@ pub(crate) fn check(facts: &Facts) -> Result<Vec<String>, Refusal> {
             next: "Remove one of the two installs: infraternal uninstall, or infraternal uninstall --system.",
         });
     }
+    if facts.nixos && !facts.nixos_module {
+        return Err(Refusal {
+            message: "On NixOS the system service comes from the infraternal NixOS module, and this host's configuration does not have it yet.",
+            next: "Run infraternal agent nixos-module | sudo tee /etc/nixos/infraternal-agent.nix, add imports = [ ./infraternal-agent.nix ]; to your configuration, run sudo nixos-rebuild switch, then run this command again.",
+        });
+    }
     let shown = |path: &Option<PathBuf>| {
         path.as_ref().map_or_else(
             || "its default directory".to_owned(),
@@ -110,7 +145,11 @@ pub(crate) fn check(facts: &Facts) -> Result<Vec<String>, Refusal> {
     Ok(vec![
         "Approve the move on your server with your passkey.".to_owned(),
         "Type the password for sudo, doas or su; it is sealed to this host, and the server cannot read it.".to_owned(),
-        "Install the system service, which joins as the same host with a successor certificate.".to_owned(),
+        if facts.nixos {
+            "Install the infraternal agent into /var/lib/infraternal and start the system service your NixOS configuration declares; it joins as the same host with a successor certificate.".to_owned()
+        } else {
+            "Install the system service, which joins as the same host with a successor certificate.".to_owned()
+        },
         "Hand over: the system service takes the host's link; terminals must be closed first.".to_owned(),
         format!("Retire the user service and its state ({}).", shown(data)),
         format!(
@@ -759,6 +798,8 @@ mod tests {
                 Some(PathBuf::from("/home/a/.local/share/infraternal/sessions")),
             )),
             system_unit: false,
+            nixos: false,
+            nixos_module: false,
         }
     }
 
@@ -811,12 +852,55 @@ mod tests {
         );
         assert!(
             refused(Facts {
+                nixos: true,
+                ..movable()
+            })
+            .contains("NixOS module")
+        );
+        assert!(
+            refused(Facts {
                 linux: false,
                 root: true,
                 user_unit: None,
-                system_unit: true
+                system_unit: true,
+                nixos: true,
+                nixos_module: false,
             })
             .contains("Linux")
+        );
+    }
+
+    /// On NixOS without the module, the next step gives the exact command and import line, so
+    /// the person never has to look them up; with the module the move goes ahead and says it
+    /// starts the configuration's service instead of writing one (#795).
+    #[test]
+    fn nixos_needs_the_module_and_names_how_to_get_it() {
+        use infraternal_plugin_api::install_scope::{NIXOS_MODULE_COMMAND, NIXOS_MODULE_IMPORT};
+        let refusal = check(&Facts {
+            nixos: true,
+            ..movable()
+        })
+        .unwrap_err();
+        assert!(
+            refusal.next.contains(NIXOS_MODULE_COMMAND),
+            "{}",
+            refusal.next
+        );
+        assert!(
+            refusal.next.contains(NIXOS_MODULE_IMPORT),
+            "{}",
+            refusal.next
+        );
+        assert!(refusal.next.contains("nixos-rebuild switch"));
+        let plan = check(&Facts {
+            nixos: true,
+            nixos_module: true,
+            ..movable()
+        })
+        .expect("a NixOS host with the module can move");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("NixOS configuration declares"))
         );
     }
 
