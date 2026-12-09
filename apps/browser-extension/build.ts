@@ -2,7 +2,6 @@
 /** Bundle the same source for both MV3 targets and produce stable, unsigned release inputs. */
 import { chmod, copyFile, mkdir, mkdtemp, rm, utimes } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { deploymentOrigin, hostPattern } from "./src/channel";
 import pkg from "./package.json";
 
 /** Keep Firefox updates tied to one permanent add-on ID. */
@@ -12,8 +11,15 @@ const firefoxFeed = "https://infraternal.com/releases/browser-extension/firefox/
 /** The two manifest targets built from the same source. */
 type Browser = "chromium" | "firefox";
 
-/** Apply the browser-specific permissions, worker entry point, and update rules. */
-function manifest(browser: Browser, version: string, grant: string | undefined, release: boolean) {
+/**
+ * Apply the browser-specific permissions, worker entry point, and update rules.
+ *
+ * One package works for any server (#580, kayg 2026-12-08). It installs with no host access at all: the optional
+ * pattern only bounds what the setup page may ask for, and the setup page asks for exactly one HTTPS origin.
+ * `storage` holds that choice, `activeTab` lets a toolbar click suggest the current tab's address, `scripting` puts
+ * the page bridge on the chosen server. None of these shows an install warning.
+ */
+function manifest(browser: Browser, version: string, release: boolean) {
   return {
     manifest_version: 3,
     name: "infraternal",
@@ -21,10 +27,11 @@ function manifest(browser: Browser, version: string, grant: string | undefined, 
     version,
     incognito: "not_allowed",
     action: { default_title: "Open infraternal", default_icon: { 32: "icon-32.png" } },
+    options_ui: { page: "setup.html", open_in_tab: true },
     icons: { 32: "icon-32.png", 192: "icon-192.png" },
     commands: { "open-product": { description: "Open infraternal" } },
-    permissions: ["scripting"],
-    optional_host_permissions: grant ? [grant] : [],
+    permissions: ["scripting", "storage", "activeTab"],
+    optional_host_permissions: ["https://*/*"],
     content_security_policy: { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
     ...(browser === "chromium" ? {
       background: { service_worker: "background.js", type: "module" },
@@ -44,26 +51,28 @@ function manifest(browser: Browser, version: string, grant: string | undefined, 
   };
 }
 
-const [input, output = "dist", releaseVersion, ...extra] = Bun.argv.slice(2);
-/** Choose a generic release or a preview pinned to one deployment. */
-const release = input === "--release";
-/** Take release versions explicitly so store submissions and updates agree. */
+/** The command line after `bun run build.ts`. */
+const args = Bun.argv.slice(2);
+/**
+ * A release takes its version explicitly so store submissions and updates agree; a preview uses package.json's.
+ * The preview version is only there because browsers require the manifest field: it stays fixed at 0.1.0 and is never
+ * shown to people, in the page, the docs or package names (owner 2026-12-08: no version numbers on the extension yet).
+ */
+const release = args[0] === "--release";
+const [output = "dist", releaseVersion, ...extra] = release ? args.slice(1) : args;
 const version = release ? releaseVersion : pkg.version;
-if (!input || extra.length || (!release && releaseVersion) || !version ||
+if (extra.length || (!release && releaseVersion) || !version || (!release && output.startsWith("https:")) ||
     !/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(version) ||
     version === "0.0.0" || version.split(".").some((part) => Number(part) > 65_535)) {
-  throw new Error("Use: bun run build.ts <HTTPS deployment> [output] or bun run build.ts --release <output> <major.minor.patch>");
+  throw new Error("Use: bun run build.ts [output] or bun run build.ts --release <output> <major.minor.patch>. The server is chosen in the extension, not at build time.");
 }
-
-/** Preview packages request access to one deployment selected at build time. */
-const origin = release ? undefined : deploymentOrigin(input);
 /** Keep both browser outputs under one absolute output path. */
 const root = resolve(output);
 await mkdir(root, { recursive: true });
 
 /** Pin ZIP entry order, timestamps, modes and compression so time and directory do not change the archive. */
 async function archive(directory: string, finalPath: string): Promise<void> {
-  const entries = ["background.js", "content.js", "icon-192.png", "icon-32.png", "manifest.json", "signature-core_bg.wasm"];
+  const entries = ["background.js", "content.js", "icon-192.png", "icon-32.png", "manifest.json", "setup.html", "setup.js", "signature-core_bg.wasm"];
   const epoch = new Date("2000-01-01T00:00:00Z");
   for (const entry of entries) {
     const path = join(directory, entry);
@@ -87,9 +96,8 @@ async function archive(directory: string, finalPath: string): Promise<void> {
 async function build(browser: Browser, signature: string): Promise<void> {
   const outdir = join(root, browser);
   await mkdir(outdir, { recursive: true });
-  const grant = origin ? hostPattern(origin, browser === "chromium") : undefined;
   const result = await Bun.build({
-    entrypoints: ["src/background.ts", "src/content.ts"],
+    entrypoints: ["src/background.ts", "src/content.ts", "src/setup.ts"],
     target: "browser",
     outdir,
     format: "iife",
@@ -101,17 +109,15 @@ async function build(browser: Browser, signature: string): Promise<void> {
         builder.onResolve({ filter: /^#extension-signature$/ }, () => ({ path: join(signature, "signature-core.js") }));
       },
     }],
-    define: {
-      DEPLOYMENT_ORIGIN: origin ? JSON.stringify(origin) : "undefined",
-      DEPLOYMENT_GRANT: grant ? JSON.stringify(grant) : "undefined",
-    },
+    define: { TARGET_BROWSER: JSON.stringify(browser) },
   });
   if (!result.success) throw new AggregateError(result.logs, `${browser} build failed`);
-  await Bun.write(join(outdir, "manifest.json"), JSON.stringify(manifest(browser, version!, grant, release), null, 2) + "\n");
+  await Bun.write(join(outdir, "manifest.json"), JSON.stringify(manifest(browser, version!, release), null, 2) + "\n");
   await Promise.all([
     copyFile("../tracer/icons/dark-32.png", join(outdir, "icon-32.png")),
     copyFile("../tracer/icons/dark-192.png", join(outdir, "icon-192.png")),
     copyFile(join(signature, "signature-core_bg.wasm"), join(outdir, "signature-core_bg.wasm")),
+    copyFile("src/setup.html", join(outdir, "setup.html")),
   ]);
   if (release) {
     const channel = browser === "chromium" ? "chrome-private" : "firefox-signing";

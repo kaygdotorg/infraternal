@@ -113,3 +113,29 @@ test("a live profile or a temporary server failure does not trigger replacement"
   expect(await identityWithStatus(200)).toEqual([{ type: "status" }, { type: "identity" }]);
   expect(await identityWithStatus(503)).toEqual([{ type: "status" }]);
 });
+
+test("an acknowledged request waits past the bridge deadline for a worker that is still waking", async () => {
+  const fixture = productPortFixture();
+  try {
+    const status = requestBrowserProfile({ type: "status" });
+    const { worker } = fixture.next();
+    worker.postMessage({ type: "bridged" });
+    // Longer than the 2.5 s bridge deadline: without the acknowledgement this would read as "no extension".
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    worker.postMessage({ type: "result", result: { paused: true } });
+    expect(await status).toEqual({ paused: true });
+  } finally {
+    fixture.restore();
+  }
+}, 10_000);
+
+test("no acknowledgement within the bridge deadline means no extension on this page", async () => {
+  const fixture = productPortFixture();
+  try {
+    const status = requestBrowserProfile({ type: "status" });
+    fixture.next();
+    await expect(status).rejects.toThrow("Browser extension unavailable");
+  } finally {
+    fixture.restore();
+  }
+}, 10_000);
