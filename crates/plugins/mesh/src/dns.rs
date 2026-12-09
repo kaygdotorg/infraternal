@@ -112,6 +112,9 @@ struct TcpClient {
     pending: Option<TcpForward>,
     /// The snapshot retained only until the queued reply has been written.
     reply_snapshot: Option<Arc<Records>>,
+    /// The question behind the queued reply, kept until the reply is written so a publication
+    /// that retires `reply_snapshot` before any byte leaves can be answered again (#836).
+    reply_request: Option<Vec<u8>>,
     /// DNS policy generation for a queued forwarded reply.
     reply_generation: Option<Generation>,
 }
@@ -132,6 +135,7 @@ impl TcpClient {
             malformed_frames: 0,
             pending: None,
             reply_snapshot: None,
+            reply_request: None,
             reply_generation: None,
         }
     }
@@ -345,29 +349,60 @@ fn read_tcp_request(client: &mut TcpClient, records: &Arc<Published>, drops: &Dr
 
             let request = client.input.split_off(2);
             client.clear_request();
-            let (snapshot, action) = match query_plan(&request, records, client.source.ip()) {
-                Ok(plan) => plan,
-                Err(reason) => return queue_tcp_response(client, Err(reason), drops),
-            };
-            client.reply_snapshot = Some(Arc::clone(&snapshot));
-            match action {
-                QueryAction::Local(reply) => queue_tcp_response(client, Ok(reply), drops),
-                QueryAction::Forward => {
-                    if let Some(pending) = forward_tcp(request.clone(), snapshot, records) {
-                        client.reply_generation = Some(pending.generation);
-                        client.pending = Some(pending);
-                        client.frame_deadline = None;
-                        true
-                    } else {
-                        let reply = servfail_response(&request).ok_or(DropReason::Unencodable);
-                        queue_tcp_response(client, reply, drops)
-                    }
-                }
-            }
+            answer_tcp_request(client, request, records, drops)
         }
         Err(error) if error.kind() == io::ErrorKind::Interrupted => true,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => true,
         Err(_) => false,
+    }
+}
+
+/// Plans one complete TCP question against the published view and queues its reply, or starts
+/// its upstream exchange. Returns `false` when the connection should close.
+fn answer_tcp_request(
+    client: &mut TcpClient,
+    request: Vec<u8>,
+    records: &Arc<Published>,
+    drops: &DropLog,
+) -> bool {
+    let plan = query_plan(&request, records, client.source.ip());
+    answer_tcp_plan(client, request, plan, records, drops)
+}
+
+/// Queues the reply for one TCP question that is already planned, or starts its upstream
+/// exchange. Returns `false` when the connection should close.
+fn answer_tcp_plan(
+    client: &mut TcpClient,
+    request: Vec<u8>,
+    plan: Result<(Arc<Records>, QueryAction), DropReason>,
+    records: &Arc<Published>,
+    drops: &DropLog,
+) -> bool {
+    let (snapshot, action) = match plan {
+        Ok(plan) => plan,
+        Err(reason) => return queue_tcp_response(client, Err(reason), drops),
+    };
+    client.reply_snapshot = Some(Arc::clone(&snapshot));
+    match action {
+        QueryAction::Local(reply) => {
+            // A protocol error was already counted against the connection: planning it again
+            // after a publication would count the same frame twice.
+            let replannable = !is_protocol_error(&reply);
+            let queued = queue_tcp_response(client, Ok(reply), drops);
+            client.reply_request = replannable.then_some(request);
+            queued
+        }
+        QueryAction::Forward => {
+            if let Some(pending) = forward_tcp(request.clone(), snapshot, records) {
+                client.reply_generation = Some(pending.generation);
+                client.pending = Some(pending);
+                client.frame_deadline = None;
+                true
+            } else {
+                let reply = servfail_response(&request).ok_or(DropReason::Unencodable);
+                queue_tcp_response(client, reply, drops)
+            }
+        }
     }
 }
 
@@ -388,6 +423,7 @@ fn write_tcp_response(client: &mut TcpClient) -> bool {
     client.output.clear();
     client.output_offset = 0;
     client.reply_snapshot = None;
+    client.reply_request = None;
     client.reply_generation = None;
     client.frame_deadline = Some(Instant::now() + TCP_MESSAGE_TIMEOUT);
     true
@@ -425,12 +461,28 @@ fn service_tcp_client(
         let active = records
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if client
+        let retired = client
             .reply_snapshot
             .as_ref()
-            .is_some_and(|old| active.as_ref().is_none_or(|now| !Arc::ptr_eq(old, now)))
-        {
-            return false;
+            .is_some_and(|old| active.as_ref().is_none_or(|now| !Arc::ptr_eq(old, now)));
+        if retired {
+            // A local reply from a retired view is planned again from the view published now,
+            // as UDP does (#836). Bytes already sent cannot be taken back, and a withdrawn view
+            // is shutting down, so either of those still closes the connection. The new reply
+            // is written on a later turn, where the same fence checks it again.
+            let current = active.as_ref().map(Arc::clone);
+            drop(active);
+            return match (client.reply_request.take(), current) {
+                (Some(request), Some(current)) if client.output_offset == 0 => {
+                    client.output.clear();
+                    client.reply_snapshot = None;
+                    let protected = crate::dns_integration::protected_dns_hosts();
+                    let plan = plan_query(&request, &current, client.source.ip(), &protected)
+                        .map(|action| (current, action));
+                    answer_tcp_plan(client, request, plan, records, drops)
+                }
+                _ => false,
+            };
         }
         let written = match client.reply_generation {
             Some(generation) => generation
@@ -446,6 +498,8 @@ fn service_tcp_client(
 }
 
 /// Holds a snapshot lease only while sending the nonblocking datagram.
+///
+/// Returns `false` when `snapshot` is no longer the published view, so nothing was sent.
 fn send_udp_if_active(
     records: &Published,
     snapshot: &Arc<Records>,
@@ -453,14 +507,110 @@ fn send_udp_if_active(
     source: SocketAddr,
     reply: &[u8],
     generation: Option<Generation>,
-) {
-    Snapshot::new(records, snapshot).with_current(|| {
-        if let Some(generation) = generation {
-            let _ = generation.deliver(|| socket.send_to(reply, source));
-        } else {
-            let _ = socket.send_to(reply, source);
+) -> bool {
+    Snapshot::new(records, snapshot)
+        .with_current(|| {
+            if let Some(generation) = generation {
+                let _ = generation.deliver(|| socket.send_to(reply, source));
+            } else {
+                let _ = socket.send_to(reply, source);
+            }
+        })
+        .is_some()
+}
+
+/// One-shot test hooks, each for the resolver whose UDP socket has that local port.
+#[cfg(test)]
+type LocalPlanSeam = Mutex<Vec<(u16, Box<dyn FnOnce() + Send>)>>;
+
+/// Test seam (#836): hooks that run once between planning a local UDP reply and sending it, so
+/// a test can publish at exactly that point. Keyed by port, so parallel tests never share one.
+#[cfg(test)]
+static AFTER_LOCAL_PLAN: LocalPlanSeam = Mutex::new(Vec::new());
+
+/// Runs and removes the [`AFTER_LOCAL_PLAN`] hook registered for this socket, if any.
+#[cfg(test)]
+fn after_local_plan(socket: &UdpSocket) {
+    let Ok(port) = socket.local_addr().map(|address| address.port()) else {
+        return;
+    };
+    let hook = {
+        let mut hooks = AFTER_LOCAL_PLAN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hooks
+            .iter()
+            .position(|(target, _)| *target == port)
+            .map(|index| hooks.swap_remove(index).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Answers a question again after a publication retired the view its first reply came from.
+///
+/// Before #836 that reply was dropped, and the client waited out its whole timeout, during
+/// every re-enrollment publish. Now the question is planned once more against the current view,
+/// and a local reply is sent while that view's read lock is held, so no later publication can
+/// retire it a second time and this function never loops. A forwarded question returns the
+/// view it was planned against, for the caller to forward. A withdrawn view still gets no
+/// reply, because its listener is shutting down.
+fn answer_udp_from_current_view(
+    packet: &[u8],
+    records: &Published,
+    socket: &UdpSocket,
+    source: SocketAddr,
+) -> Result<Option<Arc<Records>>, DropReason> {
+    let published = records
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let snapshot = published.clone().ok_or(DropReason::Unencodable)?;
+    let protected = crate::dns_integration::protected_dns_hosts();
+    match plan_query(packet, &snapshot, source.ip(), &protected)? {
+        QueryAction::Local(reply) => {
+            let _ = socket.send_to(&reply, source);
+            Ok(None)
         }
-    });
+        QueryAction::Forward => Ok(Some(snapshot)),
+    }
+}
+
+/// Forwards one admitted UDP question on its own thread and sends the reply while its view is
+/// still published, or a `SERVFAIL` at once when every upstream slot is busy.
+fn forward_udp(
+    socket: &Arc<UdpSocket>,
+    records: &Arc<Published>,
+    snapshot: Arc<Records>,
+    packet: &[u8],
+    source: SocketAddr,
+) {
+    if let Some(exchange) = Exchange::admit() {
+        let generation = exchange.generation();
+        let socket = Arc::downgrade(socket);
+        let records = Arc::downgrade(records);
+        let packet = packet.to_vec();
+        let _ = thread::Builder::new()
+            .name("mesh-dns-forward".into())
+            .spawn(move || {
+                let reply = forward(exchange, &packet, &snapshot, &records)
+                    .and_then(|reply| limit_udp(&packet, reply, MAX_PACKET));
+                if let (Some(reply), Some(socket), Some(records)) =
+                    (reply, socket.upgrade(), records.upgrade())
+                {
+                    send_udp_if_active(
+                        &records,
+                        &snapshot,
+                        &socket,
+                        source,
+                        &reply,
+                        Some(generation),
+                    );
+                }
+            });
+    } else if let Some(reply) = servfail_response(packet) {
+        send_udp_if_active(records, &snapshot, socket, source, &reply, None);
+    }
 }
 
 /// Serves UDP on its own worker so TCP framing and clients cannot delay datagrams.
@@ -520,35 +670,21 @@ fn run_udp_worker(
             let packet = &query[..length];
             match query_plan(packet, records, source.ip()) {
                 Ok((snapshot, QueryAction::Local(reply))) => {
-                    send_udp_if_active(records, &snapshot, socket, source, &reply, None);
+                    #[cfg(test)]
+                    after_local_plan(socket);
+                    if send_udp_if_active(records, &snapshot, socket, source, &reply, None) {
+                        continue;
+                    }
+                    // A publication landed after planning. Answer from the newer view
+                    // instead of leaving the client to time out (#836).
+                    match answer_udp_from_current_view(packet, records, socket, source) {
+                        Ok(None) => {}
+                        Ok(Some(current)) => forward_udp(socket, records, current, packet, source),
+                        Err(reason) => drops.record(reason),
+                    }
                 }
                 Ok((snapshot, QueryAction::Forward)) => {
-                    if let Some(exchange) = Exchange::admit() {
-                        let generation = exchange.generation();
-                        let socket = Arc::downgrade(socket);
-                        let records = Arc::downgrade(records);
-                        let packet = packet.to_vec();
-                        let _ = thread::Builder::new()
-                            .name("mesh-dns-forward".into())
-                            .spawn(move || {
-                                let reply = forward(exchange, &packet, &snapshot, &records)
-                                    .and_then(|reply| limit_udp(&packet, reply, MAX_PACKET));
-                                if let (Some(reply), Some(socket), Some(records)) =
-                                    (reply, socket.upgrade(), records.upgrade())
-                                {
-                                    send_udp_if_active(
-                                        &records,
-                                        &snapshot,
-                                        &socket,
-                                        source,
-                                        &reply,
-                                        Some(generation),
-                                    );
-                                }
-                            });
-                    } else if let Some(reply) = servfail_response(packet) {
-                        send_udp_if_active(records, &snapshot, socket, source, &reply, None);
-                    }
+                    forward_udp(socket, records, snapshot, packet, source);
                 }
                 Err(reason) => drops.record(reason),
             }
@@ -953,6 +1089,131 @@ mod source_tests {
                 .read(&mut [0])
                 .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
         );
+        Ok(())
+    }
+
+    /// A loopback view whose own node is called `name`, so `probe.internal` resolves only in a
+    /// view named `probe`.
+    fn view(name: &str) -> Records {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "node": 1,
+            "version": 1,
+            "name": name,
+            "dns_suffix": "internal",
+            "addresses": {"ipv4": "127.0.0.1", "ipv6": "fd01::1"},
+            "default_policy": "Deny",
+            "peers": {}
+        }))
+        .expect("loopback test configuration");
+        Records::from_config(&config).expect("valid loopback view")
+    }
+
+    /// Checks that `reply` answers `id` with `probe.internal` at 127.0.0.1, which only the
+    /// newer view can give: the older view has no such name and answers `NXDOMAIN`.
+    fn assert_new_view_answer(reply: &[u8], id: u16) {
+        assert_eq!(&reply[..2], &id.to_be_bytes());
+        assert_eq!(
+            reply[3] & 0x0f,
+            0,
+            "NOERROR, not the retired view's NXDOMAIN"
+        );
+        assert_eq!(&reply[6..8], &[0, 1], "one answer");
+        assert_eq!(&reply[reply.len() - 4..], &[127, 0, 0, 1]);
+    }
+
+    /// One standard A question for `probe.internal` with the given message id.
+    fn probe_query(id: u16) -> Vec<u8> {
+        let mut query = id.to_be_bytes().to_vec();
+        // Recursion desired, one question, no other sections.
+        query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+        query.extend_from_slice(b"\x05probe\x08internal\x00");
+        query.extend_from_slice(&[0, 1, 0, 1]);
+        query
+    }
+
+    /// A publication between planning and sending a UDP reply must not swallow the question
+    /// (#836): it is answered from the newer view, and the client sees no gap.
+    #[test]
+    fn publication_after_planning_still_answers_udp() -> io::Result<()> {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = socket.local_addr()?;
+        let resolver = Resolver::serve_sockets(view("retired"), socket, listener, None)?;
+        let published = Arc::clone(&resolver.records);
+        let (fired, hook_ran) = mpsc::channel();
+        AFTER_LOCAL_PLAN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((
+                address.port(),
+                Box::new(move || {
+                    // Stands in for the re-enrollment publishing this listener's new names.
+                    *published
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(Arc::new(view("probe")));
+                    let _ = fired.send(());
+                }),
+            ));
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        // Failure bound only: a passing run returns as soon as the reply arrives.
+        client.set_read_timeout(Some(Duration::from_secs(5)))?;
+        client.send_to(&probe_query(0x0836), address)?;
+        let mut reply = [0; MAX_PACKET];
+        let length = client.recv(&mut reply);
+        hook_ran
+            .try_recv()
+            .expect("the seam ran between planning and sending");
+        let length = length.expect("the question was answered after the publication");
+        assert_new_view_answer(&reply[..length], 0x0836);
+        drop(resolver);
+        Ok(())
+    }
+
+    /// A TCP reply retired before any byte was written is planned again from the current view
+    /// instead of closing the connection (#836).
+    #[test]
+    fn publication_before_writing_still_answers_tcp() -> io::Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut reader = TcpStream::connect(listener.local_addr()?)?;
+        let (writer, address) = listener.accept()?;
+        writer.set_nonblocking(true)?;
+        let mut client = TcpClient::new(writer, address);
+        let published = Arc::new(Published::new(Some(Arc::new(view("retired")))));
+        let drops = DropLog::default();
+        let query = probe_query(0x0837);
+        let length = u16::try_from(query.len()).expect("short query");
+        reader.write_all(&length.to_be_bytes())?;
+        reader.write_all(&query)?;
+        // The length prefix and the message arrive as two reads.
+        for _ in 0..2 {
+            assert!(service_tcp_client(
+                &mut client,
+                PollFlags::POLLIN,
+                &published,
+                &drops
+            ));
+        }
+        assert!(!client.output.is_empty(), "the first plan queued a reply");
+        *published
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(view("probe")));
+        assert!(
+            service_tcp_client(&mut client, PollFlags::POLLOUT, &published, &drops),
+            "a retired, unwritten reply keeps the connection"
+        );
+        assert!(service_tcp_client(
+            &mut client,
+            PollFlags::POLLOUT,
+            &published,
+            &drops
+        ));
+        reader.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut prefix = [0; 2];
+        reader.read_exact(&mut prefix)?;
+        let mut reply = vec![0; usize::from(u16::from_be_bytes(prefix))];
+        reader.read_exact(&mut reply)?;
+        assert_new_view_answer(&reply, 0x0837);
         Ok(())
     }
 
