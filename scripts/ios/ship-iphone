@@ -12,11 +12,11 @@
 #
 #   1. builds the Rust XCFrameworks (`build-xcframework`, which also runs the
 #      tunnel tests and a Simulator build);
-#   2. archives the app and its PacketTunnel extension for devices, signed
-#      with the team's development identity;
+#   2. archives the app and its PacketTunnel extension for devices unsigned,
+#      then signs it ad hoc with the targets' entitlements (no keychain needed);
 #   3. exports an ad hoc IPA ("release-testing") with Xcode cloud signing
 #      through the App Store Connect key in ~/.config/asc;
-#   4. checks that both bundles carry the packet-tunnel entitlement and a
+#   4. checks that the app and tunnel carry the packet-tunnel entitlement and a
 #      profile that lists registered devices;
 #   5. delivers it.
 #
@@ -39,11 +39,15 @@ set -euo pipefail
 deliver=speedflight
 commit=""
 branch=""
+reuse=0
 while (($#)); do
     case "$1" in
     --deliver) deliver="$2"; shift 2 ;;
     --commit) commit="$2"; shift 2 ;;
     --branch) branch="$2"; shift 2 ;;
+    # Skip the Rust build when ios/Frameworks is already built in this tree
+    # (std side only, for a signing or packaging retry).
+    --reuse-frameworks) reuse=1; shift ;;
     -h | --help) sed -n '2,35p' "$0"; exit 0 ;;
     *) printf 'ship-iphone: unknown argument %s\n' "$1" >&2; exit 2 ;;
     esac
@@ -121,25 +125,36 @@ if [[ -z "$sim_id" ]]; then
     sim_id="$(xcrun simctl list devices available | grep -E '^ +iPhone' \
         | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}' | head -1)"
 fi
-if ! TMPDIR="$HOME/.t" INFRATERAL_SIMULATOR_ID="$sim_id" \
+if [[ "$reuse" == 1 && -d "$repo/ios/Frameworks/InfraternalClientFFI.xcframework" ]]; then
+    printf 'reusing the XCFrameworks already in %s/ios/Frameworks\n' "$repo"
+elif ! TMPDIR="$HOME/.t" INFRATERAL_SIMULATOR_ID="$sim_id" \
     "$repo/scripts/ios/build-xcframework" "$out/xcframework" > "$out/xcframework.log" 2>&1; then
     tail -30 "$out/xcframework.log" >&2
     exit 1
 fi
-grep -E 'TUNNEL_TESTS|BUILD SUCCEEDED' "$out/xcframework.log" || true
+grep -E 'TUNNEL_TESTS|BUILD SUCCEEDED' "$out/xcframework.log" 2>/dev/null || true
 
-printf '==> archive for iPhone (Release, signed)\n'
+printf '==> archive for iPhone (Release, unsigned, then ad hoc signed)\n'
+# Over ssh the login keychain is locked, so codesign with the development
+# identity fails with errSecInternalComponent. We never unlock the std host
+# keychain. Instead the archive is built unsigned, signed ad hoc ("-") with
+# the targets' own entitlements, and the export below re-signs it with Xcode
+# cloud signing, which needs no private key on this Mac.
 archive="$out/InfraternalIOS.xcarchive"
 rm -rf "$archive"
 if ! lockf -k /tmp/infraternal-std-sim.lock xcodebuild archive \
     -project "$repo/ios/Infraternal.xcodeproj" -scheme InfraternalIOS \
     -configuration Release -destination generic/platform=iOS \
     -archivePath "$archive" -derivedDataPath "$out/DerivedData" \
-    "${asc_args[@]}" DEVELOPMENT_TEAM="$team" CODE_SIGN_STYLE=Automatic >> "$log" 2>&1; then
-    grep -E 'error:|ARCHIVE FAILED' "$log" | grep -v -- "$team" | tail -20 >&2
+    DEVELOPMENT_TEAM="$team" CODE_SIGNING_ALLOWED=NO >> "$log" 2>&1; then
+    grep -B2 -A12 'failed' "$log" | grep -vE -- "$team|authenticationKey" | tail -30 >&2
     exit 1
 fi
 grep -E 'ARCHIVE SUCCEEDED' "$log"
+archived_app="$archive/Products/Applications/InfraternalIOS.app"
+codesign --force --sign - --entitlements "$repo/ios/Tunnel/InfraternalTunnel.entitlements" \
+    "$archived_app/PlugIns/InfraternalTunnel.appex"
+codesign --force --sign - --entitlements "$repo/ios/App/Infraternal.entitlements" "$archived_app"
 
 printf '==> ad hoc export\n'
 options="$out/ExportOptions.plist"
@@ -160,7 +175,7 @@ chmod 600 "$options"
 rm -rf "$out/export"
 if ! xcodebuild -exportArchive -archivePath "$archive" -exportPath "$out/export" \
     -exportOptionsPlist "$options" "${asc_args[@]}" >> "$log" 2>&1; then
-    grep -E 'error:|EXPORT FAILED' "$log" | grep -v -- "$team" | tail -20 >&2
+    grep -B2 -A12 -E 'error|FAILED' "$log" | grep -vE -- "$team|authenticationKey" | tail -30 >&2
     exit 1
 fi
 grep -E 'EXPORT SUCCEEDED' "$log"
@@ -177,11 +192,16 @@ for bundle in "$app" "$app"/PlugIns/*.appex; do
     name="$(basename "$bundle")"
     codesign --verify --strict "$bundle"
     ents="$(codesign -d --entitlements - --xml "$bundle" 2>/dev/null)"
-    grep -q 'packet-tunnel-provider' <<<"$ents" || {
-        printf 'ship-iphone: %s lacks the packet-tunnel entitlement\n' "$name" >&2; exit 1; }
+    # The app and the tunnel need the packet-tunnel entitlement; other
+    # extensions (the AutoFill provider, later) must not have it.
+    case "$name" in
+    *.app | InfraternalTunnel.appex)
+        grep -q 'packet-tunnel-provider' <<<"$ents" || {
+            printf 'ship-iphone: %s lacks the packet-tunnel entitlement\n' "$name" >&2; exit 1; } ;;
+    esac
     debug="$(plutil -extract get-task-allow raw - <<<"$ents" 2>/dev/null || echo absent)"
     devices="$(security cms -D -i "$bundle/embedded.mobileprovision" | plutil -extract ProvisionedDevices raw - 2>/dev/null || echo 0)"
-    printf '%s: signature ok, packet-tunnel-provider, get-task-allow=%s, profile devices=%s\n' \
+    printf '%s: signature ok, get-task-allow=%s, profile devices=%s\n' \
         "$name" "$debug" "$devices"
 done
 version="$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist") ($(plutil -extract CFBundleVersion raw "$app/Info.plist"))"

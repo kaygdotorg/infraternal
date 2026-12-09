@@ -70,6 +70,7 @@ entitlement. Speedflight serves one page per app; open its link in Safari on
 the iPhone and tap Install. Only phones registered on the signing team can
 install it. The upload secret lives only on std
 (`~/.config/infraternal/speedflight`); the script mints it on first use.
+Add `--reuse-frameworks` on std to skip the Rust build for a signing retry.
 Receipts and the full xcodebuild log stay on std under
 `~/.cache/codex-scratch/ship-iphone/<commit>/`.
 
