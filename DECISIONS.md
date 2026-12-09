@@ -5831,14 +5831,16 @@ access (#341 B19).
 416. **The server becomes the coordinator role (owner, 2026-12-01, #580;
      extends D163, D197, D402; amends D10, D128, D186, D260; opens HA work under D19, D136):**
      - **Coordinator role only.** The server becomes the coordinator role. It
-       only coordinates; other duties are node roles (logs, canvas/UI,
-       publish, relay, Secrets, credential proxy, backup): "the server should
-       become a role coordinator and it should only do coordination while the
-       nodes marked as logs should do logs, marked as canvas should have
-       canvas/ui, marked as publish should be able to publish services".
-     - **Original canvas direction.** Detaching the canvas into the clients
-       was the original idea so that the server does not see the actual
-       traffic.
+       only coordinates; other duties are node roles (logs, UI, publish,
+       relay, Secrets, credential proxy, backup): "the server should become a
+       role coordinator and it should only do coordination while the nodes
+       marked as logs should do logs, marked as canvas should have canvas/ui,
+       marked as publish should be able to publish services". The quote's
+       "canvas" role is the **UI role** (renamed by the owner, 2026-12-09,
+       below); the workspace canvas (D418) is a different thing.
+     - **Original UI direction.** Detaching the UI (then the canvas) into the
+       clients was the original idea so that the server does not see the
+       actual traffic.
      - **Trust model.** The server stays trusted (D8).
        *Superseded on 2026-12-08 by the owner (#801):* see D491.
      - **Order.** Less traffic through the server first, then HA.
@@ -5875,6 +5877,37 @@ access (#341 B19).
        and it should run relays in the same fashion as any other relay node".
      - **Schedule.** The backend work starts now, independent of the new UI
        (owner, 2026-12-01).
+     - **Relay amendment (owner, 2026-12-09, #580; extends D402 Q4, follows
+       D436):** "It's another process that runs with the server role,
+       right? And not in the same process, because we just meant that the
+       server, wherever the server is deployed, there should also be a relay
+       deployed, which should have the option to be disabled if needed."
+       Meaning: wherever a server is deployed, its host runs a relay by
+       default. The relay runs in that host's infraternal agent process,
+       never in the server process. The operator can turn it off.
+     - **UI role amendment (owner, 2026-12-09, #580):** "Let's not call it
+       Canvas, and does the UI not live in the client? It should live in the
+       client, right? It should be served by basically any client, and it
+       should be what's served via the default HTTPS port, and is that not
+       the case? And if so, why? And of course, let's not call it Canvas and
+       let's just call it the UI role." Meaning: the role this decision
+       called "canvas" is the **UI role**. The UI is client code, and any
+       node with the UI role should be able to serve it on the default HTTPS
+       port. How that fits the signed web app and passkey origins comes back
+       to the owner as a recommendation on #580; nothing is built yet.
+     - **UI passkeys amendment (owner, 2026-12-09, #580, UI1; with D248,
+       D437, D491):** owner replied "agreed" to the recommendation:
+       - New deployments use the parent domain as the passkey RP ID (a
+         server at `ssh.example.org` registers for `example.org`), so every
+         UI served under that domain shares one passkey. A deployment that
+         already has passkeys keeps its RP ID, and its passkeys keep
+         working at their current address.
+       - A UI on `http://localhost` never gets a server passkey: WebAuthn
+         lets a localhost page use only RP ID `localhost`, which every local
+         program shares, and Related Origin Requests cannot list it. The
+         local binary signs in once through the server's page (the D248
+         handoff), then signs with its own enrolled device key (D437).
+       Not built yet.
 
 417. **Design foundations for the new app shell (owner, 2026-12-01, #691;
      amends D372):** owner replied "agreed" to all 8 recommendations in

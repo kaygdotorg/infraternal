@@ -188,6 +188,8 @@ fn server_flags_render_the_prod_host_policy() {
             "        iifname \"eth0\" ip saddr 10.69.0.99 ip daddr 10.69.0.89 tcp dport 7011 accept\n",
             "        iifname \"wt0\" ip saddr 10.69.69.0/24 ip daddr 10.69.69.89 tcp dport 7443 accept\n",
             "        iifname \"wt0\" ip saddr 10.69.69.0/24 ip daddr 10.69.69.89 udp dport 7443 accept\n",
+            // The relay that runs by default on the server's host (D416, 2026-12-09).
+            "        iifname \"wt0\" ip saddr 10.69.69.0/24 udp dport 443 accept\n",
             "    }\n",
             "}\n",
         )
@@ -251,6 +253,79 @@ fn relay_firewall_rule_matches_its_ipv4_listener() {
     );
 }
 
+/// Wherever a server serves hosts, its host runs a relay on UDP 443 unless told not to
+/// (owner, 2026-12-09, D416); without `--remote-listen` there is no CA for it, so no relay.
+#[test]
+fn the_relay_is_on_by_default_and_no_relay_turns_it_off() {
+    let remote = ["infraternal", "server", "--remote-listen", "0.0.0.0:7444"];
+    let on = parsed(&remote);
+    assert_eq!(on.remote.relay_port_in_effect(), Some(443));
+    let policy = crate::host_firewall_policy(&parsed(&[
+        "infraternal",
+        "server",
+        "--remote-listen",
+        "0.0.0.0:7444",
+        "--host-firewall-allow",
+        "*,*,tcp,22",
+    ]))
+    .expect("valid default relay policy");
+    assert!(policy.listeners.iter().any(|listener| {
+        listener.address == "0.0.0.0:443".parse().expect("relay wildcard")
+            && listener.protocol == infraternal_plugin_mesh::host_firewall::Protocol::Udp
+    }));
+
+    let off = parsed(&[remote.as_slice(), &["--no-relay"]].concat());
+    assert_eq!(off.remote.relay_port_in_effect(), None);
+    let moved = parsed(&[remote.as_slice(), &["--relay-port", "3478"]].concat());
+    assert_eq!(moved.remote.relay_port_in_effect(), Some(3478));
+    let local = parsed(&["infraternal", "server", "--listen", "127.0.0.1:4701"]);
+    assert_eq!(local.remote.relay_port_in_effect(), None);
+}
+
+/// Contradicting or impossible relay flags are refused before the server starts.
+#[test]
+fn relay_flags_that_cannot_work_are_refused() {
+    let refused = |arguments: &[&str]| {
+        let matches = crate::cli::command_tree::build(&crate::cli::actions::registry().unwrap())
+            .try_get_matches_from(arguments);
+        matches.map_or(true, |matches| {
+            crate::server_args(crate::cli::command_tree::selected(&matches).matches).is_err()
+        })
+    };
+    // The default relay port is the remote listener's own UDP port.
+    assert!(refused(&[
+        "infraternal",
+        "server",
+        "--remote-listen",
+        "0.0.0.0:443"
+    ]));
+    assert!(!refused(&[
+        "infraternal",
+        "server",
+        "--remote-listen",
+        "0.0.0.0:443",
+        "--no-relay",
+    ]));
+    assert!(refused(&[
+        "infraternal",
+        "server",
+        "--remote-listen",
+        "0.0.0.0:7444",
+        "--relay-port",
+        "7444",
+    ]));
+    assert!(refused(&[
+        "infraternal",
+        "server",
+        "--remote-listen",
+        "0.0.0.0:7444",
+        "--relay-port",
+        "3478",
+        "--no-relay",
+    ]));
+}
+
+/// A dry-run unit keeps the remote listener and CA path, and carries the relay choice (D416).
 #[test]
 fn service_dry_run_preserves_remote_listener_and_private_trust_path() {
     let args = parsed(&[
@@ -280,6 +355,15 @@ fn service_dry_run_preserves_remote_listener_and_private_trust_path() {
     assert!(unit.contains("--remote-ca-dir"));
     assert!(unit.contains("/unused/private ca"));
     assert!(unit.contains("KillMode=process"));
+    // The relay is on by default, so the unit names no relay flag unless it is turned off.
+    assert!(!unit.contains("--no-relay"));
+    let mut off = args;
+    off.remote.no_relay = true;
+    assert!(
+        super::super::install::install(&off, &options)
+            .unwrap()
+            .contains("--no-relay")
+    );
 }
 
 /// A missing CA directory refuses before any database or listener exists.
@@ -308,6 +392,7 @@ async fn missing_ca_refuses_before_database_or_listener_creation() {
                 remote_listen: Some("127.0.0.1:7443".parse().unwrap()),
                 remote_ca_dir: Some(directory.join("ca")),
                 relay_port: None,
+                no_relay: true,
             }
         ))
         .await
@@ -382,6 +467,7 @@ fn failed_cold_configuration_still_disposes_handoff_stdin() {
                         remote_listen: Some("127.0.0.1:7443".parse().unwrap()),
                         remote_ca_dir: Some(directory.join("ca")),
                         relay_port: None,
+                        no_relay: true,
                     }
                 ))
                 .is_err()

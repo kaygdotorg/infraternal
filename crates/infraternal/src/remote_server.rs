@@ -13,12 +13,41 @@ pub(crate) struct Options {
     /// Private directory containing retained public issuer.pem (XDG default).
     #[arg(long, global = true, requires = "remote_listen")]
     pub remote_ca_dir: Option<PathBuf>,
-    /// UDP port on which the server's own node runs the mesh relay (D402). Off when absent.
-    #[arg(long, global = true, requires = "remote_listen")]
+    /// UDP port for the relay on the server's host instead of the default 443 (D402, D416).
+    #[arg(
+        long,
+        global = true,
+        requires = "remote_listen",
+        conflicts_with = "no_relay"
+    )]
     pub relay_port: Option<u16>,
+    /// Turn off the relay that runs on the server's host by default (D416, 2026-12-09).
+    #[arg(long, global = true)]
+    pub no_relay: bool,
 }
 
+/// The UDP port the server host's relay binds when the operator names none.
+///
+/// D391 puts the first relays on port 443 so they look like ordinary HTTPS/QUIC traffic and
+/// pass networks that only allow web ports; D402 Q1 ships the QUIC relay first, which is UDP.
+/// There is no silent fallback to another port: a relay on a random port would be published
+/// and work, but would quietly lose the reason for 443. A taken port is reported loudly by the
+/// node and the coordinator instead, naming `--relay-port` and `--no-relay` as the fixes.
+pub(crate) const DEFAULT_RELAY_PORT: u16 = 443;
+
 impl Options {
+    /// The UDP port the server host's relay runs on, or `None` when it is off.
+    ///
+    /// Wherever a server serves enrolled hosts (`--remote-listen`), its host runs a relay by
+    /// default (owner, 2026-12-09, D416). `--no-relay` turns it off; `--relay-port` moves it.
+    /// Without `--remote-listen` there is no deployment CA to issue the relay leaf, so no relay.
+    pub(crate) fn relay_port_in_effect(&self) -> Option<u16> {
+        if self.no_relay || self.remote_listen.is_none() {
+            return None;
+        }
+        Some(self.relay_port.unwrap_or(DEFAULT_RELAY_PORT))
+    }
+
     /// Use the plugin action identifier for configured remote serving.
     pub(crate) fn action_id(&self) -> &'static str {
         if self.remote_listen.is_none() {
@@ -49,9 +78,23 @@ pub(crate) async fn serve(
 ) -> Result<Outcome, infraternal_server::ServerError> {
     #[cfg(feature = "remote")]
     {
-        // The relay role runs on the server's own node, with a leaf this server keeps (D402).
+        // The relay runs in the server host's infraternal agent, never in this process, with
+        // a leaf this server keeps (D402 Q4, D416, D436). It is on unless `--no-relay`.
         #[cfg(feature = "plugin-mesh")]
-        if let Some(port) = options.relay_port {
+        if let Some(port) = options.relay_port_in_effect() {
+            // The relay is a role of this host's mesh node, and the mesh node needs root to
+            // own the mesh interface and its routes. A rootless server never joins its host
+            // to the mesh, so it cannot run the relay: say so once, instead of a silent gap.
+            #[cfg(unix)]
+            if !nix::unistd::Uid::effective().is_root() {
+                tracing::warn!(
+                    port,
+                    "relay: not running: the relay runs in this host's mesh node, which needs \
+                     the server to run as root to own the mesh interface and routes; this \
+                     server runs without root, so other hosts get no relay from it. Run the \
+                     server as root, or pass --no-relay to say it should have none"
+                );
+            }
             infraternal_server::relay_role::enable(port);
         }
         infraternal_server::ca_memory::initialize_private_key_memory()?;

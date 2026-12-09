@@ -102,13 +102,20 @@ lists `server init` as the first server-setup command. The legacy
 `infraternal server install` path remains hidden from help and only prints
 migration guidance; it does not create or change a service.
 
-`--relay-port` enables the server node's IPv4 UDP relay socket and requires
-`--remote-listen`. With the relay enabled on Linux, nodes that cannot reach
-its UDP socket can connect through `/remote/mesh-relay` on the server's
-existing public HTTPS origin. Use UDP 443 for the public relay port.
-`infraternal server init --system --relay-port` writes the
-persistent host-firewall rule for that socket. A direct `infraternal server
-run` binds the socket but does not change firewall state.
+A server started with `--remote-listen` also runs a relay on its host, on
+IPv4 UDP port 443. The relay runs in the host's infraternal agent, not in
+the server process. `--relay-port <port>` moves it to another UDP port and
+`--no-relay` turns it off. A relay port equal to the `--remote-listen` port is
+refused at start. When the port is taken or not allowed, the server keeps
+running without a relay and logs an error with the cause that names both
+flags. The relay needs the server to run as root, because it runs in the
+host's mesh node; a server without root logs a warning at start and runs no
+relay. On Linux, nodes
+that cannot reach the relay's UDP socket can connect through
+`/remote/mesh-relay` on the server's existing public HTTPS origin.
+`infraternal server init --system` writes the persistent host-firewall rule
+for the relay port. A direct `infraternal server run` binds the socket but
+does not change firewall state.
 
 While first-owner setup is open, run `infraternal server setup-token` on the
 server host. Use `sudo infraternal server setup-token` for a system service.

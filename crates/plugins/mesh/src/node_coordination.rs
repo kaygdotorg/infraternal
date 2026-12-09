@@ -576,9 +576,19 @@ pub async fn run(
     // the server node's relay coming or going, or (on the server's own worker) a new leaf.
     let mut relays = crate::relay_list::Pushed::default();
     let mut relay_updates = service.subscribe_server_relay();
-    let mut serve_updates = crate::relay_list::serve_source()
-        .filter(|_| channel.is_server())
-        .map(|source| source.changes.clone());
+    // On a first run the server sets its serve source only once its CA exists, after this
+    // worker started: `serve_set` waits for that, then the worker follows the source like above.
+    let crate::relay_list::Following {
+        updates: mut serve_updates,
+        set: mut serve_set,
+    } = if channel.is_server() {
+        crate::relay_list::follow_serve_source()
+    } else {
+        crate::relay_list::Following {
+            updates: None,
+            set: None,
+        }
+    };
     // A restarted infraternal agent has lost its relay role (its key lives in memory only):
     // send the list again.
     let mut agent_restarts = channel.agent_restarts();
@@ -1055,6 +1065,10 @@ pub async fn run(
             },
             () = sleep_until_optional(relays.dns_retry) => { relays.dns_retry = None; },
             () = watch_optional(serve_updates.as_mut()) => {},
+            () = watch_optional(serve_set.as_mut()) => {
+                serve_updates = crate::relay_list::serve_source().map(|source| source.changes.clone());
+                serve_set = None;
+            },
             () = watch_optional(proxy_updates.as_mut()) => {
                 proxy_retry = None;
                 #[cfg(feature = "credential-proxy")]

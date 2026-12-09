@@ -1760,6 +1760,7 @@ fn server_configuration_was_supplied(matches: &ArgMatches) -> bool {
     .iter()
     .any(|name| matches.get_one::<String>(name).is_some())
         || matches.get_flag("behind_proxy")
+        || matches.try_get_one::<bool>("no_relay").ok().flatten() == Some(&true)
         || matches.get_many::<String>("trusted_proxy").is_some()
         || matches.get_many::<String>("host_firewall_allow").is_some()
         || matches
@@ -1830,12 +1831,27 @@ fn server_args(matches: &ArgMatches) -> Result<ServerArgs, String> {
     if relay_port.is_some() && remote_listen.is_none() {
         return Err("--relay-port requires --remote-listen".to_owned());
     }
+    let no_relay = matches.try_get_one::<bool>("no_relay").ok().flatten() == Some(&true);
+    if no_relay && relay_port.is_some() {
+        return Err("--relay-port and --no-relay cannot be used together".to_owned());
+    }
+    let remote = remote_server::Options {
+        remote_listen,
+        remote_ca_dir,
+        relay_port,
+        no_relay,
+    };
+    // The remote listener also binds UDP on its port, so a relay on the same port could never
+    // bind. Say so now instead of starting a server whose relay quietly stays off.
+    if let (Some(listen), Some(port)) = (remote.remote_listen, remote.relay_port_in_effect())
+        && listen.port() == port
+    {
+        return Err(format!(
+            "the relay's UDP port {port} is also the --remote-listen port; pass --relay-port with another port, or --no-relay"
+        ));
+    }
     Ok(ServerArgs {
-        remote: remote_server::Options {
-            remote_listen,
-            remote_ca_dir,
-            relay_port,
-        },
+        remote,
         listen,
         data: server_data_directory(
             matches.get_one::<String>("data").map(String::as_str),
@@ -1954,8 +1970,8 @@ fn host_firewall_policy(args: &ServerArgs) -> Result<Policy, String> {
             protocol: Protocol::Udp,
             sources: sources.clone(),
         });
-        // The server node's relay answers the same hosts on its own UDP port (D402).
-        if let Some(port) = args.remote.relay_port {
+        // The server host's relay answers the same hosts on its own UDP port (D402, D416).
+        if let Some(port) = args.remote.relay_port_in_effect() {
             listeners.push(Listener {
                 interface: args.host_firewall_remote_interface.clone(),
                 // RelayPaths binds IPv4 0.0.0.0, even when the remote TLS listener is IPv6.
