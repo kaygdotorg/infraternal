@@ -179,6 +179,27 @@ fn system_unit_source_metadata_requires_the_expected_owner_and_safe_write_mode()
     assert!(super::source_metadata_is_trusted(0, 0o777, true, false, 0));
 }
 
+/// Only `/nix/store` itself, root's and sticky, is excused from the group-write rule, so a
+/// NixOS module's unit is trusted while every other writable folder still fails (#795).
+#[test]
+#[cfg(unix)]
+fn only_the_sticky_root_owned_nix_store_is_excused() {
+    let store = Path::new("/nix/store");
+    assert!(super::is_nix_store(store, 0, 0o041_775, 0));
+    // Not sticky, not root's, world-writable, not a directory, or another path.
+    assert!(!super::is_nix_store(store, 0, 0o040_775, 0));
+    assert!(!super::is_nix_store(store, 30_000, 0o041_775, 0));
+    assert!(!super::is_nix_store(store, 0, 0o041_777, 0));
+    assert!(!super::is_nix_store(store, 0, 0o101_775, 0));
+    assert!(!super::is_nix_store(Path::new("/tmp"), 0, 0o041_775, 0));
+    assert!(!super::is_nix_store(
+        Path::new("/nix/store/x"),
+        0,
+        0o041_775,
+        0
+    ));
+}
+
 /// The installed unit file cannot be group- or world-writable.
 #[test]
 #[cfg(unix)]
