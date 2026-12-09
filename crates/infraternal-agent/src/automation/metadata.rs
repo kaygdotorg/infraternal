@@ -182,10 +182,18 @@ fn output_schema(verb: &str) -> JsonSchema {
             JsonSchema::array(row(), "Available sessions on this account."),
         )],
         "new" | "rename" => vec![("session".to_owned(), row())],
-        "send" => vec![(
-            "bytes_sent".to_owned(),
-            JsonSchema::integer("Bytes acknowledged written to the PTY."),
-        )],
+        "send" => vec![
+            (
+                "bytes_sent".to_owned(),
+                JsonSchema::integer("Bytes acknowledged written to the PTY."),
+            ),
+            (
+                "from".to_owned(),
+                JsonSchema::integer(
+                    "Output cursor before the text was sent, for wait --from to look only at its output.",
+                ),
+            ),
+        ],
         "read" => vec![
             (
                 "text".to_owned(),
