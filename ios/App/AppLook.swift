@@ -7,6 +7,12 @@
 /// yet. Until it does, the app shows what an account that never chose a theme sees
 /// (D390): Ink in dark mode, Paper in light mode, with the default background.
 ///
+/// Once the Console is signed in, the app follows the account's look instead: the
+/// selected theme's colours (when the person chose one, D390), its background, and the
+/// accent override, read by the client core from the canvas document (A1 on #726) and
+/// kept on the device so the next launch paints it at once. Fonts and UI size are
+/// not followed yet.
+///
 /// The headings' Victor Mono Bold is the web's `apps/tracer/fonts/victor-mono/roman-700.latin.woff2`
 /// decompressed to TrueType (fontTools), shipped with its OFL notice.
 ///
@@ -74,8 +80,11 @@ struct AppLook: Decodable {
         let bg: String
         /// Primary, secondary and tertiary text.
         let fg: String, fg2: String, fg3: String
-        /// Accent and success colours.
-        let accent: String, ok: String
+        /// The accent colour. It is `var` so an account's override can replace it in the
+        /// theme handed down the tree.
+        var accent: String
+        /// The success colour.
+        let ok: String
         /// The sixteen terminal colours, normal then bright.
         let ansi: [String], bright: [String]
         /// The sidebar's tone and the glass tint over the background.
@@ -84,6 +93,16 @@ struct AppLook: Decodable {
         let card: Card
         /// Every background in this theme's colours.
         let backgrounds: [Background]
+        /// The solid backgrounds the web offers this scheme, besides its own `bg`.
+        let solids: [Solid]
+    }
+
+    /// One solid background: `solid-<role>`, a hue of the scheme's palette in its bg.
+    struct Solid: Decodable {
+        /// The web's background id, such as `solid-blue`.
+        let id: String
+        /// The colour, `#rrggbb`.
+        let colour: String
     }
 
     /// Sample points per side of a gridded background.
@@ -107,16 +126,109 @@ struct AppLook: Decodable {
         return args[i + 1]
     }
 
-    /// The theme to show: the review argument, else the D390 default for this scheme.
-    func theme(for scheme: ColorScheme) -> Theme {
-        let id = Self.argument("-AppearanceTheme") ?? (scheme == .dark ? "ink" : "paper")
-        return themes.first { $0.id == id } ?? themes.first { $0.id == (scheme == .dark ? "ink" : "paper") } ?? themes[0]
+    /// The theme to show: the review argument, else the account's chosen theme, else the
+    /// D390 default for this scheme. An account's accent override replaces the theme's.
+    func theme(for scheme: ColorScheme, account: AccountAppearance? = nil) -> Theme {
+        let fallback = scheme == .dark ? "ink" : "paper"
+        let chosen = account.flatMap { $0.themeChosen ? $0.colors : nil }
+        let id = Self.argument("-AppearanceTheme") ?? chosen ?? fallback
+        var theme = themes.first { $0.id == id } ?? themes.first { $0.id == fallback } ?? themes[0]
+        if let accent = account?.accent, Self.isColour(accent) {
+            theme.accent = accent
+        }
+        return theme
     }
 
-    /// The background to show in `theme`.
-    func background(in theme: Theme) -> Background? {
-        let id = Self.argument("-AppearanceBackground") ?? defaultBackground
-        return theme.backgrounds.first { $0.id == id } ?? theme.backgrounds.first
+    /// What to paint behind every page in `theme`: the review argument, else the
+    /// account's background, else the web's default gradient.
+    func paint(in theme: Theme, account: AccountAppearance? = nil) -> BackgroundPaint {
+        let id = Self.argument("-AppearanceBackground") ?? account?.background ?? defaultBackground
+        switch id {
+        case "solid":
+            return .solid(theme.bg)
+        case "solid-custom":
+            let custom = account?.customSolid ?? ""
+            return .solid(Self.isColour(custom) ? custom : theme.bg)
+        case "custom":
+            guard let account, account.customStops.count >= 2, account.customStops.allSatisfy(Self.isColour) else {
+                return gradient(defaultBackground, in: theme)
+            }
+            return .linear(account.customStops, angle: account.customAngle)
+        default:
+            if let solid = theme.solids.first(where: { $0.id == id }) { return .solid(solid.colour) }
+            return gradient(id, in: theme)
+        }
+    }
+
+    /// A built-in gradient by id, falling back to the default one and then to the bg.
+    private func gradient(_ id: String, in theme: Theme) -> BackgroundPaint {
+        let found = theme.backgrounds.first { $0.id == id }
+            ?? theme.backgrounds.first { $0.id == defaultBackground }
+        guard let found else { return .solid(theme.bg) }
+        return found.grid ? .grid(found.colours) : .palette(found.colours)
+    }
+
+    /// Whether a string is a `#rrggbb` or `#rrggbbaa` colour, the only form an account's
+    /// own colours take. Anything else falls back to the theme.
+    static func isColour(_ value: String) -> Bool {
+        guard value.hasPrefix("#"), value.count == 7 || value.count == 9 else { return false }
+        return value.dropFirst().allSatisfy(\.isHexDigit)
+    }
+}
+
+/// How the page background is drawn.
+enum BackgroundPaint: Equatable {
+    /// One colour.
+    case solid(String)
+    /// The web's samples on a square grid, drawn as a mesh.
+    case grid([String])
+    /// A shader preset's palette, drawn as a soft diagonal gradient (the animated shader
+    /// is not native yet).
+    case palette([String])
+    /// The person's own gradient at a CSS angle (0 points up, 90 points right).
+    case linear([String], angle: Double)
+}
+
+/// The account's look as the app keeps it: the client core's `AccountLook`, saved so the
+/// next launch paints the account's look before the Console connects.
+struct AccountAppearance: Codable, Equatable {
+    /// Whether the person picked a theme (D390); otherwise the device's light or dark default shows.
+    var themeChosen: Bool
+    /// The chosen theme's colour scheme id, such as `nord`.
+    var colors: String
+    /// The background id: solid, a solid role, solid-custom, a gradient, or custom.
+    var background: String
+    /// The person's own solid colour, for `solid-custom`.
+    var customSolid: String
+    /// The person's own gradient stops, for `custom`.
+    var customStops: [String]
+    /// The person's own gradient angle in CSS degrees.
+    var customAngle: Double
+    /// An accent override, or empty to follow the theme.
+    var accent: String
+
+    /// Where the last look is kept on this device.
+    private static let key = "account.look"
+
+    /// Keeps what the app draws from the core's record.
+    init(_ look: AccountLook) {
+        themeChosen = look.themeChosen
+        colors = look.colors
+        background = look.background
+        customSolid = look.customSolid
+        customStops = look.customStops
+        customAngle = look.customAngle
+        accent = look.accent
+    }
+
+    /// The look saved by the last launch, if any.
+    static func saved() -> AccountAppearance? {
+        UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(Self.self, from: $0) }
+    }
+
+    /// Saves this look for the next launch.
+    func save() {
+        if let data = try? JSONEncoder().encode(self) { UserDefaults.standard.set(data, forKey: Self.key) }
     }
 }
 
@@ -168,46 +280,71 @@ private struct AppThemeKey: EnvironmentKey {
     static let defaultValue: AppLook.Theme = AppLook.shared.theme(for: .dark)
 }
 
+/// The page background in effect, handed down the view tree.
+private struct AppPaintKey: EnvironmentKey {
+    /// Ink's default background, until `appLook(for:account:)` sets the real one.
+    static let defaultValue: BackgroundPaint = AppLook.shared.paint(in: AppLook.shared.theme(for: .dark))
+}
+
 extension EnvironmentValues {
     /// The account's theme in effect for this view.
     var appTheme: AppLook.Theme {
         get { self[AppThemeKey.self] }
         set { self[AppThemeKey.self] = newValue }
     }
+
+    /// The account's page background in effect for this view.
+    var appPaint: BackgroundPaint {
+        get { self[AppPaintKey.self] }
+        set { self[AppPaintKey.self] = newValue }
+    }
 }
 
 /// The account's background behind every page: the web's samples drawn as a mesh, or a
 /// shader preset's palette as a soft gradient (the animated shader is not native yet).
 struct AppBackground: View {
-    /// The theme whose background is drawn.
-    @Environment(\.appTheme) private var theme
+    /// What to paint: the account's background in its theme, or the default.
+    @Environment(\.appPaint) private var paint
 
     /// The background, filling the whole screen behind the safe areas.
     var body: some View {
-        let look = AppLook.shared
-        if let bg = look.background(in: theme), bg.grid {
-            let n = look.grid
+        switch paint {
+        case let .solid(colour):
+            Color(web: colour).ignoresSafeArea()
+        case let .grid(colours):
+            let n = AppLook.shared.grid
             MeshGradient(
                 width: n, height: n,
                 points: (0..<n * n).map { i in SIMD2(Float(i % n) / Float(n - 1), Float(i / n) / Float(n - 1)) },
-                colors: bg.colours.map(Color.init(web:))
+                colors: colours.map(Color.init(web:))
             )
             .ignoresSafeArea()
-        } else if let bg = look.background(in: theme) {
-            LinearGradient(colors: bg.colours.map(Color.init(web:)), startPoint: .topLeading, endPoint: .bottomTrailing)
+        case let .palette(colours):
+            LinearGradient(colors: colours.map(Color.init(web:)), startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
-        } else {
-            Color(web: theme.bg).ignoresSafeArea()
+        case let .linear(stops, angle):
+            let (start, end) = Self.points(angle: angle)
+            LinearGradient(colors: stops.map(Color.init(web:)), startPoint: start, endPoint: end)
+                .ignoresSafeArea()
         }
+    }
+
+    /// A CSS gradient angle as unit points: 0 runs bottom to top, 90 left to right.
+    static func points(angle: Double) -> (UnitPoint, UnitPoint) {
+        let radians = angle * .pi / 180
+        let dx = sin(radians) / 2, dy = -cos(radians) / 2
+        return (UnitPoint(x: 0.5 - dx, y: 0.5 - dy), UnitPoint(x: 0.5 + dx, y: 0.5 + dy))
     }
 }
 
 extension View {
-    /// Applies the account's theme for `scheme`: the environment value, the accent and
-    /// the matching light or dark system materials.
-    func appLook(for scheme: ColorScheme) -> some View {
-        let theme = AppLook.shared.theme(for: scheme)
+    /// Applies the account's theme for `scheme`: the theme and background environment
+    /// values, the accent and the matching light or dark system materials. With no
+    /// `account` (signed out, never synced) it is the D390 default.
+    func appLook(for scheme: ColorScheme, account: AccountAppearance? = nil) -> some View {
+        let theme = AppLook.shared.theme(for: scheme, account: account)
         return environment(\.appTheme, theme)
+            .environment(\.appPaint, AppLook.shared.paint(in: theme, account: account))
             .tint(Color(web: theme.accent))
             .preferredColorScheme(theme.dark ? .dark : .light)
     }

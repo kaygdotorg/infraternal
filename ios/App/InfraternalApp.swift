@@ -981,6 +981,9 @@ private struct ContentView: View {
     @State private var meshPath: [String] = []
     /// The Settings pages pushed over its root, so the sidebar swipe knows a back swipe owns the drag.
     @State private var settingsPath: [SettingsRoute] = []
+    /// The account's look: the one saved by the last launch until the Console reads the
+    /// current one (A1, #726).
+    @State private var accountLook = AccountAppearance.saved()
     /// Preserves whether the review build's diagnostics rows are open.
     @State private var diagnosticsExpanded = false
     /// The Console's session and terminal, kept across sections.
@@ -1054,7 +1057,13 @@ private struct ContentView: View {
         }
         .consoleLifecycle(console, enrollment: model.consoleEnrollment, joinedServer: model.kept?.server,
                           phase: scenePhase)
-        .appLook(for: colorScheme)
+        .appLook(for: colorScheme, account: accountLook)
+        .onChange(of: console.accountLook) { _, look in
+            guard let look else { return }
+            let kept = AccountAppearance(look)
+            accountLook = kept
+            kept.save()
+        }
         .task { await model.loadExistingProfile() }
         .task { await model.watchTunnel() }
         .task(id: scenePhase) {

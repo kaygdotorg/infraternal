@@ -175,6 +175,9 @@ final class NativeConsoleModel: NSObject, ObservableObject {
     @Published private(set) var canRetry = false
     /// Keep the warning visible while switching or reconnecting.
     @Published private(set) var inputUnconfirmed = false
+    /// The account's look from its canvas document, once the connection has read it.
+    /// Apps that draw the account's Appearance follow this; it stays after a disconnect.
+    @Published private(set) var accountLook: AccountLook?
     /// The shared native screen fed by the Rust transport.
     let screen = NativeTerminalScreen()
 
@@ -622,6 +625,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                 status = reason
             case .openRefused: status = "This server couldn’t open a terminal."
             case .disconnected: socket?.cancel(with: .goingAway, reason: nil)
+            case let .look(look): accountLook = look
             }
         }
         if changed { screen.present?() }
