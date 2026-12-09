@@ -14,7 +14,11 @@
 /* No `:has()` on the shell's outer boxes (`:root`, the screen, `.sh-root`): the browser re-checks it, and restyles what it
    reaches, on every change below them. What such a rule would ask is an attribute that the shell writes. */
 /* No fill of its own: the theme's background (solid or gradient) lies behind the windows, as in the current app. */
-.sh-root { position: absolute; inset: 0; display: grid; grid-template-columns: var(--sh-sidebar, var(--sh-sidebar-standard)) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+/* `--sh-sidebar` is the person's dragged width, unclamped (sidebar.ts). The grid clamps it here, between the min and max tokens and
+   never past half the window, so the column is right at every width and UI size the moment the browser lays out. A clamp
+   computed in script read the tokens before the sidebar was attached and left a 0 px column with a strip of padding over the
+   page (#691, owner 2026-12-09). */
+.sh-root { position: absolute; inset: 0; display: grid; grid-template-columns: clamp(var(--sh-sidebar-min), var(--sh-sidebar, var(--sh-sidebar-standard)), min(var(--sh-sidebar-max), 50vw)) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .sh-root[data-sidebar-closed] { grid-template-columns: 0 minmax(0, 1fr); }
 
 /* ---- icon buttons of the shell -------------------------------------------------------------------------------- */
