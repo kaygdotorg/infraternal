@@ -676,7 +676,12 @@ export class MeshPeerSocket {
     }
     if (!this.flushQueued) {
       this.flushQueued = true;
-      queueMicrotask(() => this.flushOutbox());
+      // Only this callback clears the flag: a flush that runs earlier (the queue filled a
+      // segment) leaves the pending microtask to take whatever is queued after it.
+      queueMicrotask(() => {
+        this.flushQueued = false;
+        this.flushOutbox();
+      });
     }
   }
 
@@ -686,7 +691,6 @@ export class MeshPeerSocket {
    * failure closes the socket (code 4011), which frees the WASM peer and tells the caller once.
    */
   private flushOutbox(): void {
-    this.flushQueued = false;
     if (this.outbox.length === 0) return;
     const bytes = this.outbox.length === 1 ? this.outbox[0]! : concat(...this.outbox);
     this.outbox = [];
@@ -829,6 +833,9 @@ export class MeshPeerSocket {
     if (this.closed) return;
     this.closed = true;
     this.readyState = MeshPeerSocket.CLOSED;
+    // Messages still queued can never leave now; do not hold them until the socket is collected.
+    this.outbox = [];
+    this.outboxBytes = 0;
     if (this.timerId !== undefined) {
       globalThis.clearTimeout(this.timerId);
       this.timerId = undefined;

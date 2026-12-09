@@ -368,6 +368,45 @@ describe("browser-peer hardening (#580)", () => {
       expect(closing.state.closes).toEqual([4011]);
     }
   });
+
+  test("MeshPeerSocket keeps one pending flush and drops its queue when the relay closes it (#580)", async () => {
+    const encrypted: number[][] = [];
+    const ws = {
+      readyState: 1, bufferedAmount: 0, onmessage: null, onclose: null as ((event: CloseEvent) => void) | null, onerror: null,
+      send() {},
+      close() {},
+    };
+    const fakePeer = {
+      free() {},
+      send_message(bytes: Uint8Array) {
+        encrypted.push([...bytes]);
+        return Uint8Array.from([bytes.length >> 8, bytes.length & 0xff, ...bytes]);
+      },
+    } as never;
+    const sock = new MeshPeerSocket(ws as unknown as WebSocket, fakePeer, { free() {} } as never, 7,
+      { memory: { buffer: new ArrayBuffer(8) } } as never, { leaseMs: 1, relayConnectMs: 1, handshakeMs: 1 }, new Uint8Array(0));
+    const realQueue = globalThis.queueMicrotask;
+    let scheduled = 0;
+    globalThis.queueMicrotask = (callback) => { scheduled += 1; realQueue(callback); };
+    try {
+      // A segment-sized send flushes early while the first microtask is still pending; the next
+      // small send rides that same microtask instead of scheduling another.
+      sock.send(new Uint8Array([1]));
+      sock.send(new Uint8Array(OUTBOX_FLUSH_BYTES));
+      sock.send(new Uint8Array([2]));
+      await Promise.resolve();
+      expect(scheduled).toBe(1);
+      expect(encrypted.map((m) => m.length)).toEqual([1, OUTBOX_FLUSH_BYTES, 1]);
+    } finally {
+      globalThis.queueMicrotask = realQueue;
+    }
+    // The relay ends the socket with a message still queued: the queue is let go at once.
+    sock.send(new Uint8Array([3]));
+    ws.onclose?.(new CloseEvent("close", { code: 1006 }));
+    expect((sock as unknown as { outbox: Uint8Array[] }).outbox.length).toBe(0);
+    await Promise.resolve();
+    expect(encrypted.length).toBe(3);
+  });
 });
 
 /** One fixed vector from contracts/vectors/browser-relay/proof-commitment-v2.json. */
