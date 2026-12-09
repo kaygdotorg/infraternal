@@ -423,3 +423,49 @@ fn every_later_window_list_passes_the_helpers_validator() {
     );
     crate::protocol::validate_command(Kind::List, &later).unwrap();
 }
+
+/// While a session's input is refused, a fresh helper is asked at once, then after 2, 4, 8, 16 and
+/// at most 30 s; clearing the refusal (an accepted input or the live helper's yes) starts the pace
+/// over (#580). Time is passed in, so nothing here waits.
+#[test]
+fn the_fresh_accessibility_check_is_paced_and_resets_with_the_refusal() {
+    let metadata = Metadata::new(start(), 0);
+    let t0 = tokio::time::Instant::now();
+    let at = |seconds: u64| t0 + std::time::Duration::from_secs(seconds);
+    let mut asked = Vec::new();
+    for second in 0..=90 {
+        if metadata.fresh_check_due(at(second)) {
+            asked.push(second);
+        }
+    }
+    assert_eq!(asked, [0, 2, 6, 14, 30, 60, 90]);
+    // A cleared refusal resets the pace only when there was one to clear.
+    metadata.clear_input_refusal();
+    assert!(
+        !metadata.fresh_check_due(at(91)),
+        "nothing was refused, so the pace stays"
+    );
+    metadata.latch_missing_permission("accessibility");
+    metadata.clear_input_refusal();
+    assert!(
+        metadata.fresh_check_due(at(91)),
+        "a cleared refusal starts the pace over"
+    );
+    assert!(!metadata.fresh_check_due(at(92)));
+    assert!(metadata.fresh_check_due(at(93)));
+}
+
+/// Only a live no beside a fresh yes means the live helper cannot see the grant (#580): a fresh
+/// no (nothing granted yet) or an unreadable reply never retires the live helper.
+#[test]
+fn only_a_fresh_yes_against_a_live_no_marks_the_helper_stale() {
+    let status = |allowed: Value| json!({"state": "on", "input": {"accessibility": allowed}});
+    assert!(stale_helper(&status(json!(false)), &status(json!(true))));
+    assert!(!stale_helper(&status(json!(false)), &status(json!(false))));
+    assert!(!stale_helper(&status(json!(true)), &status(json!(true))));
+    assert!(!stale_helper(
+        &status(json!(false)),
+        &json!({"state": "off"})
+    ));
+    assert!(!stale_helper(&status(json!(false)), &status(json!("yes"))));
+}

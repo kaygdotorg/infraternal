@@ -70,6 +70,9 @@ pub(super) struct Metadata {
     /// the picture goes on, re-preparing and reconnecting never see it, and a later accepted
     /// input or the live helper's status saying Accessibility is allowed clears it.
     pub(super) input_refused: AtomicBool,
+    /// When a fresh helper may next be asked whether Accessibility is allowed, while the live one
+    /// still says no ([`FreshCheck`], #580).
+    fresh_check: Mutex<FreshCheck>,
     /// The console uid whose screen this session first showed, for a root
     /// agent's cross-user helper; 0 until then (root is never a console
     /// user). See [`Metadata::bind_console`].
@@ -86,6 +89,7 @@ impl Metadata {
             gone_reason: std::sync::atomic::AtomicU8::new(0),
             missing_permission: std::sync::atomic::AtomicU8::new(0),
             input_refused: AtomicBool::new(false),
+            fresh_check: Mutex::new(FreshCheck::default()),
             console: AtomicU32::new(0),
         }
     }
@@ -172,8 +176,67 @@ impl Metadata {
     /// Forgets an input refusal: an input was accepted, or the live helper reports that
     /// Accessibility is allowed now.
     pub(super) fn clear_input_refusal(&self) {
-        self.input_refused.store(false, Ordering::Release);
+        // Called for every input result (up to 120 a second), so the pace lock is taken only
+        // when a refusal is actually being cleared.
+        if self.input_refused.swap(false, Ordering::AcqRel)
+            && let Ok(mut check) = self.fresh_check.lock()
+        {
+            *check = FreshCheck::default();
+        }
     }
+    /// Whether a fresh helper should be asked about Accessibility now; see [`FreshCheck::due`].
+    fn fresh_check_due(&self, now: tokio::time::Instant) -> bool {
+        self.fresh_check
+            .lock()
+            .is_ok_and(|mut check| check.due(now))
+    }
+}
+/// Paces the fresh-helper question while a session's input is refused for want of Accessibility (#580).
+///
+/// macOS answers a running process from what it learned when the process started: a helper that
+/// was refused keeps refusing after the person switches Accessibility on (JSCREEN-E2E, comment
+/// 132468), while a newly started helper sees the grant at once. So while the live helper says
+/// no, the bridge asks a short-lived helper, and when that one says yes it retires the live helper
+/// and the server's lane reconnect starts a new one for the same session.
+///
+/// Each question starts a process, so it is paced: the first is due at once, then the gap doubles
+/// from [`FreshCheck::FIRST`] up to [`FreshCheck::MAX`]. Nothing runs on a timer; a check happens
+/// only when the viewer asks for the session's status. An accepted input or a yes from the live
+/// helper resets the pace ([`Metadata::clear_input_refusal`]).
+#[derive(Debug)]
+struct FreshCheck {
+    /// The earliest time the next question may be asked; `None` means now.
+    next: Option<tokio::time::Instant>,
+    /// The gap that follows the next question.
+    gap: std::time::Duration,
+}
+impl FreshCheck {
+    /// The gap after the first question.
+    const FIRST: std::time::Duration = std::time::Duration::from_secs(2);
+    /// The longest gap: a person who switches Accessibility on waits at most this long.
+    const MAX: std::time::Duration = std::time::Duration::from_secs(30);
+    /// True when a question is due at `now`, and then books the next one.
+    fn due(&mut self, now: tokio::time::Instant) -> bool {
+        if self.next.is_some_and(|next| now < next) {
+            return false;
+        }
+        self.next = Some(now + self.gap);
+        self.gap = (self.gap * 2).min(Self::MAX);
+        true
+    }
+}
+impl Default for FreshCheck {
+    fn default() -> Self {
+        Self {
+            next: None,
+            gap: Self::FIRST,
+        }
+    }
+}
+/// True when the live helper's status refuses remote input but a newly started helper's
+/// status allows it: the live process cannot see a grant made after it started (#580).
+pub(super) fn stale_helper(live: &Value, fresh: &Value) -> bool {
+    live["input"]["accessibility"] != true && fresh["input"]["accessibility"] == true
 }
 /// A session that has been prepared by the server.
 struct Prepared {
@@ -740,6 +803,11 @@ impl SourceBridge {
     /// grant made since clears the refusal, so the open window takes control again
     /// without a new stream. While the helper still says no, or no worker is
     /// running, the named refusal is returned so the view-only window can explain it.
+    ///
+    /// A live helper can keep saying no after the grant, because macOS answers it from
+    /// what it learned at launch (#580). So while it says no, a short-lived helper is
+    /// asked as well, paced by [`FreshCheck`]; when that one says yes, the live helper
+    /// is retired and the server's lane reconnect starts a new one for this session.
     async fn clock(&self, id: Option<Uuid>) -> Result<Value, PluginError> {
         let refused =
             |permission: &str| json!({"state": "permission_missing", "permission": permission});
@@ -802,10 +870,17 @@ impl SourceBridge {
         let value = reply?;
         if value["input"]["accessibility"] == true {
             metadata.clear_input_refusal();
-            Ok(value)
-        } else {
-            Ok(refused("accessibility"))
+            return Ok(value);
         }
+        if metadata.fresh_check_due(tokio::time::Instant::now())
+            && let Ok(fresh) = self.idle_request(Kind::Status, b"{}".to_vec()).await
+            && stale_helper(&value, &fresh)
+        {
+            // Cancelling releases the lane; the server reconnects it, and attaching to a
+            // finished worker starts a new helper that sees the grant.
+            worker.cancel();
+        }
+        Ok(refused("accessibility"))
     }
     /// Decodes and runs one `desktop.*` source action, returning its JSON result.
     async fn execute(&self, action: &str, input: &[u8]) -> Result<Value, PluginError> {
