@@ -95,9 +95,12 @@ describe("guideFor", () => {
 });
 
 describe("parseTarget", () => {
-  test("reads user, host and port", () => {
+  test("reads user, host and port: user@host, host, user@host:port, IPv4 and bracketed IPv6", () => {
     expect(parseTarget("kayg@o1.example:2222")).toEqual({ user: "kayg", host: "o1.example", port: 2222 });
     expect(parseTarget("o1")).toEqual({ user: undefined, host: "o1", port: undefined });
+    expect(parseTarget("kayg@o2")).toEqual({ user: "kayg", host: "o2", port: undefined });
+    expect(parseTarget("10.0.0.2")).toEqual({ user: undefined, host: "10.0.0.2", port: undefined });
+    expect(parseTarget("root@[fd00::2]:22")).toEqual({ user: "root", host: "[fd00::2]", port: 22 });
     expect(parseTarget("root@[fe80::1]:22")?.host).toBe("[fe80::1]");
   });
   test("reads a pasted ssh command into the same fields", () => {
@@ -127,11 +130,11 @@ describe("parseTarget", () => {
     expect(parseTarget("http://host")).toBeUndefined();
     expect(parseTarget("sshfoo user@host")).toBeUndefined();
   });
-  test("refuses what cannot name a host", () => {
-    expect(parseTarget("two words")).toBeUndefined();
-    expect(parseTarget("host:99999")).toBeUndefined();
-    expect(parseTarget("-oProxyCommand=x")).toBeUndefined();
-    expect(parseTarget("")).toBeUndefined();
+  // Partial tokens (`kayg@`, `@o2`) must be refused, not guessed, so the wizard waits or shows the hint.
+  test("refuses what cannot name a host, including partial and malformed tokens", () => {
+    for (const token of ["two words", "host:99999", "-oProxyCommand=x", "", "kayg@", "@o2", "o2:0", "o2:70000", "kayg@@o2"]) {
+      expect(parseTarget(token)).toBeUndefined();
+    }
   });
 });
 
@@ -187,20 +190,6 @@ test("only a completed canonical host identity becomes terminal authority", () =
   expect((fold(event("done", { host_id: "worker" } as Partial<BootstrapEvent>)) as { hostId?: string }).hostId).toBeUndefined();
   const ready = fold(event("done", { host_id: id } as Partial<BootstrapEvent>));
   expect((foldEvent(ready, event("check", { attempt: 2 })) as { hostId?: string }).hostId).toBeUndefined();
-});
-
-describe("parseTarget", () => {
-  test("accepts user@host, host, user@host:port, IPv4 and bracketed IPv6 with an optional port", () => {
-    expect(parseTarget("kayg@o2")).toEqual({ user: "kayg", host: "o2", port: undefined });
-    expect(parseTarget("o2")).toEqual({ user: undefined, host: "o2", port: undefined });
-    expect(parseTarget("kayg@o2:2222")).toEqual({ user: "kayg", host: "o2", port: 2222 });
-    expect(parseTarget("10.0.0.2")).toEqual({ user: undefined, host: "10.0.0.2", port: undefined });
-    expect(parseTarget("root@[fd00::2]:22")).toEqual({ user: "root", host: "[fd00::2]", port: 22 });
-  });
-
-  test("rejects partial and malformed tokens, so they wait or show the hint", () => {
-    for (const token of ["kayg@", "@o2", "my host", "o2:0", "o2:70000", "kayg@@o2", ""]) expect(parseTarget(token)).toBeUndefined();
-  });
 });
 
 describe("matchListed", () => {
