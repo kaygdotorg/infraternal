@@ -320,12 +320,16 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                         _ = try? await network.post(saved.signOutRequest())
                         try? PersonKeychain.remove()
                         enrollmentCoordinator.didClearSession()
+                        accountLook = .signedOut
                         status = "Sign in again to link Console to this device."
                     } else {
                         person = saved
                         hasCredential = true
                         origin = saved.server()
                     }
+                } else {
+                    // No sign-in survived (a restore, a removed item): no account's look may either.
+                    accountLook = .signedOut
                 }
             } catch {
                 status = "Couldn’t read your saved sign-in."
