@@ -169,6 +169,12 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
   const naming = el("div", "sh-secrets-new-vault");
   naming.hidden = true;
   let renaming: { finish(commit: boolean): void } | undefined;
+  /**
+   * The vault row the list had selected when New vault opened. While the new vault is being named the list shows no selected row,
+   * so the only choice on the page is the form's own (a tinted vault row beside a chosen host reads as two selections, #830 r2);
+   * the row comes back when the form goes.
+   */
+  let held = "";
   /** Asks for the new vault's name in place; Enter or leaving the field makes it and opens it, Escape or an empty name does nothing. */
   async function startNewVault(): Promise<void> {
     if (!source.createVault || renaming) return;
@@ -180,6 +186,7 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
         const storage = vaultStoragePreview();
         if (storage && !signal.aborted && !renaming) {
           firstVault.hidden = true;
+          held = list.selected;
           renaming = startNewVaultForm({
             after: naming, stage: context.stage, storage,
             create: (name) => source.createVault!(name),
@@ -197,6 +204,7 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
     if (signal.aborted) return;
     naming.hidden = false;
     firstVault.hidden = true; // the field takes the button's place while the name is typed
+    held = list.selected;
     renaming = beginInlineRename({
       value: "", label: "Vault name", placeholder: "Vault name",
       place: (input) => naming.replaceChildren(input),
@@ -207,6 +215,7 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
       },
       close: () => { naming.replaceChildren(); naming.hidden = true; renaming = undefined; update(); },
     });
+    update();
   }
   signal.addEventListener("abort", () => renaming?.finish(false));
   body.append(status, unlock, firstVault, naming, retry, list.root);
@@ -235,8 +244,10 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
       ? source.createVault && source.vaults().length ? [{ id: "new-vault", label: "New vault", icon: ICONS.plus, run: () => { void startNewVault(); } }] : []
       : vault && source.createItem ? [{ id: "new-login", label: "New login", icon: ICONS.plus, run: () => context.open({ section: "secrets", kind: "item", ref: `${vault.id}/${DRAFT_ITEM}` }, "follow") }] : []);
     status.hidden = status.textContent === "";
-    list.set(items.length ? [{ id: kind, items }] : [], keys || list.selected || chosen || items[0]?.id || "");
-    list.mark(chosenOpen ? chosen : "");
+    const selection = renaming ? "" : keys || held || list.selected || chosen || items[0]?.id || "";
+    if (!renaming) held = "";
+    list.set(items.length ? [{ id: kind, items }] : [], selection);
+    list.mark(!renaming && chosenOpen ? chosen : "");
   };
   const off = source.onChange(() => update());
   update();

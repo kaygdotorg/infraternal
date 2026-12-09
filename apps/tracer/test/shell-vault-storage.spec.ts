@@ -62,6 +62,18 @@ test("with one host storing vaults it comes chosen, and Create needs only a name
   await expect(create(page)).toBeEnabled();
 });
 
+test("while New vault is open the chosen host is the page's only selected row, and Cancel gives the vault list its row back", async ({ page }) => {
+  await open(page, "one", "#/secrets");
+  const window = page.locator(".sh-content").first();
+  await expect(window.locator(".ui-grouped-row[data-selected=\"true\"]")).toHaveCount(1);
+  await newVault(page);
+  await expect(selected(page)).toContainText("build-01");
+  await expect(window.locator(".ui-grouped-row[data-selected=\"true\"]")).toHaveCount(1);
+  await page.locator(".sh-new-vault-actions").getByRole("button", { name: "Cancel" }).click();
+  await expect(window.locator(".ui-grouped-row[data-selected=\"true\"]")).toHaveCount(1);
+  await expect(window.locator(".ui-grouped-row[data-selected=\"true\"]")).toContainText("Personal");
+});
+
 test("with no host storing vaults the form says so, offers the hosts' pages and no Create", async ({ page }) => {
   await open(page, "none", "#/secrets");
   await newVault(page);

@@ -1005,3 +1005,18 @@ for (const width of [393, 320]) {
     await context.close();
   });
 }
+
+test("while a new vault's name is typed the vaults list shows no selected row, and Escape gives it back (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets");
+  const rows = shown(page).locator(".ui-grouped-row[data-selected=\"true\"]");
+  await expect(rows).toHaveCount(1);
+  await page.getByRole("button", { name: "New vault" }).first().click();
+  const name = page.getByLabel("Vault name");
+  await expect(name).toBeFocused();
+  // The name field is the page's one place of attention: a tinted vault row beside it would read as a second choice.
+  await expect(rows).toHaveCount(0);
+  await name.press("Escape");
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText("Personal");
+});
