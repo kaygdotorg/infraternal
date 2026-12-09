@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Applies display preferences for the app shell's lifetime. */
 import { isAccent } from "../../../../packages/ui/src/accent-picker";
-import { fontById } from "../../../../packages/ui/src/fonts";
+import { DEFAULT_TERMINAL_FONT_ID, fontById } from "../../../../packages/ui/src/fonts";
 import { loadUiFont, uiFontStack } from "../../../../packages/ui/src/ui-fonts";
 import { glassColours } from "../../../../packages/ui/src/glass-rules.on-demand";
 import { THEMES } from "../../../../packages/ui/src/themes";
@@ -15,7 +15,7 @@ const NUMERIC_VALUE = /^(?:(?:Today|Yesterday)\s+)?:?\d[\d.,:/]*\s?(?:%|°|ms|s|
 /** Shell typography roles and their approved defaults. Terminal fonts live in the account theme. */
 export const ROLES = [
   { id: "interface", label: "Interface", property: "--font-ui", standard: DEFAULT_SHELL_APPEARANCE.interface },
-  { id: "terminal", label: "Terminal", property: "", standard: "maple-mono-nf" },
+  { id: "terminal", label: "Terminal", property: "", standard: DEFAULT_TERMINAL_FONT_ID },
   { id: "headings", label: "Headings", property: "--sh-heading-font", standard: DEFAULT_SHELL_APPEARANCE.headings },
   { id: "numbers", label: "Numbers", property: "--sh-number-font", standard: DEFAULT_SHELL_APPEARANCE.numbers },
 ] as const;

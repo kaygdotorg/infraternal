@@ -14,7 +14,7 @@ test("ids are unique: a window, a component and a setting each have one place", 
   const windows = spots(SETTINGS_MAP).map((s) => winId(s.comp.id, s.group.id));
   expect(new Set(windows).size).toBe(windows.length);
   expect(new Set(SETTINGS_MAP.map((c) => c.id)).size).toBe(SETTINGS_MAP.length);
-  const settings = spots(SETTINGS_MAP).flatMap((s) => s.group.settings ?? []);
+  const settings = spots(SETTINGS_MAP).flatMap((s) => [...(s.group.settings ?? []), ...(s.group.embedded ?? [])]);
   expect(new Set(settings).size).toBe(settings.length);
 });
 
@@ -95,7 +95,7 @@ test("the table holds no invented data: no lists of facts or keys, and every pan
 test("the owner's map: rows, windows and their order", () => {
   expect(SETTINGS_MAP.map((c) => `${c.title}: ${c.groups.map((g) => g.title).join(", ")}`)).toEqual([
     "Appearance: Presets, Layout",
-    "Terminal: Typing, Hosts, Display, Scrollback, Multiplexer",
+    "Terminal: Typing, Hosts, Scrollback, Multiplexer",
     "You: Profile, Passkeys, Admin Window, Recovery, Apps, Browser Extension, Devices",
     "People: Everyone",
     // Screen sharing: the server switch for Mac app windows (#146, D349).
@@ -118,21 +118,22 @@ test("every section of the old Settings still opens somewhere, and a setting is 
 
 test("⌘K has one row per group and one per setting, and a setting is findable by its technical name", () => {
   const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), () => true);
-  const groups = spots(SETTINGS_MAP).length, settings = spots(SETTINGS_MAP).reduce((n, s) => n + (s.group.settings?.length ?? 0), 0);
+  const groups = spots(SETTINGS_MAP).length, settings = spots(SETTINGS_MAP).reduce((n, s) => n + (s.group.settings?.length ?? 0) + (s.group.embedded?.length ?? 0), 0);
   expect(entries.length).toBe(groups + settings + 1);
   expect(entries.find((e) => e.label === "Invite someone")?.action).toBe("canvas:settings:people.everyone.invite");
   expect(entries.find((e) => e.hint.includes("wireguard"))?.label).toBe("Connection keys");
   expect(entries.find((e) => e.action === "canvas:settings:mesh.keys")?.label).toBe("Mesh › Keys");
 });
 
+// An embedded setting (Ligatures, drawn by the Themes editor) is always there, so it is always offered.
 test("⌘K offers a setting only when something stores it", () => {
   const entries = entriesOf(visibleMap(true), (s) => defaultValue(s.spec), (id) => id === "app-key");
-  expect(entries.filter((e) => e.action.split(".").length === 3).map((e) => e.label)).toEqual(["Keys last", "Invite someone"]);
-  expect(entries.length).toBe(spots(SETTINGS_MAP).length + 2);
+  expect(entries.filter((e) => e.action.split(".").length === 3).map((e) => e.label)).toEqual(["Ligatures", "Keys last", "Invite someone"]);
+  expect(entries.length).toBe(spots(SETTINGS_MAP).length + 3);
 });
 
 test("the table and the definitions agree: every id in a window is defined, and every definition is in a window", () => {
-  const placed = spots(SETTINGS_MAP).flatMap((s) => s.group.settings ?? []);
+  const placed = spots(SETTINGS_MAP).flatMap((s) => [...(s.group.settings ?? []), ...(s.group.embedded ?? [])]);
   for (const id of placed) expect(SETTING_DEFS[id], id).toBeDefined();
   expect(Object.keys(SETTING_DEFS).sort()).toEqual([...placed].sort());
 });
