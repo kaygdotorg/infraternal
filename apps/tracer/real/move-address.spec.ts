@@ -9,8 +9,9 @@
  *      and the owner starts the move with one tap (M5).
  *   3. The page reloads on the old address, which now only hands the browser over (M4): it names the new address and
  *      takes the sign-in there with no tap.
- *   4. On the new address the app asks for a passkey for it before anything else (M2): the old passkey (Related Origin
- *      Requests) unlocks the account key, then the new passkey is made.
+ *   4. On the new address the app asks for a passkey for it before anything else (M2): one action, nothing that puts
+ *      it off, a reload lands on the same card and the server refuses the app's socket. The old passkey (Related Origin
+ *      Requests) unlocks the account key, then the new passkey is made: the virtual authenticator holds one more.
  *   5. The CLI, still configured for the old address, runs a command, checks the signed notice with its own key,
  *      confirms the new address and saves it.
  *   6. The owner reads who still uses the old address and ends the move early (M1) with the second tap (M5).
@@ -90,7 +91,9 @@ test("Move to a new address: start, hand over, new passkey, CLI follows, early e
     const page = await context.newPage();
     page.on("console", (message) => { if (message.type() === "error" || message.type() === "warning") consoleLines.push(`${message.type()}: ${message.text()}`); });
     page.on("framenavigated", (frame) => { if (frame === page.mainFrame()) consoleLines.push(`navigated: ${frame.url().replace(/#move-handoff=.*/, "#move-handoff=…")}`); });
-    await enrolOwner(context, page, server, "move_owner");
+    const authenticator = await enrolOwner(context, page, server, "move_owner");
+    /** How many passkeys the page's virtual authenticator holds. */
+    const virtualPasskeys = async (): Promise<number> => (await authenticator.cdp.send("WebAuthn.getCredentials", { authenticatorId: authenticator.authenticatorId })).credentials.length;
 
     // 1. The CLI signs in on the old address; the owner approves in this page (its authenticator holds the passkey).
     let link = "", seen = "";
@@ -132,10 +135,32 @@ test("Move to a new address: start, hand over, new passkey, CLI follows, early e
     await expect(page.getByRole("heading", { name: "Make a passkey for this address" })).toBeVisible({ timeout: 30_000 });
     // The one-use code left the address bar before the first request.
     expect(page.url()).not.toContain("move-handoff");
-    await expect(page.getByRole("button", { name: "Later" })).toHaveCount(0);
+    // One action, nothing that puts it off (owner 2026-12-09: "we shouldn't delay making new passkeys").
+    const required = page.locator(".auth-card");
+    // The card's only action; the "What happens" rows are list entries, not actions.
+    await expect(required.getByRole("button").filter({ hasNotText: /^Tap [12]: / })).toHaveCount(1);
+    await expect(required.getByRole("link")).toHaveCount(0);
+    for (const word of [/later/i, /skip/i, /not now/i, /remind/i]) await expect(required.getByText(word)).toHaveCount(0);
     await shoot(page, evidence, "05-new-passkey-required");
+    // A reload lands on the same card, and the server refuses the app's socket until the passkey exists.
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Make a passkey for this address" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator(".sh-root")).toHaveCount(0);
+    // The fixture's TLS front accepts the browser's socket before it dials the server, so "open" proves nothing here:
+    // a server that admits the socket speaks first (its Hello), a refused one never does and the front closes.
+    const trySocket = (): Promise<string> => page.evaluate(() => new Promise<string>((resolve) => {
+      const ws = new WebSocket(`wss://${location.host}/v1/ws`);
+      ws.onmessage = () => { ws.close(); resolve("served"); };
+      ws.onclose = () => resolve("refused");
+    }));
+    expect(await trySocket()).toBe("refused");
+    const passkeysBefore = await virtualPasskeys();
     await page.getByRole("button", { name: "Make passkey" }).click();
     await page.locator(".sh-root").waitFor({ timeout: 60_000 });
+    // The passkey was made in this step of the move: the virtual authenticator now holds one more.
+    expect(await virtualPasskeys()).toBe(passkeysBefore + 1);
+    // The same check now gets the server's Hello, so the refusal above was the server's.
+    expect(await trySocket()).toBe("served");
     await shoot(page, evidence, "06-in-app-new-address");
 
     // 4b. The old address during the window (M4): it names the new address. This tab's old sign-in moved, so there is
