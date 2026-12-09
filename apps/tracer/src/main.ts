@@ -4,6 +4,7 @@ import { readApprovalLink, type ApprovalKind, type ApprovalLink } from "./approv
 import { registerSignOut } from "./sign-out";
 import { registerOfflineShell } from "./offline-cache";
 import { offlineReason, offlineSentence } from "../../../packages/ui/src/offline-reason";
+import { followPushLink, listenForPushTaps, takePushLink } from "./push-link";
 import type { DrawingIdentity } from "./offline-drawing";
 import { forgetAccountWork, sessionNotifications } from "./account-lifetime";
 import { clearAccountStorage } from "./account-storage";
@@ -32,9 +33,19 @@ import { predictiveEchoEnabled } from "./host-echo-signal";
 
 /** Scoped action links open a complete review document, including from an already open tab. */
 const ACTION_APPROVAL_LINK = /^#(?:action-approval|people-request)=([A-Za-z0-9_-]{43})$/;
+/**
+ * A credential proxy grant link (D415). A tapped approval notification can lead here (#770), so a change to it reloads
+ * the page the same way as an action link.
+ */
+const PROXY_GRANT_LINK = /^#proxy-grant=[A-Za-z0-9_-]{43}$/;
 window.addEventListener("hashchange", () => {
-  if (ACTION_APPROVAL_LINK.test(location.hash)) location.reload();
+  if (ACTION_APPROVAL_LINK.test(location.hash) || PROXY_GRANT_LINK.test(location.hash)) location.reload();
 });
+/** A tapped push notification's id (#770), read before sign-in and followed once the shell is up. */
+let pendingPushTap = takePushLink();
+// A tap while the app is open arrives from the service worker. On the signed-in shell it is followed at once; before
+// sign-in (for example on the sign-in screen) it is kept and followed once the shell is up.
+listenForPushTaps(() => productShell !== undefined, (id) => { pendingPushTap = id; });
 
 declare global {
   interface Window {
@@ -765,6 +776,7 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
       });
       if (generation !== sessionGeneration) { mounted.dispose(); return; }
       productShell = mounted;
+      if (pendingPushTap) { followPushLink(pendingPushTap); pendingPushTap = undefined; }
     } catch (error: unknown) {
       if (generation !== sessionGeneration) return;
       console.error("the app shell failed to start", error);

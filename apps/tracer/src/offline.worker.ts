@@ -25,8 +25,12 @@
  *   when the file is not there. Requests to the server's interfaces (`/auth`, `/v1`, `/remote`) are never touched, so
  *   no account data is ever stored here (D312).
  *
- * What wakes it up: only the page's own requests and navigations, and the browser's install and activate events.
- * There is no polling, no periodic or background sync and no timer (owner battery rule, 2026-12-02).
+ * It also shows push notifications for approvals, phone joins and finished commands (#770), and opens the right window
+ * when one is tapped (see the end of this file).
+ *
+ * What wakes it up: only the page's own requests and navigations, the browser's install and activate events, and a push
+ * message or notification tap the browser delivers. There is no polling, no periodic or background sync and no timer
+ * (owner battery rule, 2026-12-02).
  */
 /// <reference lib="webworker" />
 import { hashedName, olderReleaseKey, shellKey } from "./offline-shell-routes";
@@ -195,4 +199,65 @@ worker.addEventListener("fetch", (event) => {
       if (!promoted && !installing && !waiting && await coldStart) await deleteOldCaches();
     }).catch(() => undefined));
   }
+});
+
+/**
+ * The notice words the server sends (#770) and the title this worker shows for each. The titles live here, not in the
+ * payload: a message the server did not write (for example from a stolen signing key) can only show these words.
+ */
+const PUSH_TITLES = {
+  approval: "Approval needed",
+  "device-join": "A phone wants to join",
+  finished: "Command finished",
+} as const;
+/** One notice word from {@link PUSH_TITLES}. */
+type PushNotice = keyof typeof PUSH_TITLES;
+/**
+ * One push message as the server sends it (#770): a notice word and a random tap id. It never holds a title, a host
+ * name, a command or a link secret; the signed-in app asks the server where the id leads. Any other field is ignored.
+ */
+interface PushMessage { kind: PushNotice; id: string }
+/** Read a push payload, or `undefined` when it is not the shape above. */
+function pushMessage(data: PushMessageData | null): PushMessage | undefined {
+  try {
+    const value: unknown = data?.json();
+    if (!value || typeof value !== "object") return undefined;
+    const { kind, id } = value as Record<string, unknown>;
+    if (typeof kind !== "string" || !Object.hasOwn(PUSH_TITLES, kind) || typeof id !== "string") return undefined;
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return undefined;
+    return { kind: kind as PushNotice, id };
+  } catch { return undefined; }
+}
+/**
+ * The notification tag: one per event, so a repeat of the same id replaces and never stacks. Every phone-join alert
+ * shares one tag, so a burst of join requests shows one alert, not a pile.
+ */
+function pushTag(message: PushMessage): string {
+  return message.kind === "device-join" ? "approval:device-join" : `${message.kind}:${message.id}`;
+}
+// Every push shows a notification: browsers revoke a subscription whose pushes stay silent.
+worker.addEventListener("push", (event) => {
+  const message = pushMessage(event.data);
+  event.waitUntil(worker.registration.showNotification(message ? PUSH_TITLES[message.kind] : "infraternal", {
+    tag: message ? pushTag(message) : "infraternal",
+    data: message ? { id: message.id } : {},
+    icon: "/icons/dark-192.png",
+  }));
+});
+// A tap focuses an open app window and hands it the id, or opens the app at `/#push=<id>`.
+worker.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const data: unknown = event.notification.data;
+  const id = data && typeof data === "object" && "id" in data && typeof data.id === "string" ? data.id : undefined;
+  const url = new URL(id ? `/#push=${id}` : "/", worker.location.origin).href;
+  event.waitUntil((async () => {
+    const windows = await worker.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const open = windows.find((client) => new URL(client.url).origin === worker.location.origin);
+    if (open) {
+      await open.focus();
+      if (id) open.postMessage({ type: "push-open", id });
+      return;
+    }
+    await worker.clients.openWindow(url);
+  })());
 });

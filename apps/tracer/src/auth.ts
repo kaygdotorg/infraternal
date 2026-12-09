@@ -616,6 +616,38 @@ export interface ActionApprovalReview {
   };
 }
 
+/** The account's push notification kinds (#770): approvals default on, finished commands default off. */
+export interface PushPreferences { approvals: boolean; commands: boolean }
+/** What a Settings row needs: the server's VAPID public key, whether this browser is subscribed, and the kinds. */
+export interface PushStatus { public_key: string; subscribed: boolean; preferences: PushPreferences }
+/** Where a tapped notification leads; answered only to the account it was sent to. */
+export type PushTarget = { open: "approval"; fragment: string } | { open: "inbox" } | { open: "window"; session: string };
+
+/** Read the push status for this browser and account. */
+export function pushStatus(): Promise<PushStatus> {
+  return post("push-status", {});
+}
+
+/** Register this browser's push subscription for this sign-in. */
+export function pushSubscribe(subscription: { endpoint: string; p256dh: string; auth: string }): Promise<{ subscribed: boolean }> {
+  return post("push-subscribe", subscription);
+}
+
+/** Forget this browser's push subscription. */
+export function pushUnsubscribe(): Promise<{ subscribed: boolean }> {
+  return post("push-unsubscribe", {});
+}
+
+/** Change which kinds the account gets; omitted kinds keep their value. */
+export function pushPreferences(change: Partial<PushPreferences>): Promise<{ preferences: PushPreferences }> {
+  return post("push-preferences", change);
+}
+
+/** Resolve a notification's tap id. */
+export function pushOpen(id: string): Promise<PushTarget> {
+  return post("push-open", { id });
+}
+
 /** Read the exact server review using the signed-in browser identity. */
 export function reviewActionApproval(token: string): Promise<ActionApprovalReview> {
   return post("action-approval-review", { token });

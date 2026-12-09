@@ -27,8 +27,9 @@ import type { ConsoleServices } from "./sections/console.on-demand";
 import type { QuickTerminalController } from "./sections/quick-terminal.on-demand";
 import { bindWorkspaceTransport, createWorkspaceCommands, createWorkspaceMenus, type EncryptedWorkspaceBinding } from "./workspaces";
 import { hostPaletteEntries } from "./host-palette";
-import { newTerminalTarget } from "./sections/console-targets";
+import { newTerminalTarget, terminalTarget } from "./sections/console-targets";
 import { hostAccessTarget } from "./sections/host-access";
+import { PUSH_WINDOW_EVENT } from "../push-link";
 
 /** Account-owned product dependencies. Both surfaces use one socket and session inventory. */
 export interface ProductShellServices {
@@ -350,12 +351,24 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     }, () => undefined);
   });
 
+  // A tapped "command finished" notification names a session (#770): open its terminal window. The host is found from
+  // the live inventory, so the notification never has to carry it. A session that is gone just leaves the app open.
+  const onPushWindow = (event: Event): void => {
+    const detail: unknown = (event as CustomEvent<unknown>).detail;
+    const session = detail && typeof detail === "object" && "session" in detail && typeof detail.session === "string" ? detail.session : undefined;
+    if (!session) return;
+    const host = services.console.sessions.hosts().find((entry) => services.console.inventory.list(entry.id).some((item) => item.id === session));
+    if (host) mounted.open(terminalTarget(host.id, session), "follow");
+  };
+  window.addEventListener(PUSH_WINDOW_EVENT, onPushWindow);
+
   return {
     ...mounted,
     dispose() {
       gone = true;
       stopNudge?.();
       stopWindowRequests?.();
+      window.removeEventListener(PUSH_WINDOW_EVENT, onPushWindow);
       offPalette();
       offGo();
       offHosts();
