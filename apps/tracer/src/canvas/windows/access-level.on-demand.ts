@@ -20,7 +20,7 @@
  * - Anything the machine or server refuses before or after a try (open terminals, the two-try wait, a dismissed passkey, a
  *   rolled-back install) is one step with the service's sentence, Try again and Close.
  *
- * The same pane also fills a window of its own in the app shell (`shell/sections/host-access.on-demand.ts`, #824): `onClose`
+ * The same pane also fills a window of its own in the app shell (`shell/sections/host-access.ts`, #824): `onClose`
  * then closes that window.
  *
  * Escape closes the pane first (it owns that key), and the popover after it. What the machine reports and what happens on a try come from the instance's `PrivilegeService` (sessions/privilege.ts);
@@ -45,9 +45,9 @@ const CROSS = '<path d="m7 7 10 10M17 7 7 17"/>';
 /** Icon paths (a tick) for the "continue" button. */
 const TICK = '<path d="m5.5 12.5 4 4 9-9"/>';
 
-/** The progress line for each stage of one machine's upgrade. */
-const STAGE_WORDS: Record<Stage, (host: string) => string> = {
-  checking: (host) => `Checking the password on ${host}…`,
+/** The progress line for each stage of one machine's upgrade; `typed` says a password was sent (not so for passwordless sudo). */
+const STAGE_WORDS: Record<Stage, (host: string, typed: boolean) => string> = {
+  checking: (host, typed) => typed ? `Checking the password on ${host}…` : `Checking sudo on ${host}…`,
   installing: (host) => `Installing the system service on ${host}…`,
   starting: (host) => `Starting the infraternal agent on ${host}…`,
   handover: (host) => `Handing ${host} over…`,
@@ -225,6 +225,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     watching = new AbortController();
     const { signal } = watching;
     const hosts = targets();
+    const typed = secret !== "";
     // Progress: one line per machine, each its own spinner and warm tooltip until it is done.
     const rows = hosts.map((h) => {
       const row = el("div", "cl-pv-run");
@@ -234,7 +235,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
       const name = el("span", "cl-pv-run-name", hosts.length > 1 ? nm(h) : `Giving ${nm(h)} full access…`);
       row.append(mark, name);
       /** One machine: the line says where the upgrade is, so a minute of installing never looks stuck. */
-      const stage = (at: Stage): void => { if (hosts.length === 1) name.textContent = STAGE_WORDS[at](nm(h)); };
+      const stage = (at: Stage): void => { if (hosts.length === 1) name.textContent = STAGE_WORDS[at](nm(h), typed); };
       return { h, row, status, stage };
     });
     const list = el("div", "cl-pv-runs");

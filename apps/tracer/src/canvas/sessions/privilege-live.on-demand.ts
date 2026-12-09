@@ -19,7 +19,7 @@
  * host is free again at once instead of after the attempt's lifetime.
  */
 import { credentialProof, requestOptions, type AuthStart } from "../../auth";
-import { sealPassword, type SealMethod } from "../../privilege-seal";
+import { SealError, sealPassword, type SealMethod } from "../../privilege-seal";
 import type { HostEntry } from "./adapter";
 import { canRaise } from "./privilege-hosts";
 import type { Method, Outcome, PrivilegeService, Probe, Stage } from "./privilege";
@@ -221,6 +221,17 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     return { ok: false, reason: "timeout" };
   };
 
+  /** Why a password couldn't be sealed, in the person's words: what to fix when it is the input, the browser otherwise. */
+  const sealRefusal = (id: string, error: unknown): string => {
+    if (!(error instanceof SealError)) return "This browser can't seal the password for the host (it needs X25519). Nothing was sent.";
+    switch (error.kind) {
+      case "empty": return "Type the password first.";
+      case "too-long": return "That password is longer than the host takes (1,024 bytes at most). Nothing was sent.";
+      case "bad-key":
+      case "bad-binding": return `The server's answer for ${nameOf(id)} didn't fit. Nothing was sent.`;
+    }
+  };
+
   /** A try whose password, if any, is already sealed: from here on no plaintext is held. */
   interface SealedTry { ready: Ready; sealed: string | undefined; assertion: Promise<unknown> }
 
@@ -245,12 +256,12 @@ export function createLivePrivilege(deps: LivePrivilegeDeps): LivePrivilege {
     let sealed: string;
     try {
       sealed = await sealPassword(ready.sealKey ?? "", { host: id, attempt: ready.attempt, method }, secret);
-    } catch {
+    } catch (error) {
       secret = "";
       // The passkey prompt may still be showing: let it end before saying why nothing was sent.
       await assertion!.catch(() => null);
       void cancel(ready);
-      return refused("This browser can't seal the password for the host (it needs X25519). Nothing was sent.");
+      return refused(sealRefusal(id, error));
     }
     secret = "";
     return { ready, sealed, assertion: assertion! };

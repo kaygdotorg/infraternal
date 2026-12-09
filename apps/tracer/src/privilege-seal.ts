@@ -33,6 +33,16 @@ const AAD = "ifpriv1";
 /** The way in a password is sealed for; the agent derives a different key for each. */
 export type SealMethod = "sudo" | "doas" | "su";
 
+/**
+ * Why a seal was refused before any crypto ran, so the caller can say what to fix: the password is empty or longer than the
+ * agent takes, or the server's seal key or ids don't have the agent's shape. Anything else thrown by {@link sealPassword} comes
+ * from the browser's WebCrypto (most often: no X25519).
+ */
+export class SealError extends Error {
+  /** A refusal of this `kind`; `message` is for logs and tests, not for the person (the caller words it). */
+  constructor(readonly kind: "empty" | "too-long" | "bad-key" | "bad-binding", message: string) { super(message); this.name = "SealError"; }
+}
+
 /** What one seal is bound to. Both ids are the server's canonical UUIDs (with or without dashes). */
 export interface SealBinding { host: string; attempt: string; method: SealMethod }
 
@@ -71,21 +81,24 @@ const b64url = (bytes: Uint8Array): string => toBase64(bytes).replaceAll("+", "-
 
 /**
  * Seals `secret` to the host's one-use `sealKey` (32 raw bytes, base64 as the server sends it) for exactly `binding`, and
- * returns the base64 the server's `finish` takes. Throws when the browser lacks X25519, the key is malformed, or the
- * password is empty or longer than the agent accepts. The password's bytes and the shared secret are overwritten before it
- * returns or throws. `fixture` exists only for the known-answer test.
+ * returns the base64 the server's `finish` takes. Throws a {@link SealError} when the password is empty or longer than the
+ * agent accepts or the key or ids are malformed, and WebCrypto's own error when the browser lacks X25519. The password's
+ * bytes and the shared secret are overwritten before it returns or throws. `fixture` exists only for the known-answer test.
  */
 export async function sealPassword(sealKey: string, binding: SealBinding, secret: string, fixture?: SealFixture): Promise<string> {
-  const sealPublic = fromBase64(sealKey);
-  if (sealPublic.length !== 32) throw new Error("The host's seal key is malformed.");
-  const host = uuidBytes(binding.host);
-  const attempt = uuidBytes(binding.attempt);
+  let sealPublic: Uint8Array;
+  try { sealPublic = fromBase64(sealKey); } catch { throw new SealError("bad-key", "The host's seal key is malformed."); }
+  if (sealPublic.length !== 32) throw new SealError("bad-key", "The host's seal key is malformed.");
+  let host: Uint8Array;
+  let attempt: Uint8Array;
+  try { host = uuidBytes(binding.host); attempt = uuidBytes(binding.attempt); } catch { throw new SealError("bad-binding", "The host or attempt id is malformed."); }
   const method = new TextEncoder().encode(binding.method);
   const plain = new TextEncoder().encode(secret);
   // The shared X25519 secret, once derived: wiped in `finally` whatever happens after it exists.
   let shared: Uint8Array<ArrayBuffer> | undefined;
   try {
-    if (!plain.length || plain.length > MAX_SECRET_BYTES) throw new Error("The password is empty or too long.");
+    if (!plain.length) throw new SealError("empty", "The password is empty.");
+    if (plain.length > MAX_SECRET_BYTES) throw new SealError("too-long", `The password is longer than ${MAX_SECRET_BYTES} bytes.`);
     const subtle = crypto.subtle;
     let ephemeral: CryptoKey;
     let ephemeralPublic: Uint8Array;

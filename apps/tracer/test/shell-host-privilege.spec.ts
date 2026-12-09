@@ -39,7 +39,7 @@ function openSeal(sealed: Buffer, hostKey: KeyObject, sealPublic: Buffer, method
 }
 
 /** What a case can read back from the routed server. */
-interface Fixture { calls: string[]; opened: string[]; answered: string[]; rename(name: string): void; releaseFirstProbe(): void }
+interface Fixture { calls: string[]; opened: string[]; answered: string[]; rename(name: string): void; releaseFinish(): void; releaseFirstProbe(): void }
 
 /** How the routed server behaves for one case. */
 interface Options {
@@ -49,6 +49,10 @@ interface Options {
   endless?: boolean;
   /** The first `probe` (the one when the pane opens) answers only once the case calls `releaseFirstProbe`, and says the host is unreachable. */
   slowFirstProbe?: boolean;
+  /** The host lets this account use sudo without a password: no seal key, nothing sealed. */
+  passwordless?: boolean;
+  /** `finish` answers only once the case calls `releaseFinish`, so the step before it can be looked at. */
+  holdFinish?: boolean;
 }
 
 /** Routes the host list, the host actions and the privilege endpoints, then opens the product shell. */
@@ -61,6 +65,9 @@ async function open(page: Page, theme: string, options: Options = {}): Promise<F
   let releaseFirstProbe: () => void = () => undefined;
   const firstProbeHeld = new Promise<void>((resolve) => { releaseFirstProbe = resolve; });
   let probes = 0;
+  let releaseFinish: () => void = () => undefined;
+  const finishHeld = new Promise<void>((resolve) => { releaseFinish = resolve; });
+  const word = options.passwordless ? "sudo-nopasswd" : "sudo";
   let mode: "rootless" | "rootful" = "rootless";
   let name: string = HOST.name;
   let push: (() => void) | undefined;
@@ -85,22 +92,23 @@ async function open(page: Page, theme: string, options: Options = {}): Promise<F
         answered.push("probe");
         return;
       }
-      await route.fulfill({ json: { full: false, method: "sudo", denied: false, retryAfter: null } });
+      await route.fulfill({ json: { full: false, method: word, denied: false, retryAfter: null } });
       answered.push("probe");
       return;
     }
     if (path === "begin") {
       expect(body).toEqual({ host: HOST.id });
       return route.fulfill({ json: {
-        attempt: ATTEMPT, method: "sudo", sealKey: sealPublic.toString("base64"), expires: Math.floor(Date.now() / 1000) + 900,
+        attempt: ATTEMPT, method: word, sealKey: options.passwordless ? null : sealPublic.toString("base64"), expires: Math.floor(Date.now() / 1000) + 900,
         approval: { ceremony: `promote-${calls.length}`, options: { publicKey: { challenge: "AQID", rpId: "localhost", allowCredentials: [] } } },
       } });
     }
     if (path === "finish") {
       expect(typeof body.ceremony).toBe("string");
       expect(body.proof).toBeTruthy();
-      const password = openSeal(Buffer.from(String(body.sealed), "base64"), privateKey, sealPublic, "sudo");
-      opened.push(password);
+      if (options.holdFinish) await finishHeld;
+      if (options.passwordless) expect(body.sealed).toBeUndefined();
+      else opened.push(openSeal(Buffer.from(String(body.sealed), "base64"), privateKey, sealPublic, "sudo"));
       tries += 1;
       if (options.wrongFirst && tries === 1) return route.fulfill({ json: { outcome: "wrong", method: "sudo", retryAfter: null } });
       return route.fulfill({ json: { outcome: "started", method: "sudo" } });
@@ -140,7 +148,7 @@ async function open(page: Page, theme: string, options: Options = {}): Promise<F
   await (await metadata).finished();
   await expect(page.locator(".sh-root")).toBeVisible({ timeout: 20_000 });
   await expect.poll(() => Boolean(push)).toBe(true);
-  return { calls, opened, answered, rename: (next) => { name = next; push?.(); }, releaseFirstProbe };
+  return { calls, opened, answered, rename: (next) => { name = next; push?.(); }, releaseFinish, releaseFirstProbe };
 }
 
 /** Waits until a step transition has finished, so a screenshot shows one step and not the crossfade. */
@@ -250,6 +258,20 @@ test("a slow answer from an earlier step never replaces the password step", asyn
   await expect(page.locator(".cl-pv-pane")).toHaveCount(1);
   await expect(page.getByText(`${HOST.name} can't be reached right now`)).toHaveCount(0);
   await expect(field).toHaveValue("half typed");
+});
+
+test("passwordless sudo never speaks of a password while it checks", async ({ page }) => {
+  const fixture = await open(page, "dark", { passwordless: true, holdFinish: true });
+  await page.locator(".sh-root").getByText("Allow full access", { exact: true }).click();
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect(page.getByText("Confirm with your passkey")).toBeVisible();
+  await page.getByRole("button", { name: "Give full access" }).click();
+  const progress = page.locator(".cl-pv-runs");
+  await expect(progress).toContainText(`Checking sudo on ${HOST.name}…`, { timeout: 20_000 });
+  await expect(progress).not.toContainText("password");
+  fixture.releaseFinish();
+  await expect(page.getByText(`${HOST.name} now has full access.`)).toBeVisible({ timeout: 20_000 });
+  expect(fixture.opened).toEqual([]);
 });
 
 test("closing the pane mid-upgrade stops following it", async ({ page }) => {

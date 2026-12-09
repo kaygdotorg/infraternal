@@ -128,3 +128,33 @@ describe("following a started upgrade", () => {
     });
   }
 });
+
+describe("a password that can't be sealed", () => {
+  /** A `begin` answer for a sudo host whose seal key is `sealKey`. */
+  const sudoReady = (sealKey: string): Answer => ({
+    status: 200,
+    body: { attempt: "44444444-4444-4444-8444-444444444444", method: "sudo", sealKey, approval: { ceremony: "c", options: { publicKey: {} } } },
+  });
+  /** A valid-looking X25519 public key: the curve's base point. */
+  const basePoint = btoa(String.fromCharCode(9, ...new Array(31).fill(0)));
+
+  /** The sentence a try ends with when `begin` hands out `sealKey` and the person typed `secret`. */
+  const sentence = async (sealKey: string, secret: string): Promise<string> => {
+    const { live } = service({
+      async post(path: string): Promise<Answer> {
+        if (path === "begin") return sudoReady(sealKey);
+        return { status: 204, body: {} };
+      },
+    });
+    const outcome = await live.attempt(HOST, "sudo", secret);
+    return outcome.ok === false && outcome.reason === "refused" ? outcome.message : JSON.stringify(outcome);
+  };
+
+  test("too long says so, not that the browser lacks X25519", async () => {
+    expect(await sentence(basePoint, "x".repeat(1025))).toBe("That password is longer than the host takes (1,024 bytes at most). Nothing was sent.");
+  });
+  test("a malformed seal key is the server's answer not fitting", async () => {
+    expect(await sentence("!!not base64!!", "hunter2")).toBe("The server's answer for build-07 didn't fit. Nothing was sent.");
+    expect(await sentence(btoa("short"), "hunter2")).toBe("The server's answer for build-07 didn't fit. Nothing was sent.");
+  });
+});
