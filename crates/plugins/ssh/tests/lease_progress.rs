@@ -85,13 +85,15 @@ fn released_lease_owner_can_stay_unreaped_without_blocking_recovery() {
     assert_eq!(results, [Some(0), Some(73)]);
 }
 
-/// Fresh payload consumption keeps transaction protection beyond the first lease interval.
+/// Fresh payload consumption keeps transaction protection beyond the first lease interval,
+/// and an idle lease holds for six 30-second checks in a row, counted again from
+/// zero after any progress, before it retires (#807).
 ///
 /// The script marks `started` once `start_setup_lease` has returned. The test
-/// does not drive any lease interval before that: the lease's own two intervals
-/// are released by the test, while the script's tail (the descriptor-teardown wait
+/// does not drive any lease interval before that: the lease's intervals are
+/// released by the test, while the script's tail (the descriptor-teardown wait
 /// and the `-ef` identity check) runs on real, load-stretched wall time. Without
-/// the marker, a loaded run could finish both intervals and retire the lease
+/// the marker, a loaded run could finish its intervals and retire the lease
 /// before the script checked it, and the script then exited 73 (J989, #553).
 #[tokio::test]
 async fn remote_payload_progress_renews_the_lease_but_idle_does_not() {
@@ -108,7 +110,7 @@ async fn remote_payload_progress_renews_the_lease_but_idle_does_not() {
             r"#!/usr/bin/python3
 import pathlib, sys, time
 root = pathlib.Path({root:?})
-if sys.argv[1] != '180':
+if sys.argv[1] != '30':
     time.sleep(float(sys.argv[1]))
     sys.exit(0)
 index = 0
@@ -161,16 +163,28 @@ while not (root / ('release' + str(index))).exists():
     )
     .unwrap();
     std::fs::write(root.join("release0"), []).unwrap();
-    while !root.join("entered1").exists() {
-        let file = std::fs::File::open(&stage).unwrap();
-        assert!(
-            nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).is_err(),
-            "lease released transaction protection despite fresh payload consumption"
-        );
-        assert!(std::time::Instant::now() < guard);
-        tokio::task::yield_now().await;
+    // Interval 0 saw progress. Intervals 1 to 3 see none; then fresh progress
+    // arrives for interval 4, which must reset the idle count: intervals 5 to
+    // 9 see none and must still hold the lease, and interval 10 (the sixth idle
+    // check in a row) retires it. A lease that counted idle checks
+    // cumulatively would retire after interval 6 and fail here (#807).
+    for index in 1..=10 {
+        while !root.join(format!("entered{index}")).exists() {
+            let file = std::fs::File::open(&stage).unwrap();
+            assert!(
+                nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).is_err(),
+                "lease released transaction protection before interval {index}"
+            );
+            assert!(std::time::Instant::now() < guard);
+            tokio::task::yield_now().await;
+        }
+        if index == 4 {
+            // The lease is blocked in interval 4's sleep, so it cannot read a
+            // half-written file.
+            std::fs::write(stage.join("transfer-progress"), b"2048\n").unwrap();
+        }
+        std::fs::write(root.join(format!("release{index}")), []).unwrap();
     }
-    std::fs::write(root.join("release1"), []).unwrap();
     loop {
         let file = std::fs::File::open(&stage).unwrap();
         if nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).is_ok() {

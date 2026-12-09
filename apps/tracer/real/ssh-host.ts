@@ -10,8 +10,15 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-/** A throwaway key-only `sshd` for the current user on a free loopback port; `stop()` removes everything it made. */
-export async function startHost(): Promise<{ port: number; privateKey: string; stop(): void }> {
+/**
+ * A throwaway key-only `sshd` for the current user on a free loopback port; `stop()` removes everything it made.
+ *
+ * `realHome` keeps the account's own HOME in the sessions, so a finished user-mode install lands where the account's
+ * user systemd manager looks for units (`~/.config/systemd/user`). Use it only on a disposable build account: the
+ * install is real and the spec that asks for it must remove it (#795). `env` adds variables to every session, such as
+ * the test trust anchor a `test-trust-anchor` build reads to verify the fixture server's certificate.
+ */
+export async function startHost(options: { realHome?: boolean; env?: Record<string, string> } = {}): Promise<{ port: number; privateKey: string; stop(): void }> {
   // sshd gives its sessions a clean environment: without this the host's user systemd manager cannot be reached and
   // the host check (rightly) reports the host unsupported.
   const runtimeDir = process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid?.() ?? 1000}`;
@@ -25,7 +32,7 @@ export async function startHost(): Promise<{ port: number; privateKey: string; s
   writeFileSync(join(dir, "authorized_keys"), readFileSync(join(dir, "user.pub")), { mode: 0o600 });
   writeFileSync(join(dir, "sshd_config"), [
     `Port ${port}`, "ListenAddress 127.0.0.1", `HostKey ${join(dir, "host_ed25519")}`, `AuthorizedKeysFile ${join(dir, "authorized_keys")}`,
-    "PasswordAuthentication no", "KbdInteractiveAuthentication no", "UsePAM no", "StrictModes no", `SetEnv XDG_RUNTIME_DIR=${runtimeDir} HOME=${join(dir, "home")}`, `PidFile ${join(dir, "pid")}`, "LogLevel ERROR",
+    "PasswordAuthentication no", "KbdInteractiveAuthentication no", "UsePAM no", "StrictModes no", `SetEnv XDG_RUNTIME_DIR=${runtimeDir}${options.realHome ? "" : ` HOME=${join(dir, "home")}`}${Object.entries(options.env ?? {}).map(([name, value]) => ` ${name}=${value}`).join("")}`, `PidFile ${join(dir, "pid")}`, "LogLevel ERROR",
   ].join("\n"));
   // A transient user unit, so the daemon is owned by the user's manager and stops with `systemctl --user stop`.
   const unit = `j510-host-${port}`;

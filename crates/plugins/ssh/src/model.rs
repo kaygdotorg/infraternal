@@ -805,6 +805,10 @@ impl Failure {
         self
     }
 
+    /// The failure text a person sees. A held setup lock names the machine,
+    /// the holder and since when, and the real worst case for a stopped
+    /// setup: the lease's 180 s idle limit plus one 30 s check, so "within
+    /// 4 minutes" (#807). Every other failure shows its fixed message.
     fn public_message(&self) -> Cow<'_, str> {
         let Some(lock) = self.ids.as_deref().and_then(|ids| ids.setup_lock.as_ref()) else {
             return Cow::Borrowed(self.message);
@@ -827,7 +831,7 @@ impl Failure {
             // Only an upgrade journal offers a replacement, and only once its
             // lease is gone; a running setup can only be waited for (#305).
             return Cow::Owned(format!(
-                "On {}, {holder} has held the setup lock since {}. Wait for it to finish, then try again. A setup that stopped releases the lock within 3 minutes of its last step.",
+                "On {}, {holder} has held the setup lock since {}. Wait for it to finish, then try again. A setup that stopped releases the lock within 4 minutes of its last step.",
                 lock.machine, lock.since
             ));
         }
