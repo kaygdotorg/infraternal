@@ -34,6 +34,9 @@ import { sectionHeading } from "./section-heading";
 import { DRAFT_ITEM, loginFromDraft, newLoginFields } from "./secrets-new";
 import { itemByRef, vaultById, type Vault, type VaultItem, type VaultSource } from "./secrets-source";
 
+/** True in the preview build only (build.ts `define`); a production build drops every branch it guards. */
+declare const __CLUSTERS_PREVIEW__: boolean;
+
 /** Registers the section's three pages and their deep links: `#/secrets`, `#/secrets/vault/<id>`, `#/secrets/vault/<id>/<item>`. */
 export function registerSecrets(registry: WindowRegistry, source: VaultSource, toast: ToastController): void {
   registry.register({
@@ -169,6 +172,27 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
   /** Asks for the new vault's name in place; Enter or leaving the field makes it and opens it, Escape or an empty name does nothing. */
   async function startNewVault(): Promise<void> {
     if (!source.createVault || renaming) return;
+    // The S3 mockup (#830, D452): New vault with a "Store on" choice. Preview build only, and only with `?storage=`; the
+    // import sits inside the flag's block so a production build drops it and its chunks.
+    if (__CLUSTERS_PREVIEW__) {
+      if (new URLSearchParams(location.search).has("storage")) {
+        const [{ vaultStoragePreview }, { startNewVaultForm }] = await Promise.all([import("./vault-storage-preview"), import("./new-vault-mockup.on-demand")]);
+        const storage = vaultStoragePreview();
+        if (storage && !signal.aborted && !renaming) {
+          firstVault.hidden = true;
+          renaming = startNewVaultForm({
+            after: naming, stage: context.stage, storage,
+            create: (name) => source.createVault!(name),
+            created: open,
+            refused: () => toast.show({ message: "Couldn’t make the vault. Nothing changed.", tone: "error" }),
+            openHost: (ref) => context.open({ section: "mesh", kind: "node", ref }, "beside"),
+            closed: () => { renaming = undefined; update(); },
+          });
+          update();
+          return;
+        }
+      }
+    }
     const { beginInlineRename } = await import("../../../../../packages/ui/src/inline-rename.on-demand");
     if (signal.aborted) return;
     naming.hidden = false;
