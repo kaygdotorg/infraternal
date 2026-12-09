@@ -46,7 +46,7 @@ pub(super) fn units(
                     kind: Kind::Agent,
                     data: None,
                     state: None,
-                    launchd: true,
+                    launchd: Some(plist),
                     masked: false,
                     query_error: None,
                     details_need_root: true,
