@@ -19,6 +19,40 @@ const HOST = { id: "33333333-4444-5555-6666-777777777777", name: "build-07", use
 const ATTEMPT = "0123456789abcdef0123456789abcdef";
 /** The password the person types. */
 const SECRET = "correct horse battery";
+/** Every password any case types, the wrong one and a half-typed one included: none may ever leave the page readable. */
+const TYPED = [SECRET, "not it", "half typed"];
+
+/** The readable forms a typed password could take on the wire: as is, URL-encoded, form-encoded and base64. */
+const leakForms = TYPED.flatMap((typed) => [typed, encodeURIComponent(typed), typed.replaceAll(" ", "+"), Buffer.from(typed).toString("base64")]);
+/** Where a readable password was seen in this case: a request's URL, header or body, or a WebSocket frame the page sent. */
+let leaks: string[] = [];
+/** Checks still reading a request's headers when the case ends. */
+let pendingChecks: Promise<void>[] = [];
+/** Records `where` when `data` holds any readable form of a typed password. */
+function watchFor(where: string, data: string | Buffer | null | undefined): void {
+  if (!data) return;
+  const text = typeof data === "string" ? data : data.toString("latin1");
+  const utf8 = typeof data === "string" ? data : data.toString("utf8");
+  for (const form of leakForms) if (text.includes(form) || utf8.includes(form)) leaks.push(`${where} holds ${JSON.stringify(form)}`);
+}
+
+test.beforeEach(({ page }) => {
+  leaks = [];
+  pendingChecks = [];
+  // Every request the page makes, not only the privilege routes: URL, all headers and the body.
+  page.on("request", (request) => {
+    watchFor(`URL of ${request.url()}`, request.url());
+    watchFor(`body of ${request.url()}`, request.postDataBuffer());
+    pendingChecks.push(request.allHeaders().then((headers) => {
+      for (const [name, value] of Object.entries(headers)) watchFor(`header ${name} of ${request.url()}`, value);
+    }, () => undefined));
+  });
+});
+
+test.afterEach(async () => {
+  await Promise.all(pendingChecks);
+  expect(leaks).toEqual([]);
+});
 
 /** Opens a v1 seal the way `privilege_seal.rs` does, with the host's private key. */
 function openSeal(sealed: Buffer, hostKey: KeyObject, sealPublic: Buffer, method: string): string {
@@ -127,6 +161,8 @@ async function open(page: Page, theme: string, options: Options = {}): Promise<F
   await page.routeWebSocket(/\/v1\/ws(?:\?|$)/, (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
+      // Every frame the page sends on the socket, whatever it is for.
+      watchFor("a WebSocket frame", message);
       if (typeof message !== "string") {
         const { frame } = decodeMuxedFrame(message);
         if (frame.type === "Subscribe" && JSON.parse(new TextDecoder().decode(frame.filterJson)).topic === "remote.hosts") {
