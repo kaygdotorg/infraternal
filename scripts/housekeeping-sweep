@@ -250,19 +250,34 @@ if wants worktrees; then
     if [ $include_bb -eq 0 ] && [[ $p == "$HOME"/.bb/* ]]; then continue; fi
     git -C "$repo" merge-base --is-ancestor "$h" origin/dev 2>/dev/null || continue
     if kept "$p" || { [ -n "$b" ] && kept "$b"; }; then say "keep  worktree $p (keep list)"; continue; fi
+    if [ -n "$b" ] && protected_branch "$b"; then say "keep  worktree $p (protected branch $b)"; continue; fi
     if worktree_busy "$p"; then say "keep  worktree $p (in use or touched < ${wt_idle} h)"; continue; fi
     if [ -n "$(git -C "$p" status --porcelain 2>/dev/null | head -1)" ]; then say "keep  worktree $p (changes)"; continue; fi
     if git -C "$p" status --ignored --porcelain 2>/dev/null | awk '/^!!/{print $2}' | grep -q -v -E "$build_output_re"; then
       say "keep  worktree $p (ignored files that are not build output)"; continue
     fi
+    # The local branch goes with the worktree only under the same rules as an origin branch:
+    # not protected (checked above), not kept, in origin/dev, and not named by a process on any
+    # host (which needs every host's process list). Dry run and --apply decide it the same way.
+    drop_branch=""
+    if [ -n "$b" ]; then
+      if [ $procs_ok -eq 0 ]; then say "keep  local-branch $b (process lists incomplete)"
+      elif grep -q -F -- "$b" <<< "$cmdlines"; then say "keep  local-branch $b (named by a running process)"
+      elif git -C "$repo" merge-base --is-ancestor "refs/heads/$b" origin/dev 2>/dev/null; then drop_branch=$b
+      fi
+    fi
     if [ $apply -eq 1 ]; then
       if git -C "$repo" worktree remove "$p"; then
         say "REMOVED worktree $p ${b:-detached} $h"
-        if [ -n "$b" ] && git -C "$repo" merge-base --is-ancestor "refs/heads/$b" origin/dev 2>/dev/null; then
-          git -C "$repo" branch -D --quiet "$b" && say "DELETED local-branch $b $h"
+        if [ -n "$drop_branch" ]; then
+          if git -C "$repo" branch -D --quiet -- "$drop_branch"; then say "DELETED local-branch $drop_branch $h"
+          else say "FAILED local-branch $drop_branch"; failed=1; fi
         fi
       else say "FAILED worktree $p"; failed=1; fi
-    else say "would remove worktree $p ${b:-detached} $h"; fi
+    else
+      say "would remove worktree $p ${b:-detached} $h"
+      if [ -n "$drop_branch" ]; then say "would delete local-branch $drop_branch $h"; fi
+    fi
   done < <(worktree_rows)
 fi
 
