@@ -225,7 +225,13 @@ for (const [width, theme] of [[1440, "dark"], [1440, "light"], [393, "dark"], [3
     await page.screenshot({ path: tracerEvidencePath("shell-host-privilege", `consent-${width}-${theme}.png`) });
     expect(fixture.calls.filter((c) => c === "begin")).toEqual([]);
     await page.getByRole("button", { name: "Continue" }).click();
-    await expect(page.getByRole("textbox", { name: `Your sudo password for ${HOST.user}` })).toBeVisible();
+    const field = page.getByRole("textbox", { name: `Your sudo password for ${HOST.user}` });
+    await expect(field).toBeVisible();
+    // A password for another machine, used once: Safari must not offer "Use Strong Password?", managers must not save it.
+    await expect(field).toHaveAttribute("type", "password");
+    await expect(field).toHaveAttribute("autocomplete", "current-password");
+    await expect(field).toHaveAttribute("data-1p-ignore", "");
+    await expect(field).toHaveAttribute("data-form-type", "other");
     await settled(page);
     await page.screenshot({ path: tracerEvidencePath("shell-host-privilege", `password-${width}-${theme}.png`) });
     await sendPassword(page, SECRET);

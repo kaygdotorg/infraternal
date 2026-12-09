@@ -34,6 +34,7 @@ import { installTooltipStyles } from "../../../../../packages/ui/src/tooltip";
 import { tick } from "../../../../../packages/ui/src/tick";
 import type { KeyValueRow } from "../../../../../packages/ui/src/kv-list";
 import { el } from "../dom";
+import { markOneOffSecret } from "../../secret-input-attrs";
 import { SESSION_ICON } from "../views/icons";
 import type { Ctx } from "../context";
 import type { Method, Outcome, PrivilegeService, Probe, Stage } from "../sessions/privilege";
@@ -198,12 +199,10 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     const title = text("ui-confirm-tip-message", w.title);
     const detail = text("ui-confirm-tip-detail", [w.note, "Used once, then forgotten. Never stored or logged."].filter(Boolean).join(" "));
     const field = el("input", "ui-field cl-pv-field");
-    field.type = "password";
-    field.autocomplete = "off";
-    field.spellcheck = false;
+    // Used once, for another machine: no "Use Strong Password?", no saving, no keyboard help (secret-input-attrs.ts).
+    markOneOffSecret(field);
     field.placeholder = "Password";
     field.setAttribute("aria-label", w.title);
-    field.setAttribute("autocapitalize", "off");
     const problem = el("div", "cl-pv-error");
     const problemText = el("span");
     problem.append(problemText);

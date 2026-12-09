@@ -36,6 +36,7 @@ import { failureDiagnostics, failureLine, guideFor, looksLikeSshConfig, parseSsh
 import type { Guide, ParsedTarget } from "./model";
 import { matchListed } from "./model";
 import { ServiceError } from "./service";
+import { ONE_OFF_SECRET_ATTRS } from "../../secret-input-attrs";
 import { CA_GRANT_WAIT, runUnlock } from "./authority-run.on-demand";
 import type { AddHostSink, DiscoveredHost, EnrolledHost, ProvisioningService, SavedKey, ServerKey } from "./service";
 import { EASE_OUT } from "../../../../../packages/ui/src/motion";
@@ -119,17 +120,6 @@ export interface WizardDeps {
   onClosed(): void;
 }
 
-/**
- * Attributes for a secret that belongs to someone else's machine and is used once: an SSH password or a key passphrase.
- *
- * It stays `type="password"`: iOS then treats it as a secure field, so VoiceOver and the accessibility tree see dots, copy
- * and cut are blocked, and the keyboard learns nothing from it. (A text field drawn as dots with `-webkit-text-security` was
- * tried and rejected: on the iPhone Simulator its accessibility value was the plain secret, and its menu offered Select.)
- * `autocomplete="current-password"` says this is an existing password being entered, not a new one, which is the signal
- * Safari's generator ("Use Strong Password?") keys off; `autocomplete="off"` is not honoured for password fields (MDN,
- * "Turning off form autocompletion"). The `data-*` flags ask third-party password managers to stay out as well.
- */
-const ONE_OFF_SECRET_ATTRS = `type="password" autocomplete="current-password" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" data-1p-ignore data-lpignore="true" data-bwignore="true" data-form-type="other"`;
 
 /** The add-host wizard: discovery, CA unlock when needed, then enrollment. */
 export class Wizard {
