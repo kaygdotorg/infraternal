@@ -534,7 +534,7 @@ await checks.asyncTest("an uninstall shows everything the command says stays") {
      "next":["The server may still list this host. Select Remove."],
      "data":{"server_retired":false,"remaining":["Left a file."],
      "notes":["If your shell configuration includes this PATH line, remove it.\n  export PATH='/x':\"$PATH\"",
-              "macOS keeps permissions.\n  tccutil reset ScreenCapture com.infraternal.desktop.helper"]}}
+              "macOS keeps permissions.\nIn Accessibility, turn off InfraternalCaptureHelper."]}}
     """#.replacingOccurrences(of: "\n", with: " ")
     let command = try FakeCommand("""
     if [ "$1" = uninstall ]; then cat "$here/answer"; else echo '\(statusLine())'; fi
@@ -546,7 +546,7 @@ await checks.asyncTest("an uninstall shows everything the command says stays") {
     let shown = app.afterUninstall.joined(separator: "\n")
     for part in [
         "The server may still list this host.", "Left a file.", "export PATH='/x'",
-        "tccutil reset ScreenCapture com.infraternal.desktop.helper",
+        "In Accessibility, turn off InfraternalCaptureHelper.",
     ] {
         checks.expect(shown.contains(part), "missing: \(part)\n\(shown)")
     }
