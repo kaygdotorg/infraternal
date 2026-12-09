@@ -322,6 +322,31 @@ test("an Add field menu asked for in the same moment the vaults lock never opens
   await expect(page.getByRole("menuitem")).toHaveCount(0);
 });
 
+test("a field type picked from the Add field menu with a pointer leaves the focus in the new field's name (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.locator(".ui-field-add").click();
+  await page.getByRole("menuitem").first().click();
+  // The menu fades out after the pick; once it is gone, the focus must still be where the pick put it.
+  await expect(page.locator(".ui-window-menu")).toHaveCount(0);
+  await expect(page.getByLabel("Field name").last()).toBeFocused();
+});
+
+test("on a phone, a field type picked from the Add field sheet leaves the focus in the new field's name (#830)", async ({ browser }) => {
+  const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 393, height: 852 } });
+  const page = await context.newPage();
+  await open(page, "#/secrets/vault/personal/bank");
+  await fieldRow(page, "Username").getByRole("button", { name: "Actions for Username" }).tap();
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).tap();
+  await page.locator(".ui-field-add").tap();
+  await page.locator(".ui-field-types").getByRole("menuitem").first().tap();
+  // The sheet slides away after the pick; once it is gone, the focus must still be where the pick put it.
+  await expect(page.locator(".ui-field-types")).toHaveCount(0);
+  await expect(page.getByLabel("Field name").last()).toBeFocused();
+  await context.close();
+});
+
 test("on a phone, the Add field sheet closes when the vaults stop being ready (#830)", async ({ browser }) => {
   const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 393, height: 852 } });
   const page = await context.newPage();

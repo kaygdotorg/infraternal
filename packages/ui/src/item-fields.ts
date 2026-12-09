@@ -546,12 +546,16 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       });
       return;
     }
-    const items: WindowMenuItem[] = addable().map((entry) => ({ id: entry.type, label: entry.label, detail: entry.hint, icon: entry.icon, run: () => append(entry.type) }));
+    // A pick moves the focus into the new field's name; the menu's close (a fade after a pointer pick) must not take it back.
+    let picked = false;
+    const items: WindowMenuItem[] = addable().map((entry) => ({ id: entry.type, label: entry.label, detail: entry.hint, icon: entry.icon, run: () => { picked = true; append(entry.type); } }));
     void import("./window-menu.on-demand").then(({ openWindowMenu }) => {
       if (!current()) return;
       const popover = openWindowMenu(stage, anchor, items, source, () => {
+        // Focus goes back to Add field only when the person dismissed the menu: not after a pick, not after a close of ours.
+        const dismissed = adder === popover && !picked;
         if (adder === popover) adder = undefined;
-        if (anchor.isConnected) anchor.focus({ preventScroll: true });
+        if (dismissed && anchor.isConnected) anchor.focus({ preventScroll: true });
       }, { label: "Add field", align: "start", side: "below" });
       adder = popover;
     });
