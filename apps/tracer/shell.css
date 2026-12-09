@@ -172,6 +172,15 @@
   --accent: var(--gradient-window-accent);
   --ok: var(--gradient-window-ok);
 }
+/* The sidebar is filled with the same solved tint as the windows, so its text takes the same solved colours (D365, #323). With the scheme's own colours,
+   light schemes over a gradient measured 3.74 to 4.10:1 there while the window beside it was 6.45:1. */
+:root[data-look-gradient] .terminal-screen[data-shell][data-shader-bg] .sh-sidebar {
+  --fg: var(--gradient-window-fg); --fg-2: var(--gradient-window-fg2); --fg-3: var(--gradient-window-fg3);
+  --ui-text-secondary: var(--gradient-window-secondary);
+  --accent: var(--gradient-window-accent); --ok: var(--gradient-window-ok);
+  --danger: var(--gradient-window-danger); --warn: var(--gradient-window-warn);
+  color: var(--gradient-window-fg);
+}
 
 /* Scroll bars are drawn only while scrolling, in every browser and whatever it reports for hover and pointer: an
    unconditional version of the shared rule (packages/ui/styles.css), because a Linux browser that says no hover drew a
