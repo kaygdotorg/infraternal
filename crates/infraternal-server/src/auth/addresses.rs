@@ -118,9 +118,10 @@ impl Addresses {
             .filter(|old| *old == origin)
     }
 
-    /// Both addresses of an open move: `new` is primary, `old` keeps answering for old passkeys.
-    pub(crate) fn moving(old: &str, new: &str) -> Result<Self> {
-        let (old_url, old_origin, old_host) = parse_origin(old)?;
+    /// Both addresses of an open move: `new` is primary, `old` keeps answering for old passkeys,
+    /// whose RP ID is `old_rp_id` (the old host, or the parent the passkey domain pinned).
+    pub(crate) fn moving(old: &str, old_rp_id: &str, new: &str) -> Result<Self> {
+        let (old_url, old_origin, _) = parse_origin(old)?;
         let (new_url, new_origin, new_host) = parse_origin(new)?;
         if old_origin == new_origin {
             return Err(Error::Invalid);
@@ -131,8 +132,8 @@ impl Addresses {
             verifier: Arc::new(verifier(&new_host, &new_url, None)?),
             previous: Some(Previous {
                 origin: old_origin.into(),
-                rp_id: old_host.as_str().into(),
-                verifier: Arc::new(verifier(&old_host, &old_url, Some(&new_url))?),
+                rp_id: old_rp_id.into(),
+                verifier: Arc::new(verifier(old_rp_id, &old_url, Some(&new_url))?),
             }),
             fallback: None,
             former: None,
@@ -212,8 +213,12 @@ mod tests {
     /// During a move the new origin is primary and the old one is kept only for its few uses.
     #[test]
     fn a_move_makes_the_new_origin_primary_and_keeps_the_old_one_aside() {
-        let addresses =
-            Addresses::moving("https://old.example.test", "https://new.example.test").unwrap();
+        let addresses = Addresses::moving(
+            "https://old.example.test",
+            "old.example.test",
+            "https://new.example.test",
+        )
+        .unwrap();
         assert_eq!(&*addresses.primary, "https://new.example.test");
         assert_eq!(&*addresses.rp_id, "new.example.test");
         assert!(addresses.is_previous(Some("https://old.example.test")));
@@ -236,8 +241,12 @@ mod tests {
     /// Only a call to the address the server left gets a moved-to notice; the new one gets none.
     #[test]
     fn api_clients_are_told_only_about_the_address_the_server_left() {
-        let moving =
-            Addresses::moving("https://old.example.test", "https://new.example.test").unwrap();
+        let moving = Addresses::moving(
+            "https://old.example.test",
+            "old.example.test",
+            "https://new.example.test",
+        )
+        .unwrap();
         assert_eq!(
             moving.moved_from("https://old.example.test"),
             Some("https://old.example.test")
@@ -258,9 +267,37 @@ mod tests {
     /// A move to a malformed address, or to the same address, is refused.
     #[test]
     fn malformed_or_identical_addresses_are_refused() {
-        assert!(Addresses::moving("https://a.example.test", "https://a.example.test").is_err());
-        assert!(Addresses::moving("https://a.example.test", "http://b.example.test").is_err());
-        assert!(Addresses::moving("https://a.example.test", "https://b.example.test/x").is_err());
-        assert!(Addresses::moving("https://a.example.test", "https://u@b.example.test").is_err());
+        assert!(
+            Addresses::moving(
+                "https://a.example.test",
+                "a.example.test",
+                "https://a.example.test"
+            )
+            .is_err()
+        );
+        assert!(
+            Addresses::moving(
+                "https://a.example.test",
+                "a.example.test",
+                "http://b.example.test"
+            )
+            .is_err()
+        );
+        assert!(
+            Addresses::moving(
+                "https://a.example.test",
+                "a.example.test",
+                "https://b.example.test/x"
+            )
+            .is_err()
+        );
+        assert!(
+            Addresses::moving(
+                "https://a.example.test",
+                "a.example.test",
+                "https://u@b.example.test"
+            )
+            .is_err()
+        );
     }
 }

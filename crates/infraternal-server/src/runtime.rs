@@ -2804,7 +2804,7 @@ mod tests {
             .await
             .expect("key");
         auth.set_addresses(
-            crate::auth::addresses::Addresses::moving("https://localhost:47361", NEW)
+            crate::auth::addresses::Addresses::moving("https://localhost:47361", "localhost", NEW)
                 .expect("move addresses"),
         );
         let confirm = |uri: &'static str, host: Option<&'static str>, key: &'static str| {

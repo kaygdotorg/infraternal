@@ -624,10 +624,54 @@ impl Auth {
         )
     }
 
+    /// The addresses this start answers on. The newest move decides the address first
+    /// (`server_move::startup_plan`), so the passkey domain is settled for the address the
+    /// server really answers on: after a move kept the new address, a configuration that
+    /// still names the old origin must not be checked against the new pin. `--passkey-domain`
+    /// applies to the configured origin only. During an open move nothing is settled: the move
+    /// start already pinned the new host, and the record names the old RP ID.
+    async fn startup_addresses(
+        pool: &SqlitePool,
+        rp_id: RpId<'_>,
+        origin: &str,
+    ) -> Result<addresses::Addresses> {
+        let named = match rp_id {
+            RpId::Fixed(rp_id) => {
+                return server_move::startup_addresses(pool, rp_id, origin).await;
+            }
+            RpId::Settle(named) => named,
+        };
+        match server_move::startup_plan(pool, origin).await? {
+            server_move::StartupPlan::Moving {
+                previous_origin,
+                previous_rp_id,
+                new_origin,
+            } => addresses::Addresses::moving(&previous_origin, &previous_rp_id, &new_origin),
+            server_move::StartupPlan::Single {
+                origin,
+                configured,
+                former,
+            } => {
+                let (_, _, host) = addresses::parse_origin(&origin)?;
+                let named = if configured { named } else { None };
+                let choice = passkey_domain::settle(pool, &host, named).await?;
+                let addresses = addresses::Addresses::offering(
+                    &choice.rp_id,
+                    choice.fallback.as_deref(),
+                    &origin,
+                )?;
+                Ok(match former {
+                    Some(former) => addresses.after_move_from(&former),
+                    None => addresses,
+                })
+            }
+        }
+    }
+
     /// Shared body of [`Auth::new`] and [`Auth::for_server`]: check the origin, migrate, then
     /// fix the RP ID and build the addresses with their verifiers.
     async fn build(pool: SqlitePool, rp_id: RpId<'_>, origin: &str) -> Result<Self> {
-        let (_, _, host) = addresses::parse_origin(origin)?;
+        addresses::parse_origin(origin)?;
         migration_compat::normalize_production_index(&pool).await?;
         let db = open_session_database(&pool).await?;
         if let Some(db) = &db {
@@ -639,21 +683,10 @@ impl Auth {
             // SQLx fixtures without an on-disk WAL keep their existing connection and runner.
             migration_compat::MIGRATIONS.run(&pool).await?;
         }
-        // The pin lives in a migrated column, so the addresses are built after the migrations.
+        // The pin and the moves live in migrated tables, so the addresses come after migrating.
         let pins_passkey_domain = matches!(rp_id, RpId::Settle(_));
-        let configured = match rp_id {
-            RpId::Fixed(rp_id) => addresses::Addresses::single(rp_id, origin),
-            RpId::Settle(named) => match passkey_domain::settle(&pool, &host, named).await {
-                Ok(choice) => addresses::Addresses::offering(
-                    &choice.rp_id,
-                    choice.fallback.as_deref(),
-                    origin,
-                ),
-                Err(error) => Err(error),
-            },
-        };
-        let configured = match configured {
-            Ok(configured) => configured,
+        let addresses = match Self::startup_addresses(&pool, rp_id, origin).await {
+            Ok(addresses) => addresses,
             Err(error) => {
                 if let Some(db) = &db {
                     db.close().await;
@@ -670,9 +703,8 @@ impl Auth {
         // Read before this process writes any Activity: the newest stored row anchors the
         // key prune's idea of the time (see `keys::KeyPrune`).
         let key_prune = Arc::new(keys::KeyPrune::at_start(&pool).await?);
-        let addresses: addresses::SharedAddresses = Arc::new(std::sync::RwLock::new(Arc::new(
-            server_move::startup_addresses(&pool, configured).await?,
-        )));
+        let addresses: addresses::SharedAddresses =
+            Arc::new(std::sync::RwLock::new(Arc::new(addresses)));
         // The push contact (the VAPID subject) follows the address this process answers on, which
         // a move changes while the server runs (D478).
         let push = crate::push::Push::new(
