@@ -188,7 +188,7 @@ pub fn check_scope(
 ) -> Result<(), PathError> {
     if scope == Scope::System && !dry_run && !environment.is_root {
         return Err(PathError(
-            "--system installs a machine-wide service and needs root; run it with sudo, \
+            "--system installs a system-wide service and needs root; run it with sudo, \
              or leave out --system for a per-user service (--dry-run previews without root)"
                 .to_owned(),
         ));
@@ -276,7 +276,7 @@ pub fn root_user_scope_warning(
 ) -> Option<String> {
     let system_unit = installed.system_data.is_some() || installed.system_unit;
     (scope == Scope::User && environment.is_root && system_unit).then(|| {
-        "warning: a system-wide infraternal server is already installed on this machine, \
+        "warning: a system-wide infraternal server is already installed on this host, \
          and you are root without --system, so this installs a second per-user service for root; \
          pass --system to manage the system install instead"
             .to_owned()

@@ -1139,14 +1139,23 @@ fn status_result(
         .filter(|c| status_row_shown(c))
         .map(|c| {
             let (state, detail) = status_row_text(c);
-            vec![c.name.clone(), state, detail]
+            vec![
+                c.name.clone(),
+                // A state cell carries its mark on a capable terminal (#833); JSON keeps the word.
+                infraternal_plugin_api::present::mark_state(&state, options.terminal),
+                detail,
+            ]
         })
         .collect();
     #[cfg(all(feature = "remote", feature = "plugin-server"))]
     if let Some(status) = ca_status {
         let (state, detail) = ca_status_display(&status);
         components.push(json!({"name":"CA", "state":state, "state_detail":detail}));
-        rows.push(vec!["CA".to_owned(), state, detail]);
+        rows.push(vec![
+            "CA".to_owned(),
+            infraternal_plugin_api::present::mark_state(&state, options.terminal),
+            detail,
+        ]);
     }
     let mut result = CommandResult::new(
         command,
@@ -2308,7 +2317,15 @@ fn confirm_server_setup(
         options.usable_width(),
         options.terminal,
     );
-    print!("Start the {scope} server service?\n\n{panel}\nStart [y/N] ");
+    let style = infraternal_plugin_api::present::OutputStyle::detect(options.terminal);
+    print!(
+        "{}\n\n{panel}\n{}",
+        infraternal_plugin_api::present::bold(
+            &format!("Start the {scope} server service?"),
+            style.color
+        ),
+        infraternal_plugin_api::present::question("Start?", "y/N", style.unicode, style.color),
+    );
     io::stdout()
         .flush()
         .map_err(|_| "the confirmation prompt could not be displayed".to_owned())?;

@@ -58,7 +58,16 @@ pub(super) async fn confirm(plan: &Retirement, cancelled: &Cancellation) -> bool
     for path in plan.review_paths(true) {
         eprintln!("  {path}");
     }
-    eprint!("Retire the earlier installation? [y/N] ");
+    let style = infraternal_plugin_api::present::OutputStyle::detect(true);
+    eprint!(
+        "{}",
+        infraternal_plugin_api::present::question(
+            "Retire the earlier installation?",
+            "y/N",
+            style.unicode,
+            style.color,
+        )
+    );
     io::stderr().flush().is_ok() && cancelled.confirm_on_terminal().await
 }
 

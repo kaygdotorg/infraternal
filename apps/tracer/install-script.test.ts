@@ -382,13 +382,13 @@ test("--root adds the Mac as a mesh-only system service, and only a Mac join tak
   // The summary, shown before the terminal check and the consent prompt, says a root Mac gets no shells (D354).
   const system = await runMacJoin(published, TEAM, ["--root"]);
   expect(system.stderr).toContain("Run this command in Terminal to continue.");
-  expect(system.stdout).toContain("System service, runs before anyone signs in");
+  expect(system.stdout).toContain("System service, runs before anyone logs in");
   expect(system.stdout).toContain("Shells         None. A Mac added as root stays on the mesh only");
   expect(system.stdout).toContain("/Library/Application Support/infraternal");
   expect(system.stdout).not.toContain("~/Library");
 
   const user = await runMacJoin(published, TEAM);
-  expect(user.stdout).toContain("Runs while you are signed in");
+  expect(user.stdout).toContain("Runs while you're logged in");
   expect(user.stdout).not.toContain("Shells");
 
   // The server download has no system mode: --root without --join is a usage error, before any download.
