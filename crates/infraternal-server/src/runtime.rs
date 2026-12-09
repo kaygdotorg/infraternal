@@ -157,6 +157,10 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Public HTTPS origin used for `WebAuthn` and CSRF checks.
     pub public_origin: String,
+    /// The owner's choice of passkey domain (`--passkey-domain`): the origin's host or a
+    /// domain above it. `None` lets the server choose. Pinned once a passkey exists
+    /// (D416 UI1, see `auth::passkey_domain`).
+    pub passkey_domain: Option<String>,
     /// Optional static web build directory.
     pub web_root: Option<PathBuf>,
     /// Optional standalone TLS files. Without them, `behind_proxy` must be enabled.
@@ -182,6 +186,9 @@ pub enum ServerError {
     /// Passkey/authentication initialization failed.
     #[error("auth initialization failed")]
     Auth(#[source] auth::Error),
+    /// The passkey domain cannot be used; the refusal says what to change.
+    #[error("{0}")]
+    PasskeyDomain(auth::PasskeyDomainRefusal),
     /// A certificate, private key or CA file could not be used; the payload names it and the rule it broke.
     #[error("TLS configuration failed: {0}")]
     TlsConfiguration(crate::TlsProblem),
@@ -720,17 +727,26 @@ async fn build_router_core(
     }
     let origin =
         url::Url::parse(&config.public_origin).map_err(|_| ServerError::InvalidConfiguration)?;
-    let rp_id = origin.host_str().ok_or(ServerError::InvalidConfiguration)?;
+    // The host names this server to its own infraternal agent (mesh). Passkeys may belong to a
+    // domain above it, which `Auth::for_server` settles and pins (D416 UI1).
+    let host = origin.host_str().ok_or(ServerError::InvalidConfiguration)?;
     let system_service =
         std::env::var_os("INFRATERNAL_SERVER_SERVICE_SCOPE").is_some_and(|scope| scope == "system");
     // A relative socket path still binds at the configured location. Use its
     // absolute directory in the command so the caller can run it from anywhere.
     let setup_data_dir =
         std::path::absolute(&config.data_dir).map_err(|_| ServerError::InvalidConfiguration)?;
-    let auth = Auth::new(pool.clone(), rp_id, &config.public_origin)
-        .await
-        .map_err(ServerError::Auth)?
-        .with_setup_location(system_service, setup_data_dir.to_str());
+    let auth = Auth::for_server(
+        pool.clone(),
+        &config.public_origin,
+        config.passkey_domain.as_deref(),
+    )
+    .await
+    .map_err(|error| match error {
+        auth::Error::PasskeyDomain(refusal) => ServerError::PasskeyDomain(refusal),
+        error => ServerError::Auth(error),
+    })?
+    .with_setup_location(system_service, setup_data_dir.to_str());
     #[cfg(feature = "remote")]
     let auth = auth
         .with_join_keeper(config.data_dir.join("roster-keeper"))
@@ -839,11 +855,11 @@ async fn build_router_core(
                 );
                 ServerError::InvalidConfiguration
             })?;
-            EmbeddedAgent::spawn_for_server(executable, Some(mesh_state), rp_id.to_owned())
+            EmbeddedAgent::spawn_for_server(executable, Some(mesh_state), host.to_owned())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            EmbeddedAgent::spawn_for_server(executable, None, rp_id.to_owned())
+            EmbeddedAgent::spawn_for_server(executable, None, host.to_owned())
         }
     };
     #[cfg(feature = "remote")]
@@ -1883,6 +1899,7 @@ mod tests {
             listen: SocketAddr::from(([127, 0, 0, 1], 47361)),
             data_dir,
             public_origin: "https://localhost:47361".to_owned(),
+            passkey_domain: None,
             web_root: None,
             tls: Some(TlsFiles {
                 certificate: PathBuf::from("unused.crt"),

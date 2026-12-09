@@ -2993,6 +2993,8 @@ fn serve_release_web(args: &mut ServerArgs) -> Option<(Option<PathBuf>, PathBuf)
     Some((replaced, web))
 }
 
+/// Turn parsed `server` options into the server's config: TLS files come as a pair, and a
+/// missing public origin is derived from the listener.
 #[cfg(feature = "plugin-server")]
 fn server_config(args: ServerArgs) -> Result<infraternal_server::ServerConfig, String> {
     let tls = match (args.tls_cert, args.tls_key) {
@@ -3010,6 +3012,7 @@ fn server_config(args: ServerArgs) -> Result<infraternal_server::ServerConfig, S
         listen: args.listen,
         data_dir: args.data,
         public_origin,
+        passkey_domain: None,
         web_root: args.web_root,
         tls,
         behind_proxy: args.behind_proxy,

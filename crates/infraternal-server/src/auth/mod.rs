@@ -55,11 +55,14 @@ mod people_command;
 pub(crate) use people_command::{
     ApprovalDelivery, ApprovedHostRemoval, HostRemoveActor, HostRemoveIntent,
 };
+/// Which domain the passkeys belong to, pinned per deployment (D416 UI1, #580).
+mod passkey_domain;
 /// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
 pub(crate) use extension_profiles::{ExtensionProfileRoute, extension_profile_route};
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
+pub use passkey_domain::PasskeyDomainRefusal;
 mod recovery;
 mod recovery_rotation;
 /// Short-lived confirmation receipts for destructive actions.
@@ -235,6 +238,9 @@ pub enum Error {
     #[cfg(feature = "secrets")]
     #[error("unlock request refused")]
     SecretsUnlock(infraternal_plugin_secrets::unlock::relay::RelayError),
+    /// The passkey domain cannot be used at startup; the refusal says what to change.
+    #[error("{0}")]
+    PasskeyDomain(PasskeyDomainRefusal),
 }
 // JSON diagnostics can echo attacker-supplied strings; never retain them in auth errors.
 impl From<serde_json::Error> for Error {
@@ -243,6 +249,24 @@ impl From<serde_json::Error> for Error {
     }
 }
 type Result<T> = std::result::Result<T, Error>;
+
+/// Where [`Auth::build`] gets its passkey domain (RP ID).
+enum RpId<'a> {
+    /// Use this RP ID as given and store nothing (tests and tools with a fixed domain).
+    Fixed(&'a str),
+    /// Settle and pin the deployment's RP ID, with the owner's `--passkey-domain` if any.
+    Settle(Option<&'a str>),
+}
+
+/// Build the passkey verifier for `rp_id` on exactly `origin`: no subdomain or port wildcard,
+/// so a ceremony from any other page is refused even when it shares the RP ID.
+fn verifier(rp_id: &str, origin: &url::Url) -> Result<Webauthn> {
+    WebauthnBuilder::new(rp_id, origin)
+        .map_err(|_| Error::Invalid)?
+        .rp_name("infraternal")
+        .build()
+        .map_err(|_| Error::Invalid)
+}
 
 struct Registration {
     state: PasskeyRegistration,
@@ -470,7 +494,25 @@ impl Auth {
     }
 
     /// Migrate storage and pin `WebAuthn` to an HTTPS RP origin without wildcard ports/subdomains.
+    /// `rp_id` is used as given and never stored; the server itself starts through
+    /// [`Auth::for_server`], which settles and pins the RP ID instead.
     pub async fn new(pool: SqlitePool, rp_id: &str, origin: &str) -> Result<Self> {
+        Self::build(pool, RpId::Fixed(rp_id), origin).await
+    }
+
+    /// The server's constructor: migrate storage, then settle this deployment's passkey domain
+    /// (`passkey_domain::settle`: the pinned one once passkeys exist, else `named`, a safe
+    /// parent of the origin's host, or the host) and build the verifier for it.
+    ///
+    /// # Errors
+    /// [`Error::PasskeyDomain`] when `named` or the origin disagrees with the pinned domain.
+    pub async fn for_server(pool: SqlitePool, origin: &str, named: Option<&str>) -> Result<Self> {
+        Self::build(pool, RpId::Settle(named), origin).await
+    }
+
+    /// Shared body of [`Auth::new`] and [`Auth::for_server`]: check the origin, migrate, then
+    /// fix the RP ID and build its verifier.
+    async fn build(pool: SqlitePool, rp_id: RpId<'_>, origin: &str) -> Result<Self> {
         let url = url::Url::parse(origin).map_err(|_| Error::Invalid)?;
         if url.scheme() != "https"
             || url.path() != "/"
@@ -481,11 +523,6 @@ impl Auth {
         {
             return Err(Error::Invalid);
         }
-        let webauthn = WebauthnBuilder::new(rp_id, &url)
-            .map_err(|_| Error::Invalid)?
-            .rp_name("infraternal")
-            .build()
-            .map_err(|_| Error::Invalid)?;
         migration_compat::normalize_production_index(&pool).await?;
         let db = open_session_database(&pool).await?;
         if let Some(db) = &db {
@@ -497,6 +534,25 @@ impl Auth {
             // SQLx fixtures without an on-disk WAL keep their existing connection and runner.
             migration_compat::MIGRATIONS.run(&pool).await?;
         }
+        // The pin lives in a migrated column, so the verifier is built after the migrations.
+        let rp_id = match rp_id {
+            RpId::Fixed(rp_id) => Ok(rp_id.to_owned()),
+            RpId::Settle(named) => match url.host_str() {
+                Some(host) => {
+                    passkey_domain::settle(&pool, host, named, passkey_domain::no_suffix_list).await
+                }
+                None => Err(Error::Invalid),
+            },
+        };
+        let webauthn = match rp_id.and_then(|rp_id| verifier(&rp_id, &url)) {
+            Ok(webauthn) => webauthn,
+            Err(error) => {
+                if let Some(db) = &db {
+                    db.close().await;
+                }
+                return Err(error);
+            }
+        };
         let admin_window = security_settings::load_admin_window(&pool).await?;
         let recovery_clock = Arc::new(recovery::Clock::load(&pool).await?);
         recovery_clock.start_checkpointing(pool.clone());

@@ -1733,6 +1733,7 @@ async fn server_setup_terminal_echo_and_resume_preserve_offsets_once() {
             listen: "127.0.0.1:0".parse().expect("listen address"),
             data_dir: data_dir.clone(),
             public_origin: ORIGIN.to_owned(),
+            passkey_domain: None,
             web_root: None,
             tls: Some(TlsFiles {
                 certificate: PathBuf::from("unused.crt"),
@@ -4731,4 +4732,76 @@ async fn a_session_slide_and_a_socket_renewal_tell_the_extension_observer() {
         2,
         "the socket renewal was not reported"
     );
+}
+
+/// A parent passkey domain (D416 UI1, #580): the server at `a.example.test` registers and
+/// signs in passkeys for `example.test`, keeps that domain after a restart without the flag,
+/// and still refuses a ceremony whose page was another origin under the same domain.
+#[tokio::test]
+async fn a_parent_passkey_domain_signs_in_on_the_exact_origin_only() {
+    const A: &str = "https://a.example.test";
+    let pool = SqlitePoolOptions::new()
+        .test_before_acquire(false)
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let auth = Auth::for_server(pool.clone(), A, Some("example.test"))
+        .await
+        .unwrap();
+    *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
+    let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
+    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    assert_eq!(start["options"]["publicKey"]["rp"]["id"], "example.test");
+    let user = str_field(&start, "user_id").to_owned();
+    let words = str_field(&start, "recovery_words").to_owned();
+    let mut software = Software::new();
+    software.rp_id = "example.test";
+    let dek = rand::random::<[u8; 32]>();
+    auth.registration_finish(
+        str_field(&start, "ceremony"),
+        software.registration(&start, A, true),
+        browser_wrap(&software.prf(&start), &dek, &user, "passkey"),
+        Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
+        NOW,
+    )
+    .await
+    .unwrap();
+
+    // Restarted without the flag: the first passkey froze `example.test`.
+    let auth = Auth::for_server(pool.clone(), A, None).await.unwrap();
+    let start = auth.login_start(&user, NOW + 1).await.unwrap();
+    assert_eq!(start["options"]["publicKey"]["rpId"], "example.test");
+    // Another page under the same domain may use the passkey in the browser, but this
+    // server accepts the ceremony only from its own origin.
+    let elsewhere = software.login(&start, "https://b.example.test", true);
+    assert!(
+        auth.login_finish(str_field(&start, "ceremony"), elsewhere, "phone", NOW + 1)
+            .await
+            .is_err()
+    );
+    let start = auth.login_start(&user, NOW + 2).await.unwrap();
+    let proof = software.login(&start, A, true);
+    auth.login_finish(str_field(&start, "ceremony"), proof, "phone", NOW + 2)
+        .await
+        .unwrap();
+
+    // A credential bound to the host instead of the pinned domain is refused.
+    let mut host_bound = Software::new();
+    host_bound.id = software.id.clone();
+    host_bound.key = software.key.clone();
+    host_bound.rp_id = "a.example.test";
+    let start = auth.login_start(&user, NOW + 3).await.unwrap();
+    let proof = host_bound.login(&start, A, true);
+    assert!(
+        auth.login_finish(str_field(&start, "ceremony"), proof, "phone", NOW + 3)
+            .await
+            .is_err()
+    );
+
+    // And the pin refuses a flag that would orphan the passkey.
+    assert!(matches!(
+        Auth::for_server(pool, A, Some("a.example.test")).await,
+        Err(Error::PasskeyDomain(PasskeyDomainRefusal::Pinned { .. }))
+    ));
 }

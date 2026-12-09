@@ -138,6 +138,7 @@ async fn registration_session(behind_proxy: bool) {
             listen: address,
             data_dir: data_dir.clone(),
             public_origin: origin.clone(),
+            passkey_domain: None,
             web_root: None,
             tls: Some(TlsFiles {
                 certificate: "unused.pem".into(),
