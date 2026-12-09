@@ -8,9 +8,9 @@
  * revealed; a one-time code shows its live code with a ring that counts the seconds left (`otp-ring.ts`, `totp.ts`); a file
  * shows its name and size. A file has no Copy, Show large or QR (D471); it can be saved only where the page can fetch it.
  *
- * Editing. Edit turns the rows into inputs, each with a grip to drag it into place (or Alt and the arrow keys), a name, a value
- * that fits its type (a date picker for a date, a phone keyboard for a phone) and a delete button. Rows move only here, never
- * in reading (D471). "Add field" at the end opens the types (File only where the page can store a file). Nothing is kept
+ * Editing. Edit turns the rows into inputs, each with a name, a value that fits its type (a date picker for a date, a phone
+ * keyboard for a phone) and a delete button. A row has no drag handle (D495): press and drag its name or its empty space to put
+ * it in place, or press Alt and an arrow key in any of its inputs. Rows move only here, never in reading (D471). "Add field" at the end opens the types (File only where the page can store a file). Nothing is kept
  * until Save; Cancel returns every field, even a deleted one.
  *
  * Secrets on screen: a hidden field's value is written into the page only while it is revealed, and then only as the text on
@@ -82,8 +82,6 @@ export interface ItemFields {
   dispose(): void;
 }
 
-/** The drag handle's six dots. */
-const GRIP = '<path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01"/>';
 /** The delete icon's bin. */
 const TRASH = '<path d="M5 7h14M10 7V5h4v2M7 7l.8 12h8.4L17 7"/>';
 /** The line icons of the field rows, by name. */
@@ -338,17 +336,13 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     row.dataset.id = field.id;
     row.dataset.type = field.type;
     row.setAttribute("role", "listitem");
-    const grip = el("button", "ui-field-grip");
-    grip.type = "button";
-    grip.setAttribute("aria-label", `Move ${field.key}`);
-    grip.setAttribute("aria-description", "Drag, or hold Alt and press the arrow keys");
-    grip.innerHTML = svg(GRIP);
     const name = el("input", "ui-field-input ui-field-name");
     name.value = field.key;
     name.placeholder = "Field name";
     name.autocomplete = "off";
     name.spellcheck = false;
     name.setAttribute("aria-label", "Field name");
+    name.setAttribute("aria-description", "Drag to move this field, or hold Alt and press the arrow keys");
     const body = el("div", "ui-field-edit-body");
     const kind = el("span", "ui-field-kind", fieldType(field.type).label);
     const header = el("div", "ui-field-edit-head");
@@ -369,9 +363,9 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
       row.style.overflow = "hidden";
       row.animate([{ height: `${height}px`, opacity: 1 }, { height: "0px", opacity: 0, paddingBlock: "0px" }], { duration: 160, easing: EASE_OUT, fill: "forwards" }).addEventListener("finish", done, { once: true });
     });
-    row.append(grip, body, remove);
+    row.append(body, remove);
     editors.set(field.id, { name, value, field });
-    installDrag(row, grip);
+    installDrag(row);
     return row;
   };
 
@@ -383,66 +377,115 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     return row;
   };
 
-  /** Dragging a row by its grip: the row follows the pointer and the rows it passes make room. Commits on release. */
-  function installDrag(row: HTMLElement, grip: HTMLElement): void {
-    const move = (target: HTMLElement, direction: -1 | 1): void => {
-      const sibling = (direction < 0 ? target.previousElementSibling : target.nextElementSibling) as HTMLElement | null;
+  /** The distance in pixels a mouse or pen must travel before a press on a row becomes a drag, so a plain click stays a click. */
+  const DRAG_SLOP = 4;
+  /** How long a finger must rest on a row before it picks the row up; a finger that moves sooner is scrolling the page. */
+  const HOLD_MS = 200;
+  /** How far a resting finger may drift while it waits, in pixels. */
+  const HOLD_DRIFT = 8;
+
+  /**
+   * Makes an edit row reorderable without a handle. A press on the field's name or on the row's empty space, then a move,
+   * lifts the row: it follows the pointer and the rows it passes make room, and it lands where it was released. A press on a
+   * value input or a button never starts a drag, and a click on the name with no movement still focuses it. A mouse or pen
+   * lifts after a few pixels; a finger lifts after a short rest, so a swipe along the list still scrolls it. Alt with the up or
+   * down arrow in any input of the row moves it by one place, the way to reorder without a pointer.
+   */
+  function installDrag(row: HTMLElement): void {
+    /** Moves the row one place and gives the focus back to the control that had it. */
+    const move = (direction: -1 | 1): void => {
+      const sibling = (direction < 0 ? row.previousElementSibling : row.nextElementSibling) as HTMLElement | null;
       if (!sibling || !sibling.classList.contains("ui-field-edit")) return;
-      if (direction < 0) card.insertBefore(target, sibling); else card.insertBefore(sibling, target);
-      grip.focus({ preventScroll: true });
+      const focused = row.ownerDocument.activeElement as HTMLElement | null;
+      if (direction < 0) card.insertBefore(row, sibling); else card.insertBefore(sibling, row);
+      focused?.focus({ preventScroll: true });
     };
-    grip.addEventListener("keydown", (event) => {
-      if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+    row.addEventListener("keydown", (event) => {
+      if (!event.altKey || event.ctrlKey || event.metaKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
       event.preventDefault();
-      move(row, event.key === "ArrowUp" ? -1 : 1);
+      move(event.key === "ArrowUp" ? -1 : 1);
     });
-    grip.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0) return;
-      event.preventDefault();
+    row.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || !event.isPrimary) return;
+      const target = event.target as Element;
+      // The title and the empty space drag; a value, a button or the delete control keeps its own press.
+      if (target.closest("button, textarea, .ui-field-input:not(.ui-field-name)")) return;
+      const name = row.querySelector<HTMLInputElement>(".ui-field-name");
+      const nameHadFocus = name === row.ownerDocument.activeElement;
+      const touch = event.pointerType === "touch";
+      const startX = event.clientX, startY = event.clientY;
+      let lifted = false;
+      let hold: ReturnType<typeof setTimeout> | undefined;
+      const doc = row.ownerDocument;
       const rows = [...card.querySelectorAll<HTMLElement>(":scope > .ui-field-edit")];
       const from = rows.indexOf(row);
       const rects = rows.map((entry) => entry.getBoundingClientRect());
       const height = rects[from]!.height;
-      const startY = event.clientY;
-      let target = from;
-      grip.setPointerCapture(event.pointerId);
-      row.dataset.dragging = "";
-      root.dataset.reordering = "";
+      let slot = from;
+      const lift = (): void => {
+        lifted = true;
+        row.setPointerCapture(event.pointerId);
+        // A title that was not being edited does not take the caret just because it was grabbed.
+        if (!nameHadFocus && name === doc.activeElement) name?.blur();
+        doc.getSelection()?.removeAllRanges();
+        row.dataset.dragging = "";
+        root.dataset.reordering = "";
+      };
       const follow = (e: PointerEvent): void => {
+        if (e.pointerId !== event.pointerId) return;
+        if (!lifted) {
+          const far = Math.hypot(e.clientX - startX, e.clientY - startY);
+          if (touch) { if (far > HOLD_DRIFT) stop(); return; }
+          if (far < DRAG_SLOP) return;
+          lift();
+        }
         const lo = rects[0]!.top - rects[from]!.top, hi = rects[rects.length - 1]!.bottom - rects[from]!.bottom;
         const dy = Math.max(lo, Math.min(hi, e.clientY - startY));
         row.style.transform = `translateY(${dy}px)`;
         const centre = rects[from]!.top + dy + height / 2;
-        target = rects.findIndex((rect) => centre < rect.top + rect.height / 2);
-        if (target < 0) target = rects.length - 1;
+        // The row takes the place of every row whose middle it has passed, and no more.
+        const mid = (index: number): number => rects[index]!.top + rects[index]!.height / 2;
+        slot = from;
+        while (slot < rects.length - 1 && centre >= mid(slot + 1)) slot += 1;
+        while (slot > 0 && centre <= mid(slot - 1)) slot -= 1;
         rows.forEach((entry, index) => {
           if (entry === row) return;
-          const shift = index > from && index <= target ? -height : index < from && index >= target ? height : 0;
+          const shift = index > from && index <= slot ? -height : index < from && index >= slot ? height : 0;
           entry.style.transform = shift ? `translateY(${shift}px)` : "";
         });
       };
-      const end = (): void => {
-        grip.removeEventListener("pointermove", follow);
-        grip.removeEventListener("pointerup", end);
-        grip.removeEventListener("pointercancel", end);
-        const lifted = row.getBoundingClientRect();
+      /** A held finger that has lifted the row must not also scroll the page. */
+      const keepStill = (e: TouchEvent): void => { if (lifted && e.cancelable) e.preventDefault(); };
+      /** Ends the gesture: the listeners go, and a lifted row lands in its new place. */
+      function stop(): void {
+        clearTimeout(hold);
+        doc.removeEventListener("pointermove", follow);
+        doc.removeEventListener("pointerup", stop);
+        doc.removeEventListener("pointercancel", stop);
+        row.removeEventListener("touchmove", keepStill);
+        if (!lifted) return;
+        const before = row.getBoundingClientRect();
         // The DOM takes the new order; every transform is dropped, and the dragged row settles from where the pointer left it.
-        if (target !== from) {
+        if (slot !== from) {
           // Past the last field the row goes before "Add field", which always ends the card; never after it.
-          const before = rows[target > from ? target + 1 : target] ?? card.querySelector<HTMLElement>(".ui-field-add");
-          card.insertBefore(row, before);
+          const next = rows[slot > from ? slot + 1 : slot] ?? card.querySelector<HTMLElement>(".ui-field-add");
+          card.insertBefore(row, next);
         }
         for (const entry of rows) entry.style.transform = "";
         delete row.dataset.dragging;
         delete root.dataset.reordering;
         const settled = row.getBoundingClientRect();
         if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
-          row.animate([{ transform: `translateY(${lifted.top - settled.top}px)` }, { transform: "none" }], { duration: 160, easing: EASE_OUT });
+          row.animate([{ transform: `translateY(${before.top - settled.top}px)` }, { transform: "none" }], { duration: 160, easing: EASE_OUT });
         }
-      };
-      grip.addEventListener("pointermove", follow);
-      grip.addEventListener("pointerup", end);
-      grip.addEventListener("pointercancel", end);
+      }
+      doc.addEventListener("pointermove", follow);
+      doc.addEventListener("pointerup", stop);
+      doc.addEventListener("pointercancel", stop);
+      if (touch) {
+        row.addEventListener("touchmove", keepStill, { passive: false });
+        hold = setTimeout(lift, HOLD_MS);
+      }
     });
   }
 

@@ -1764,26 +1764,29 @@
 .ui-field[data-long] > .ui-field-end > .ui-kv-value { flex: 1; text-align: start; }
 .ui-field[data-long] .ui-kv-text[data-kind="note"] { white-space: pre-wrap; }
 .ui-field-file-size { margin-inline-start: 0.5rem; color: var(--fg-3); }
-.ui-field-more, .ui-field-grip, .ui-field-delete {
+.ui-field-more, .ui-field-delete {
   position: relative; flex: none; display: grid; place-items: center; inline-size: var(--ui-field-btn); block-size: var(--ui-field-btn);
   margin: 0; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--fg-3); cursor: pointer;
   transition: background-color var(--ui-tint-time) var(--ease-out), color var(--ui-tint-time) var(--ease-out), opacity var(--t-press) var(--ease-out), transform var(--t-press) var(--ease-out);
   -webkit-tap-highlight-color: transparent;
 }
-.ui-field-more::after, .ui-field-grip::after, .ui-field-delete::after { content: ""; position: absolute; inset: calc((var(--ui-field-btn) - 2.75rem) / 2); }
-.ui-field-more svg, .ui-field-grip svg, .ui-field-delete svg, .ui-field-add svg { inline-size: var(--ui-icon-sm, 0.875rem); block-size: var(--ui-icon-sm, 0.875rem); fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.ui-field-more::after, .ui-field-delete::after { content: ""; position: absolute; inset: calc((var(--ui-field-btn) - 2.75rem) / 2); }
+.ui-field-more svg, .ui-field-delete svg, .ui-field-add svg { inline-size: var(--ui-icon-sm, 0.875rem); block-size: var(--ui-icon-sm, 0.875rem); fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .ui-field-more:active, .ui-field-delete:active { transform: scale(var(--ui-press-scale-soft, 0.96)); }
 .ui-field-more { opacity: 0; }
 .ui-field:hover .ui-field-more, .ui-field:focus-within .ui-field-more, .ui-field-more[aria-expanded="true"] { opacity: 1; }
 @media (hover: none) { .ui-field-more { opacity: 1; } }
-@media (hover: hover) { .ui-field-more:hover, .ui-field-grip:hover, .ui-field-delete:hover { background: var(--hover); color: var(--fg); } .ui-field-delete:hover { color: var(--danger); } }
+@media (hover: hover) { .ui-field-more:hover, .ui-field-delete:hover { background: var(--hover); color: var(--fg); } .ui-field-delete:hover { color: var(--danger); } }
 .ui-otp-ring { flex: none; inline-size: 1.25rem; block-size: 1.25rem; }
 .ui-otp-track, .ui-otp-arc { fill: none; stroke-width: 2.25; }
 .ui-otp-track { stroke: var(--line); }
 .ui-otp-arc { stroke: var(--accent); stroke-linecap: butt; }
-/* Editing: a grip, a name over a value, and a delete button on one row. The name sits over the value so a narrow screen has the same rows. */
-.ui-field-edit { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.25rem 0.375rem; align-items: center; padding-block: 0.5rem; padding-inline: 0.25rem 0.5rem; touch-action: pan-y; }
-.ui-field-grip { cursor: grab; touch-action: none; }
+/* Editing: a name over a value, and a delete button on one row; the name and the empty space drag the row (D495). The name sits over the value so a narrow screen has the same rows. */
+.ui-field-edit { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.25rem 0.375rem; align-items: center; padding-block: 0.5rem; padding-inline: var(--ui-row-separator-inset) 0.5rem; touch-action: pan-y; cursor: grab; -webkit-touch-callout: none; }
+.ui-field-edit .ui-field-input { cursor: text; }
+.ui-field-edit .ui-field-name { cursor: grab; }
+.ui-field-edit .ui-field-name:focus { cursor: text; }
+.ui-fields[data-reordering] { user-select: none; -webkit-user-select: none; cursor: grabbing; }
 .ui-field-edit-body { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
 .ui-field-edit-head { display: flex; align-items: baseline; gap: 0.5rem; min-width: 0; }
 .ui-field-kind { flex: none; color: var(--fg-3); font: var(--ui-type-label); font-size: var(--ui-size-eyebrow); }

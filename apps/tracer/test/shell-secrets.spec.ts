@@ -557,20 +557,62 @@ test("a field deleted from its menu is reported only once it is stored; a refuse
   expect(await toasts.seen()).toEqual(["Field deleted. The old version is in the history."]);
 });
 
-test("dragging a field to the last place puts it last, still above Add field (#830)", async ({ page }) => {
+/** The ids of the edit rows in order, with "Add field" last, as a person sees them. */
+const fieldOrder = (page: Page) => page.locator(".ui-fields .ui-kv-rows > *").evaluateAll((rows) => rows.map((row) => (row as HTMLElement).dataset.id ?? row.className));
+
+test("dragging a field by its title to the last place puts it last, still above Add field (#830, D495)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/secrets/vault/personal/bank");
   await page.getByRole("button", { name: "Edit", exact: true }).click();
-  const grip = page.getByRole("button", { name: "Move Username" });
-  const from = (await grip.boundingBox())!;
+  // No drag handle: the title itself is the thing to hold.
+  await expect(page.getByRole("button", { name: /^Move / })).toHaveCount(0);
+  const title = (await page.locator(".ui-field-edit[data-id=user] .ui-field-name").boundingBox())!;
   const add = (await page.locator(".ui-field-add").boundingBox())!;
-  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.move(title.x + title.width / 2, title.y + title.height / 2);
   await page.mouse.down();
   // Well past the last row: the drag stops at the last place.
-  await page.mouse.move(from.x + from.width / 2, add.y + add.height * 3, { steps: 8 });
+  await page.mouse.move(title.x + title.width / 2, add.y + add.height * 3, { steps: 8 });
+  await expect(page.locator(".ui-field-edit[data-dragging]")).toHaveCount(1);
   await page.mouse.up();
-  const order = () => page.locator(".ui-fields .ui-kv-rows > *").evaluateAll((rows) => rows.map((row) => (row as HTMLElement).dataset.id ?? row.className));
-  await expect.poll(order).toEqual(["password", "site", "user", expect.stringContaining("ui-field-add")]);
+  await expect.poll(() => fieldOrder(page)).toEqual(["password", "site", "user", expect.stringContaining("ui-field-add")]);
+  await page.keyboard.press("Escape");
+});
+
+test("dragging a field by the empty space in its row moves it, and a press on its value does not (#830, D495)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  // The row's own padding, left of the title, is empty space.
+  const row = (await page.locator(".ui-field-edit[data-id=user]").boundingBox())!;
+  const rows = await page.locator(".ui-field-edit").evaluateAll((all) => all.map((entry) => entry.getBoundingClientRect().height));
+  await page.mouse.move(row.x + 3, row.y + row.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(row.x + 3, row.y + row.height / 2 + rows[0]! * 1.2, { steps: 8 });
+  await page.mouse.up();
+  await expect.poll(() => fieldOrder(page)).toEqual(["password", "user", "site", expect.stringContaining("ui-field-add")]);
+  // Dragging inside a value selects its text and leaves the order alone.
+  const value = (await page.getByLabel("Value of Username").boundingBox())!;
+  await page.mouse.move(value.x + 6, value.y + value.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(value.x + 6, value.y + value.height / 2 + 120, { steps: 8 });
+  await page.mouse.up();
+  expect(await fieldOrder(page)).toEqual(["password", "user", "site", expect.stringContaining("ui-field-add")]);
+  await page.keyboard.press("Escape");
+});
+
+test("a click on a field's title with no movement edits it, and Alt with an arrow moves the row (#830, D495)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/bank");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const title = page.locator(".ui-field-edit[data-id=site] .ui-field-name");
+  await title.click();
+  await expect(title).toBeFocused();
+  expect(await fieldOrder(page)).toEqual(["user", "password", "site", expect.stringContaining("ui-field-add")]);
+  await page.keyboard.press("Alt+ArrowUp");
+  await expect.poll(() => fieldOrder(page)).toEqual(["user", "site", "password", expect.stringContaining("ui-field-add")]);
+  await expect(title).toBeFocused();
+  await page.keyboard.press("Alt+ArrowDown");
+  await expect.poll(() => fieldOrder(page)).toEqual(["user", "password", "site", expect.stringContaining("ui-field-add")]);
   await page.keyboard.press("Escape");
 });
 
