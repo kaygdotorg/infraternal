@@ -365,6 +365,9 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
     def test_key_repeated_across_pages_refuses(self):
         self.local_publication('edge-20261209T101610Z', scenario='page-duplicate')
 
+    def test_signed_release_states(self):
+        self.local_publication('edge-20261209T101610Z', scenario='signed-states')
+
     def test_final_error_before_any_write_is_not_partial(self):
         self.local_publication('edge-20261209T101610Z', scenario='not-started')
 
@@ -829,6 +832,29 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             listing['duplicate'] = True
             keep(*sorted(bundle)[:4])
             refused(run('publish'), 'the release state cannot be verified')
+        elif scenario == 'signed-states':
+            # A signed release is complete only with its manifest and both signatures (#820 review P2-b).
+            keep(*bundle)
+            signer = {name: b'signer ' + name.encode() for name in ('SHA256SUMS', 'SHA256SUMS.csig', 'SHA256SUMS.sig')}
+            for missing in ('SHA256SUMS', 'SHA256SUMS.csig'):
+                with self.subTest(missing=missing):
+                    for name, body in signer.items():
+                        store[f'{version}/{name}'] = body
+                    del store[f'{version}/{missing}']
+                    refused(run('publish'), f'release {version} is in conflict', f'the release is signed but {missing} is missing')
+            for name, body in signer.items():
+                store[f'{version}/{name}'] = body
+            # Signed, but a bundle object is missing.
+            del store[f'{version}/infraternal-web.tar']
+            refused(run('publish'), 'the release is signed but infraternal-web.tar is missing')
+            keep('infraternal-web.tar')
+            # Signed with an object whose ETag proves nothing: not called complete.
+            multipart.add(f'{version}/MACOS-BUILD')
+            result = run('publish')
+            refused(result, f'release {version} exists and is signed; run scripts/release/verify {version}')
+            self.assertNotIn('complete', result.stderr)
+            multipart.clear()
+            refused(run('publish'), f'release {version} exists and is complete')
         elif scenario == 'not-started':
             faults.append(('PUT', 'VERSION', 'forbidden'))
             result = run('publish')

@@ -17,7 +17,9 @@ Modes:
   - Exit 1 (conflict): an object outside the upload list, a size or content
     mismatch, an object that cannot be verified, or an interrupted signature.
     stderr names the object.
-  - Exit 3 (complete): every upload matches and the release is signed.
+  - Exit 3 (signed): SHA256SUMS, SHA256SUMS.csig and SHA256SUMS.sig exist and every
+    upload is stored; "complete" only when each one is proven to match. A signed
+    release missing any of these is a conflict.
 * ``check VERSION BUNDLE NAME LISTING``: after a PutObject answered 412, prove the
   object that now exists is ours. stdout ``match`` or ``fetch``; exit 1 otherwise.
 
@@ -99,9 +101,12 @@ def plan(version, bundle, names_file, listing_file):
     present = [name for name in names if name in objects]
     steps = [(name, compare(bundle, name, objects[name])) for name in present]
     signed = SIGNED_MARK in objects
-    if signed and len(present) < len(names):
-        missing = next(name for name in names if name not in objects)
-        raise Conflict(f"the release is signed but {missing} is missing")
+    if signed:
+        # The signer writes SHA256SUMS, SHA256SUMS.csig, then SHA256SUMS.sig; a signed
+        # release lacking one of them, or a bundle object, is broken, never complete.
+        missing = next((name for name in (*SIGNER_FILES, *names) if name not in objects), None)
+        if missing:
+            raise Conflict(f"the release is signed but {missing} is missing")
     if signed:
         if any(step == "fetch" for _, step in steps):
             # Report "complete" only for what was proven; fetching is left to verify.
