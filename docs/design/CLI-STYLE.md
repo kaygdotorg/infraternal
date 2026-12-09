@@ -149,6 +149,9 @@ colours everywhere" and approved this look from before/after screenshots.
   the card uses `+`, `-` and `|`. Owner, verbatim: "the link should be in its
   own ascii card / only the links that are calling to action btw, not in-line
   links that are really part of a sentence."
+  Keeping sentence URLs inline means no copy changes around them: "Add this
+  Mac to https://…", "Could not reach https://…" and the `Server` row keep
+  their words (Q6, owner 2026-12-09: "5 and 6 agreed").
 - **Questions.** A question starts with the `?` mark in the attention color,
   the question in bold, then the default in the label tone: `? Continue? (y/N)`.
   A typed-word confirmation shows the word in the failure color. Every yes/no

@@ -38,12 +38,19 @@ main() {
   # same as before. CI keeps 16 colors without truecolor. Everything is printf with fixed
   # escape strings; no value from the network is ever used as a format string.
   style_init() {
-    st_on=0 st_true=0
+    st_on=0 st_true=0 st_links=0
     case "$style_locale" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) st_utf8=1 ;; *) st_utf8=0 ;; esac
     if [ -t 1 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] && [ -z "${NO_COLOR:-}" ] && [ "$st_utf8" = 1 ]; then
       st_on=1
       if [ -z "${CI:-}" ]; then
         case "${COLORTERM:-}" in truecolor|24bit) st_true=1 ;; esac
+        # OSC 8 has no capability query: the same conservative list as the CLI, and never
+        # inside a multiplexer, where support depends on its configuration.
+        case "${TERM_PROGRAM:-}" in Hyper|iTerm.app|terminology|WezTerm|vscode|Ghostty) st_links=1 ;; esac
+        case "$TERM" in xterm-kitty|xterm-ghostty|xterm-wezterm) st_links=1 ;; esac
+        case "${VTE_VERSION:-}" in ''|*[!0-9]*) ;; *) [ "$VTE_VERSION" -ge 5000 ] && st_links=1 ;; esac
+        [ -n "${WT_SESSION:-}${DOMTERM:-}${KONSOLE_VERSION:-}" ] && st_links=1
+        [ -n "${TMUX:-}${STY:-}${ZELLIJ:-}" ] && st_links=0
       fi
     fi
     if [ "$st_on" = 1 ]; then
@@ -62,6 +69,16 @@ main() {
   }
   # style_heading TEXT: the bold line a block is about.
   style_heading() { printf '%s%s%s\n' "$st_bold" "$1" "$st_reset"; }
+  # style_heading_link TEXT URL: a bold heading that ends with a URL inside the sentence
+  # (Q6: it stays inline, underlined in the link color, an OSC 8 link where supported).
+  # URL must already have passed valid_origin, so it holds no control bytes.
+  style_heading_link() {
+    if [ "$st_links" = 1 ]; then
+      printf '%s%s%s\033]8;;%s\033\\%s%s%s\033]8;;\033\\\n' "$st_bold" "$1" "$st_reset" "$2" "$st_link" "$2" "$st_reset"
+    else
+      printf '%s%s%s%s%s%s\n' "$st_bold" "$1" "$st_reset" "$st_link" "$2" "$st_reset"
+    fi
+  }
   # style_pair WIDTH LABEL VALUE [ROLE]: two-space indent, label padded to WIDTH in the label
   # tone, then the value; ROLE "path" or "link" colors it, "bold" makes it bold.
   style_pair() {
@@ -488,7 +505,7 @@ EOF
     if [ "$st_on" = 1 ]; then
       # The approved terminal look: bold heading, indented pairs, labels in the label tone.
       printf '\n'
-      style_heading "Add this Mac to $server"
+      style_heading_link 'Add this Mac to ' "$server"
       printf '\n'
       style_pair 13 Platform 'macOS on Apple silicon'
       style_pair 13 Service "Runs while you're logged in"
