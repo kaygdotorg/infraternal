@@ -44,7 +44,7 @@ export function hostPaletteEntries({ sessions, removal, openShell }: HostPalette
     }
     if (host.state) {
       const canForget = Boolean(label && removal?.forget);
-      const base = host.state === "pending" ? "removal pending · access revoked" : canForget ? "unreachable" : "retired-unreachable · cleanup certificate expired";
+      const base = host.state === "pending" ? "removal pending · access revoked" : canForget ? "unreachable" : "removed · unreachable, cleanup stopped";
       if (canForget) {
         out.push({
           group: "Hosts", glyph: "×", label: `Forget ${host.name}`, action: `canvas:forgethost:${host.id}`,

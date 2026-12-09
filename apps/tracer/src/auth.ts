@@ -493,7 +493,7 @@ async function registerNewAccount(
     if (!(created instanceof PublicKeyCredential)) throw new AuthError("Passkey registration was cancelled.");
     const creationOutputs = credentialOutputs(created);
     if (creationOutputs.prf?.enabled !== true) {
-      throw new AuthError("This passkey cannot protect your account key. Choose another passkey.");
+      throw new AuthError("This passkey cannot be used here. Choose another passkey.");
     }
 
     prf = prfFrom(created);
@@ -684,7 +684,7 @@ export async function addSecondPasskey(userId: string): Promise<void> {
     try {
       const created = await navigator.credentials.create({ publicKey });
       if (!(created instanceof PublicKeyCredential)) throw new AuthError("Passkey registration was cancelled.");
-      if (credentialOutputs(created).prf?.enabled !== true) throw new AuthError("This passkey cannot protect your account key. Choose another passkey.");
+      if (credentialOutputs(created).prf?.enabled !== true) throw new AuthError("This passkey cannot be used here. Choose another passkey.");
       prf = prfFrom(created) ?? await credentialPrf(created, publicKey.rp.id, input);
       const wrap = await wrapDek(prf, dek, userId, "passkey");
       await post("registration-finish", { ceremony: requiredString(start.ceremony, "registration ceremony"), proof: credentialProof(created), passkey_wrap: wrap });
@@ -732,7 +732,7 @@ async function unlockWithPasskey(
       const keyId = base64url(copyBytes(assertion.rawId, "rawId"));
       const entry = stored.find((entry) => entry.kind === "passkey" && entry.key_id === keyId);
       const envelope = entry?.wrap;
-      if (!envelope) throw new AuthError("Your account key is unavailable on the server. Try again.");
+      if (!envelope) throw new AuthError("Could not load your account. Try again.");
       const first = decodeBase64url(requiredString(entry?.prf_input, "passkey input"));
       try {
         // Stored v1/v2 envelopes keep their input and require the local fallback.
@@ -744,13 +744,13 @@ async function unlockWithPasskey(
         }
       } finally { first.fill(0); }
       unlockedKey = await unwrapDek(prf, envelope, userId, "passkey");
-      if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't unlock your account key. Try your passkey again.");
+      if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't open your account. Try your passkey again.");
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
     } catch (error: unknown) {
       // Local unwrap failed before activation, so this page can retract immediately.
       if (announced) retractSignedInAgain(announced);
       try { await post("logout", { pending_transaction: transaction }); }
-      catch { throw new AuthError("Your account key was not unlocked. Sign in again; this incomplete session cannot access the terminal."); }
+      catch { throw new AuthError("Sign-in didn't finish. Sign in again; this session can't open the terminal."); }
       throw error;
     }
     try {
@@ -890,17 +890,19 @@ function normalizePublicKey(value: Record<string, unknown>, isRegistration: bool
   return options;
 }
 
+/** The PRF input the server put in a passkey request, as bytes. Throws a sign-in error when there is none, because the account cannot be opened without it. */
 function prfInputFrom(options: PublicKeyCredentialCreationOptions | PublicKeyCredentialRequestOptions): Uint8Array {
   const extensions = options.extensions as (AuthenticationExtensionsClientInputs & {
     prf?: { eval?: { first?: BufferSource } };
   }) | undefined;
   const first = extensions?.prf?.eval?.first;
-  if (!first) throw new AuthError("The server could not prepare your account key. Try again.");
+  if (!first) throw new AuthError("Could not finish signing in. Try again.");
   return first instanceof ArrayBuffer
     ? new Uint8Array(first)
     : new Uint8Array(first.buffer, first.byteOffset, first.byteLength);
 }
 
+/** Asks one passkey a second time for its PRF output on `first`, for when the first prompt gave none: some authenticators answer PRF only on a sign-in, not at creation, and a sign-in may not have asked this credential. Throws a person-facing error when it still gives none. */
 async function credentialPrf(
   credential: PublicKeyCredential,
   rpId: string | undefined,
@@ -919,7 +921,7 @@ async function credentialPrf(
   const prf = prfFrom(result);
   if (!prf) {
     binaryDiagnostic(undefined, "prf.first");
-    throw new AuthError("This passkey could not unlock your account key. Try again or choose another passkey.");
+    throw new AuthError("This passkey could not open your account. Try again or choose another passkey.");
   }
   return prf;
 }
@@ -928,6 +930,7 @@ function credentialOutputs(credential: PublicKeyCredential): CredentialOutputs {
   return credential.getClientExtensionResults() as CredentialOutputs;
 }
 
+/** The 32-byte PRF output of a passkey answer, or `undefined` when it gave none. A wrong-length output is zeroed and reported as a sign-in error; the bytes are never logged. */
 function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
   const outputs = credentialOutputs(credential).prf?.results;
   const first = outputs?.first;
@@ -940,7 +943,7 @@ function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
       bytes.fill(0);
       if (length !== 32) {
         binaryDiagnostic(second, "prf.second");
-        throw new AuthError("Your passkey could not unlock your account key. Try again.");
+        throw new AuthError("Your passkey could not open your account. Try again.");
       }
     }
     if (first === undefined) return undefined;
@@ -950,7 +953,7 @@ function prfFrom(credential: PublicKeyCredential): Uint8Array | undefined {
   } catch (error: unknown) {
     result?.fill(0);
     if (!(error instanceof AuthError)) binaryDiagnostic(first, "prf.first");
-    throw new AuthError("Your passkey could not unlock your account key. Try again.");
+    throw new AuthError("Your passkey could not open your account. Try again.");
   }
 }
 
@@ -1032,12 +1035,13 @@ async function wrapDek(ikm: Uint8Array, dek: Uint8Array, userId: string, kind: "
   return { salt: base64url(salt), nonce: base64url(nonce), ciphertext: base64url(new Uint8Array(ciphertext)) };
 }
 
+/** Opens the account's data key from one stored wrap with the key material of a passkey or the recovery words. The wrap is bound to the user and the kind, so a wrap cannot be used for another account or route. A failure becomes one person-facing error with no detail about why. */
 async function unwrapDek(ikm: Uint8Array, wrap: Wrap, userId: string, kind: "passkey" | "recovery"): Promise<Uint8Array> {
   const salt = decodeBase64url(wrap.salt);
   const nonce = decodeBase64url(wrap.nonce);
   const ciphertext = decodeBase64url(wrap.ciphertext);
   if (salt.byteLength !== 32 || nonce.byteLength !== 12 || ciphertext.byteLength !== 48) {
-    throw new AuthError("The server sent an unusable account key. Try again.");
+    throw new AuthError("Could not open your account. Try again.");
   }
   const aad = encoder.encode(`${KEY_CONTEXT}|${userId}|${kind}`);
   const key = await deriveWrappingKey(ikm, salt, aad);
@@ -1049,7 +1053,7 @@ async function unwrapDek(ikm: Uint8Array, wrap: Wrap, userId: string, kind: "pas
       tagLength: 128,
     }, key, toArrayBuffer(ciphertext)));
   } catch {
-    throw new AuthError("The passkey could not unlock this account key.");
+    throw new AuthError(kind === "recovery" ? "Your recovery key could not open your account. Check the words and try again." : "This passkey could not open your account.");
   }
 }
 
