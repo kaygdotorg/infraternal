@@ -330,7 +330,8 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       const terminalModulePromise = import("../../terminal");
       // Opt-in browser mesh peer path (Settings → Developer, off by default, D163, #580):
       // a new terminal on an enrolled host (never the server's own) tries one WireGuard-encrypted
-      // tunnel to that node over the relay while visible, and falls back to /v1/ws on a failure,
+      // tunnel to that node over the relay while visible (through this browser's extension when it is linked,
+      // #784 U7a; the module chooses), and falls back to /v1/ws on a failure,
       // except a roster-mode identity stop, which ends the window in its refusal state instead.
       const meshHost = this.model.hostId;
       if (
