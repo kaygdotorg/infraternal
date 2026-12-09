@@ -66,6 +66,7 @@ verify_diff_docs() {
 # row they are counted like every other check (#798).
 verify_release_deployment() {
     python3 scripts/test-gate.py &&
+        python3 scripts/test-merge-train.py &&
         python3 scripts/release/deploy_test.py &&
         python3 scripts/release/staging_artifacts_test.py &&
         bun test scripts/release/deploy-review.test.ts &&

@@ -2,6 +2,8 @@
 use super::*;
 use infraternal_protocol::desktop::{Delivery, Message as Desktop};
 
+/// A 100 KiB native echo stream must not starve the signed-in control lane, and
+/// logging out must retire the plugin worker along with the socket.
 #[tokio::test]
 async fn native_bulk_keeps_authenticated_control_live_and_logout_retires_worker() {
     let _guard = SERIAL.lock().await;
@@ -39,7 +41,7 @@ async fn native_bulk_keeps_authenticated_control_live_and_logout_retires_worker(
         0,
         &Frame::Hello {
             version: 1,
-            caps: 8,
+            caps: infraternal_protocol::desktop::CAPABILITY,
             client_info: "native-routing",
         },
     )
@@ -135,6 +137,8 @@ impl infraternal_plugin_api::Plugin for ScopeProbe {
     }
 }
 
+/// When the authority read for a native stream fails, the whole socket is retired;
+/// stopping only the worker would leave a socket running on authority it can no longer prove.
 #[tokio::test]
 async fn native_authority_read_failure_retires_socket_instead_of_only_its_worker() {
     let _guard = SERIAL.lock().await;
@@ -177,7 +181,7 @@ async fn native_authority_read_failure_retires_socket_instead_of_only_its_worker
         0,
         &Frame::Hello {
             version: 1,
-            caps: 8,
+            caps: infraternal_protocol::desktop::CAPABILITY,
             client_info: "authority-scope",
         },
     )
@@ -238,7 +242,7 @@ async fn native_authority_read_failure_retires_socket_instead_of_only_its_worker
         0,
         &Frame::Hello {
             version: 1,
-            caps: 8,
+            caps: infraternal_protocol::desktop::CAPABILITY,
             client_info: "authority-replacement",
         },
     )

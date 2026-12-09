@@ -42,6 +42,42 @@ impl ClockedMigrations {
     }
 }
 
+/// The ended API keys migration (#580). It reads both the clock and SQLite's random source.
+const API_KEY_ENDED: i64 = 20_261_205_075_758;
+
+/// Gives the one migration statement that writes random bytes into application rows a
+/// deterministic value, so both runners produce equal rows from one snapshot.
+///
+/// The ended API keys migration backfills each existing non-join key's public ID with
+/// `lower(hex(randomblob(32)))`. Two runners draw different bytes, so every such key would
+/// count as a row difference on a real snapshot. Both copies get the same 64-digit
+/// lower-case hex of the row's rowid instead: unique, the same shape, and it satisfies the
+/// ended table's ID check. The trigger's later `randomblob` only runs on product inserts,
+/// never during migration, so it stays verbatim. Any other migration that reads a random
+/// source is refused until it is listed here.
+fn fixed_random(version: i64, sql: &'static str) -> Check<&'static str> {
+    const RANDOM: &str = "lower(hex(randomblob(32)))";
+    let lowered = sql.to_ascii_lowercase();
+    let random_calls = lowered.matches("randomblob(").count() + lowered.matches("random(").count();
+    if version != API_KEY_ENDED {
+        return if random_calls == 0 {
+            Ok(sql)
+        } else {
+            Err("migration_random_source")
+        };
+    }
+    // The backfill UPDATE comes first; the trigger's insert-time call is second.
+    let trigger = lowered
+        .find("create trigger")
+        .ok_or("migration_random_source")?;
+    if random_calls != 2 || sql.matches(RANDOM).count() != 2 || sql.find(RANDOM) >= Some(trigger) {
+        return Err("migration_random_source");
+    }
+    let fixed = sql.replacen(RANDOM, "printf('%064x',rowid)", 1);
+    // Lives for this one checker run, like the clock-pinned SQL below.
+    Ok(Box::leak(fixed.into_boxed_str()))
+}
+
 /// The listed DML calls read the shared clock. Leave stored defaults and trigger SQL verbatim.
 fn fixed_sql(version: i64, sql: &'static str, seconds: u64) -> Check<&'static str> {
     const NOW: &str = "unixepoch()";
@@ -51,6 +87,8 @@ fn fixed_sql(version: i64, sql: &'static str, seconds: u64) -> Check<&'static st
     let expected = match version {
         29 | 36 | 47 | 49 => 1,
         34 | 20_261_104_132_439 | MESH_ROTATION => 2,
+        // Ended API keys (#580): the move and the delete read the clock four times.
+        API_KEY_ENDED => 4,
         _ => 0,
     };
     let lowered = sql.to_ascii_lowercase();
@@ -74,6 +112,7 @@ fn fixed_sql(version: i64, sql: &'static str, seconds: u64) -> Check<&'static st
     {
         return Err("migration_clock_source");
     }
+    let sql = fixed_random(version, sql)?;
     if expected == 0 {
         return Ok(sql);
     }
