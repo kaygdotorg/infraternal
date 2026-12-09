@@ -214,7 +214,16 @@ impl BrowserMeshState {
         link: u32,
         agent: crate::embedded::EmbeddedAgent,
         from_node: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        holder: Holder,
     ) -> Option<NodeBridge> {
+        // The host's login rules, re-read for every pair each time a revision is applied.
+        let rules = self.terminals.as_ref().map(|terminals| {
+            let ends = Arc::clone(terminals.remote_hosts().grant_keys().ends());
+            RuleWatch {
+                applied: ends.subscribe_applied(),
+                ends,
+            }
+        });
         let mut bridges = self
             .bridges
             .lock()
@@ -223,7 +232,7 @@ impl BrowserMeshState {
             Some(bridge) if !bridge.commands.is_closed() => bridge.clone(),
             _ => {
                 let peer = self.relay.attach_local_peer(HostId(host))?;
-                let bridge = NodeBridge::start(peer, Arc::clone(&self.bridges), host);
+                let bridge = NodeBridge::start(peer, Arc::clone(&self.bridges), host, rules);
                 bridges.insert(host, bridge.clone());
                 bridge
             }
@@ -235,6 +244,7 @@ impl BrowserMeshState {
                 link,
                 agent,
                 from_node,
+                holder,
             })
             .ok()?;
         Some(bridge)
@@ -479,6 +489,10 @@ async fn issue_for_node(
         opened.link,
         agent.clone(),
         from_node,
+        Holder {
+            person: lease.user.to_owned(),
+            session: terminal.session,
+        },
     ) else {
         close_node(agent, opened.link).await;
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -610,9 +624,31 @@ enum BridgeCommand {
         link: u32,
         agent: crate::embedded::EmbeddedAgent,
         from_node: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        holder: Holder,
     },
     /// Stop carrying `token` before it linked (its lease could not be signed).
     Remove(Token),
+}
+
+/// Whose terminal a pair carries, so the bridge can ask whether the host's login rules still
+/// allow it (#580 Q4).
+#[cfg(feature = "remote")]
+#[derive(Clone)]
+pub(crate) struct Holder {
+    /// The signed-in person (their user id).
+    pub(crate) person: String,
+    /// The terminal session the link opened or attached.
+    pub(crate) session: uuid::Uuid,
+}
+
+/// The login rules a bridge follows: a receiver that changes each time a rule revision has been
+/// applied, and the record that answers whether a person may still use a shell's account.
+#[cfg(feature = "remote")]
+pub(crate) struct RuleWatch {
+    /// Changes once per applied revision (`NodeEnds::subscribe_applied`).
+    pub(crate) applied: tokio::sync::watch::Receiver<i64>,
+    /// Answers `account_verdict`, the same question the server path asks of its terminals.
+    pub(crate) ends: Arc<crate::node_sign_in::NodeEnds>,
 }
 
 /// The relay bridge of one target node: its handle.
@@ -625,11 +661,18 @@ pub(crate) struct NodeBridge {
 
 impl NodeBridge {
     /// Start the bridge task that owns `peer`, the node's place in the relay table, as the
-    /// bridge of `host` in `registry` (which the task leaves once it carries no pair).
-    fn start(peer: LocalRelayPeer, registry: Bridges, host: [u8; 16]) -> Self {
+    /// bridge of `host` in `registry` (which the task leaves once it carries no pair). With
+    /// `rules`, every applied login-rule revision ends the pairs the rules no longer allow.
+    #[cfg(feature = "remote")]
+    fn start(
+        peer: LocalRelayPeer,
+        registry: Bridges,
+        host: [u8; 16],
+        rules: Option<RuleWatch>,
+    ) -> Self {
         let (commands, receiver) = tokio::sync::mpsc::channel(64);
         let id = NEXT_BRIDGE.fetch_add(1, Ordering::Relaxed);
-        tokio::spawn(run_bridge(peer, receiver, registry, host, id));
+        tokio::spawn(run_bridge(peer, receiver, registry, host, id, rules));
         Self { commands, id }
     }
 
@@ -642,6 +685,7 @@ impl NodeBridge {
         link: u32,
         agent: crate::embedded::EmbeddedAgent,
         from_node: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        holder: Holder,
     ) -> bool {
         self.commands
             .try_send(BridgeCommand::Add {
@@ -649,6 +693,7 @@ impl NodeBridge {
                 link,
                 agent,
                 from_node,
+                holder,
             })
             .is_ok()
     }
@@ -673,6 +718,8 @@ struct Pair {
     to_browser: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     /// Stops that writer task.
     writer: Option<tokio::task::AbortHandle>,
+    /// Whose terminal this is, checked again whenever the host's login rules change.
+    holder: Holder,
     /// When the pair must have linked by.
     deadline: tokio::time::Instant,
     /// Stops the task that reads the node's datagrams for this pair.
@@ -681,19 +728,28 @@ struct Pair {
 
 /// Copy datagrams between the relay table and the node's links until no lease uses the bridge
 /// any more. Datagrams from a node reach the loop through one shared queue so the relay peer has
-/// one owner.
+/// one owner. With `rules`, each applied login-rule revision ends the pairs whose terminal the
+/// person's rules no longer allow, as the server path ends its own terminal streams (#580 Q4).
+#[cfg(feature = "remote")]
 async fn run_bridge(
     mut peer: LocalRelayPeer,
     mut commands: tokio::sync::mpsc::Receiver<BridgeCommand>,
     registry: Bridges,
     host: [u8; 16],
     id: u64,
+    rules: Option<RuleWatch>,
 ) {
-    #[cfg(feature = "remote")]
     {
         let (to_relay, mut from_nodes) = tokio::sync::mpsc::channel::<(Token, Vec<u8>)>(512);
         let mut pairs: HashMap<Token, Pair> = HashMap::new();
         let mut by_relay: HashMap<u32, Token> = HashMap::new();
+        // Pairs a rule check found withdrawn. The checks run in their own task, so a slow
+        // database read never holds up the datagrams of other pairs.
+        let (withdraw, mut withdrawn) = tokio::sync::mpsc::channel::<Token>(64);
+        let (mut applied, ends) = match rules {
+            Some(rules) => (Some(rules.applied), Some(rules.ends)),
+            None => (None, None),
+        };
         loop {
             if pairs.is_empty() {
                 // Idle: leave unless a pair is already on its way. New pairs are handed over
@@ -721,9 +777,9 @@ async fn run_bridge(
             tokio::select! {
                 command = commands.recv() => match command {
                     None => break,
-                    Some(BridgeCommand::Add { token, link, agent, mut from_node }) => {
+                    Some(BridgeCommand::Add { token, link, agent, mut from_node, holder }) => {
                         if !peer.link(token) {
-                            close_pair(Pair { link, agent, relay: None, to_browser: None, writer: None, deadline: tokio::time::Instant::now(), reader: tokio::spawn(async {}).abort_handle() });
+                            close_pair(Pair { link, agent, relay: None, to_browser: None, writer: None, holder, deadline: tokio::time::Instant::now(), reader: tokio::spawn(async {}).abort_handle() });
                             continue;
                         }
                         let forward = to_relay.clone();
@@ -737,7 +793,7 @@ async fn run_bridge(
                             let _ = forward.send((token, Vec::new())).await;
                         })
                         .abort_handle();
-                        pairs.insert(token, Pair { link, agent, relay: None, to_browser: None, writer: None, deadline: tokio::time::Instant::now() + LINK_TIME, reader });
+                        pairs.insert(token, Pair { link, agent, relay: None, to_browser: None, writer: None, holder, deadline: tokio::time::Instant::now() + LINK_TIME, reader });
                     }
                     Some(BridgeCommand::Remove(token)) => {
                         if let Some(pair) = pairs.remove(&token) {
@@ -746,6 +802,49 @@ async fn run_bridge(
                         }
                     }
                 },
+                changed = async {
+                    match applied.as_mut() {
+                        Some(applied) => applied.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let (Ok(()), Some(ends)) = (changed, ends.as_ref()) else {
+                        // No rule engine any more: nothing will be applied again.
+                        applied = None;
+                        continue;
+                    };
+                    // The same question the server path asks of its terminal streams: does the
+                    // person's rule set, read now, still allow the account this shell runs as?
+                    // A verdict that could not be read changes nothing until the next revision.
+                    let checks: Vec<(Token, Holder)> =
+                        pairs.iter().map(|(token, pair)| (*token, pair.holder.clone())).collect();
+                    let ends = Arc::clone(ends);
+                    let withdraw = withdraw.clone();
+                    let host = uuid::Uuid::from_bytes(host);
+                    tokio::spawn(async move {
+                        for (token, holder) in checks {
+                            let verdict = ends
+                                .account_verdict(&holder.person, host, holder.session.into_bytes())
+                                .await;
+                            if verdict == Some(false) && withdraw.send(token).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Some(token) = withdrawn.recv() => {
+                    // The host's login rules no longer allow this terminal: end it, as the server
+                    // path ends a stream whose rule was withdrawn. The browser falls back, and
+                    // the server path refuses it under the same rules.
+                    if let Some(pair) = pairs.remove(&token) {
+                        if let Some(id) = pair.relay {
+                            by_relay.remove(&id.0);
+                        }
+                        eprintln!("Browser mesh link {} ended: the host's login rules changed", pair.link);
+                        let _ = peer.unlink(token);
+                        close_pair(pair);
+                    }
+                }
                 event = peer.recv() => match event {
                     None => break,
                     Some(LocalRelayEvent::Notice(Notice::Linked { token, id })) => {
@@ -853,10 +952,6 @@ async fn run_bridge(
         }
         drop(peer);
         drop(bridges);
-    }
-    #[cfg(not(feature = "remote"))]
-    {
-        let _ = (&mut peer, &mut commands, registry, host, id);
     }
 }
 
@@ -1579,6 +1674,15 @@ mod tests {
         server.abort();
     }
 
+    /// A pair holder for bridge tests that do not check login rules.
+    #[cfg(feature = "remote")]
+    fn holder() -> Holder {
+        Holder {
+            person: uuid::Uuid::nil().to_string(),
+            session: uuid::Uuid::nil(),
+        }
+    }
+
     /// Wait until `browser` hears that its pair linked.
     #[cfg(feature = "remote")]
     async fn linked(browser: &mut LocalRelayPeer) {
@@ -1619,9 +1723,10 @@ mod tests {
                 relay.attach_local_peer(HostId([1; 16])).unwrap(),
                 Arc::clone(&registry),
                 [1; 16],
+                None,
             );
-            assert!(bridge.add(Token([2; 16]), 2, agent.clone(), stalled_rx));
-            assert!(bridge.add(Token([3; 16]), 3, agent.clone(), live_rx));
+            assert!(bridge.add(Token([2; 16]), 2, agent.clone(), stalled_rx, holder()));
+            assert!(bridge.add(Token([3; 16]), 3, agent.clone(), live_rx, holder()));
             bridges.insert([1; 16], bridge);
         }
         assert!(stalled.link(Token([2; 16])));
@@ -1678,8 +1783,9 @@ mod tests {
                 relay.attach_local_peer(HostId([1; 16])).unwrap(),
                 Arc::clone(&registry),
                 [1; 16],
+                None,
             );
-            assert!(bridge.add(Token([2; 16]), 2, agent, node_rx));
+            assert!(bridge.add(Token([2; 16]), 2, agent, node_rx, holder()));
             bridges.insert([1; 16], bridge);
         }
         assert!(browser.link(Token([2; 16])));
@@ -1702,5 +1808,113 @@ mod tests {
             relay.attach_local_peer(HostId([1; 16])).is_some(),
             "the host's relay place is free for a fresh bridge"
         );
+    }
+
+    /// When the host's login rules change, a mesh terminal whose account the person may no
+    /// longer use ends, as a server-path terminal does, while one whose account is still allowed
+    /// keeps flowing (#580 Q4, owner 2026-12-09: "yup"). Before, a mesh terminal outlived every
+    /// rule change until its tab closed.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn a_login_rule_change_ends_the_mesh_terminals_it_withdraws() {
+        let (auth, person, _, _) = test_auth_and_session().await;
+        let pool = auth.pool().clone();
+        let host = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES (?,?,'rootful',0,unixepoch())")
+            .bind(host.as_bytes().as_slice())
+            .bind(&person)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Two shells: one runs as "kayg", one as "other"; the person may use both for now.
+        let (kayg, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for (session, account) in [(kayg, "kayg"), (other, "other")] {
+            sqlx::query("INSERT INTO node_shells(session,host,person,account,created_at) VALUES (?,?,?,?,unixepoch())")
+                .bind(session.as_bytes().as_slice())
+                .bind(host.as_bytes().as_slice())
+                .bind(&person)
+                .bind(account)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let allow = |account: &'static str| {
+            let pool = pool.clone();
+            let person = person.clone();
+            async move {
+                sqlx::query("INSERT INTO login_rules (subject, account_kind, account, host_id, created_at) VALUES (?, 'named', ?, NULL, unixepoch())")
+                    .bind(&person)
+                    .bind(account)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        sqlx::query("DELETE FROM login_rules WHERE subject=?")
+            .bind(&person)
+            .execute(&pool)
+            .await
+            .unwrap();
+        allow("kayg").await;
+        allow("other").await;
+
+        let ends = crate::node_sign_in::NodeEnds::on(pool.clone());
+        let (revision, applied) = tokio::sync::watch::channel(0_i64);
+        let relay = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let registry = Bridges::default();
+        let (local, _node_end) = tokio::net::UnixStream::pair().unwrap();
+        let agent = crate::embedded::EmbeddedAgent::from_test_socket(local);
+        let mut withdrawn = relay.attach_local_peer(HostId([2; 16])).unwrap();
+        let mut kept = relay.attach_local_peer(HostId([3; 16])).unwrap();
+        let (withdrawn_tx, withdrawn_rx) = tokio::sync::mpsc::channel(8);
+        let (kept_tx, kept_rx) = tokio::sync::mpsc::channel(8);
+        {
+            let mut bridges = registry.lock().unwrap();
+            let bridge = NodeBridge::start(
+                relay.attach_local_peer(HostId(host.into_bytes())).unwrap(),
+                Arc::clone(&registry),
+                host.into_bytes(),
+                Some(RuleWatch { applied, ends }),
+            );
+            let holder = |session| Holder {
+                person: person.clone(),
+                session,
+            };
+            assert!(bridge.add(Token([2; 16]), 2, agent.clone(), withdrawn_rx, holder(kayg)));
+            assert!(bridge.add(Token([3; 16]), 3, agent, kept_rx, holder(other)));
+            bridges.insert(host.into_bytes(), bridge);
+        }
+        assert!(withdrawn.link(Token([2; 16])));
+        assert!(kept.link(Token([3; 16])));
+        linked(&mut withdrawn).await;
+        linked(&mut kept).await;
+
+        // The owner takes "kayg" away; the rule engine applies the new revision.
+        sqlx::query("DELETE FROM login_rules WHERE subject=? AND account='kayg'")
+            .bind(&person)
+            .execute(&pool)
+            .await
+            .unwrap();
+        revision.send(1).unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), withdrawn_tx.closed())
+            .await
+            .expect("the withdrawn terminal ends on the node");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !matches!(
+                withdrawn.recv_notice().await,
+                Some(Notice::Unlinked { .. }) | None
+            ) {}
+        })
+        .await
+        .expect("the withdrawn terminal's browser is unlinked");
+        // The terminal whose account is still allowed keeps flowing.
+        kept_tx.send(b"still here".to_vec()).await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), kept.recv_datagram())
+            .await
+            .expect("the allowed terminal keeps flowing")
+            .unwrap();
+        assert_eq!(&got[4..], b"still here");
+        assert!(!kept_tx.is_closed());
     }
 }
