@@ -33,7 +33,7 @@ import {
   type MeshPeerSocket,
   type NodePin,
 } from "../../../packages/browser-peer/src/index";
-import { verifyRoster, type RosterPage, type VerifiedRoster } from "../../../packages/browser-peer/src/roster";
+import { sameRoster, verifyRoster, type RosterPage, type VerifiedRoster } from "../../../packages/browser-peer/src/roster";
 import { post } from "./auth";
 // Re-exported so the window code reaches the stop's copy through this on-demand chunk only.
 export { identityUnconfirmedRefusal } from "./terminal-refusal";
@@ -209,6 +209,14 @@ function uuidBytes(hostId: string): Uint8Array {
   return Uint8Array.from({ length: 16 }, (_, i) => Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16));
 }
 
+/** What a roster check found for one host: the verified generation and the host's key, if listed. */
+export interface RosterKey {
+  /** The verified roster generation. */
+  generation: number;
+  /** The node identity key the roster lists for the host, or `undefined` when it does not list it. */
+  nodeIdentity: Uint8Array | undefined;
+}
+
 /**
  * What opening a mesh socket depends on. The defaults are the real roster check, first-key pin and
  * socket; tests pass stand-ins to check the stop rules without IndexedDB, WASM or a relay.
@@ -216,8 +224,8 @@ function uuidBytes(hostId: string): Uint8Array {
 export interface MeshOpenDeps {
   /** The anchor this browser trusts, or `undefined` when it has none (roster mode off). */
   trustedAnchor(): Promise<Uint8Array | undefined>;
-  /** Verify the roster from `anchor` and save a newer copy; throws a refusal or a fetch error. */
-  checkRoster(anchor: Uint8Array, signal: AbortSignal): Promise<VerifiedRoster>;
+  /** Verify the roster from `anchor` and look up `hostId` (16 bytes); throws a refusal or a fetch error. */
+  rosterKey(anchor: Uint8Array, hostId: Uint8Array, signal: AbortSignal): Promise<RosterKey>;
   /** The first key the server names for a host, kept for the tab (roster mode off only). */
   firstPin(hostId: string, signal: AbortSignal): Promise<NodePin>;
   /** Open the mesh socket. */
@@ -226,26 +234,40 @@ export interface MeshOpenDeps {
   status?: RosterPinStatus;
 }
 
-/** The real roster check: load the verifier, catch up from the saved copy, and keep what verified. */
-async function checkRoster(anchor: Uint8Array, signal: AbortSignal): Promise<VerifiedRoster> {
+/**
+ * The roster this tab verified last (#580 review P2.7). Kept for the life of the tab so an open
+ * whose check finds no change does no database read of the saved copy and no WASM work: one small
+ * request, then a map lookup. A newer roster replaces it; the old one is freed then.
+ */
+let verified: VerifiedRoster | undefined;
+
+/**
+ * The real roster check: load the verifier, catch up from the tab's last roster (or the saved copy
+ * on the first open), keep what verified, and look up the host. The lookup happens before any
+ * further wait, so a concurrent check cannot free the roster under it.
+ */
+async function rosterKey(anchor: Uint8Array, hostId: Uint8Array, signal: AbortSignal): Promise<RosterKey> {
   await loadBrowserPeerWasm(undefined, undefined, signal);
-  const saved = await savedRoster();
+  const reuse = verified && sameRoster(verified.saved.anchor, anchor) ? verified : undefined;
+  const saved = reuse?.saved ?? (await savedRoster());
   const roster = await verifyRoster({
     anchor,
     ...(saved ? { saved } : {}),
+    ...(reuse ? { current: reuse } : {}),
     fetchPage: (after) => post<RosterPage>("roster", after === undefined ? {} : { after }, {}, signal),
   });
-  try {
-    if (roster.saved !== saved) await keepVerifiedRoster(roster.saved);
-  } catch (error) {
-    roster.release();
-    throw error;
+  const found = { generation: roster.generation, nodeIdentity: roster.nodeIdentity(hostId) };
+  if (roster !== verified) {
+    const previous = verified;
+    verified = roster;
+    previous?.release();
   }
-  return roster;
+  if (roster.saved !== saved) await keepVerifiedRoster(roster.saved);
+  return found;
 }
 
 /** The production dependencies of {@link openToHost}. */
-const realDeps: MeshOpenDeps = { trustedAnchor, checkRoster, firstPin: pinFor, open: openMeshPeerSocket };
+const realDeps: MeshOpenDeps = { trustedAnchor, rosterKey, firstPin: pinFor, open: openMeshPeerSocket };
 
 /** Whether `error` is a cancellation (hide, dispose, switch-off), which is never a stop. */
 function isAbort(error: unknown): boolean {
@@ -253,36 +275,31 @@ function isAbort(error: unknown): boolean {
 }
 
 /**
- * The node key for `hostId` from the roster this tab verified, or `undefined` when roster mode is
- * off (no anchor at all).
+ * The node key for `hostId` from the roster this tab verified (roster mode: this browser holds
+ * `anchor`).
  *
- * Every open re-checks: it asks the server for changes after the saved generation (one small
- * request when nothing changed) and verifies them in WASM. With an anchor, anything but a
- * cancellation that keeps the check from naming a key throws {@link MeshIdentityStop}: a refused
- * roster (`tampered`, `rollback`, `missing`, `malformed`), a roster request the server fails (else
- * failing it would be a way around the check), and a host the roster does not list. The status
- * says `verified` only when the key came from the roster.
+ * Every open re-checks: it asks the server for changes after the tab's generation (one small
+ * request when nothing changed) and verifies only those in WASM. Anything but a cancellation that
+ * keeps the check from naming a key throws {@link MeshIdentityStop}: a refused roster (`tampered`,
+ * `rollback`, `missing`, `malformed`), a roster request the server fails (else failing it would be
+ * a way around the check), and a host the roster does not list. The status says `verified` only
+ * when the key came from the roster; `lastCheckMs` runs from `started`, before the anchor read.
  */
-async function rosterPinFor(hostId: string, signal: AbortSignal, deps: MeshOpenDeps): Promise<NodePin | undefined> {
-  const status = deps.status ?? rosterStatus();
-  const anchor = await deps.trustedAnchor();
-  if (!anchor) {
-    status.last = "off";
-    return undefined;
-  }
-  const started = performance.now();
+async function rosterPinFor(
+  hostId: string,
+  anchor: Uint8Array,
+  signal: AbortSignal,
+  deps: MeshOpenDeps,
+  status: RosterPinStatus,
+  started: number,
+): Promise<NodePin> {
   try {
-    const roster = await deps.checkRoster(anchor, signal);
-    try {
-      status.generation = roster.generation;
-      const nodeHostId = uuidBytes(hostId);
-      const nodeIdentity = roster.nodeIdentity(nodeHostId);
-      if (!nodeIdentity) throw new MeshIdentityStop("unlisted");
-      status.last = "verified";
-      return { nodeHostId, nodeIdentity };
-    } finally {
-      roster.release();
-    }
+    const nodeHostId = uuidBytes(hostId);
+    const found = await deps.rosterKey(anchor, nodeHostId, signal);
+    status.generation = found.generation;
+    if (!found.nodeIdentity) throw new MeshIdentityStop("unlisted");
+    status.last = "verified";
+    return { nodeHostId, nodeIdentity: found.nodeIdentity };
   } catch (error) {
     status.last = error instanceof Error ? error.message : String(error);
     if (error instanceof MeshIdentityStop || isAbort(error) || signal.aborted) throw error;
@@ -295,8 +312,11 @@ async function rosterPinFor(hostId: string, signal: AbortSignal, deps: MeshOpenD
 /**
  * Open one mesh socket to `hostId`, attaching `sessionId` when the terminal already has one.
  *
- * A node that cannot prove a rostered key is a {@link MeshIdentityStop}; for a tab without an
- * anchor it stays an ordinary failure with the usual fallback. Exported for tests, which pass `deps`.
+ * In roster mode the check runs alongside the lease request and gates the relay connection, so it
+ * adds no round trip of its own (#580 review P2.7); a stop ends the open with
+ * {@link MeshIdentityStop}, and so does a node that cannot prove the rostered key. Without an
+ * anchor, the first key the server names is used and a proof failure stays an ordinary failure
+ * with the usual fallback. Exported for tests, which pass `deps`.
  */
 export async function openToHost(
   hostId: string,
@@ -304,17 +324,21 @@ export async function openToHost(
   signal: AbortSignal,
   deps: MeshOpenDeps = realDeps,
 ): Promise<MeshPeerSocket> {
-  const rostered = await rosterPinFor(hostId, signal, deps);
-  const pin = rostered ?? (await deps.firstPin(hostId, signal));
+  const status = deps.status ?? rosterStatus();
+  const started = performance.now();
+  const anchor = await deps.trustedAnchor();
+  const session = sessionId ? { sessionId } : {};
+  if (!anchor) {
+    status.last = "off";
+    return deps.open({ signal, targetHostId: hostId, ...(await deps.firstPin(hostId, signal)), ...session });
+  }
+  const nodePin = rosterPinFor(hostId, anchor, signal, deps, status, started);
+  // The open reports the pin's failure itself; this keeps an early one from also being unhandled.
+  nodePin.catch(() => undefined);
   try {
-    return await deps.open({
-      signal,
-      targetHostId: hostId,
-      ...pin,
-      ...(sessionId ? { sessionId } : {}),
-    });
+    return await deps.open({ signal, targetHostId: hostId, nodePin, ...session });
   } catch (error) {
-    if (rostered && error instanceof NodeIdentityRefusedError) throw new MeshIdentityStop("proof", error);
+    if (error instanceof NodeIdentityRefusedError) throw new MeshIdentityStop("proof", error);
     throw error;
   }
 }

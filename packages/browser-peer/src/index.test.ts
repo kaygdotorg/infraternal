@@ -185,6 +185,24 @@ describe("browser-peer hardening (#580)", () => {
     expect(observedAbort).toBe(true);
   });
 
+  test("openMeshPeerSocket ends at once with a pin check's own error, aborting the requests in flight (#580 review P2.7)", async () => {
+    const stop = new Error("roster stop");
+    let observedAbort = false;
+    const stalledFetch: typeof fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          observedAbort = true;
+          reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+        });
+      })) as typeof fetch;
+    let failPin!: (error: unknown) => void;
+    const nodePin = new Promise<never>((_resolve, reject) => { failPin = reject; });
+    const opening = openMeshPeerSocket({ wasmUrl: "https://test.example/peer.wasm", fetchImpl: stalledFetch, timeoutMs: 5_000, nodePin });
+    queueMicrotask(() => failPin(stop));
+    await expect(opening).rejects.toBe(stop);
+    expect(observedAbort).toBe(true);
+  });
+
   test("MeshPeerSocket arms zero idle timers and normalizes close(1006)/close(1011) on teardown", () => {
     const closedCodes: number[] = [];
     const strictWs = {

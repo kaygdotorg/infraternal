@@ -13,7 +13,7 @@ import {
   type RosterPinStatus,
 } from "./browser-peer.on-demand";
 import { NodeIdentityRefusedError, type MeshPeerSocket } from "../../../packages/browser-peer/src/index";
-import { RosterRefusedError, type VerifiedRoster } from "../../../packages/browser-peer/src/roster";
+import { RosterRefusedError } from "../../../packages/browser-peer/src/roster";
 
 describe("per-terminal browser mesh route labels and wake guard (#580)", () => {
   test("isolates mesh route label to the terminal window riding the mesh peer", () => {
@@ -52,18 +52,6 @@ describe("per-terminal browser mesh route labels and wake guard (#580)", () => {
   });
 });
 
-/** A stand-in verified roster that lists `members` (host UUID to key). */
-function fakeRoster(members: Record<string, Uint8Array>): VerifiedRoster {
-  const keys = new Map(Object.entries(members).map(([id, key]) => [id.replaceAll("-", ""), key]));
-  const hex = (bytes: Uint8Array): string => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-  return {
-    generation: 3,
-    saved: { anchor: new Uint8Array(108), checkpoint: new Uint8Array(), pin: new Uint8Array(), generation: 3 },
-    nodeIdentity: (hostId) => keys.get(hex(hostId)),
-    release: () => {},
-  };
-}
-
 /** A host the stand-in roster lists. */
 const HOST = "0b9f8c2e-4a51-4f0e-9d3a-6c1e2b7a8f10";
 /** A host the stand-in roster does not list. */
@@ -71,7 +59,10 @@ const OTHER = "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
 /** The key the stand-in roster lists for {@link HOST}. */
 const KEY = new Uint8Array([7, 7, 7]);
 
-/** Dependencies that record what ran; `anchor` switches roster mode on. */
+/** The 16 bytes of {@link HOST}, as the roster lookup receives them. */
+const HOST_BYTES = Uint8Array.from(HOST.replaceAll("-", "").match(/../g)!, (pair) => Number.parseInt(pair, 16));
+
+/** Dependencies that record what ran; `anchor: false` switches roster mode off. */
 function deps(over: Partial<MeshOpenDeps> & { anchor?: boolean } = {}): MeshOpenDeps & { calls: string[]; status: RosterPinStatus } {
   const calls: string[] = [];
   const status: RosterPinStatus = { last: "off", generation: undefined, lastCheckMs: undefined, adoptCode: async () => false, code: async () => undefined };
@@ -79,9 +70,19 @@ function deps(over: Partial<MeshOpenDeps> & { anchor?: boolean } = {}): MeshOpen
     calls,
     status,
     trustedAnchor: async () => (over.anchor === false ? undefined : new Uint8Array(108)),
-    checkRoster: over.checkRoster ?? (async () => { calls.push("roster"); return fakeRoster({ [HOST]: KEY }); }),
+    rosterKey: over.rosterKey ?? (async (_anchor, hostId) => {
+      await null; // the roster request is in flight; the answer is recorded when it lands
+      calls.push("roster");
+      return { generation: 3, nodeIdentity: hostId.every((b, i) => b === HOST_BYTES[i]) ? KEY : undefined };
+    }),
     firstPin: over.firstPin ?? (async () => { calls.push("first-pin"); return { nodeHostId: new Uint8Array(16), nodeIdentity: new Uint8Array([9]) }; }),
-    open: over.open ?? (async (options) => { calls.push(`open:${[...(options.nodeIdentity ?? [])].join(",")}`); return {} as MeshPeerSocket; }),
+    // Like the real open: the lease would run now, and the relay waits for the pin.
+    open: over.open ?? (async (options) => {
+      calls.push("lease");
+      const pin = options.nodePin ? await options.nodePin : options;
+      calls.push(`open:${[...(pin.nodeIdentity ?? [])].join(",")}`);
+      return {} as MeshPeerSocket;
+    }),
   };
 }
 
@@ -91,8 +92,10 @@ describe("roster mode fails closed (#580 JPIN review P1.1, P1.4, D491)", () => {
   test("a rostered host opens with the roster's key and the status says verified", async () => {
     const d = deps();
     await openToHost(HOST, undefined, signal, d);
-    expect(d.calls).toEqual(["roster", "open:7,7,7"]);
+    // The lease starts before the roster check answers: the check adds no round trip of its own.
+    expect(d.calls).toEqual(["lease", "roster", "open:7,7,7"]);
     expect(d.status.last).toBe("verified");
+    expect(d.status.lastCheckMs).toBeGreaterThanOrEqual(0);
   });
 
   test("with an anchor, a host missing from the roster stops without asking the server for a key", async () => {
@@ -100,23 +103,23 @@ describe("roster mode fails closed (#580 JPIN review P1.1, P1.4, D491)", () => {
     const error = await openToHost(OTHER, undefined, signal, d).catch((e) => e);
     expect(error).toBeInstanceOf(MeshIdentityStop);
     expect((error as MeshIdentityStop).reason).toBe("unlisted");
-    expect(d.calls).toEqual(["roster"]);
+    expect(d.calls).toEqual(["lease", "roster"]);
     expect(d.status.last).not.toBe("verified");
   });
 
-  test("a refused roster or a failed roster request stops; neither opens anything", async () => {
+  test("a refused roster or a failed roster request stops before the relay; nothing opens with a key", async () => {
     for (const failure of [new RosterRefusedError("tampered", "forged"), new Error("HTTP 500")]) {
-      const d = deps({ checkRoster: async () => { throw failure; } });
+      const d = deps({ rosterKey: async () => { throw failure; } });
       const error = await openToHost(HOST, undefined, signal, d).catch((e) => e);
       expect(error).toBeInstanceOf(MeshIdentityStop);
       expect((error as MeshIdentityStop).reason).toBe("refused");
-      expect(d.calls).toEqual([]);
+      expect(d.calls).toEqual(["lease"]);
     }
   });
 
   test("a cancelled check is a cancellation, not a stop", async () => {
     const abort = new DOMException("hidden", "AbortError");
-    const error = await openToHost(HOST, undefined, signal, deps({ checkRoster: async () => { throw abort; } })).catch((e) => e);
+    const error = await openToHost(HOST, undefined, signal, deps({ rosterKey: async () => { throw abort; } })).catch((e) => e);
     expect(error).toBe(abort);
   });
 
@@ -133,5 +136,6 @@ describe("roster mode fails closed (#580 JPIN review P1.1, P1.4, D491)", () => {
     expect(error).toBe(refused);
     expect(d.calls).toEqual(["first-pin"]);
     expect(d.status.last).toBe("off");
+    expect(d.status.lastCheckMs).toBeUndefined();
   });
 });

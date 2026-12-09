@@ -179,4 +179,30 @@ describe("tab roster pin (#580 JPIN)", () => {
     expect(higherAnchor(high, low)).toBe(high);
     expect(() => anchorFloor(high)).toThrow(RosterRefusedError);
   });
+
+  test("the tab's last roster is reused with no WASM work when nothing changed, and only new changes verify (#580 review P2.7)", async () => {
+    const first = await verifyRoster({ anchor: bytes(vector.anchor), fetchPage: server(vector.changes.slice(0, 2)) });
+    /** A verifier that must not be built: reuse means no WASM construction at all. */
+    class Unused { constructor() { throw new Error("verifier built"); } }
+    const asked: Array<number | undefined> = [];
+    const same = await verifyRoster({
+      anchor: bytes(vector.anchor),
+      saved: first.saved,
+      current: first,
+      fetchPage: async (after) => { asked.push(after); return server(vector.changes.slice(0, 2))(after); },
+      RosterPinImpl: Unused as unknown as NonNullable<Parameters<typeof verifyRoster>[0]["RosterPinImpl"]>,
+    });
+    expect(same).toBe(first);
+    expect(asked).toEqual([2]);
+    // A raised floor above the tab's roster is not answered from memory.
+    const raised = await verifyRoster({ anchor: withFloor(bytes(vector.anchor), 3), saved: first.saved, current: first, fetchPage: server(vector.changes.slice(0, 2)) })
+      .catch((e) => e);
+    expect((raised as RosterRefusedError).kind).toBe("rollback");
+    // A new change verifies on top of the tab's copy.
+    const next = await verifyRoster({ anchor: bytes(vector.anchor), saved: first.saved, current: first, fetchPage: server(vector.changes) });
+    expect(next).not.toBe(first);
+    expect(next.generation).toBe(3);
+    first.release();
+    next.release();
+  });
 });

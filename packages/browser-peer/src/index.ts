@@ -246,6 +246,13 @@ export interface MeshPeerOptions {
    * refuses at once.
    */
   nodeHostId?: Uint8Array;
+  /**
+   * The pin ({@link nodeHostId} and {@link nodeIdentity}) as a promise, for a caller that is still
+   * checking it: the lease request runs meanwhile, and the open waits for the pin before it
+   * connects to the relay, so no post-quantum exchange starts without it. A rejection ends the
+   * open with that same error, at once. Used instead of the two fields above.
+   */
+  nodePin?: Promise<NodePin>;
 }
 
 /**
@@ -798,16 +805,9 @@ export class MeshPeerSocket {
  * caller can fall back to `/v1/ws`.
  */
 export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise<MeshPeerSocket> {
-  const nodeIdentity = options.nodeIdentity;
-  if (nodeIdentity?.length !== NODE_IDENTITY_BYTES) {
-    // D434/D449: never build a tunnel the node has not proved with its roster key. Refuse before
-    // any network request so a browser without the roster pin costs nothing.
-    throw new Error("Browser mesh needs the node's pinned roster identity key (#580)");
-  }
-  const nodeHostId = options.nodeHostId;
-  if (nodeHostId?.length !== NODE_HOST_ID_BYTES) {
-    throw new Error("Browser mesh needs the pinned roster host ID with the identity key (#580)");
-  }
+  // D434/D449: never build a tunnel the node has not proved with its roster key. A pin given
+  // directly is checked before any network request, so a browser without it costs nothing.
+  if (!options.nodePin) checkPin(options);
   const timeoutMs = options.timeoutMs ?? CONNECT_TIMEOUT_MS;
   const combinedController = new AbortController();
   const onExternalAbort = (): void => {
@@ -821,6 +821,12 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     combinedController.abort(new Error("Browser mesh handshake timed out"));
   }, timeoutMs);
   const signal = combinedController.signal;
+  // A pin still being checked: its failure ends the open at once, with its own error.
+  let pinError: { error: unknown } | undefined;
+  options.nodePin?.catch((error: unknown) => {
+    pinError = { error };
+    combinedController.abort(error);
+  });
 
   let localKey: LocalKey | undefined;
   let ws: WebSocket | undefined;
@@ -865,6 +871,10 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     const leaseData = (await raceWithSignal(leaseResp.json(), signal)) as BrowserLeaseResponse;
     throwIfAborted(signal);
     const leaseMs = performance.now() - leaseStart;
+
+    // The pin gates everything from here on: the relay connection and the post-quantum exchange.
+    const { nodeHostId, nodeIdentity } = checkPin(options.nodePin ? await raceWithSignal(options.nodePin, signal) : options);
+    throwIfAborted(signal);
 
     const signedLease = fromBase64(leaseData.lease);
     const pairToken = fromBase64(leaseData.pair_token);
@@ -928,12 +938,24 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
     } catch {
       // Ignore teardown errors.
     }
-    throw error;
+    throw pinError ? pinError.error : error;
   } finally {
     connectionSecret?.fill(0);
     globalThis.clearTimeout(deadlineTimer);
     options.signal?.removeEventListener("abort", onExternalAbort);
   }
+}
+
+/** The pin's two parts, checked for size; throws when either is missing (D434, D449). */
+function checkPin(pin: { nodeHostId?: Uint8Array | undefined; nodeIdentity?: Uint8Array | undefined }): NodePin {
+  const { nodeHostId, nodeIdentity } = pin;
+  if (nodeIdentity?.length !== NODE_IDENTITY_BYTES) {
+    throw new Error("Browser mesh needs the node's pinned roster identity key (#580)");
+  }
+  if (nodeHostId?.length !== NODE_HOST_ID_BYTES) {
+    throw new Error("Browser mesh needs the pinned roster host ID with the identity key (#580)");
+  }
+  return { nodeHostId, nodeIdentity };
 }
 
 /** What the relay handshake driver needs from {@link openMeshPeerSocket}. */

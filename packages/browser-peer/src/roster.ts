@@ -14,7 +14,7 @@
  * shown by a trusted device. The caller supplies them.
  */
 import { RosterPin } from "../vendor/infraternal_browser_peer";
-import { fromBase64, rosterRefusal, RosterRefusedError, sameRoster } from "./anchor";
+import { anchorFloor, fromBase64, rosterRefusal, RosterRefusedError, sameRoster } from "./anchor";
 
 /** Changes per server page (`ROSTER_PAGE` in crates/infraternal-server/src/auth/roster.rs). */
 export const ROSTER_PAGE_CHANGES = 256;
@@ -103,6 +103,12 @@ export interface VerifyRosterOptions {
   fetchPage(after: number | undefined): Promise<RosterPage>;
   /** The verifier class; tests may pass a stand-in. Defaults to the WASM `RosterPin`. */
   RosterPinImpl?: typeof RosterPin;
+  /**
+   * The roster this tab verified last, kept in memory, whose `saved` copy is the one passed as
+   * `saved`. When the server has no change after its generation and the anchor's floor is not
+   * above it, it is returned as is, with no WASM work (#580 review P2.7).
+   */
+  current?: VerifiedRoster;
 }
 
 /**
@@ -150,6 +156,8 @@ export async function verifyRoster(options: VerifyRosterOptions): Promise<Verifi
     after = (after ?? 0) + listed.length;
     if (listed.length < ROSTER_PAGE_CHANGES) break;
   }
+  const current = options.current;
+  if (current && changes.length === 0 && saved === current.saved && anchorFloor(anchor) <= current.generation) return current;
   const Impl = options.RosterPinImpl ?? RosterPin;
   let roster: RosterPin;
   try {
