@@ -135,6 +135,12 @@
 /* The first group of any page stands right under the H1 (or its tools), at one distance on every page. */
 .sh-root .sh-content > :is(.ui-kv, .ui-grouped-list):not(:is(.ui-kv, .ui-grouped-list) ~ *) > :first-child > .ui-kv-group:first-child,
 .sh-root .sh-content > :is(.sh-group, .ui-grouped-section):not(:is(.sh-group, .ui-grouped-section, .ui-sp) ~ *) > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
+/* D427 for pages that wrap their groups: a Settings page puts its groups one or two wrappers deep (a panel and its section), or sets a heading straight in the content (Appearance).
+   Whatever the depth, a heading that is the first thing on the page stands on the content edge, like the heading of any other page (#803). Every wrapper on the way must itself be a first child, so a
+   heading under another group, a toolbar or a note keeps its usual room above. One rule for all pages: a new Settings page needs no line here. */
+.sh-root .sh-content > :is(.ui-kv-group, .ui-ts-title):first-child,
+.sh-root .sh-content > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.ui-kv-group, .ui-ts-title):first-child,
+.sh-root .sh-content > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
 .sh-root .ui-grouped-section + .ui-grouped-section { margin-top: 0; }
 .sh-root .sh-content > .sh-approval-banner { margin: 0 0 var(--sh-space-12); padding: var(--sh-space-12) var(--sh-space-16); border-radius: var(--sh-radius, 0.75rem); background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); font-size: var(--text-body); line-height: 1.45; }
 .sh-root .sh-content > .sh-approval-banner[data-state="approved"] { background: color-mix(in oklab, var(--ok) 14%, transparent); }
