@@ -89,10 +89,8 @@
 .sh-sidebar > .ui-sidebar-foot { padding-inline: var(--sh-space-8); padding-bottom: env(safe-area-inset-bottom); box-shadow: none; }
 .sh-sidebar-title { display: none; }
 /* The drag handle: faded and always there, on the sidebar's right edge, level with the items (the owner's sketch). */
-/* The handle floats in the middle of the gap beside the sidebar, never on its border (owner, 2026-12-01): between the
-   rows and the border where the windows are flush, between the border and the first window where they stand apart. */
+/* The handle floats in the middle of the gap between the rows and the sidebar's border, never on the border (owner, 2026-12-01). */
 .sh-sidebar > .sh-sidebar-edge { position: absolute; z-index: var(--z-chrome); top: 0; bottom: 0; right: calc((var(--sh-sidebar-pad) - var(--ui-split-hit)) / 2); }
-.sh-root[data-style="cards"] .sh-sidebar > .sh-sidebar-edge { right: calc((var(--sh-window-gap) + var(--ui-split-hit)) / -2); }
 .sh-root[data-sidebar-closed] .sh-sidebar-edge { display: none; }
 /* The sidebar's toggle is a pill like the other buttons (owner, 2026-12-01), both when it hides and when it shows. */
 .sh-root :is(.sh-sidebar-close, .sh-sidebar-open) { width: var(--sh-control); height: var(--sh-control); border: 1px solid var(--overlay-line); border-radius: var(--r-pill); }
@@ -235,9 +233,6 @@
 :is(.sh-root, .palette) .ui-edge { --ui-edge-blur: 9px; } /* short and soft (D432) */
 /* A top edge (under a window's heading, under the sidebar's wordmark) is lighter still (owner, 2026-12-06: "you made the progressive blur too strong again and why is there a fade at the top again"): 4 px at the strongest, no wash. */
 :is(.sh-root, .palette) .ui-edge[data-side="top"] { --ui-edge-blur: 4px; --ui-edge-wash: 0%; }
-/* An edge at the top or bottom of a window follows the window's rounded corners: it blurs nothing outside them. */
-.sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="top"] { border-radius: var(--sh-radius-window) var(--sh-radius-window) 0 0; }
-.sh-main[data-style="cards"] .sh-column > .ui-window .ui-edge[data-side="bottom"] { border-radius: 0 0 var(--sh-radius-window) var(--sh-radius-window); }
 /* Plain words and buttons of a page take the row text, and a page's parts keep one distance. */
 .sh-root .sh-content > p { margin: 0 0 var(--sh-group-gap); color: var(--ui-text-secondary); font: var(--sh-type-row); }
 .sh-root .sh-content > p:empty, .sh-root .sh-content > p[hidden] { display: none; }
@@ -276,9 +271,6 @@
 .sh-root[data-phone] :is(.sh-content, .sh-live-body) { overscroll-behavior-x: none; }
 .sh-root .ui-window-mark > svg.is-line { fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
 
-.sh-main[data-style="lines"] .sh-column > .ui-window { border-radius: 0; }
-.sh-main[data-style="cards"] .sh-column > .ui-window { border-radius: var(--sh-radius-window); }
-.sh-main[data-style="cards"] .ui-window[data-active] { border-color: color-mix(in oklab, var(--accent) 55%, transparent); }
 /* A window `infraternal windows open` put on screen (D493): a ring that fades in and out on the product ease-out. It never takes the keys. */
 .sh-main .ui-window { transition: border-color calc(var(--t-pop) * var(--ui-motion-scale, 1)) var(--ease-out), box-shadow var(--t-panel) var(--ease-out); }
 .sh-main .ui-window[data-arrived] { box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--accent) 70%, transparent), var(--shadow); }
