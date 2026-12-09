@@ -624,8 +624,11 @@ async fn run_flow(
         }),
     )
     .with_text_message("Open the link to approve sign-in with your passkey.")
-    .with_panel(format!(
-        "{link}\n\nCode    {}\nDevice  {device}\nAccess  {}",
+    // The link is the call to action, so it gets its own card; the details below it are
+    // plain aligned rows that the person compares with what the approval page shows.
+    .with_link_card(link.as_str())
+    .with_body(format!(
+        "Code    {}\nDevice  {device}\nAccess  {}",
         approval.user_code,
         scopes.join(", "),
     ))

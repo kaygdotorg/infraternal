@@ -697,6 +697,17 @@ fn style_field_value(value: &str, role: Option<ColorRole>, depth: ColorDepth) ->
     }
 }
 
+/// Return whether a field holds something the person types or compares, such as an
+/// approval code, so its value is shown in bold (#833).
+fn is_literal_label(label: &str) -> bool {
+    let normalized: String = label
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect();
+    normalized == "code" || normalized.ends_with("usercode") || normalized == "approvalcode"
+}
+
 /// Return whether a value is exactly one HTTP or HTTPS URL with nothing around it.
 fn is_single_url(value: &str) -> bool {
     (value.starts_with("https://") || value.starts_with("http://"))
@@ -925,7 +936,11 @@ fn style_preformatted_line(line: &str, depth: ColorDepth) -> String {
     let value = padded_value.trim_end_matches(' ');
     let trailing = &padded_value[value.len()..];
     let role = role_for_label(label, value);
-    let styled = style_field_value(value, role, depth);
+    let styled = if is_literal_label(label) {
+        bold(value, depth)
+    } else {
+        style_field_value(value, role, depth)
+    };
     let mut output = String::with_capacity(line.len() + styled.len());
     output.push_str(&tone_frame(prefix, depth));
     output.push_str(&content[..label_start]);
@@ -978,7 +993,11 @@ pub fn styled_pairs(
                 output.push_str(&self::label(label, depth));
                 output.push_str(&" ".repeat(label_width - UnicodeWidthStr::width(*label) + GAP));
             }
-            output.push_str(&style_field_value(line, role, depth));
+            if is_literal_label(label) {
+                output.push_str(&bold(line, depth));
+            } else {
+                output.push_str(&style_field_value(line, role, depth));
+            }
             output.push('\n');
         }
     }
@@ -2058,6 +2077,10 @@ mod tests {
         assert_eq!(
             preformatted,
             "  \u{1b}[2mMode\u{1b}[0m  not running\n  \u{1b}[2mMesh\u{1b}[0m  \u{1b}[96mstopped\u{1b}[0m\n"
+        );
+        assert_eq!(
+            style_preformatted("Code    K7QM\n", ColorDepth::Ansi16),
+            "\u{1b}[2mCode\u{1b}[0m    \u{1b}[1mK7QM\u{1b}[0m\n"
         );
         assert_eq!(state_tone("● running"), Some(Tone::Good));
         assert_eq!(state_tone("✗ failed"), Some(Tone::Failure));

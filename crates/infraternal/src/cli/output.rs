@@ -79,6 +79,10 @@ pub struct CommandResult<T> {
     /// Follow-ups for people when the JSON instructions must keep their original wording.
     #[serde(skip)]
     text_next: Option<Vec<String>>,
+    /// A call-to-action URL shown for people in its own link card under the headline.
+    /// The JSON keeps the URL wherever the command's data puts it.
+    #[serde(skip)]
+    link_card: Option<String>,
 }
 
 impl<T> CommandResult<T> {
@@ -105,6 +109,7 @@ impl<T> CommandResult<T> {
             frame_body: false,
             text_message: None,
             text_next: None,
+            link_card: None,
         }
     }
 
@@ -170,6 +175,16 @@ impl<T> CommandResult<T> {
     pub fn with_body(mut self, body: impl Into<String>) -> Self {
         let body = body.into();
         self.body = (!body.trim().is_empty()).then_some(body);
+        self
+    }
+
+    /// Show a call-to-action URL (approve, open, sign in) in its own card under the headline.
+    ///
+    /// Only for a link the person is asked to open; a URL that is part of a sentence or a
+    /// value stays where it is (owner, #833).
+    #[must_use]
+    pub fn with_link_card(mut self, url: impl Into<String>) -> Self {
+        self.link_card = Some(url.into());
         self
     }
 
@@ -508,10 +523,12 @@ pub fn render_pretty<T: Serialize>(
     } else {
         mark.to_owned()
     };
+    // Everything under the headline lines up with the headline's text, after its mark.
     let indent = if mark.is_empty() { 0 } else { 2 };
-    let mut headline_lines = present::wrap(message, width.saturating_sub(indent));
+    let body_width = width.saturating_sub(indent);
+    let mut headline_lines = present::wrap(message, body_width);
     for line in &mut headline_lines {
-        *line = present::style_state_words(line, options.color);
+        *line = bold_headline(line, options.color);
     }
     if !mark.is_empty() {
         headline_lines[0] = format!("{mark} {}", headline_lines[0]);
@@ -519,31 +536,48 @@ pub fn render_pretty<T: Serialize>(
             line.insert_str(0, "  ");
         }
     }
-    let headline = headline_lines.join("\n") + "\n";
+    let mut headline = headline_lines.join("\n") + "\n";
+    if let Some(url) = &result.link_card {
+        // The card belongs to the headline that asks for it: no blank line between them.
+        headline.push_str(&present::link_card(
+            url,
+            indent,
+            width,
+            options.terminal,
+            options.color,
+            options.hyperlinks,
+        ));
+    }
     sections.push(headline);
 
+    let mut body_sections = Vec::new();
     if let Some(body) = &result.body {
         if !body.is_empty() {
             let body = if result.frame_body {
-                present::panel(body, 0, width, options.terminal)
+                present::panel(body, 0, body_width, options.terminal)
             } else {
                 body.clone()
             };
-            sections.push(present::style_preformatted(&body, options.color));
+            body_sections.push(present::style_preformatted(&body, options.color));
         }
     } else {
         let data = serde_json::to_value(&result.data)?;
-        sections.extend(render_data(&data, options));
+        body_sections.extend(render_data(&data, body_width, options));
     }
 
     if let Some(details) = &result.details {
-        sections.push(present::styled_pairs(
+        body_sections.push(present::styled_pairs(
             &[("Details", details.clone())],
             0,
-            width,
+            body_width,
             options.color,
         ));
     }
+    sections.extend(
+        body_sections
+            .iter()
+            .map(|section| indent_lines(section, indent)),
+    );
     let next = result.text_next.as_ref().unwrap_or(&result.next);
     if !next.is_empty() {
         let items: Vec<String> = next
@@ -556,8 +590,13 @@ pub fn render_pretty<T: Serialize>(
                 }
             })
             .collect();
-        let next = present::next_steps(&items, 0, width, options.terminal);
-        sections.push(present::style_state_words(&next, options.color));
+        sections.push(present::styled_next_steps(
+            &items,
+            0,
+            width,
+            options.terminal,
+            options.color,
+        ));
     }
     let output = sections
         .iter()
@@ -568,19 +607,68 @@ pub fn render_pretty<T: Serialize>(
     Ok(present::hyperlink_urls(&output, options.hyperlinks))
 }
 
-/// Text for results that have no hand-made body: values in `data`, shown as short aligned blocks.
-fn render_data(data: &serde_json::Value, options: RenderOptions) -> Vec<String> {
-    let width = options.usable_width();
+/// Make one headline line bold, with any URL in it in the link style.
+///
+/// The headline takes weight, not color (#833); state words in it stay plain, so a
+/// sentence such as "Part of the setup is not running" never shows a good color. A URL
+/// ends its own style, so bold is turned back on after it. A line that starts with a URL
+/// does not open with bold, so the URL stays the first styled token and the OSC 8 pass can
+/// still find it.
+fn bold_headline(line: &str, depth: present::ColorDepth) -> String {
+    const BOLD: &str = "\u{1b}[1m";
+    if depth == present::ColorDepth::None {
+        return line.to_owned();
+    }
+    let mut output = String::with_capacity(line.len() + 16);
+    for (index, token) in line.split(' ').enumerate() {
+        if index > 0 {
+            output.push(' ');
+        }
+        let end = token
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')'])
+            .len();
+        let (url, rest) = token.split_at(end);
+        if url.starts_with("https://") || url.starts_with("http://") {
+            output.push_str(&present::link(url, depth, false));
+            output.push_str(BOLD);
+            output.push_str(rest);
+        } else {
+            if index == 0 {
+                output.push_str(BOLD);
+            }
+            output.push_str(token);
+        }
+    }
+    output.push_str("\u{1b}[0m");
+    output
+}
+
+/// Indent every non-empty line of a rendered block, leaving blank lines blank.
+fn indent_lines(block: &str, indent: usize) -> String {
+    if indent == 0 {
+        return block.to_owned();
+    }
+    let margin = " ".repeat(indent);
+    block
+        .split_inclusive('\n')
+        .map(|line| {
+            if line.trim().is_empty() {
+                line.to_owned()
+            } else {
+                format!("{margin}{line}")
+            }
+        })
+        .collect()
+}
+
+/// Text for results that have no hand-made body: values in `data`, shown as short aligned
+/// blocks that fit in `width` columns.
+fn render_data(data: &serde_json::Value, width: usize, options: RenderOptions) -> Vec<String> {
     let Some(fields) = data.as_object() else {
         return if is_empty_value(data) {
             Vec::new()
         } else {
-            vec![
-                present::style_state_words(
-                    &present::wrap(&scalar_text(data), width).join("\n"),
-                    options.color,
-                ) + "\n",
-            ]
+            vec![present::wrap(&scalar_text(data), width).join("\n") + "\n"]
         };
     };
     let mut sections = Vec::new();
@@ -1081,7 +1169,7 @@ mod tests {
         .expect("render status");
         assert!(
             output.starts_with(
-                "\u{1b}[92m✓\u{1b}[0m This sentence is deliberately long enough to wrap\n  across"
+                "\u{1b}[92m✓\u{1b}[0m \u{1b}[1mThis sentence is deliberately long enough to wrap\u{1b}[0m\n  \u{1b}[1macross"
             ),
             "{output:?}"
         );
@@ -1107,6 +1195,67 @@ mod tests {
             !unstyled.contains(['✓', '✗', '●', '…', '→', '\u{1b}']),
             "{unstyled:?}"
         );
+    }
+
+    /// Blocks sit under the headline text, a call-to-action URL gets its own card, and next
+    /// actions bold their command; JSON is unchanged by any of it (#833).
+    #[test]
+    fn terminal_output_indents_blocks_and_cards_call_to_action_links() {
+        let result = CommandResult::new(
+            "sign-in",
+            CommandState::Pending,
+            "Part of this host's setup is not running.",
+            json!({"code": "K7QM", "url": "https://example.org/approve#K7QM"}),
+        )
+        .with_link_card("https://example.org/approve#K7QM")
+        .with_next_step("infraternal status");
+        let terminal = RenderOptions {
+            terminal: true,
+            color: present::ColorDepth::None,
+            hyperlinks: false,
+            width: 80,
+        };
+        let output = render_pretty(&result, terminal).expect("render card");
+        assert_eq!(
+            output,
+            concat!(
+                "… Part of this host's setup is not running.\n",
+                "  ┌──────────────────────────────────┐\n",
+                "  │ https://example.org/approve#K7QM │\n",
+                "  └──────────────────────────────────┘\n\n",
+                "  Code  K7QM\n",
+                "  Url   https://example.org/approve#K7QM\n\n",
+                "→ Run infraternal status\n"
+            ),
+            "{output}"
+        );
+        let colored = render_pretty(
+            &result,
+            RenderOptions {
+                color: present::ColorDepth::Ansi16,
+                ..terminal
+            },
+        )
+        .expect("render colored card");
+        // "not running" in a sentence never takes the good color.
+        assert!(!colored.contains("\u{1b}[92m"), "{colored:?}");
+        assert!(
+            colored.contains("  \u{1b}[2mCode\u{1b}[0m  \u{1b}[1mK7QM\u{1b}[0m"),
+            "{colored:?}"
+        );
+        assert!(
+            colored.contains("\u{1b}[93m→\u{1b}[0m Run \u{1b}[1minfraternal status\u{1b}[0m"),
+            "{colored:?}"
+        );
+        let plain = render_pretty(&result, PLAIN).expect("render plain card");
+        assert!(
+            plain.starts_with("Part of this host's setup is not running.\n+---"),
+            "{plain}"
+        );
+        assert!(plain.contains("\nCode  K7QM\n"), "{plain}");
+        let json = serde_json::to_value(&result).expect("serialize");
+        assert!(json.get("link_card").is_none(), "{json}");
+        assert_eq!(json["data"]["url"], "https://example.org/approve#K7QM");
     }
 
     /// Failed and waiting results use the two other shared state marks.
@@ -1206,9 +1355,10 @@ mod tests {
             output.starts_with("\u{1b}[38;2;34;136;42m✓\u{1b}[0m"),
             "{output:?}"
         );
+        // The URL takes the link style inside the bold headline, and bold resumes after it.
         assert!(
             output.contains(
-                "\u{1b}]8;;https://test.ssh.kayg.org/join\u{1b}\\https://test.ssh.kayg.org/join\u{1b}]8;;\u{1b}\\"
+                "\u{1b}[1mOpen \u{1b}]8;;https://test.ssh.kayg.org/join\u{1b}\\\u{1b}[4;38;2;52;117;207mhttps://test.ssh.kayg.org/join\u{1b}[0m\u{1b}]8;;\u{1b}\\\u{1b}[1m to continue.\u{1b}[0m"
             ),
             "{output:?}"
         );
@@ -1245,8 +1395,9 @@ mod tests {
             },
         )
         .expect("render colored status");
+        // The headline takes weight, not color: its state words stay uncolored (#833).
         assert!(
-            colored.contains("\u{1b}[92mconnected\u{1b}[0m"),
+            colored.contains("\u{1b}[1mThis node is connected.\u{1b}[0m"),
             "{colored:?}"
         );
         assert!(
