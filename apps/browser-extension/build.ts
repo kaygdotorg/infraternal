@@ -122,7 +122,8 @@ async function build(browser: Browser, signature: string): Promise<void> {
     ...common,
     entrypoints: ["src/background.ts", "src/content.ts", "src/scheme.ts"],
     format: "iife",
-    naming: "[name].[ext]",
+    // The worker imports the browser peer WASM as a file; it keeps its own name, which the opener loads (engine.ts).
+    naming: { entry: "[name].[ext]", asset: "[name].[ext]" },
   });
   if (!classic.success) throw new AggregateError(classic.logs, `${browser} build failed`);
   // The setup page and its backdrop worker as modules split into shared chunks: both use the glyph-field renderer,
