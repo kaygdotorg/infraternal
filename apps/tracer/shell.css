@@ -224,12 +224,14 @@
 .sh-root .ui-window-head { position: absolute; z-index: calc(var(--z-content) + 2); top: 0; right: 0; left: 0; gap: var(--sh-space-8); padding: var(--sh-head-top) var(--sh-inset) 0; }
 .sh-root .ui-window-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
 /* A window's content fills it and scrolls under its header and its title. The first line at rest starts below the title. */
-.sh-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; outline: none; --sh-title-top: var(--sh-head-block); --sh-clear: calc(var(--sh-title-top) + var(--sh-title-gap) + var(--sh-lh-h1) + var(--sh-content-gap)); }
+/* The page clears its title, or the header when the title is hidden, by one lead gap (--sh-gap-lead, design-foundations 3.4: title to the
+   first block is 16). It used the older 12 (--sh-content-gap) after the rhythm tokens landed (JGAP, #830). frame.ts reads the same gap. */
+.sh-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; outline: none; --sh-title-top: var(--sh-head-block); --sh-clear: calc(var(--sh-title-top) + var(--sh-title-gap) + var(--sh-lh-h1) + var(--sh-gap-lead)); }
 .sh-body > .sh-h1 { position: absolute; top: var(--sh-title-top); right: 0; left: 0; }
 /* The large heading scrolls away with the content (frame.ts): below the edge's blur, transformed from the scroll event. */
 .sh-body:not([data-kind="live"]) > .sh-h1 { z-index: var(--z-content); pointer-events: none; }
 .sh-body > .sh-h1[hidden] { display: none; }
-.sh-body:has(> .sh-h1[hidden]) { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
+.sh-body:has(> .sh-h1[hidden]) { --sh-clear: calc(var(--sh-title-top) + var(--sh-gap-lead)); }
 /* The heading that replaces the pill (title-pill.ts): the pill's shell and words step back and the heading stands in its place,
    with opacity only, so that it can be interrupted. It leaves room for the header's actions. */
 .sh-root .ui-window-pill { position: relative; }
@@ -285,7 +287,7 @@
 .sh-root[data-phone] .sh-body > .sh-live-body { margin-block: env(safe-area-inset-top) var(--sh-dock-height, 6rem); padding-block-start: 0; }
 /* A terminal fills a phone down to the dock, and its first line clears the status bar (or keeps the page inset without one). */
 .sh-root[data-phone] .sh-live-body .terminal-host { padding-block: 2rem var(--sh-space-8); } /* below Safari's own top edge and any fade: nothing of a terminal's visible rows sits under one (owner, 2026-12-03) */
-.sh-root[data-phone] .sh-body { --sh-title-top: 0px; --sh-clear: calc(max(var(--sh-space-16), env(safe-area-inset-top)) + var(--sh-lh-h1) + var(--sh-content-gap)); }
+.sh-root[data-phone] .sh-body { --sh-title-top: 0px; --sh-clear: calc(max(var(--sh-space-16), env(safe-area-inset-top)) + var(--sh-lh-h1) + var(--sh-gap-lead)); }
 .sh-root[data-phone] .sh-body:has(> .sh-h1[hidden]) { --sh-clear: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-h1 { padding-top: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-body > .sh-content { padding-bottom: calc(var(--sh-dock-height, 8rem) + var(--sh-space-8)); }

@@ -10,6 +10,7 @@
  * - A window's title pill hugs its words, also after a heading stood in its place.
  * - The closed sidebar's "Show sidebar" button is never drawn over a window's title pill.
  * - On a phone, an open select list stays clear of the floating page bar and tab bar.
+ * - The first block stands one lead gap under the page title.
  */
 import { expect, test, type Browser, type Page } from "playwright/test";
 
@@ -242,6 +243,41 @@ for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900
         return { want, gaps };
       });
       for (const gap of found.gaps) expect(Math.abs(gap - found.want), `gaps ${found.gaps.join(", ")} px, wanted ${found.want}`).toBeLessThanOrEqual(0.5);
+    });
+  }
+}
+
+/** The pages whose title-to-content gap is checked: Settings pages with and without a heading of their own, and a container's details. */
+const LEAD_PAGES = ["#/settings/developer", "#/settings/connection", "#/settings/this-device", "#/containers/container/web-api"] as const;
+
+// The lead gap (design-foundations 3.4, --sh-gap-lead): from the page title, or from the window header when the title is hidden, to
+// the first block is 16. The shell cleared the title with the older 12 (--sh-content-gap) after the rhythm tokens landed, so every
+// page's first group stood 4 px closer to its title than the rhythm says (JSECRETS-SHIP, #830: title to first heading 12, token 16).
+for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900]] as const) {
+  for (const hash of LEAD_PAGES) {
+    test(`the first block on ${hash} stands one lead gap under the title, on the ${label}`, async ({ browser }) => {
+      const page = await pageFor(browser, label);
+      await open(page, width, height, hash);
+      const found = await page.evaluate(() => {
+        const body = [...document.querySelectorAll<HTMLElement>(".sh-root .sh-content")].find((e) => e.getClientRects().length)!;
+        const probe = document.createElement("div");
+        probe.style.height = "var(--sh-gap-lead)";
+        body.append(probe);
+        const want = probe.getBoundingClientRect().height;
+        probe.remove();
+        // The title when it is drawn, else the window header (the phone has no header: the screen's top stands in for it there).
+        const frame = body.closest(".sh-body")!;
+        const title = frame.querySelector<HTMLElement>(":scope > .sh-h1:not([hidden])");
+        const shown = title && title.getClientRects().length && !frame.hasAttribute("data-quiet") ? title : undefined;
+        const head = body.closest(".ui-window")?.querySelector<HTMLElement>(".ui-window-head");
+        if (!shown && !(head && head.getClientRects().length)) return { want, gap: undefined, from: "none" };
+        const from = shown ? shown.getBoundingClientRect().bottom : head!.getBoundingClientRect().bottom;
+        // The first pixel of the page: the highest visible box inside the content.
+        const tops = [...body.querySelectorAll<HTMLElement>("*")].filter((e) => e.getClientRects().length && e.getBoundingClientRect().height > 0).map((e) => e.getBoundingClientRect().top);
+        return { want, gap: Math.round((Math.min(...tops) - from) * 2) / 2, from: shown ? "title" : "header" };
+      });
+      test.skip(found.gap === undefined, "the page has neither a title nor a header to measure from at this size");
+      expect(Math.abs(found.gap! - found.want), `${found.from} to the first block is ${found.gap} px, wanted ${found.want}`).toBeLessThanOrEqual(0.5);
     });
   }
 }
