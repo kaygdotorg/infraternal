@@ -7,8 +7,9 @@
 //! that is already gone is a success.
 //!
 //! Least privilege (D270, D376): root never touches the account's files
-//! itself. It starts this same binary *as that account* (`setpriv` to its
-//! uid, gid and groups, with a clean environment), which retires the
+//! itself. It starts this same binary with a clean environment, and that
+//! process becomes the account first thing ([`become_account`]: its uid, gid
+//! and groups), then retires the
 //! rootless install the way the account's own uninstall would, minus the
 //! running terminals: their shims and sockets stay, so they can be adopted
 //! (see `infraternal_plugin_remote::uninstall::retire_for_promotion`). Root
@@ -38,6 +39,46 @@ const RETIRE_BOUND: Duration = Duration::from_secs(90);
 const ABANDON_BOUND: Duration = Duration::from_secs(250);
 /// A successful no-op for a stale transaction leaves the current daemon running.
 pub const STALE_ABANDON_EXIT_CODE: u8 = 75;
+
+/// Turn this root process into `uid` for good: its full group list, then its
+/// group, then its user, real, effective and saved ids alike (#795).
+///
+/// The retire command ([`COMMAND`]) calls this before it reads anything of the
+/// account, so root never opens a path under the person's home (J415 R6). It
+/// does what `setpriv --reuid --regid --init-groups` did, without depending
+/// on a tool at a fixed path. Groups go first, because only root may set
+/// them, and the user goes last, because after it nothing can be undone. The
+/// result is then checked: no id may still be root.
+///
+/// # Errors
+/// Not root, `uid` is root or unknown, or one of the calls failed.
+pub fn become_account(uid: u32) -> io::Result<nix::unistd::User> {
+    use nix::unistd::{
+        Gid, Uid, User, getgrouplist, getresgid, getresuid, setgid, setgroups, setuid,
+    };
+    if !Uid::effective().is_root() || uid == 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let account = User::from_uid(Uid::from_raw(uid))?.ok_or(io::ErrorKind::NotFound)?;
+    let name = std::ffi::CString::new(account.name.as_str())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let groups = getgrouplist(&name, account.gid)?;
+    setgroups(&groups)?;
+    setgid(account.gid)?;
+    setuid(account.uid)?;
+    let users = getresuid()?;
+    let group_ids = getresgid()?;
+    let root_group = Gid::from_raw(0);
+    if [users.real, users.effective, users.saved]
+        .iter()
+        .any(|id| id.is_root())
+        || (account.gid != root_group
+            && [group_ids.real, group_ids.effective, group_ids.saved].contains(&root_group))
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(account)
+}
 
 /// The result of a completed abandonment unit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,15 +118,14 @@ pub async fn execute(input: &[u8]) -> io::Result<Vec<u8>> {
     let account = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(request.from_uid))?
         .ok_or(io::ErrorKind::NotFound)?;
     let exe = std::env::current_exe()?;
-    let mut command = tokio::process::Command::new("/usr/bin/setpriv");
+    // The child becomes the account itself, first thing ([`become_account`]),
+    // so no outside tool such as setpriv is needed: NixOS has none at a fixed
+    // path (#795).
+    let mut command = tokio::process::Command::new(&exe);
     command
-        .arg(format!("--reuid={}", account.uid))
-        .arg(format!("--regid={}", account.gid))
-        .arg("--init-groups")
-        .arg("--")
-        .arg(&exe)
         .arg(COMMAND)
         .arg(&request.host)
+        .arg(account.uid.to_string())
         .env_clear()
         .env("PATH", crate::privilege_relay_host::ROOT_PATH)
         .env("LANG", "C")
@@ -276,6 +316,23 @@ mod tests {
             "cleanup was acknowledged before it finished"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Only root can become an account, and nobody "becomes" root through it: the
+    /// retire command must fail before it reads anything when either holds (#795).
+    #[test]
+    fn becoming_an_account_needs_root_and_a_non_root_target() {
+        assert_eq!(
+            become_account(0).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        if !nix::unistd::Uid::effective().is_root() {
+            let me = nix::unistd::Uid::effective().as_raw();
+            assert_eq!(
+                become_account(me).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 
     /// A privileged cleanup worker refuses a command name that would be resolved through `PATH`.
