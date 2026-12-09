@@ -230,6 +230,11 @@ struct AccountAppearance: Codable, Equatable {
     func save() {
         if let data = try? JSONEncoder().encode(self) { UserDefaults.standard.set(data, forKey: Self.key) }
     }
+
+    /// Drops the saved look, when the session ends or the account has none.
+    static func forget() {
+        UserDefaults.standard.removeObject(forKey: key)
+    }
 }
 
 extension AppLook {

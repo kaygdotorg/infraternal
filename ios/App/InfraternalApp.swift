@@ -1058,11 +1058,19 @@ private struct ContentView: View {
         .consoleLifecycle(console, enrollment: model.consoleEnrollment, joinedServer: model.kept?.server,
                           phase: scenePhase)
         .appLook(for: colorScheme, account: accountLook)
-        .onChange(of: console.accountLook) { _, look in
-            guard let look else { return }
-            let kept = AccountAppearance(look)
-            accountLook = kept
-            kept.save()
+        .onChange(of: console.accountLook) { _, state in
+            switch state {
+            case .unheard:
+                return
+            case let .account(look?):
+                let kept = AccountAppearance(look)
+                accountLook = kept
+                kept.save()
+            case .account(nil), .signedOut:
+                // The next account must never start in the last one's look.
+                accountLook = nil
+                AccountAppearance.forget()
+            }
         }
         .task { await model.loadExistingProfile() }
         .task { await model.watchTunnel() }

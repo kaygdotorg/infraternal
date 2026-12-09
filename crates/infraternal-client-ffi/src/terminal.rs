@@ -116,8 +116,9 @@ pub enum TerminalEvent {
     Disconnected,
     /// The account's look changed, or arrived for the first time on this connection.
     Look {
-        /// What the app draws from it.
-        look: crate::look::AccountLook,
+        /// What the app draws from it, or `None` when the account has no look this
+        /// version can read: the app then shows the D390 defaults.
+        look: Option<crate::look::AccountLook>,
     },
 }
 
@@ -678,13 +679,13 @@ impl State {
                     update.events.push(TerminalEvent::Sessions { ids });
                 }
             }
-            // Layout edits, error events and looks this version cannot read are ignored;
-            // the look is never a reason to drop the terminal's connection.
+            // Layout edits, error events and oversized events are ignored; the look is
+            // never a reason to drop the terminal's connection.
             Frame::Event {
                 sub_id: LOOK_SUBSCRIPTION,
                 event_json,
             } if self.welcomed => {
-                if let Some(look) = crate::look::from_event(event_json) {
+                if let crate::look::Heard::Look(look) = crate::look::from_event(event_json) {
                     update.events.push(TerminalEvent::Look { look });
                 }
             }
@@ -1377,7 +1378,7 @@ mod tests {
         );
         assert!(matches!(
             read.events.as_slice(),
-            [TerminalEvent::Look { look }] if look.colors == "nord" && look.background == "aurora"
+            [TerminalEvent::Look { look: Some(look) }] if look.colors == "nord" && look.background == "aurora"
         ));
 
         for ignored in [
@@ -1398,6 +1399,45 @@ mod tests {
                 "a look event must never disconnect"
             );
         }
+
+        // A document without a look means the defaults, never the last account's look.
+        let bare = receive(
+            &client,
+            0,
+            &Frame::Event {
+                sub_id: LOOK_SUBSCRIPTION,
+                event_json: br#"{"type":"canvas.layout.snapshot","document":{"views":[]}}"#,
+            },
+        );
+        assert!(matches!(
+            bare.events.as_slice(),
+            [TerminalEvent::Look { look: None }]
+        ));
+
+        // Every Welcome, a resumed one too, subscribes again: the server forgets
+        // subscriptions with the old connection.
+        client.disconnect().unwrap();
+        client.connect().unwrap();
+        assert!(welcome(&client, 1).messages.contains(&subscribe));
+    }
+
+    /// A look event before Welcome is a protocol error, the same as the sessions topic.
+    #[test]
+    fn a_look_event_before_welcome_disconnects() {
+        let client = TerminalClient::new();
+        client.connect().unwrap();
+        let early = receive(
+            &client,
+            0,
+            &Frame::Event {
+                sub_id: LOOK_SUBSCRIPTION,
+                event_json: br#"{"type":"canvas.layout.snapshot","document":{"views":[]}}"#,
+            },
+        );
+        assert!(matches!(
+            early.events.as_slice(),
+            [TerminalEvent::Disconnected]
+        ));
     }
 
     /// Control subscription 1 requires Welcome, ignores non-snapshot events without wiping
