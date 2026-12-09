@@ -11,9 +11,9 @@
 //! 3. [`SealKey::open`] consumes the key and returns the password in a buffer
 //!    that wipes itself when dropped.
 //!
-//! **Each key opens at most one sealed password.** `ring` only offers
-//! *ephemeral* X25519 private keys, and agreeing consumes them, so a second
-//! open of the same key cannot even be written. The key is never on disk.
+//! **Each key opens at most one sealed password.** `SealKey::open` consumes
+//! the key, and AWS-LC consumes the ephemeral private key during agreement.
+//! The key is never on disk.
 //!
 //! # Format, version 1
 //!
@@ -40,12 +40,9 @@
 //! agent's key: that agent opens the seal, so the password is only as safe
 //! as that key (J415, question 4).
 //!
-//! What is wiped: the copy of the shared secret this module makes, and the
-//! opened password. `ring` keeps its own copies of the X25519 result and the
-//! HKDF output inside its types and doesn't wipe them when they drop; that is
-//! a limit of the library, accepted here because they live only for the
-//! one open call (J415 B12).
-use ring::{aead, agreement, hkdf, rand::SystemRandom};
+//! This module wipes its copy of the shared secret and the opened password
+//! when their buffers drop. AWS-LC manages its own internal buffers.
+use aws_lc_rs::{aead, agreement, hkdf, rand::SystemRandom};
 use zeroize::Zeroizing;
 
 /// The only format version this infraternal agent opens.
@@ -119,7 +116,7 @@ impl SealKey {
     ///
     /// # Errors
     /// Fails only when the system random source fails.
-    pub fn new() -> Result<Self, ring::error::Unspecified> {
+    pub fn new() -> Result<Self, aws_lc_rs::error::Unspecified> {
         let private =
             agreement::EphemeralPrivateKey::generate(&agreement::X25519, &SystemRandom::new())?;
         let mut public = [0; 32];
@@ -142,12 +139,11 @@ impl SealKey {
         let (peer, _, _) = split(sealed)?;
         let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, peer);
         let seal_public = self.public;
-        agreement::agree_ephemeral(self.private, &peer, |dh| {
+        agreement::agree_ephemeral(self.private, peer, OpenError::Refused, |dh| {
             let mut shared = Zeroizing::new([0; 32]);
             shared.copy_from_slice(dh);
             open_with_shared(&shared, &seal_public, binding, sealed)
         })
-        .map_err(|_| OpenError::Refused)?
     }
 }
 
@@ -169,8 +165,8 @@ fn split(sealed: &[u8]) -> Result<Parts<'_>, OpenError> {
 }
 
 /// The symmetric half of opening, once the X25519 agreement is done. Split out
-/// so the format can be pinned with a known-answer vector: `ring` can't load
-/// a fixed private key, so the vector starts from the shared secret.
+/// so the format can be pinned with a known-answer vector that starts from
+/// the shared secret.
 fn open_with_shared(
     shared: &[u8; 32],
     seal_public: &[u8; 32],
@@ -193,13 +189,58 @@ fn open_with_shared(
     Ok(buffer)
 }
 
+/// Seal `secret` to the one-use key `seal_public` for `binding`: the terminal's half of the
+/// format above, for `infraternal agent move-to-system` (#795). The browser does the same with
+/// `WebCrypto`.
+///
+/// The ephemeral key and the nonce are fresh for every call. Only this attempt's key opens the
+/// result, and only for this host, attempt and way in. The copy of the shared secret made here
+/// is wiped; the caller keeps `secret` in a buffer that wipes itself.
+///
+/// # Errors
+/// The random source failed, `secret` is empty or longer than [`MAX_SECRET`], or `seal_public`
+/// is not a usable X25519 key.
+pub fn seal(
+    seal_public: &[u8; 32],
+    binding: &Binding,
+    secret: &[u8],
+) -> Result<Vec<u8>, aws_lc_rs::error::Unspecified> {
+    use aws_lc_rs::{error::Unspecified, rand::SecureRandom as _};
+    if secret.is_empty() || secret.len() > MAX_SECRET {
+        return Err(Unspecified);
+    }
+    let rng = SystemRandom::new();
+    let ephemeral = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng)?;
+    let mut sealed = Vec::with_capacity(HEADER + secret.len() + TAG);
+    sealed.push(VERSION);
+    sealed.extend_from_slice(ephemeral.compute_public_key()?.as_ref());
+    let mut nonce = [0; 12];
+    rng.fill(&mut nonce)?;
+    sealed.extend_from_slice(&nonce);
+    let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, seal_public);
+    let mut body = Zeroizing::new(secret.to_vec());
+    // AWS-LC consumes the one-use key and hands the shared secret to the closure only.
+    agreement::agree_ephemeral(ephemeral, peer, Unspecified, |dh| {
+        let mut shared = Zeroizing::new([0; 32]);
+        shared.copy_from_slice(dh);
+        let key = derive(&shared, &sealed[1..33], seal_public, binding).map_err(|_| Unspecified)?;
+        key.seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(&additional(binding)[..]),
+            &mut *body,
+        )
+    })?;
+    sealed.extend_from_slice(&body);
+    Ok(sealed)
+}
+
 /// 32 bytes from the system's secure random source: the one-time token the
 /// rootless infraternal agent types to its relay (J415 B5).
 ///
 /// # Errors
 /// The random source failed.
-pub fn random_token() -> Result<[u8; 32], ring::error::Unspecified> {
-    use ring::rand::SecureRandom as _;
+pub fn random_token() -> Result<[u8; 32], aws_lc_rs::error::Unspecified> {
+    use aws_lc_rs::rand::SecureRandom as _;
     let mut token = [0u8; 32];
     SystemRandom::new().fill(&mut token)?;
     Ok(token)
@@ -244,8 +285,8 @@ mod tests {
     //! The seal opens once, for exactly its binding, and matches the pinned vector.
     use super::*;
 
-    /// Seal `secret` to `seal_public` the way the browser does, with `ring`'s
-    /// own one-use key standing in for `WebCrypto`'s.
+    /// Seal `secret` to `seal_public` the way the browser does, with an
+    /// AWS-LC one-use key standing in for `WebCrypto`'s.
     fn seal(seal_public: &[u8; 32], binding: &Binding, secret: &[u8]) -> Vec<u8> {
         let rng = SystemRandom::new();
         let e = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng).unwrap();
@@ -255,7 +296,7 @@ mod tests {
         sealed.extend_from_slice(e_pub.as_ref());
         let nonce = [7; 12];
         sealed.extend_from_slice(&nonce);
-        agreement::agree_ephemeral(e, &peer, |dh| {
+        agreement::agree_ephemeral(e, peer, OpenError::Refused, |dh| {
             let mut shared = [0; 32];
             shared.copy_from_slice(dh);
             let key = derive(&shared, &sealed[1..33], seal_public, binding).unwrap();
@@ -267,6 +308,7 @@ mod tests {
             )
             .unwrap();
             sealed.extend_from_slice(&body);
+            Ok(())
         })
         .unwrap();
         sealed
@@ -387,10 +429,9 @@ mod tests {
     /// symmetric half. The keys are RFC 7748 §6.1's Alice (the browser's
     /// ephemeral key) and Bob (the host's seal key); RFC 7748 publishes their
     /// shared secret, which is the `dh` below. Made with Python
-    /// `cryptography` (evidence `j416/evidence/kat.py`). ring can't load a
-    /// fixed private key, so this side starts from the published secret; the
-    /// browser's sealer imports both private keys and must produce `sealed`
-    /// byte for byte with the nonce `00 01 … 0b`.
+    /// `cryptography` (evidence `j416/evidence/kat.py`). This test starts from
+    /// the published secret. The browser's sealer imports both private
+    /// keys and must produce `sealed` byte for byte with the nonce `00 01 … 0b`.
     pub(super) const FIXED_KEYS: [&str; 5] = [
         // browser private (RFC 7748 Alice)
         "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
@@ -438,5 +479,28 @@ mod tests {
         let public: [u8; 32] = hex(KAT.1).try_into().unwrap();
         let opened = open_with_shared(&shared, &public, &BINDING, &hex(KAT.2)).unwrap();
         assert_eq!(&opened[..], b"hunter2");
+    }
+
+    /// The terminal's seal opens with the attempt's key for exactly its binding, once (#795).
+    #[test]
+    fn the_terminal_seal_opens_only_for_its_binding() {
+        let key = SealKey::new().unwrap();
+        let sealed = super::seal(&key.public(), &BINDING, b"correct horse").unwrap();
+        assert_eq!(&key.open(&BINDING, &sealed).unwrap()[..], b"correct horse");
+        let key = SealKey::new().unwrap();
+        let sealed = super::seal(&key.public(), &BINDING, b"correct horse").unwrap();
+        let other = Binding {
+            method: Method::Su,
+            ..BINDING
+        };
+        assert_eq!(key.open(&other, &sealed).unwrap_err(), OpenError::Refused);
+    }
+
+    /// Empty and oversized passwords are refused before anything is sealed (#795).
+    #[test]
+    fn the_terminal_seal_refuses_empty_and_oversized_secrets() {
+        let key = SealKey::new().unwrap();
+        assert!(super::seal(&key.public(), &BINDING, b"").is_err());
+        assert!(super::seal(&key.public(), &BINDING, &[b'a'; MAX_SECRET + 1]).is_err());
     }
 }

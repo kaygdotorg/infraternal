@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Admit only approved product tabs and stop all peer traffic on pause, revoke, or tab departure. */
 import { extension, type Port } from "./browser";
-import { ensureBridge, readDeployment, type Deployment } from "./deployment";
+import { ensureBridge, forgetDeployment, readDeployment, type Deployment } from "./deployment";
 import { EXTENSION_CHANNEL, MAX_REVOKED_PROFILES, isMuxBuffer, isProfileId, readRequest, record, requestLane, type Request } from "./channel";
 import { openExtensionPeer } from "./engine";
 import { ExtensionPeer } from "./peer";
@@ -9,6 +9,29 @@ import { createProfile, readProfile, saveProfile, sign, type Profile } from "./p
 
 /** Stop callbacks for open and still-admitting terminal ports. */
 const terminals = new Map<() => void, string>();
+
+/** Stop callbacks for every admitted port, with the server origin it was admitted for. */
+const admitted = new Map<() => void, string>();
+
+/**
+ * The chosen server's origin as this worker last learned it, kept in step synchronously so every message can be checked
+ * without a storage read. `known` turns true on the first read; from then on storage changes are the only writer.
+ */
+const chosen: { known: boolean; origin?: string } = { known: false };
+
+/** Whether ports admitted for `origin` may still act: false once the chosen server is known to be another, or none. */
+const stillChosen = (origin: string): boolean => !chosen.known || chosen.origin === origin;
+
+/**
+ * The chosen server changed to `origin` (or to none). Stop every port admitted for another origin: terminals, ports
+ * still naming their first action inside the opening deadline, and controls waiting behind a profile write. The
+ * per-message and per-control checks in `admit` cover work already past this sweep.
+ */
+function choiceChanged(origin: string | undefined): void {
+  chosen.known = true;
+  chosen.origin = origin;
+  for (const [stop, admittedFor] of [...admitted]) if (admittedFor !== origin) stop();
+}
 
 /** Serialize profile writes from multiple tabs so pause and sign-out cannot be lost. */
 let profileChange: Promise<unknown> = Promise.resolve();
@@ -90,6 +113,21 @@ async function openProduct(from?: string): Promise<void> {
   await extension.tabs.create({ url: extension.runtime.getURL("setup.html") + (suggestion ? `#${encodeURIComponent(suggestion)}` : "") });
 }
 
+/**
+ * The product's Disconnect: give back the host access for `deployment`, unregister its page script and forget the
+ * choice, so nothing of this server stays granted (#784, owner 2026-12-09: "unpairing removes the permission"). Only
+ * while it is still the chosen server, so a late Disconnect from an old address cannot undo a newer choice.
+ *
+ * The worker stops treating it as chosen at once, before the first await of the forget: every port admitted for it
+ * closes, and a tab of it that connects meanwhile is refused (Neon review of jext-perm2, P2-1). The storage change that
+ * follows confirms "none", or names the newer server if one was chosen meanwhile (`forgetDeployment` keeps that one).
+ */
+async function forgetIfChosen(deployment: Deployment): Promise<void> {
+  if ((await readDeployment())?.origin !== deployment.origin || !stillChosen(deployment.origin)) return;
+  choiceChanged(undefined);
+  await forgetDeployment(deployment).catch(() => {});
+}
+
 /** Close peers synchronously before saving a new profile state. */
 function stopTerminals(id?: string | readonly string[]): void {
   for (const [stop, profile] of terminals) {
@@ -131,6 +169,10 @@ async function control(message: Request, receipt?: EnrollmentReceipt): Promise<u
       if (profile) await saveProfile({ ...profile, paused: true });
       return { paused: true };
     }
+    case "disconnect":
+      // The key goes when it is the one being disconnected; `admit` then gives back the server's access either way.
+      if (profile && (profile.id === message.id || (receipt && matchesEnrollmentReceipt(profile, receipt)))) await saveProfile();
+      return {};
     case "resume":
       if (!profile?.id || message.id !== profile.id) throw new Error("Browser profile changed");
       await saveProfile({ ...profile, paused: false });
@@ -221,7 +263,9 @@ function accept(port: Port): void {
   port.onDisconnect.addListener(() => { gone = true; release(); onDisconnect?.(); });
   void readDeployment().then((deployment) => {
     if (gone) return;
-    if (!deployment || sender !== deployment.origin) { drop(); return; }
+    // The first read seeds the synchronous copy; later reads may be an older cached answer, so they never overwrite it.
+    if (!chosen.known) { chosen.known = true; chosen.origin = deployment?.origin; }
+    if (!deployment || sender !== deployment.origin || !stillChosen(deployment.origin)) { drop(); return; }
     // `admit` takes over the count (`opening`) in the same turn, so the cap never sees a gap or a double count.
     release();
     admit({
@@ -258,15 +302,19 @@ function admit(port: Port, deployment: Deployment): void {
     else if (!holdLane) active[lane]--;
     cancel?.();
     terminals.delete(stop);
+    admitted.delete(stop);
     if (current) current.stop();
     else if (!disconnected) port.disconnect();
   };
+  admitted.set(stop, approvedOrigin);
   port.onDisconnect.addListener(() => {
     disconnected = true;
     stop();
   });
   port.onMessage.addListener((raw) => {
     if (closed) return;
+    // Checked on every message: the chosen server may have changed since this port was admitted.
+    if (!stillChosen(approvedOrigin)) { stop(); return; }
     const message = record(raw);
     if (!message) return;
     if (lane) {
@@ -299,6 +347,7 @@ function admit(port: Port, deployment: Deployment): void {
           if (!closed && lane) active[lane]--;
           closed = true;
           terminals.delete(stop);
+          admitted.delete(stop);
         }
         if (disconnected) return;
         try { port.postMessage(event); }
@@ -360,7 +409,7 @@ function admit(port: Port, deployment: Deployment): void {
     }
 
     let stoppedReceipt: EnrollmentReceipt | undefined;
-    if (request.type === "pause" || request.type === "signed-out") {
+    if (request.type === "pause" || request.type === "signed-out" || request.type === "disconnect") {
       const pending = enrollment;
       const pendingId = pending?.receipt?.id;
       const target = request.ids ?? request.id;
@@ -378,9 +427,18 @@ function admit(port: Port, deployment: Deployment): void {
       if (id !== undefined) stopTerminals(id);
     }
     holdLane = true;
-    const change = changeProfile(() => control(request, stoppedReceipt));
+    // A control can wait behind earlier profile writes. A server change among them ends its authority, even though an
+    // ordinary close of its tab does not (a sign-out from a closing tab must still apply).
+    const change = changeProfile(() => {
+      if (!stillChosen(approvedOrigin)) throw new Error("Browser profile changed");
+      return control(request, stoppedReceipt);
+    });
     void change.then(
-      (result) => { if (!closed) port.postMessage({ type: "result", result }); },
+      (result) => {
+        if (!closed) port.postMessage({ type: "result", result });
+        // After the reply, so the page hears it before its bridge loses access.
+        if (request.type === "disconnect") void forgetIfChosen(deployment);
+      },
       () => { if (!closed) port.postMessage({ type: "refused" }); },
     ).catch(() => {}).finally(() => {
       active[nextLane]--;
@@ -417,8 +475,10 @@ extension.storage.onChanged.addListener((changes, area) => {
   if (area !== "local" || !("deployment" in changes)) return;
   // Saving the same server again is not a change: the link stays.
   if (changes.deployment?.oldValue === changes.deployment?.newValue) return;
+  const next = changes.deployment?.newValue;
   enrollment?.controller.abort();
   stopTerminals();
+  choiceChanged(typeof next === "string" ? next : undefined);
   void changeProfile(() => saveProfile()).catch(() => {});
   void ensureBridge().catch(() => {});
 });

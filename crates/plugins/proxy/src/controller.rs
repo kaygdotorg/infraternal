@@ -1031,6 +1031,7 @@ fn refresh_routes(state: &mut ControllerState) -> io::Result<Vec<PublishedServic
     Ok(routes)
 }
 
+/// List this node's published services with their URLs, access and proxy containment.
 fn publication_list(
     state: &ControllerState,
 ) -> Result<Vec<u8>, infraternal_plugin_api::PluginError> {
@@ -1079,7 +1080,10 @@ fn publication_list(
     let message = if services.is_empty() {
         "No services are published.".to_owned()
     } else {
-        format!("{} published service(s).", services.len())
+        match services.len() {
+            1 => "1 published service.".to_owned(),
+            count => format!("{count} published services."),
+        }
     };
     let containment = crate::cgroup::containment();
     serde_json::to_vec(&json!({

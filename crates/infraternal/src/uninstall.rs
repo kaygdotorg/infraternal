@@ -28,9 +28,121 @@ struct Plan {
     notes: Vec<String>,
     /// A macOS rename proves the service, enrollment and shared paths are already settled.
     retired: bool,
+    /// The server this installation joined, read from its own enrollment, so the review
+    /// names the right one even when user and system installs joined different servers.
+    server: Option<String>,
     /// The Linux join journal authorizes different files from SSH bootstrap.
     #[cfg(target_os = "linux")]
     linux_up: bool,
+    /// This account's CLI sign-in keys; only a user uninstall looks at them (#802).
+    sign_ins: SignIns,
+}
+
+/// What a user uninstall does with the CLI sign-in keys in `~/.config/infraternal` (#802).
+///
+/// Uninstall removes them with everything else, as removal cleans up after itself (D134,
+/// D273). Deleting the file does not revoke the keys on their servers, so the review and
+/// the result name each server and say where to revoke them. `--keep-state` keeps them,
+/// with the path to delete by hand.
+enum SignIns {
+    /// No key file, or a system uninstall, which leaves a person's keys alone.
+    None,
+    /// The key file and the servers it holds keys for.
+    Stored(crate::sign_in::StoredSignIns),
+    /// The key file exists but could not be read safely, so it stays.
+    Unreadable(String),
+}
+
+impl SignIns {
+    /// Look at the current account's key store.
+    fn read() -> Self {
+        Self::from_store(crate::sign_in::stored_sign_ins())
+    }
+
+    /// Classify one read of a key store; tests feed it a scratch store.
+    fn from_store(store: std::io::Result<Option<crate::sign_in::StoredSignIns>>) -> Self {
+        match store {
+            Ok(Some(stored)) => Self::Stored(stored),
+            Ok(None) => Self::None,
+            Err(error) => Self::Unreadable(error.to_string()),
+        }
+    }
+
+    /// The review's line for removed keys, or the note for kept or unreadable ones.
+    fn review(&self, keep: bool) -> (Option<String>, Option<String>) {
+        match self {
+            Self::None => (None, None),
+            Self::Stored(stored) if keep => (
+                None,
+                Some(format!(
+                    "Keep {} in {}. To remove it, delete that file.",
+                    keys_text(&stored.servers),
+                    safe_text(&stored.path.to_string_lossy())
+                )),
+            ),
+            Self::Stored(stored) => (
+                Some(format!(
+                    "Delete {} in {}",
+                    keys_text(&stored.servers),
+                    safe_text(&stored.path.to_string_lossy())
+                )),
+                revoke_note(&stored.servers),
+            ),
+            Self::Unreadable(reason) => (
+                None,
+                Some(format!(
+                    "Keep the sign-in keys in ~/.config/infraternal: they could not be checked ({}).",
+                    safe_text(reason)
+                )),
+            ),
+        }
+    }
+}
+
+/// What a sign-in line deletes or keeps: the keys and the servers they are for, or just the
+/// key file when it names no server (an empty store left by an earlier sign-out).
+fn keys_text(servers: &[String]) -> String {
+    if servers.is_empty() {
+        "the sign-in key file".to_owned()
+    } else {
+        format!(
+            "the sign-in keys for {}",
+            servers
+                .iter()
+                .map(|server| safe_text(server))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+/// Deleting a key file leaves the keys valid on the server until someone revokes them.
+/// `None` when the file named no server, so there is nothing to revoke anywhere.
+fn revoke_note(servers: &[String]) -> Option<String> {
+    match servers {
+        [] => None,
+        [server] => Some(format!(
+            "{} keeps listing this device's sign-in key until you revoke it under Keys, Sign-in keys.",
+            safe_text(server)
+        )),
+        _ => Some(
+            "Each server keeps listing this device's sign-in key until you revoke it under Keys, Sign-in keys.".to_owned(),
+        ),
+    }
+}
+
+/// The choices and extra lines one uninstall review shows, gathered so
+/// [`Plan::review_body`] takes them as one value.
+#[derive(Clone, Copy)]
+struct Review<'a> {
+    /// Keep the enrollment and keys instead of deleting them.
+    keep: bool,
+    /// The review runs before an administrator step.
+    sudo: bool,
+    /// The CLI sign-in key file to delete, worded as an action (#802).
+    key_target: Option<&'a str>,
+    /// Notes shown under "Also", after the server step.
+    notes: &'a [String],
 }
 
 impl Plan {
@@ -48,9 +160,17 @@ impl Plan {
                 safe_text(&self.data.to_string_lossy())
             ));
         }
+        let (key_target, key_note) = self.sign_ins.review(keep);
+        targets.extend(key_target.clone());
+        let mut notes = self.notes.clone();
+        notes.extend(key_note);
         let body = self.review_body(
-            keep,
-            sudo,
+            &Review {
+                keep,
+                sudo,
+                key_target: key_target.as_deref(),
+                notes: &notes,
+            },
             std::env::var_os("HOME")
                 .as_deref()
                 .map(std::path::Path::new),
@@ -59,7 +179,7 @@ impl Plan {
             "uninstall",
             CommandState::Pending,
             if self.system { "Remove the system installation?" } else { "Remove your infraternal installation?" },
-            json!({"system": self.system, "remove": targets, "notes": self.notes, "keep_state": keep, "administrator_required": sudo}),
+            json!({"system": self.system, "remove": targets, "notes": notes, "keep_state": keep, "administrator_required": sudo}),
         ).with_body(body)
     }
 
@@ -69,7 +189,13 @@ impl Plan {
     /// indented under its heading, paths under the home folder shown with `~`, and the server
     /// step said as what the command does ("Asks the server to …"). The JSON `remove` list
     /// keeps its full paths and wording; only this human text changes.
-    fn review_body(&self, keep: bool, sudo: bool, home: Option<&std::path::Path>) -> String {
+    fn review_body(&self, review: &Review<'_>, home: Option<&std::path::Path>) -> String {
+        let Review {
+            keep,
+            sudo,
+            key_target,
+            notes,
+        } = *review;
         let shown = |text: &str| home_relative(text, home);
         let mut removes: Vec<String> = self.targets.iter().map(|target| shown(target)).collect();
         let data = shown(&safe_text(&self.data.to_string_lossy()));
@@ -79,12 +205,30 @@ impl Plan {
         } else if !self.retired {
             removes.push(format!("Enrollment and keys in {data}"));
         }
-        if !self.retired {
-            also.push(
-                "Asks the server to retire this host and end its remote sessions.".to_owned(),
-            );
+        // The JSON names the key step as an action ("Delete the sign-in keys … in …"); the
+        // Removes block lists things, so it shows the same words as a noun (#802, #833).
+        if let Some(target) = key_target {
+            let thing = target.strip_prefix("Delete the ").unwrap_or(target);
+            let mut chars = thing.chars();
+            if let Some(first) = chars.next() {
+                removes.push(shown(&format!(
+                    "{}{}",
+                    first.to_uppercase(),
+                    chars.as_str()
+                )));
+            }
         }
-        also.extend(self.notes.iter().cloned());
+        if !self.retired {
+            // Name the server when the enrollment says which one (#794).
+            let server = self
+                .server
+                .as_deref()
+                .map_or_else(|| "the server".to_owned(), safe_text);
+            also.push(format!(
+                "Asks {server} to retire this host and end its remote sessions."
+            ));
+        }
+        also.extend(notes.iter().map(|note| shown(note)));
         if sudo {
             also.push("Administrator access stops the system service and removes its files and network settings.".to_owned());
         }
@@ -115,13 +259,24 @@ impl Plan {
     }
 }
 
+/// The headline of a review that removed nothing: a review asks no question, so it says
+/// that nothing was removed and what uninstalling would remove (#794).
+fn review_message(system: bool) -> String {
+    let what = if system {
+        "the system installation"
+    } else {
+        "your installation"
+    };
+    format!("Nothing was removed. Uninstalling would remove {what}:")
+}
+
 /// Run a read-only review, or collect consent and remove the reviewed installation.
 pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
     let keep = matches.get_flag("keep_state");
     let yes = matches.get_flag("yes");
     let scripted = yes || json || !io::stdin().is_terminal();
     let system = matches.get_flag("system");
-    let plan = match discover(system, scripted) {
+    let mut plan = match discover(system, scripted) {
         Ok(plan) => plan,
         Err(error)
             if error.kind() == io::ErrorKind::NotFound
@@ -145,13 +300,19 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
         }
         Err(error) => return discovery_error(&error, json),
     };
+    if !plan.system {
+        plan.sign_ins = SignIns::read();
+    }
     let sudo = plan.system && !nix::unistd::Uid::effective().is_root();
     let preview = plan.preview(keep, sudo);
     if matches.get_flag("dry_run") || (!yes && (json || !io::stdin().is_terminal())) {
         let system_flag = if plan.system { " --system" } else { "" };
         let keep_flag = if keep { " --keep-state" } else { "" };
+        let mut preview = preview;
+        preview.message = review_message(plan.system);
         return emit(
-            preview.with_next_step(format!("Run infraternal uninstall{system_flag}{keep_flag} --yes to remove this installation.")),
+            preview
+                .with_next_step(format!("Run infraternal uninstall{system_flag}{keep_flag} --yes to remove this installation.")),
             json,
             Exit::Ok,
         );
@@ -386,8 +547,13 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
             );
         }
     };
+    let sign_in_keys =
+        finish_sign_ins(&plan.sign_ins, keep, crate::sign_in::remove_stored_sign_ins);
     // On a Mac the result repeats what macOS keeps after the files are gone (#615).
     let mut lines = left.clone();
+    if let Some((_, text)) = &sign_in_keys {
+        lines.extend(text.iter().cloned());
+    }
     if cfg!(target_os = "macos") {
         lines.push(retained_approvals());
     }
@@ -395,6 +561,9 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
     let mut data = removal_data(host, server, &left, &plan.notes);
     if let Some(backup) = backup {
         data["saved_state"] = json!(backup);
+    }
+    if let Some((facts, _)) = sign_in_keys {
+        data["sign_in_keys"] = facts;
     }
     let mut result = CommandResult::new(
         "uninstall",
@@ -409,6 +578,46 @@ fn execute(plan: &Plan, keep: bool, json_output: bool) -> ExitCode {
         result = result.with_next_step(step);
     }
     emit(result, json_output, Exit::Ok)
+}
+
+/// Apply the plan's sign-in key choice after the install is gone: the JSON facts and the
+/// result's lines, or `None` when there were no keys to report. `remove` deletes the key
+/// file; uninstall passes the account's store, tests a scratch one.
+fn finish_sign_ins(
+    sign_ins: &SignIns,
+    keep: bool,
+    remove: impl FnOnce() -> std::io::Result<()>,
+) -> Option<(Value, Vec<String>)> {
+    let SignIns::Stored(stored) = sign_ins else {
+        return match sign_ins {
+            SignIns::Unreadable(_) => Some((
+                json!({"removed": false}),
+                sign_ins.review(keep).1.into_iter().collect(),
+            )),
+            _ => None,
+        };
+    };
+    let path = safe_text(&stored.path.to_string_lossy());
+    let facts =
+        |removed: bool| json!({"path": path, "servers": stored.servers, "removed": removed});
+    if keep {
+        return Some((facts(false), sign_ins.review(true).1.into_iter().collect()));
+    }
+    Some(match remove() {
+        Ok(()) => (
+            facts(true),
+            std::iter::once(format!("Deleted {}.", keys_text(&stored.servers)))
+                .chain(revoke_note(&stored.servers))
+                .collect(),
+        ),
+        Err(error) => (
+            facts(false),
+            vec![format!(
+                "Couldn't delete {path} ({}). Delete it yourself to remove the sign-in keys.",
+                safe_text(&error.to_string())
+            )],
+        ),
+    })
 }
 
 /// What the person still has to do on the server, naming only actions the web app offers
@@ -525,7 +734,17 @@ fn safe_text(text: &str) -> String {
 /// Discover the caller's native service first, or the system service when selected or alone.
 fn discover(system: bool, scripted: bool) -> io::Result<Plan> {
     let uid = nix::unistd::Uid::effective().as_raw();
-    choose_plan(uid, system, scripted, user_plan, system_plan)
+    let mut plan = choose_plan(uid, system, scripted, user_plan, system_plan)?;
+    // Read the server from this plan's own enrollment and scope, not from whichever
+    // install status finds first: on a machine with both, `--system` must name the
+    // system install's server (#794).
+    let scope = if plan.system {
+        infraternal_status::Scope::System
+    } else {
+        infraternal_status::Scope::User
+    };
+    plan.server = infraternal_status::enrolled_server(&plan.data, scope);
+    Ok(plan)
 }
 
 /// Keep a scripted retry on the same scope even when the user's install is gone.
@@ -580,6 +799,7 @@ fn system_plan(caller: u32) -> io::Result<Plan> {
         )
     }));
     Ok(Plan {
+        sign_ins: SignIns::None,
         system: true,
         host: review.host.map(|host| host.simple().to_string()),
         base: "/var/lib/infraternal".into(),
@@ -588,6 +808,7 @@ fn system_plan(caller: u32) -> io::Result<Plan> {
         targets,
         notes,
         retired: false,
+        server: None,
         linux_up: true,
     })
 }
@@ -610,6 +831,7 @@ fn linux_plan(uid: u32, caller: u32) -> io::Result<Plan> {
         )
     }));
     Ok(Plan {
+        sign_ins: SignIns::None,
         system: uid == 0,
         host: Some(review.context.host),
         base: review.base,
@@ -618,6 +840,7 @@ fn linux_plan(uid: u32, caller: u32) -> io::Result<Plan> {
         targets,
         notes,
         retired: false,
+        server: None,
         linux_up: false,
     })
 }
@@ -701,6 +924,7 @@ fn user_plan(uid: u32) -> io::Result<Plan> {
     notes.push(retained_approvals());
     let retired = review.retired.is_some();
     Ok(Plan {
+        sign_ins: SignIns::None,
         system: false,
         host: Some(review.host),
         base: review.base,
@@ -709,6 +933,7 @@ fn user_plan(uid: u32) -> io::Result<Plan> {
         targets,
         notes,
         retired,
+        server: None,
     })
 }
 
@@ -725,6 +950,7 @@ fn system_plan(_caller: u32) -> io::Result<Plan> {
         ));
     }
     Ok(Plan {
+        sign_ins: SignIns::None,
         system: true,
         host: review.host,
         base: service::MACHINE_BASE.into(),
@@ -743,6 +969,7 @@ fn system_plan(_caller: u32) -> io::Result<Plan> {
             .chain(std::iter::once(retained_approvals()))
             .collect(),
         retired: review.retired,
+        server: None,
     })
 }
 
@@ -840,7 +1067,7 @@ mod tests {
     /// (#833, Q5); JSON keeps the full paths.
     #[test]
     fn review_groups_removals_and_shortens_home_paths() {
-        let plan = Plan {
+        let mut plan = Plan {
             system: false,
             host: None,
             base: "/Users/a/Library/Application Support/infraternal".into(),
@@ -856,11 +1083,26 @@ mod tests {
                     .into(),
             ],
             retired: false,
+            server: None,
+            sign_ins: SignIns::None,
             #[cfg(target_os = "linux")]
             linux_up: false,
         };
+        let home = Some(std::path::Path::new("/Users/a"));
+        let review = |keep: bool| Review {
+            keep,
+            sudo: false,
+            key_target: None,
+            notes: &[],
+        };
         assert_eq!(
-            plan.review_body(false, false, Some(std::path::Path::new("/Users/a"))),
+            plan.review_body(
+                &Review {
+                    notes: &plan.notes,
+                    ..review(false)
+                },
+                home
+            ),
             concat!(
                 "Removes\n",
                 "  ~/Library/LaunchAgents/agent.plist\n",
@@ -874,7 +1116,7 @@ mod tests {
                 "    export PATH=x\n",
             )
         );
-        assert!(plan.review_body(true, false, None).contains(
+        assert!(plan.review_body(&review(true), None).contains(
             "Also\n  Keeps enrollment in /Users/a/Library/Application Support/infraternal/agent\n"
         ));
         let preview = plan.preview(false, false);
@@ -882,12 +1124,189 @@ mod tests {
             preview.data["remove"][0],
             "/Users/a/Library/LaunchAgents/agent.plist"
         );
+
+        // The CLI sign-in key file (#802) is listed as a thing under Removes, with `~`; the
+        // JSON keeps the action wording. A known server is named in the server step (#794).
+        plan.server = Some("https://infra.example".into());
+        plan.sign_ins = SignIns::Stored(crate::sign_in::StoredSignIns {
+            path: "/Users/a/.config/infraternal/credentials.json".into(),
+            servers: vec!["https://infra.example".to_owned()],
+        });
+        let preview = plan.preview(false, false);
+        let body = preview.body.unwrap_or_default();
+        assert!(
+            body.contains("  Sign-in keys for https://infra.example in ~/.config/infraternal/credentials.json\n")
+                || body.contains("  Sign-in keys for https://infra.example in /Users/a/.config/infraternal/credentials.json\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains("  Asks https://infra.example to retire this host"),
+            "{body}"
+        );
+        assert!(
+            body.contains("  https://infra.example keeps listing this device's sign-in key"),
+            "{body}"
+        );
+        assert!(preview.data["remove"]
+            .as_array()
+            .is_some_and(|remove| remove.iter().any(|item| item
+                == "Delete the sign-in keys for https://infra.example in /Users/a/.config/infraternal/credentials.json")));
+    }
+
+    /// Stored sign-in keys are listed for removal with where to revoke them, or kept by
+    /// --keep-state with the path to delete by hand (#802).
+    #[test]
+    fn sign_in_keys_are_named_in_the_review() {
+        let stored = SignIns::Stored(crate::sign_in::StoredSignIns {
+            path: "/home/a/.config/infraternal/credentials.json".into(),
+            servers: vec!["https://infra.example".to_owned()],
+        });
+        let (target, note) = stored.review(false);
+        assert_eq!(
+            target.as_deref(),
+            Some(
+                "Delete the sign-in keys for https://infra.example in /home/a/.config/infraternal/credentials.json"
+            )
+        );
+        assert!(note.as_deref().is_some_and(|note| {
+            note.starts_with("https://infra.example keeps listing this device's sign-in key")
+        }));
+        let (target, note) = stored.review(true);
+        assert_eq!(target, None);
+        assert!(note.as_deref().is_some_and(|note| note.starts_with(
+            "Keep the sign-in keys for https://infra.example in /home/a/.config/infraternal/credentials.json."
+        )));
+        assert_eq!(SignIns::None.review(false), (None, None));
+    }
+
+    /// A key file that names no server is deleted or kept as a file, with no "for no server"
+    /// wording and no revoke note, since no server holds a key to revoke (#802).
+    #[test]
+    fn empty_sign_in_store_has_no_revoke_note() {
+        let empty = SignIns::Stored(crate::sign_in::StoredSignIns {
+            path: "/home/a/.config/infraternal/credentials.json".into(),
+            servers: Vec::new(),
+        });
+        assert_eq!(
+            empty.review(false),
+            (
+                Some(
+                    "Delete the sign-in key file in /home/a/.config/infraternal/credentials.json"
+                        .to_owned()
+                ),
+                None
+            )
+        );
+        let (_, lines) = finish_sign_ins(&empty, false, || Ok(())).unwrap();
+        assert_eq!(lines, ["Deleted the sign-in key file."]);
+    }
+
+    /// A private scratch key store; removed again when the test ends, pass or fail.
+    struct Store(std::path::PathBuf);
+
+    impl Store {
+        /// Create an empty private (0700) store folder under the temp dir.
+        fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let directory = std::env::temp_dir().join(format!(
+                "uninstall-sign-ins-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
+            Self(directory)
+        }
+
+        /// The key file inside the store.
+        fn file(&self) -> std::path::PathBuf {
+            self.0.join("credentials.json")
+        }
+
+        /// Read the store with the real reader, as uninstall does.
+        fn read(&self) -> SignIns {
+            SignIns::from_store(crate::sign_in::stored_sign_ins_in(&self.0))
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Uninstall deletes a readable key file, names its server and where to revoke the key,
+    /// and leaves the folder's other files (#802).
+    #[test]
+    fn finish_sign_ins_removes_the_key_file() {
+        let store = Store::new();
+        std::fs::write(
+            store.file(),
+            r#"{"version":1,"credentials":[{"server":"https://infra.example","device":"t","scopes":["status:read"],"api_key":"not-a-real-key"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(store.0.join("pins"), b"kept").unwrap();
+        let sign_ins = store.read();
+        assert!(
+            matches!(&sign_ins, SignIns::Stored(stored) if stored.servers == ["https://infra.example"])
+        );
+        let (facts, lines) = finish_sign_ins(&sign_ins, false, || {
+            crate::sign_in::remove_stored_sign_ins_in(&store.0)
+        })
+        .unwrap();
+        assert_eq!(facts["removed"], true);
+        assert_eq!(facts["servers"], json!(["https://infra.example"]));
+        assert_eq!(
+            lines[0],
+            "Deleted the sign-in keys for https://infra.example."
+        );
+        assert!(lines[1].starts_with("https://infra.example keeps listing"));
+        assert!(!store.file().exists());
+        assert!(store.0.join("pins").exists());
+    }
+
+    /// `--keep-state` keeps the key file and never calls the remover (#802).
+    #[test]
+    fn finish_sign_ins_keeps_the_key_file() {
+        let store = Store::new();
+        std::fs::write(
+            store.file(),
+            r#"{"version":1,"credentials":[{"server":"https://infra.example","device":"t","scopes":["status:read"],"api_key":"not-a-real-key"}]}"#,
+        )
+        .unwrap();
+        let sign_ins = store.read();
+        let (facts, lines) = finish_sign_ins(&sign_ins, true, || {
+            panic!("--keep-state must not remove keys")
+        })
+        .unwrap();
+        assert_eq!(facts["removed"], false);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("Keep the sign-in keys for https://infra.example in "));
+        assert!(store.file().exists());
+    }
+
+    /// A key file that is not valid JSON is reported as unreadable and left alone (#802).
+    #[test]
+    fn finish_sign_ins_leaves_an_unreadable_key_file() {
+        let store = Store::new();
+        std::fs::write(store.file(), b"{not json").unwrap();
+        let sign_ins = store.read();
+        assert!(matches!(sign_ins, SignIns::Unreadable(_)));
+        let (facts, lines) =
+            finish_sign_ins(&sign_ins, false, || panic!("an unreadable store stays")).unwrap();
+        assert_eq!(facts, json!({"removed": false}));
+        assert!(lines[0].starts_with(
+            "Keep the sign-in keys in ~/.config/infraternal: they could not be checked"
+        ));
+        assert!(store.file().exists());
     }
 
     /// Keeping enrollment changes the preview and leaves the service and network targets visible.
     #[test]
     fn preview_describes_the_scope_and_saved_state() {
         let plan = Plan {
+            sign_ins: SignIns::None,
             system: true,
             host: None,
             base: "/install".into(),
@@ -896,6 +1315,7 @@ mod tests {
             targets: vec!["Service".into(), "Mesh interface".into()],
             notes: Vec::new(),
             retired: false,
+            server: None,
             #[cfg(target_os = "linux")]
             linux_up: false,
         };
@@ -909,6 +1329,45 @@ mod tests {
         assert_eq!(
             plan.preview(false, false).data["remove"][2],
             "Delete enrollment and keys in /install/enroll\\u{1b}ment"
+        );
+    }
+
+    /// A review says nothing was removed and names the server this plan's own enrollment
+    /// joined; without one it says "the server" (#794).
+    #[test]
+    fn a_review_says_nothing_was_removed_and_names_its_server() {
+        assert_eq!(
+            review_message(false),
+            "Nothing was removed. Uninstalling would remove your installation:"
+        );
+        assert_eq!(
+            review_message(true),
+            "Nothing was removed. Uninstalling would remove the system installation:"
+        );
+        let mut plan = Plan {
+            sign_ins: SignIns::None,
+            system: false,
+            host: None,
+            base: "/install".into(),
+            anchor: None,
+            data: "/install/state".into(),
+            targets: vec!["Service".into()],
+            notes: Vec::new(),
+            retired: false,
+            server: Some("https://infra.example.org".into()),
+            #[cfg(target_os = "linux")]
+            linux_up: false,
+        };
+        let body = plan.preview(false, false).body.unwrap_or_default();
+        assert!(
+            body.contains("Asks https://infra.example.org to retire this host"),
+            "{body}"
+        );
+        plan.server = None;
+        let body = plan.preview(false, false).body.unwrap_or_default();
+        assert!(
+            body.contains("Asks the server to retire this host"),
+            "{body}"
         );
     }
 

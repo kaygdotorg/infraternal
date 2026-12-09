@@ -14,21 +14,29 @@
 
 use crate::{
     node_permission,
-    remote_tls::{Carrier, Identity, TcpTls},
+    remote_tls::{self, Carrier, Identity, ServerConfig, TcpTls},
 };
 use infraternal_link::transport::Receive;
-use infraternal_plugin_api::channel::Channel;
+use infraternal_plugin_api::{channel::Channel, tls_hybrid};
 use infraternal_protocol::{Frame, encode_frame_into};
 use openssl::{
     pkey::{PKey, Private},
-    ssl::{
-        AlpnError, SslAcceptor, SslConnector, SslMethod, SslRef, SslVerifyMode, SslVersion,
-        select_next_proto,
+    stack::Stack,
+    x509::{
+        GeneralNameRef, X509, X509PurposeId, X509StoreContext,
+        store::{X509Store, X509StoreBuilder},
+        verify::X509VerifyParam,
     },
-    x509::{GeneralNameRef, X509, X509PurposeId, X509VerifyResult, store::X509StoreBuilder},
+};
+use rustls::{
+    CertificateError, DigitallySignedStruct, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::WebPkiSupportedAlgorithms,
+    pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use serde::{Deserialize, Serialize};
-use std::{io, net::SocketAddr, pin::Pin, time::Duration};
+use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
 
 /// The TCP port of a node's service listener, on its mesh addresses.
@@ -39,12 +47,10 @@ pub const ADMIT_ACTION: &str = "node.admit";
 pub const ADMIT_CALL: u32 = 1;
 /// The longest TLS handshake plus first frame.
 pub const ADMISSION_TIME: Duration = Duration::from_secs(5);
-/// The ALPN protocol list: one entry, `infraternal/node/1`.
-const ALPN: &[u8] = b"\x12infraternal/node/1";
 /// The negotiated protocol name.
 const PROTOCOL: &[u8] = b"infraternal/node/1";
 /// The TLS exporter label of the client's proof.
-const EXPORTER: &str = "EXPORTER-infraternal-node-v1";
+const EXPORTER: &[u8] = b"EXPORTER-infraternal-node-v1";
 
 /// What the client sends to be admitted.
 #[derive(Debug, Serialize, Deserialize)]
@@ -102,139 +108,192 @@ fn denied() -> io::Error {
 ///
 /// # Errors
 /// Refuses a certificate and key that do not belong together.
-pub fn acceptor(identity: &Identity) -> io::Result<SslAcceptor> {
-    let mut config =
-        SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).map_err(|_| denied())?;
-    config
-        .set_min_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|_| denied())?;
-    config
-        .set_certificate(&identity.certificate)
-        .map_err(|_| denied())?;
-    config
-        .set_private_key(&identity.key)
-        .map_err(|_| denied())?;
-    config.check_private_key().map_err(|_| denied())?;
-    config.set_verify(SslVerifyMode::NONE);
-    config.set_alpn_select_callback(|_, offered| {
-        select_next_proto(ALPN, offered).ok_or(AlpnError::ALERT_FATAL)
-    });
-    Ok(config.build())
-}
-
-/// The 32 bytes both ends of this connection derive, which the client signs.
-fn exporter(ssl: &SslRef) -> io::Result<[u8; 32]> {
-    let mut material = [0; 32];
-    ssl.export_keying_material(&mut material, EXPORTER, Some(b""))
-        .map_err(|_| denied())?;
-    Ok(material)
+pub fn acceptor(identity: &Identity) -> io::Result<ServerConfig> {
+    let mut config = rustls::ServerConfig::builder_with_provider(tls_hybrid::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| denied())?
+        .with_no_client_auth()
+        .with_cert_resolver(remote_tls::certified_identity(identity)?);
+    config.alpn_protocols = vec![PROTOCOL.to_vec()];
+    config.send_tls13_tickets = 0;
+    Ok(Arc::new(config))
 }
 
 /// Run the node's side of the handshake on an accepted socket. Returns the
 /// channel and the exporter value the client's proof must sign. The caller
 /// bounds the time.
-///
 /// # Errors
 /// Refuses a failed handshake or a peer that did not select the protocol.
 pub async fn accept(
     socket: tokio::net::TcpStream,
-    config: &SslAcceptor,
+    config: &ServerConfig,
 ) -> io::Result<(Native, [u8; 32])> {
     socket.set_nodelay(true)?;
     #[cfg(feature = "agent")]
-    crate::remote_tls::bound_silence(&socket);
-    let ssl = openssl::ssl::Ssl::new(config.context()).map_err(|_| denied())?;
-    let mut stream =
-        tokio_openssl::SslStream::new(ssl, Carrier::Tcp(socket)).map_err(|_| denied())?;
-    Pin::new(&mut stream).accept().await.map_err(|_| denied())?;
-    if stream.ssl().selected_alpn_protocol() != Some(PROTOCOL) {
+    remote_tls::bound_silence(&socket);
+    let stream = TlsAcceptor::from(Arc::clone(config))
+        .accept(Carrier::Tcp(socket))
+        .await
+        .map_err(remote_tls::handshake_failure)?;
+    let (_, connection) = stream.get_ref();
+    if connection.alpn_protocol() != Some(PROTOCOL) {
         return Err(denied());
     }
-    let material = exporter(stream.ssl())?;
+    let material = connection
+        .export_keying_material([0; 32], EXPORTER, Some(b""))
+        .map_err(|_| denied())?;
     Ok((
         Native {
-            tls: crate::remote_tls::channel(stream),
+            tls: remote_tls::channel(stream.into()),
             writer: 0,
         },
         material,
     ))
 }
 
-/// The client's TLS settings: only `roots` are trusted.
-fn connector(roots: &[X509]) -> io::Result<SslConnector> {
+/// The node presents its client-auth certificate. Verify its pinned CA chain
+/// for any purpose, then bind it to the exact node URI before any admission.
+struct NodeVerifier {
+    roots: X509Store,
+    uri: String,
+    signatures: WebPkiSupportedAlgorithms,
+}
+
+impl fmt::Debug for NodeVerifier {
+    fn fmt(&self, debug: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug.debug_struct("NodeVerifier").finish_non_exhaustive()
+    }
+}
+
+impl ServerCertVerifier for NodeVerifier {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let refused = |_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding);
+        let leaf = X509::from_der(leaf.as_ref()).map_err(refused)?;
+        let named = leaf.subject_alt_names().is_some_and(|names| {
+            names.len() == 1
+                && names.get(0).and_then(GeneralNameRef::uri) == Some(self.uri.as_str())
+        });
+        if !named || intermediates.len() > 2 {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        let mut chain = Stack::new().map_err(refused)?;
+        for certificate in intermediates {
+            chain
+                .push(X509::from_der(certificate.as_ref()).map_err(refused)?)
+                .map_err(refused)?;
+        }
+        let trusted = X509StoreContext::new()
+            .and_then(|mut context| {
+                context.init(
+                    &self.roots,
+                    &leaf,
+                    &chain,
+                    openssl::x509::X509StoreContextRef::verify_cert,
+                )
+            })
+            .map_err(refused)?;
+        if !trusted {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        leaf: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, leaf, signature, &self.signatures)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        leaf: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, leaf, signature, &self.signatures)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.signatures.supported_schemes()
+    }
+}
+
+/// The client's TLS settings: trust only the supplied roots and exact node URI.
+fn connector(host: Uuid, roots: &[X509]) -> io::Result<TlsConnector> {
     if roots.is_empty() || roots.len() > 16 {
         return Err(denied());
     }
-    let mut config = SslConnector::builder(SslMethod::tls_client()).map_err(|_| denied())?;
-    config
-        .set_min_proto_version(Some(SslVersion::TLS1_3))
-        .map_err(|_| denied())?;
     let mut trust = X509StoreBuilder::new().map_err(|_| denied())?;
+    let mut parameters = X509VerifyParam::new().map_err(|_| denied())?;
+    parameters.set_depth(2);
+    parameters
+        .set_purpose(X509PurposeId::ANY)
+        .map_err(|_| denied())?;
+    trust.set_param(&parameters).map_err(|_| denied())?;
     for root in roots {
         trust.add_cert(root.clone()).map_err(|_| denied())?;
     }
-    config.set_cert_store(trust.build());
-    config.set_verify_depth(2);
-    config.set_verify(SslVerifyMode::PEER);
-    config.set_alpn_protos(ALPN).map_err(|_| denied())?;
-    Ok(config.build())
+    let provider = tls_hybrid::provider();
+    let verifier = NodeVerifier {
+        roots: trust.build(),
+        uri: format!("urn:infraternal:host:{host}"),
+        signatures: provider.signature_verification_algorithms,
+    };
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| denied())?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![PROTOCOL.to_vec()];
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(TlsConnector::from(Arc::new(config)))
 }
 
 /// Connect to the node `host` at `address` and verify it is that node.
 ///
-/// Host certificates are issued for client authentication (they are the node's
-/// leg-B identity), so the chain is verified without a TLS purpose and the
-/// node's name, `urn:infraternal:host:<host>`, is required instead.
-///
+/// Host certificates are issued for client authentication. The client checks
+/// the pinned CA chain and requires the exact node URI from the permission.
 /// # Errors
-/// Reports connection failures, and refuses any certificate that does not chain
-/// to `roots` and name exactly `host`.
+/// Reports connection failures or refuses a failed identity or TLS handshake.
 pub async fn connect(
     address: SocketAddr,
     host: Uuid,
     roots: &[X509],
 ) -> io::Result<(Native, [u8; 32])> {
-    let socket = tokio::time::timeout(ADMISSION_TIME, tokio::net::TcpStream::connect(address))
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-    socket.set_nodelay(true)?;
-    #[cfg(feature = "agent")]
-    crate::remote_tls::bound_silence(&socket);
-    let mut ssl = connector(roots)?
-        .configure()
-        .map_err(|_| denied())?
-        .verify_hostname(false)
-        .use_server_name_indication(false)
-        .into_ssl("")
-        .map_err(|_| denied())?;
-    ssl.param_mut()
-        .set_purpose(X509PurposeId::ANY)
-        .map_err(|_| denied())?;
-    let mut stream =
-        tokio_openssl::SslStream::new(ssl, Carrier::Tcp(socket)).map_err(|_| denied())?;
-    tokio::time::timeout(ADMISSION_TIME, Pin::new(&mut stream).connect())
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-        .map_err(|_| denied())?;
-    let named = stream
-        .ssl()
-        .peer_certificate()
-        .and_then(|peer| peer.subject_alt_names())
-        .is_some_and(|names| {
-            names.len() == 1
-                && names.get(0).and_then(GeneralNameRef::uri)
-                    == Some(format!("urn:infraternal:host:{host}").as_str())
-        });
-    if stream.ssl().verify_result() != X509VerifyResult::OK
-        || stream.ssl().selected_alpn_protocol() != Some(PROTOCOL)
-        || !named
-    {
+    let socket = remote_tls::dial_socket(address).await?;
+    let connector = connector(host, roots)?;
+    let stream = tokio::time::timeout(
+        ADMISSION_TIME,
+        connector.connect(address.ip().into(), Carrier::Tcp(socket)),
+    )
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    .map_err(remote_tls::handshake_failure)?;
+    let (_, connection) = stream.get_ref();
+    if connection.alpn_protocol() != Some(PROTOCOL) {
         return Err(denied());
     }
-    let material = exporter(stream.ssl())?;
+    let material = connection
+        .export_keying_material([0; 32], EXPORTER, Some(b""))
+        .map_err(|_| denied())?;
     Ok((
         Native {
-            tls: crate::remote_tls::channel(stream),
+            tls: remote_tls::channel(stream.into()),
             writer: 1,
         },
         material,

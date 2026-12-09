@@ -16,7 +16,7 @@
  */
 import { extension, exactPortGrants } from "./browser";
 import { EXTENSION_CHANNEL, deploymentOrigin, hostPattern } from "./channel";
-import { serialized, syncBridgeScript } from "./registration";
+import { exclusive, forgetChoice, syncBridgeScript } from "./registration";
 export { parseServerAddress } from "./channel";
 
 /** The storage key of the chosen origin. */
@@ -33,16 +33,24 @@ export function deploymentFor(origin: string): Deployment {
   return { origin, grant: { origins: [hostPattern(origin, exactPortGrants)] } };
 }
 
+/**
+ * Saving, forgetting and installing the bridge each take an exclusive turn, in this context and (with Web Locks)
+ * against the setup page and the worker alike, so none of them acts on a choice another one is changing.
+ */
+const inTurn = exclusive("infraternal-deployment");
+
+/** A stored value as a server, or undefined when none is saved or the value is damaged. */
+function storedDeployment(value: unknown): Deployment | undefined {
+  if (typeof value !== "string") return undefined;
+  try { return deploymentFor(deploymentOrigin(value)); } catch { return undefined; }
+}
+
 /** The worker keeps the last read in memory so a terminal port is admitted without a storage round trip. */
 let cached: Promise<Deployment | undefined> | undefined;
 
 /** The chosen server, or undefined before setup. A damaged value reads as "not chosen". */
 export function readDeployment(): Promise<Deployment | undefined> {
-  cached ??= extension.storage.local.get(KEY).then((items) => {
-    const value = items[KEY];
-    if (typeof value !== "string") return undefined;
-    try { return deploymentFor(deploymentOrigin(value)); } catch { return undefined; }
-  }, () => undefined);
+  cached ??= extension.storage.local.get(KEY).then((items) => storedDeployment(items[KEY]), () => undefined);
   return cached;
 }
 
@@ -52,22 +60,30 @@ extension.storage.onChanged.addListener((changes, area) => {
 });
 
 /** Saves the chosen server. Call only after the browser granted its host access. */
-export async function saveDeployment(origin: string): Promise<Deployment> {
+export function saveDeployment(origin: string): Promise<Deployment> {
   const deployment = deploymentFor(deploymentOrigin(origin));
-  await extension.storage.local.set({ [KEY]: deployment.origin });
-  cached = Promise.resolve(deployment);
-  return deployment;
+  return inTurn(async () => {
+    await extension.storage.local.set({ [KEY]: deployment.origin });
+    cached = Promise.resolve(deployment);
+    return deployment;
+  });
 }
 
 /**
- * Forgets a server: its host grant, the page script registered for it and the saved choice. The caller removes the
- * link key (`saveProfile()`), because only the worker serializes profile writes.
+ * Forgets a server: the saved choice, the page script registered for it and its host grant, but nothing a newer choice
+ * saved meanwhile needs (`forgetChoice`). The caller removes the link key (`saveProfile()`), because only the worker
+ * serializes profile writes.
  */
-export async function forgetDeployment(deployment: Deployment): Promise<void> {
-  await extension.scripting.unregisterContentScripts({ ids: [EXTENSION_CHANNEL] }).catch(() => {});
-  await extension.permissions.remove(deployment.grant).catch(() => false);
-  await extension.storage.local.remove(KEY);
-  cached = Promise.resolve(undefined);
+export function forgetDeployment(deployment: Deployment): Promise<void> {
+  return inTurn(async () => {
+    try {
+      await forgetChoice({ scripting: extension.scripting, permissions: extension.permissions, storage: extension.storage.local },
+        EXTENSION_CHANNEL, KEY, deployment, storedDeployment);
+    } finally {
+      // Read storage again next time, whatever it holds now: a resolved "none" here could hide a newer choice.
+      cached = undefined;
+    }
+  });
 }
 
 /**
@@ -83,10 +99,10 @@ export async function forgetDeployment(deployment: Deployment): Promise<void> {
  * Access can arrive from the setup page, from the browser's own site-access menu, or be left over from an earlier
  * session, so this runs on each of those paths. Returns the deployment when access is granted.
  */
-export const ensureBridge: () => Promise<Deployment | undefined> = serialized(ensureBridgeNow);
+export const ensureBridge = (): Promise<Deployment | undefined> => inTurn(ensureBridgeNow);
 
 /**
- * One `ensureBridge` run. Runs are serialized per context: switching servers wakes several handlers (access granted,
+ * One `ensureBridge` run. Runs take the exclusive turn: switching servers wakes several handlers (access granted,
  * choice changed) and each run reads the choice when it starts, so the last run, started after the change, decides.
  */
 async function ensureBridgeNow(): Promise<Deployment | undefined> {

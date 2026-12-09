@@ -30,6 +30,7 @@ fn block_is_scoped_to_mesh_names_and_addresses() {
     assert!(file.contains("Match originalhost \"db-01.internal,10.254.*\"\n"));
     assert!(file.contains(&format!("    IdentityAgent \"{SOCKET}\"\n")));
     assert!(file.contains("    StrictHostKeyChecking yes\n"));
+    assert!(file.contains("    KexAlgorithms -*,!mlkem768x25519-sha256\n"));
     assert!(!file.contains("ForwardAgent yes"));
 }
 
@@ -89,6 +90,19 @@ fn known_hosts_trusts_only_the_ca_for_mesh_patterns() {
     assert_eq!(line.lines().count(), 1);
 }
 
+/// Read the stock client's supported algorithms without connecting to a host.
+fn stock_ssh_supports_mesh_kex() -> bool {
+    std::process::Command::new("ssh")
+        .args(["-Q", "kex"])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|name| name == russh::kex::MLKEM768X25519_SHA256.as_ref())
+        })
+}
+
 /// Stock ssh applies the block only to mesh hosts.
 #[test]
 fn stock_ssh_applies_the_block_only_to_mesh_hosts() {
@@ -106,17 +120,39 @@ fn stock_ssh_applies_the_block_only_to_mesh_hosts() {
     let file = directory.join("config");
     std::fs::write(&file, config()).unwrap();
     let resolved = |host: &str| {
-        let output = std::process::Command::new("ssh")
+        std::process::Command::new("ssh")
             .args(["-G", "-F"])
             .arg(&file)
             .arg(host)
             .output()
-            .unwrap();
-        assert!(output.status.success());
-        String::from_utf8(output.stdout).unwrap()
+            .unwrap()
     };
+    let supports_mesh = stock_ssh_supports_mesh_kex();
     for mesh in ["db-01.internal", "10.254.0.9"] {
-        let settings = resolved(mesh);
+        let output = resolved(mesh);
+        if !supports_mesh {
+            let settings = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                !output.status.success()
+                    || settings
+                        .lines()
+                        .any(|line| line.trim_end() == "kexalgorithms"),
+                "a client without the hybrid accepted {mesh}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("update OpenSSH to 9.9 or later, or use the built-in client")
+            );
+            continue;
+        }
+        assert!(output.status.success());
+        let settings = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            settings
+                .lines()
+                .any(|line| line == "kexalgorithms mlkem768x25519-sha256"),
+            "{mesh}: {settings}"
+        );
         assert!(
             settings.contains(&format!("identityagent {SOCKET}")),
             "{mesh}: {settings}"
@@ -129,12 +165,63 @@ fn stock_ssh_applies_the_block_only_to_mesh_hosts() {
         "internal.example.com",
         "web.internal",
     ] {
+        let output = resolved(other);
         assert!(
-            !resolved(other).contains(SOCKET),
+            output.status.success(),
+            "{other} must keep its normal SSH config"
+        );
+        let settings = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            !settings.contains(SOCKET),
             "{other} must keep the person's own agent"
+        );
+        assert!(
+            !settings
+                .lines()
+                .any(|line| line == "kexalgorithms mlkem768x25519-sha256")
         );
     }
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Print the refusal advice for a mesh host when the client's query lacks the hybrid.
+#[test]
+fn stock_ssh_explains_a_missing_hybrid_only_for_mesh_hosts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shell_path = std::env::var_os("PATH").unwrap();
+    let Some(ssh) = std::env::split_paths(&shell_path)
+        .map(|directory| directory.join("ssh"))
+        .find(|candidate| candidate.is_file())
+    else {
+        eprintln!("SKIP: ssh is not installed");
+        return;
+    };
+    let directory = infraternal_test_support::SocketTempDir::new("config").unwrap();
+    let config_path = directory.path().join("config");
+    std::fs::write(&config_path, config()).unwrap();
+    let query = directory.path().join("ssh");
+    std::fs::write(&query, "#!/bin/sh\necho curve25519-sha256\n").unwrap();
+    std::fs::set_permissions(&query, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(directory.path().to_path_buf()).chain(std::env::split_paths(&shell_path)),
+    )
+    .unwrap();
+    for (host, expects_advice) in [("db-01.internal", true), ("outside.example", false)] {
+        let output = std::process::Command::new(&ssh)
+            .args(["-G", "-F"])
+            .arg(&config_path)
+            .arg(host)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("update OpenSSH to 9.9 or later, or use the built-in client"),
+            expects_advice,
+            "{host}: {stderr}"
+        );
+    }
 }
 
 /// Mesh names resolve through the file itself, with no DNS: plain
@@ -181,6 +268,9 @@ fn mesh_names_map_to_mesh_addresses_without_dns() {
         .output()
         .is_err()
     {
+        return;
+    }
+    if !stock_ssh_supports_mesh_kex() {
         return;
     }
     let directory = std::env::temp_dir().join(format!("j175-names-{}", std::process::id()));

@@ -285,7 +285,7 @@ async fn impostor(
     root: &X509,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let acceptor = outer_acceptor(outer);
-    let inner = Arc::new(remote_tls::server_config(inner, std::slice::from_ref(root)).unwrap());
+    let inner = remote_tls::server_config(inner, std::slice::from_ref(root)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -976,6 +976,7 @@ fn probe_client(
     identity: Option<&Identity>,
     alpn: &[u8],
     tls12: bool,
+    groups: &str,
 ) -> SslConnector {
     use openssl::{
         ssl::{SslVerifyMode, SslVersion},
@@ -993,6 +994,7 @@ fn probe_client(
         builder.set_private_key(&identity.key).unwrap();
     }
     builder.set_alpn_protos(alpn).unwrap();
+    builder.set_groups_list(groups).unwrap();
     if tls12 {
         builder
             .set_max_proto_version(Some(SslVersion::TLS1_2))
@@ -1009,7 +1011,10 @@ fn probe_client(
 /// The client is a bare connect, not `dial_over`, on purpose: `dial_over` also
 /// requires `infraternal/1` as the negotiated ALPN, so it would report every
 /// recovery-ALPN handshake as a failure, even one the TLS layer completed.
-async fn inner_handshake(config: &SslAcceptor, client: &SslConnector) -> (io::Result<()>, bool) {
+async fn inner_handshake(
+    config: &remote_tls::ServerConfig,
+    client: &SslConnector,
+) -> (io::Result<()>, bool) {
     let (agent_socket, server_socket) = websocket_pair().await;
     let server =
         remote_tls::accept_over(WebSocketCarrier::new(server_socket).into_carrier(), config);
@@ -1047,44 +1052,50 @@ async fn recovery_aware_acceptor_admits_only_a_valid_host_over_the_websocket() {
     // (case, client, client completes its handshake, server admits the host)
     let cases = [
         (
+            "infraternal/1, valid host limited to X25519",
+            probe_client(roots, host, HOST, false, "X25519"),
+            false,
+            false,
+        ),
+        (
             "recovery ALPN, no certificate",
-            probe_client(roots, None, RECOVERY, false),
+            probe_client(roots, None, RECOVERY, false, "X25519MLKEM768"),
             true,
             false,
         ),
         (
             "recovery ALPN, foreign-CA certificate",
-            probe_client(roots, foreign, RECOVERY, false),
+            probe_client(roots, foreign, RECOVERY, false, "X25519MLKEM768"),
             true,
             false,
         ),
         (
             "recovery ALPN, valid host certificate",
-            probe_client(roots, host, RECOVERY, false),
+            probe_client(roots, host, RECOVERY, false, "X25519MLKEM768"),
             true,
             false,
         ),
         (
             "infraternal/1, no certificate",
-            probe_client(roots, None, HOST, false),
+            probe_client(roots, None, HOST, false, "X25519MLKEM768"),
             true,
             false,
         ),
         (
             "infraternal/1, foreign-CA certificate",
-            probe_client(roots, foreign, HOST, false),
+            probe_client(roots, foreign, HOST, false, "X25519MLKEM768"),
             true,
             false,
         ),
         (
             "infraternal/1, TLS 1.2 only",
-            probe_client(roots, host, HOST, true),
+            probe_client(roots, host, HOST, true, "X25519MLKEM768"),
             false,
             false,
         ),
         (
             "infraternal/1, valid host certificate",
-            probe_client(roots, host, HOST, false),
+            probe_client(roots, host, HOST, false, "X25519MLKEM768"),
             true,
             true,
         ),

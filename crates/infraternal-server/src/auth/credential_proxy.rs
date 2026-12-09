@@ -83,10 +83,19 @@ impl Auth {
              (id,request_hash,requester,requester_key_hash,request_deadline,proxy_node,program_node,scope_json,expires_at)
              VALUES (?,?,?,?,?,?,?,?,?)",
         )
-        .bind(id.to_string()).bind(hash(&code)).bind(person).bind(key).bind(deadline)
+        .bind(id.to_string()).bind(hash(&code)).bind(&person).bind(key).bind(deadline)
         .bind(proxy_node).bind(program_node).bind(scope_json).bind(expires_at)
         .execute(&mut *tx).await?;
         tx.commit().await?;
+        // Tell the person's phone that a grant waits for their tap (#770 P2-3).
+        // The push carries only a tap id; the fragment with the request code is
+        // handed out after sign-in, to this account only.
+        self.push.approval_waiting(
+            &person,
+            format!("proxy-grant={}", code.as_str()),
+            deadline,
+            now,
+        );
         Ok(json!({
             "request": code.as_str(),
             "approval_url": format!("{}/#proxy-grant={}", self.origin(), code.as_str()),

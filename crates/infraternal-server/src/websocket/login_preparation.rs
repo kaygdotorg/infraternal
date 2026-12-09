@@ -15,7 +15,7 @@ async fn remote_targets(
     token: &str,
 ) -> Result<Vec<uuid::Uuid>, sqlx::Error> {
     // A live session and host ownership must hold in the same read snapshot.
-    let rows: Vec<Vec<u8>> = sqlx::query_scalar("SELECT h.id FROM remote_hosts h WHERE h.owner_id=? AND h.revoked_at IS NULL AND h.mode IN ('rootless','rootful') AND EXISTS(SELECT 1 FROM sessions s WHERE s.token_hash=? AND s.user_id=h.owner_id AND s.unlocked=1 AND s.expires>unixepoch())")
+    let rows: Vec<Vec<u8>> = sqlx::query_scalar(concat!("SELECT h.id FROM remote_hosts h WHERE h.owner_id=? AND h.revoked_at IS NULL AND h.mode IN ('rootless','rootful') AND EXISTS(SELECT 1 FROM sessions s WHERE s.token_hash=? AND ", crate::auth::primary_address!("s"), " AND s.user_id=h.owner_id AND s.unlocked=1 AND s.expires>unixepoch())"))
         .bind(user).bind(token).fetch_all(pool).await?;
     rows.into_iter()
         .map(|id| uuid::Uuid::from_slice(&id).map_err(|error| sqlx::Error::Decode(Box::new(error))))
@@ -88,7 +88,7 @@ mod tests {
     async fn preparation_targets_require_live_session_and_owned_unrevoked_host() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::query(
-            "CREATE TABLE sessions(token_hash BLOB,user_id TEXT,unlocked INTEGER,expires INTEGER)",
+            "CREATE TABLE sessions(token_hash BLOB,user_id TEXT,unlocked INTEGER,expires INTEGER,address TEXT)",
         )
         .execute(&pool)
         .await
@@ -121,7 +121,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        sqlx::query("INSERT INTO sessions VALUES(?,'alice',1,unixepoch()+60)")
+        sqlx::query("INSERT INTO sessions VALUES(?,'alice',1,unixepoch()+60,NULL)")
             .bind("public-fixture")
             .execute(&pool)
             .await

@@ -890,8 +890,23 @@ pub(crate) fn router(
     };
     Router::new()
         .route("/v1/actions/{action_id}", post(action))
+        .route("/v1/move/confirm", post(move_confirm))
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
         .with_state(api)
+}
+
+/// A live key asks where this server lives now (D478, #784). A CLI that was told about a move
+/// (`infraternal-moved-to`, checked with its own key) calls this on the NEW address before it
+/// saves that address: a 200 here proves the new address answers over TLS the CLI trusts and
+/// knows its key. Unknown, ended and missing keys get the same refusals as every action.
+async fn move_confirm(State(api): State<Api>, headers: HeaderMap) -> Response {
+    let Some(token) = bearer_only(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Err(status) = api.guard.admit_token(token, "server.move.confirm").await {
+        return answer_status(status);
+    }
+    Json(json!({"origin": &*api.guard.auth.origin()})).into_response()
 }
 
 /// The response for a call that ends with a bare status. A refusal says so in the one sentence

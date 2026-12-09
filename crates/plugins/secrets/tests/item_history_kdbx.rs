@@ -1048,11 +1048,43 @@ fn item_history_drops_the_oldest_time_first_and_stamps_edits() {
     );
 }
 
+/// Hands out the modification times of test edits: one second apart and strictly
+/// increasing, starting from a fixed instant.
+///
+/// The vault history budget drops old versions oldest first across items, and
+/// real edit times have one-second resolution. With wall-clock times, the edits
+/// that happen to share a second tie, so how many small first versions go before
+/// the large ones (and so the kept count) depended on machine load. An explicit
+/// clock makes the order, and every count derived from it, exact.
+struct EditClock {
+    /// Seconds after the Unix epoch of the last time handed out.
+    seconds: u64,
+}
+
+impl EditClock {
+    /// Starts a clock at 2026-01-01T00:00:00Z, far from the epoch that stale
+    /// versions carry.
+    fn new() -> Self {
+        Self {
+            seconds: 1_767_225_600,
+        }
+    }
+
+    /// Sets `times` to the next time, one second after the previous one.
+    fn stamp(&mut self, times: &mut keepass::db::Times) {
+        self.seconds += 1;
+        times.last_modification =
+            Some(keepass::db::Times::epoch() + std::time::Duration::from_secs(self.seconds));
+    }
+}
+
 /// Adds `count` items and edits each one's note `edits` times with `note`.
 ///
-/// With `stale` set, every old version of these items carries the epoch time.
+/// Every old version carries a time from `clock`, in edit order. With `stale`
+/// set, these items' old versions carry the epoch time instead.
 fn add_edited_items(
     db: &mut keepass::Database,
+    clock: &mut EditClock,
     count: usize,
     edits: usize,
     note: &str,
@@ -1063,9 +1095,14 @@ fn add_edited_items(
             let id =
                 add_login_entry(db, &format!("i{index}"), "https://i.example", "u", "p").unwrap();
             for round in 0..edits {
-                if stale {
-                    db.entry_mut(id).unwrap().times.last_modification =
-                        Some(keepass::db::Times::epoch());
+                // The edit snapshots the current version into history with this time.
+                {
+                    let mut entry = db.entry_mut(id).unwrap();
+                    if stale {
+                        entry.times.last_modification = Some(keepass::db::Times::epoch());
+                    } else {
+                        clock.stamp(&mut entry.times);
+                    }
                 }
                 edit_notes(db, id, &format!("{round}-{note}"));
             }
@@ -1080,8 +1117,9 @@ fn add_edited_items(
 fn vault_history_budget_keeps_a_large_vault_openable() {
     let fixture = SaveFixture::new();
     let mut db = new_kdbx_database();
+    let mut clock = EditClock::new();
     let note = "x".repeat(60 * 1024);
-    let ids = add_edited_items(&mut db, 40, 9, &note, false);
+    let ids = add_edited_items(&mut db, &mut clock, 40, 9, &note, false);
     fixture.commit(&mut db, 0).unwrap();
 
     let stored = fixture.stored(1);
@@ -1093,8 +1131,11 @@ fn vault_history_budget_keeps_a_large_vault_openable() {
         versions += kept;
     }
     // The 40 newest old versions count with the current items (J1478 finding 1),
-    // so the 8 MiB hold about 133 older 60 KiB versions besides them.
-    assert!((150..=190).contains(&versions), "kept {versions} versions");
+    // so the 8 MiB hold 133 older 60 KiB versions besides them. The clock makes
+    // the oldest-first order item by item, so the first items lose all their
+    // older versions, including their small first version, and the last 19
+    // items keep that small version: 40 + 133 + 19.
+    assert_eq!(versions, 192, "kept {versions} versions");
 
     // A further ordinary edit saves too.
     edit_notes(&mut db, ids[0], &format!("again-{note}"));
@@ -1108,10 +1149,11 @@ fn vault_history_budget_keeps_a_large_vault_openable() {
 fn vault_history_budget_drops_the_oldest_versions_across_items_first() {
     let fixture = SaveFixture::new();
     let mut db = new_kdbx_database();
+    let mut clock = EditClock::new();
     let note = "x".repeat(60 * 1024);
     // Stale items come last, so insertion order cannot pass for age.
-    let fresh = add_edited_items(&mut db, 20, 9, &note, false);
-    let stale = add_edited_items(&mut db, 10, 9, &note, true);
+    let fresh = add_edited_items(&mut db, &mut clock, 20, 9, &note, false);
+    let stale = add_edited_items(&mut db, &mut clock, 10, 9, &note, true);
     fixture.commit(&mut db, 0).unwrap();
 
     let stored = fixture.stored(1);
@@ -1130,8 +1172,9 @@ fn vault_history_budget_drops_the_oldest_versions_across_items_first() {
 fn vault_history_budget_counts_xml_escaping() {
     let fixture = SaveFixture::new();
     let mut db = new_kdbx_database();
+    let mut clock = EditClock::new();
     // Each '&' is five bytes in the saved XML.
-    let ids = add_edited_items(&mut db, 12, 9, &"&".repeat(60 * 1024), false);
+    let ids = add_edited_items(&mut db, &mut clock, 12, 9, &"&".repeat(60 * 1024), false);
     fixture.commit(&mut db, 0).unwrap();
     let stored = fixture.stored(1);
     for &id in &ids {
@@ -1145,7 +1188,8 @@ fn vault_history_budget_counts_xml_escaping() {
 fn vault_history_budget_keeps_thousands_of_small_versions() {
     let fixture = SaveFixture::new();
     let mut db = new_kdbx_database();
-    let ids = add_edited_items(&mut db, 100, 100, "note", false);
+    let mut clock = EditClock::new();
+    let ids = add_edited_items(&mut db, &mut clock, 100, 100, "note", false);
     fixture.commit(&mut db, 0).unwrap();
     let stored = fixture.stored(1);
     let kept: usize = ids

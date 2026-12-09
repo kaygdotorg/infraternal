@@ -195,6 +195,18 @@ impl<T> CommandResult<T> {
         self.frame_body = true;
         self
     }
+
+    /// Show people exactly `body` below the headline, even when it is empty.
+    ///
+    /// Use it when the headline already says everything: unlike [`Self::with_body`], an
+    /// empty body here does not fall back to printing `data` field by field, which would
+    /// only repeat the headline as rows (#794). JSON keeps `data` whole either way.
+    #[must_use]
+    pub fn with_exact_panel(mut self, body: impl Into<String>) -> Self {
+        self.body = Some(body.into());
+        self.frame_body = true;
+        self
+    }
 }
 
 /// Stable state values used by text output and JSON consumers.
@@ -928,11 +940,12 @@ fn set_exit<T>(result: &mut CommandResult<T>, exit: Exit) {
     }
 }
 
-/// One output allocation that never grows after it contains sensitive text.
-#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+/// One output allocation that never grows after it contains sensitive text. Only the
+/// credential proxy's program commands use it, and those are Linux-only (`cli::proxy_program`).
+#[cfg(all(feature = "plugin-secrets", feature = "remote", target_os = "linux"))]
 struct PrivateOutput(Vec<u8>);
 
-#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+#[cfg(all(feature = "plugin-secrets", feature = "remote", target_os = "linux"))]
 impl Write for PrivateOutput {
     /// Refuse to reallocate once rendering has started.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -949,7 +962,7 @@ impl Write for PrivateOutput {
     }
 }
 
-#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+#[cfg(all(feature = "plugin-secrets", feature = "remote", target_os = "linux"))]
 impl Drop for PrivateOutput {
     /// Clear rendered and encoded reply text before releasing its allocation.
     fn drop(&mut self) {
@@ -964,14 +977,19 @@ impl Drop for PrivateOutput {
     }
 }
 
-#[cfg(all(test, feature = "plugin-secrets", feature = "remote"))]
+#[cfg(all(
+    test,
+    feature = "plugin-secrets",
+    feature = "remote",
+    target_os = "linux"
+))]
 thread_local! {
     /// Check the erased buffer while it still belongs to the renderer.
     static PRIVATE_OUTPUT_ERASED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Write a bounded proxy reply without an ordinary JSON or terminal output copy.
-#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+#[cfg(all(feature = "plugin-secrets", feature = "remote", target_os = "linux"))]
 pub(super) fn emit_private<T: Serialize>(
     mut result: CommandResult<T>,
     json: bool,
@@ -1018,7 +1036,7 @@ pub(super) fn emit_private<T: Serialize>(
 }
 
 /// Render the stable envelope or a plain reply block inside one wiping allocation.
-#[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+#[cfg(all(feature = "plugin-secrets", feature = "remote", target_os = "linux"))]
 fn render_private<T: Serialize>(
     result: &CommandResult<T>,
     json: bool,
@@ -1163,7 +1181,7 @@ mod tests {
     };
 
     /// Both output modes clear their final reply buffer on release.
-    #[cfg(all(feature = "plugin-secrets", feature = "remote"))]
+    #[cfg(all(feature = "plugin-secrets", feature = "remote", target_os = "linux"))]
     #[test]
     fn private_proxy_output_is_erased_on_drop() {
         use super::{PRIVATE_OUTPUT_ERASED, render_private};
@@ -1189,6 +1207,7 @@ mod tests {
         }
     }
 
+    /// A typical `status` result with a nested component list, shared by the rendering tests.
     fn status() -> CommandResult<serde_json::Value> {
         CommandResult::new(
             "status",
@@ -1203,6 +1222,21 @@ mod tests {
             }),
         )
         .with_next_step("infraternal mesh up")
+    }
+
+    /// An exact empty panel prints only the headline and next step, while JSON keeps all of
+    /// `data` (#794: `publish` with nothing published repeated its reply as rows).
+    #[test]
+    fn an_exact_empty_panel_prints_no_data_rows_and_keeps_json_data() {
+        let result = status().with_exact_panel(String::new());
+        let text = render_pretty(&result, PLAIN).expect("render status");
+        assert_eq!(
+            text,
+            "The server is running and this node is connected.\n\n-> Run infraternal mesh up\n"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&render_json(&result).expect("json")).expect("parse");
+        assert_eq!(json["data"]["role"], "managed node");
     }
 
     /// A pipe gets the answer, aligned data and the action in reading order.

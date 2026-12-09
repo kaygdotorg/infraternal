@@ -12,8 +12,8 @@ use crate::{
     peer_stats::{CounterMap, Counters},
     policy::proxy_ports::MeshProxyIngress,
 };
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use gotatun::x25519::{PublicKey as X25519PublicKey, StaticSecret};
-use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},

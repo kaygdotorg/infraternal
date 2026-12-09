@@ -150,6 +150,18 @@ pub(crate) struct ApprovedMachineJoin {
     pub(crate) request: JoinMachineRequest,
 }
 
+/// Whether the server's certificate authority can sign a machine certificate
+/// right now. A machine join is useless while it cannot: the machine would be
+/// refused when it collects its certificate, long after the approver left
+/// (#799). The HTTP layer reads it from the CA source's lock state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinSigning {
+    /// Unlocked, or a source that never locks.
+    Available,
+    /// Host connections are locked; an administrator must unlock them first.
+    Locked,
+}
+
 /// One approval about to be granted: who, which row, and on what proof.
 struct ApprovalGrant<'a> {
     /// The approving person.
@@ -502,8 +514,27 @@ impl Auth {
         .bind(approval.lifetime)
         .execute(&mut *tx)
         .await?;
-        self.commit_device_inbox(tx, approval.waiting_device, None)
-            .await?;
+        let device_waiting = approval.waiting_device;
+        // Phones waiting now, this one included, read in the same
+        // transaction: the push sender sends no second join alert while an
+        // earlier phone still waits (#770 P1-1).
+        let waiting: i64 = if device_waiting {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM approvals \
+                 WHERE kind='join_machine' AND user_id IS NULL AND expires>? \
+                 AND json_extract(request_json,'$.mode')='device'",
+            )
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            0
+        };
+        self.commit_device_inbox(tx, device_waiting, None).await?;
+        if device_waiting {
+            // The owner and administrators hear about a waiting phone (#770).
+            self.push.device_waiting(waiting, expires, now);
+        }
         for (network, _) in SOURCE_CAPS.networks(source) {
             sources.0.entry(network).or_default().push(expires);
         }
@@ -518,6 +549,19 @@ impl Auth {
         )?)
     }
 
+    /// Test shorthand for [`Self::device_approve_start_with`] on a server
+    /// whose certificate authority can sign.
+    #[cfg(test)]
+    pub(crate) async fn device_approve_start<'a>(
+        &self,
+        session_token: &str,
+        target: impl Into<ApprovalTarget<'a>>,
+        now: i64,
+    ) -> Result<Value> {
+        self.device_approve_start_with(session_token, target, JoinSigning::Available, now)
+            .await
+    }
+
     /// Start the passkey ceremony that approves exactly one pending request
     /// (a CLI sign-in, or an inspected machine join), for this session. A
     /// recent login is never enough. D311 ("approval always needs the
@@ -525,10 +569,18 @@ impl Auth {
     /// *this* approval, so a script in the page cannot approve other pending
     /// requests after any login (#263, J134 P3-2, J145 P3-3). Only a person
     /// [`can_approve_devices`] admits may approve a machine join.
-    pub(crate) async fn device_approve_start<'a>(
+    ///
+    /// `signing` says whether the certificate authority can sign right now
+    /// ([`JoinSigning`]). A machine join approved while
+    /// host connections are locked would only be refused later, on the machine,
+    /// so the approver is told here instead, before any passkey tap, and the
+    /// link stays usable once someone unlocks (#799). A sign-in needs no
+    /// signature and is never refused for this.
+    pub(crate) async fn device_approve_start_with<'a>(
         &self,
         session_token: &str,
         target: impl Into<ApprovalTarget<'a>>,
+        signing: JoinSigning,
         now: i64,
     ) -> Result<Value> {
         let target = target.into();
@@ -555,6 +607,10 @@ impl Auth {
                 .await?)
         {
             return Err(Error::Denied);
+        }
+        // Only someone who may approve this join learns why it cannot be approved yet.
+        if kind == "join_machine" && signing == JoinSigning::Locked {
+            return Err(Error::JoinCaLocked);
         }
         self.start_bound_approval(
             session_token,
@@ -669,14 +725,40 @@ impl Auth {
         Ok(start)
     }
 
-    /// Approve the request this ceremony was started for, with the passkey
-    /// proof of that same ceremony. The ceremony is single use.
+    /// Test shorthand for [`Self::device_approve_finish_with`] on a server
+    /// whose certificate authority can sign.
+    #[cfg(test)]
     pub(crate) async fn device_approve_finish<'a>(
         &self,
         session_token: &str,
         target: impl Into<ApprovalTarget<'a>>,
         ceremony: &str,
         proof: Value,
+        now: i64,
+    ) -> Result<()> {
+        self.device_approve_finish_with(
+            session_token,
+            target,
+            ceremony,
+            proof,
+            JoinSigning::Available,
+            now,
+        )
+        .await
+    }
+
+    /// Approve the request this ceremony was started for, with the passkey
+    /// proof of that same ceremony. The ceremony is single use. A machine join
+    /// is refused while the certificate authority is locked, for a lock that
+    /// came between the start and the tap (#799). The ceremony is spent either way; the approval is
+    /// not, so the same link can be approved again after an unlock.
+    pub(crate) async fn device_approve_finish_with<'a>(
+        &self,
+        session_token: &str,
+        target: impl Into<ApprovalTarget<'a>>,
+        ceremony: &str,
+        proof: Value,
+        signing: JoinSigning,
         now: i64,
     ) -> Result<()> {
         let target = target.into();
@@ -690,6 +772,9 @@ impl Auth {
                 now,
             )
             .await?;
+        if entry.kind == "join_machine" && signing == JoinSigning::Locked {
+            return Err(Error::JoinCaLocked);
+        }
         self.approve_code(
             session_token,
             ApprovalGrant {

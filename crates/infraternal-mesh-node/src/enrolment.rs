@@ -1,6 +1,6 @@
 //! Binds saved Mesh state to the public identity of the enrolled host.
 
-use ring::digest::{SHA256, digest};
+use aws_lc_rs::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 
 /// The enrolment a saved configuration belongs to (#265 P2-1, #325).

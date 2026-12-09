@@ -115,6 +115,7 @@ J1112 backlog. Linux only: `BufferedUdpReceive` keeps the default. A
 `test-counters` feature counts first halves per responder key for tests;
 never enable it in a shipped build. Rebase these three onto the next pin
 when syncing.
+The product pins `e475e3726a2c` with the `aws-lc-rs` backend (D434).
 
 ## Syncing with upstream
 
@@ -146,9 +147,10 @@ checkout's `.git/rr-cache` and replays them on the next run.
      <infraternal>/scripts/gotatun-upstream-sync test --fork <fork>
    ```
 
-   This runs the D289 check that the `device,ring` build pulls in no aws-lc-rs,
-   then rustfmt, clippy with warnings denied, the product feature check, and
-   the workspace tests with `ring` and with all features. Also check that every
+   This checks that the `device,aws-lc-rs` product build excludes ring (D434)
+   and that the separate ring build excludes AWS-LC. It runs rustfmt, clippy
+   with warnings denied, and the tests with each backend and with all
+   features. Also check that every
    commit builds on its own (`cargo check --locked --workspace --all-targets
    --all-features` per commit). Compare the test counts with the old pin's;
    tests that upstream moved between crates still count.
@@ -204,7 +206,7 @@ record the old/new upstream and fork SHAs, the complete upstream commit list,
 each conflict and dropped patch, and a range-diff of the carried series.
 Compare test counts across the packet/crypto crate split and explain changes.
 Run the script's feature matrix, including a successful dependency-graph check
-that proves the product's ring build excludes aws-lc-rs. Preserve the receive
+that proves the product's AWS-LC build excludes ring. Preserve the receive
 ordering, filtering, small-packet lanes, TUN buffering, socket ownership,
 per-family Mac binds and connected-send-off regression tests. The native Mac
 run is required because Linux cannot exercise those socket invariants.

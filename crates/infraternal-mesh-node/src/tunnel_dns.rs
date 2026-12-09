@@ -212,9 +212,8 @@ fn fragments(packet: &[u8], mtu: usize) -> Option<Vec<Vec<u8>>> {
     if capacity < UDP_HEADER {
         return None;
     }
-    let id = ring::rand::generate::<[u8; 4]>(&ring::rand::SystemRandom::new())
-        .ok()?
-        .expose();
+    let mut id = [0; 4];
+    getrandom::fill(&mut id).ok()?;
     let payload = packet.get(IPV6_HEADER..)?;
     let mut result = Vec::with_capacity(payload.len().div_ceil(capacity));
     for (index, chunk) in payload.chunks(capacity).enumerate() {

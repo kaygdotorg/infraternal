@@ -601,13 +601,15 @@ impl EnrollmentStore {
             return Err(EnrollmentError::Denied);
         }
         let mut transaction = self.0.begin().await?;
-        let changed = sqlx::query(
+        let changed = sqlx::query(concat!(
             "UPDATE remote_hosts SET id=id \
              WHERE id=? AND created_at<=? AND EXISTS( \
              SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
-             WHERE s.token_hash=? AND s.user_id=remote_hosts.owner_id \
-             AND s.unlocked=1 AND s.expires>unixepoch() AND u.removed_at IS NULL)",
-        )
+             WHERE s.token_hash=? AND s.user_id=remote_hosts.owner_id AND ",
+            crate::auth::primary_address!("s"),
+            " \
+             AND s.unlocked=1 AND s.expires>unixepoch() AND u.removed_at IS NULL)"
+        ))
         .bind(host.as_bytes().as_slice())
         .bind(now)
         .bind(session_hash)
@@ -636,25 +638,33 @@ impl EnrollmentStore {
         request: &infraternal_plugin_remote::local_retirement::Request,
         now: i64,
     ) -> Result<Retirement, EnrollmentError> {
-        if now < 0 || now.abs_diff(request.signed_at) > 120 || request.signature.len() != 64 {
+        // 64 bytes for Ed25519, at most 72 for a DER P-256 signature; `verify` checks the shape.
+        if now < 0 || now.abs_diff(request.signed_at) > 120 || request.signature.len() > 72 {
             return Err(EnrollmentError::Denied);
         }
         let host = request.host_id;
-        let public_key: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT public_key FROM remote_certificates WHERE fingerprint=? AND host_id=? AND key_algorithm='ed25519'",
+        let stored: Option<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT key_algorithm, public_key FROM remote_certificates WHERE fingerprint=? AND host_id=?",
         )
         .bind(request.fingerprint.as_slice())
         .bind(host.as_bytes().as_slice())
         .fetch_optional(&self.0)
         .await?;
-        let key = public_key
-            .and_then(|key| crate::identity_key::IdentityKey::from_stored("ed25519", &key))
+        let (algorithm, public_key) = stored.ok_or(EnrollmentError::Denied)?;
+        let key = crate::identity_key::IdentityKey::from_stored(&algorithm, &public_key)
             .ok_or(EnrollmentError::Denied)?;
         if !key.verify(
             &infraternal_plugin_remote::local_retirement::transcript(request),
             &request.signature,
         ) {
             return Err(EnrollmentError::Denied);
+        }
+        match key.algorithm() {
+            crate::identity_key::KeyAlgorithm::Ed25519 => {}
+            // Only a device (an iPhone) holds a P-256 key (#580).
+            crate::identity_key::KeyAlgorithm::P256 => {
+                return self.retire_device_from_itself(request, &key, now).await;
+            }
         }
         // The earliest approval an unfinished join may name; any age for an ordinary one.
         let oldest = if request.unfinished {
@@ -736,6 +746,80 @@ impl EnrollmentStore {
         } else {
             Retirement::Unlinked
         })
+    }
+
+    /// Retire a `device` (#726) whose own enrolled P-256 key signed `request`; the
+    /// caller has already checked that signature against the certificate's key.
+    ///
+    /// The iPhone's Forget sends this before it erases its key, so starting over never
+    /// leaves the old device on the server, and only that device's record is retired:
+    /// another device with the same name has its own key and stays.
+    ///
+    /// - A device has no cleanup receipt to wait for, so the removal completes here,
+    ///   through the same commit path as removing it on the web ([`Self::commit_device_retirement`]).
+    /// - An expired certificate still counts. A phone left alone for longer than its
+    ///   certificate lives must be able to retire itself, and the request can only take
+    ///   access away. A certificate revoked on its own, or not yet valid, does not count.
+    /// - Asking again after the device is gone answers [`Retirement::Complete`], so a
+    ///   Forget whose first reply was lost can finish.
+    /// - `unfinished` (#713) is for host installs only and is refused.
+    async fn retire_device_from_itself(
+        &self,
+        request: &infraternal_plugin_remote::local_retirement::Request,
+        key: &crate::identity_key::IdentityKey,
+        now: i64,
+    ) -> Result<Retirement, EnrollmentError> {
+        if request.unfinished {
+            return Err(EnrollmentError::Denied);
+        }
+        let host = request.host_id;
+        let mut transaction = self.0.begin().await?;
+        // Takes SQLite's writer lock and rechecks the authority under it, so a removal
+        // or a certificate change in between is seen.
+        let changed = sqlx::query(
+            "UPDATE remote_hosts SET id=id WHERE id=? AND mode='device' AND created_at<=? \
+             AND EXISTS(SELECT 1 FROM remote_certificates c WHERE c.fingerprint=? \
+             AND c.host_id=remote_hosts.id AND c.key_algorithm='p256' AND c.public_key=? \
+             AND c.not_before<=? AND (remote_hosts.revoked_at IS NOT NULL \
+             OR (c.role='active' AND c.revoked_at IS NULL)))",
+        )
+        .bind(host.as_bytes().as_slice())
+        .bind(now)
+        .bind(request.fingerprint.as_slice())
+        .bind(key.as_bytes())
+        .bind(now)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+        if changed != 1 {
+            return Err(EnrollmentError::Denied);
+        }
+        let retired: bool =
+            sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM remote_hosts WHERE id=?")
+                .bind(host.as_bytes().as_slice())
+                .fetch_one(&mut *transaction)
+                .await?;
+        if retired {
+            return Ok(Retirement::Complete);
+        }
+        sqlx::query(
+            "INSERT INTO mesh_audit(user_id,action,resource,revision,occurred_at,detail_json) \
+             SELECT u.id,'remote.device.forget',?,0,?,'{}' FROM remote_hosts h \
+             JOIN users u ON u.id=h.owner_id WHERE h.id=?",
+        )
+        .bind(host.to_string())
+        .bind(now)
+        .bind(host.as_bytes().as_slice())
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("UPDATE remote_hosts SET revoked_at=MAX(created_at,?) WHERE id=? AND revoked_at IS NULL")
+            .bind(now)
+            .bind(host.as_bytes().as_slice())
+            .execute(&mut *transaction)
+            .await?;
+        self.commit_device_retirement(transaction, host, now)
+            .await?;
+        Ok(Retirement::Complete)
     }
 
     /// Preserve the synchronous revocation contract for callers that require a

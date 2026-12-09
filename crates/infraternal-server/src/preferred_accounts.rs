@@ -18,14 +18,25 @@ impl AccountsPlugin {
         Self { pool }
     }
 }
+
+/// Confirms inside `tx` that `hash` is a live, unlocked session of `person` on the
+/// primary address (D478), so an old-address session changes no preference.
 async fn authorize(
     tx: &mut Transaction<'_, Sqlite>,
     person: &str,
     hash: &str,
     host: Option<uuid::Uuid>,
 ) -> Result<(), &'static str> {
-    let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE user_id=? AND token_hash=? AND unlocked=1 AND expires>unixepoch())")
-        .bind(person).bind(hash).fetch_one(&mut **tx).await.map_err(|_| REFUSED)?;
+    let live: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE user_id=? AND token_hash=? AND ",
+        crate::auth::primary_address!(),
+        " AND unlocked=1 AND expires>unixepoch())"
+    ))
+    .bind(person)
+    .bind(hash)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|_| REFUSED)?;
     if !live {
         return Err(REFUSED);
     }

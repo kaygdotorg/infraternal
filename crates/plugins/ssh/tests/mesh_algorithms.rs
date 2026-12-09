@@ -11,9 +11,9 @@ use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey};
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-/// The mesh keeps its complete existing transport offer, in preference order.
+/// The mesh offers one hybrid key exchange and keeps its cipher and MAC order.
 #[test]
-fn mesh_transport_offer_is_unchanged() {
+fn mesh_transport_requires_the_hybrid() {
     let key = PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).unwrap();
     let config = config(key);
     assert_eq!(
@@ -25,14 +25,6 @@ fn mesh_transport_offer_is_unchanged() {
             .collect::<Vec<_>>(),
         [
             "mlkem768x25519-sha256",
-            "curve25519-sha256",
-            "curve25519-sha256@libssh.org",
-            "diffie-hellman-group-exchange-sha256",
-            "diffie-hellman-group18-sha512",
-            "diffie-hellman-group17-sha512",
-            "diffie-hellman-group16-sha512",
-            "diffie-hellman-group15-sha512",
-            "diffie-hellman-group14-sha256",
             "ext-info-c",
             "ext-info-s",
             "kex-strict-c-v00@openssh.com",
@@ -78,7 +70,7 @@ fn mesh_transport_offer_is_unchanged() {
         ["none"]
     );
     // Extension markers do not have key-exchange implementations.
-    for name in config.preferred.kex.iter().take(9) {
+    for name in config.preferred.kex.iter().take(1) {
         assert!(russh::kex::Name::try_from(name.as_ref()).is_ok());
     }
 }
@@ -215,7 +207,7 @@ async fn wire_offer_keeps_the_mesh_transport_and_host_certificate() {
         let ciphers = "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr";
         let macs = "hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256";
         assert_eq!(actual, [
-            "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group-exchange-sha256,diffie-hellman-group18-sha512,diffie-hellman-group17-sha512,diffie-hellman-group16-sha512,diffie-hellman-group15-sha512,diffie-hellman-group14-sha256,ext-info-s,kex-strict-s-v00@openssh.com",
+            "mlkem768x25519-sha256,ext-info-s,kex-strict-s-v00@openssh.com",
             "ssh-ed25519-cert-v01@openssh.com,ssh-ed25519",
             ciphers, ciphers, macs, macs, "none", "none", "", "",
         ]);

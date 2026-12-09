@@ -237,20 +237,27 @@ pub fn cli_plugin() -> PluginDefinition {
     PluginDefinition::new(
         ID,
         "Manage explicit Secrets node storage and encrypted vaults.",
-        vec![ActionDefinition::new(
-            ["secrets", "status"],
-            "Show Secrets storage role status on this node.",
-            "Reports whether this node has the explicit Secrets storage role enabled.",
-            ["Run on a node to inspect whether Secrets storage is enabled."],
-            JsonSchema::empty_object(),
-            JsonSchema::command_result(),
-            ActionContract::new(
-                ActionTarget::Global,
-                ActionEffect::Read,
-                "secrets.read",
-                CliDryRun::Unsupported,
-            ),
-        )],
+        // No CLI handler reads the storage role yet. Listing it made `secrets status` answer
+        // "has no handler in this build" (#794). Like any placeholder (D299 C5), it is only
+        // compiled in with the `placeholders` feature, so default builds neither list nor
+        // accept it until it works.
+        infraternal_plugin_api::placeholders(|| {
+            [ActionDefinition::new(
+                ["secrets", "status"],
+                "Show Secrets storage role status on this node.",
+                "Reports whether this node has the explicit Secrets storage role enabled.",
+                ["Run on a node to inspect whether Secrets storage is enabled."],
+                JsonSchema::empty_object(),
+                JsonSchema::command_result(),
+                ActionContract::new(
+                    ActionTarget::Global,
+                    ActionEffect::Read,
+                    "secrets.read",
+                    CliDryRun::Unsupported,
+                ),
+            )
+            .not_available_yet()]
+        }),
     )
 }
 

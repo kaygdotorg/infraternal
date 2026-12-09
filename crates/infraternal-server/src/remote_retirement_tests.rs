@@ -35,9 +35,10 @@ async fn revoked_host_releases_its_registry_entry_and_retained_actor() {
     );
 }
 
+/// Open and register the fixture host over the real private TLS listener.
 async fn connect_host(
     address: SocketAddr,
-    config: &openssl::ssl::SslConnector,
+    config: &remote_tls::ClientConfig,
 ) -> remote_tls::Connection {
     let connection = remote_tls::dial(address, "localhost", config)
         .await
@@ -136,12 +137,13 @@ async fn old_expiry_cannot_remove_a_fresh_tls_replacement() {
     drop((first, second));
 }
 
+/// Enroll the fixture host identities and build their pinned TLS configs.
 async fn enrolled_clients(
     store: &EnrollmentStore,
     pool: &sqlx::SqlitePool,
     host: &Identity,
     material: crate::ca::CaMaterial,
-) -> Vec<(Uuid, openssl::ssl::SslConnector)> {
+) -> Vec<(Uuid, remote_tls::ClientConfig)> {
     let instant = now().unwrap();
     let root = material.issuer().clone();
     let authority = crate::ca::CertificateAuthority::from_material(material).unwrap();

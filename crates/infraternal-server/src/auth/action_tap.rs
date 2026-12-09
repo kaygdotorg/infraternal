@@ -98,6 +98,13 @@ pub(crate) enum TapAction {
     /// Hand the result of this passkey sign-in to the app that holds the verifier.
     #[serde(rename = "native.sign-in")]
     NativeSignIn { challenge: String },
+    /// Start moving this server to the new origin `address` (D478 M5, first owner tap).
+    #[serde(rename = "server.move.start")]
+    StartMove { address: String },
+    /// End the open move, keeping the new address (`"new"`) or moving back (`"old"`) (D478 M1,
+    /// M5, second owner tap).
+    #[serde(rename = "server.move.end")]
+    EndMove { keep: super::server_move::Keep },
 }
 
 impl TapAction {
@@ -137,6 +144,16 @@ impl TapAction {
                 Ok(())
             }
             Self::NativeSignIn { challenge } => super::crypto::valid_secret(challenge),
+            // Only the serialized origin (`https://host[:port]`, no slash) is accepted, so the
+            // tap's digest and the start's address can never differ by spelling.
+            Self::StartMove { address } => {
+                let (_, origin, _) = super::addresses::parse_origin(address)?;
+                if &origin == address {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid)
+                }
+            }
             Self::RotatePeopleInvite { id }
             | Self::CancelPeopleInvite { id }
             | Self::SetPersonRole { id, .. }
@@ -178,6 +195,12 @@ pub(crate) fn digest(action: &TapAction) -> String {
             format!("infraternal/tap/v1|people.role|{id}|{}", role.name())
         }
         TapAction::RemovePerson { id } => format!("infraternal/tap/v1|people.remove|{id}"),
+        TapAction::StartMove { address } => {
+            format!("infraternal/tap/v1|server.move.start|{address}")
+        }
+        TapAction::EndMove { keep } => {
+            format!("infraternal/tap/v1|server.move.end|{}", keep.name())
+        }
         TapAction::PeopleCommand { request } => {
             format!("infraternal/tap/v1|people.command|{request}")
         }
@@ -219,11 +242,13 @@ pub(crate) async fn require_tap_tx(
     action: &TapAction,
     now: i64,
 ) -> Result<()> {
-    let spent = sqlx::query(
-        "UPDATE sessions SET tap_spent=1 WHERE token_hash=? AND user_id=? AND unlocked=1 \
+    let spent = sqlx::query(concat!(
+        "UPDATE sessions SET tap_spent=1 WHERE token_hash=? AND ",
+        crate::auth::primary_address!(),
+        " AND user_id=? AND unlocked=1 \
          AND expires>MAX(?,unixepoch()) AND tap_spent=0 AND tap_action=? \
-         AND fresh>MAX(?,unixepoch())-? AND fresh<=MAX(?,unixepoch())",
-    )
+         AND fresh>MAX(?,unixepoch())-? AND fresh<=MAX(?,unixepoch())"
+    ))
     .bind(token_hash)
     .bind(user)
     .bind(now)
@@ -249,10 +274,12 @@ pub(super) async fn tap_ready(
     action: &TapAction,
     now: i64,
 ) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 \
-         AND expires>? AND tap_spent=0 AND tap_action=? AND fresh>?-? AND fresh<=?)",
-    )
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+        crate::auth::primary_address!(),
+        " AND user_id=? AND unlocked=1 \
+         AND expires>? AND tap_spent=0 AND tap_action=? AND fresh>?-? AND fresh<=?)"
+    ))
     .bind(token_hash)
     .bind(user)
     .bind(now)
@@ -273,10 +300,12 @@ pub(super) async fn tap_spent_on_tx(
     action: &TapAction,
     now: i64,
 ) -> Result<()> {
-    let spent: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 \
-         AND expires>MAX(?,unixepoch()) AND tap_spent=1 AND tap_action=?)",
-    )
+    let spent: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+        crate::auth::primary_address!(),
+        " AND user_id=? AND unlocked=1 \
+         AND expires>MAX(?,unixepoch()) AND tap_spent=1 AND tap_action=?)"
+    ))
     .bind(token_hash)
     .bind(user)
     .bind(now)

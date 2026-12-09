@@ -286,7 +286,7 @@ const TEAM = "STANDIN123";
  * notarized by `signingTeam`. The stand-in `codesign` accepts a requirement that names that team or names no team, as Apple's does
  * for any Developer ID certificate. Returns what the installer printed and which release paths it asked for.
  */
-async function runMacJoin(script: string, signingTeam: string): Promise<{ code: number; stderr: string; requested: string[] }> {
+async function runMacJoin(script: string, signingTeam: string, extraArgs: readonly string[] = []): Promise<{ code: number; stdout: string; stderr: string; requested: string[] }> {
   const dir = await mkdtemp(join(tmpdir(), "install-mac-"));
   try {
     const fixture = await createFixture(dir);
@@ -350,8 +350,8 @@ async function runMacJoin(script: string, signingTeam: string): Promise<{ code: 
       },
     });
     try {
-      const result = await runInstall(scriptPath, ["--join", "https://server.example"], `http://127.0.0.1:${server.port}`);
-      return { code: result.code, stderr: result.stderr, requested };
+      const result = await runInstall(scriptPath, ["--join", "https://server.example", ...extraArgs], `http://127.0.0.1:${server.port}`);
+      return { code: result.code, stdout: result.stdout, stderr: result.stderr, requested };
     } finally {
       server.stop(true);
     }
@@ -372,6 +372,29 @@ test("the published installer adds a Mac only when its programs are signed by ou
   expect(other.code).not.toBe(0);
   expect(other.stderr).toContain("could not verify the signed and notarized bundle");
   expect(other.stderr).not.toContain(TEAM);
+});
+
+test("--root adds the Mac as a mesh-only system service, and only a Mac join takes it (#799)", async () => {
+  const script = await readFile(INSTALL_SCRIPT, "utf8");
+  expect(script).toContain('"$cli" up --system -- "$server"');
+  const published = publishedInstaller(script, TEAM);
+
+  // The summary, shown before the terminal check and the consent prompt, says a root Mac gets no shells (D354).
+  const system = await runMacJoin(published, TEAM, ["--root"]);
+  expect(system.stderr).toContain("Run this command in Terminal to continue.");
+  expect(system.stdout).toContain("System service, runs before anyone logs in");
+  expect(system.stdout).toContain("Shells         None. A Mac added as root stays on the mesh only");
+  expect(system.stdout).toContain("/Library/Application Support/infraternal");
+  expect(system.stdout).not.toContain("~/Library");
+
+  const user = await runMacJoin(published, TEAM);
+  expect(user.stdout).toContain("Runs while you're logged in");
+  expect(user.stdout).not.toContain("Shells");
+
+  // The server download has no system mode: --root without --join is a usage error, before any download.
+  const server = await runInstall(INSTALL_SCRIPT, ["--root"], "http://127.0.0.1:9");
+  expect(server.code).toBe(2);
+  expect(server.stderr).toContain("usage: install.sh");
 });
 
 test("an installer without an Apple team refuses a Mac join before it downloads anything", async () => {

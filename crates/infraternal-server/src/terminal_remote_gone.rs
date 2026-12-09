@@ -21,7 +21,11 @@ use sqlx::SqlitePool;
 /// The `closed_at IS NULL` guard makes the first report the only write, so a
 /// repeat report keeps the first closure time and changes nothing. Local rows
 /// (`remote_host_id IS NULL`) are excluded: the census owns them.
-const SQL_GONE: &str = "UPDATE terminal_sessions SET closed_at=unixepoch() WHERE id=? AND user_id=? AND remote_host_id IS NOT NULL AND closed_at IS NULL AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>unixepoch())";
+const SQL_GONE: &str = concat!(
+    "UPDATE terminal_sessions SET closed_at=unixepoch() WHERE id=? AND user_id=? AND remote_host_id IS NOT NULL AND closed_at IS NULL AND EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+    crate::auth::primary_address!(),
+    " AND user_id=? AND unlocked=1 AND expires>unixepoch())"
+);
 
 /// Records that the remote session `session` is gone, on the D379 writer when
 /// `auth` has one (#562), otherwise on `pool` (the in-memory test databases).

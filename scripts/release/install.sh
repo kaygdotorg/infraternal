@@ -10,7 +10,9 @@
 #   curl -fsSL https://infraternal.com/install.sh | sh
 #   curl -fsSL https://infraternal.com/install.sh | sh -s -- --channel edge
 #   sh install.sh [--channel stable|edge] [--output PATH]
-#   sh install.sh --join https://server.example [--channel stable|edge]
+#   sh install.sh --join https://server.example [--channel stable|edge] [--root]
+# --root adds the Mac as a system service that runs before anyone signs in. It keeps the Mac on
+# the mesh but opens no shells there (D354); the web install wizard never passes it (#799).
 # Treat the whole stream as one command. The final closing parenthesis must be the last byte.
 (
 main() {
@@ -28,6 +30,7 @@ main() {
   output=""
   server=""
   join=0
+  root=0
   # The publisher's Apple team, which every Mac program must be signed by. The
   # site build writes it from its own configuration; the repository holds only
   # this placeholder, so a copy from the source tree cannot add a Mac.
@@ -107,7 +110,7 @@ main() {
   origin="${INFRATERNAL_RELEASE_ORIGIN:-$default_origin}"
 
   usage() {
-    printf 'usage: install.sh [--channel stable|edge] [--output PATH | --join HTTPS_ORIGIN]\n' >&2
+    printf 'usage: install.sh [--channel stable|edge] [--output PATH | --join HTTPS_ORIGIN [--root]]\n' >&2
     exit 2
   }
 
@@ -127,6 +130,10 @@ main() {
         join=1
         server="$2"
         shift 2
+        ;;
+      --root)
+        root=1
+        shift
         ;;
       --output)
         [ "$#" -ge 2 ] || usage
@@ -212,6 +219,8 @@ main() {
     printf 'Using release origin: %s\n' "$origin" >&2
   fi
 
+  # Only a Mac join has a system mode (`up --system`).
+  [ "$root" -eq 0 ] || [ "$join" -eq 1 ] || usage
   os="$(uname -s)"
   arch="$(uname -m)"
   if [ "$join" -eq 1 ]; then
@@ -502,25 +511,39 @@ EOF
       return 1
     fi
     style_done "Verified $version for macOS on Apple silicon"
+    if [ "$root" -eq 1 ]; then
+      service='System service, runs before anyone logs in'
+      install_path='/Library/Application Support/infraternal'
+      administrator='Needed to install the system service'
+    else
+      service="Runs while you're logged in"
+      # shellcheck disable=SC2088 # shown to the person, not expanded
+      install_path='~/Library/Application Support/infraternal'
+      administrator='Needed once to install the mesh helper'
+    fi
+    # Said before the consent prompt: a root agent opens person logins only where systemd can prove a
+    # revoked login is gone (D354), so this Mac gets the mesh and no shells (#799).
+    shells='None. A Mac added as root stays on the mesh only'
     if [ "$st_on" = 1 ]; then
       # The approved terminal look: bold heading, indented pairs, labels in the label tone.
       printf '\n'
       style_heading_link 'Add this Mac to ' "$server"
       printf '\n'
       style_pair 13 Platform 'macOS on Apple silicon'
-      style_pair 13 Service "Runs while you're logged in"
+      style_pair 13 Service "$service"
       style_pair 13 Release "$version ($channel)" bold
-      # shellcheck disable=SC2088 # shown to the person, not expanded
-      style_pair 13 'Install path' '~/Library/Application Support/infraternal' path
-      style_pair 13 Administrator 'Needed once to install the mesh helper'
+      style_pair 13 'Install path' "$install_path" path
+      style_pair 13 Administrator "$administrator"
+      [ "$root" -eq 1 ] && style_pair 13 Shells "$shells"
       style_pair 13 Approval 'Open the terminal link and use your passkey'
     else
       printf '\nAdd this Mac to %s\n' "$server"
       printf 'Platform       macOS on Apple silicon\n'
-      printf "Service        Runs while you're logged in\n"
+      printf 'Service        %s\n' "$service"
       printf 'Release        %s (%s)\n' "$version" "$channel"
-      printf 'Install path   ~/Library/Application Support/infraternal\n'
-      printf 'Administrator  Needed once to install the mesh helper\n'
+      printf 'Install path   %s\n' "$install_path"
+      printf 'Administrator  %s\n' "$administrator"
+      [ "$root" -eq 1 ] && printf 'Shells         %s\n' "$shells"
       printf 'Approval       Open the terminal link and use your passkey\n'
     fi
 
@@ -537,7 +560,12 @@ EOF
       y|Y|yes|YES) ;;
       *) printf 'Install cancelled.\n'; return 0 ;;
     esac
-    INFRATERNAL_INSTALLER_JOIN=1 "$cli" up -- "$server" < /dev/tty
+    # up asks for the administrator password itself, so the installer never runs as root.
+    if [ "$root" -eq 1 ]; then
+      INFRATERNAL_INSTALLER_JOIN=1 "$cli" up --system -- "$server" < /dev/tty
+    else
+      INFRATERNAL_INSTALLER_JOIN=1 "$cli" up -- "$server" < /dev/tty
+    fi
   }
 
   if [ "$join" -eq 1 ]; then
