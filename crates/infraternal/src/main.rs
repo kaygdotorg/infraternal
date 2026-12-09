@@ -2116,7 +2116,15 @@ fn confirm_server_setup(
         options.usable_width(),
         options.terminal,
     );
-    print!("Start the {scope} server service?\n\n{panel}\nStart [y/N] ");
+    let style = infraternal_plugin_api::present::OutputStyle::detect(options.terminal);
+    print!(
+        "{}\n\n{panel}\n{}",
+        infraternal_plugin_api::present::bold(
+            &format!("Start the {scope} server service?"),
+            style.color
+        ),
+        infraternal_plugin_api::present::question("Start?", "y/N", style.unicode, style.color),
+    );
     io::stdout()
         .flush()
         .map_err(|_| "the confirmation prompt could not be displayed".to_owned())?;

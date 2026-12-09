@@ -854,7 +854,16 @@ fn confirm_removal(review: &Value, yes: bool, json_output: bool) -> bool {
     if json_output || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return false;
     }
-    eprint!("{label}? Type yes to confirm: ");
+    let style = infraternal_plugin_api::present::OutputStyle::detect(true);
+    eprint!(
+        "{}",
+        infraternal_plugin_api::present::typed_word_question(
+            &format!("{label}? Type yes to confirm:"),
+            "yes",
+            style.unicode,
+            style.color,
+        )
+    );
     if std::io::stderr().flush().is_err() {
         return false;
     }

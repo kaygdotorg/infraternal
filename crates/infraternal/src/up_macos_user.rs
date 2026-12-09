@@ -183,7 +183,7 @@ async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
         Some(shell_path::CommandLink::Missing(link)) => {
             let folder = link.parent().unwrap_or(&link);
             let question = format!(
-                "Link infraternal into {}, which is already on your PATH? [y/N] ",
+                "Link infraternal into {}, which is already on your PATH?",
                 shell_path::display_path(folder)
             );
             if !ask(&question, cancelled).await {
@@ -230,10 +230,10 @@ async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
         }
     };
     let question = if startup.target == config {
-        format!("Add infraternal to PATH in {shown} for new {shell_name} sessions? [y/N] ")
+        format!("Add infraternal to PATH in {shown} for new {shell_name} sessions?")
     } else {
         format!(
-            "Add infraternal to PATH in {} (linked from {shown}) for new {shell_name} sessions? [y/N] ",
+            "Add infraternal to PATH in {} (linked from {shown}) for new {shell_name} sessions?",
             shell_path::display_path(&startup.target)
         )
     };
@@ -253,6 +253,9 @@ async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
 
 /// Print a yes/no question on the terminal and wait for the answer, which defaults to no.
 async fn ask(question: &str, cancelled: &Cancellation) -> bool {
+    let style = infraternal_plugin_api::present::OutputStyle::detect(true);
+    let question =
+        infraternal_plugin_api::present::question(question, "y/N", style.unicode, style.color);
     let mut stderr = io::stderr().lock();
     if write!(stderr, "\n{question}")
         .and_then(|()| stderr.flush())

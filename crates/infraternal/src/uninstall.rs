@@ -125,7 +125,8 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
     if !json {
         print(&preview, false, true);
     }
-    if !yes && !confirm(&mut io::stdin().lock(), &mut io::stderr().lock()) {
+    let style = infraternal_plugin_api::present::OutputStyle::detect(io::stderr().is_terminal());
+    if !yes && !confirm(&mut io::stdin().lock(), &mut io::stderr().lock(), style) {
         return emit(
             CommandResult::new(
                 "uninstall",
@@ -146,14 +147,21 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
     execute(&plan, keep, json)
 }
 
-/// Enter keeps the install. This is the only destructive confirmation.
-fn confirm(input: &mut impl io::BufRead, output: &mut impl Write) -> bool {
+/// Enter keeps the install. This is the only destructive confirmation; the word to type is
+/// shown in the failure color on a color terminal.
+fn confirm(
+    input: &mut impl io::BufRead,
+    output: &mut impl Write,
+    style: infraternal_plugin_api::present::OutputStyle,
+) -> bool {
     let mut answer = String::new();
-    write!(
-        output,
-        "Type Remove to uninstall, or press Enter to keep it. "
-    )
-    .is_ok()
+    let prompt = infraternal_plugin_api::present::typed_word_question(
+        "Type Remove to uninstall, or press Enter to keep it.",
+        "Remove",
+        style.unicode,
+        style.color,
+    );
+    output.write_all(prompt.as_bytes()).is_ok()
         && output.flush().is_ok()
         && input.read_line(&mut answer).is_ok()
         && answer.trim().eq_ignore_ascii_case("remove")
@@ -749,10 +757,31 @@ mod tests {
     /// Closing stdin, Enter, or a mistyped answer leaves the installation in place.
     #[test]
     fn confirmation_requires_the_remove_verb() {
+        use infraternal_plugin_api::present::{ColorDepth, OutputStyle, ProgressMode};
+        let plain = OutputStyle {
+            unicode: false,
+            color: ColorDepth::None,
+            hyperlinks: false,
+            progress: ProgressMode::Off,
+        };
         for answer in ["", "\n", "yes\n", "remove system\n"] {
-            assert!(!confirm(&mut answer.as_bytes(), &mut Vec::new()));
+            assert!(!confirm(&mut answer.as_bytes(), &mut Vec::new(), plain));
         }
-        assert!(confirm(&mut "Remove\n".as_bytes(), &mut Vec::new()));
+        let mut prompt = Vec::new();
+        assert!(confirm(&mut "Remove\n".as_bytes(), &mut prompt, plain));
+        assert_eq!(
+            String::from_utf8_lossy(&prompt),
+            "Type Remove to uninstall, or press Enter to keep it. "
+        );
+        // A color terminal shows the word to type in the failure color (#833).
+        let mut prompt = Vec::new();
+        let colored = OutputStyle {
+            unicode: true,
+            color: ColorDepth::Ansi16,
+            ..plain
+        };
+        assert!(!confirm(&mut "\n".as_bytes(), &mut prompt, colored));
+        assert!(String::from_utf8_lossy(&prompt).contains("\u{1b}[91mRemove\u{1b}[0m"));
     }
 
     /// Keeping enrollment changes the preview and leaves the service and network targets visible.

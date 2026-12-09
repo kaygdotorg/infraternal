@@ -448,6 +448,44 @@ pub fn tone_text(text: &str, tone: Tone, depth: ColorDepth) -> String {
     wrap_style(text, tone_color_prefix(tone, depth))
 }
 
+/// Render a question that is answered by typing one word, such as `Remove` or `yes`.
+///
+/// Typing a word is how the CLI guards a step that is hard to undo, so the word takes the
+/// failure color inside the bold question (#833). `word` is found from the end of `text`, so
+/// a server-supplied label earlier in the text cannot move the highlight. When `text` does
+/// not contain `word`, it is rendered as an ordinary [`question`] without a hint. The result
+/// ends with one space and no newline.
+#[must_use]
+pub fn typed_word_question(text: &str, word: &str, unicode: bool, depth: ColorDepth) -> String {
+    let Some((before, after)) = text.rsplit_once(word).filter(|_| !word.is_empty()) else {
+        return question(text, "", unicode, depth);
+    };
+    if depth == ColorDepth::None {
+        return question(text, "", unicode, depth);
+    }
+    let mut output = String::new();
+    if unicode {
+        output.push_str(&tone_text(
+            glyph(Glyph::Question, true),
+            Tone::Attention,
+            depth,
+        ));
+        output.push(' ');
+    }
+    output.push_str(&bold(before, depth));
+    output.push_str(&wrap_style(
+        word,
+        // Bold stays on through the word so it reads as part of the question.
+        match depth {
+            ColorDepth::None => "",
+            _ => tone_color_prefix(Tone::Failure, depth),
+        },
+    ));
+    output.push_str(&bold(after, depth));
+    output.push(' ');
+    output
+}
+
 /// Make text bold, such as a command to type or a code to compare. Plain when color is off.
 #[must_use]
 pub fn bold(text: &str, depth: ColorDepth) -> String {
@@ -1583,7 +1621,7 @@ mod tests {
     };
     use super::{
         bold, label, label_prefix, link, link_card, question, state_tone, style_preformatted,
-        styled_next_steps, styled_terminal_table, terminal_width,
+        styled_next_steps, styled_terminal_table, terminal_width, typed_word_question,
     };
 
     fn rows(items: &[&[&str]]) -> Vec<Vec<String>> {
@@ -2054,6 +2092,33 @@ mod tests {
         assert_eq!(
             question("Type Remove:", "", false, ColorDepth::None),
             "Type Remove: "
+        );
+        assert_eq!(
+            typed_word_question(
+                "Type Remove to uninstall, or press Enter to keep it.",
+                "Remove",
+                true,
+                ColorDepth::Ansi16
+            ),
+            "\u{1b}[93m?\u{1b}[0m \u{1b}[1mType \u{1b}[0m\u{1b}[91mRemove\u{1b}[0m\u{1b}[1m to uninstall, or press Enter to keep it.\u{1b}[0m "
+        );
+        assert_eq!(
+            typed_word_question(
+                "Delete yes-host? Type yes to confirm:",
+                "yes",
+                false,
+                ColorDepth::None
+            ),
+            "Delete yes-host? Type yes to confirm: "
+        );
+        assert!(
+            typed_word_question(
+                "Delete yes-host? Type yes to confirm:",
+                "yes",
+                true,
+                ColorDepth::Ansi16
+            )
+            .contains("yes-host? Type \u{1b}[0m\u{1b}[91myes\u{1b}[0m")
         );
         assert_eq!(glyph(Glyph::Question, true), "?");
         assert_eq!(glyph(Glyph::Question, false), "");
