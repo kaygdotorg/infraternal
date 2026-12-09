@@ -2730,6 +2730,106 @@ mod tests {
         )
     }
 
+    /// A CLI that still calls the address the server moved from gets its answer and the moved
+    /// notice, signed with its own key, over the real key route (D478, #784): through `Host`
+    /// on HTTP/1.1 and through the URI authority on HTTP/2. The new address gets no notice,
+    /// and a bearer that is not a key is refused.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn a_cli_on_the_old_address_learns_the_move_over_the_key_route() {
+        const NEW: &str = "https://new.example.test";
+        let data_dir = temp_dir();
+        let (agent_socket, _agent_peer) = tokio::net::UnixStream::pair().expect("socketpair");
+        let (app, auth) = super::build_router(
+            config(data_dir.clone()),
+            Some(EmbeddedAgent::from_test_socket(agent_socket)),
+        )
+        .await
+        .expect("server router startup");
+        let pool = super::open_database(&data_dir)
+            .await
+            .expect("reopen real SQLite");
+        let token = "fixture-move-confirm-key-never-print";
+        let now = super::unix_seconds().expect("current time");
+        sqlx::query("INSERT INTO users(id,name,owner,recovery_hash) VALUES('owner','owner',1,'x')")
+            .execute(&pool)
+            .await
+            .expect("owner");
+        sqlx::query(r#"INSERT INTO api_keys(token_hash,user_id,device,scopes,renewed_at,expires_at,dead) VALUES(?,'owner','fixture-cli','["status:read"]',?,?,0)"#)
+            .bind(crate::auth::hash(token))
+            .bind(now)
+            .bind(now + 3600)
+            .execute(&pool)
+            .await
+            .expect("key");
+        auth.set_addresses(
+            crate::auth::addresses::Addresses::moving("https://localhost:47361", NEW)
+                .expect("move addresses"),
+        );
+        let confirm = |uri: &'static str, host: Option<&'static str>, key: &'static str| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {key}"));
+                if let Some(host) = host {
+                    request = request.header("host", host);
+                }
+                let response = app
+                    .oneshot(request.body(Body::empty()).expect("confirm request"))
+                    .await
+                    .expect("confirm response");
+                let status = response.status();
+                let notice = response
+                    .headers()
+                    .get(crate::auth::server_move::MOVED_TO_HEADER)
+                    .map(|value| value.to_str().expect("ascii notice").to_owned());
+                let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .expect("confirm body");
+                (
+                    status,
+                    notice,
+                    serde_json::from_slice::<serde_json::Value>(&body)
+                        .unwrap_or(serde_json::Value::Null),
+                )
+            }
+        };
+        let expected = format!(
+            "{NEW}; mac={}",
+            crate::auth::server_move::cli_statement(token, "https://localhost:47361", NEW)
+                .expect("statement")
+        );
+        // HTTP/1.1 through the old name.
+        let (status, notice, body) =
+            confirm("/v1/move/confirm", Some("localhost:47361"), token).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["origin"], NEW);
+        assert_eq!(notice.as_deref(), Some(expected.as_str()));
+        // HTTP/2 through the old name: no `Host`, only the authority.
+        let (status, notice, _) =
+            confirm("https://localhost:47361/v1/move/confirm", None, token).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(notice.as_deref(), Some(expected.as_str()));
+        // The new name: the same answer, no notice.
+        let (status, notice, body) =
+            confirm("/v1/move/confirm", Some("new.example.test"), token).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["origin"], NEW);
+        assert_eq!(notice, None);
+        // Not a key: refused.
+        let (status, _, _) = confirm(
+            "/v1/move/confirm",
+            Some("localhost:47361"),
+            "fixture-not-a-key",
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        pool.close().await;
+        std::fs::remove_dir_all(data_dir).expect("remove temporary data directory");
+    }
+
     /// A key scope is not a machine grant. A failing logs read does not take
     /// the rest of the server's API down. A key withdrawn mid-read stays ended
     /// (#580), so the role checks run with a freshly issued key.

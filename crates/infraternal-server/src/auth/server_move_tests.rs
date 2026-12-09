@@ -13,6 +13,7 @@
 //! - keeping the new address needs the owner's new passkey;
 //! - reading the roster never pushes, and a machine's confirmation counts for its move only;
 //! - the moved notice reaches HTTP/2 clients, which send no `Host`;
+//! - two ends at once leave one whole outcome, and a member gets no move action;
 //! - the old origin may only read the move and start a handoff over HTTP;
 //! - the end (either way) needs its own tap and cleans the address it gives up;
 //! - a restart reads the committed move.
@@ -736,6 +737,134 @@ async fn a_handoff_code_dies_with_its_move() {
             .is_err()
     );
     assert!(f.auth.move_handoff_start(&f.session, NOW + 4).await.is_ok());
+}
+
+/// Two ends at once, one keeping each address: exactly one wins, and the state is that
+/// end's, whole.
+#[tokio::test]
+async fn two_ends_at_once_leave_one_whole_outcome() {
+    let _guard = SERIAL.lock().await;
+    let mut f = fixture().await;
+    start_move(&f, NOW).await;
+    make_new_passkey(&mut f, NOW + 1).await;
+    let keep_new = tapped_session(
+        &f.auth,
+        &f.user,
+        json!({"kind":"server.move.end","keep":"new"}),
+        NOW + 2,
+    )
+    .await;
+    let keep_old = tapped_session(
+        &f.auth,
+        &f.user,
+        json!({"kind":"server.move.end","keep":"old"}),
+        NOW + 2,
+    )
+    .await;
+    let (new, old) = tokio::join!(
+        f.auth.move_end(&keep_new, server_move::Keep::New, NOW + 2),
+        f.auth.move_end(&keep_old, server_move::Keep::Old, NOW + 2),
+    );
+    assert_ne!(new.is_ok(), old.is_ok(), "exactly one end wins");
+    let addresses = f.auth.addresses();
+    assert!(addresses.previous.is_none());
+    let stamped: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE rp_id IS NOT NULL")
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+    assert_eq!(stamped, 0);
+    assert_eq!(f.auth.current_passkey_count(&f.user).await.unwrap(), 1);
+    let state: String = sqlx::query_scalar("SELECT state FROM server_moves")
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+    if new.is_ok() {
+        assert_eq!(&*addresses.primary, NEW);
+        assert_eq!(state, "ended");
+        assert!(f.auth.session(&f.session, NOW + 3).await.is_err());
+    } else {
+        assert_eq!(&*addresses.primary, ORIGIN);
+        assert_eq!(state, "cancelled");
+        assert!(f.auth.session(&f.session, NOW + 3).await.is_ok());
+    }
+}
+
+/// The move routes are the owner's: a member is refused each one, and their calls spend only
+/// their own session's budget, never the owner's.
+#[tokio::test]
+async fn a_member_is_refused_every_move_action_and_cannot_starve_the_owner() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    f.auth.set_test_http_time(NOW);
+    let secret = invite(&f.auth, &f.session, "asha", NOW).await;
+    let start = f
+        .auth
+        .people_invite_start(&secret, None, NOW)
+        .await
+        .unwrap();
+    let member = enroll_on(&f.auth, &start, ORIGIN, "auth.example.test", NOW)
+        .await
+        .unwrap();
+    // Even a member holding a start tap for the exact address is refused.
+    bind_tap(
+        &f.auth,
+        &member,
+        json!({"kind":"server.move.start","address":NEW}),
+        NOW,
+    )
+    .await;
+    let app = crate::runtime::test_auth_admission_router(f.auth.clone());
+    let source = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 78));
+    let send = |token: String, action: &'static str, body: Value| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/auth/{action}"))
+                    .header("Origin", ORIGIN)
+                    .header("Cookie", format!("__Host-infraternal={token}"))
+                    .header("Content-Type", "application/json")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+                        source, 5000,
+                    )))
+                    .extension(crate::runtime::ClientAddress(source))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    for (action, body) in [
+        (
+            "move-check",
+            json!({"nonce":"0123456789abcdef0123456789abcdef","proof":"00"}),
+        ),
+        ("move-start", json!({"address": NEW})),
+        ("move-roster", json!({})),
+        ("move-end", json!({"keep":"new"})),
+    ] {
+        assert_eq!(
+            send(member.clone(), action, body).await,
+            StatusCode::UNAUTHORIZED,
+            "{action}"
+        );
+    }
+    assert!(f.auth.addresses().previous.is_none());
+    // The member spends their whole per-session budget from the owner's own network.
+    let mut refused = 0;
+    for _ in 0..241 {
+        if send(member.clone(), "move-roster", json!({})).await == StatusCode::TOO_MANY_REQUESTS {
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "the member's session lane has a limit");
+    assert_eq!(
+        send(f.session.clone(), "move-roster", json!({})).await,
+        StatusCode::OK
+    );
 }
 
 /// An API-key client reaching the old address over HTTP/2 sends `:authority`, not `Host`; it
