@@ -27,6 +27,10 @@
 //! place. The flow itself ([`guide`]) is platform-free and takes a [`Probe`] for everything
 //! that touches macOS, so it is tested on any host.
 
+use crate::cli::output::{CommandResult, CommandState, Exit};
+use serde_json::{Map, Value};
+use std::fmt::Write as _;
+
 /// One macOS permission infraternal can guide.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Permission {
@@ -80,6 +84,9 @@ pub(crate) enum State {
     Allowed,
     /// The process says it is off.
     Off,
+    /// Local Network only: this Mac has no local network right now, so there is nothing to
+    /// allow. The agent checks again when one appears.
+    NoLocalNetwork,
     /// No answer: the process did not report (yet), or this install has no such process.
     Unknown,
 }
@@ -90,6 +97,7 @@ impl State {
         match self {
             Self::Allowed => "allowed",
             Self::Off => "off",
+            Self::NoLocalNetwork => "no_local_network",
             Self::Unknown => "unknown",
         }
     }
@@ -228,6 +236,65 @@ pub(crate) fn report(probe: &mut dyn Probe, capture: bool) -> Vec<(Permission, S
     states
 }
 
+/// The `permissions` command's result and exit status from the `states` [`report`] read;
+/// `capture` is whether this install has screen sharing.
+///
+/// Exit 0 only when everything that applies is confirmed on: Local Network allowed (or no local
+/// network to allow) and, with screen sharing, both capture-app permissions allowed. Something
+/// off, or something nobody could confirm, exits 5 (D303: off or not answering). An unknown
+/// Local Network means the infraternal agent has not reported it, so the result says how to
+/// start it.
+pub(crate) fn command_result(
+    states: &[(Permission, State)],
+    capture: bool,
+) -> (CommandResult<Value>, Exit) {
+    let applies = |permission: Permission| capture || permission == Permission::LocalNetwork;
+    let ok = |(permission, state): &(Permission, State)| {
+        !applies(*permission)
+            || *state == State::Allowed
+            || (*permission == Permission::LocalNetwork && *state == State::NoLocalNetwork)
+    };
+    let mut data = Map::new();
+    let mut body = String::new();
+    for (permission, state) in states {
+        data.insert(permission.word().to_owned(), Value::from(state.word()));
+        let _ = writeln!(body, "{:<18}{}", copy::name(*permission), state.word());
+    }
+    data.insert("screen_sharing_installed".to_owned(), Value::from(capture));
+    let (state, message, exit) = if states.iter().all(ok) {
+        (CommandState::Ready, copy::ALL_ON, Exit::Ok)
+    } else if states
+        .iter()
+        .any(|(permission, state)| applies(*permission) && *state == State::Off)
+    {
+        (CommandState::Stopped, copy::SOME_OFF, Exit::Unreachable)
+    } else {
+        (CommandState::Unknown, copy::UNCONFIRMED, Exit::Unreachable)
+    };
+    let mut result = CommandResult::new("permissions", state, message, Value::Object(data))
+        .with_body(body.trim_end().to_owned());
+    if states.contains(&(Permission::LocalNetwork, State::Unknown)) {
+        result = result
+            .with_details(copy::LOCAL_NETWORK_UNKNOWN)
+            .with_next_step("infraternal up");
+    }
+    (result, exit)
+}
+
+/// The `permissions` command's result on a Mac where this person has no installation.
+pub(crate) fn not_installed_result() -> (CommandResult<Value>, Exit) {
+    (
+        CommandResult::new(
+            "permissions",
+            CommandState::Stopped,
+            copy::NOT_INSTALLED,
+            Value::Object(Map::new()),
+        )
+        .with_next_step("infraternal up <server>"),
+        Exit::NotFound,
+    )
+}
+
 /// The macOS major version from the text of `SystemVersion.plist`; `None` for another shape.
 pub(crate) fn product_major(plist: &str) -> Option<u32> {
     let after = plist.split_once("<key>ProductVersion</key>")?.1;
@@ -348,6 +415,15 @@ pub(crate) mod copy {
     /// The `permissions` command's one-line answer when something is off.
     pub(crate) const SOME_OFF: &str = "Some permissions infraternal uses on this Mac are off.";
 
+    /// The `permissions` command's one-line answer when nothing is off but something could not be
+    /// confirmed.
+    pub(crate) const UNCONFIRMED: &str =
+        "Some permissions infraternal uses on this Mac could not be checked.";
+
+    /// Why Local Network is unknown, and what to do about it.
+    pub(crate) const LOCAL_NETWORK_UNKNOWN: &str =
+        "The infraternal agent hasn't reported Local Network yet. Run infraternal up to start it.";
+
     /// The `permissions` command's answer on a Mac without an installation to ask.
     pub(crate) const NOT_INSTALLED: &str =
         "infraternal isn't installed for you on this Mac. Run infraternal up first.";
@@ -358,8 +434,10 @@ mod tests {
     //! The guide's order of steps, its promises (reason first, confirm only on a real grant),
     //! and the words, with scripted macOS answers.
     use super::{
-        Line, Outcome, Permission, Probe, State, Terminal, copy, guide, product_major, report,
+        Line, Outcome, Permission, Probe, State, Terminal, command_result, copy, guide,
+        not_installed_result, product_major, report,
     };
+    use serde_json::json;
     use std::collections::VecDeque;
 
     /// A scripted Mac: each `state` call takes the next answer (the last one repeats), and
@@ -598,6 +676,69 @@ mod tests {
         }
     }
 
+    /// The `permissions` exit status and JSON (D303): 0 only when everything that applies is
+    /// confirmed, 5 when something is off or unconfirmed, 4 without an installation.
+    #[test]
+    fn the_permissions_result_maps_each_state_to_its_exit() {
+        use super::super::cli::output::{CommandState, Exit};
+        let states = |local: State, screen: State, access: State| {
+            vec![
+                (Permission::LocalNetwork, local),
+                (Permission::ScreenRecording, screen),
+                (Permission::Accessibility, access),
+            ]
+        };
+        let (result, exit) = command_result(
+            &states(State::Allowed, State::Allowed, State::Allowed),
+            true,
+        );
+        assert_eq!((result.state, exit.code()), (CommandState::Ready, 0));
+        assert_eq!(result.message, copy::ALL_ON);
+        assert_eq!(
+            result.data,
+            json!({"local_network": "allowed", "screen_recording": "allowed", "accessibility": "allowed", "screen_sharing_installed": true})
+        );
+        let (result, exit) = command_result(
+            &states(State::NoLocalNetwork, State::Allowed, State::Allowed),
+            true,
+        );
+        assert_eq!(
+            (result.state, exit.code()),
+            (CommandState::Ready, 0),
+            "no local network has nothing to allow"
+        );
+        assert_eq!(result.data["local_network"], "no_local_network");
+        let (result, exit) = command_result(
+            &states(State::Allowed, State::Unknown, State::Unknown),
+            false,
+        );
+        assert_eq!(
+            (result.state, exit.code()),
+            (CommandState::Ready, 0),
+            "without screen sharing only Local Network applies"
+        );
+        let (result, exit) =
+            command_result(&states(State::Allowed, State::Allowed, State::Off), true);
+        assert_eq!((result.state, exit.code()), (CommandState::Stopped, 5));
+        assert_eq!(result.message, copy::SOME_OFF);
+        let (result, exit) = command_result(
+            &states(State::Unknown, State::Allowed, State::Allowed),
+            true,
+        );
+        assert_eq!(
+            (result.state, exit.code()),
+            (CommandState::Unknown, 5),
+            "an unknown Local Network is not on"
+        );
+        assert_ne!(result.message, copy::ALL_ON);
+        assert_eq!(result.details.as_deref(), Some(copy::LOCAL_NETWORK_UNKNOWN));
+        assert_eq!(result.next, ["infraternal up"]);
+        let (result, exit) = not_installed_result();
+        assert_eq!((result.state, exit.code()), (CommandState::Stopped, 4));
+        assert_eq!(result.next, ["infraternal up <server>"]);
+        assert_eq!(exit, Exit::NotFound);
+    }
+
     /// The pane is named as the Mac shows it; macOS 27 renamed Accessibility's.
     #[test]
     fn the_pane_name_follows_the_macos_version() {
@@ -623,6 +764,8 @@ mod tests {
             copy::SOME_OFF.to_owned(),
             copy::NOT_INSTALLED.to_owned(),
             copy::OFFER_QUESTION.to_owned(),
+            copy::UNCONFIRMED.to_owned(),
+            copy::LOCAL_NETWORK_UNKNOWN.to_owned(),
         ];
         for permission in [
             Permission::LocalNetwork,
