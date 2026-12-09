@@ -744,13 +744,13 @@ async function unlockWithPasskey(
         }
       } finally { first.fill(0); }
       unlockedKey = await unwrapDek(prf, envelope, userId, "passkey");
-      if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't unlock your account key. Try your passkey again.");
+      if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't open your account. Try your passkey again.");
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
     } catch (error: unknown) {
       // Local unwrap failed before activation, so this page can retract immediately.
       if (announced) retractSignedInAgain(announced);
       try { await post("logout", { pending_transaction: transaction }); }
-      catch { throw new AuthError("Your account key was not unlocked. Sign in again; this incomplete session cannot access the terminal."); }
+      catch { throw new AuthError("Sign-in didn't finish. Sign in again; this session can't open the terminal."); }
       throw error;
     }
     try {
