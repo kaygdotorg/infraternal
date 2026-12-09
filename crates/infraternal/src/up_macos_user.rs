@@ -35,7 +35,7 @@ pub(crate) mod app;
 
 use super::{
     Cancellation, Failure, JoinMode, MACOS_USER_REFRESH_MESSAGE, SUDO_CANDIDATES,
-    approval_display_is_terminal, join_approval_link, joined_message, local_hostname,
+    approval_display_is_terminal, check_server, join_approval_link, joined_message, local_hostname,
     machine_key_short, machine_start_body, map_remote_failure, needs_terminal, print_approval,
     server_url, start_approval, trusted_tool, wait_for_approval,
 };
@@ -365,6 +365,12 @@ pub(crate) async fn run(
         eprintln!("Could not lock this account for installation: {error}");
         Failure::InstallConflict
     })?;
+    if let Some(refusal) = joined_elsewhere(&paths, &origin) {
+        return Ok(emit(refusal, json_output, Exit::NotAllowed));
+    }
+    // Contact the server before the administrator prompt, the helper install or a refresh,
+    // so a wrong or unreachable address fails here with nothing installed (#802).
+    check_server(&server).await?;
     if env::var_os("INFRATERNAL_INSTALLER_JOIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
         if installer_already_joined(&paths, uid, &origin, &executable)? {
             println!("This Mac already uses this release with {origin}.");
@@ -456,6 +462,32 @@ pub(crate) async fn run(
         offer_path(paths, cancelled).await;
     }
     Ok(result)
+}
+
+/// The refusal for `up <server>` on a Mac already enrolled to a different server, or `None`.
+///
+/// Without it, a second `up` refreshed the installed build, reported success and kept the
+/// old enrollment, so the server that was typed was silently ignored (#802, D311). One
+/// account holds one enrollment, so joining another server means removing this one first.
+/// An unreadable identity is left to the refresh path, which reports its own error.
+fn joined_elsewhere(paths: &Paths, origin: &str) -> Option<CommandResult<serde_json::Value>> {
+    let joined = crate::remote::local_enrollment_origin(&paths.data).ok()??;
+    (joined != origin).then(|| joined_elsewhere_result(&joined, origin))
+}
+
+/// The words of [`joined_elsewhere`]: both servers named, and the two commands that switch.
+fn joined_elsewhere_result(joined: &str, origin: &str) -> CommandResult<serde_json::Value> {
+    CommandResult::new(
+        "up",
+        CommandState::Refused,
+        format!("This Mac is already joined to {joined}, not {origin}."),
+        json!({ "server": origin, "joined": joined }),
+    )
+    .with_details(format!(
+        "To join {origin} instead, remove this installation first; that also retires this Mac on {joined}."
+    ))
+    .with_next_step("infraternal uninstall")
+    .with_next_step(format!("infraternal up {origin}"))
 }
 
 /// A repeated installer command requires the same release, enrollment and a running agent.
@@ -1964,6 +1996,71 @@ mod rollback_tests {
 
         assert!(!retired.exists());
         assert_eq!(fs::read(sentinel).unwrap(), b"replacement socket state");
+    }
+
+    /// A second `up` to another server names both servers and the two commands that switch.
+    #[test]
+    fn joining_another_server_names_both_and_how_to_switch() {
+        let result = super::joined_elsewhere_result("https://a.example", "https://b.example");
+        assert_eq!(result.state, super::CommandState::Refused);
+        assert!(
+            result.message.contains("https://a.example"),
+            "{}",
+            result.message
+        );
+        assert!(
+            result.message.contains("https://b.example"),
+            "{}",
+            result.message
+        );
+        assert_eq!(
+            result.next,
+            vec![
+                "infraternal uninstall".to_owned(),
+                "infraternal up https://b.example".to_owned()
+            ]
+        );
+    }
+
+    /// `up` refuses a different server than the installed enrollment's, and lets the same
+    /// server, a fresh home and an unreadable identity through to the refresh path (#802).
+    #[test]
+    fn joined_elsewhere_compares_the_installed_enrollment() {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let fixture = Home::new();
+        let paths = Paths::from_home(fixture.0.clone());
+        assert!(super::joined_elsewhere(&paths, "https://b.example").is_none());
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&paths.data)
+            .unwrap();
+        let identity = json!({
+            "host_id": uuid::Uuid::nil(),
+            "execution_uid": nix::unistd::geteuid().as_raw(),
+            "server_name": "a.example",
+            "public_origin": "https://a.example",
+            "ca_der": "",
+            "certificate_der": "",
+            "key_der": "not-a-real-key",
+        });
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(paths.data.join("identity.json"))
+            .unwrap()
+            .write_all(identity.to_string().as_bytes())
+            .unwrap();
+        let refusal = super::joined_elsewhere(&paths, "https://b.example").expect("refused");
+        assert_eq!(refusal.state, super::CommandState::Refused);
+        assert_eq!(
+            refusal.data,
+            json!({"server": "https://b.example", "joined": "https://a.example"})
+        );
+        assert!(super::joined_elsewhere(&paths, "https://a.example").is_none());
+        fs::write(paths.data.join("identity.json"), b"{not json").unwrap();
+        assert!(super::joined_elsewhere(&paths, "https://b.example").is_none());
     }
 
     /// A refresh that finished before Ctrl-C must not ask the user to rerun it.

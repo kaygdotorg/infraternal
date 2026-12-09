@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The palette rows that act on a host: "Open shell on <host>", "Remove host: <host>" (also for a phone or tablet that was added as a device)
- * and "Forget <host>" for a retirement that never completed. Rows are computed each time the palette opens, so a host that appears or goes
+ * The palette rows that act on a host: "Open shell on <host>", "Remove host: <host>" (also for a phone or tablet that was added as a device),
+ * "Allow full access on <host>" for a rootless host (#824) and "Forget <host>" for a retirement that never completed. Rows are computed each time the palette opens, so a host that appears or goes
  * is there at once. Where several hosts share a name, each row carries the facts that tell them apart (`hostRowDetails`, #628).
  */
 import type { PaletteEntry } from "../core-screen";
 import type { HostEntry } from "../canvas/sessions/adapter";
 import { hostRowDetails } from "../canvas/toolbar/palette-host-detail";
 import { ICON } from "../canvas/views/icons";
+import { ICON_KEY } from "../../../../packages/ui/src/icons";
+import { canRaise } from "../canvas/sessions/privilege-hosts";
 import type { WindowPlacement } from "./registry";
 
 /** What the rows need from the app: the hosts and devices it lists, the removal flow, and a way to open a new shell. */
@@ -16,6 +18,8 @@ export interface HostPaletteServices {
   /** The removal flow. `label()` is undefined where the account cannot manage hosts. */
   removal?: HostRemovalFlow | undefined;
   openShell(hostId: string, where: WindowPlacement): void;
+  /** Opens the "Full access" window for a host (#824). Absent: the account can't raise hosts and no row is offered. */
+  openAccess?: { canManage(): boolean; open(hostId: string): void };
 }
 
 /** The removal calls the rows use. */
@@ -26,7 +30,7 @@ interface HostRemovalFlow {
 }
 
 /** Builds the rows for the hosts and devices the app lists now. */
-export function hostPaletteEntries({ sessions, removal, openShell }: HostPaletteServices): PaletteEntry[] {
+export function hostPaletteEntries({ sessions, removal, openShell, openAccess }: HostPaletteServices): PaletteEntry[] {
   const out: PaletteEntry[] = [];
   const hosts = sessions.hosts();
   const devices = sessions.devices?.() ?? [];
@@ -57,6 +61,13 @@ export function hostPaletteEntries({ sessions, removal, openShell }: HostPalette
       out.push({
         group: "Hosts", glyph: "×", label: `${label}: ${host.name}`, hint, search: `revoke access uninstall ${hint}`,
         action: `canvas:removehost:${host.id}`, detail: true, open: () => { removal!.remove(host.id, host.name, null); },
+      });
+    }
+    // Found by typing, like every action (D376: "in search").
+    if (openAccess && canRaise(host, openAccess.canManage())) {
+      out.push({
+        group: "Hosts", glyph: "✓", icon: ICON_KEY, label: `Allow full access on ${host.name}`, hint: info?.detail || "host · privileged access",
+        search: "root sudo privileged access upgrade", action: `canvas:access:${host.id}`, queryOnly: true, open: () => openAccess.open(host.id),
       });
     }
   }

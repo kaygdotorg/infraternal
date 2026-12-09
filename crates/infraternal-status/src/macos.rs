@@ -1,7 +1,10 @@
 //! Finds installed launchd jobs and checks the dynamically assigned mesh tunnel.
 
 use crate::{Activity, Kind, Scope, Unit, option};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Read the two installer jobs independently. Older labels remain readable until `up` migrates them.
 pub(super) fn units(
@@ -29,6 +32,26 @@ pub(super) fn units(
             if !fs::symlink_metadata(&plist).ok()?.is_file() {
                 return None;
             }
+            // `up --system` writes its plist for root alone (0600) into the
+            // root-owned LaunchDaemons folder. Without sudo its arguments cannot
+            // be read, but the job is still ours and still running; saying
+            // "isn't set up" right after a join was wrong (#799).
+            if scope == Scope::System
+                && fs::File::open(&plist)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+            {
+                return Some(Unit {
+                    scope,
+                    name: label.to_owned(),
+                    kind: Kind::Agent,
+                    data: None,
+                    state: None,
+                    launchd: Some(plist),
+                    masked: false,
+                    query_error: None,
+                    details_need_root: true,
+                });
+            }
             let words = arguments(&plist)?;
             if !Path::new(words.first()?).is_absolute() || words.get(1)?.as_str() != "agent" {
                 return None;
@@ -39,9 +62,10 @@ pub(super) fn units(
                 kind: Kind::Agent,
                 data: option(&words, "--data").filter(|path| path.is_absolute()),
                 state: option(&words, "--state").filter(|path| path.is_absolute()),
-                launchd: true,
+                launchd: Some(plist),
                 masked: false,
                 query_error: None,
+                details_need_root: false,
             })
         })
     })
@@ -68,8 +92,37 @@ pub(super) fn local_units(roots: &crate::Roots) -> Vec<Unit> {
     })
 }
 
+/// The command that starts a stopped launchd job again, for the `status` next step (#802).
+///
+/// A `KeepAlive` job that is loaded restarts by itself, so a job that stays down has almost
+/// always been unloaded (`launchctl bootout`, a failed load, a reboot with the job removed).
+/// Loading its property list again starts it. Root mode's job lives in the system domain,
+/// which needs `sudo`. `launchctl print` only describes the job, which does not help a person
+/// who wants it running again; the log file named in the plist says why it stopped.
+pub(super) fn start_step(unit: &Unit, plist: &Path) -> String {
+    let domain = match unit.scope {
+        Scope::System => "sudo launchctl bootstrap system".to_owned(),
+        Scope::User => format!("launchctl bootstrap gui/{}", nix::unistd::Uid::effective()),
+    };
+    format!("{domain} {}", shell_word(plist))
+}
+
+/// Quote a path for a copy-pasted shell command when it holds anything but safe characters.
+pub(super) fn shell_word(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+    {
+        text.into_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 /// launchd uses a GUI bootstrap domain for a per-user install and the system domain for root mode.
-pub(super) fn target(unit: &Unit) -> String {
+#[cfg(target_os = "macos")]
+fn target(unit: &Unit) -> String {
     match unit.scope {
         Scope::System => format!("system/{}", unit.name),
         Scope::User => format!("gui/{}/{}", nix::unistd::Uid::effective(), unit.name),
@@ -106,11 +159,71 @@ impl LaunchdStatus {
 /// Returns a short reason when launchd cannot report the installed user job.
 #[cfg(target_os = "macos")]
 pub fn macos_user_service(roots: &crate::Roots) -> Result<Option<LaunchdStatus>, &'static str> {
+    macos_user_job(roots).map(|job| job.status).transpose()
+}
+
+/// The installed user-mode `LaunchAgent` exactly as the probe found it on disk (#802).
+///
+/// Commands that print a `launchctl` step take the label and property list from here rather
+/// than rebuilding them from `$HOME` or a fixed label, so the printed command always names
+/// the job that detection saw, under the account's registered home, quoted for the shell.
+#[derive(Clone, Debug)]
+pub struct MacosUserJob {
+    /// The launchd label of the job that was found, e.g. `kayg.infraternal.agent`.
+    pub label: String,
+    /// The job's property list, under the account's registered home.
+    pub plist: PathBuf,
+    /// What launchd reports about the job, or a short reason it could not answer.
+    pub status: Result<LaunchdStatus, &'static str>,
+}
+
+impl MacosUserJob {
+    /// Build the description from a probed user unit and launchd's answer for it.
+    ///
+    /// Returns `None` for a unit without a property list (a systemd unit), which is never
+    /// a `LaunchAgent`.
+    pub(super) fn from_unit(
+        unit: &Unit,
+        status: Result<LaunchdStatus, &'static str>,
+    ) -> Option<Self> {
+        Some(Self {
+            label: unit.name.clone(),
+            plist: unit.launchd.clone()?,
+            status,
+        })
+    }
+
+    /// The copy-pasteable command that loads (and so starts) this job again.
+    #[must_use]
+    pub fn start_step(&self) -> String {
+        format!(
+            "launchctl bootstrap gui/{} {}",
+            nix::unistd::Uid::effective(),
+            shell_word(&self.plist)
+        )
+    }
+
+    /// The copy-pasteable command that unloads (and so stops) this job.
+    #[must_use]
+    pub fn stop_step(&self) -> String {
+        format!(
+            "launchctl bootout gui/{}/{}",
+            nix::unistd::Uid::effective(),
+            shell_word(Path::new(&self.label))
+        )
+    }
+}
+
+/// Find the installed user-mode `LaunchAgent` and ask launchd about it (#802).
+///
+/// Returns `None` when no user-mode job is installed for this account.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn macos_user_job(roots: &crate::Roots) -> Option<MacosUserJob> {
     local_units(roots)
         .iter()
         .find(|unit| unit.scope == Scope::User)
-        .map(service_status)
-        .transpose()
+        .and_then(|unit| MacosUserJob::from_unit(unit, service_status(unit)))
 }
 
 /// Query the actual installed launchd job for the machine overview.
@@ -259,7 +372,12 @@ pub(super) fn mesh(unit: &Unit, activity: Activity, net_class: &Path) -> crate::
         return crate::row("mesh", "Stopped", "infraternal agent is stopped");
     }
     let Some(state) = &unit.state else {
-        return crate::row("mesh", "Unknown", "mesh state directory unavailable");
+        let detail = if unit.details_need_root {
+            "mesh details unavailable to this account"
+        } else {
+            "mesh state directory unavailable"
+        };
+        return crate::row("mesh", "Unknown", detail);
     };
     let snapshot = fs::OpenOptions::new()
         .read(true)

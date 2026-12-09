@@ -4,6 +4,8 @@
 pub mod action;
 #[cfg(unix)]
 pub mod cli_alias;
+/// The words for a user service and the system service, and the command that moves between them (#795).
+pub mod install_scope;
 /// Private enrollment backups for native uninstall.
 #[cfg(unix)]
 pub mod uninstall_state;

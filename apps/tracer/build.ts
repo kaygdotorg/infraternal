@@ -33,6 +33,11 @@ if (docsDataset && !clustersPreview) throw new Error("TRACER_DATASET=docs needs 
 // without git history reports nothing, and the UI then says "dev". Reproducible
 // package builds supply the source revision and timestamp explicitly.
 const commit = process.env.INFRATERNAL_BUILD_COMMIT ?? Bun.spawnSync(["git", "rev-parse", "HEAD"], { stderr: "ignore" }).stdout.toString().trim();
+/**
+ * The signed release this bundle ships in (`scripts/release/build` exports it), so the app can name its own release
+ * channel, for example in the Add hosts link to the web install wizard (#799). Builds outside a release leave it empty.
+ */
+const releaseVersion = process.env.INFRATERNAL_RELEASE_VERSION ?? "";
 const plugins: BunPlugin[] = [...(docsDataset ? [docsDatasetPlugin] : []), ...(clustersPreview ? [browserFileLoader] : [browserFileLoader, {
     // Without the preview flag the mockups resolve to empty modules (their calls are unreachable: the define is false).
     name: "leave-out-mockups",
@@ -52,7 +57,7 @@ const build = await Bun.build({
   minify: process.env.TRACER_NO_MINIFY === undefined && process.env.TRACER_BUILD_READABLE !== "1",
   target: "browser",
   splitting: true, // the terminal chunk loads after sign-in (see src/main.ts)
-  define: { __CLUSTERS_PREVIEW__: JSON.stringify(clustersPreview), __RECOVERY_UI_MODE__: JSON.stringify(recoveryUiMode), __BUILD_DATE__: JSON.stringify(process.env.INFRATERNAL_BUILD_DATE ?? new Date().toISOString()), __BUILD_COMMIT__: JSON.stringify(/^[0-9a-f]{40}$/.test(commit) ? commit : "") },
+  define: { __CLUSTERS_PREVIEW__: JSON.stringify(clustersPreview), __RECOVERY_UI_MODE__: JSON.stringify(recoveryUiMode), __BUILD_DATE__: JSON.stringify(process.env.INFRATERNAL_BUILD_DATE ?? new Date().toISOString()), __BUILD_COMMIT__: JSON.stringify(/^[0-9a-f]{40}$/.test(commit) ? commit : ""), __RELEASE_VERSION__: JSON.stringify(releaseVersion) },
   metafile: true,
   plugins,
 });

@@ -193,6 +193,51 @@ fn open_with_shared(
     Ok(buffer)
 }
 
+/// Seal `secret` to the one-use key `seal_public` for `binding`: the terminal's half of the
+/// format above, for `infraternal agent move-to-system` (#795). The browser does the same with
+/// `WebCrypto`.
+///
+/// The ephemeral key and the nonce are fresh for every call. Only this attempt's key opens the
+/// result, and only for this host, attempt and way in. The copy of the shared secret made here
+/// is wiped; the caller keeps `secret` in a buffer that wipes itself.
+///
+/// # Errors
+/// The random source failed, `secret` is empty or longer than [`MAX_SECRET`], or `seal_public`
+/// is not a usable X25519 key.
+pub fn seal(
+    seal_public: &[u8; 32],
+    binding: &Binding,
+    secret: &[u8],
+) -> Result<Vec<u8>, ring::error::Unspecified> {
+    use ring::rand::SecureRandom as _;
+    if secret.is_empty() || secret.len() > MAX_SECRET {
+        return Err(ring::error::Unspecified);
+    }
+    let rng = SystemRandom::new();
+    let ephemeral = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng)?;
+    let mut sealed = Vec::with_capacity(HEADER + secret.len() + TAG);
+    sealed.push(VERSION);
+    sealed.extend_from_slice(ephemeral.compute_public_key()?.as_ref());
+    let mut nonce = [0; 12];
+    rng.fill(&mut nonce)?;
+    sealed.extend_from_slice(&nonce);
+    let peer = agreement::UnparsedPublicKey::new(&agreement::X25519, seal_public);
+    let mut body = Zeroizing::new(secret.to_vec());
+    agreement::agree_ephemeral(ephemeral, &peer, |dh| {
+        let mut shared = Zeroizing::new([0; 32]);
+        shared.copy_from_slice(dh);
+        let key = derive(&shared, &sealed[1..33], seal_public, binding)
+            .map_err(|_| ring::error::Unspecified)?;
+        key.seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(&additional(binding)[..]),
+            &mut *body,
+        )
+    })??;
+    sealed.extend_from_slice(&body);
+    Ok(sealed)
+}
+
 /// 32 bytes from the system's secure random source: the one-time token the
 /// rootless infraternal agent types to its relay (J415 B5).
 ///
@@ -438,5 +483,28 @@ mod tests {
         let public: [u8; 32] = hex(KAT.1).try_into().unwrap();
         let opened = open_with_shared(&shared, &public, &BINDING, &hex(KAT.2)).unwrap();
         assert_eq!(&opened[..], b"hunter2");
+    }
+
+    /// The terminal's seal opens with the attempt's key for exactly its binding, once (#795).
+    #[test]
+    fn the_terminal_seal_opens_only_for_its_binding() {
+        let key = SealKey::new().unwrap();
+        let sealed = super::seal(&key.public(), &BINDING, b"correct horse").unwrap();
+        assert_eq!(&key.open(&BINDING, &sealed).unwrap()[..], b"correct horse");
+        let key = SealKey::new().unwrap();
+        let sealed = super::seal(&key.public(), &BINDING, b"correct horse").unwrap();
+        let other = Binding {
+            method: Method::Su,
+            ..BINDING
+        };
+        assert_eq!(key.open(&other, &sealed).unwrap_err(), OpenError::Refused);
+    }
+
+    /// Empty and oversized passwords are refused before anything is sealed (#795).
+    #[test]
+    fn the_terminal_seal_refuses_empty_and_oversized_secrets() {
+        let key = SealKey::new().unwrap();
+        assert!(super::seal(&key.public(), &BINDING, b"").is_err());
+        assert!(super::seal(&key.public(), &BINDING, &[b'a'; MAX_SECRET + 1]).is_err());
     }
 }

@@ -82,7 +82,7 @@ mod macos;
 
 /// The read-only launchd result used by both status commands on macOS.
 #[cfg(target_os = "macos")]
-pub use macos::{LaunchdStatus, macos_user_service};
+pub use macos::{LaunchdStatus, MacosUserJob, macos_user_job, macos_user_service};
 
 /// Mesh interface created by the mesh component.
 const MESH_INTERFACE: &str = "infraternal0";
@@ -168,12 +168,17 @@ pub struct Unit {
     pub data: Option<PathBuf>,
     /// `--state` argument, when given.
     pub state: Option<PathBuf>,
-    /// Whether the installer registered the infraternal agent with launchd.
-    launchd: bool,
+    /// The launchd property list, when the installer registered the infraternal agent
+    /// with launchd (macOS); `None` for a systemd unit.
+    launchd: Option<PathBuf>,
     /// A canonical installer unit masked on disk is unavailable by configuration.
     masked: bool,
     /// Plain local query failure, without manager output or sensitive arguments.
     pub query_error: Option<&'static str>,
+    /// The unit exists, but only root can read its definition, so its data and
+    /// state folders are unknown to this account. A Mac's root-mode plist is
+    /// root's alone (0600); the service is still reported, with this noted (#799).
+    details_need_root: bool,
 }
 
 /// Every location the probe reads; tests substitute a temporary tree.
@@ -542,15 +547,7 @@ fn assemble(roots: &Roots, ids: &[String], mut units: Vec<(Unit, Activity)>) -> 
 /// stays Unknown with a reason; neither spawn nor join is a panic path.
 #[must_use]
 pub fn probe_local(roots: &Roots, ids: &[String]) -> NodeStatus {
-    let local_units = discover(roots);
-    #[cfg(target_os = "macos")]
-    let local_units = {
-        let mut local_units = local_units;
-        local_units.extend(macos::local_units(roots));
-        local_units.sort_by_key(|unit| unit.scope == Scope::User);
-        local_units
-    };
-    let mut units: Vec<_> = local_units
+    let mut units: Vec<_> = installed_units(roots)
         .into_iter()
         .map(|mut unit| {
             unit.query_error = Some("service query worker unavailable");
@@ -599,10 +596,26 @@ pub fn probe_local(roots: &Roots, ids: &[String]) -> NodeStatus {
     assemble(roots, ids, units)
 }
 
+/// Every installed unit, systemd and (on macOS) launchd, system scope first.
+///
+/// `status` and [`joined_server`] both read this one list, so a launchd install is found
+/// by every caller, not only by `status` (#794).
+fn installed_units(roots: &Roots) -> Vec<Unit> {
+    let units = discover(roots);
+    #[cfg(target_os = "macos")]
+    let units = {
+        let mut units = units;
+        units.extend(macos::local_units(roots));
+        units.sort_by_key(|unit| unit.scope == Scope::User);
+        units
+    };
+    units
+}
+
 /// Query the manager that owns this service, without consulting the CLI binary's location.
 fn local_activity(unit: &Unit) -> Result<Activity, &'static str> {
     #[cfg(target_os = "macos")]
-    if unit.launchd {
+    if unit.launchd.is_some() {
         return macos::activity(unit);
     }
     manager_activity_result(unit.scope, &unit.name)
@@ -636,6 +649,31 @@ fn discover(roots: &Roots) -> Vec<Unit> {
         }
     }
     found
+}
+
+/// The HTTPS origin this machine's installed infraternal agent joined, if one can be read.
+///
+/// Commands use it to name the server in a message ("not signed in to https://…") instead
+/// of a placeholder. It reads the same private identity as `status`, so an account that
+/// cannot read the enrollment gets `None` rather than an error.
+#[must_use]
+pub fn joined_server(roots: &Roots) -> Option<String> {
+    installed_units(roots)
+        .into_iter()
+        .filter(|unit| unit.kind == Kind::Agent)
+        .find_map(|unit| enrolled_server(unit.data.as_deref()?, unit.scope))
+}
+
+/// The HTTPS origin recorded in the enrollment under `data`, an infraternal agent's data
+/// folder owned by `scope` (root for system, this account for user).
+///
+/// Use it when the caller already knows which install it means, as `uninstall --system`
+/// does; [`joined_server`] picks the first installed infraternal agent instead. Returns
+/// `None` when the enrollment is missing, unreadable by this account, or not owned by
+/// `scope`.
+#[must_use]
+pub fn enrolled_server(data: &Path, scope: Scope) -> Option<String> {
+    enrollment::server(data, scope).ok().flatten()
 }
 
 /// Return the data directory configured by an installed system server unit.
@@ -779,9 +817,10 @@ fn read_unit(scope: Scope, dir: &Path, name: &str, require_infraternal: bool) ->
             kind,
             data: None,
             state: None,
-            launchd: false,
+            launchd: None,
             masked: true,
             query_error: None,
+            details_need_root: false,
         });
     }
     let words = effective_exec_words(dir, name)?;
@@ -802,9 +841,10 @@ fn read_unit(scope: Scope, dir: &Path, name: &str, require_infraternal: bool) ->
         kind,
         data: option(&words, "--data"),
         state: option(&words, "--state"),
-        launchd: false,
+        launchd: None,
         masked: false,
         query_error: None,
+        details_need_root: false,
     })
 }
 
@@ -914,7 +954,7 @@ fn component(id: &str, role: Role, units: &[(Unit, Activity)], roots: &Roots) ->
 
     let of = |kind| units.iter().find(|(unit, _)| unit.kind == kind);
     let unit_detail = |unit: &Unit, activity: Activity| {
-        let mut detail = if unit.launchd {
+        let mut detail = if unit.launchd.is_some() {
             let mode = match unit.scope {
                 Scope::User => "user mode",
                 Scope::System => "root mode",
@@ -923,6 +963,9 @@ fn component(id: &str, role: Role, units: &[(Unit, Activity)], roots: &Roots) ->
         } else {
             format!("{} service", unit.scope.label())
         };
+        if unit.details_need_root {
+            detail.push_str(", details unavailable to this account");
+        }
         if unit.kind == Kind::Agent
             && let Some(data) = unit.data.as_deref()
         {
@@ -1107,9 +1150,9 @@ fn mesh(units: &[(Unit, Activity)], roots: &Roots) -> Component {
     #[cfg(any(target_os = "macos", test))]
     if let Some((unit, activity)) = units
         .iter()
-        .filter(|(unit, _)| unit.launchd)
+        .filter(|(unit, _)| unit.launchd.is_some())
         .find(|(_, activity)| *activity == Activity::Active)
-        .or_else(|| units.iter().find(|(unit, _)| unit.launchd))
+        .or_else(|| units.iter().find(|(unit, _)| unit.launchd.is_some()))
     {
         return macos::mesh(unit, *activity, &roots.net_class);
     }
@@ -1533,8 +1576,8 @@ impl NodeStatus {
             .take(3)
             .map(|unit| {
                 #[cfg(any(target_os = "macos", test))]
-                if unit.launchd {
-                    return format!("launchctl print {}", macos::target(unit));
+                if let Some(plist) = &unit.launchd {
+                    return macos::start_step(unit, plist);
                 }
                 let restarting = self.units.iter().any(|(u, a)| {
                     u.scope == unit.scope
