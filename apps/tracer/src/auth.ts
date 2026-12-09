@@ -1,4 +1,5 @@
 /** Implements the same-origin passkey ceremonies and browser-only key wrapping contract. */
+import { isBrowserMeshPeerEnabled } from "./browser-peer-flag";
 import { onDemand } from "./on-demand";
 import { announceSignedInAgain, retractSignedInAgain, type SignedInAgain } from "./session-lifetime";
 
@@ -745,6 +746,7 @@ async function unlockWithPasskey(
       } finally { first.fill(0); }
       unlockedKey = await unwrapDek(prf, envelope, userId, "passkey");
       if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't unlock your account key. Try your passkey again.");
+      if (isBrowserMeshPeerEnabled()) await keepRosterKey(unlockedKey, userId, stored);
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
     } catch (error: unknown) {
       // Local unwrap failed before activation, so this page can retract immediately.
@@ -769,6 +771,25 @@ async function unlockWithPasskey(
   } finally {
     prf?.fill(0);
     unlockedKey?.fill(0);
+  }
+}
+
+/**
+ * Hand the roster pin its sealing key while the account key is unwrapped (D449, #580 JPIN). The
+ * account key itself never leaves this function: it becomes a non-extractable HKDF base here, and
+ * the on-demand roster module derives the sealing key and unseals this account's stored anchor
+ * (`roster_anchor` in `stored`). Runs only with the Developer browser mesh switch on, and never
+ * delays or fails sign-in.
+ */
+async function keepRosterKey(accountKey: Uint8Array, userId: string, stored: StoredWrap[]): Promise<void> {
+  try {
+    const base = await crypto.subtle.importKey("raw", toArrayBuffer(accountKey), "HKDF", false, ["deriveKey"]);
+    const sealed = (stored.find((entry) => entry.kind === "roster_anchor")?.wrap as { sealed?: unknown } | undefined)?.sealed;
+    void onDemand(() => import("./roster-anchor.on-demand"))
+      .then((roster) => roster.rememberRosterKey(base, userId, typeof sealed === "string" ? sealed : undefined))
+      .catch(() => undefined);
+  } catch {
+    // No HKDF here: the roster pin keeps using this browser's saved copy.
   }
 }
 

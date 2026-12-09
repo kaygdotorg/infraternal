@@ -12,16 +12,26 @@
  * - When the tab becomes hidden (`visibilitychange`), the WireGuard peer sleeps: its keepalive
  *   and rekey timers stop completely and the relay WebSocket closes so a hidden tab causes zero
  *   peer wakeups. On return, the peer reconnects over a fresh signed lease and re-attaches.
+ *
+ * Node keys (D449, D491, #580 JPIN): when this browser holds a roster anchor, every open checks
+ * the passkey-signed roster first (see {@link rosterPinFor}), and a rostered host's key comes only
+ * from that roster. Without an anchor (today every real deployment: no roster genesis and no
+ * agent roster keys yet, #801 U5) and for a host the roster does not list (owner question B on
+ * #580, still open), the first key the server names is kept for the tab, as before.
  */
 import { MuxConnection } from "./connection";
 import { onBrowserMeshPeerFlagChange } from "./browser-peer-flag";
 import {
   fetchNodePin,
+  loadBrowserPeerWasm,
   openMeshPeerSocket,
   type MeshPeerMetrics,
   type MeshPeerSocket,
   type NodePin,
 } from "../../../packages/browser-peer/src/index";
+import { verifyRoster, type RosterPage } from "../../../packages/browser-peer/src/roster";
+import { post } from "./auth";
+import { adoptAnchorCode, anchorCode, keepVerifiedRoster, savedRoster, trustedAnchor } from "./roster-anchor.on-demand";
 
 /** Active transport path reported to Connection Details and diagnostics (D422). */
 export type BrowserMeshPath = "mesh" | "server" | "sleeping";
@@ -40,8 +50,23 @@ export interface BrowserMeshPeerStatus {
   simulateMeshDrop(): void;
 }
 
+/** Non-secret roster pin status and the pin code hooks, for the Developer switch and measurements. */
+export interface RosterPinStatus {
+  /** Result of the last roster check: `off` (no anchor), `verified`, or the refusal message. */
+  last: string;
+  /** Generation of the last verified roster. */
+  generation: number | undefined;
+  /** Milliseconds the last roster check took (fetch and verify), from start to the key lookup. */
+  lastCheckMs: number | undefined;
+  /** Adopt a pin code from a trusted device (`irp1:…`). Resolves `false` for another roster. */
+  adoptCode(code: string): Promise<boolean>;
+  /** This browser's anchor as a pin code, for another browser of the account. */
+  code(): Promise<string | undefined>;
+}
+
 declare global {
   interface Window {
+    __infraternalRosterPin?: RosterPinStatus;
     __infraternalBrowserMeshPeer?: BrowserMeshPeerStatus;
     __infraternalBrowserMeshRoutes?: Record<string, BrowserMeshPath>;
   }
@@ -134,9 +159,70 @@ function pinFor(hostId: string, signal: AbortSignal): Promise<NodePin> {
   return pin;
 }
 
+/** The roster pin status object on `window`, created on first use. */
+function rosterStatus(): RosterPinStatus {
+  return (window.__infraternalRosterPin ??= {
+    last: "off",
+    generation: undefined,
+    lastCheckMs: undefined,
+    adoptCode: adoptAnchorCode,
+    code: anchorCode,
+  });
+}
+
+/** The 16 bytes of a UUID string (the host ID is the host's roster installation ID). */
+function uuidBytes(hostId: string): Uint8Array {
+  const hex = hostId.replaceAll("-", "");
+  if (!/^[0-9a-f]{32}$/i.test(hex)) throw new Error("Browser mesh host ID is not a UUID");
+  return Uint8Array.from({ length: 16 }, (_, i) => Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16));
+}
+
+/**
+ * The node key for `hostId` from the roster this tab verified, or `undefined` when roster mode
+ * is off (no anchor) or the roster does not list the host.
+ *
+ * Every open re-checks: it asks the server for changes after the saved generation (one small
+ * request when nothing changed) and verifies them in WASM. A refusal (`tampered`, `rollback`,
+ * `missing`) throws, so the open fails and the terminal takes its usual fallback to `/v1/ws`. No
+ * stop screen yet: that waits for owner question B and its D452 grill.
+ */
+async function rosterPinFor(hostId: string, signal: AbortSignal): Promise<NodePin | undefined> {
+  const status = rosterStatus();
+  const anchor = await trustedAnchor();
+  if (!anchor) {
+    status.last = "off";
+    return undefined;
+  }
+  const started = performance.now();
+  try {
+    await loadBrowserPeerWasm(undefined, undefined, signal);
+    const saved = await savedRoster();
+    const roster = await verifyRoster({
+      anchor,
+      ...(saved ? { saved } : {}),
+      fetchPage: (after) => post<RosterPage>("roster", after === undefined ? {} : { after }, {}, signal),
+    });
+    try {
+      if (roster.saved !== saved) await keepVerifiedRoster(roster.saved);
+      const nodeHostId = uuidBytes(hostId);
+      const nodeIdentity = roster.nodeIdentity(nodeHostId);
+      status.last = "verified";
+      status.generation = roster.generation;
+      return nodeIdentity ? { nodeHostId, nodeIdentity } : undefined;
+    } finally {
+      roster.release();
+    }
+  } catch (error) {
+    status.last = error instanceof Error ? error.message : String(error);
+    throw error;
+  } finally {
+    status.lastCheckMs = performance.now() - started;
+  }
+}
+
 /** Open one mesh socket to `hostId`, attaching `sessionId` when the terminal already has one. */
 async function openToHost(hostId: string, sessionId: string | undefined, signal: AbortSignal): Promise<MeshPeerSocket> {
-  const pin = await pinFor(hostId, signal);
+  const pin = (await rosterPinFor(hostId, signal)) ?? (await pinFor(hostId, signal));
   return openMeshPeerSocket({
     signal,
     targetHostId: hostId,
