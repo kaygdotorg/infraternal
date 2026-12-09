@@ -875,6 +875,18 @@ private struct ContentView: View {
     @State private var meshPath: [String] = []
     /// Preserves whether the review build's diagnostics rows are open.
     @State private var diagnosticsExpanded = false
+    /// The Console's session and terminal, kept across sections.
+    @StateObject private var console: NativeConsoleModel
+    /// Which host each terminal from this app was opened on.
+    @StateObject private var places = ConsolePlaces()
+    /// The Console's navigation, so a terminal stays open across sections.
+    @State private var consolePath: [ConsoleRoute] = []
+
+    /// Starts the Console with the joined server's address and this iPhone's enrollment.
+    init(model: JoinModel) {
+        _model = ObservedObject(wrappedValue: model)
+        _console = StateObject(wrappedValue: NativeConsoleModel(origin: model.server, enrollment: model.consoleEnrollment))
+    }
 
     /// Shows the app's only tab bar and runs the observers once for the whole app.
     /// There is exactly one bar: nesting another TabView inside a tab stacks a
@@ -883,7 +895,7 @@ private struct ContentView: View {
         TabView(selection: $tab) {
             // Console uses a person session that ends when this enrolled device is removed (D427).
             Tab("Console", systemImage: "terminal", value: .console) {
-                NativeConsole(server: model.server, enrollment: model.consoleEnrollment)
+                PhoneConsole(model: console, places: places, path: $consolePath)
             }
             Tab("Mesh", systemImage: "network", value: .mesh) {
                 NavigationStack(path: $meshPath) {
@@ -925,6 +937,8 @@ private struct ContentView: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
+        .consoleLifecycle(console, enrollment: model.consoleEnrollment, phase: scenePhase)
+        .appLook(for: colorScheme)
         .task { await model.loadExistingProfile() }
         .task { await model.watchTunnel() }
         .task(id: scenePhase) {
