@@ -15,6 +15,8 @@
 (
 main() {
   set -eu
+  # The person's locale decides whether Unicode marks are safe; read it before LC_ALL=C below.
+  style_locale="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
   PATH=/usr/bin:/bin:/usr/sbin:/sbin
   if ! command -v uname >/dev/null 2>&1 && [ -x /run/current-system/sw/bin/uname ]; then
     PATH="$PATH:/run/current-system/sw/bin"
@@ -30,6 +32,60 @@ main() {
   # site build writes it from its own configuration; the repository holds only
   # this placeholder, so a copy from the source tree cannot add a Mac.
   apple_team="@INFRATERNAL_APPLE_TEAM_ID@"
+  # Terminal styling, the installer's one copy of docs/design/CLI-STYLE.md (#833). It
+  # follows the CLI's detection order: stdout must be a terminal, TERM set and not dumb,
+  # NO_COLOR empty and the locale UTF-8, or the output stays plain and byte-for-byte the
+  # same as before. CI keeps 16 colors without truecolor. Everything is printf with fixed
+  # escape strings; no value from the network is ever used as a format string.
+  style_init() {
+    st_on=0 st_true=0
+    case "$style_locale" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) st_utf8=1 ;; *) st_utf8=0 ;; esac
+    if [ -t 1 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] && [ -z "${NO_COLOR:-}" ] && [ "$st_utf8" = 1 ]; then
+      st_on=1
+      if [ -z "${CI:-}" ]; then
+        case "${COLORTERM:-}" in truecolor|24bit) st_true=1 ;; esac
+      fi
+    fi
+    if [ "$st_on" = 1 ]; then
+      st_reset="$(printf '\033[0m')" st_bold="$(printf '\033[1m')"
+      if [ "$st_true" = 1 ]; then
+        st_label="$(printf '\033[38;2;118;118;118m')" st_good="$(printf '\033[38;2;34;136;42m')"
+        st_wait="$(printf '\033[38;2;137;116;34m')" st_link="$(printf '\033[4;38;2;52;117;207m')"
+        st_path="$(printf '\033[38;2;169;101;42m')"
+      else
+        st_label="$(printf '\033[2m')" st_good="$(printf '\033[92m')" st_wait="$(printf '\033[93m')"
+        st_link="$(printf '\033[4;94m')" st_path="$(printf '\033[93m')"
+      fi
+    else
+      st_reset='' st_bold='' st_label='' st_good='' st_wait='' st_link='' st_path=''
+    fi
+  }
+  # style_heading TEXT: the bold line a block is about.
+  style_heading() { printf '%s%s%s\n' "$st_bold" "$1" "$st_reset"; }
+  # style_pair WIDTH LABEL VALUE [ROLE]: two-space indent, label padded to WIDTH in the label
+  # tone, then the value; ROLE "path" or "link" colors it, "bold" makes it bold.
+  style_pair() {
+    case "${4:-}" in path) c="$st_path" ;; link) c="$st_link" ;; bold) c="$st_bold" ;; *) c='' ;; esac
+    if [ -n "$c" ]; then
+      printf '  %s%-*s%s  %s%s%s\n' "$st_label" "$1" "$2" "$st_reset" "$c" "$3" "$st_reset"
+    else
+      printf '  %s%-*s%s  %s\n' "$st_label" "$1" "$2" "$st_reset" "$3"
+    fi
+  }
+  # style_done TEXT / style_step TEXT: an outcome line with ✓, or a step underway with →.
+  # Only a styled terminal gets them; pipes keep the installer's original output.
+  style_done() { [ "$st_on" = 1 ] && printf '%s✓%s %s\n' "$st_good" "$st_reset" "$1" || :; }
+  style_step() { [ "$st_on" = 1 ] && printf '%s→%s %s\n' "$st_wait" "$st_reset" "$1" || :; }
+  # style_ask QUESTION HINT: `? Question? (y/N) ` without a newline; plain: `Question? [y/N] `.
+  style_ask() {
+    if [ "$st_on" = 1 ]; then
+      printf '%s?%s %s%s%s %s(%s)%s ' "$st_wait" "$st_reset" "$st_bold" "$1" "$st_reset" "$st_label" "$2" "$st_reset"
+    else
+      printf '%s [%s] ' "$1" "$2"
+    fi
+  }
+  style_init
+
   default_origin="https://infraternal.com"
   origin="${INFRATERNAL_RELEASE_ORIGIN:-$default_origin}"
 
@@ -403,6 +459,7 @@ EOF
   # Verify and run all three macOS components as one release set. Up owns
   # the enrollment, the account lock, the LaunchAgent and rollback.
   join_mac() {
+    style_step "Downloading $version for macOS on Apple silicon…"
     fetch_bounded "$base/$payload" "$staging/mac.zip" 134217728
     check_digest "$binary_sha" "$staging/mac.zip" || {
       printf 'Mac bundle checksum mismatch.\n' >&2
@@ -427,13 +484,28 @@ EOF
       printf 'macOS could not verify the signed and notarized bundle.\n' >&2
       return 1
     fi
-    printf '\nAdd this Mac to %s\n' "$server"
-    printf 'Platform       macOS on Apple silicon\n'
-    printf 'Service        Runs while you are signed in\n'
-    printf 'Release        %s (%s)\n' "$version" "$channel"
-    printf 'Install path   ~/Library/Application Support/infraternal\n'
-    printf 'Administrator  Needed once to install the mesh helper\n'
-    printf 'Approval       Open the terminal link and use your passkey\n'
+    style_done "Verified $version for macOS on Apple silicon"
+    if [ "$st_on" = 1 ]; then
+      # The approved terminal look: bold heading, indented pairs, labels in the label tone.
+      printf '\n'
+      style_heading "Add this Mac to $server"
+      printf '\n'
+      style_pair 13 Platform 'macOS on Apple silicon'
+      style_pair 13 Service "Runs while you're logged in"
+      style_pair 13 Release "$version ($channel)" bold
+      # shellcheck disable=SC2088 # shown to the person, not expanded
+      style_pair 13 'Install path' '~/Library/Application Support/infraternal' path
+      style_pair 13 Administrator 'Needed once to install the mesh helper'
+      style_pair 13 Approval 'Open the terminal link and use your passkey'
+    else
+      printf '\nAdd this Mac to %s\n' "$server"
+      printf 'Platform       macOS on Apple silicon\n'
+      printf "Service        Runs while you're logged in\n"
+      printf 'Release        %s (%s)\n' "$version" "$channel"
+      printf 'Install path   ~/Library/Application Support/infraternal\n'
+      printf 'Administrator  Needed once to install the mesh helper\n'
+      printf 'Approval       Open the terminal link and use your passkey\n'
+    fi
 
     # A pipeline supplies the script on stdin. Give consent and the join its
     # controlling terminal so sudo, cancellation and the CLI prompts work.
@@ -441,7 +513,8 @@ EOF
       printf 'Run this command in Terminal to continue.\n' >&2
       return 1
     fi
-    printf '\nContinue? [y/N] '
+    printf '\n'
+    style_ask 'Continue?' 'y/N'
     IFS= read -r answer < /dev/tty || answer=
     case "$answer" in
       y|Y|yes|YES) ;;
@@ -461,6 +534,7 @@ EOF
     exit 1
   fi
   dest_tmp="$(mktemp "$out_dir/.infraternal.XXXXXX")"
+  style_step "Downloading $version for Linux x86-64…"
   fetch_bounded "$base/infraternal" "$dest_tmp" 134217728
   if ! check_digest "$binary_sha" "$dest_tmp"; then
     printf 'server binary checksum mismatch\n' >&2
@@ -470,8 +544,14 @@ EOF
   chmod 0755 "$dest_tmp"
   mv -f -- "$dest_tmp" "$output"
   dest_tmp=""
-  printf 'Verified and saved infraternal %s to %s\n' "$version" "$output"
-  printf 'Next: %s server init --dry-run\n' "$output"
+  if [ "$st_on" = 1 ]; then
+    printf '%s✓%s Verified and saved infraternal %s%s%s to %s%s%s\n' "$st_good" "$st_reset" \
+      "$st_bold" "$version" "$st_reset" "$st_path" "$output" "$st_reset"
+    printf '\n%s→%s Run %s%s server init --dry-run%s\n' "$st_wait" "$st_reset" "$st_bold" "$output" "$st_reset"
+  else
+    printf 'Verified and saved infraternal %s to %s\n' "$version" "$output"
+    printf 'Next: %s server init --dry-run\n' "$output"
+  fi
 }
 
 main "$@")
