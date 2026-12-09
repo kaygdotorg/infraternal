@@ -993,7 +993,8 @@ private struct ContentView: View {
     /// Starts the Console with the joined server's address and this iPhone's enrollment.
     init(model: JoinModel) {
         _model = ObservedObject(wrappedValue: model)
-        let console = NativeConsoleModel(origin: model.server, enrollment: model.consoleEnrollment)
+        let console = NativeConsoleModel(origin: model.kept?.server ?? model.server,
+                                         enrollment: model.consoleEnrollment)
         _console = StateObject(wrappedValue: console)
         _keys = StateObject(wrappedValue: TerminalKeys(send: { [weak console] bytes in console?.input(bytes) }))
     }
@@ -1049,7 +1050,8 @@ private struct ContentView: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
-        .consoleLifecycle(console, enrollment: model.consoleEnrollment, phase: scenePhase)
+        .consoleLifecycle(console, enrollment: model.consoleEnrollment, joinedServer: model.kept?.server,
+                          phase: scenePhase)
         .appLook(for: colorScheme)
         .task { await model.loadExistingProfile() }
         .task { await model.watchTunnel() }

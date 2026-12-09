@@ -309,10 +309,15 @@ struct PhoneTerminal: View {
 extension View {
     /// Runs the Console's connection while the app is active, the same lifecycle the
     /// shared `NativeConsole` gives the Mac: restore and keep the session, follow the
-    /// network route, and relink when this iPhone's enrollment changes (D427).
-    func consoleLifecycle(_ model: NativeConsoleModel, enrollment: ConsoleEnrollment, phase: ScenePhase) -> some View {
+    /// network route, relink when this iPhone’s enrollment changes (D427), and keep the
+    /// sign-in form on the server this iPhone joined (#726).
+    func consoleLifecycle(_ model: NativeConsoleModel, enrollment: ConsoleEnrollment, joinedServer: String?,
+                          phase: ScenePhase) -> some View {
         onChange(of: enrollment) { _, updated in
             Task { await model.updateEnrollment(updated) }
+        }
+        .onChange(of: joinedServer, initial: true) { _, server in
+            model.followJoinedServer(server)
         }
         .task(id: phase == .active ? model.revision : -1) {
             if phase == .active { await model.watch() }

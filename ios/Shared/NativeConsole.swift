@@ -233,6 +233,16 @@ final class NativeConsoleModel: NSObject, ObservableObject {
         await signOutForRelink()
     }
 
+    /// Point the sign-in form at the server this device joined (#726).
+    ///
+    /// The Console signs in to the same server the VPN joined, so a joined phone never
+    /// offers another server's address. An open session keeps its own server: if it
+    /// belongs to another join, its host ID differs and `updateEnrollment` relinks it.
+    func followJoinedServer(_ server: String?) {
+        guard let server, !server.isEmpty, person == nil, !busy, origin != server else { return }
+        origin = server
+    }
+
     /// End a session whose host linkage no longer matches this enrolled device.
     private func signOutForRelink() async {
         guard !busy, person != nil else { return }
