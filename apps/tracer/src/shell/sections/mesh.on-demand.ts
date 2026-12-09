@@ -18,6 +18,9 @@ import { mountShellPeople } from "./shell-people";
 import { sectionHeading } from "./section-heading";
 import { hostListItem, pathWord } from "./mesh-host-row";
 
+/** True in the preview build only (build.ts `define`); a production build drops every branch it guards. */
+declare const __CLUSTERS_PREVIEW__: boolean;
+
 /** The signed-in services shared with the existing Mesh and People surfaces. */
 export interface MeshSectionServices {
   readonly mesh: MeshSource;
@@ -129,5 +132,20 @@ function mountNode(context: ViewContext, mesh: MeshSource): MountedView {
   };
   const off = mesh.onChange(update);
   update();
-  return { dispose: () => { off(); facts.dispose(); } };
+  // The S3 mockup of a host's Roles card (#830, D452), under the facts. Preview build only, and only with `?storage=`: the
+  // import sits inside the flag's block so a production build drops it and its chunks.
+  let roles: { dispose(): void } | undefined;
+  if (__CLUSTERS_PREVIEW__) {
+    if (new URLSearchParams(location.search).has("storage")) {
+      void Promise.all([import("./vault-storage-preview"), import("./host-roles-mockup.on-demand")]).then(([{ vaultStoragePreview }, { mountHostRoles }]) => {
+        const storage = vaultStoragePreview();
+        if (!storage || context.signal.aborted) return;
+        storage.attachMesh(mesh);
+        const card = mountHostRoles(mesh, target.ref, storage);
+        body.append(card.root);
+        roles = card;
+      });
+    }
+  }
+  return { dispose: () => { off(); facts.dispose(); roles?.dispose(); } };
 }
