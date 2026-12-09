@@ -1,10 +1,11 @@
 //! Single-use registration/login ceremonies, verified metadata and writer-locked counters [24,28].
 use super::{
-    Auth, Authority, B64, CEREMONY, Engine, Error, Login, LoginState, Passkey, Pending,
+    Auth, Authority, B64, CEREMONY, Engine, Error, Login, LoginState, Offer, Passkey, Pending,
     PublicKeyCredential, RegisterPublicKeyCredential, Registration, Result, Row, TapAction, Uuid,
-    Value, Wrap, action_tap, constant_prf_input, hash, insert_session, json, prf_salt, put_wrap,
-    random, require_tap_tx, setup::valid_username,
+    Value, Wrap, action_tap, constant_prf_input, hash, insert_session, json, passkey_domain,
+    prf_salt, put_wrap, random, require_tap_tx, setup::valid_username,
 };
+use std::sync::Arc;
 
 // The successful verifier retains its counter transaction until the caller
 // publishes a session or commits a proof-only operation. Cancellation rolls it back.
@@ -18,6 +19,8 @@ struct VerifiedLogin {
 
 #[allow(clippy::missing_errors_doc)]
 impl Auth {
+    /// Start a registration ceremony for `user` on `authority`: the browser options to create
+    /// the passkey with, plus `fallback_options` for the host before a server's first passkey.
     pub(super) async fn registration(
         &self,
         user: String,
@@ -34,21 +37,37 @@ impl Auth {
         if matches!(authority, Authority::Add(_)) && keys.len() >= 2 {
             return Err(Error::Denied);
         }
-        let (options, state) = self
-            .webauthn
-            .start_passkey_registration(
-                Uuid::parse_str(&user).map_err(|_| Error::Invalid)?,
-                username,
-                display_name,
-                Some(keys.iter().map(|k| k.cred_id().clone()).collect()),
-            )
-            .map_err(|_| Error::Webauthn)?;
-        let mut options = serde_json::to_value(options)?;
-        // Residence and PRF support are browser properties, not signed security claims.
-        // UV, RP, origin, challenge, signature and counters are enforced by webauthn-rs.
-        options["publicKey"]["authenticatorSelection"]["residentKey"] = json!("required");
-        options["publicKey"]["authenticatorSelection"]["requireResidentKey"] = json!(true);
-        options["publicKey"]["extensions"]["prf"] = json!({"eval":{"first":constant_prf_input()}});
+        let user_id = Uuid::parse_str(&user).map_err(|_| Error::Invalid)?;
+        let exclude: Vec<_> = keys.iter().map(|k| k.cred_id().clone()).collect();
+        let verifiers = self.verifiers();
+        // Before a server's first passkey the host is offered beside the parent, as a second
+        // ceremony with its own challenge: the page uses it only when the browser refuses
+        // the parent (a public suffix), with no extra tap (kayg 2026-12-09 "Browser decides").
+        let mut offered = vec![(verifiers.rp_id.clone(), verifiers.current.clone())];
+        offered.extend(verifiers.fallback.clone());
+        let mut offers = Vec::with_capacity(offered.len());
+        let mut all_options = Vec::with_capacity(offered.len());
+        for (rp_id, verifier) in offered {
+            let (options, state) = verifier
+                .start_passkey_registration(user_id, username, display_name, Some(exclude.clone()))
+                .map_err(|_| Error::Webauthn)?;
+            let mut options = serde_json::to_value(options)?;
+            // Residence and PRF support are browser properties, not signed security claims.
+            // UV, RP, origin, challenge, signature and counters are enforced by webauthn-rs.
+            options["publicKey"]["authenticatorSelection"]["residentKey"] = json!("required");
+            options["publicKey"]["authenticatorSelection"]["requireResidentKey"] = json!(true);
+            options["publicKey"]["extensions"]["prf"] =
+                json!({"eval":{"first":constant_prf_input()}});
+            all_options.push(options);
+            offers.push(Offer {
+                state,
+                rp_id,
+                verifier,
+            });
+        }
+        let mut all_options = all_options.into_iter();
+        let options = all_options.next().ok_or(Error::Webauthn)?;
+        let fallback_options = all_options.next();
         // Recovery entropy is generated only by the browser. Legacy fixtures inject
         // an old hash explicitly in tests; no production ceremony creates words.
         let recovery_hash = None;
@@ -63,7 +82,8 @@ impl Auth {
         pending.registrations.insert(
             id.clone(),
             Registration {
-                state,
+                offers,
+                pins: verifiers.pins,
                 user: user.clone(),
                 username: username.into(),
                 display_name: display_name.into(),
@@ -75,9 +95,11 @@ impl Auth {
                 order,
             },
         );
-        Ok(
-            json!({"ceremony":id,"user_id":user,"options":options,"recovery_words":null,"recovery_version":2}),
-        )
+        let mut response = json!({"ceremony":id,"user_id":user,"options":options,"recovery_words":null,"recovery_version":2});
+        if let Some(fallback_options) = fallback_options {
+            response["fallback_options"] = fallback_options;
+        }
+        Ok(response)
     }
 
     /// Finish registration and atomically install mandatory passkey/recovery envelopes.
@@ -130,7 +152,7 @@ impl Auth {
         if registration.expires <= now {
             return Err(Error::Denied);
         }
-        let (key, aaguid) = self.validated_registration(
+        let (key, aaguid, rp_id) = Self::validated_registration(
             &registration,
             proof,
             &passkey_wrap,
@@ -218,6 +240,9 @@ impl Auth {
                 .await?;
             }
         }
+        if registration.pins {
+            passkey_domain::pin_first(&mut tx, &rp_id).await?;
+        }
         let user = &registration.user;
         let key_id = store_passkey(&mut tx, user, &key, aaguid.as_deref()).await?;
         put_wrap(&mut tx, user, "passkey", &key_id, &passkey_wrap).await?;
@@ -235,20 +260,24 @@ impl Auth {
         } else {
             tx.commit().await?;
         }
+        if registration.pins {
+            self.settle_passkey_domain(&rp_id);
+        }
         if setup_consumed {
             self.setup_consumed.send_replace(());
         }
         Ok(token)
     }
 
-    /// Validate proof and envelope shapes before any database mutation.
+    /// Validate proof and envelope shapes before any database mutation. Returns the passkey,
+    /// its AAGUID and the offered RP ID the proof verified against (each offer carries its
+    /// own verifier, so this needs nothing from `Auth`).
     fn validated_registration(
-        &self,
         registration: &Registration,
         proof: Value,
         passkey_wrap: &Wrap,
         recovery_wrap: Option<&Wrap>,
-    ) -> Result<(Passkey, Option<String>)> {
+    ) -> Result<(Passkey, Option<String>, Arc<str>)> {
         reject_prf(&proof)?;
         passkey_wrap.validate()?;
         if let Some(w) = recovery_wrap {
@@ -261,13 +290,21 @@ impl Auth {
         if proof.type_ != "public-key" {
             return Err(Error::Denied);
         }
-        let key = self
-            .webauthn
-            .finish_passkey_registration(&proof, &registration.state)
-            .map_err(|_| Error::Webauthn)?;
+        // Each offer has its own challenge and RP ID, so at most one can accept the proof.
+        let (key, rp_id) = registration
+            .offers
+            .iter()
+            .find_map(|offer| {
+                let key = offer
+                    .verifier
+                    .finish_passkey_registration(&proof, &offer.state)
+                    .ok()?;
+                Some((key, offer.rp_id.clone()))
+            })
+            .ok_or(Error::Webauthn)?;
         // Metadata is projected only from a proof the verifier has already accepted.
         let aaguid = registration_aaguid(&proof)?;
-        Ok((key, aaguid))
+        Ok((key, aaguid, rp_id))
     }
 
     pub(super) async fn passkeys(&self, user: &str) -> Result<Vec<Passkey>> {
@@ -304,7 +341,7 @@ impl Auth {
             .map(|row| serde_json::from_str(row.get("credential")).map_err(Error::from))
             .collect::<Result<_>>()?;
         let (options, state) = self
-            .webauthn
+            .webauthn()
             .start_passkey_authentication(&keys)
             .map_err(|_| Error::Denied)?;
         let mut options = serde_json::to_value(options)?;
@@ -369,7 +406,7 @@ impl Auth {
         let action = bound(action)?;
         let network = source.map(crate::runtime::browser_network);
         let (options, state) = self
-            .webauthn
+            .webauthn()
             .start_discoverable_authentication()
             .map_err(|_| Error::Webauthn)?;
         let mut options = serde_json::to_value(options)?;
@@ -472,9 +509,9 @@ impl Auth {
         Ok(token)
     }
 
-    // Reuse exactly the signed-proof, registered-credential and monotone-counter
-    // checks for operations that must not create a browser session. The caller
-    // keeps this writer transaction until committing its own resulting authority.
+    /// Verify a sign-in proof without creating a browser session. Reuses exactly the
+    /// signed-proof, registered-credential and monotone-counter checks; the caller keeps this
+    /// writer transaction until committing its own resulting authority.
     async fn verified_login(
         &self,
         id: &str,
@@ -509,7 +546,7 @@ impl Auth {
                 user.clone()
             }
             LoginState::Discoverable(_) => self
-                .webauthn
+                .webauthn()
                 .identify_discoverable_authentication(&proof)
                 .map_err(|_| Error::Denied)?
                 .0
@@ -530,11 +567,11 @@ impl Auth {
             .ok_or(Error::Denied)?;
         let mut key: Passkey = serde_json::from_str(row.get("credential"))?;
         let result = match login.state {
-            LoginState::Identified(state, _) => {
-                self.webauthn.finish_passkey_authentication(&proof, &state)
-            }
+            LoginState::Identified(state, _) => self
+                .webauthn()
+                .finish_passkey_authentication(&proof, &state),
             LoginState::Discoverable(state) => {
-                self.webauthn
+                self.webauthn()
                     .finish_discoverable_authentication(&proof, state, &[(&key).into()])
             }
         }

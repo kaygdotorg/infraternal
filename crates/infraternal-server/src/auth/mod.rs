@@ -268,8 +268,21 @@ fn verifier(rp_id: &str, origin: &url::Url) -> Result<Webauthn> {
         .map_err(|_| Error::Invalid)
 }
 
-struct Registration {
+/// One RP ID a registration ceremony offered: the browser's proof must verify against one of
+/// them, and the one it verifies against is the RP ID the new passkey belongs to.
+struct Offer {
     state: PasskeyRegistration,
+    rp_id: Arc<str>,
+    verifier: Arc<Webauthn>,
+}
+
+/// One pending registration ceremony: what it offered, for whom, and on whose authority.
+struct Registration {
+    /// The RP IDs offered, preferred first: one, or the parent and the host before the first
+    /// passkey of a server (`passkey_domain`, kayg 2026-12-09 "Browser decides").
+    offers: Vec<Offer>,
+    /// Whether finishing pins the RP ID used (`Verifiers::pins`).
+    pins: bool,
     user: String,
     username: String,
     display_name: String,
@@ -334,7 +347,9 @@ pub struct Auth {
     /// the pool cannot open (it needs WAL); the session code then falls back
     /// to `pool`. See [`open_session_database`].
     db: Option<infraternal_db::Database>,
-    webauthn: Arc<Webauthn>,
+    /// The passkey verifiers. Read for every ceremony; replaced once, when the first passkey
+    /// of a deployment settles which offered RP ID it uses ([`Auth::settle_passkey_domain`]).
+    verifiers: Arc<std::sync::RwLock<Arc<passkey_domain::Verifiers>>>,
     origin: String,
     /// Told when sign-ins ended, so direct node connections under them can be cut (#580).
     sign_out_observer: Arc<std::sync::OnceLock<SessionObserver>>,
@@ -501,13 +516,53 @@ impl Auth {
     }
 
     /// The server's constructor: migrate storage, then settle this deployment's passkey domain
-    /// (`passkey_domain::settle`: the pinned one once passkeys exist, else `named`, a safe
-    /// parent of the origin's host, or the host) and build the verifier for it.
+    /// (`passkey_domain::settle`: the pinned one once passkeys exist, else `named`, else the
+    /// immediate parent of the origin's host with the host as fallback, else the host) and
+    /// build the verifiers for it. The first passkey pins the RP ID it was made for.
     ///
     /// # Errors
     /// [`Error::PasskeyDomain`] when `named` or the origin disagrees with the pinned domain.
     pub async fn for_server(pool: SqlitePool, origin: &str, named: Option<&str>) -> Result<Self> {
         Self::build(pool, RpId::Settle(named), origin).await
+    }
+
+    /// The verifiers in use now. A cheap snapshot: callers keep it for one ceremony step.
+    fn verifiers(&self) -> Arc<passkey_domain::Verifiers> {
+        // A panic while holding the lock cannot leave a half-written snapshot behind.
+        self.verifiers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The verifier for sign-ins: the settled RP ID (before the first passkey there is nothing
+    /// to sign in with, so the preferred one).
+    fn webauthn(&self) -> Arc<Webauthn> {
+        self.verifiers().current.clone()
+    }
+
+    /// After a registration for `rp_id` committed, drop the RP ID it did not use.
+    fn settle_passkey_domain(&self, rp_id: &str) {
+        let mut verifiers = self
+            .verifiers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(settled) = verifiers.settle(rp_id) {
+            *verifiers = Arc::new(settled);
+        }
+    }
+
+    /// The RP IDs the next registration offers: the preferred one and the fallback, if any.
+    #[cfg(test)]
+    pub(crate) fn offered_passkey_domains(&self) -> (String, Option<String>) {
+        let verifiers = self.verifiers();
+        (
+            verifiers.rp_id.to_string(),
+            verifiers
+                .fallback
+                .as_ref()
+                .map(|(rp_id, _)| rp_id.to_string()),
+        )
     }
 
     /// Shared body of [`Auth::new`] and [`Auth::for_server`]: check the origin, migrate, then
@@ -535,17 +590,31 @@ impl Auth {
             migration_compat::MIGRATIONS.run(&pool).await?;
         }
         // The pin lives in a migrated column, so the verifier is built after the migrations.
-        let rp_id = match rp_id {
-            RpId::Fixed(rp_id) => Ok(rp_id.to_owned()),
+        let pins = matches!(rp_id, RpId::Settle(_));
+        let choice = match rp_id {
+            RpId::Fixed(rp_id) => Ok(passkey_domain::Choice {
+                rp_id: rp_id.to_owned(),
+                fallback: None,
+            }),
             RpId::Settle(named) => match url.host_str() {
-                Some(host) => {
-                    passkey_domain::settle(&pool, host, named, passkey_domain::no_suffix_list).await
-                }
+                Some(host) => passkey_domain::settle(&pool, host, named).await,
                 None => Err(Error::Invalid),
             },
         };
-        let webauthn = match rp_id.and_then(|rp_id| verifier(&rp_id, &url)) {
-            Ok(webauthn) => webauthn,
+        let verifiers = choice.and_then(|choice| {
+            let fallback = match choice.fallback {
+                Some(host) => Some((Arc::from(host.as_str()), Arc::new(verifier(&host, &url)?))),
+                None => None,
+            };
+            Ok(passkey_domain::Verifiers {
+                current: Arc::new(verifier(&choice.rp_id, &url)?),
+                rp_id: Arc::from(choice.rp_id),
+                fallback,
+                pins,
+            })
+        });
+        let verifiers = match verifiers {
+            Ok(verifiers) => verifiers,
             Err(error) => {
                 if let Some(db) = &db {
                     db.close().await;
@@ -565,7 +634,7 @@ impl Auth {
         Ok(Self {
             pool,
             db,
-            webauthn: Arc::new(webauthn),
+            verifiers: Arc::new(std::sync::RwLock::new(Arc::new(verifiers))),
             origin: url.origin().ascii_serialization(),
             sign_out_observer: Arc::default(),
             session_extended_observer: Arc::default(),

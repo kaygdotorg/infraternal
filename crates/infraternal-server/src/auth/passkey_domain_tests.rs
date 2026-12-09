@@ -1,83 +1,70 @@
-//! Tests for the passkey domain rules (D416 UI1, #580): the parent candidate, the owner's
-//! `--passkey-domain`, and the pin that freezes the choice once a passkey exists.
+//! Tests for the passkey domain rules (D416 UI1, #580; kayg 2026-12-09: "Browser decides",
+//! "Immediate parent"): the parent candidate, the host fallback the browser may need, the
+//! owner's `--passkey-domain`, and the pin that freezes the choice at the first passkey.
 use super::*;
 use crate::auth::Auth;
 use sqlx::sqlite::SqlitePoolOptions;
 
-/// A small stand-in for the public-suffix list, with the shapes that matter: one-label
-/// suffixes, multi-label suffixes (`co.uk`, `s3.amazonaws.com`), a private suffix
-/// (`github.io`) and IDN suffixes in punycode (`公司.cn`, `рф`).
-fn fixture_suffixes(domain: &str) -> bool {
-    matches!(
-        domain,
-        "com"
-            | "org"
-            | "uk"
-            | "co.uk"
-            | "io"
-            | "github.io"
-            | "cn"
-            | "xn--55qx5d.cn"
-            | "xn--p1ai"
-            | "s3.amazonaws.com"
-            | "test"
-    )
+/// A choice with the parent offered first and the host as the browser's fallback.
+fn offered(parent: &str, host: &str) -> Choice {
+    Choice {
+        rp_id: parent.to_owned(),
+        fallback: Some(host.to_owned()),
+    }
 }
 
-/// Candidate under the fixture list.
-fn parent(host: &str) -> Option<String> {
-    parent_candidate(host, fixture_suffixes)
+/// A choice with one RP ID and nothing to fall back to.
+fn only(rp_id: &str) -> Choice {
+    Choice {
+        rp_id: rp_id.to_owned(),
+        fallback: None,
+    }
 }
 
-/// `ssh.example.org` shares passkeys with everything under `example.org`.
+/// `ssh.example.org` shares with everything under `example.org`.
 #[test]
 fn the_parent_of_a_three_label_host_is_its_domain() {
-    assert_eq!(parent("ssh.example.org").as_deref(), Some("example.org"));
-    assert_eq!(parent("a.example.test").as_deref(), Some("example.test"));
+    assert_eq!(
+        parent_candidate("ssh.example.org").as_deref(),
+        Some("example.org")
+    );
+    assert_eq!(
+        parent_candidate("a.example.test").as_deref(),
+        Some("example.test")
+    );
 }
 
-/// A deeper host only climbs one label, never to a wider domain.
+/// A deeper host only climbs one label, never to a wider domain (Q-RP2 "Immediate parent").
 #[test]
 fn only_the_immediate_parent_is_taken() {
     assert_eq!(
-        parent("ssh.lab.example.org").as_deref(),
+        parent_candidate("ssh.lab.example.org").as_deref(),
         Some("lab.example.org")
     );
 }
 
-/// A registrable domain already is the widest safe RP ID.
+/// A two-label host already is the widest RP ID a browser can accept; nothing to offer.
 #[test]
 fn a_two_label_host_keeps_itself() {
-    assert_eq!(parent("example.org"), None);
+    assert_eq!(parent_candidate("example.org"), None);
     assert_eq!(
-        choose("example.org", None, fixture_suffixes).unwrap(),
-        "example.org"
+        decide("example.org", None, None, false).unwrap(),
+        only("example.org")
     );
 }
 
-/// Browsers refuse a public suffix as RP ID, so it is never offered.
+/// No suffix list ships (Q-RP1 "Browser decides"): a public-suffix parent is still offered
+/// first, with the host as the fallback the browser takes when it refuses the parent.
 #[test]
-fn a_public_suffix_is_never_a_parent() {
-    assert_eq!(parent("foo.github.io"), None);
-    assert_eq!(parent("example.co.uk"), None);
-    assert_eq!(parent("bucket.s3.amazonaws.com"), None);
-    assert_eq!(
-        choose("foo.github.io", None, fixture_suffixes).unwrap(),
-        "foo.github.io"
-    );
-}
-
-/// Under a multi-label suffix the parent is still taken when it is registrable.
-#[test]
-fn multi_label_suffixes_leave_the_registrable_domain() {
-    assert_eq!(
-        parent("ssh.example.co.uk").as_deref(),
-        Some("example.co.uk")
-    );
-    assert_eq!(
-        parent("x.bucket.s3.amazonaws.com").as_deref(),
-        Some("bucket.s3.amazonaws.com")
-    );
+fn a_public_suffix_parent_is_offered_with_the_host_as_fallback() {
+    for host in ["foo.github.io", "example.co.uk", "bucket.s3.amazonaws.com"] {
+        let parent = host.split_once('.').unwrap().1;
+        assert_eq!(
+            decide(host, None, None, false).unwrap(),
+            offered(parent, host),
+            "{host}"
+        );
+    }
 }
 
 /// Internationalised names work in their punycode form, whichever form came in.
@@ -85,28 +72,21 @@ fn multi_label_suffixes_leave_the_registrable_domain() {
 fn idn_hosts_are_compared_as_punycode() {
     // `url` hands the server `ssh.xn--bcher-kva.example` for `ssh.bücher.example`.
     assert_eq!(
-        parent("ssh.xn--bcher-kva.example").as_deref(),
+        parent_candidate("ssh.xn--bcher-kva.example").as_deref(),
         Some("xn--bcher-kva.example")
     );
-    // Unicode input (the owner's flag) is normalised the same way.
     assert_eq!(
-        parent("ssh.bücher.example").as_deref(),
+        parent_candidate("ssh.bücher.example").as_deref(),
         Some("xn--bcher-kva.example")
-    );
-    // `例子.公司.cn`: the parent `公司.cn` is a public suffix.
-    assert_eq!(parent("xn--fsqu00a.xn--55qx5d.cn"), None);
-    assert_eq!(
-        parent("ssh.xn--fsqu00a.xn--55qx5d.cn").as_deref(),
-        Some("xn--fsqu00a.xn--55qx5d.cn")
     );
     // `ssh.пример.рф`.
     assert_eq!(
-        parent("ssh.xn--e1afmkfd.xn--p1ai").as_deref(),
+        parent_candidate("ssh.xn--e1afmkfd.xn--p1ai").as_deref(),
         Some("xn--e1afmkfd.xn--p1ai")
     );
 }
 
-/// Local and IP hosts keep themselves (no server passkey for a local UI, UI1).
+/// Local and IP hosts keep themselves with no fallback (no server passkey for a local UI, UI1).
 #[test]
 fn ip_addresses_and_localhost_never_get_a_parent() {
     for host in [
@@ -118,10 +98,10 @@ fn ip_addresses_and_localhost_never_get_a_parent() {
         "ui.localhost",
         "a.b.localhost",
     ] {
-        assert_eq!(parent(host), None, "{host}");
+        assert_eq!(parent_candidate(host), None, "{host}");
         assert_eq!(
-            choose(host, None, fixture_suffixes).unwrap(),
-            host,
+            decide(host, None, None, false).unwrap(),
+            only(host),
             "{host}"
         );
     }
@@ -130,28 +110,21 @@ fn ip_addresses_and_localhost_never_get_a_parent() {
 /// Odd DNS spellings are not guessed at.
 #[test]
 fn a_trailing_dot_or_empty_label_is_left_alone() {
-    assert_eq!(parent("ssh.example.org."), None);
-    assert_eq!(parent("ssh..example.org"), None);
+    assert_eq!(parent_candidate("ssh.example.org."), None);
+    assert_eq!(parent_candidate("ssh..example.org"), None);
 }
 
 /// Case never changes the answer.
 #[test]
 fn upper_case_is_folded() {
-    assert_eq!(parent("SSH.Example.ORG").as_deref(), Some("example.org"));
-}
-
-/// The production default until the suffix-list question is answered.
-#[test]
-fn without_a_suffix_list_the_host_is_kept() {
-    // Production until #580 Q-RP1 is answered: behaviour from before UI1.
-    assert_eq!(parent_candidate("ssh.example.org", no_suffix_list), None);
     assert_eq!(
-        choose("ssh.example.org", None, no_suffix_list).unwrap(),
-        "ssh.example.org"
+        parent_candidate("SSH.Example.ORG").as_deref(),
+        Some("example.org")
     );
 }
 
-/// `--passkey-domain` accepts the host or any parent, in any spelling.
+/// `--passkey-domain` accepts the host or any parent, in any spelling, and offers no
+/// fallback: the owner's explicit choice is never silently replaced.
 #[test]
 fn the_owner_may_name_the_host_or_a_domain_above_it() {
     let host = "ssh.lab.example.org";
@@ -161,16 +134,20 @@ fn the_owner_may_name_the_host_or_a_domain_above_it() {
         ("ssh.lab.example.org", "ssh.lab.example.org"),
         ("Example.ORG", "example.org"),
     ] {
-        assert_eq!(choose(host, Some(named), no_suffix_list).unwrap(), expected);
+        assert_eq!(
+            decide(host, Some(named), None, false).unwrap(),
+            only(expected)
+        );
     }
     assert_eq!(
-        choose(
+        decide(
             "ssh.xn--bcher-kva.example",
             Some("bücher.example"),
-            no_suffix_list
+            None,
+            false
         )
         .unwrap(),
-        "xn--bcher-kva.example"
+        only("xn--bcher-kva.example")
     );
 }
 
@@ -193,93 +170,64 @@ fn the_owner_cannot_name_an_unrelated_or_unsafe_domain() {
         ("https://example.org", PasskeyDomainRefusal::NotADomain),
     ] {
         assert_eq!(
-            choose(host, Some(named), fixture_suffixes),
+            decide(host, Some(named), None, false),
             Err(refusal),
             "{named:?}"
         );
     }
 }
 
-/// Once passkeys exist, only the pinned domain is accepted.
+/// Once passkeys exist, only the pinned domain is accepted, with no fallback.
 #[test]
 fn passkeys_freeze_the_pinned_domain() {
     let host = "ssh.example.org";
-    // Pinned and used: kept even though the candidate rule would now say otherwise.
     assert_eq!(
-        decide(host, None, Some("example.org"), true, no_suffix_list).unwrap(),
-        "example.org"
+        decide(host, None, Some("example.org"), true).unwrap(),
+        only("example.org")
+    );
+    assert_eq!(decide(host, None, Some(host), true).unwrap(), only(host));
+    assert_eq!(
+        decide(host, Some("example.org"), Some("example.org"), true).unwrap(),
+        only("example.org")
     );
     assert_eq!(
-        decide(host, None, Some(host), true, fixture_suffixes).unwrap(),
-        host
-    );
-    // Naming the pinned domain again is fine; naming another is refused.
-    assert_eq!(
-        decide(
-            host,
-            Some("example.org"),
-            Some("example.org"),
-            true,
-            no_suffix_list
-        )
-        .unwrap(),
-        "example.org"
-    );
-    assert_eq!(
-        decide(host, Some(host), Some("example.org"), true, no_suffix_list),
+        decide(host, Some(host), Some("example.org"), true),
         Err(PasskeyDomainRefusal::Pinned {
             pinned: "example.org".to_owned()
         })
     );
-    // An address outside the pinned domain cannot serve these passkeys.
     assert_eq!(
-        decide(
-            "ssh.other.net",
-            None,
-            Some("example.org"),
-            true,
-            no_suffix_list
-        ),
+        decide("ssh.other.net", None, Some("example.org"), true),
         Err(PasskeyDomainRefusal::AddressOutside {
             pinned: "example.org".to_owned()
         })
     );
 }
 
-/// A deployment with passkeys and no pin keeps its host (UI1).
+/// A deployment with passkeys and no pin keeps its host (UI1: existing deployments keep theirs).
 #[test]
 fn a_deployment_from_before_the_pin_keeps_its_host() {
     let host = "ssh.example.org";
+    assert_eq!(decide(host, None, None, true).unwrap(), only(host));
     assert_eq!(
-        decide(host, None, None, true, fixture_suffixes).unwrap(),
-        host
-    );
-    assert_eq!(
-        decide(host, Some("example.org"), None, true, fixture_suffixes),
+        decide(host, Some("example.org"), None, true),
         Err(PasskeyDomainRefusal::Pinned {
             pinned: host.to_owned()
         })
     );
 }
 
-/// Before setup, a config change still changes the choice.
+/// Before the first passkey a stale pin means nothing: the choice is made afresh.
 #[test]
-fn before_the_first_passkey_the_choice_follows_the_config() {
+fn before_the_first_passkey_a_stale_pin_is_ignored() {
     let host = "ssh.example.org";
     assert_eq!(
-        decide(host, None, Some(host), false, fixture_suffixes).unwrap(),
-        "example.org"
+        decide(host, None, Some(host), false).unwrap(),
+        offered("example.org", host)
     );
     assert_eq!(
-        decide(
-            host,
-            Some(host),
-            Some("example.org"),
-            false,
-            fixture_suffixes
-        )
-        .unwrap(),
-        host
+        decide(host, Some(host), Some("example.org"), false).unwrap(),
+        only(host)
     );
 }
 
@@ -320,63 +268,46 @@ async fn add_passkey(pool: &SqlitePool) {
     .unwrap();
 }
 
-/// The stored pin follows the config until the first passkey, then holds.
+/// Before the first passkey nothing is stored (and a stale pin is cleared); the pin is
+/// written by the first registration (`pin_first`), not by startup.
 #[tokio::test]
-async fn settle_pins_the_choice_and_freezes_it_once_a_passkey_exists() {
+async fn settle_stores_nothing_before_the_first_passkey() {
     let pool = migrated_pool().await;
+    sqlx::query("UPDATE server_settings SET passkey_rp_id='stale.example.org' WHERE id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let choice = settle(&pool, "ssh.example.org", None).await.unwrap();
+    assert_eq!(choice, offered("example.org", "ssh.example.org"));
     assert_eq!(pinned(&pool).await, None);
-
-    // No passkeys yet: the choice is stored and may still change with the config.
-    let first = settle(&pool, "ssh.example.org", None, fixture_suffixes)
-        .await
-        .unwrap();
-    assert_eq!(first, "example.org");
-    assert_eq!(pinned(&pool).await.as_deref(), Some("example.org"));
-    let renamed = settle(
-        &pool,
-        "ssh.example.org",
-        Some("ssh.example.org"),
-        fixture_suffixes,
-    )
-    .await
-    .unwrap();
-    assert_eq!(renamed, "ssh.example.org");
-    let back = settle(&pool, "ssh.example.org", None, fixture_suffixes)
-        .await
-        .unwrap();
-    assert_eq!(back, "example.org");
-
-    // The first passkey freezes it: a later config change is refused and the pin stays.
-    add_passkey(&pool).await;
-    let refused = settle(
-        &pool,
-        "ssh.example.org",
-        Some("ssh.example.org"),
-        fixture_suffixes,
-    )
-    .await;
-    assert!(matches!(
-        refused,
-        Err(Error::PasskeyDomain(PasskeyDomainRefusal::Pinned { ref pinned })) if pinned == "example.org"
-    ));
-    assert_eq!(
-        settle(&pool, "ssh.example.org", None, no_suffix_list)
-            .await
-            .unwrap(),
-        "example.org"
-    );
-    assert_eq!(pinned(&pool).await.as_deref(), Some("example.org"));
 }
 
-/// An upgraded deployment pins the host its passkeys already use.
+/// An upgraded deployment pins the host its passkeys already use, and keeps it.
 #[tokio::test]
 async fn settle_pins_the_host_of_an_existing_deployment() {
     let pool = migrated_pool().await;
     add_passkey(&pool).await;
-    // Even with a suffix list that would offer `example.org`, existing passkeys win.
-    let rp_id = settle(&pool, "ssh.example.org", None, fixture_suffixes)
-        .await
-        .unwrap();
-    assert_eq!(rp_id, "ssh.example.org");
+    let choice = settle(&pool, "ssh.example.org", None).await.unwrap();
+    assert_eq!(choice, only("ssh.example.org"));
     assert_eq!(pinned(&pool).await.as_deref(), Some("ssh.example.org"));
+    assert!(matches!(
+        settle(&pool, "ssh.example.org", Some("example.org")).await,
+        Err(Error::PasskeyDomain(PasskeyDomainRefusal::Pinned { ref pinned })) if pinned == "ssh.example.org"
+    ));
+}
+
+/// The first registration pins its RP ID; later registrations of the same RP ID pass, and
+/// one of the other RP ID (the loser of a race between the two offered) is refused.
+#[tokio::test]
+async fn the_first_registration_pins_and_the_pin_never_moves() {
+    let pool = migrated_pool().await;
+    let mut tx = pool.begin().await.unwrap();
+    pin_first(&mut tx, "example.org").await.unwrap();
+    pin_first(&mut tx, "example.org").await.unwrap();
+    assert!(matches!(
+        pin_first(&mut tx, "ssh.example.org").await,
+        Err(Error::Webauthn)
+    ));
+    tx.commit().await.unwrap();
+    assert_eq!(pinned(&pool).await.as_deref(), Some("example.org"));
 }
