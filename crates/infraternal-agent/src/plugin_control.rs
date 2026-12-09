@@ -1030,7 +1030,9 @@ impl Local {
         let state = path.parent().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
         let task = tokio::spawn(async move {
             // Waits and watches can last minutes; they run beside the loop,
-            // at most `LASTING` at once, so they never hold up other requests.
+            // at most `LASTING` at once, so they never hold up other requests. Only the Linux
+            // loop runs them beside itself, so only Linux holds the semaphore.
+            #[cfg(target_os = "linux")]
             let lasting = std::sync::Arc::new(tokio::sync::Semaphore::new(LASTING));
             // Sequential connections bound resources and preserve operator action order.
             while let Ok((mut socket, _)) = listener.accept().await {
