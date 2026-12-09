@@ -323,8 +323,33 @@ def percentile(sorted_samples: list[float], value: float) -> float:
     return sorted_samples[rank]
 
 
+def start_tls_front(app_root: Path, bun: str, environment: dict[str, str]) -> tuple[subprocess.Popen[str], int]:
+    """Start the HTTPS front (apps/tracer/test/tls-front.ts) and return it with the loopback port it listens on.
+
+    The front serves HTTP/2 to the browser, as production does (#580). It sits between this proxy and the test double,
+    so the configured round trip applies to the TLS handshake and to every HTTP/2 frame. It picks its own free port and
+    prints it, so a second port never has to be reserved beside the pair the gate hands out.
+    """
+    front = subprocess.Popen(
+        [bun, "run", "test/tls-front.ts"], cwd=app_root, env=environment, stdout=subprocess.PIPE, text=True
+    )
+    assert front.stdout is not None
+    line = front.stdout.readline()
+    if not line.startswith("tls-front port="):
+        front.kill()
+        front.wait()
+        raise RuntimeError(f"the TLS front did not start (said {line.strip()!r})")
+    # The front says nothing more; keep draining its pipe so a stray line can never block it.
+    threading.Thread(target=front.stdout.read, name="tls-front-drain", daemon=True).start()
+    return front, int(line.strip().split("=", 1)[1], 10)
+
+
 def serve_tracer(config: LatencyConfig) -> None:
-    """Run tracer's test double behind the same TCP proxy used by browser tests."""
+    """Run tracer's test double behind the same TCP proxy used by browser tests.
+
+    With `TRACER_TLS_DIR` set (the browser config sets it unless `TRACER_TEST_HTTP=1`), the proxy's upstream is the HTTPS
+    front, which offers HTTP/2 and still passes plain HTTP straight through; without it the upstream is the double itself.
+    """
     front_port = port_from_env("TRACER_TEST_PORT", 4621)
     backend_port = port_from_env("TRACER_BACKEND_PORT", front_port + 1)
     if front_port == backend_port:
@@ -333,16 +358,19 @@ def serve_tracer(config: LatencyConfig) -> None:
     bun = shutil.which("bun")
     if not bun:
         raise FileNotFoundError("bun is required to start the tracer test double")
-    proxy = TcpLatencyProxy(("localhost", front_port), ("localhost", backend_port), config)
     environment = dict(os.environ, TRACER_TEST_PORT=str(front_port), TRACER_BACKEND_PORT=str(backend_port))
     child = subprocess.Popen([bun, "run", "test/mock-server.ts"], cwd=app_root, env=environment)
+    tls_front: subprocess.Popen[str] | None = None
+    proxy: TcpLatencyProxy | None = None
     shutting_down = threading.Event()
 
     def stop(_signal: int, _frame: object) -> None:
         shutting_down.set()
-        proxy.close()
-        if child.poll() is None:
-            child.terminate()
+        if proxy:
+            proxy.close()
+        for process in (child, tls_front):
+            if process and process.poll() is None:
+                process.terminate()
 
     old_term = signal.signal(signal.SIGTERM, stop)
     old_int = signal.signal(signal.SIGINT, stop)
@@ -358,20 +386,31 @@ def serve_tracer(config: LatencyConfig) -> None:
                 time.sleep(0.05)
         else:
             raise TimeoutError("tracer test double did not start")
+        upstream_port = backend_port
+        if os.environ.get("TRACER_TLS_DIR"):
+            tls_front, upstream_port = start_tls_front(app_root, bun, environment)
+        proxy = TcpLatencyProxy(("localhost", front_port), ("localhost", upstream_port), config)
         proxy.start()
-        print(f"latency proxy listening on http://localhost:{front_port}; upstream port={backend_port}", flush=True)
+        scheme = "https (HTTP/2) and http" if tls_front else "http"
+        print(f"latency proxy listening on localhost:{front_port} ({scheme}); upstream port={upstream_port}", flush=True)
         while not shutting_down.wait(0.1):
             if child.poll() is not None:
                 raise RuntimeError(f"tracer test double exited with status {child.returncode}")
+            if tls_front and tls_front.poll() is not None:
+                raise RuntimeError(f"the TLS front exited with status {tls_front.returncode}")
     finally:
-        proxy.close()
-        if child.poll() is None:
-            child.terminate()
-        try:
-            child.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
+        if proxy:
+            proxy.close()
+        for process in (child, tls_front):
+            if not process:
+                continue
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
         signal.signal(signal.SIGTERM, old_term)
         signal.signal(signal.SIGINT, old_int)
 
