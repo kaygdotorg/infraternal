@@ -84,8 +84,11 @@ function runProfileRequest(request: ProfileRequest): Promise<unknown> {
         enrollmentReceipt = message.id;
         port.postMessage({ type: "confirm", id: message.id });
       } else if (message?.type === "result") {
-        if (scoped.type === "signed-out" && enrollmentReceipt &&
-          (scoped.id === enrollmentReceipt || scoped.ids?.includes(enrollmentReceipt))) enrollmentReceipt = undefined;
+        // The worker forgot this key (sign-out or Disconnect, #784): a later sign-out must not name it again.
+        if ((scoped.type === "signed-out" || scoped.type === "disconnect") && enrollmentReceipt &&
+          (scoped.id === enrollmentReceipt || (scoped.type === "signed-out" && scoped.ids?.includes(enrollmentReceipt)))) {
+          enrollmentReceipt = undefined;
+        }
         finish(undefined, message.result);
       } else finish(new Error("Browser profile action refused"));
     };

@@ -48,7 +48,7 @@ To change servers later, open the extension's options (or press the button again
 3. If your passkey was last used a while ago, your browser asks for it here. Touch your key. The window is the one under **Admin Window** in Settings.
 4. The row says **Connected**, with the browser and the day.
 
-To undo it, choose **Disconnect this browser**. You can connect again at once. A paused link shows **Resume this browser** next to Disconnect.
+To undo it, choose **Disconnect this browser**. The extension forgets its key and gives back its access to this server, so the row says **Not found**. To connect again, press its toolbar button on this page, allow the server, and choose **Connect this browser**. A paused link shows **Resume this browser** next to Disconnect.
 
 ## If it does not work
 

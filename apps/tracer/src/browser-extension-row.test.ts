@@ -35,7 +35,7 @@ describe("extensionRows", () => {
  * A page double: records the calls and answers from a script. `held` holds back status answers: each status request
  * takes the next entry and answers only when the test settles it, the way a slow or waking extension does.
  */
-function page(script: { local?: { id?: string; paused?: boolean } | "unavailable"; status?: number; approve?: number[]; revoke?: number; redeem?: unknown; confirmFails?: boolean; held?: Promise<unknown>[] }) {
+function page(script: { local?: { id?: string; paused?: boolean } | "unavailable"; status?: number; approve?: number[]; revoke?: number; redeem?: unknown; confirmFails?: boolean; held?: Promise<unknown>[]; refuses?: string }) {
   const calls: string[] = [];
   const store = new Map<string, string>();
   const approve = [...(script.approve ?? [200])];
@@ -45,6 +45,7 @@ function page(script: { local?: { id?: string; paused?: boolean } | "unavailable
       const hold = request.type === "status" ? script.held?.shift() : undefined;
       if (hold) return hold;
       if (script.local === "unavailable") throw new Error("unavailable");
+      if (request.type === script.refuses) throw new Error("Browser profile action refused");
       if (request.type === "status") return script.local ?? {};
       if (request.type === "identity") return { publicKey: PUBLIC_KEY };
       if (request.type === "redeem") return script.redeem ?? { id: "p".repeat(43) };
@@ -200,15 +201,24 @@ describe("the controller", () => {
     expect(p.calls).toEqual(["bridge:status", "bridge:resume", "bridge:status", "fetch:status"]);
     expect(p.controller.state()).toMatchObject({ kind: "connected", paused: false });
   });
-  test("disconnect revokes on the server, clears the extension and the record", async () => {
+  test("disconnect revokes on the server, clears the extension and the record, and the extension is then not found", async () => {
     const id = "p".repeat(43);
     const { calls, controller, store } = page({ local: { id } });
     store.set(RECORD_KEY, JSON.stringify({ id, at: 0, browser: "Chrome" }));
     controller.actions.disconnect();
     await new Promise((r) => setTimeout(r, 0)); await settle(controller);
-    expect(calls).toEqual(["bridge:status", "fetch:revoke", "bridge:signed-out"]);
-    expect(controller.state().kind).toBe("ready");
+    expect(calls).toEqual(["bridge:status", "fetch:revoke", "bridge:disconnect"]);
+    // The extension gave back this server's access (#784), so the page no longer reaches it.
+    expect(controller.state().kind).toBe("missing");
     expect(store.has(RECORD_KEY)).toBe(false);
+  });
+  test("an extension from before #784 refuses disconnect, and still forgets its key on signed-out", async () => {
+    const id = "p".repeat(43);
+    const { calls, controller } = page({ local: { id }, refuses: "disconnect" });
+    controller.actions.disconnect();
+    await new Promise((r) => setTimeout(r, 0)); await settle(controller);
+    expect(calls).toEqual(["bridge:status", "fetch:revoke", "bridge:disconnect", "bridge:signed-out"]);
+    expect(controller.state().kind).toBe("ready");
   });
 });
 

@@ -65,6 +65,37 @@ test("sign-out carries the prepared profile even if the worker finished and its 
   }
 });
 
+test("a Disconnect of the prepared profile clears it, so a later sign-out does not name it again (#784)", async () => {
+  const fixture = productPortFixture();
+  const id = "d".repeat(43);
+  try {
+    const enrollment = requestBrowserProfile({ type: "redeem", ticket: "t".repeat(43) });
+    const { worker } = fixture.next();
+    const confirmed = Promise.withResolvers<unknown>();
+    worker.onmessage = ({ data }) => confirmed.resolve(data);
+    worker.postMessage({ type: "prepared", id });
+    await confirmed.promise;
+    worker.postMessage({ type: "closed" });
+    await expect(enrollment).rejects.toThrow("Browser profile action refused");
+    worker.close();
+
+    const disconnect = requestBrowserProfile({ type: "disconnect", id });
+    const stop = fixture.next();
+    stop.worker.postMessage({ type: "result", result: {} });
+    await disconnect;
+    stop.worker.close();
+
+    const signOut = requestBrowserProfile({ type: "signed-out" });
+    const next = fixture.next();
+    next.worker.postMessage({ type: "result", result: {} });
+    await signOut;
+    next.worker.close();
+    expect(next.request).toEqual({ type: "signed-out" });
+  } finally {
+    fixture.restore();
+  }
+});
+
 /** Exercise the actual page bridge with a fixed server status and a mock worker. */
 async function identityWithStatus(status: number) {
   const requests: Request[] = [];

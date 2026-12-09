@@ -1708,6 +1708,5 @@
   .ui-a2hs-pic svg { width: 1.25rem; height: 1.25rem; }
   .ui-a2hs-buttons { padding-block: 0.125rem; }
 }
-}
 /* The row of Settings → This device that opens the guide: a plain button across the card, as tall as a touch row. */
 .ui-a2hs-row { display: flex; align-items: center; inline-size: 100%; min-height: 2.75rem; margin: 0; padding: 0.5rem 1rem; border: 0; color: var(--fg); font: inherit; text-align: start; cursor: pointer; }
