@@ -1686,8 +1686,28 @@ func terminalModifiersArmLockAndRelease() async {
     report.expect(held.apply(Data("x".utf8)) == Data([0x1b, 0x18]), "ctrl+opt x is ESC then CAN")
 }
 
+/// The engine's colour codes become the theme's colours, the 256-colour palette and
+/// direct colours, with inverse and faint applied.
+func terminalColoursResolveTheEnginesCodes() async {
+    let red = SIMD4<Float>(1, 0, 0, 1), page = SIMD4<Float>(0, 0, 0, 1), ink = SIMD4<Float>(1, 1, 1, 1)
+    let colours = TerminalColours(ink: ink, page: page, ansi: [page, red] + Array(repeating: ink, count: 14))
+    report.expect(TerminalColours.packed(red) == 0xff00_00ff, "red packs with red in the low byte")
+    report.expect(colours.foreground(0) == TerminalColours.packed(ink), "a default foreground is the ink")
+    report.expect(colours.background(0) == 0, "a default background stays clear")
+    report.expect(colours.foreground(0x0100_0001) == TerminalColours.packed(red), "palette 1 is the theme's red")
+    report.expect(colours.foreground(0x0100_0010) == 0xff00_0000, "palette 16 is the cube's black")
+    report.expect(colours.foreground(0x0100_00e7) == 0xffff_ffff, "palette 231 is the cube's white")
+    report.expect(colours.foreground(0x0100_00e8) == 0xff08_0808, "palette 232 starts the grey ramp at 8")
+    report.expect(colours.foreground(0x0212_3456) == 0xff56_3412, "a direct colour keeps its RGB")
+    report.expect(colours.background(0x0300_0000) == TerminalColours.packed(ink), "an inverse default fill is the ink")
+    report.expect(colours.foreground(0x0300_0000) == TerminalColours.packed(page), "inverse default text is the page")
+    report.expect(colours.foreground(0x1100_0001) == 0x8000_00ff, "faint red keeps its colour at half opacity")
+    report.expect(TerminalColours.fallback.palette.count == 256, "the fallback has a full palette")
+}
+
 let tests: [(String, () async -> Void)] = [
     ("terminal keys send shell bytes", terminalKeysSendShellBytes),
+    ("terminal colours resolve the engine's codes", terminalColoursResolveTheEnginesCodes),
     ("terminal modifiers arm, lock and release", terminalModifiersArmLockAndRelease),
     ("a restarted relay accepts its first path", aRestartedRelayAcceptsItsFirstPath),
     ("peer facts keep their units", peerFactsKeepTheirUnits),

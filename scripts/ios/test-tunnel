@@ -26,6 +26,7 @@ xcrun --sdk macosx swiftc -swift-version 5 -D INFRATERNAL_RELAY_DIAGNOSTICS -o "
     "$repo/ios/Shared/ServerRetirement.swift" \
     "$repo/ios/Shared/JoinFailure.swift" \
     "$repo/ios/Shared/TerminalKeyCode.swift" \
+    "$repo/ios/Shared/TerminalColourCode.swift" \
     "$repo/ios/Tunnel/StartPlan.swift" \
     "$repo/ios/Tunnel/TunnelRecovery.swift" \
     "$repo/ios/Tunnel/JoinStop.swift" \

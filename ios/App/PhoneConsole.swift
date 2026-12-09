@@ -223,10 +223,10 @@ struct PhoneTerminal: View {
         let id = model.selected
         NativeTerminalSurface(screen: model.screen, input: model.input, resize: model.resize) { view in
             keys.attach(to: view, theme: theme)
-            // The theme's page and text colours. The renderer draws one colour; the
-            // theme's ANSI palette needs colour per cell in the renderer.
+            // The theme's page, text and sixteen ANSI colours, as the web terminal draws them.
             view.clearColor = AppLook.metalColour(theme.bg)
-            view.ink = AppLook.inkColour(theme.fg)
+            view.colours = TerminalColours(ink: AppLook.inkColour(theme.fg), page: AppLook.inkColour(theme.bg),
+                                           ansi: (theme.ansi + theme.bright).map(AppLook.inkColour))
         }
             .accessibilityLabel("Terminal")
             .background(Color(web: theme.bg))
