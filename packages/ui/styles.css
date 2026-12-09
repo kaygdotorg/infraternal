@@ -1555,7 +1555,7 @@
    leave the name a sliver. The field and Reset share one centre line, and Reset keeps its place when it fades, so the field
    never moves when the value changes. */
 .ui-setting-list { display: grid; margin: 0; padding: 0; }
-.ui-setting { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; padding: 0.5rem 0 0.75rem; }
+.ui-setting { --ui-setting-line: var(--ui-control-h, 1.875rem); display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; padding: 0.5rem 0 0.75rem; }
 .ui-setting + .ui-setting { border-top: 1px solid var(--line); }
 .ui-row-card > .ui-setting { padding-inline: 0.75rem; }
 .ui-row-card > .ui-setting + .ui-setting { border-top: 0; }
@@ -1569,19 +1569,22 @@
 .ui-setting[data-layout="inline"][data-stacked] .ui-setting-control { grid-column: 1; grid-row: 2; justify-self: start; width: max-content; }
 .ui-setting[data-layout="inline"][data-stacked] .ui-setting-refusal { grid-row: 3; }
 /* Help inside the row (setting-row.ts, help: "inside"; every switch row): title and help on the left, the control on the right,
-   centred on both. From J1752c's shared row (6b0a8cf71). Narrow (data-stacked), the control stays on the title's line and the help
+   on the title's first line (the help only makes the row taller). From J1752c's shared row (6b0a8cf71). Narrow (data-stacked), the control stays on the title's line and the help
    runs the whole width under both: never a control under its help (owner, 2026-12-08). */
 .ui-setting[data-layout="inline"][data-help="inside"] { padding-block: 0.5rem; row-gap: 0.125rem; }
-.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-title { min-height: 0; white-space: normal; }
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-title { min-height: var(--ui-setting-line); white-space: normal; }
 .ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-explain { grid-column: 1; grid-row: 2; }
 .ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-explain:empty { display: none; }
-.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-control { grid-row: 1 / span 2; align-self: center; }
+/* The control belongs to the title's line, not to the title and help together: its centre is the centre of the title's first line, and the help
+   under the title only makes the row taller (owner, 2026-12-09: "the toggle should be aligned to the toggle name and the description should
+   extend the row vertically"). The control's box is one title line high, so a switch in it is centred on that line. */
+.ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-control { grid-row: 1; align-self: start; height: var(--ui-setting-line); margin-block: 0; }
 .ui-setting[data-layout="inline"][data-help="inside"] .ui-setting-refusal { grid-row: 3; }
 .ui-setting[data-layout="inline"][data-help="inside"][data-stacked] { grid-template-columns: minmax(0, 1fr) auto; padding-block: 0.5rem; row-gap: 0.125rem; }
 .ui-setting[data-layout="inline"][data-help="inside"][data-stacked] .ui-setting-control { grid-column: 2; grid-row: 1; justify-self: end; width: auto; }
 .ui-setting[data-layout="inline"][data-help="inside"][data-stacked] .ui-setting-explain { grid-column: 1 / -1; }
 .ui-setting-names { display: contents; }
-.ui-setting-title { grid-row: 1; display: flex; align-items: center; min-width: 0; min-height: var(--ui-control-h, 1.875rem); color: var(--fg); font: var(--ui-type-label); font-weight: var(--fw-label, 500); letter-spacing: var(--ui-tracking); line-height: normal; }
+.ui-setting-title { grid-row: 1; display: flex; align-items: center; min-width: 0; min-height: var(--ui-setting-line); color: var(--fg); font: var(--ui-type-label); font-weight: var(--fw-label, 500); letter-spacing: var(--ui-tracking); line-height: normal; }
 .ui-setting-explain { grid-row: 2; color: var(--ui-text-secondary); font-size: var(--text-secondary); font-weight: var(--fw-secondary, 400); line-height: 1.4; letter-spacing: var(--ui-tracking); text-wrap: pretty; font-variant-ligatures: none; }
 .ui-setting-control { grid-row: 3; display: flex; align-items: center; gap: 0.25rem; margin: 0.375rem 0 0.25rem; height: var(--ui-control-h, 1.875rem); }
 .ui-setting-caption { grid-row: 4; color: var(--fg-3); font-size: var(--text-caption); font-weight: var(--fw-secondary, 400); line-height: 1.4; letter-spacing: var(--ui-tracking); }

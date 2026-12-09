@@ -389,6 +389,9 @@
 }
 .sh-content > .ui-kv[hidden] { display: none; }
 .sh-root .ui-row-card > .ui-setting { min-height: var(--sh-row-one); align-content: center; padding-block: 0; padding-inline: var(--sh-row-pad); }
+/* A switch row with a description: the title keeps its own one-line row, and the description under it needs room below before the card edge. */
+.sh-root .ui-row-card > .ui-setting[data-help="inside"] { padding-bottom: var(--sh-space-8); }
+.sh-root .ui-setting { --ui-setting-line: var(--sh-row-one); }
 .sh-root .ui-setting-title { min-height: var(--sh-row-one); font: var(--sh-type-row); }
 .sh-root .ui-setting-control { height: auto; }
 /* A segmented choice stays inside its row: a track of the control height holding smaller segments. */
