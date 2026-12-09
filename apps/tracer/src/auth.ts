@@ -709,6 +709,7 @@ async function unlockWithPasskey(
   let prf: Uint8Array | undefined;
   let userId: string;
   let unlockedKey: Uint8Array | undefined;
+  let roster: { base: CryptoKey | undefined; sealed: string | undefined } | undefined;
 
   try {
     const assertion = await navigator.credentials.get({ publicKey });
@@ -746,7 +747,8 @@ async function unlockWithPasskey(
       } finally { first.fill(0); }
       unlockedKey = await unwrapDek(prf, envelope, userId, "passkey");
       if (unlockedKey.byteLength !== 32) throw new AuthError("Couldn't unlock your account key. Try your passkey again.");
-      if (isBrowserMeshPeerEnabled()) await keepRosterKey(unlockedKey, userId, stored);
+      // Only the HKDF base leaves the unwrapped key, here; it is used after activation succeeds, below.
+      if (isBrowserMeshPeerEnabled()) roster = { base: await rosterKeyBase(unlockedKey), sealed: sealedRosterAnchor(stored) };
       if (!useKey) { unlockedKey.fill(0); unlockedKey = undefined; }
     } catch (error: unknown) {
       // Local unwrap failed before activation, so this page can retract immediately.
@@ -766,6 +768,8 @@ async function unlockWithPasskey(
       }
       throw error;
     }
+    // The session is active now, so the roster pin may save to it; a sign-in that failed above kept nothing.
+    if (roster?.base) keepRosterKey(roster.base, userId, roster.sealed);
     if (useKey && unlockedKey) await useKey(unlockedKey);
     return userId;
   } finally {
@@ -775,22 +779,47 @@ async function unlockWithPasskey(
 }
 
 /**
- * Hand the roster pin its sealing key while the account key is unwrapped (D449, #580 JPIN). The
- * account key itself never leaves this function: it becomes a non-extractable HKDF base here, and
- * the on-demand roster module derives the sealing key and unseals this account's stored anchor
- * (`roster_anchor` in `stored`). Runs only with the Developer browser mesh switch on, and never
- * delays or fails sign-in.
+ * The last sign-in's hand-over to the roster pin, settled once its anchor is in place (never
+ * rejects). The roster check waits for it, so a mesh open right after sign-in sees the account's
+ * anchor instead of racing it.
  */
-async function keepRosterKey(accountKey: Uint8Array, userId: string, stored: StoredWrap[]): Promise<void> {
+let rosterSignIn: Promise<void> = Promise.resolve();
+
+/** Settles when the last sign-in (or sign-out) finished updating the roster pin's keys and anchor. */
+export function rosterSignInSettled(): Promise<void> {
+  return rosterSignIn;
+}
+
+/**
+ * A non-extractable HKDF base from the unwrapped account key, for the roster pin's sealing key
+ * (D449, #580 JPIN). The account key itself never leaves sign-in: the caller zeroes it right
+ * after. `undefined` when HKDF is unavailable; the roster pin then keeps this browser's saved copy.
+ */
+async function rosterKeyBase(accountKey: Uint8Array): Promise<CryptoKey | undefined> {
   try {
-    const base = await crypto.subtle.importKey("raw", toArrayBuffer(accountKey), "HKDF", false, ["deriveKey"]);
-    const sealed = (stored.find((entry) => entry.kind === "roster_anchor")?.wrap as { sealed?: unknown } | undefined)?.sealed;
-    void onDemand(() => import("./roster-anchor.on-demand"))
-      .then((roster) => roster.rememberRosterKey(base, userId, typeof sealed === "string" ? sealed : undefined))
-      .catch(() => undefined);
+    return await crypto.subtle.importKey("raw", toArrayBuffer(accountKey), "HKDF", false, ["deriveKey"]);
   } catch {
-    // No HKDF here: the roster pin keeps using this browser's saved copy.
+    return undefined;
   }
+}
+
+/** The account's sealed roster anchor from the `wraps` answer (`roster_anchor`), if it has one. */
+function sealedRosterAnchor(stored: StoredWrap[]): string | undefined {
+  const sealed = (stored.find((entry) => entry.kind === "roster_anchor")?.wrap as { sealed?: unknown } | undefined)?.sealed;
+  return typeof sealed === "string" ? sealed : undefined;
+}
+
+/**
+ * Hand the roster pin its sealing key once sign-in has succeeded (#580 JPIN review P1.2). Runs
+ * only after the session is active, so the pin's save to the account is never refused as coming
+ * from a pending session, and a failed sign-in stores nothing. It does not delay sign-in; the
+ * roster check waits for it through {@link rosterSignInSettled}.
+ */
+function keepRosterKey(base: CryptoKey, userId: string, sealed: string | undefined): void {
+  rosterSignIn = rosterSignIn
+    .then(() => onDemand(() => import("./roster-anchor.on-demand")))
+    .then((roster) => roster.rememberRosterKey(base, userId, sealed))
+    .catch(() => undefined);
 }
 
 /** Resolve a lost reply by completing the same cookie-bound transaction once more. */

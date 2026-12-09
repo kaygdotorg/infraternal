@@ -5,6 +5,7 @@
  * sign-in adopts the account's sealed anchor and re-seals a higher local floor.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { installFakeIndexedDb } from "../test/fake-indexeddb";
 
 /** Requests the module sent to the server, in order. */
 const posted: Array<{ action: string; body: unknown }> = [];
@@ -19,54 +20,6 @@ beforeAll(() => {
   }) as typeof fetch;
 });
 afterAll(() => { globalThis.fetch = realFetch; });
-
-/**
- * A minimal in-memory IndexedDB: one database, object stores of structured-cloned values. Like the
- * real one, transactions run one at a time in creation order, requests answer in order, and a
- * transaction commits once it has no request left (requests placed in `onsuccess` keep it open).
- */
-function installFakeIndexedDb(): void {
-  const stores = new Map<string, Map<string, unknown>>();
-  let queue: Promise<void> = Promise.resolve();
-  const db = {
-    createObjectStore: (name: string) => { stores.set(name, new Map()); },
-    transaction: (name: string) => {
-      const map = stores.get(name)!;
-      const turn = queue;
-      let release!: () => void;
-      queue = new Promise((resolve) => { release = resolve; });
-      const tx: { oncomplete?: () => void; onerror?: () => void; onabort?: () => void; error: null; objectStore: (n: string) => unknown } = {
-        error: null,
-        objectStore: () => store,
-      };
-      let pending = 1; // the transaction's own start, so an empty one still commits
-      const settle = (): void => {
-        pending -= 1;
-        if (pending === 0) setTimeout(() => { if (pending === 0) { tx.oncomplete?.(); release(); } }, 0);
-      };
-      const request = (run: (request: { result?: unknown }) => void) => {
-        const req: { result?: unknown; onsuccess?: () => void } = {};
-        pending += 1;
-        void turn.then(() => queueMicrotask(() => { run(req); req.onsuccess?.(); settle(); }));
-        return req;
-      };
-      const store = {
-        get: (key: string) => request((req) => { req.result = structuredClone(map.get(key)); }),
-        put: (value: unknown, key: string) => request(() => { map.set(key, structuredClone(value)); }),
-        delete: (key: string) => request(() => { map.delete(key); }),
-      };
-      void turn.then(settle);
-      return tx;
-    },
-  };
-  (globalThis as unknown as { indexedDB: unknown }).indexedDB = {
-    open: () => {
-      const request: { result: typeof db; onupgradeneeded?: () => void; onsuccess?: () => void } = { result: db };
-      setTimeout(() => { if (stores.size === 0) request.onupgradeneeded?.(); request.onsuccess?.(); }, 0);
-      return request;
-    },
-  };
-}
 
 /** An anchor for roster `id` (first byte after the marker) with `floor`. */
 function anchor(id: number, floor: number): Uint8Array {
@@ -129,6 +82,7 @@ describe("roster anchor (#580 JPIN)", () => {
     const sealed = await roster.sealAnchor(key, "alice", anchor(1, 3));
     await roster.rememberRosterKey(await base(), "alice", sealed);
     expect(await roster.trustedAnchor()).toEqual(anchor(1, 3));
+    await roster.sealingSettled();
     expect(posted).toEqual([]); // the account already holds this floor
   });
 
@@ -136,6 +90,7 @@ describe("roster anchor (#580 JPIN)", () => {
     await roster.adoptAnchor(anchor(1, 8));
     const key = await roster.deriveSealKey(await base(), "alice");
     await roster.rememberRosterKey(await base(), "alice", await roster.sealAnchor(key, "alice", anchor(1, 3)));
+    await roster.sealingSettled();
     expect(posted.map((p) => p.action)).toEqual(["roster-anchor-save"]);
     const sent = (posted[0]!.body as { sealed: string }).sealed;
     expect(await roster.unsealAnchor(key, "alice", sent)).toEqual(anchor(1, 8));
@@ -154,6 +109,7 @@ describe("roster anchor (#580 JPIN)", () => {
     const key = await roster.deriveSealKey(await base(), "alice");
     await roster.rememberRosterKey(await base(), "alice", await roster.sealAnchor(key, "alice", anchor(2, 3)));
     expect(await roster.trustedAnchor()).toEqual(anchor(1, 8));
+    await roster.sealingSettled();
     expect(posted).toEqual([]);
   });
 

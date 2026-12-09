@@ -24,7 +24,7 @@
  * An anchor for a different roster never replaces the one this browser has. Changing the
  * deployment is a deliberate reset (clearing site data), never a server answer.
  */
-import { post } from "./auth";
+import { post, rosterSignInSettled } from "./auth";
 import { anchorFloor, decodeAnchorCode, encodeAnchorCode, higherAnchor, sameRoster } from "../../../packages/browser-peer/src/anchor";
 import type { SavedRoster } from "../../../packages/browser-peer/src/roster";
 
@@ -191,8 +191,12 @@ export async function anchorCode(): Promise<string | undefined> {
   return anchor ? encodeAnchorCode(anchor) : undefined;
 }
 
-/** This browser's trusted anchor, or `undefined` when it has none (the roster check is then off). */
-export function trustedAnchor(): Promise<Uint8Array | undefined> {
+/**
+ * This browser's trusted anchor, or `undefined` when it has none (the roster check is then off).
+ * Waits for a sign-in still handing over the account's anchor, so a check right after sign-in uses it.
+ */
+export async function trustedAnchor(): Promise<Uint8Array | undefined> {
+  await rosterSignInSettled();
   return read<Uint8Array>(ANCHOR_KEY);
 }
 
@@ -232,6 +236,11 @@ export async function keepVerifiedRoster(saved: SavedRoster): Promise<void> {
 /** The sealing in progress. Sealing runs one at a time, so two checks never send the same floor twice. */
 let sealing: Promise<void> = Promise.resolve();
 
+/** Settles once every sealing started so far has finished (or failed); a barrier for tests and sign-out. */
+export function sealingSettled(): Promise<void> {
+  return sealing;
+}
+
 /** Seal `anchor` to the server when its floor is above what this browser already sealed. */
 function sealForAccount(anchor: Uint8Array): Promise<void> {
   const next = sealing.then(() => sealNow(anchor));
@@ -251,10 +260,12 @@ async function sealNow(anchor: Uint8Array): Promise<void> {
 }
 
 /**
- * Sign-in hands over the HKDF base made from the unwrapped account key. Derive and keep the
- * sealing key, unseal the account's stored anchor (`sealed`, from the `wraps` answer) and adopt
- * it, and seal this browser's anchor for the account if the account has none yet or an older one.
- * Never throws: a failure leaves the browser on its saved copy.
+ * Sign-in hands over the HKDF base made from the unwrapped account key, after the session is
+ * active. Derive and keep the sealing key, unseal the account's stored anchor (`sealed`, from the
+ * `wraps` answer) and adopt it, and start sealing this browser's anchor for the account if the
+ * account has none yet or an older one. Resolves once the anchor is in place; the sealing itself
+ * finishes later ({@link sealingSettled}). Never throws: a failure leaves the browser on its saved
+ * copy.
  */
 export async function rememberRosterKey(base: CryptoKey, userId: string, sealed: string | undefined): Promise<void> {
   try {
@@ -270,8 +281,9 @@ export async function rememberRosterKey(base: CryptoKey, userId: string, sealed:
       }
     }
     await write(SEALED_FLOOR_KEY, { userId, floor: sealedFloor });
-    const anchor = await trustedAnchor();
-    if (anchor) await sealForAccount(anchor);
+    // Not trustedAnchor(): that waits for this very hand-over.
+    const anchor = await read<Uint8Array>(ANCHOR_KEY);
+    if (anchor) void sealForAccount(anchor).catch(() => undefined);
   } catch {
     // Storage or crypto unavailable: the roster check uses what this browser already saved.
   }
