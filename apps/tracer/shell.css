@@ -431,8 +431,12 @@
 .sh-access-search:focus { border-color: var(--accent); background: color-mix(in oklab, var(--fg) 6%, transparent); }
 /* A note under a card is read with the card (design-foundations 3.2: card to its note, 6). */
 .sh-root .ui-row-card + .ui-setting-note { margin-top: var(--sh-space-6); }
-/* A rule is a two-line row: its chips need the room, and a wrapped sentence keeps space above and below them. */
-.ui-grouped-leaf:has(.sh-rule-sentence) { min-height: var(--sh-row-two); padding-block: var(--sh-space-8); }
+/* A rule is a two-line row: its chips need the room. One line of the sentence sits centred in the row; a sentence that wraps keeps that
+   same space above and below (#580 comment 132910: a wrapped row kept 8 px against 17.25 px for one line on a phone). The padding is the
+   row's one-line gap, (row height - one line) / 2, so the one-line row is unchanged and a wrapped row grows by its extra lines only.
+   `--sh-rule-lh` is the sentence's line height, shared so the two cannot drift; the leaf and the sentence share a font size, so 1em
+   here is the sentence's em. */
+.ui-grouped-leaf:has(.sh-rule-sentence) { --sh-rule-lh: 1.5; min-height: var(--sh-row-two); padding-block: max(var(--sh-space-8), calc((var(--sh-row-two) - var(--sh-rule-lh) * 1em) / 2)); }
 .ui-grouped-title:has(> .sh-rule-sentence) { overflow: visible; white-space: normal; }
 .sh-rule-sentence {
   display: inline-flex;
@@ -440,7 +444,7 @@
   align-items: center;
   gap: var(--sh-space-4);
   min-width: 0;
-  line-height: 1.5;
+  line-height: var(--sh-rule-lh, 1.5);
   overflow-wrap: anywhere;
 }
 .sh-rule-verb { color: var(--ui-text-secondary); font-weight: 450; }
