@@ -330,7 +330,8 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
       const terminalModulePromise = import("../../terminal");
       // Opt-in browser mesh peer path (Settings → Developer, off by default, D163, #580):
       // a new terminal on an enrolled host (never the server's own) tries one WireGuard-encrypted
-      // tunnel to that node over the relay while visible, and falls back to /v1/ws on any failure.
+      // tunnel to that node over the relay while visible, and falls back to /v1/ws on a failure,
+      // except a roster-mode identity stop, which ends the window in its refusal state instead.
       const meshHost = this.model.hostId;
       if (
         isBrowserMeshPeerEnabled() &&
@@ -343,13 +344,20 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
         meshTerminalActive = true;
         const joinAbort = new AbortController();
         this.meshJoinAbort = joinAbort;
+        let meshModule: typeof import("../../browser-peer.on-demand") | undefined;
+        /** Show the stop in the window's refusal state; the terminal never opens on another path (D491). */
+        const stopped = (): void => {
+          const refusal = meshModule?.identityUnconfirmedRefusal(this.model.host);
+          if (refusal) hooks.onOpenRefused?.(refusal.message, refusal.sessionList, refusal.action, false);
+        };
         try {
-          const { connectBrowserMeshMux } = await import("../../browser-peer.on-demand");
-          const mesh = await connectBrowserMeshMux({
+          meshModule = await import("../../browser-peer.on-demand");
+          const mesh = await meshModule.connectBrowserMeshMux({
             windowId: this.model.id,
             hostId: meshHost,
             sessionId: () => this.model.sessionId,
             signal: joinAbort.signal,
+            onStopped: () => { this.disposeMesh = undefined; meshTerminalActive = false; if (!this.disposed) stopped(); },
           });
           if (this.meshJoinAbort === joinAbort) this.meshJoinAbort = undefined;
           if (this.disposed) {
@@ -360,9 +368,14 @@ export function createLiveSessions(options: LiveSessionsOptions): LiveSessions {
           if (pool && this.conn) { pool.release(this.conn); this.conn = undefined; }
           terminalConn = mesh.connection;
           this.disposeMesh = () => { mesh.dispose(); meshTerminalActive = false; };
-        } catch {
+        } catch (error) {
           if (this.meshJoinAbort === joinAbort) this.meshJoinAbort = undefined;
           meshTerminalActive = false;
+          // A roster-mode stop fails closed: no /v1/ws terminal for this window. Any other failure keeps D422's fallback.
+          if (meshModule && error instanceof meshModule.MeshIdentityStop) {
+            if (!this.disposed) { if (first) settle(); stopped(); }
+            return;
+          }
         }
       }
       // Capture before awaiting the terminal module: typing into another surface

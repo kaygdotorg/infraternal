@@ -72,7 +72,9 @@ pub(crate) mod domains {
     pub const SETUP_SECRET: &[u8] = b"infraternal roster setup secret v1";
     /// Permit subkey statement.
     pub const PERMIT_SUBKEY: &[u8] = b"infraternal roster permit subkey v1";
-    /// Keeper recovery statement.
+    /// Keeper recovery statement. Only the keeper signs it, so a verifier-only build (the
+    /// browser peer, `default-features = false`) never reads it.
+    #[cfg_attr(not(feature = "keeper"), allow(dead_code))]
     pub const KEEPER_RECOVERY: &[u8] = b"infraternal roster keeper recovery v1";
 }
 
