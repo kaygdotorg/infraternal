@@ -374,16 +374,22 @@ extension View {
     /// values, the accent and the matching light or dark system materials. With no
     /// `account` (signed out, never synced) it is the D390 default.
     ///
-    /// Only a chosen theme holds the app in its light or dark mode. A preferred scheme
-    /// also changes the `colorScheme` the caller reads, so setting one for the D390
-    /// default would freeze the app in whichever mode it launched in.
+    /// Only a chosen theme holds the app in its light or dark mode. The mode is set on
+    /// the window itself: a forced mode also changes the `colorScheme` the caller reads,
+    /// so forcing one for the D390 default would freeze the app in whichever mode it
+    /// launched in, and a SwiftUI preferred scheme set back to nil is not reliably
+    /// undone. The window's own style is: `.unspecified` follows the device again.
     func appLook(for scheme: ColorScheme, account: AccountAppearance? = nil) -> some View {
         let theme = AppLook.shared.theme(for: scheme, account: account)
         let pinned = AppLook.shared.themePinned(account: account)
         return environment(\.appTheme, theme)
             .environment(\.appPaint, AppLook.shared.paint(in: theme, account: account))
             .tint(Color(web: theme.accent))
-            .preferredColorScheme(pinned ? (theme.dark ? .dark : .light) : nil)
+            .background {
+                WindowStyle(style: pinned ? (theme.dark ? .dark : .light) : .unspecified)
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
+            }
     }
 
     /// Puts the account's background behind a grouped list in place of the system's grey.
@@ -415,5 +421,38 @@ private struct AppRow: ViewModifier {
         content
             .listRowBackground(Color(web: theme.card.overlay))
             .listRowSeparatorTint(Color(web: theme.card.line))
+    }
+}
+
+/// Holds its window in light or dark mode, or (`.unspecified`) lets it follow the
+/// device. An empty view placed behind the content; it only reaches its window.
+private struct WindowStyle: UIViewRepresentable {
+    /// The mode the window shows.
+    let style: UIUserInterfaceStyle
+
+    /// The empty view that finds the window.
+    func makeUIView(context: Context) -> StyleView { StyleView() }
+
+    /// Hands the current mode to the view, which applies it to its window.
+    func updateUIView(_ view: StyleView, context: Context) { view.style = style }
+
+    /// Applies `style` to its window whenever either changes.
+    final class StyleView: UIView {
+        /// The mode for the window.
+        var style: UIUserInterfaceStyle = .unspecified {
+            didSet { apply() }
+        }
+
+        /// Applies the mode once the view joins a window.
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            apply()
+        }
+
+        /// Sets the window's mode, only when it differs, so a redraw never churns traits.
+        private func apply() {
+            guard let window, window.overrideUserInterfaceStyle != style else { return }
+            window.overrideUserInterfaceStyle = style
+        }
     }
 }
