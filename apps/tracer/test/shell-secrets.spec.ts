@@ -472,6 +472,46 @@ test("a save that lands after its window closed draws nothing, so no one-time co
   expect(await page.evaluate(() => (window as unknown as { __importKeys: number }).__importKeys)).toBe(0);
 });
 
+/** The middle dot, named by its code point so this file has none: the owner's rule is that no screen writes one. */
+const MIDDLE_DOT = "\u00b7";
+
+/** The middle-dot count of everything a person can read on the page: its text, and the labels, titles and tips set in attributes. */
+const dotsOnPage = (page: Page): Promise<number> => page.evaluate((dot) => {
+  const attributes = [...document.querySelectorAll("[aria-label],[title],[data-tip]")].map((e) => [e.getAttribute("aria-label"), e.getAttribute("title"), e.getAttribute("data-tip")].join(" "));
+  return [document.body.innerText, ...attributes].join("\n").split(dot).length - 1;
+}, MIDDLE_DOT);
+
+test("no Secrets page writes a middle dot (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  for (const hash of ["#/secrets", "#/secrets/vault/personal", "#/secrets/vault/personal/mail", "#/secrets/vault/personal/wifi", "#/secrets/vault/servers/api-keys"]) {
+    await open(page, hash);
+    await expect(page.locator(".sh-root .sh-h1:visible").first()).toBeVisible();
+    expect(await dotsOnPage(page), hash).toBe(0);
+  }
+});
+
+test("Show large draws a space as a small bracket, not as a dot character (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await fieldAction(page, "Recovery phone", "Show large");
+  const view = page.getByRole("dialog", { name: "Large text: Recovery phone" });
+  const spaces = view.locator(".ui-field-cell[data-kind=\"space\"] .ui-field-char");
+  await expect(spaces).toHaveCount(3);
+  for (const space of await spaces.all()) {
+    // The cell's character is a no-break space, and the bracket is drawn by the stylesheet.
+    expect(await space.evaluate((e) => e.textContent)).toBe("\u00a0");
+    expect(await space.evaluate((e) => getComputedStyle(e, "::after").borderBottomWidth)).toBe("2px");
+  }
+  expect(await dotsOnPage(page)).toBe(0);
+});
+
+test("a file field's edit line names its size after a comma (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(page.locator(".ui-field-file-line")).toHaveText("mail-backup-codes.txt, 3.2 KB");
+});
+
 /** Deletes a field from its row menu and answers the row's question. */
 async function deleteField(page: Page, name: string): Promise<void> {
   await fieldAction(page, name, "Delete field…");

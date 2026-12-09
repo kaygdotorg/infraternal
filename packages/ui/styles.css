@@ -1803,6 +1803,8 @@ textarea.ui-field-input { block-size: auto; min-block-size: 3.5rem; padding-bloc
 .ui-field-cell[data-kind="digit"] .ui-field-char { color: var(--accent); }
 .ui-field-cell[data-kind="symbol"] .ui-field-char { color: var(--warn); }
 .ui-field-cell[data-kind="space"] .ui-field-char { color: var(--fg-3); font-weight: 400; }
+/* A space is drawn as a small open bracket on the baseline: it shows that a character is there without being one. */
+.ui-field-cell[data-kind="space"] .ui-field-char::after { content: ""; display: block; inline-size: 0.875rem; block-size: 0.3125rem; margin-inline: auto; border: 2px solid currentColor; border-top: 0; border-radius: 0 0 var(--r-xs) var(--r-xs); }
 @media (max-width: 40rem) { .ui-field-cell { inline-size: 2.375rem; } .ui-field-char { font-size: 1.625rem; } }
 .ui-field-cover { display: flex; flex-direction: column; align-items: center; gap: 0.75rem; max-inline-size: 22rem; text-align: center; }
 .ui-field-cover-icon svg { inline-size: 2rem; block-size: 2rem; fill: none; stroke: var(--fg-3); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }

@@ -356,7 +356,7 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
     const value = inputFor(field);
     body.append(header);
     if (value) body.append(value);
-    else body.append(el("span", "ui-field-file-line", `${field.value}${field.size ? ` · ${field.size}` : ""}`));
+    else body.append(el("span", "ui-field-file-line", `${field.value}${field.size ? `, ${field.size}` : ""}`));
     const remove = el("button", "ui-field-delete");
     remove.type = "button";
     remove.setAttribute("aria-label", `Delete ${field.key}`);

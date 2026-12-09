@@ -122,11 +122,15 @@ export function openFieldView(options: FieldViewOptions): FieldView {
     body.append(grid);
   };
 
-  /** One cell per character: the character, and under it its position (counted from 1). */
+  /**
+   * One cell per character: the character, and under it its position (counted from 1). A space has no glyph of its own, so
+   * its cell holds a no-break space and the stylesheet draws a small open bracket under it (never a dot or other stand-in
+   * character: a stand-in is text that a person could take for part of the value, and it is copied with the cell).
+   */
   const cells = (value: string): HTMLElement[] => characters(value).map(({ char, kind }, index) => {
     const cell = el("span", "ui-field-cell");
     cell.dataset.kind = kind;
-    cell.append(el("span", "ui-field-char", kind === "space" ? "·" : char), el("span", "ui-field-pos", String(index + 1)));
+    cell.append(el("span", "ui-field-char", kind === "space" ? "\u00a0" : char), el("span", "ui-field-pos", String(index + 1)));
     return cell;
   });
 
