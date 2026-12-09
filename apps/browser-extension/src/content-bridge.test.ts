@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import type { Port } from "./browser";
 import { EXTENSION_CHANNEL, type Request } from "./channel";
-import { installContentBridge, installOnce } from "./content-bridge";
+import { announcePresent, installContentBridge, installOnce } from "./content-bridge";
 
 /** Connect a fake page and worker through the real content bridge. */
 function connect(request: Request) {
@@ -85,13 +85,27 @@ test("a run that did not attach leaves no marker, so a later run in the same doc
   installOnce(world, marker, async () => { attempts++; return true; });
   await settle();
   expect(world[marker]).toBe(true);
-  // A third run in the same document does nothing.
-  installOnce(world, marker, async () => { attempts++; return true; });
+  // A third run in the same document does not attach again; it only runs `again`.
+  let again = 0;
+  installOnce(world, marker, async () => { attempts++; return true; }, async () => { again++; });
   await settle();
   expect(attempts).toBe(2);
+  expect(again).toBe(1);
   // A read that fails counts as "not attached".
   const failing: Record<symbol, unknown> = {};
   installOnce(failing, marker, async () => { throw new Error("storage"); });
   await settle();
   expect(failing[marker]).toBeUndefined();
+});
+
+test("an open page hears the extension is back only while it is the chosen server's top page (#784)", () => {
+  const origin = "https://product.example.test";
+  const announced: unknown[] = [];
+  const pageWindow = { location: { origin }, get top() { return this; }, postMessage(data: unknown) { announced.push(data); } };
+  expect(announcePresent(pageWindow as never, undefined)).toBe(false);
+  expect(announcePresent(pageWindow as never, "https://other.example.test")).toBe(false);
+  expect(announcePresent({ ...pageWindow, top: {} } as never, origin)).toBe(false);
+  expect(announced).toEqual([]);
+  expect(announcePresent(pageWindow as never, origin)).toBe(true);
+  expect(announced).toEqual([{ channel: EXTENSION_CHANNEL, present: true }]);
 });
