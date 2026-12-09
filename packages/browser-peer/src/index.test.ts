@@ -9,8 +9,10 @@ import {
   MAX_MESSAGE_BYTES,
   MAX_RELAY_CONTROL_BYTES,
   MAX_RELAY_DATAGRAM_BYTES,
+  fetchNodePin,
   MeshPeerSocket,
   openMeshPeerSocket,
+  OUTBOX_FLUSH_BYTES,
   parseRelayFrames,
   PROOF_DOMAIN_LABEL,
   proofCommitment,
@@ -79,6 +81,31 @@ describe("browser-peer hardening (#580)", () => {
     expect(Array.from(toUint8Array(src.buffer) ?? [])).toEqual([10, 20, 30, 40]);
     expect(Array.from(toUint8Array(src.subarray(1, 3)) ?? [])).toEqual([20, 30]);
     expect(toUint8Array("text-not-binary")).toBeUndefined();
+  });
+
+  test("fetchNodePin asks for one host and refuses a refusal or a malformed key", async () => {
+    const b64 = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes));
+    const host = "0b6f3a4e-2a43-4f61-9a3b-0c1d2e3f4a5b";
+    let asked = "";
+    const answer = (status: number, body: unknown): typeof fetch =>
+      ((url: string | URL | Request) => {
+        asked = String(url);
+        return Promise.resolve(new Response(JSON.stringify(body), { status }));
+      }) as typeof fetch;
+    const good = { host_id: b64(nodeHostId), identity: b64(nodeIdentity) };
+    const pin = await fetchNodePin(host, { serverOrigin: "https://test.example", fetchImpl: answer(200, good) });
+    expect(asked).toBe(`https://test.example/v1/mesh/browser-pin?host_id=${host}`);
+    expect(pin.nodeHostId.length).toBe(16);
+    expect(pin.nodeIdentity.length).toBe(1984);
+    await expect(
+      fetchNodePin(host, { serverOrigin: "https://test.example", fetchImpl: answer(403, {}) }),
+    ).rejects.toThrow(/refused \(403\)/);
+    await expect(
+      fetchNodePin(host, {
+        serverOrigin: "https://test.example",
+        fetchImpl: answer(200, { ...good, identity: b64(new Uint8Array(32)) }),
+      }),
+    ).rejects.toThrow(/malformed/);
   });
 
   test("openMeshPeerSocket refuses before any request without the node's roster identity pin", async () => {
@@ -231,6 +258,154 @@ describe("browser-peer hardening (#580)", () => {
     );
     sock.send(new Uint8Array([1, 2, 3]));
     expect(closedCodes).toEqual([4008]);
+  });
+
+  test("MeshPeerSocket joins the messages of one task into one encrypted message, in order (#580)", async () => {
+    const sent: number[][] = [];
+    const encrypted: number[][] = [];
+    const ws = {
+      readyState: 1, bufferedAmount: 0, onmessage: null, onclose: null, onerror: null,
+      send(data: Uint8Array) { sent.push([...data]); },
+      close() {},
+    } as unknown as WebSocket;
+    // The fake tunnel returns one length-prefixed "datagram" holding the plaintext it was given.
+    const fakePeer = {
+      free() {},
+      send_message(bytes: Uint8Array) {
+        encrypted.push([...bytes]);
+        return Uint8Array.from([0, bytes.length, ...bytes]);
+      },
+    } as never;
+    const sock = new MeshPeerSocket(ws, fakePeer, { free() {} } as never, 7, { memory: { buffer: new ArrayBuffer(8) } } as never,
+      { leaseMs: 1, relayConnectMs: 1, handshakeMs: 1 }, new Uint8Array(0));
+    // The caller reuses its buffer straight after send(), as MuxConnection does.
+    const scratch = new Uint8Array([1, 2]);
+    sock.send(scratch);
+    scratch.set([9, 9]);
+    sock.send(new Uint8Array([3]));
+    expect(encrypted).toEqual([]);
+    await Promise.resolve();
+    expect(encrypted).toEqual([[1, 2, 3]]);
+    expect(sent.length).toBe(1);
+    // A queue that reaches one segment leaves at once, without waiting for the microtask.
+    sock.send(new Uint8Array(OUTBOX_FLUSH_BYTES));
+    expect(encrypted.length).toBe(2);
+    // close() sends what was queued before closing.
+    sock.send(new Uint8Array([4]));
+    sock.close();
+    expect(encrypted[2]).toEqual([4]);
+  });
+
+  test("MeshPeerSocket never joins messages past one segment; a large message goes alone (#580)", async () => {
+    const encrypted: number[][] = [];
+    const ws = {
+      readyState: 1, bufferedAmount: 0, onmessage: null, onclose: null, onerror: null,
+      send() {},
+      close() {},
+    } as unknown as WebSocket;
+    const fakePeer = {
+      free() {},
+      send_message(bytes: Uint8Array) {
+        encrypted.push([...bytes]);
+        return Uint8Array.from([bytes.length >> 8, bytes.length & 0xff, ...bytes]);
+      },
+    } as never;
+    const sock = new MeshPeerSocket(ws, fakePeer, { free() {} } as never, 7, { memory: { buffer: new ArrayBuffer(8) } } as never,
+      { leaseMs: 1, relayConnectMs: 1, handshakeMs: 1 }, new Uint8Array(0));
+    // Two messages that each fit a segment but not together: the first leaves before the second joins.
+    const half = Math.floor(OUTBOX_FLUSH_BYTES / 2) + 10;
+    sock.send(new Uint8Array(half).fill(1));
+    sock.send(new Uint8Array(half).fill(2));
+    await Promise.resolve();
+    expect(encrypted.map((m) => m.length)).toEqual([half, half]);
+    expect(encrypted[0]!.every((b) => b === 1) && encrypted[1]!.every((b) => b === 2)).toBe(true);
+    // A small message then a large one: the small one leaves first, the large one alone, in order.
+    encrypted.length = 0;
+    sock.send(new Uint8Array([7]));
+    sock.send(new Uint8Array(3 * OUTBOX_FLUSH_BYTES).fill(8));
+    expect(encrypted.map((m) => m.length)).toEqual([1, 3 * OUTBOX_FLUSH_BYTES]);
+    await Promise.resolve();
+    expect(encrypted.length).toBe(2);
+    expect(encrypted.every((m) => m.length <= OUTBOX_FLUSH_BYTES || m.every((b) => b === 8))).toBe(true);
+  });
+
+  test("MeshPeerSocket closes cleanly when sending its queue fails, in the microtask or in close() (#580)", async () => {
+    /** A socket whose tunnel (or relay) throws on send, recording frees and close codes. */
+    const failing = (where: "tunnel" | "relay") => {
+      const state = { peerFreed: false, keyFreed: false, closes: [] as number[] };
+      const ws = {
+        readyState: 1, bufferedAmount: 0, onmessage: null, onclose: null, onerror: null,
+        send() { if (where === "relay") throw new Error("relay gone"); },
+        close() {},
+      } as unknown as WebSocket;
+      const peer = {
+        free() { state.peerFreed = true; },
+        send_message(bytes: Uint8Array) {
+          if (where === "tunnel") throw new Error("MessageTooLarge");
+          return Uint8Array.from([0, bytes.length, ...bytes]);
+        },
+      } as never;
+      const sock = new MeshPeerSocket(ws, peer, { free() { state.keyFreed = true; } } as never, 7,
+        { memory: { buffer: new ArrayBuffer(8) } } as never, { leaseMs: 1, relayConnectMs: 1, handshakeMs: 1 }, new Uint8Array(0));
+      sock.onclose = (event) => state.closes.push(event.code);
+      return { sock, state };
+    };
+    for (const where of ["tunnel", "relay"] as const) {
+      // In the microtask: nothing throws out of it, and the socket ends instead of staying stuck open.
+      const queued = failing(where);
+      queued.sock.send(new Uint8Array([1]));
+      await Promise.resolve();
+      expect(queued.state.closes).toEqual([4011]);
+      expect(queued.sock.readyState).toBe(MeshPeerSocket.CLOSED);
+      expect(queued.state.peerFreed && queued.state.keyFreed).toBe(true);
+      // In close(): it does not throw, frees the WASM objects and reports one close.
+      const closing = failing(where);
+      closing.sock.send(new Uint8Array([2]));
+      expect(() => closing.sock.close(1000, "done")).not.toThrow();
+      expect(closing.state.closes).toEqual([4011]);
+      expect(closing.state.peerFreed && closing.state.keyFreed).toBe(true);
+      await Promise.resolve();
+      expect(closing.state.closes).toEqual([4011]);
+    }
+  });
+
+  test("MeshPeerSocket keeps one pending flush and drops its queue when the relay closes it (#580)", async () => {
+    const encrypted: number[][] = [];
+    const ws = {
+      readyState: 1, bufferedAmount: 0, onmessage: null, onclose: null as ((event: CloseEvent) => void) | null, onerror: null,
+      send() {},
+      close() {},
+    };
+    const fakePeer = {
+      free() {},
+      send_message(bytes: Uint8Array) {
+        encrypted.push([...bytes]);
+        return Uint8Array.from([bytes.length >> 8, bytes.length & 0xff, ...bytes]);
+      },
+    } as never;
+    const sock = new MeshPeerSocket(ws as unknown as WebSocket, fakePeer, { free() {} } as never, 7,
+      { memory: { buffer: new ArrayBuffer(8) } } as never, { leaseMs: 1, relayConnectMs: 1, handshakeMs: 1 }, new Uint8Array(0));
+    const realQueue = globalThis.queueMicrotask;
+    let scheduled = 0;
+    globalThis.queueMicrotask = (callback) => { scheduled += 1; realQueue(callback); };
+    try {
+      // A segment-sized send flushes early while the first microtask is still pending; the next
+      // small send rides that same microtask instead of scheduling another.
+      sock.send(new Uint8Array([1]));
+      sock.send(new Uint8Array(OUTBOX_FLUSH_BYTES));
+      sock.send(new Uint8Array([2]));
+      await Promise.resolve();
+      expect(scheduled).toBe(1);
+      expect(encrypted.map((m) => m.length)).toEqual([1, OUTBOX_FLUSH_BYTES, 1]);
+    } finally {
+      globalThis.queueMicrotask = realQueue;
+    }
+    // The relay ends the socket with a message still queued: the queue is let go at once.
+    sock.send(new Uint8Array([3]));
+    ws.onclose?.(new CloseEvent("close", { code: 1006 }));
+    expect((sock as unknown as { outbox: Uint8Array[] }).outbox.length).toBe(0);
+    await Promise.resolve();
+    expect(encrypted.length).toBe(3);
   });
 });
 

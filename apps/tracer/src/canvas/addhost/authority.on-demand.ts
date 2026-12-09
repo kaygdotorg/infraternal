@@ -52,6 +52,7 @@ export async function deriveCaKey(dek: Uint8Array, salt: Uint8Array, member: str
 /** Shown when a passkey proves who you are but cannot give the secret that unlocks your account key (#153). */
 const NO_PRF = "This passkey signed you in, but it can't unlock host connections from here. Try again where your passkey app works directly, such as its browser extension or your own computer, instead of scanning a QR code.";
 
+/** Sets up or unlocks host connections with the administrator's passkey: the passkey opens the account's key in this browser, and only a key derived for this administrator and membership generation goes to the server. Every secret is zeroed before it returns. Throws a `ServiceError` worded for the person. */
 export async function unlockAuthority(): Promise<void> {
   // Bootstrap chooses setup for a fresh server and ordinary unlock for retained trust.
   const start = await post<CaStart>("bootstrap/start", {});
@@ -70,7 +71,7 @@ export async function unlockAuthority(): Promise<void> {
     const wraps = await auth.post<StoredWrap[]>("wraps", {});
     const keyId = auth.base64url(auth.copyBytes(assertion.rawId, "rawId"));
     const entry = wraps.find((wrap) => wrap.kind === "passkey" && wrap.key_id === keyId);
-    if (!entry?.prf_input || !entry.wrap) throw new ServiceError("This passkey cannot unlock your account key. Sign in with an administrator passkey and try again.");
+    if (!entry?.prf_input || !entry.wrap) throw new ServiceError("This passkey cannot unlock host connections. Sign in with an administrator passkey and try again.");
     input = auth.decodeBase64url(entry.prf_input);
     prf = auth.prfFrom(assertion);
     const requested = publicKey.extensions && (publicKey.extensions as { prf?: unknown }).prf;

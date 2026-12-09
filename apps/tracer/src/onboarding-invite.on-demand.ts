@@ -115,7 +115,7 @@ export async function mountInvitedPerson(host: HTMLElement, token: string, joine
 
   /** Ask for a fresh authenticator and commit only after the recovery words are saved. */
   function passkey(): void {
-    step(1, "Create your passkey", "Use Face ID, Touch ID or a security key. Your passkey protects your account key.");
+    step(1, "Create your passkey", "Use Face ID, Touch ID or a security key. No password to remember.");
     back.hidden = false;
     back.onclick = details;
     action("Create passkey", async () => {

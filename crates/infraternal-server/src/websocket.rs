@@ -515,6 +515,19 @@ impl WebSocketState {
         self
     }
 
+    /// The enrolled hosts this state reaches, for the browser mesh lease and pin routes (#580).
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    pub(crate) fn remote_hosts(&self) -> &crate::remote_runtime::RemoteHosts {
+        &self.remote_hosts
+    }
+
+    /// Whether `user` may use `host` for terminals; any lookup failure answers `false`, so a
+    /// browser learns nothing about a host it does not own.
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    pub(crate) async fn owns_host(&self, user: &str, host: uuid::Uuid) -> bool {
+        owns_remote_host(self, user, host).await.is_ok()
+    }
+
     /// Stop the background rule engine, for a test that drives one SQLite
     /// connection by hand and must be the only reader on it: the engine's own
     /// queries would otherwise take the progress callback the test arms for its read.
@@ -1400,6 +1413,8 @@ pub(crate) mod remote_host_access;
 mod session_permit;
 #[cfg(feature = "remote")]
 use remote_host_access::owns_remote_host;
+#[cfg(all(feature = "remote", feature = "mesh"))]
+pub(crate) use session_permit::browser_terminal;
 
 #[cfg(feature = "ssh")]
 mod login_preparation;

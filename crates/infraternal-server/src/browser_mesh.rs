@@ -8,21 +8,33 @@
 //!
 //! ## Route mounting & live revocation (CE J1689 P1 #1, #3)
 //!
-//! Default server startup does **not** mount these routes while the lease gate fails closed and
-//! the Developer switch is off. When mounted (in tests or once J1527 and the separate relay role
-//! are wired):
+//! The server mounts these routes; a browser uses them only behind Settings → Developer →
+//! Browser mesh peer (D423) until the owner turns the path on by default.
 //! - `POST /v1/mesh/browser-lease` enforces update freeze (`crate::update_activity::frozen()`),
 //!   same-origin, authenticated session cookie, verified [`ClientAddress`], explicit refusal of
-//!   the server's own embedded host (until the owner settles the D427 embedded-key boundary), and
-//!   fails closed with `503 Service Unavailable` until J1527 is joined.
+//!   the server's own embedded host (until the owner settles the D427 embedded-key boundary),
+//!   then the checks of a terminal open on the server path
+//!   ([`crate::websocket::browser_terminal`]). It hands the grant to the target node over its
+//!   leg B (`browser_peer.open`), links the node into the relay table, and signs the lease. A
+//!   host whose infraternal agent is offline or does not serve browser peers gets `503`.
+//! - `GET /v1/mesh/browser-pin` returns the target node's composite browser identity key,
+//!   which the node reported over its authenticated leg B, so the tab can pin it before it asks
+//!   for a lease (the lease response never carries it).
 //! - `GET /v1/mesh/browser-relay` requires a live authenticated session cookie before upgrade,
 //!   subscribes to `Auth::revocation_events` atomically before re-checking the session (so real
 //!   `Auth::logout`, account removal, and permission withdrawal close live streams immediately),
 //!   passes the verified `(account_id, session_id)` scope into `StreamAcceptor::serve_browser`,
 //!   and forwards opaque `WireGuard` ciphertext only.
 
-// Routes stay intentionally unmounted on default startup until J1527 is joined (CE J1689 P1 #1).
-#![cfg_attr(not(test), allow(dead_code))]
+//!
+//! ## Node carriage (#580 U6/N1)
+//!
+//! The relay table lives in this process. Each target node is attached to it once as a
+//! [`infraternal_plugin_relay::relay::LocalRelayPeer`] under its host id, and a
+//! [`NodeBridge`] task copies each linked pair's datagrams between that peer and the node's
+//! leg-B connection ([`infraternal_protocol::Frame::BrowserPeer`]). The bridge sees only the
+//! post-quantum handshake fragments and `WireGuard` ciphertext. WSS and leg B are both ordered
+//! and reliable, so nothing is lost between the browser and the node on this route.
 
 use crate::{auth::Auth, runtime::ClientAddress, websocket::session_cookie};
 use axum::{
@@ -40,7 +52,13 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{Sink, Stream};
 use infraternal_plugin_relay::{
     browser_lease::{BrowserLeaseIssuer, BrowserLeaseVerifier},
-    relay::{BrowserAdmissionScope, Limits, StreamAcceptor},
+    relay::{BrowserAdmissionScope, Limits, LocalRelayPeer, StreamAcceptor},
+    wire::{HostId, Token},
+};
+#[cfg(feature = "remote")]
+use infraternal_plugin_relay::{
+    relay::LocalRelayEvent,
+    wire::{LinkId, Notice},
 };
 use rand::random;
 use serde::Deserialize;
@@ -133,21 +151,31 @@ impl Drop for AccountStreamGuard {
 /// Shared state for browser mesh lease gating and ciphertext-only relay admission.
 pub(crate) struct BrowserMeshState {
     auth: Auth,
-    #[cfg_attr(not(test), allow(dead_code))]
     issuer: BrowserLeaseIssuer,
     verifier: Arc<BrowserLeaseVerifier>,
     relay: StreamAcceptor,
     account_streams: Arc<AccountStreamLimiter>,
     /// Optional local embedded host ID explicitly refused on this route until D427 settles it.
     local_embedded_host_id: Option<String>,
+    /// The terminal checks and enrolled hosts; without them every lease fails closed (`503`).
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    terminals: Option<crate::websocket::WebSocketState>,
+    /// One relay bridge per target node, created on its first lease and gone once idle.
+    bridges: Bridges,
 }
+
+/// Each node's relay bridge by host id. The bridge tasks hold it too, so one that carries no
+/// pair any more removes itself (and its place in the relay table) instead of lingering.
+type Bridges = Arc<Mutex<HashMap<[u8; 16], NodeBridge>>>;
+
+/// Numbers bridges, so an idle one removes only its own registry entry.
+static NEXT_BRIDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl BrowserMeshState {
     /// Create browser mesh relay state with no `WireGuard` keys and a ciphertext-only relay table.
     ///
     /// # Errors
     /// Returns an I/O error if the composite lease-signing key cannot be generated.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(auth: Auth, local_embedded_host_id: Option<String>) -> io::Result<Self> {
         let deployment_id: [u8; 16] = random();
         let issuer = BrowserLeaseIssuer::generate(deployment_id, RELAY_AUDIENCE.to_owned())?;
@@ -160,19 +188,102 @@ impl BrowserMeshState {
             relay,
             account_streams: Arc::new(AccountStreamLimiter::default()),
             local_embedded_host_id,
+            #[cfg(all(feature = "remote", feature = "mesh"))]
+            terminals: None,
+            bridges: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Check terminals and reach enrolled hosts through `terminals`, so leases can be issued.
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    pub(crate) fn with_terminals(mut self, terminals: crate::websocket::WebSocketState) -> Self {
+        self.terminals = Some(terminals);
+        self
+    }
+
+    /// Hand a new pair to the relay bridge of `host`, starting one when the host has none (or its
+    /// last one stopped). The lookup and the hand-off happen under the registry lock, which an
+    /// idle bridge also holds while it stops, so a pair is never handed to a bridge that is
+    /// leaving. Returns the bridge carrying the pair, or `None` when the relay had no place for
+    /// the host or the bridge no room for the command.
+    #[cfg(feature = "remote")]
+    fn add_pair(
+        &self,
+        host: [u8; 16],
+        token: Token,
+        link: u32,
+        agent: crate::embedded::EmbeddedAgent,
+        from_node: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        holder: Holder,
+    ) -> Option<NodeBridge> {
+        // The host's login rules, re-read for every pair each time a revision is applied.
+        let rules = self.terminals.as_ref().map(|terminals| {
+            let ends = Arc::clone(terminals.remote_hosts().grant_keys().ends());
+            RuleWatch {
+                applied: ends.subscribe_applied(),
+                ends,
+            }
+        });
+        let mut bridges = self
+            .bridges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bridge = match bridges.get(&host) {
+            Some(bridge) if !bridge.commands.is_closed() => bridge.clone(),
+            _ => {
+                let peer = self.relay.attach_local_peer(HostId(host))?;
+                let bridge = NodeBridge::start(peer, Arc::clone(&self.bridges), host, rules);
+                bridges.insert(host, bridge.clone());
+                bridge
+            }
+        };
+        bridge
+            .commands
+            .try_send(BridgeCommand::Add {
+                token,
+                link,
+                agent,
+                from_node,
+                holder,
+            })
+            .ok()?;
+        Some(bridge)
     }
 }
 
-/// Mount browser mesh routes with an explicit [`BrowserMeshState`] (unmounted on default startup
-/// until J1527 and the separate relay role are wired; used by focused route tests).
-#[cfg_attr(not(test), allow(dead_code))]
+/// Mount browser mesh routes with an explicit [`BrowserMeshState`].
 pub(crate) fn router_with_state(state: Arc<BrowserMeshState>) -> Router {
     Router::new()
         .route(BROWSER_LEASE_PATH, post(issue_lease))
         .route(BROWSER_RELAY_PATH, get(upgrade_relay))
+        .route(BROWSER_PIN_PATH, get(node_pin))
         .with_state(state)
 }
+
+/// Public path for reading a target node's browser identity key to pin.
+pub const BROWSER_PIN_PATH: &str = "/v1/mesh/browser-pin";
+
+/// The browser's address inside its private per-link tunnel (never a mesh address).
+const LINK_BROWSER_IPV4: Ipv4Addr = Ipv4Addr::new(169, 254, 81, 2);
+/// The node's address inside the private per-link tunnel.
+const LINK_NODE_IPV4: Ipv4Addr = Ipv4Addr::new(169, 254, 81, 1);
+/// Lease lifetime: long enough for the browser to connect, short enough to bound replay.
+const LEASE_TTL_SECS: i64 = 60;
+/// Time a node's agent has to answer `browser_peer.open` or `browser_peer.identity`.
+const NODE_CALL_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+/// Time a lease's pair has to link on the relay before the bridge gives the node link up.
+const LINK_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+/// Node datagrams queued for one browser while its relay stream has no room. A browser that lets
+/// this fill has stopped reading; its pair is unlinked so it cannot hold up the bridge's other
+/// pairs (each at most 1,500 bytes, so at most ~384 KiB per pair).
+const TO_BROWSER_QUEUE: usize = 256;
+
+/// Leases issued and datagrams carried, for the proof counters and the operator log.
+pub(crate) static LEASES_ISSUED: AtomicUsize = AtomicUsize::new(0);
+/// Datagrams the bridges carried from browsers to nodes.
+pub(crate) static DATAGRAMS_TO_NODES: AtomicUsize = AtomicUsize::new(0);
+/// Datagrams the bridges carried from nodes to browsers.
+pub(crate) static DATAGRAMS_TO_BROWSERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Request body for `POST /v1/mesh/browser-lease`.
 #[derive(Deserialize)]
@@ -182,8 +293,12 @@ struct LeaseRequest {
     /// Base64-encoded `SHA-256(PROOF_DOMAIN || secret)` of the browser's one-time relay connection
     /// secret (D434: a hash commitment instead of a classical browser signature).
     proof_commitment: String,
-    /// Optional target host identifier; the server's own embedded host is explicitly refused.
+    /// Target host identifier (a UUID); the server's own embedded host is explicitly refused.
     target_host_id: Option<String>,
+    /// An existing session on that host to attach instead of opening a new shell (a tab that
+    /// wakes or reconnects its terminal over the mesh).
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 /// Derive a canonical 16-byte scope identifier from a domain label and server-side string ID.
@@ -198,8 +313,13 @@ pub(crate) fn derive_scope_id(domain: &[u8], value: &str) -> [u8; 16] {
     out
 }
 
-/// Gate `POST /v1/mesh/browser-lease` behind standard request checks, update freeze, embedded-host
-/// refusal, and the fail-closed node authority boundary until J1527 is joined.
+/// The answer to a refused lease: one status, one fixed message, nothing about which check.
+fn refused(status: StatusCode) -> Response {
+    (status, Json(json!({ "error": "browser mesh unavailable" }))).into_response()
+}
+
+/// Gate `POST /v1/mesh/browser-lease` behind standard request checks, update freeze and
+/// embedded-host refusal, then the terminal checks; hand the grant to the node and sign the lease.
 async fn issue_lease(
     State(state): State<Arc<BrowserMeshState>>,
     headers: HeaderMap,
@@ -227,14 +347,17 @@ async fn issue_lease(
     let Ok(now) = unix_seconds() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Ok(_session) = state.auth.session(token, now).await else {
+    let Ok(session) = state.auth.session(token, now).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let _source_ip = resolve_source_ip(client_addr, connect);
 
-    if decode_key32(&body.wg_public_key).is_err() || decode_key32(&body.proof_commitment).is_err() {
+    let (Ok(wg_public_key), Ok(commitment)) = (
+        decode_key32(&body.wg_public_key),
+        decode_key32(&body.proof_commitment),
+    ) else {
         return StatusCode::BAD_REQUEST.into_response();
-    }
+    };
 
     // Refuse the server's own embedded host until the owner settles the D427 key-ownership
     // boundary (it stays on the D432 server fallback path).
@@ -248,13 +371,681 @@ async fn issue_lease(
         )
             .into_response();
     }
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    {
+        let Some(terminals) = state.terminals.as_ref() else {
+            return refused(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let Some(Ok(host)) = body.target_host_id.as_deref().map(uuid::Uuid::parse_str) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let attach = match body.session_id.as_deref().map(uuid::Uuid::parse_str) {
+            None => None,
+            Some(Ok(session)) => Some(session),
+            Some(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        let lease = Lease {
+            user: &session.user_id,
+            token,
+            host,
+            attach,
+            wg_public_key,
+            commitment,
+        };
+        match issue_for_node(&state, terminals, lease).await {
+            Ok(body) => return Json(body).into_response(),
+            Err(status) => return refused(status),
+        }
+    }
+    // Without the remote host runtime there is no node to reach.
+    #[allow(unreachable_code)]
+    {
+        let _ = (session, wg_public_key, commitment);
+        refused(StatusCode::SERVICE_UNAVAILABLE)
+    }
+}
 
-    // Fail closed until the node-side `BrowserSessionAuthority` (J1527) is joined.
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({ "error": "browser mesh node session authority unavailable" })),
+/// What one lease request asks for, after the request checks.
+#[cfg(all(feature = "remote", feature = "mesh"))]
+struct Lease<'a> {
+    user: &'a str,
+    token: &'a str,
+    host: uuid::Uuid,
+    attach: Option<uuid::Uuid>,
+    wg_public_key: [u8; 32],
+    commitment: [u8; 32],
+}
+
+/// The node's answer to `browser_peer.open`: its link number and per-link `WireGuard` key.
+#[cfg(all(feature = "remote", feature = "mesh"))]
+#[derive(Deserialize)]
+struct Opened {
+    link: u32,
+    node_wg: String,
+}
+
+/// The node's answer to `browser_peer.identity`: its base64 composite public key.
+#[cfg(all(feature = "remote", feature = "mesh"))]
+#[derive(Deserialize)]
+struct Identity {
+    identity: String,
+}
+
+/// Check the terminal, open the node's link, bridge it, and sign the lease.
+#[cfg(all(feature = "remote", feature = "mesh"))]
+async fn issue_for_node(
+    state: &BrowserMeshState,
+    terminals: &crate::websocket::WebSocketState,
+    lease: Lease<'_>,
+) -> Result<serde_json::Value, StatusCode> {
+    let host = lease.host;
+    // Read before the checks below: a revision applied after this point is re-checked when the
+    // pair reaches its bridge.
+    let revision = *terminals
+        .remote_hosts()
+        .grant_keys()
+        .ends()
+        .subscribe_applied()
+        .borrow();
+    let terminal =
+        crate::websocket::browser_terminal(terminals, lease.user, lease.token, host, lease.attach)
+            .await
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+    let agent = terminals
+        .remote_hosts()
+        .actor(host)
+        .await
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let pair_token: [u8; 16] = random();
+    let grant = serde_json::to_vec(&json!({
+        "person": terminal.person,
+        "session": terminal.session,
+        // An attach lease must not start a shell: the node enforces this flag.
+        "opens": terminal.opens,
+        "account": terminal.account,
+        "login": terminal.login,
+        "browser_wg": BASE64.encode(lease.wg_public_key),
+        "target_host": host,
+        "pair_token": BASE64.encode(pair_token),
+        "browser_ipv4": LINK_BROWSER_IPV4,
+        "node_ipv4": LINK_NODE_IPV4,
+    }))
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let reply = tokio::time::timeout(
+        NODE_CALL_TIME,
+        agent.call("browser_peer.open".into(), grant),
     )
-        .into_response()
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let opened: Opened =
+        serde_json::from_slice(&reply).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let node_wg = decode_key32(&opened.node_wg).map_err(|()| StatusCode::SERVICE_UNAVAILABLE)?;
+    let close_node = |agent: crate::embedded::EmbeddedAgent, link: u32| async move {
+        let input = serde_json::to_vec(&json!({ "link": link })).unwrap_or_default();
+        agent.forget_browser_link(link);
+        let _ = tokio::time::timeout(
+            NODE_CALL_TIME,
+            agent.call("browser_peer.close".into(), input),
+        )
+        .await;
+    };
+    let from_node = agent.browser_link(opened.link);
+    let Some(bridge) = state.add_pair(
+        host.into_bytes(),
+        Token(pair_token),
+        opened.link,
+        agent.clone(),
+        from_node,
+        Holder {
+            person: lease.user.to_owned(),
+            session: terminal.session,
+            revision,
+        },
+    ) else {
+        close_node(agent, opened.link).await;
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let account_id = derive_scope_id(b"infraternal.browser.account.v1", lease.user);
+    let session_id = derive_scope_id(b"infraternal.browser.session.v1", lease.token);
+    let browser_peer: [u8; 16] = random();
+    let Ok((payload, signed)) = state.issuer.issue(
+        account_id,
+        session_id,
+        HostId(host.into_bytes()),
+        pair_token,
+        HostId(browser_peer),
+        lease.wg_public_key,
+        lease.commitment,
+        LEASE_TTL_SECS,
+    ) else {
+        bridge.remove(Token(pair_token));
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    LEASES_ISSUED.fetch_add(1, Ordering::Relaxed);
+    // Ids and counts only: no key, token, secret or terminal byte is logged.
+    eprintln!(
+        "Browser mesh lease issued: host {host}, link {}, session {}, {} (leases {})",
+        opened.link,
+        terminal.session,
+        if terminal.opens {
+            "new shell"
+        } else {
+            "attach"
+        },
+        LEASES_ISSUED.load(Ordering::Relaxed),
+    );
+    Ok(json!({
+        "lease": BASE64.encode(signed),
+        "pair_token": BASE64.encode(pair_token),
+        "target_host_id": BASE64.encode(host.into_bytes()),
+        "server_wg_public_key": BASE64.encode(node_wg),
+        "browser_ipv4": LINK_BROWSER_IPV4.to_string(),
+        "server_ipv4": LINK_NODE_IPV4.to_string(),
+        "relay_path": BROWSER_RELAY_PATH,
+        "expires_at": payload.expires_at,
+        "session_id": terminal.session,
+    }))
+}
+
+/// The `host_id` value of a `GET /v1/mesh/browser-pin` query (a UUID needs no percent decoding).
+fn pin_host(query: Option<&str>) -> Option<&str> {
+    query?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("host_id="))
+}
+
+/// Return the target node's composite browser identity key for the signed-in owner of the
+/// host, as the node reported it over its authenticated leg B. The tab pins this key before it
+/// asks for a lease; the lease response never carries it, so a lease cannot name a node key the
+/// tab did not already pin. (Interim source until the D449 roster reaches the tab, #580 U5.)
+async fn node_pin(
+    State(state): State<Arc<BrowserMeshState>>,
+    headers: HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Response {
+    let Some(host_id) = pin_host(query.as_deref()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(token) = session_cookie(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(now) = unix_seconds() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(session) = state.auth.session(token, now).await else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if state.local_embedded_host_id.as_deref() == Some(host_id) {
+        return refused(StatusCode::FORBIDDEN);
+    }
+    #[cfg(all(feature = "remote", feature = "mesh"))]
+    {
+        let Some(terminals) = state.terminals.as_ref() else {
+            return refused(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let Ok(host) = uuid::Uuid::parse_str(host_id) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if !terminals.owns_host(&session.user_id, host).await {
+            return refused(StatusCode::FORBIDDEN);
+        }
+        let Some(agent) = terminals.remote_hosts().actor(host).await else {
+            return refused(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let reply = tokio::time::timeout(
+            NODE_CALL_TIME,
+            agent.call("browser_peer.identity".into(), b"{}".to_vec()),
+        )
+        .await;
+        let Some(identity) = reply
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|reply| serde_json::from_slice::<Identity>(&reply).ok())
+            .filter(|identity| {
+                BASE64
+                    .decode(&identity.identity)
+                    .is_ok_and(|key| key.len() == infraternal_sig::PUBLIC_KEY_BYTES)
+            })
+        else {
+            return refused(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        return Json(json!({
+            "host_id": BASE64.encode(host.into_bytes()),
+            "identity": identity.identity,
+        }))
+        .into_response();
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = session;
+        refused(StatusCode::SERVICE_UNAVAILABLE)
+    }
+}
+
+/// What the bridge task of one node is asked to do.
+enum BridgeCommand {
+    /// Carry a new pair: request `token` on the relay and copy its datagrams to and from the
+    /// node's `link` on `agent`.
+    #[cfg(feature = "remote")]
+    Add {
+        token: Token,
+        link: u32,
+        agent: crate::embedded::EmbeddedAgent,
+        from_node: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        holder: Holder,
+    },
+    /// Stop carrying `token` before it linked (its lease could not be signed).
+    Remove(Token),
+}
+
+/// Whose terminal a pair carries, so the bridge can ask whether the host's login rules still
+/// allow it (#580 Q4).
+#[cfg(feature = "remote")]
+#[derive(Clone)]
+pub(crate) struct Holder {
+    /// The signed-in person (their user id).
+    pub(crate) person: String,
+    /// The terminal session the link opened or attached.
+    pub(crate) session: uuid::Uuid,
+    /// The rule revision already applied when the lease began its checks. A pair that reaches
+    /// its bridge after a newer one was applied is checked again at once, so a rule withdrawn
+    /// while the lease was being issued is never missed.
+    pub(crate) revision: i64,
+}
+
+/// The login rules a bridge follows: a receiver that changes each time a rule revision has been
+/// applied, and the record that answers whether a person may still use a shell's account.
+#[cfg(feature = "remote")]
+pub(crate) struct RuleWatch {
+    /// Changes once per applied revision (`NodeEnds::subscribe_applied`).
+    pub(crate) applied: tokio::sync::watch::Receiver<i64>,
+    /// Answers `account_verdict`, the same question the server path asks of its terminals.
+    pub(crate) ends: Arc<crate::node_sign_in::NodeEnds>,
+}
+
+/// The relay bridge of one target node: its handle.
+#[derive(Clone)]
+pub(crate) struct NodeBridge {
+    commands: tokio::sync::mpsc::Sender<BridgeCommand>,
+    /// This bridge's number, so it removes only its own entry from `Bridges`.
+    id: u64,
+}
+
+impl NodeBridge {
+    /// Start the bridge task that owns `peer`, the node's place in the relay table, as the
+    /// bridge of `host` in `registry` (which the task leaves once it carries no pair). With
+    /// `rules`, every applied login-rule revision ends the pairs the rules no longer allow.
+    #[cfg(feature = "remote")]
+    fn start(
+        peer: LocalRelayPeer,
+        registry: Bridges,
+        host: [u8; 16],
+        rules: Option<RuleWatch>,
+    ) -> Self {
+        let (commands, receiver) = tokio::sync::mpsc::channel(64);
+        let id = NEXT_BRIDGE.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(run_bridge(peer, receiver, registry, host, id, rules));
+        Self { commands, id }
+    }
+
+    /// Ask the bridge to carry a new pair without the registry lock; `false` when the bridge is
+    /// gone or busy. Tests only: the server hands pairs over with `BrowserMeshState::add_pair`.
+    #[cfg(all(test, feature = "remote"))]
+    fn add(
+        &self,
+        token: Token,
+        link: u32,
+        agent: crate::embedded::EmbeddedAgent,
+        from_node: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        holder: Holder,
+    ) -> bool {
+        self.commands
+            .try_send(BridgeCommand::Add {
+                token,
+                link,
+                agent,
+                from_node,
+                holder,
+            })
+            .is_ok()
+    }
+
+    /// Stop carrying a pair that never linked.
+    fn remove(&self, token: Token) {
+        let _ = self.commands.try_send(BridgeCommand::Remove(token));
+    }
+}
+
+/// One pair the bridge carries.
+#[cfg(feature = "remote")]
+struct Pair {
+    /// The node's link for this pair.
+    link: u32,
+    /// The node's agent connection.
+    agent: crate::embedded::EmbeddedAgent,
+    /// The relay link once both ends asked for the token.
+    relay: Option<LinkId>,
+    /// The browser's own queue once linked; its writer task waits for the relay's room so the
+    /// bridge loop never does.
+    to_browser: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    /// Stops that writer task.
+    writer: Option<tokio::task::AbortHandle>,
+    /// Whose terminal this is, checked again whenever the host's login rules change.
+    holder: Holder,
+    /// When the pair must have linked by.
+    deadline: tokio::time::Instant,
+    /// Stops the task that reads the node's datagrams for this pair.
+    reader: tokio::task::AbortHandle,
+}
+
+/// Copy datagrams between the relay table and the node's links until no lease uses the bridge
+/// any more. Datagrams from a node reach the loop through one shared queue so the relay peer has
+/// one owner. With `rules`, each applied login-rule revision ends the pairs whose terminal the
+/// person's rules no longer allow, as the server path ends its own terminal streams (#580 Q4).
+#[cfg(feature = "remote")]
+async fn run_bridge(
+    mut peer: LocalRelayPeer,
+    mut commands: tokio::sync::mpsc::Receiver<BridgeCommand>,
+    registry: Bridges,
+    host: [u8; 16],
+    id: u64,
+    rules: Option<RuleWatch>,
+) {
+    {
+        let (to_relay, mut from_nodes) = tokio::sync::mpsc::channel::<(Token, Vec<u8>)>(512);
+        let mut pairs: HashMap<Token, Pair> = HashMap::new();
+        let mut by_relay: HashMap<u32, Token> = HashMap::new();
+        // Pairs a rule check found withdrawn. The checks run in their own task, so a slow
+        // database read never holds up the datagrams of other pairs.
+        let (withdraw, mut withdrawn) = tokio::sync::mpsc::channel::<Token>(64);
+        let (mut applied, ends) = match rules {
+            Some(rules) => (Some(rules.applied), Some(rules.ends)),
+            None => (None, None),
+        };
+        loop {
+            if pairs.is_empty() {
+                // Idle: leave unless a pair is already on its way. New pairs are handed over
+                // only under this lock, so once the queue is seen empty and closed here no
+                // pair can be lost. The relay place goes before the lock does, so the next
+                // lease for this host can attach a fresh bridge at once.
+                let mut bridges = registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if commands.is_empty() {
+                    commands.close();
+                    if bridges.get(&host).is_some_and(|bridge| bridge.id == id) {
+                        bridges.remove(&host);
+                    }
+                    drop(peer);
+                    drop(bridges);
+                    return;
+                }
+            }
+            let next_deadline = pairs
+                .values()
+                .filter(|pair| pair.relay.is_none())
+                .map(|pair| pair.deadline)
+                .min();
+            tokio::select! {
+                command = commands.recv() => match command {
+                    None => break,
+                    Some(BridgeCommand::Add { token, link, agent, mut from_node, holder }) => {
+                        if !peer.link(token) {
+                            close_pair(Pair { link, agent, relay: None, to_browser: None, writer: None, holder, deadline: tokio::time::Instant::now(), reader: tokio::spawn(async {}).abort_handle() });
+                            continue;
+                        }
+                        let forward = to_relay.clone();
+                        let reader = tokio::spawn(async move {
+                            while let Some(bytes) = from_node.recv().await {
+                                if forward.send((token, bytes)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            // The node's link ended (its agent left): say so once with an empty datagram.
+                            let _ = forward.send((token, Vec::new())).await;
+                        })
+                        .abort_handle();
+                        // A rule revision applied since the lease began its checks may already
+                        // withdraw this terminal: check it now rather than wait for the next one.
+                        if let (Some(applied), Some(ends)) = (applied.as_ref(), ends.as_ref())
+                            && *applied.borrow() != holder.revision
+                        {
+                            check_rules(Arc::clone(ends), host, vec![(token, holder.clone())], withdraw.clone());
+                        }
+                        pairs.insert(token, Pair { link, agent, relay: None, to_browser: None, writer: None, holder, deadline: tokio::time::Instant::now() + LINK_TIME, reader });
+                    }
+                    Some(BridgeCommand::Remove(token)) => {
+                        if let Some(pair) = pairs.remove(&token) {
+                            let _ = peer.unlink(token);
+                            close_pair(pair);
+                        }
+                    }
+                },
+                changed = async {
+                    match applied.as_mut() {
+                        Some(applied) => applied.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let (Ok(()), Some(ends)) = (changed, ends.as_ref()) else {
+                        // No rule engine any more: nothing will be applied again.
+                        applied = None;
+                        continue;
+                    };
+                    // The same question the server path asks of its terminal streams: does the
+                    // person's rule set, read now, still allow the account this shell runs as?
+                    // A verdict that could not be read changes nothing until the next revision.
+                    let checks: Vec<(Token, Holder)> =
+                        pairs.iter().map(|(token, pair)| (*token, pair.holder.clone())).collect();
+                    check_rules(Arc::clone(ends), host, checks, withdraw.clone());
+                }
+                Some(token) = withdrawn.recv() => {
+                    // The host's login rules no longer allow this terminal: end it, as the server
+                    // path ends a stream whose rule was withdrawn. The browser falls back, and
+                    // the server path refuses it under the same rules.
+                    if let Some(pair) = pairs.remove(&token) {
+                        if let Some(id) = pair.relay {
+                            by_relay.remove(&id.0);
+                        }
+                        eprintln!("Browser mesh link {} ended: the host's login rules changed", pair.link);
+                        let _ = peer.unlink(token);
+                        close_pair(pair);
+                    }
+                }
+                event = peer.recv() => match event {
+                    None => break,
+                    Some(LocalRelayEvent::Notice(Notice::Linked { token, id })) => {
+                        if let Some(pair) = pairs.get_mut(&token) {
+                            pair.relay = Some(id);
+                            by_relay.insert(id.0, token);
+                            let (queue, mut queued) = tokio::sync::mpsc::channel::<Vec<u8>>(TO_BROWSER_QUEUE);
+                            let sender = peer.sender();
+                            pair.writer = Some(
+                                tokio::spawn(async move {
+                                    while let Some(bytes) = queued.recv().await {
+                                        // Waits for this browser's room only; ends with the link.
+                                        if !sender.send_datagram_async(id, &bytes).await {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .abort_handle(),
+                            );
+                            pair.to_browser = Some(queue);
+                        }
+                    }
+                    Some(LocalRelayEvent::Notice(Notice::Unlinked { token })) => {
+                        // The browser's stream ended: sign-out, revocation, or the tab left.
+                        if let Some(pair) = pairs.remove(&token) {
+                            if let Some(id) = pair.relay {
+                                by_relay.remove(&id.0);
+                            }
+                            let _ = peer.unlink(token);
+                            close_pair(pair);
+                        }
+                    }
+                    Some(LocalRelayEvent::Datagram(frame)) => {
+                        let Some((head, body)) = frame.split_first_chunk::<4>() else { continue };
+                        let Some(pair) = by_relay.get(&u32::from_be_bytes(*head)).and_then(|token| pairs.get(token)) else { continue };
+                        if body.is_empty() || body.len() > infraternal_protocol::MAX_BROWSER_PEER_DATAGRAM {
+                            continue;
+                        }
+                        DATAGRAMS_TO_NODES.fetch_add(1, Ordering::Relaxed);
+                        // Waits for leg-B room: the relay's own queues bound what waits here.
+                        let _ = pair.agent.send_browser_datagram(pair.link, body.to_vec()).await;
+                    }
+                },
+                datagram = from_nodes.recv() => {
+                    let Some((token, bytes)) = datagram else { break };
+                    if bytes.is_empty() {
+                        if let Some(pair) = pairs.remove(&token) {
+                            if let Some(id) = pair.relay {
+                                by_relay.remove(&id.0);
+                            }
+                            let _ = peer.unlink(token);
+                            close_pair(pair);
+                        }
+                        continue;
+                    }
+                    let Some(queue) = pairs.get(&token).and_then(|pair| pair.to_browser.as_ref()) else {
+                        // Not linked yet: the browser has not reached the relay, nothing to carry.
+                        continue;
+                    };
+                    // Never waits here: one browser that stops reading must not stall the
+                    // others, new leases or teardown. A full (or ended) queue unlinks its pair.
+                    if queue.try_send(bytes).is_ok() {
+                        DATAGRAMS_TO_BROWSERS.fetch_add(1, Ordering::Relaxed);
+                    } else if let Some(pair) = pairs.remove(&token) {
+                        if let Some(id) = pair.relay {
+                            by_relay.remove(&id.0);
+                        }
+                        eprintln!("Browser mesh link {} unlinked: its browser stopped reading", pair.link);
+                        let _ = peer.unlink(token);
+                        close_pair(pair);
+                    }
+                }
+                () = async {
+                    match next_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    // A lease nobody used: give the node's link up.
+                    let now = tokio::time::Instant::now();
+                    let expired: Vec<Token> = pairs
+                        .iter()
+                        .filter(|(_, pair)| pair.relay.is_none() && pair.deadline <= now)
+                        .map(|(token, _)| *token)
+                        .collect();
+                    for token in expired {
+                        if let Some(pair) = pairs.remove(&token) {
+                            let _ = peer.unlink(token);
+                            close_pair(pair);
+                        }
+                    }
+                }
+            }
+        }
+        for (_, pair) in pairs.drain() {
+            close_pair(pair);
+        }
+        // Stopped for another reason (the relay closed): leave as an idle bridge does.
+        retire(&registry, host, id, &mut commands, peer);
+    }
+}
+
+/// Leave the registry after the bridge stopped for a reason other than being idle (its relay
+/// place closed), under the registry lock as an idle bridge leaves. The command queue is closed
+/// first, so no lease can hand this bridge another pair, then every pair already handed over
+/// but not yet taken is ended: each holds a node link that would otherwise stay open until the
+/// node gave it up. Only this bridge's own entry (`id`) is removed, and its relay place goes
+/// before the lock does, so the next lease for `host` can attach a fresh bridge at once.
+#[cfg(feature = "remote")]
+fn retire(
+    registry: &Bridges,
+    host: [u8; 16],
+    id: u64,
+    commands: &mut tokio::sync::mpsc::Receiver<BridgeCommand>,
+    peer: LocalRelayPeer,
+) {
+    let mut bridges = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    commands.close();
+    while let Ok(command) = commands.try_recv() {
+        if let BridgeCommand::Add {
+            link,
+            agent,
+            holder,
+            ..
+        } = command
+        {
+            close_pair(Pair {
+                link,
+                agent,
+                relay: None,
+                to_browser: None,
+                writer: None,
+                holder,
+                deadline: tokio::time::Instant::now(),
+                reader: tokio::spawn(async {}).abort_handle(),
+            });
+        }
+    }
+    if bridges.get(&host).is_some_and(|bridge| bridge.id == id) {
+        bridges.remove(&host);
+    }
+    drop(peer);
+    drop(bridges);
+}
+
+/// Ask, for each pair in `checks`, whether the person's login rules still allow the account its
+/// shell on `host` runs as (`account_verdict`, the server path's question), and send the token of
+/// every pair answered "no" to `withdraw`. Runs in its own task so database reads never hold up
+/// the bridge loop; a verdict that could not be read withdraws nothing.
+#[cfg(feature = "remote")]
+fn check_rules(
+    ends: Arc<crate::node_sign_in::NodeEnds>,
+    host: [u8; 16],
+    checks: Vec<(Token, Holder)>,
+    withdraw: tokio::sync::mpsc::Sender<Token>,
+) {
+    let host = uuid::Uuid::from_bytes(host);
+    tokio::spawn(async move {
+        for (token, holder) in checks {
+            let verdict = ends
+                .account_verdict(&holder.person, host, holder.session.into_bytes())
+                .await;
+            if verdict == Some(false) && withdraw.send(token).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// End a pair on the node: stop reading its datagrams and close its link there.
+#[cfg(feature = "remote")]
+fn close_pair(pair: Pair) {
+    pair.reader.abort();
+    if let Some(writer) = &pair.writer {
+        writer.abort();
+    }
+    pair.agent.forget_browser_link(pair.link);
+    tokio::spawn(async move {
+        let input = serde_json::to_vec(&json!({ "link": pair.link })).unwrap_or_default();
+        let _ = tokio::time::timeout(
+            NODE_CALL_TIME,
+            pair.agent.call("browser_peer.close".into(), input),
+        )
+        .await;
+        eprintln!(
+            "Browser mesh link {} ended (datagrams to nodes {}, to browsers {})",
+            pair.link,
+            DATAGRAMS_TO_NODES.load(Ordering::Relaxed),
+            DATAGRAMS_TO_BROWSERS.load(Ordering::Relaxed),
+        );
+    });
 }
 
 /// Upgrade an authenticated same-origin WebSocket to the ciphertext-only browser relay entrance.
@@ -522,7 +1313,7 @@ mod tests {
         browser_lease::{
             HANDSHAKE_ADMITTED, HANDSHAKE_LEASE, proof_commitment, random_connection_secret,
         },
-        wire::{HostId, Notice, Request as RelayRequest, Token},
+        wire::{HostId, LinkId, Notice, Request as RelayRequest, Token},
     };
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::{
@@ -648,7 +1439,7 @@ mod tests {
             .unwrap();
         assert_eq!(embedded_resp.status(), StatusCode::FORBIDDEN);
 
-        // Remote host -> 503 fail-closed until J1527 node session authority is joined.
+        // Remote host without the terminal checks wired (no enrolled hosts) -> 503 fail-closed.
         let remote_resp = app
             .oneshot(
                 Request::builder()
@@ -850,5 +1641,474 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    /// An admitted stream outlives its lease (D416): the lease bounds admission only, so a
+    /// terminal carried over the mesh is not cut when the grant that let it in ages out.
+    #[tokio::test]
+    async fn admitted_relay_stream_outlives_its_lease() {
+        let (auth, user_id, token, cookie) = test_auth_and_session().await;
+        let state = Arc::new(BrowserMeshState::new(auth, None).unwrap());
+        let secret = random_connection_secret().unwrap();
+        let pair_token = [0x51_u8; 16];
+        let node_host = HostId([0xa1_u8; 16]);
+        let (payload, lease) = state
+            .issuer
+            .issue(
+                derive_scope_id(b"infraternal.browser.account.v1", &user_id),
+                derive_scope_id(b"infraternal.browser.session.v1", &token),
+                node_host,
+                pair_token,
+                HostId([0xb1_u8; 16]),
+                [0x22_u8; 32],
+                proof_commitment(&secret),
+                2,
+            )
+            .unwrap();
+        let mut node_peer = state.relay.attach_local_peer(node_host).unwrap();
+        assert!(node_peer.link(Token(pair_token)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router_with_state(Arc::clone(&state));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let mut req = format!("ws://{addr}{BROWSER_RELAY_PATH}")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert(header::ORIGIN, "https://test.example".parse().unwrap());
+        req.headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        let mut ws = tokio_tungstenite::connect_async(req).await.unwrap().0;
+        let mut hello = vec![HANDSHAKE_LEASE];
+        hello.extend_from_slice(&u16::try_from(lease.len()).unwrap().to_be_bytes());
+        hello.extend_from_slice(&lease);
+        hello.extend_from_slice(&secret);
+        ws.send(ClientMessage::Binary(hello.into())).await.unwrap();
+        let ClientMessage::Binary(admitted) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected admitted ack");
+        };
+        assert_eq!(admitted.as_ref(), &[HANDSHAKE_ADMITTED]);
+        let mut link_frame = vec![0_u8, 0, 17];
+        link_frame.extend_from_slice(&RelayRequest::Link(Token(pair_token)).encode());
+        ws.send(ClientMessage::Binary(link_frame.into()))
+            .await
+            .unwrap();
+        let ClientMessage::Binary(linked) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected Linked notice");
+        };
+        let link_id = u32::from_be_bytes(linked[20..24].try_into().unwrap());
+        assert!(matches!(
+            node_peer.recv_notice().await,
+            Some(Notice::Linked { .. })
+        ));
+
+        // Wait until the lease is past its expiry, then carry a datagram both ways.
+        let now = unix_seconds().unwrap();
+        let wait = u64::try_from(payload.expires_at - now + 1).unwrap_or(0);
+        // sleep: the lease's expiry is wall-clock seconds the relay reads; nothing signals it
+        tokio::time::sleep(
+            std::time::Duration::from_secs(wait) + std::time::Duration::from_millis(200),
+        )
+        .await;
+        let body = b"after-expiry";
+        let mut frame = vec![1_u8];
+        frame.extend_from_slice(&u16::try_from(4 + body.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(&link_id.to_be_bytes());
+        frame.extend_from_slice(body);
+        ws.send(ClientMessage::Binary(frame.into())).await.unwrap();
+        let forwarded =
+            tokio::time::timeout(std::time::Duration::from_secs(2), node_peer.recv_datagram())
+                .await
+                .expect("an admitted stream must still carry datagrams after its lease expired")
+                .unwrap();
+        assert_eq!(&forwarded[4..], body);
+        assert!(
+            node_peer
+                .send_datagram_async(LinkId(link_id), b"reply")
+                .await
+        );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, ClientMessage::Binary(bytes) if bytes.ends_with(b"reply")));
+        server.abort();
+    }
+
+    /// A pair holder for bridge tests that do not check login rules.
+    #[cfg(feature = "remote")]
+    fn holder() -> Holder {
+        Holder {
+            person: uuid::Uuid::nil().to_string(),
+            session: uuid::Uuid::nil(),
+            revision: 0,
+        }
+    }
+
+    /// Wait until `browser` hears that its pair linked.
+    #[cfg(feature = "remote")]
+    async fn linked(browser: &mut LocalRelayPeer) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    browser.recv_notice().await,
+                    Some(Notice::Linked { .. }) | None
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the pair links");
+    }
+
+    /// One browser that stops reading its relay stream must not hold up the node's other mesh
+    /// terminals: a live browser on the same node keeps receiving, the stalled one is unlinked,
+    /// and a pair that ends afterwards is still torn down. Before per-pair queues the bridge
+    /// waited inside its loop for the stalled browser's room and every pair froze.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn a_stalled_browser_is_unlinked_without_stalling_the_others() {
+        let relay = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let registry = Bridges::default();
+        let (local, _node_end) = tokio::net::UnixStream::pair().unwrap();
+        let agent = crate::embedded::EmbeddedAgent::from_test_socket(local);
+        let mut stalled = relay.attach_local_peer(HostId([2; 16])).unwrap();
+        let mut live = relay.attach_local_peer(HostId([3; 16])).unwrap();
+        let (stalled_tx, stalled_rx) = tokio::sync::mpsc::channel(8_192);
+        let (live_tx, live_rx) = tokio::sync::mpsc::channel(64);
+        {
+            // As `add_pair` does: the registry holds the bridge, and pairs are handed over under
+            // its lock.
+            let mut bridges = registry.lock().unwrap();
+            let bridge = NodeBridge::start(
+                relay.attach_local_peer(HostId([1; 16])).unwrap(),
+                Arc::clone(&registry),
+                [1; 16],
+                None,
+            );
+            assert!(bridge.add(Token([2; 16]), 2, agent.clone(), stalled_rx, holder()));
+            assert!(bridge.add(Token([3; 16]), 3, agent.clone(), live_rx, holder()));
+            bridges.insert([1; 16], bridge);
+        }
+        assert!(stalled.link(Token([2; 16])));
+        assert!(live.link(Token([3; 16])));
+        linked(&mut stalled).await;
+        linked(&mut live).await;
+
+        // The stalled browser never reads a datagram; send it far more than every queue holds.
+        for _ in 0..4_096 {
+            stalled_tx.try_send(vec![0xaa; 1_200]).unwrap();
+        }
+        for round in 0..32_u8 {
+            live_tx.send(vec![round; 100]).await.unwrap();
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), live.recv_datagram())
+                .await
+                .expect("the live browser keeps receiving")
+                .unwrap();
+            assert_eq!(&got[4..], &[round; 100][..]);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !matches!(
+                stalled.recv_notice().await,
+                Some(Notice::Unlinked { .. }) | None
+            ) {}
+        })
+        .await
+        .expect("the stalled browser is unlinked");
+        tokio::time::timeout(std::time::Duration::from_secs(5), stalled_tx.closed())
+            .await
+            .expect("the stalled pair's node link is closed");
+
+        // Teardown still runs: the live browser leaving ends its pair on the node.
+        assert!(live.unlink(Token([3; 16])));
+        tokio::time::timeout(std::time::Duration::from_secs(5), live_tx.closed())
+            .await
+            .expect("the live pair is torn down after it ends");
+    }
+
+    /// A bridge whose last pair ended stops: it leaves the registry and gives its host's place in
+    /// the relay table back, so the next lease for that host starts a fresh one. Before, every
+    /// node that ever had a mesh terminal kept a task and a relay place until the server stopped.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn an_idle_bridge_leaves_the_registry_and_the_relay() {
+        let relay = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let registry = Bridges::default();
+        let (local, _node_end) = tokio::net::UnixStream::pair().unwrap();
+        let agent = crate::embedded::EmbeddedAgent::from_test_socket(local);
+        let mut browser = relay.attach_local_peer(HostId([2; 16])).unwrap();
+        let (node_tx, node_rx) = tokio::sync::mpsc::channel(8);
+        {
+            let mut bridges = registry.lock().unwrap();
+            let bridge = NodeBridge::start(
+                relay.attach_local_peer(HostId([1; 16])).unwrap(),
+                Arc::clone(&registry),
+                [1; 16],
+                None,
+            );
+            assert!(bridge.add(Token([2; 16]), 2, agent, node_rx, holder()));
+            bridges.insert([1; 16], bridge);
+        }
+        assert!(browser.link(Token([2; 16])));
+        linked(&mut browser).await;
+        assert!(registry.lock().unwrap().contains_key(&[1; 16]));
+
+        // The pair ends (the browser leaves): the bridge carries nothing and stops.
+        assert!(browser.unlink(Token([2; 16])));
+        tokio::time::timeout(std::time::Duration::from_secs(5), node_tx.closed())
+            .await
+            .expect("the pair is torn down");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while registry.lock().unwrap().contains_key(&[1; 16]) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the idle bridge leaves the registry");
+        assert!(
+            relay.attach_local_peer(HostId([1; 16])).is_some(),
+            "the host's relay place is free for a fresh bridge"
+        );
+    }
+
+    /// A person who owns one host with two shells on record, running as "kayg" and "other",
+    /// and whose login rules allow exactly those two named accounts.
+    #[cfg(feature = "remote")]
+    struct RuleFixture {
+        pool: sqlx::SqlitePool,
+        person: String,
+        host: uuid::Uuid,
+        /// The shell running as "kayg".
+        kayg: uuid::Uuid,
+        /// The shell running as "other".
+        other: uuid::Uuid,
+    }
+
+    #[cfg(feature = "remote")]
+    impl RuleFixture {
+        /// Create the person, the host, both shells and the two rules.
+        async fn new() -> Self {
+            let (auth, person, _, _) = test_auth_and_session().await;
+            let pool = auth.pool().clone();
+            let host = uuid::Uuid::new_v4();
+            sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) VALUES (?,?,'rootful',0,unixepoch())")
+                .bind(host.as_bytes().as_slice())
+                .bind(&person)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let (kayg, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+            for (session, account) in [(kayg, "kayg"), (other, "other")] {
+                sqlx::query("INSERT INTO node_shells(session,host,person,account,created_at) VALUES (?,?,?,?,unixepoch())")
+                    .bind(session.as_bytes().as_slice())
+                    .bind(host.as_bytes().as_slice())
+                    .bind(&person)
+                    .bind(account)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("DELETE FROM login_rules WHERE subject=?")
+                .bind(&person)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for account in ["kayg", "other"] {
+                sqlx::query("INSERT INTO login_rules (subject, account_kind, account, host_id, created_at) VALUES (?, 'named', ?, NULL, unixepoch())")
+                    .bind(&person)
+                    .bind(account)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            Self {
+                pool,
+                person,
+                host,
+                kayg,
+                other,
+            }
+        }
+
+        /// Take the "kayg" account away from the person.
+        async fn withdraw_kayg(&self) {
+            sqlx::query("DELETE FROM login_rules WHERE subject=? AND account='kayg'")
+                .bind(&self.person)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// When the host's login rules change, a mesh terminal whose account the person may no
+    /// longer use ends, as a server-path terminal does, while one whose account is still allowed
+    /// keeps flowing (#580 Q4, owner 2026-12-09: "yup"). Before, a mesh terminal outlived every
+    /// rule change until its tab closed.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn a_login_rule_change_ends_the_mesh_terminals_it_withdraws() {
+        let fixture = RuleFixture::new().await;
+        let (pool, person, host) = (fixture.pool.clone(), fixture.person.clone(), fixture.host);
+        let (kayg, other) = (fixture.kayg, fixture.other);
+        let ends = crate::node_sign_in::NodeEnds::on(pool.clone());
+        let (revision, applied) = tokio::sync::watch::channel(0_i64);
+        let relay = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let registry = Bridges::default();
+        let (local, _node_end) = tokio::net::UnixStream::pair().unwrap();
+        let agent = crate::embedded::EmbeddedAgent::from_test_socket(local);
+        let mut withdrawn = relay.attach_local_peer(HostId([2; 16])).unwrap();
+        let mut kept = relay.attach_local_peer(HostId([3; 16])).unwrap();
+        let (withdrawn_tx, withdrawn_rx) = tokio::sync::mpsc::channel(8);
+        let (kept_tx, kept_rx) = tokio::sync::mpsc::channel(8);
+        {
+            let mut bridges = registry.lock().unwrap();
+            let bridge = NodeBridge::start(
+                relay.attach_local_peer(HostId(host.into_bytes())).unwrap(),
+                Arc::clone(&registry),
+                host.into_bytes(),
+                Some(RuleWatch { applied, ends }),
+            );
+            let holder = |session| Holder {
+                person: person.clone(),
+                session,
+                revision: 0,
+            };
+            assert!(bridge.add(Token([2; 16]), 2, agent.clone(), withdrawn_rx, holder(kayg)));
+            assert!(bridge.add(Token([3; 16]), 3, agent, kept_rx, holder(other)));
+            bridges.insert(host.into_bytes(), bridge);
+        }
+        assert!(withdrawn.link(Token([2; 16])));
+        assert!(kept.link(Token([3; 16])));
+        linked(&mut withdrawn).await;
+        linked(&mut kept).await;
+
+        // The owner takes "kayg" away; the rule engine applies the new revision.
+        fixture.withdraw_kayg().await;
+        revision.send(1).unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), withdrawn_tx.closed())
+            .await
+            .expect("the withdrawn terminal ends on the node");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !matches!(
+                withdrawn.recv_notice().await,
+                Some(Notice::Unlinked { .. }) | None
+            ) {}
+        })
+        .await
+        .expect("the withdrawn terminal's browser is unlinked");
+        // The terminal whose account is still allowed keeps flowing.
+        kept_tx.send(b"still here".to_vec()).await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), kept.recv_datagram())
+            .await
+            .expect("the allowed terminal keeps flowing")
+            .unwrap();
+        assert_eq!(&got[4..], b"still here");
+        assert!(!kept_tx.is_closed());
+    }
+
+    /// A rule revision applied while a lease was being issued (after its checks, before its pair
+    /// reached the bridge) still ends that terminal: the pair carries the revision its lease saw,
+    /// and the bridge checks it again when a newer one has been applied. Before, such a pair was
+    /// checked only at the next revision, so it could live on under a withdrawn rule.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn a_rule_withdrawn_while_the_lease_was_issued_still_ends_the_terminal() {
+        let fixture = RuleFixture::new().await;
+        // The lease checked under revision 0; "kayg" is withdrawn and revision 1 applied before
+        // the pair reaches a bridge that subscribed only after that.
+        fixture.withdraw_kayg().await;
+        let (revision, _) = tokio::sync::watch::channel(0_i64);
+        revision.send_replace(1);
+        let applied = revision.subscribe();
+        let ends = crate::node_sign_in::NodeEnds::on(fixture.pool.clone());
+        let relay = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let registry = Bridges::default();
+        let (local, _node_end) = tokio::net::UnixStream::pair().unwrap();
+        let agent = crate::embedded::EmbeddedAgent::from_test_socket(local);
+        let browser = relay.attach_local_peer(HostId([2; 16])).unwrap();
+        let (node_tx, node_rx) = tokio::sync::mpsc::channel(8);
+        {
+            let mut bridges = registry.lock().unwrap();
+            let bridge = NodeBridge::start(
+                relay
+                    .attach_local_peer(HostId(fixture.host.into_bytes()))
+                    .unwrap(),
+                Arc::clone(&registry),
+                fixture.host.into_bytes(),
+                Some(RuleWatch { applied, ends }),
+            );
+            let holder = Holder {
+                person: fixture.person.clone(),
+                session: fixture.kayg,
+                revision: 0,
+            };
+            assert!(bridge.add(Token([2; 16]), 2, agent, node_rx, holder));
+            bridges.insert(fixture.host.into_bytes(), bridge);
+        }
+        assert!(browser.link(Token([2; 16])));
+        tokio::time::timeout(std::time::Duration::from_secs(5), node_tx.closed())
+            .await
+            .expect("the terminal the newer revision withdrew ends");
+    }
+
+    /// A bridge that stops abnormally leaves nothing behind: a pair a lease handed to it that it
+    /// never took has its node link forgotten, the queue is closed to later leases, and only the
+    /// bridge's own registry entry goes. Before, such a queued pair was dropped with its node link
+    /// left registered.
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn an_abnormal_bridge_exit_ends_every_pair_handed_to_it() {
+        let relay = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let registry = Bridges::default();
+        let (local, _node_end) = tokio::net::UnixStream::pair().unwrap();
+        let agent = crate::embedded::EmbeddedAgent::from_test_socket(local);
+        let (commands, mut queued) = tokio::sync::mpsc::channel(8);
+        registry.lock().unwrap().insert(
+            [1; 16],
+            NodeBridge {
+                commands: commands.clone(),
+                id: 7,
+            },
+        );
+        // A lease handed over a pair the bridge never took.
+        let from_node = agent.browser_link(41);
+        commands
+            .try_send(BridgeCommand::Add {
+                token: Token([2; 16]),
+                link: 41,
+                agent: agent.clone(),
+                from_node,
+                holder: holder(),
+            })
+            .unwrap();
+        assert!(agent.has_browser_link(41));
+
+        retire(
+            &registry,
+            [1; 16],
+            7,
+            &mut queued,
+            relay.attach_local_peer(HostId([1; 16])).unwrap(),
+        );
+        assert!(
+            !agent.has_browser_link(41),
+            "the queued pair's node link is forgotten"
+        );
+        assert!(commands.is_closed(), "no lease can hand it another pair");
+        assert!(!registry.lock().unwrap().contains_key(&[1; 16]));
+        assert!(
+            relay.attach_local_peer(HostId([1; 16])).is_some(),
+            "the host's relay place is free"
+        );
     }
 }

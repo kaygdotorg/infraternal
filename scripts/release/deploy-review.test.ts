@@ -8,7 +8,7 @@ import hashlib
 from pathlib import Path
 import subprocess
 import tempfile
-from staging_artifacts_test import proof
+from staging_artifacts_test import proof, signing_keys
 from deploy_remote import checksums, verify_signed
 
 scratch = Path.home() / ".cache/codex-scratch/deploy-pipeline-review/fixtures"
@@ -24,7 +24,8 @@ with tempfile.TemporaryDirectory(dir=scratch) as temporary:
     image = root / "image"
     image.write_bytes(b"signed-server-image")
     release = root / "release"
-    proof.bundle(release, image, key, "edge-20261012T000001Z")
+    # The composite key signs SHA256SUMS.csig; the OpenSSH key is what this pre-check reads (#823).
+    proof.bundle(release, image, signing_keys(root, key), "edge-20261012T000001Z")
     key.unlink()
     checksums(release)
     verify_signed(release, trust, release / "infraternal", complete=True)
@@ -34,7 +35,7 @@ with tempfile.TemporaryDirectory(dir=scratch) as temporary:
     (release / "BUILDSUMS").write_text("".join(
         hashlib.sha256(file.read_bytes()).hexdigest() + "  " + str(file.relative_to(release)) + "\\n"
         for file in sorted(release.rglob("*")) if file.is_file()
-        and file.name not in {"BUILDSUMS", "SHA256SUMS", "SHA256SUMS.sig"}))
+        and file.name not in {"BUILDSUMS", "SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.csig"}))
     checksums(release)
     refused = False
     try:

@@ -2324,6 +2324,7 @@ dependencies = [
  "infraternal-plugin-ssh",
  "infraternal-server",
  "infraternal-shim",
+ "infraternal-sig",
  "infraternal-sign-in",
  "infraternal-status",
  "infraternal-test-support",
@@ -2355,6 +2356,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "futures-util",
+ "infraternal-browser-peer",
  "infraternal-link",
  "infraternal-plugin-api",
  "infraternal-plugin-desktop",
@@ -2365,6 +2367,7 @@ dependencies = [
  "infraternal-plugin-remote",
  "infraternal-protocol",
  "infraternal-shim",
+ "infraternal-sig",
  "infraternal-test-support",
  "nix 0.32.0",
  "openssl",
@@ -2674,6 +2677,7 @@ dependencies = [
  "infraternal-mesh",
  "infraternal-plugin-api",
  "infraternal-shim",
+ "infraternal-sig",
  "nix 0.32.0",
  "openssl",
  "serde",
@@ -2966,6 +2970,7 @@ dependencies = [
 name = "infraternal-sig"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "libcrux-ml-dsa",

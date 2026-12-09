@@ -1897,6 +1897,8 @@ mod hosted_tests {
     use super::registry;
     use infraternal_plugin_api::{ActionEffect, ActionTarget, CliDryRun as DryRun, Permission};
 
+    /// Every Mesh and host-facts server action is registered once with its own authority, and
+    /// its generated skill names the action and the API's input and output schemas (#794).
     #[test]
     fn production_descriptors_share_cli_registry_and_skills() {
         let registry = registry().expect("valid combined registry");
@@ -1922,13 +1924,14 @@ mod hosted_tests {
                 assert_eq!(action.description, source.summary);
                 let skill = crate::cli::skills::render_action(action).expect("generated skill");
                 assert!(skill.contains(source.id));
+                // The plain server action list names the API's input and output schemas (#794).
                 assert!(
-                    skill.contains(&serde_json::to_string(&source.input).expect("input reference"))
+                    skill.contains(&format!("- Input schema: `{}`", source.input.0)),
+                    "{skill}"
                 );
                 assert!(
-                    skill.contains(
-                        &serde_json::to_string(&source.output).expect("output reference")
-                    )
+                    skill.contains(&format!("- Output schema: `{}`", source.output.0)),
+                    "{skill}"
                 );
                 if action.contract.effect == ActionEffect::Destructive {
                     assert_eq!(action.contract.dry_run, DryRun::Required);

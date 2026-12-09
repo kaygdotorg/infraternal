@@ -269,7 +269,8 @@ fn public_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 /// Checks the signed release metadata beside `path` against the sealed image `file`.
 ///
 /// The metadata is exactly what the release pipeline publishes (#211 S1): the signer
-/// Worker's `SHA256SUMS` and `SHA256SUMS.sig`, and the `VERSION` file they list. The image
+/// Worker's `SHA256SUMS` and its composite signature `SHA256SUMS.csig` (#823), and the
+/// `VERSION` file they list. The image
 /// must match this platform's artifact entry (see [`artifact_name`]). `VERSION` is copied
 /// into its own sealed image first, so the bytes checked are the bytes read. `verify`
 /// receives (version, image, artifact name, sums, signature); production passes the
@@ -287,7 +288,10 @@ fn verify_metadata(
 ) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let sums = public_bytes(&parent.join("SHA256SUMS"), 65536)?;
-    let signature = public_bytes(&parent.join("SHA256SUMS.sig"), 1024)?;
+    let signature = public_bytes(
+        &parent.join(infraternal_server::release_verify::SIGNATURE_FILE),
+        infraternal_server::release_verify::SIGNATURE_BYTES as u64,
+    )?;
     let version = public_file(&parent.join("VERSION"), 128)?;
     let version = crate::restart_image::Image::copy_limit(&version, parent, 128)?;
     verify(&version.file, file, artifact_name(), &sums, &signature)

@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * Signs a local release bundle with the real release-signer Worker code and a throwaway
- * Ed25519 key, so tests check exactly what the release pipeline signs [224,226], #211.
+ * Signs a local release bundle with the real release-signer Worker code and throwaway
+ * Ed25519 and composite keys, so tests check exactly what the release pipeline signs
+ * [224,226,434], #211, #823. Build the Worker's core first: scripts/build-release-signer-wasm.
  *
  * Usage: `bun scripts/release/worker-sign-fixture.ts <bundle-directory> <version>`
  *
  * Every regular file under the bundle directory goes into an in-memory bucket under
  * `releases/<version>/`, the way `scripts/release/publish` uploads a built bundle. The
  * script then calls the Worker's own `POST /sign` handler and writes the Worker's
- * `SHA256SUMS` and `SHA256SUMS.sig` back into the bundle directory. It prints one
- * `allowed_signers` line that trusts the throwaway key, for the caller's verifier.
+ * `SHA256SUMS`, `SHA256SUMS.csig` and `SHA256SUMS.sig` back into the bundle directory. It
+ * prints the `release/composite_signers` line that trusts the throwaway composite key, then
+ * the `allowed_signers` line that trusts the throwaway OpenSSH key.
  *
  * Test use only. The key is generated in this process, never written to disk, and gone
  * when the process exits. It is not one of the D224 release keys and nothing trusts it
  * unless a test passes the printed line explicitly.
  */
 import worker from "../../apps/release-signer/src/index.js";
+import { initSync, release_public_key } from "../../apps/release-signer/src/generated/release-core.js";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
@@ -67,6 +70,11 @@ blob.set([0, 0, 0, 32], 15);
 blob.set(raw, 19);
 /** The `ssh-ed25519 AAAA…` line the Worker gets as PUBLIC_KEY and the verifier trusts. */
 const publicKey = `ssh-ed25519 ${Buffer.from(blob).toString("base64")}`;
+/** The throwaway composite key's 64 seed bytes, base64, as the key ceremony writes them. */
+const compositeSeeds = crypto.getRandomValues(new Uint8Array(64));
+initSync({ module: await WebAssembly.compile(await Bun.file(new URL("../../apps/release-signer/src/generated/release-core_bg.wasm", import.meta.url)).arrayBuffer()) });
+/** The composite trust line the Worker gets as COMPOSITE_PUBLIC_KEY and the verifier trusts. */
+const compositePublic = `release@infraternal.com mldsa65-ed25519 ${Buffer.from(release_public_key(compositeSeeds)).toString("base64")} worker-fixture`;
 /** Wraps stored bytes in the subset of the R2 object interface the Worker reads. */
 const object = (bytes: Uint8Array) => ({
   arrayBuffer: async () => bytes.buffer,
@@ -77,6 +85,8 @@ const env = {
   CALLER_TOKEN: "fixture",
   SIGNING_KEY: `-----BEGIN PRIVATE KEY-----\n${Buffer.from(pkcs8).toString("base64")}\n-----END PRIVATE KEY-----`,
   PUBLIC_KEY: publicKey,
+  COMPOSITE_SIGNING_KEY: Buffer.from(compositeSeeds).toString("base64"),
+  COMPOSITE_PUBLIC_KEY: compositePublic,
   BUILDS: {
     head: async (name: string) => store.has(name),
     get: async (name: string) => (store.has(name) ? object(store.get(name)!) : null),
@@ -84,8 +94,8 @@ const env = {
       objects: [...store.keys()].filter((key) => key.startsWith(wanted)).map((key) => ({ key })),
       truncated: false,
     }),
-    put: async (name: string, body: string) => {
-      store.set(name, enc.encode(body));
+    put: async (name: string, body: string | Uint8Array) => {
+      store.set(name, typeof body === "string" ? enc.encode(body) : new Uint8Array(body));
     },
   },
 };
@@ -102,7 +112,8 @@ if (response.status !== 200) {
   console.error(`the release signer refused: ${response.status} ${await response.text()}`);
   process.exit(1);
 }
-for (const name of ["SHA256SUMS", "SHA256SUMS.sig"]) {
+for (const name of ["SHA256SUMS", "SHA256SUMS.csig", "SHA256SUMS.sig"]) {
   writeFileSync(join(directory, name), store.get(prefix + name)!);
 }
+console.log(compositePublic);
 console.log(`release@infraternal.com namespaces="infraternal-release" ${publicKey} worker-fixture`);

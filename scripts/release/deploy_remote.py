@@ -107,7 +107,7 @@ def verify_signed(directory, trust, image, complete=False):
 BUILD_SUMS = "BUILDSUMS"
 # Files the build integrity list never covers: itself and the signed release metadata,
 # which is placed beside the bytes after the build.
-UNLISTED = {BUILD_SUMS, "SHA256SUMS", "SHA256SUMS.sig"}
+UNLISTED = {BUILD_SUMS, "SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.csig"}
 
 
 def checksums(directory):
@@ -257,7 +257,9 @@ def apply(config):
         previous_directory = saved / "previous"
         previous_directory.mkdir(mode=0o700)
         shutil.copy2(previous, previous_directory / "infraternal")
-        for name in ("SHA256SUMS", "SHA256SUMS.sig", "VERSION"):
+        # SHA256SUMS.csig is the composite signature `restart --binary` checks (#823);
+        # releases before the handover have none.
+        for name in ("SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.csig", "VERSION"):
             source = previous.parent / name
             if source.is_file():
                 shutil.copy2(source, previous_directory / name)

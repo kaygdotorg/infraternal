@@ -56,10 +56,10 @@ export const LOCKED_DETAIL = "The server restarted, so it needs your passkey onc
 
 /** A compact countdown for Settings and Inbox, based on the server's remaining lifetime. */
 export function expiryWarningTitle(root: AuthorityRootStatus): string {
-  if (root.warning_level === "expired") return "CA root expired";
-  if (root.warning_level === "unknown" || root.remaining_seconds === null) return "CA expiry unknown";
+  if (root.warning_level === "expired") return "Host connections have expired";
+  if (root.warning_level === "unknown" || root.remaining_seconds === null) return "Host connections: expiry unknown";
   const days = Math.max(1, Math.ceil(Math.max(0, root.remaining_seconds) / 86_400));
-  return `CA expires: ${days} days`;
+  return `Host connections expire in ${days} days`;
 }
 
 /** `createdAt`: when the handle was made; the first status check keeps its place in time (1.2 s after it) however late this module arrived. */

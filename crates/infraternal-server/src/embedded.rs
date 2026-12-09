@@ -319,6 +319,9 @@ pub(crate) struct EmbeddedAgent {
     restarts: tokio::sync::watch::Receiver<()>,
     #[cfg(feature = "mesh")]
     relay_wakes: tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>,
+    /// Browser mesh links this host's infraternal agent accepted, by link (#580).
+    #[cfg(feature = "remote")]
+    browser_links: BrowserLinks,
     next_attachment_id: Arc<AtomicU64>,
     session_inventory: watch::Sender<SessionInventoryState>,
     /// `infraternal windows` requests from the host's sessions (D493), for [`crate::windows`].
@@ -431,6 +434,43 @@ impl EmbeddedAgent {
         let _ = self.commands.try_send(Command::RelayWake(wake));
     }
 
+    /// Receive the node's datagrams for browser `link` until the link or the agent connection
+    /// ends (#580). A second registration of the same link replaces the first.
+    #[cfg(feature = "remote")]
+    pub(crate) fn browser_link(&self, link: u32) -> mpsc::Receiver<Vec<u8>> {
+        self.browser_links.register(link)
+    }
+
+    /// Forget browser `link`; its receiver ends.
+    #[cfg(feature = "remote")]
+    pub(crate) fn forget_browser_link(&self, link: u32) {
+        self.browser_links.forget(link);
+    }
+
+    /// Whether browser `link` is still registered with this agent (tests only: a link the
+    /// coordinator ended must have been forgotten).
+    #[cfg(all(test, feature = "remote"))]
+    pub(crate) fn has_browser_link(&self, link: u32) -> bool {
+        self.browser_links.table().contains_key(&link)
+    }
+
+    /// Send one browser datagram to the node's `link`, waiting for queue room: leg B is ordered
+    /// and reliable, so this path never drops a datagram it accepted.
+    ///
+    /// # Errors
+    /// Reports an agent that is gone.
+    #[cfg(feature = "remote")]
+    pub(crate) async fn send_browser_datagram(
+        &self,
+        link: u32,
+        bytes: Vec<u8>,
+    ) -> Result<(), AgentError> {
+        self.commands
+            .send(Command::BrowserPeer(link, bytes))
+            .await
+            .map_err(|_| AgentError::Unavailable)
+    }
+
     pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
         let mut changes = self.changes.clone();
         changes.borrow_and_update();
@@ -472,6 +512,8 @@ impl EmbeddedAgent {
         let (restarts, restart_notice) = tokio::sync::watch::channel(());
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
         let window_requests = tokio::sync::broadcast::channel(8).0;
+        #[cfg(feature = "remote")]
+        let browser_links = BrowserLinks::default();
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         tokio::spawn(run_actor(
@@ -491,6 +533,8 @@ impl EmbeddedAgent {
             #[cfg(feature = "mesh")]
             relay_wakes.clone(),
             window_requests.clone(),
+            #[cfg(feature = "remote")]
+            browser_links.clone(),
         ));
         Self {
             commands,
@@ -503,6 +547,8 @@ impl EmbeddedAgent {
             window_requests,
             #[cfg(feature = "mesh")]
             relay_wakes,
+            #[cfg(feature = "remote")]
+            browser_links,
             reported_os: watch::channel(None).0,
         }
     }
@@ -520,6 +566,8 @@ impl EmbeddedAgent {
         drop(cleanup_rx);
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
         let window_requests = tokio::sync::broadcast::channel(8).0;
+        #[cfg(feature = "remote")]
+        let browser_links = BrowserLinks::default();
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         Self {
@@ -533,6 +581,8 @@ impl EmbeddedAgent {
             window_requests,
             #[cfg(feature = "mesh")]
             relay_wakes,
+            #[cfg(feature = "remote")]
+            browser_links,
             reported_os: watch::channel(None).0,
         }
     }
@@ -548,6 +598,8 @@ impl EmbeddedAgent {
         let (accepts, incoming) = mpsc::channel(1);
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
         let window_requests = tokio::sync::broadcast::channel(8).0;
+        #[cfg(feature = "remote")]
+        let browser_links = BrowserLinks::default();
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         let (reported_os, _) = watch::channel(None);
@@ -567,6 +619,8 @@ impl EmbeddedAgent {
             #[cfg(feature = "mesh")]
             relay_wakes.clone(),
             window_requests.clone(),
+            #[cfg(feature = "remote")]
+            browser_links.clone(),
         ));
         (
             Self {
@@ -580,6 +634,8 @@ impl EmbeddedAgent {
                 window_requests,
                 #[cfg(feature = "mesh")]
                 relay_wakes,
+                #[cfg(feature = "remote")]
+                browser_links,
                 reported_os,
             },
             accepts,
@@ -1021,6 +1077,8 @@ impl EmbeddedAgent {
         let (restarts, restart_notice) = tokio::sync::watch::channel(());
         let (session_inventory, _) = watch::channel(SessionInventoryState::Pending);
         let window_requests = tokio::sync::broadcast::channel(8).0;
+        #[cfg(feature = "remote")]
+        let browser_links = BrowserLinks::default();
         #[cfg(feature = "mesh")]
         let (relay_wakes, _) = tokio::sync::broadcast::channel(8);
         tokio::spawn(run_actor(
@@ -1040,6 +1098,8 @@ impl EmbeddedAgent {
             #[cfg(feature = "mesh")]
             relay_wakes.clone(),
             window_requests.clone(),
+            #[cfg(feature = "remote")]
+            browser_links.clone(),
         ));
         Self {
             commands,
@@ -1052,6 +1112,8 @@ impl EmbeddedAgent {
             window_requests,
             #[cfg(feature = "mesh")]
             relay_wakes,
+            #[cfg(feature = "remote")]
+            browser_links,
             reported_os: watch::channel(None).0,
         }
     }
@@ -1075,6 +1137,9 @@ enum Command {
     },
     #[cfg(feature = "mesh")]
     RelayWake(infraternal_protocol::RelayWake),
+    /// One browser mesh datagram for the node's link (#580).
+    #[cfg(feature = "remote")]
+    BrowserPeer(u32, Vec<u8>),
     #[cfg(all(feature = "remote", feature = "ssh"))]
     InstalledRoute(oneshot::Sender<bool>),
     #[cfg(all(feature = "remote", feature = "ssh"))]
@@ -1438,6 +1503,12 @@ impl AgentConnection {
 enum Incoming {
     #[cfg(feature = "mesh")]
     RelayWake(infraternal_protocol::RelayWake),
+    /// One browser mesh datagram from the node for one of its links (#580).
+    #[cfg(feature = "remote")]
+    BrowserPeer {
+        link: u32,
+        bytes: Vec<u8>,
+    },
     #[cfg(feature = "remote")]
     Activate,
     Hello {
@@ -1691,6 +1762,7 @@ async fn run_actor(
         infraternal_protocol::RelayWake,
     >,
     window_requests: tokio::sync::broadcast::Sender<Bytes>,
+    #[cfg(feature = "remote")] browser_links: BrowserLinks,
 ) {
     let mut attachments = HashMap::<u64, AttachmentState>::new();
     let mut routes = HashMap::<u32, u64>::new();
@@ -1724,6 +1796,9 @@ async fn run_actor(
         // replay fence may confirm them [D300, #234].
         if connection.is_none() {
             doubted.clear();
+            // The agent's links ended with its connection; their relay pumps end too.
+            #[cfg(feature = "remote")]
+            browser_links.clear();
         }
         #[cfg(feature = "remote")]
         hot.observe(&attachments);
@@ -1956,6 +2031,13 @@ async fn run_actor(
                 #[cfg(feature = "mesh")]
                 if let Incoming::RelayWake(wake) = incoming {
                     let _ = relay_wakes.send(wake);
+                    continue;
+                }
+                #[cfg(feature = "remote")]
+                if matches!(incoming, Incoming::BrowserPeer { .. }) {
+                    if let Incoming::BrowserPeer { link, bytes } = incoming {
+                        browser_links.deliver(link, bytes);
+                    }
                     continue;
                 }
                 // Public plugin events invalidate capability consumers; no feature
@@ -2758,6 +2840,18 @@ async fn process_command(
         #[cfg(feature = "mesh")]
         Command::RelayWake(wake) => {
             write_frame(connection, CONTROL_STREAM, &Frame::MeshRelayWake(wake)).await
+        }
+        #[cfg(feature = "remote")]
+        Command::BrowserPeer(link, bytes) => {
+            write_frame(
+                connection,
+                CONTROL_STREAM,
+                &Frame::BrowserPeer {
+                    link,
+                    bytes: &bytes,
+                },
+            )
+            .await
         }
         Command::Call {
             action_id,
@@ -3609,6 +3703,8 @@ async fn process_incoming(
         }
         #[cfg(feature = "mesh")]
         Incoming::RelayWake(_) => true,
+        #[cfg(feature = "remote")]
+        Incoming::BrowserPeer { .. } => true,
         Incoming::ControlEvent | Incoming::SessionInventory(_) | Incoming::WindowRequest(_) => true,
         Incoming::Disconnected | Incoming::Hello { .. } => false,
     }
@@ -3759,6 +3855,13 @@ async fn read_incoming(connection: &mut AgentConnection) -> Option<Incoming> {
                     #[cfg(feature = "mesh")]
                     Frame::MeshRelayWake(wake) if stream_id == CONTROL_STREAM => {
                         Incoming::RelayWake(wake)
+                    }
+                    #[cfg(feature = "remote")]
+                    Frame::BrowserPeer { link, bytes } if stream_id == CONTROL_STREAM => {
+                        Incoming::BrowserPeer {
+                            link,
+                            bytes: bytes.to_vec(),
+                        }
                     }
                     Frame::Event { sub_id, event_json } => {
                         decode_event(stream_id, sub_id, event_json, &wire)?
@@ -4214,3 +4317,57 @@ pub(crate) fn test_control_queue_state(peer: std::net::SocketAddr) -> Option<(bo
 #[cfg(test)]
 #[path = "embedded_reply_order_tests.rs"]
 mod reply_order_tests;
+
+/// Where the node's browser mesh datagrams go: one bounded queue per link the coordinator is
+/// pumping (`crate::browser_mesh`, #580). The actor delivers without waiting; a link whose
+/// pump fell [`BROWSER_LINK_QUEUE`] datagrams behind is forgotten, which ends its pump.
+#[cfg(feature = "remote")]
+#[derive(Clone, Default)]
+pub(crate) struct BrowserLinks(Arc<std::sync::Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>);
+
+/// Datagrams queued for one browser link's pump before the link is dropped.
+#[cfg(feature = "remote")]
+const BROWSER_LINK_QUEUE: usize = 512;
+
+#[cfg(feature = "remote")]
+impl BrowserLinks {
+    /// The link table, even after a panic elsewhere poisoned its lock (entries stay valid).
+    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<u32, mpsc::Sender<Vec<u8>>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Start a queue for `link`.
+    fn register(&self, link: u32) -> mpsc::Receiver<Vec<u8>> {
+        let (sender, receiver) = mpsc::channel(BROWSER_LINK_QUEUE);
+        self.table().insert(link, sender);
+        receiver
+    }
+
+    /// End `link`'s queue.
+    fn forget(&self, link: u32) {
+        self.table().remove(&link);
+    }
+
+    /// End every queue: the agent connection that held the links is gone.
+    fn clear(&self) {
+        let mut table = self.table();
+        if !table.is_empty() {
+            table.clear();
+        }
+    }
+
+    /// Hand one datagram to `link`'s pump; drop it for an unknown link.
+    fn deliver(&self, link: u32, bytes: Vec<u8>) {
+        let mut table = self.table();
+        // An empty datagram is the node's "link ended": hand it on (the bridge unlinks the relay
+        // pair) and forget the link, which also ends its pump.
+        let ended = bytes.is_empty();
+        if let Some(sender) = table.get(&link)
+            && (sender.try_send(bytes).is_err() || ended)
+        {
+            table.remove(&link);
+        }
+    }
+}

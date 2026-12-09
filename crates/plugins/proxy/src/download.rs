@@ -162,8 +162,11 @@ impl<T: ComponentTransport> ComponentDownloader<T> {
         let manifest_bytes =
             self.fetch_metadata(&release_mirror, &manifest_filename, MAX_MANIFEST_BYTES)?;
         let checksums = self.fetch_metadata(&release_mirror, "SHA256SUMS", MAX_CHECKSUM_BYTES)?;
-        let signature =
-            self.fetch_metadata(&release_mirror, "SHA256SUMS.sig", MAX_SIGNATURE_BYTES)?;
+        let signature = self.fetch_metadata(
+            &release_mirror,
+            crate::release_signature::SIGNATURE_FILE,
+            MAX_SIGNATURE_BYTES,
+        )?;
         let verified_manifest = verify_component_manifest(
             &manifest_bytes,
             &manifest_filename,

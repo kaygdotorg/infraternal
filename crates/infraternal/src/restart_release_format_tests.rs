@@ -2,8 +2,9 @@
 //!
 //! Each test lays out a release bundle with the file set `scripts/release/build` produces
 //! and has the real signer Worker code (`apps/release-signer`) sign it through
-//! `scripts/release/worker-sign-fixture.ts` with a throwaway key. Admission then runs
-//! with that key as the only trusted signer; the built-in D224 keys never sign anything here.
+//! `scripts/release/worker-sign-fixture.ts` with throwaway keys. Admission then runs
+//! with that composite key as the only trusted signer (#823); the built-in D224 keys never
+//! sign anything here. The Worker's WebAssembly core is built once per test process.
 
 use super::fixture::Directory;
 use super::*;
@@ -22,7 +23,7 @@ fn repo() -> PathBuf {
 /// A pipeline-shaped bundle in a fresh trusted directory, before signing.
 struct Bundle {
     /// Keeps the private directory alive for the test.
-    directory: Directory,
+    _directory: Directory,
     /// The bundle directory; the replacement image sits directly inside it.
     root: PathBuf,
 }
@@ -64,11 +65,16 @@ impl Bundle {
             let entry = entry.unwrap();
             std::fs::copy(entry.path(), notices.join(entry.file_name())).unwrap();
         }
-        Self { directory, root }
+        Self {
+            _directory: directory,
+            root,
+        }
     }
 
-    /// Signs the bundle with the signer Worker; returns the line that trusts its throwaway key.
+    /// Signs the bundle with the signer Worker; returns the composite trust line of its
+    /// throwaway key. The Worker's OpenSSH line is written to `allowed_signers.test`.
     fn sign(&self) -> String {
+        build_worker_core();
         let output = Command::new("bun")
             .arg(repo().join("scripts/release/worker-sign-fixture.ts"))
             .arg(&self.root)
@@ -80,19 +86,15 @@ impl Bundle {
             "the signer Worker refused the bundle: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        String::from_utf8(output.stdout).unwrap()
+        let printed = String::from_utf8(output.stdout).unwrap();
+        let (composite, openssh) = printed.split_once('\n').expect("two trust lines");
+        std::fs::write(self.root.join("allowed_signers.test"), openssh).unwrap();
+        format!("{composite}\n")
     }
 
-    /// Make a legacy-shaped signature for admissions the current Worker refuses to sign.
+    /// Sign a list of whatever is in the bundle with a throwaway composite key, for
+    /// admissions the current Worker refuses to sign. Returns the trust line.
     fn sign_legacy(&self) -> String {
-        let key = self.directory.0.join("legacy-test-key");
-        let generated = Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-            .arg(&key)
-            .status()
-            .unwrap();
-        assert!(generated.success());
-
         let mut sums = String::new();
         for entry in std::fs::read_dir(&self.root).unwrap() {
             let entry = entry.unwrap();
@@ -105,23 +107,36 @@ impl Bundle {
             }
         }
         let sums_path = self.root.join("SHA256SUMS");
-        std::fs::write(&sums_path, sums).unwrap();
-        let signed = Command::new("ssh-keygen")
-            .args(["-q", "-Y", "sign", "-f"])
-            .arg(&key)
-            .args(["-n", "infraternal-release"])
-            .arg(sums_path)
-            .output()
-            .unwrap();
-        assert!(signed.status.success());
-        let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
-        format!("release@infraternal.com namespaces=\"infraternal-release\" {public}")
+        std::fs::write(&sums_path, &sums).unwrap();
+        let signer = infraternal_sig::release::testing::Throwaway::new();
+        std::fs::write(
+            self.root
+                .join(infraternal_server::release_verify::SIGNATURE_FILE),
+            signer.sign(sums.as_bytes()),
+        )
+        .unwrap();
+        signer.trust
     }
 
     /// The replacement image `restart --binary` is pointed at.
     fn image(&self) -> PathBuf {
         self.root.join(artifact_name())
     }
+}
+
+/// Build the Worker's composite signing core once per test process (it is not committed).
+fn build_worker_core() {
+    static BUILT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    BUILT.get_or_init(|| {
+        let built = Command::new(repo().join("scripts/build-release-signer-wasm"))
+            .output()
+            .expect("the Worker core builds with the dev shell's wasm toolchain");
+        assert!(
+            built.status.success(),
+            "scripts/build-release-signer-wasm failed: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+    });
 }
 
 /// Runs the real admission path (sealed copy, metadata checks, image probe) with `trust`.
@@ -149,9 +164,9 @@ fn image_bytes() -> Vec<u8> {
 fn pipeline_signed_release_is_admitted() {
     let bundle = Bundle::new(&image_bytes());
     let trust = bundle.sign();
-    // The same bytes also pass the OpenSSH check `scripts/release/verify` runs.
+    // The Worker's OpenSSH signature of the same list still passes the `ssh-keygen` check a
+    // new host and the public installer run (#721).
     let signers = bundle.root.join("allowed_signers.test");
-    std::fs::write(&signers, &trust).unwrap();
     let sums = std::fs::File::open(bundle.root.join("SHA256SUMS")).unwrap();
     let checked = Command::new("ssh-keygen")
         .args(["-Y", "verify", "-f"])
@@ -171,6 +186,13 @@ fn pipeline_signed_release_is_admitted() {
         checked.status.success(),
         "ssh-keygen refused the Worker signature"
     );
+    // The composite signature also passes the offline check (`release_key verify`).
+    infraternal_sig::release::verify_manifest(
+        &trust,
+        &std::fs::read(bundle.root.join("SHA256SUMS")).unwrap(),
+        &std::fs::read(bundle.root.join("SHA256SUMS.csig")).unwrap(),
+    )
+    .expect("the composite signature verifies offline");
     let sums = std::fs::read_to_string(bundle.root.join("SHA256SUMS")).unwrap();
     assert!(
         sums.lines()
@@ -240,12 +262,14 @@ fn wrong_key_is_refused() {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }
 
-/// Without `SHA256SUMS.sig`, or with an empty or truncated one, nothing is admitted.
+/// Without `SHA256SUMS.csig`, or with an empty or truncated one, nothing is admitted, and the
+/// OpenSSH Ed25519 `SHA256SUMS.sig` on its own is never enough (#823).
 #[test]
 fn missing_signature_is_refused() {
     let bundle = Bundle::new(CANDIDATE);
     let trust = bundle.sign();
-    let signature = bundle.root.join("SHA256SUMS.sig");
+    let signature = bundle.root.join("SHA256SUMS.csig");
+    assert!(bundle.root.join("SHA256SUMS.sig").is_file());
     let armor = std::fs::read(&signature).unwrap();
     std::fs::write(&signature, &armor[..armor.len() / 2]).unwrap();
     refused(
@@ -351,7 +375,7 @@ fn extra_or_missing_files_are_refused() {
     let trust = bundle.sign();
     for (from, to) in [
         ("SHA256SUMS", "MANIFEST"),
-        ("SHA256SUMS.sig", "MANIFEST.sig"),
+        ("SHA256SUMS.csig", "MANIFEST.sig"),
     ] {
         std::fs::rename(bundle.root.join(from), bundle.root.join(to)).unwrap();
     }

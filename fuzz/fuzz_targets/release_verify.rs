@@ -1,4 +1,4 @@
-//! Fuzzes the bounded SHA256SUMS and SSHSIG parsers through the public opened-descriptor hook [224].
+//! Fuzzes the bounded SHA256SUMS parser and the composite signature checks (#823, D434) through the public opened-descriptor hook [224].
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use std::{fs::File, sync::OnceLock};
