@@ -37,11 +37,14 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+/** Which browser to drive, its binary or WebDriver URL, and the optional `--hosts` flag. */
 const [browserName, target, ...flags] = process.argv.slice(2);
 if (!["chromium", "firefox", "safari"].includes(browserName) || !target) {
   throw new Error("usage: passkey-domain-proof.mjs chromium|firefox|safari <binary or driver URL> [--hosts]");
 }
+/** Serve on 127.0.0.1:443 directly instead of behind the CONNECT proxy (Safari). */
 const directHosts = flags.includes("--hosts");
+/** Every name the certificate covers and the proxy forwards; nothing else is reachable. */
 const names = ["a.example.test", "b.example.test", "c.other.test", "x.github.io"];
 
 /** A throwaway CA and one leaf for every proof name, made with the system openssl. */
@@ -113,9 +116,13 @@ window.proofCapabilities = () => step(async () => ({
 }), "capabilities");
 </script>`;
 
+/** Private scratch folder for the CA, keys and Firefox profile; deleted at exit. */
 const folder = mkdtempSync(join(tmpdir(), "pkd-"));
+/** The leaf key and certificate, the CA path and the leaf SPKI hash for Chromium. */
 const tls = makeCertificates(folder);
+/** Every request the HTTPS server answered, in order, as `host/path` (part of the result). */
 const served = [];
+/** The one HTTPS server behind every proof name; serves the page and `a`'s well-known file. */
 const https = createHttpsServer({ key: tls.key, cert: tls.cert }, (request, response) => {
   const host = (request.headers.host ?? "").split(":")[0];
   served.push(`${host}${request.url}`);
@@ -128,9 +135,10 @@ const https = createHttpsServer({ key: tls.key, cert: tls.cert }, (request, resp
   response.end(page);
 });
 await new Promise((resolve) => https.listen(directHosts ? 443 : 0, "127.0.0.1", resolve));
+/** The HTTPS server's ephemeral port, the proxy's only upstream. */
 const httpsPort = https.address().port;
 
-// The CONNECT proxy: any proof name on 443 goes to the HTTPS server, nothing else is allowed.
+/** CONNECT proxy: proof names on 443 go to the HTTPS server; anything else gets 403. */
 const proxy = createHttpServer((_, response) => { response.writeHead(405); response.end(); });
 proxy.on("connect", (request, client, head) => {
   const [host, port] = request.url.split(":");
@@ -148,6 +156,7 @@ proxy.on("connect", (request, client, head) => {
   client.on("error", () => upstream.destroy());
 });
 await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+/** The proxy's ephemeral port, handed to each browser's proxy settings. */
 const proxyPort = proxy.address().port;
 
 /** One browser behind a small common interface: open a URL, run a page helper. */
@@ -205,7 +214,9 @@ async function openWebDriver(driver, capabilities) {
   };
 }
 
+/** The JSON line this run prints: steps, verdict, browser version and requests served. */
 const result = { browser: browserName, steps: {}, served };
+/** The open browser, closed in `finally` whatever happened. */
 let browser;
 try {
   if (browserName === "chromium") browser = await openChromium(target);
