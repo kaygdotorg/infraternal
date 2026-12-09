@@ -151,6 +151,58 @@ export function createWindowFrame(
   /** The length of the hand-off last written to the page, so that an unchanged one is not written again. */
   let lastTravel = 0;
   window.addEventListener(UI_SIZE_EVENT, () => { contentGap = undefined; }, { signal });
+  /** How far below the words a line of text or a mark already counts as under them, so their glass is up before it arrives. */
+  const UNDER_LEAD = 12;
+  /** A computed colour with nothing in it: "transparent", an rgba() or a newer colour function whose alpha is 0. */
+  const CLEAR = /^transparent$|^rgba\([^)]*,\s*0\)$|\/\s*0%?\s*\)$/;
+  /** The smallest side of a filled box that counts as a mark (a dot, a swatch); a thinner one is a hairline, like a card's edge. */
+  const MARK_MIN = 3;
+  /**
+   * Whether something drawn by the page lies under the phone's sticky words, or within {@link UNDER_LEAD} px below them: a line of
+   * text, an icon or picture (`svg`, `img`, `canvas`), or a filled box with nothing inside it (a colour dot, a swatch). A card's
+   * edge, a hairline or a row's empty padding is not, so the words stay plain over those. It walks the page's elements and skips at
+   * once every one whose box misses that area, with all it holds, so only the few elements at the top of the screen are read. A
+   * heading whose words the row is showing is not drawn (`data-handed`) and does not count. Only on a phone, once scrolled.
+   */
+  const drawnUnder = (): boolean => {
+    const box = compactWords.getBoundingClientRect();
+    if (!box.width) return false;
+    const top = box.top, bottom = box.bottom + UNDER_LEAD, left = box.left, right = box.right;
+    const misses = (r: DOMRect): boolean => r.bottom <= top || r.top >= bottom || r.right <= left || r.left >= right;
+    /** Whether the part of `r` in the area is drawn: no ancestor that clips what overflows it (a collapsing panel) cuts it away. Read only for a candidate. */
+    const drawn = (r: DOMRect, from: Element | null): boolean => {
+      let t = Math.max(r.top, top), b = Math.min(r.bottom, bottom), l = Math.max(r.left, left), w = Math.min(r.right, right);
+      for (let el = from; el && el !== body; el = el.parentElement) {
+        const style = getComputedStyle(el);
+        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+        const c = el.getBoundingClientRect();
+        t = Math.max(t, c.top); b = Math.min(b, c.bottom); l = Math.max(l, c.left); w = Math.min(w, c.right);
+        if (b - t < 1 || w - l < 1) return false;
+      }
+      return true;
+    };
+    let found = false;
+    const range = document.createRange();
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === Node.TEXT_NODE) return node.textContent?.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+        const el = node as Element;
+        if (el.hasAttribute("data-handed")) return NodeFilter.FILTER_REJECT;
+        const r = el.getBoundingClientRect();
+        // A box of no size (display: contents) still holds what it draws; look inside it.
+        if (!r.width && !r.height) return NodeFilter.FILTER_SKIP;
+        if (misses(r)) return NodeFilter.FILTER_REJECT;
+        if (el.matches("svg, img, canvas")) { found ||= drawn(r, el.parentElement); return NodeFilter.FILTER_REJECT; }
+        if (!el.childElementCount && r.width >= MARK_MIN && r.height >= MARK_MIN && !CLEAR.test(getComputedStyle(el).backgroundColor)) found ||= drawn(r, el.parentElement);
+        return NodeFilter.FILTER_SKIP;
+      },
+    });
+    for (let node = walker.nextNode(); node && !found; node = walker.nextNode()) {
+      range.selectNodeContents(node);
+      for (const line of range.getClientRects()) if (!misses(line) && drawn(line, node.parentElement)) return true;
+    }
+    return found;
+  };
   /** Moves the heading with the content and says which heading has gone under the header. Reads come before writes. */
   const followHeading = (): void => {
     const scrolled = body.scrollTop;
@@ -175,6 +227,8 @@ export function createWindowFrame(
       if (handed !== owner) { handed?.removeAttribute("data-handed"); owner?.setAttribute("data-handed", ""); handed = owner; }
       if (compactWords.textContent !== words) compactWords.textContent = words;
       compact.toggleAttribute("data-on", scrolled > 8);
+      // The words' glass shows only while the page draws something under them or is about to (shell.css): at rest the words look as they always did.
+      compact.toggleAttribute("data-under", scrolled > 8 && drawnUnder());
       return;
     }
     const line = card.header.getBoundingClientRect().bottom + 2;

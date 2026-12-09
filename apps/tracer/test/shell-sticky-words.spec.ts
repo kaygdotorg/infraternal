@@ -4,24 +4,28 @@
  *
  * On a phone the page's heading becomes sticky words at the top of the page, and the page's rows scroll up under them. The band
  * there is a light 4 px blur with no wash (owner, 2026-12-06: no fade at the top), so a row passing under the words drew its text
- * straight through them: "Join keys" over "Created … Nov 19". The words now stand on the floating pill's glass. On a desktop the
- * window's title pill in the header plays the same part.
+ * straight through them: "Join keys" over "Created … Nov 19". The words now stand on the floating pill's glass. A desktop is not
+ * checked: there the page heading stands bare on the header's blur band, which kayg approved on 2026-12-09 ("The heading appearing
+ * on the progressive blur band actually looks quite good.").
  *
  * The check scans each page from the top to its end in 12 px steps. At every step it takes the words' ink (a Range over their
- * text) and every text box of the page's content. A text box that crosses the ink counts as drawn through the words unless that
+ * text) and every text box and mark of the page's content (an icon, a picture, or a filled box with nothing inside, like a colour
+ * dot), each cut to what its clipping ancestors show. One that crosses the ink counts as drawn through the words unless that
  * part lies inside a backing that hides it: an element of the words (or their pill) with a fill and a backdrop blur, whose box
- * holds the crossing. The count must be 0 on the phone and the desktop, in Ink and Paper. The desktop is marked as expected to
- * fail until the header's heading gets a backing (see the test).
+ * holds the crossing. The count must be 0 on the phone, in Ink and Paper.
+ *
+ * The backing shows only while text passes under the words (orchestrator review, 2026-12-09: a pill drawn over nothing, or over a
+ * card's edge, reads as an overlap at rest). So on a phone the scan also counts the steps where the words have their backing but no
+ * line of text or mark is within their box or 24 px below it, the reach at which the backing comes up early. That count must be 0 too.
  */
 import { expect, test, type Browser, type Page } from "playwright/test";
 
-/** One crossing of a content text box over the title's words, for the failure message. */
+/** One crossing of a content text box over the title's words, or a backing with no text under it, for the failure message. */
 interface Crossing { readonly at: number; readonly words: string; readonly text: string }
 
-/** A context sized `width` x `height`, with touch when it is phone-sized. */
-async function pageFor(browser: Browser, width: number, height: number): Promise<Page> {
-  const phone = width < 640;
-  const context = await browser.newContext({ viewport: { width, height }, ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+/** A phone-sized page with touch. */
+async function phonePage(browser: Browser): Promise<Page> {
+  const context = await browser.newContext({ viewport: { width: 393, height: 852 }, hasTouch: true, isMobile: true });
   return context.newPage();
 }
 
@@ -38,17 +42,19 @@ async function open(page: Page, hash: string, theme: string): Promise<void> {
 }
 
 /** Scrolls the shown page from its top to its end in `step` px and returns every crossing that no backing hides. */
-function scan(step: number): Promise<{ steps: number; crossings: Crossing[] }> {
-  /** Waits two frames, so the scroll-linked hand-off of the sticky words has settled. */
-  const frames = (): Promise<void> => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+function scan(step: number): Promise<{ steps: number; crossings: Crossing[]; strays: Crossing[] }> {
+  /** Waits two frames, so the scroll-linked hand-off has settled, then for the words' backing to finish fading in or out. */
+  const frames = async (): Promise<void> => {
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(undefined))));
+    const sticky = document.querySelector(".sh-compact-title .sh-compact-text");
+    await Promise.all((sticky?.getAnimations() ?? []).filter((a) => a instanceof CSSTransition).map((a) => a.finished.catch(() => undefined)));
+  };
   const scroller = [...document.querySelectorAll<HTMLElement>(".sh-root .sh-body > .sh-content")].find((el) => el.getClientRects().length)!;
   const body = scroller.parentElement!;
-  /** The title's words on screen now: the phone's sticky words once shown, otherwise the window's title pill in the header. */
+  /** The phone's sticky words, once they are shown. */
   const words = (): HTMLElement | undefined => {
     const sticky = body.parentElement?.querySelector<HTMLElement>(".sh-compact-title .sh-compact-text");
-    if (sticky?.getClientRects().length && Number(getComputedStyle(sticky).opacity) > 0.05) return sticky;
-    const pill = scroller.closest(".ui-window")?.querySelector<HTMLElement>(".ui-window-head .ui-window-pill");
-    return pill?.getClientRects().length ? pill : undefined;
+    return sticky?.getClientRects().length && Number(getComputedStyle(sticky).opacity) > 0.05 ? sticky : undefined;
   };
   /** The union box of the text drawn inside `el`. */
   const ink = (el: HTMLElement): DOMRect | undefined => {
@@ -82,9 +88,22 @@ function scan(step: number): Promise<{ steps: number; crossings: Crossing[] }> {
     const parts = /^rgba\(([^)]*)\)$/.exec(colour)?.[1]?.split(",");
     return parts?.length === 4 ? Number(parts[3]) : 1;
   };
+  /** The part of a text line `r` inside `el` that is drawn: cut to every ancestor up to the scroller that clips what overflows it. */
+  const shown = (r: DOMRect, el: HTMLElement): DOMRect | undefined => {
+    let left = r.left, right = r.right, top = r.top, bottom = r.bottom;
+    for (let node: HTMLElement | null = el; node && node !== scroller; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+      const c = node.getBoundingClientRect();
+      left = Math.max(left, c.left); right = Math.min(right, c.right); top = Math.max(top, c.top); bottom = Math.min(bottom, c.bottom);
+      if (right - left < 1 || bottom - top < 1) return undefined;
+    }
+    return new DOMRect(left, top, right - left, bottom - top);
+  };
   const inside = (a: DOMRect, b: DOMRect): boolean => a.left >= b.left - 0.5 && a.right <= b.right + 0.5 && a.top >= b.top - 0.5 && a.bottom <= b.bottom + 0.5;
   return (async () => {
     const crossings: Crossing[] = [];
+    const strays: Crossing[] = [];
     let steps = 0;
     const end = scroller.scrollHeight - scroller.clientHeight;
     for (let at = 0; ; at = Math.min(end, at + step)) {
@@ -95,6 +114,8 @@ function scan(step: number): Promise<{ steps: number; crossings: Crossing[] }> {
       const box = title && ink(title);
       if (title && box) {
         const backs = backings(title);
+        const own = title.getBoundingClientRect();
+        let near = false;
         const walker = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
         for (let node = walker.nextNode(); node; node = walker.nextNode()) {
           if (!node.textContent?.trim()) continue;
@@ -102,7 +123,10 @@ function scan(step: number): Promise<{ steps: number; crossings: Crossing[] }> {
           if (!parent.getClientRects().length || getComputedStyle(parent).visibility === "hidden" || Number(getComputedStyle(parent).opacity) < 0.05) continue;
           const range = document.createRange();
           range.selectNodeContents(node);
-          for (const r of range.getClientRects()) {
+          for (const line of range.getClientRects()) {
+            const r = shown(line, parent);
+            if (!r) continue;
+            if (r.right > own.left && r.left < own.right && r.bottom > own.top && r.top < own.bottom + 24) near = true;
             const left = Math.max(r.left, box.left), right = Math.min(r.right, box.right), top = Math.max(r.top, box.top), bottom = Math.min(r.bottom, box.bottom);
             if (right - left < 1 || bottom - top < 1) continue;
             const crossing = new DOMRect(left, top, right - left, bottom - top);
@@ -110,31 +134,44 @@ function scan(step: number): Promise<{ steps: number; crossings: Crossing[] }> {
             crossings.push({ at, words: (title.textContent ?? "").trim(), text: (node.textContent ?? "").trim().slice(0, 40) });
           }
         }
+        // Marks: icons, pictures and filled boxes with nothing inside them (a colour dot). A hairline or a card's edge is not one.
+        for (const el of scroller.querySelectorAll<HTMLElement>("*")) {
+          const rect = el.getBoundingClientRect();
+          if (rect.bottom < own.top || rect.top > own.bottom + 24 || rect.right < own.left || rect.left > own.right) continue;
+          const style = getComputedStyle(el);
+          const mark = el.matches("svg, img, canvas") || (!el.childElementCount && rect.width >= 3 && rect.height >= 3 && alphaOf(style.backgroundColor) > 0);
+          if (!mark || el.closest("[data-handed]") || style.visibility === "hidden" || (!el.matches("svg") && el.closest("svg"))) continue;
+          const r = shown(rect, el.parentElement ?? el);
+          if (!r || Number(style.opacity) < 0.05) continue;
+          if (r.right > own.left && r.left < own.right && r.bottom > own.top && r.top < own.bottom + 24) near = true;
+          const left = Math.max(r.left, box.left), right = Math.min(r.right, box.right), top = Math.max(r.top, box.top), bottom = Math.min(r.bottom, box.bottom);
+          if (right - left < 1 || bottom - top < 1) continue;
+          if (backs.some((b) => inside(new DOMRect(left, top, right - left, bottom - top), b))) continue;
+          crossings.push({ at, words: (title.textContent ?? "").trim(), text: `(${el.tagName.toLowerCase()}.${String(el.getAttribute("class") ?? "").split(" ")[0]})` });
+        }
+        if (backs.length && !near) strays.push({ at, words: (title.textContent ?? "").trim(), text: "(nothing drawn under the words)" });
       }
       if (at >= end) break;
     }
-    return { steps, crossings };
+    return { steps, crossings, strays };
   })();
 }
 
 /** Pages of the shared rows: Appearance (long: preset cards and colours), the access rules, the host list and Developer. */
 const PAGES = ["#/settings/themes", "#/mesh/access-rules", "#/console", "#/settings/developer"];
 
-for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900]] as const) for (const theme of ["ink", "paper"]) {
-  test(`no text that scrolls under the title draws through its words, ${label}, ${theme}`, async ({ browser }) => {
+for (const theme of ["ink", "paper"]) {
+  test(`no text or mark that scrolls under the phone's title draws through its words, and its glass is there only then, ${theme}`, async ({ browser }) => {
     test.setTimeout(240_000);
-    // Open on #691 (2026-12-09): on a desktop the title in the header is the page heading standing in for the pill (D432), drawn
-    // with no backing on purpose, so rows scrolling under the header cross it (77 text boxes on Appearance). Giving it one changes
-    // the approved header and waits for the owner's call. Expected to fail until then; it turns red the day it passes.
-    test.fail(label === "desktop", "the desktop header heading has no backing yet (#691)");
-    const page = await pageFor(browser, width, height);
+    const page = await phonePage(browser);
     let walked = 0;
     for (const hash of PAGES) {
       await open(page, hash, theme);
-      const { steps, crossings } = await page.evaluate(scan, 12);
+      const { steps, crossings, strays } = await page.evaluate(scan, 12);
       // A page shorter than the screen has one step; the pages together must scroll, or the scan proved nothing.
       walked += steps - 1;
-      expect.soft(crossings.slice(0, 8), `${hash}: ${crossings.length} text boxes drawn through the title's words`).toEqual([]);
+      expect.soft(crossings.slice(0, 8), `${hash}: ${crossings.length} text boxes or marks drawn through the title's words`).toEqual([]);
+      expect.soft(strays.slice(0, 8), `${hash}: ${strays.length} steps with the words' backing over nothing drawn`).toEqual([]);
     }
     expect(walked, "the scan scrolled at least one page").toBeGreaterThan(10);
     await page.context().close();
