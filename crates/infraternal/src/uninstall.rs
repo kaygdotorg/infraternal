@@ -48,23 +48,61 @@ impl Plan {
                 safe_text(&self.data.to_string_lossy())
             ));
         }
-        let mut body = targets
-            .iter()
-            .map(|target| format!("  {target}"))
-            .collect::<Vec<_>>();
-        if !self.retired {
-            body.push("Ask the server to retire this host and end its remote sessions.".into());
-        }
-        body.extend(self.notes.iter().cloned());
-        if sudo {
-            body.push("Administrator access stops the system service and removes its files and network settings.".into());
-        }
+        let body = self.review_body(
+            keep,
+            sudo,
+            std::env::var_os("HOME")
+                .as_deref()
+                .map(std::path::Path::new),
+        );
         CommandResult::new(
             "uninstall",
             CommandState::Pending,
             if self.system { "Remove the system installation?" } else { "Remove your infraternal installation?" },
             json!({"system": self.system, "remove": targets, "notes": self.notes, "keep_state": keep, "administrator_required": sudo}),
-        ).with_body(body.join("\n"))
+        ).with_body(body)
+    }
+
+    /// The review people read before they agree: what is removed, then what else happens.
+    ///
+    /// Owner-approved layout (#833, Q5): a "Removes" block and an "Also" block, each item
+    /// indented under its heading, paths under the home folder shown with `~`, and the server
+    /// step said as what the command does ("Asks the server to …"). The JSON `remove` list
+    /// keeps its full paths and wording; only this human text changes.
+    fn review_body(&self, keep: bool, sudo: bool, home: Option<&std::path::Path>) -> String {
+        let shown = |text: &str| home_relative(text, home);
+        let mut removes: Vec<String> = self.targets.iter().map(|target| shown(target)).collect();
+        let data = shown(&safe_text(&self.data.to_string_lossy()));
+        let mut also = Vec::new();
+        if !self.retired && keep {
+            also.push(format!("Keeps enrollment in {data}"));
+        } else if !self.retired {
+            removes.push(format!("Enrollment and keys in {data}"));
+        }
+        if !self.retired {
+            also.push(
+                "Asks the server to retire this host and end its remote sessions.".to_owned(),
+            );
+        }
+        also.extend(self.notes.iter().cloned());
+        if sudo {
+            also.push("Administrator access stops the system service and removes its files and network settings.".to_owned());
+        }
+        let block = |heading: &str, items: &[String]| {
+            let mut text = format!("{heading}\n");
+            for line in items.iter().flat_map(|item| item.lines()) {
+                text.push_str("  ");
+                text.push_str(line);
+                text.push('\n');
+            }
+            text
+        };
+        let mut body = block("Removes", &removes);
+        if !also.is_empty() {
+            body.push('\n');
+            body.push_str(&block("Also", &also));
+        }
+        body
     }
 
     /// Identify the reviewed directory so a replacement cannot be selected after sudo.
@@ -457,6 +495,20 @@ fn paths(targets: impl IntoIterator<Item = PathBuf>) -> Vec<String> {
         .collect()
 }
 
+/// Show a path under the home folder as `~/…` for people; anything else is unchanged.
+fn home_relative(text: &str, home: Option<&std::path::Path>) -> String {
+    let Some(home) = home
+        .and_then(|home| home.to_str())
+        .filter(|home| home.len() > 1)
+    else {
+        return text.to_owned();
+    };
+    match text.strip_prefix(home.trim_end_matches('/')) {
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => text.to_owned(),
+    }
+}
+
 /// Preserve printable path characters while escaping terminal control characters.
 fn safe_text(text: &str) -> String {
     let mut escaped = String::new();
@@ -782,6 +834,54 @@ mod tests {
         };
         assert!(!confirm(&mut "\n".as_bytes(), &mut prompt, colored));
         assert!(String::from_utf8_lossy(&prompt).contains("\u{1b}[91mRemove\u{1b}[0m"));
+    }
+
+    /// The review groups what is removed and what else happens, with home paths as `~`
+    /// (#833, Q5); JSON keeps the full paths.
+    #[test]
+    fn review_groups_removals_and_shortens_home_paths() {
+        let plan = Plan {
+            system: false,
+            host: None,
+            base: "/Users/a/Library/Application Support/infraternal".into(),
+            anchor: None,
+            data: "/Users/a/Library/Application Support/infraternal/agent".into(),
+            targets: vec![
+                "/Users/a/Library/LaunchAgents/agent.plist".into(),
+                "Mesh tunnel and its routes, if active".into(),
+                "/Users/ab/elsewhere".into(),
+            ],
+            notes: vec![
+                "If your shell configuration includes this PATH line, remove it.\n  export PATH=x"
+                    .into(),
+            ],
+            retired: false,
+            #[cfg(target_os = "linux")]
+            linux_up: false,
+        };
+        assert_eq!(
+            plan.review_body(false, false, Some(std::path::Path::new("/Users/a"))),
+            concat!(
+                "Removes\n",
+                "  ~/Library/LaunchAgents/agent.plist\n",
+                "  Mesh tunnel and its routes, if active\n",
+                "  /Users/ab/elsewhere\n",
+                "  Enrollment and keys in ~/Library/Application Support/infraternal/agent\n",
+                "\n",
+                "Also\n",
+                "  Asks the server to retire this host and end its remote sessions.\n",
+                "  If your shell configuration includes this PATH line, remove it.\n",
+                "    export PATH=x\n",
+            )
+        );
+        assert!(plan.review_body(true, false, None).contains(
+            "Also\n  Keeps enrollment in /Users/a/Library/Application Support/infraternal/agent\n"
+        ));
+        let preview = plan.preview(false, false);
+        assert_eq!(
+            preview.data["remove"][0],
+            "/Users/a/Library/LaunchAgents/agent.plist"
+        );
     }
 
     /// Keeping enrollment changes the preview and leaves the service and network targets visible.
