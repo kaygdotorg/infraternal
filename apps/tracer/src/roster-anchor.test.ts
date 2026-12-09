@@ -105,7 +105,8 @@ describe("roster anchor (#580 JPIN)", () => {
     const saved = { anchor: anchor(1, 10), checkpoint: new Uint8Array([1]), pin: new Uint8Array([2]), generation: 10 };
     await roster.keepVerifiedRoster(saved);
     await roster.keepVerifiedRoster(saved);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // The barrier: both seals started by the two checks have finished (no fixed wait, #580 review P3.9).
+    await roster.sealingSettled();
     expect(posted.map((p) => p.action)).toEqual(["roster-anchor-save", "roster-anchor-save"]);
     expect(await roster.savedRoster()).toEqual(saved);
     expect(await roster.trustedAnchor()).toEqual(anchor(1, 10));
