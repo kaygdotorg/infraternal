@@ -76,6 +76,20 @@ struct Shared {
     arrivals: mpsc::Sender<(String, Instant)>,
 }
 
+/// The product worker without the release file list the build writes as its
+/// first statement (`self.__infraternalPrecache=…;`, see `apps/tracer/precache.ts`).
+///
+/// With the list, the worker's install fetches every release file and fails
+/// when one is missing, and this page serves none of them, so the worker never
+/// activates and the browser never subscribes. Without it, the worker keeps no
+/// files (its "unlisted" case) and only its push and tap handlers matter.
+fn without_precache(script: &str) -> &str {
+    match script.strip_prefix("self.__infraternalPrecache=") {
+        Some(rest) => rest.split_once('\n').map_or("", |(_, body)| body),
+        None => script,
+    }
+}
+
 /// Read an environment variable, or a default.
 fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
@@ -90,6 +104,7 @@ async fn latency_harness() {
     let rounds: usize = env_or("PUSH_HARNESS_ROUNDS", "20").parse().unwrap();
     let report = env_or("PUSH_HARNESS_REPORT", "push-latency.json");
     let worker_script = std::fs::read_to_string(std::env::var("PUSH_HARNESS_SW").unwrap()).unwrap();
+    let worker_script = without_precache(&worker_script).to_owned();
     // The VAPID subject: push services want a reachable contact URL, not localhost.
     let origin = env_or("PUSH_HARNESS_SUBJECT", "https://infraternal.com");
 
