@@ -12,7 +12,7 @@
  * with the extra layer and another way without it.
  *
  * This spec reads the compositor's layer tree (Chromium only) while the pointer moves slowly across the gap and wobbles on the
- * handle's edge, over a gradient background (the glass look), in both window styles. No layer may come or go. It also checks
+ * handle's edge, over a gradient background (the glass look). Windows have one style since #803 (Lines). No layer may come or go. It also checks
  * that the mark still answers a hover, so the fix did not simply remove the feedback.
  */
 import { expect, test, type CDPSession, type Page } from "playwright/test";
@@ -20,8 +20,8 @@ import { expect, test, type CDPSession, type Page } from "playwright/test";
 /** One layer tree the compositor reported: the DOM node behind each layer (0 for layers no node owns). */
 type Tree = number[];
 
-/** Opens the product shell on Appearance with a gradient background (glass) and the window style `style`. */
-async function open(page: Page, style: "lines" | "cards"): Promise<void> {
+/** Opens the product shell on Appearance with a gradient background (glass). */
+async function open(page: Page): Promise<void> {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("about:blank");
   await page.request.post("/__mock/reset");
@@ -31,15 +31,9 @@ async function open(page: Page, style: "lines" | "cards"): Promise<void> {
   await page.getByRole("tablist", { name: "Background", exact: true }).getByRole("tab", { name: "Gradient" }).click();
   await page.locator(".cl-bg-gallery .cl-bg-swatch:visible").first().click();
   await expect(page.locator("[data-shader-bg]")).toHaveCount(1);
-  if (style === "cards") {
-    await page.evaluate(() => { location.hash = "#/settings/layout"; });
-    await page.getByRole("tab", { name: "Cards" }).click();
-    await page.evaluate(() => { location.hash = "#/settings/themes"; });
-  }
-  await expect(page.locator(".sh-main").first()).toHaveAttribute("data-style", style);
   await page.mouse.move(800, 600);
   await page.evaluate(() => document.fonts.ready.then(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))));
-  // sleep: let the background, the style switch and any entry motion finish, so only the pointer can change the layers.
+  // sleep: let the background and any entry motion finish, so only the pointer can change the layers.
   await page.waitForTimeout(1_000);
 }
 
@@ -84,36 +78,34 @@ async function markAlpha(page: Page): Promise<number> {
   });
 }
 
-for (const style of ["lines", "cards"] as const) {
-  test(`crossing the gap beside the sidebar adds and removes no layer, in ${style} [J691f]`, async ({ page, browserName }) => {
-    test.skip(browserName !== "chromium", "the layer tree is read over the Chromium protocol");
-    await open(page, style);
-    const sidebar = (await page.locator(".sh-sidebar").boundingBox())!;
-    const edge = (await page.locator(".sh-sidebar-edge").boundingBox())!;
-    const first = (await page.locator(".sh-column > .ui-window:visible").first().boundingBox())!;
-    const y = sidebar.y + 160;
-    const cdp = await page.context().newCDPSession(page);
-    const trees = await recordLayers(cdp);
+test("crossing the gap beside the sidebar adds and removes no layer [J691f]", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "the layer tree is read over the Chromium protocol");
+  await open(page);
+  const sidebar = (await page.locator(".sh-sidebar").boundingBox())!;
+  const edge = (await page.locator(".sh-sidebar-edge").boundingBox())!;
+  const first = (await page.locator(".sh-column > .ui-window:visible").first().boundingBox())!;
+  const y = sidebar.y + 160;
+  const cdp = await page.context().newCDPSession(page);
+  const trees = await recordLayers(cdp);
 
-    // Slowly, half a pixel a frame, from inside the sidebar to inside the first window.
-    for (let x = Math.min(sidebar.x + sidebar.width, edge.x) - 12; x <= Math.max(first.x, edge.x + edge.width) + 12; x += 0.5) {
-      await page.mouse.move(x, y);
-      await page.evaluate(() => new Promise((done) => requestAnimationFrame(done)));
-    }
-    // A hand resting on the handle's edge: in and out of it, a pixel at a time, faster than the mark's fade.
-    for (let step = 0; step < 24; step++) {
-      await page.mouse.move(edge.x + (step % 2 ? 0.5 : -0.5), y);
-      await page.evaluate(() => new Promise((done) => requestAnimationFrame(done)));
-    }
-    await page.mouse.move(800, 600);
-    // sleep: let the last fade end, when an animated layer would be dropped.
-    await page.waitForTimeout(400);
-    expect(await churn(cdp, trees), "compositing layers that came and went while the pointer crossed the gap").toEqual([]);
-  });
-}
+  // Slowly, half a pixel a frame, from inside the sidebar to inside the first window.
+  for (let x = Math.min(sidebar.x + sidebar.width, edge.x) - 12; x <= Math.max(first.x, edge.x + edge.width) + 12; x += 0.5) {
+    await page.mouse.move(x, y);
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(done)));
+  }
+  // A hand resting on the handle's edge: in and out of it, a pixel at a time, faster than the mark's fade.
+  for (let step = 0; step < 24; step++) {
+    await page.mouse.move(edge.x + (step % 2 ? 0.5 : -0.5), y);
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(done)));
+  }
+  await page.mouse.move(800, 600);
+  // sleep: let the last fade end, when an animated layer would be dropped.
+  await page.waitForTimeout(400);
+  expect(await churn(cdp, trees), "compositing layers that came and went while the pointer crossed the gap").toEqual([]);
+});
 
 test("the sidebar's resize mark still brightens under the pointer and fades back [J691f]", async ({ page }) => {
-  await open(page, "cards");
+  await open(page);
   const rest = await markAlpha(page);
   const edge = (await page.locator(".sh-sidebar-edge").boundingBox())!;
   await page.mouse.move(edge.x + edge.width / 2, edge.y + 160);
