@@ -82,6 +82,19 @@ pub(crate) async fn serve(
         // a leaf this server keeps (D402 Q4, D416, D436). It is on unless `--no-relay`.
         #[cfg(feature = "plugin-mesh")]
         if let Some(port) = options.relay_port_in_effect() {
+            // The relay is a role of this host's mesh node, and the mesh node needs root to
+            // own the mesh interface and its routes. A rootless server never joins its host
+            // to the mesh, so it cannot run the relay: say so once, instead of a silent gap.
+            #[cfg(unix)]
+            if !nix::unistd::Uid::effective().is_root() {
+                tracing::warn!(
+                    port,
+                    "relay: not running: the relay runs in this host's mesh node, which needs \
+                     the server to run as root to own the mesh interface and routes; this \
+                     server runs without root, so other hosts get no relay from it. Run the \
+                     server as root, or pass --no-relay to say it should have none"
+                );
+            }
             infraternal_server::relay_role::enable(port);
         }
         infraternal_server::ca_memory::initialize_private_key_memory()?;

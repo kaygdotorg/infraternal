@@ -104,7 +104,10 @@ IPv4 UDP port 443. The relay runs in the host's infraternal agent, not in
 the server process. `--relay-port <port>` moves it to another UDP port and
 `--no-relay` turns it off. A relay port equal to the `--remote-listen` port is
 refused at start. When the port is taken or not allowed, the server keeps
-running without a relay and logs an error naming both flags. On Linux, nodes
+running without a relay and logs an error with the cause that names both
+flags. The relay needs the server to run as root, because it runs in the
+host's mesh node; a server without root logs a warning at start and runs no
+relay. On Linux, nodes
 that cannot reach the relay's UDP socket can connect through
 `/remote/mesh-relay` on the server's existing public HTTPS origin.
 `infraternal server init --system` writes the persistent host-firewall rule
