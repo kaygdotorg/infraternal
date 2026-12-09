@@ -5,13 +5,17 @@
 .ui-split { display: grid; place-items: center; touch-action: none; outline: none; -webkit-user-select: none; user-select: none; }
 .ui-split[data-axis="x"] { width: var(--ui-split-hit); cursor: col-resize; }
 .ui-split[data-axis="y"] { height: var(--ui-split-hit); cursor: row-resize; }
-.ui-split-mark { border-radius: var(--r-pill); background: color-mix(in oklab, var(--fg) 40%, transparent); opacity: 0; transition: opacity var(--t-press) var(--ease-out), background-color var(--t-press) var(--ease-out); }
+/* The mark fades by its colour, never by opacity (#691, J691f). An opacity transition makes the browser lift the mark onto a
+   compositing layer of its own while it runs and drop it after, so every hover across the gap beside the sidebar rebuilt
+   the layers around the frosted sidebar and windows, and the glass in the gap flickered between two looks. A colour
+   change only repaints the mark. The faded look is the full colour at 55 %, written as one colour (40 % x 0.55 = 22 %). */
+.ui-split-mark { border-radius: var(--r-pill); background: transparent; transition: background-color var(--t-press) var(--ease-out); }
 .ui-split[data-axis="x"] > .ui-split-mark { width: var(--ui-split-mark-width); height: var(--ui-split-mark-length); }
 .ui-split[data-axis="y"] > .ui-split-mark { height: var(--ui-split-mark-width); width: var(--ui-split-mark-length); }
-.ui-split[data-variant="faded"] > .ui-split-mark { opacity: 0.55; }
-@media (hover: hover) { .ui-split:hover > .ui-split-mark { opacity: 1; } }
-.ui-split[data-dragging] > .ui-split-mark { opacity: 1; background: var(--accent); }
-[data-focus-ring="on"] .ui-split:focus-visible > .ui-split-mark { opacity: 1; background: var(--accent); }
+.ui-split[data-variant="faded"] > .ui-split-mark { background: color-mix(in oklab, var(--fg) 22%, transparent); }
+@media (hover: hover) { .ui-split:hover > .ui-split-mark { background: color-mix(in oklab, var(--fg) 40%, transparent); } }
+.ui-split[data-dragging] > .ui-split-mark { background: var(--accent); }
+[data-focus-ring="on"] .ui-split:focus-visible > .ui-split-mark { background: var(--accent); }
 
 /* ---- Drag shield (drag-shield.ts): one clear sheet takes the pointer during a drag ------------------------------ */
 .ui-drag-shield { position: fixed; z-index: 2147483647; inset: 0; touch-action: none; -webkit-user-select: none; user-select: none; }
