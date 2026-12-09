@@ -26,7 +26,6 @@ enum Refusal {
 
 /// Refusal ends its subscription even when SQLite holds the admission writer.
 async fn refusal_ends_subscription(case: Refusal) {
-    let _guard = SERIAL.lock().await;
     // WAL retains independent authority reads while the worker's writer waits.
     // Reuse the registered fixture and production's eight-connection pool shape.
     // Live SQLite data must not contend with compiler artifacts on the build disk.

@@ -30,7 +30,6 @@ async fn idle_browser(address: SocketAddr, f: &Fixture) -> Browser {
 /// on behalf of the main loop. Observe both application and WebSocket closes.
 #[tokio::test(start_paused = true)]
 async fn idle_busy_revocation_wake_sends_server_busy_close_code() {
-    let _serial = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let (f, address, server) = socket_fixture().await;
     let mut browser = idle_browser(address, &f).await;
@@ -84,7 +83,6 @@ async fn idle_busy_revocation_wake_sends_server_busy_close_code() {
 /// even when several callers queue behind the four retained read places.
 #[tokio::test(start_paused = true)]
 async fn sixteen_woken_sockets_recover_application_authority_after_a_short_stall() {
-    let _serial = SERIAL.lock().await;
     let _clock = FrozenSocketTime::new().await;
     let f = fixture().await;
     let (socket, _peer) = UnixStream::pair().unwrap();

@@ -38,9 +38,9 @@ export function offlineSentence(reason: OfflineReason, detail?: MachineDetail): 
     case "no-network":
       return "Needs a connection.";
     case "server-unreachable":
-      return "Needs the server, which is not reachable. Your machines keep working.";
+      return "Needs the server, which is not reachable. Your hosts keep working.";
     case "machine-unreachable": {
-      const name = detail?.machine.trim() || "this machine";
+      const name = detail?.machine.trim() || "this host";
       return detail?.lastSeen ? `Needs ${name} to be online. Last seen ${detail.lastSeen}.` : `Needs ${name} to be online.`;
     }
   }

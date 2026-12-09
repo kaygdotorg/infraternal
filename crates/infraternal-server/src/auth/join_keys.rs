@@ -232,10 +232,14 @@ impl JoinKeys {
             {
                 return Err(Error::Denied);
             }
-            keeper.order(&proposal).map_err(|error| match error {
-                KeeperError::Refused(_) | KeeperError::Conflict { .. } => Error::Denied,
-                _ => Error::RemoteUnavailable,
-            })
+            // Ordering reads only monotonic time (the restart settle
+            // window), so no wall sample is taken here.
+            keeper
+                .order(&proposal, &Clock(None))
+                .map_err(|error| match error {
+                    KeeperError::Refused(_) | KeeperError::Conflict { .. } => Error::Denied,
+                    _ => Error::RemoteUnavailable,
+                })
         })
         .await
         .map_err(|_| Error::RemoteUnavailable)?
@@ -1075,7 +1079,7 @@ mod tests {
             None,
         )
         .unwrap();
-        keeper.order(&proposal.to_bytes()).unwrap();
+        keeper.order(&proposal.to_bytes(), &Clock(None)).unwrap();
         let mut tx = begin_immediate(&auth.pool).await.unwrap();
         store_api_key(&mut tx, &hash(&bearer), &user, &setup, &settings, now)
             .await
@@ -1250,7 +1254,7 @@ mod tests {
         let (winner, loser, receipt) = match (a, b) {
             (Ok(a), Err(ClaimRefusal::Exhausted)) => (&first, &second, a),
             (Err(ClaimRefusal::Exhausted), Ok(b)) => (&second, &first, b),
-            _ => panic!("exactly one machine must be admitted"),
+            _ => panic!("exactly one host must be admitted"),
         };
         let retry = send(winner).await.ok().unwrap();
         assert_eq!(receipt.generation, retry.generation);

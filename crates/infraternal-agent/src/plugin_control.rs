@@ -35,6 +35,9 @@ pub(crate) struct Registry {
     #[cfg(any(test, feature = "native-streams"))]
     shared: std::sync::Arc<std::sync::OnceLock<crate::plugins::SharedRegistry>>,
     events: tokio::sync::broadcast::Sender<Vec<u8>>,
+    /// `infraternal windows` requests waiting for the server's answer (D493).
+    #[cfg(target_os = "linux")]
+    windows: std::sync::Arc<crate::automation::windows::Relay>,
     #[cfg(feature = "mesh")]
     relay_wakes: tokio::sync::broadcast::Sender<infraternal_protocol::RelayWake>,
     pending: std::sync::Arc<std::sync::Mutex<Option<PendingWorker>>>,
@@ -301,6 +304,8 @@ impl Registry {
             #[cfg(any(test, feature = "native-streams"))]
             shared: std::sync::Arc::default(),
             events,
+            #[cfg(target_os = "linux")]
+            windows: std::sync::Arc::default(),
             #[cfg(feature = "mesh")]
             relay_wakes: tokio::sync::broadcast::channel(8).0,
             paths: tokio::sync::watch::channel(None).0,
@@ -526,6 +531,19 @@ impl Registry {
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     pub(crate) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<u8>> {
         self.events.subscribe()
+    }
+
+    /// Take the `infraternal windows` request queue for this server link (D493).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn window_requests(&self) -> Option<crate::automation::windows::Link> {
+        self.windows.link()
+    }
+
+    /// Hand the server's `windows.reply` to the `infraternal windows` request it answers.
+    /// Returns false when nothing waits for it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn answer_window_request(&self, json: &[u8]) -> bool {
+        self.windows.answer(json)
     }
 
     /// Use a separate lane so private mesh payloads never appear in public plugin events.
@@ -941,6 +959,41 @@ impl Drop for Worker {
         self.task.abort();
     }
 }
+/// A server link's hold on the `infraternal windows` request queue (D493).
+#[cfg(target_os = "linux")]
+pub(crate) type WindowLink = crate::automation::windows::Link;
+/// Window requests exist only where session automation does (Linux, #328).
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct WindowLink;
+
+/// One window request ready to go up the server link.
+#[cfg(target_os = "linux")]
+pub(crate) type WindowUp = crate::automation::windows::Up;
+/// Window requests exist only where session automation does (Linux, #328).
+#[cfg(not(target_os = "linux"))]
+pub(crate) type WindowUp = std::convert::Infallible;
+
+/// Take the window request queue for a new server link, when this host has one.
+#[cfg(target_os = "linux")]
+pub(crate) fn window_link(registry: Option<&Registry>) -> Option<WindowLink> {
+    registry.and_then(Registry::window_requests)
+}
+/// Window requests exist only where session automation does (Linux, #328).
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn window_link(_: Option<&Registry>) -> Option<WindowLink> {
+    None
+}
+
+/// The next window request to send up; never resolves without a queue.
+pub(crate) async fn next_window_request(link: &mut Option<WindowLink>) -> Option<WindowUp> {
+    #[cfg(target_os = "linux")]
+    if let Some(link) = link.as_mut() {
+        return link.next().await;
+    }
+    let _ = link;
+    std::future::pending().await
+}
+
 /// One listener belongs to this daemon connection, never to an individual feature.
 pub(crate) struct Local {
     task: JoinHandle<()>,
@@ -948,6 +1001,8 @@ pub(crate) struct Local {
     identity: (u64, u64),
 }
 impl Local {
+    /// Binds the same-account control socket and starts accepting requests; long requests (waits,
+    /// watches, windows) run on their own task, at most `LASTING` at once.
     pub(crate) async fn bind(path: &Path, registry: Registry) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let uid = nix::unistd::Uid::effective().as_raw();
@@ -975,12 +1030,32 @@ impl Local {
         };
         let state = path.parent().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
         let task = tokio::spawn(async move {
+            // Waits and watches can last minutes; they run beside the loop,
+            // at most `LASTING` at once, so they never hold up other requests. Only the Linux
+            // loop runs them beside itself, so only Linux holds the semaphore.
+            #[cfg(target_os = "linux")]
+            let lasting = std::sync::Arc::new(tokio::sync::Semaphore::new(LASTING));
             // Sequential connections bound resources and preserve operator action order.
             while let Ok((mut socket, _)) = listener.accept().await {
                 if socket.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
                     // Request framing and reply writes have deadlines in serve.
                     // An accepted transaction owns its completion: kernel RCU
                     // cleanup at scale may outlive a transport framing deadline.
+                    #[cfg(target_os = "linux")]
+                    if let Ok(Some(request)) = serve(&mut socket, &registry, &state).await {
+                        if let Ok(permit) = std::sync::Arc::clone(&lasting).try_acquire_owned() {
+                            let state = state.clone();
+                            let registry = registry.clone();
+                            tokio::spawn(async move {
+                                let _ = request.run(socket, &state, &registry).await;
+                                drop(permit);
+                            });
+                        } else {
+                            let busy = crate::automation::Reply::busy();
+                            let _ = write_reply(&mut socket, request.call_id, &busy).await;
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     let _ = serve(&mut socket, &registry, &state).await;
                 }
             }
@@ -1038,7 +1113,117 @@ pub(crate) async fn read_one<R: tokio::io::AsyncRead + Unpin>(
         wire.extend_from_slice(&buffer[..read]);
     }
 }
+/// Most session waits, watches and window requests one infraternal agent runs
+/// at once. Each holds one socket and at most one session link, so this bounds
+/// their memory; a caller past it is told to finish one first.
+#[cfg(target_os = "linux")]
+const LASTING: usize = 32;
+
+/// A local request that may take minutes (`sessions wait`, `sessions watch`) or
+/// waits on the server (`windows …`), taken off the sequential accept loop and
+/// run on its own task. `verb` is the session verb, or the whole `windows.*` id.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct Lasting {
+    call_id: u32,
+    verb: String,
+    input: Vec<u8>,
+    uid: u32,
+    pid: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl Lasting {
+    /// Run the request to its end and write its replies on `socket`.
+    async fn run(
+        self,
+        mut socket: UnixStream,
+        state: &Path,
+        registry: &Registry,
+    ) -> io::Result<()> {
+        if let Some(verb) = self.verb.strip_prefix("windows.") {
+            let reply = crate::automation::windows::execute(
+                state,
+                self.uid,
+                self.pid,
+                verb,
+                &self.input,
+                &registry.windows,
+            )
+            .await;
+            return write_reply(&mut socket, self.call_id, &reply).await;
+        }
+        if self.verb != "watch" {
+            let reply =
+                crate::automation::execute(state, self.uid, self.pid, &self.verb, &self.input)
+                    .await;
+            return write_reply(&mut socket, self.call_id, &reply).await;
+        }
+        let (chunks, mut replies) = tokio::sync::mpsc::channel(4);
+        let watching = crate::automation::watch(state, self.uid, self.pid, &self.input, chunks);
+        tokio::pin!(watching);
+        let mut done = false;
+        let mut probe = [0_u8; 1];
+        loop {
+            tokio::select! {
+                () = &mut watching, if !done => done = true,
+                reply = replies.recv() => {
+                    let Some(reply) = reply else { return Ok(()) };
+                    write_reply(&mut socket, self.call_id, &reply).await?;
+                }
+                // The CLI sends nothing more; a read here means it went away.
+                _ = socket.read(&mut probe) => return Ok(()),
+            }
+        }
+    }
+}
+
+/// Write one bounded `Result` frame carrying a session reply.
+#[cfg(target_os = "linux")]
+async fn write_reply(
+    socket: &mut UnixStream,
+    call_id: u32,
+    reply: &crate::automation::Reply,
+) -> io::Result<()> {
+    let reply = serde_json::to_vec(reply)?;
+    let mut wire = Vec::new();
+    encode_muxed_frame_into(
+        0,
+        &Frame::Result {
+            call_id,
+            ok: true,
+            json: &reply,
+        },
+        &mut wire,
+    )
+    .map_err(|_| io::ErrorKind::InvalidData)?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), socket.write_all(&wire))
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+}
+
+/// Serve one local request. A request that may take minutes is handed back as
+/// [`Lasting`] for the caller to run beside the accept loop.
+#[cfg(target_os = "linux")]
+async fn serve(
+    socket: &mut UnixStream,
+    registry: &Registry,
+    state: &Path,
+) -> io::Result<Option<Lasting>> {
+    serve_inner(socket, registry, state).await
+}
+
+/// Serve one local request; other platforms have no long-running requests.
+#[cfg(not(target_os = "linux"))]
 async fn serve(socket: &mut UnixStream, registry: &Registry, state: &Path) -> io::Result<()> {
+    serve_inner(socket, registry, state).await.map(|_| ())
+}
+
+/// Reads one framed request and answers it, or hands back a long request for its own task.
+async fn serve_inner(
+    socket: &mut UnixStream,
+    registry: &Registry,
+    state: &Path,
+) -> io::Result<Option<Lasting>> {
     // A wholly idle listener has no timer. Once accepted, bound a stalled local request.
     let wire = tokio::time::timeout(std::time::Duration::from_secs(5), read_one(socket))
         .await
@@ -1055,6 +1240,22 @@ async fn serve(socket: &mut UnixStream, registry: &Registry, state: &Path) -> io
     if action_id.is_empty() || action_id.len() > 128 || input_json.len() > MAX_ACTION_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    // A window request waits for the server and the person's device.
+    #[cfg(target_os = "linux")]
+    if action_id.starts_with("windows.") {
+        let peer = socket.peer_cred()?;
+        let pid = peer
+            .pid()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        return Ok(Some(Lasting {
+            call_id,
+            verb: action_id.to_owned(),
+            input: input_json.to_vec(),
+            uid: peer.uid(),
+            pid,
+        }));
+    }
     #[cfg(target_os = "linux")]
     if let Some(verb) = action_id.strip_prefix("sessions.") {
         let peer = socket.peer_cred()?;
@@ -1062,22 +1263,17 @@ async fn serve(socket: &mut UnixStream, registry: &Registry, state: &Path) -> io
             .pid()
             .and_then(|pid| u32::try_from(pid).ok())
             .ok_or(io::ErrorKind::PermissionDenied)?;
-        let reply = crate::automation::execute(state, peer.uid(), pid, verb, input_json).await;
-        let reply = serde_json::to_vec(&reply)?;
-        let mut wire = Vec::new();
-        encode_muxed_frame_into(
-            0,
-            &Frame::Result {
+        if matches!(verb, "wait" | "watch") {
+            return Ok(Some(Lasting {
                 call_id,
-                ok: true,
-                json: &reply,
-            },
-            &mut wire,
-        )
-        .map_err(|_| io::ErrorKind::InvalidData)?;
-        return tokio::time::timeout(std::time::Duration::from_secs(5), socket.write_all(&wire))
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)?;
+                verb: verb.to_owned(),
+                input: input_json.to_vec(),
+                uid: peer.uid(),
+                pid,
+            }));
+        }
+        let reply = crate::automation::execute(state, peer.uid(), pid, verb, input_json).await;
+        return write_reply(socket, call_id, &reply).await.map(|()| None);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = state;
@@ -1104,7 +1300,8 @@ async fn serve(socket: &mut UnixStream, registry: &Registry, state: &Path) -> io
         socket.write_all(&reply_wire),
     )
     .await
-    .map_err(|_| io::ErrorKind::TimedOut)?
+    .map_err(|_| io::ErrorKind::TimedOut)??;
+    Ok(None)
 }
 
 /// Call the running infraternal agent's local public control surface.
@@ -1112,6 +1309,81 @@ async fn serve(socket: &mut UnixStream, registry: &Registry, state: &Path) -> io
 /// Refuses invalid/private-directory ownership, a different peer uid, oversized
 /// framing, unavailable daemon or a rejected plugin action. No credentials are read.
 pub async fn call(state: &Path, action: &str, input: &[u8]) -> io::Result<Vec<u8>> {
+    let mut socket = send_request(state, action, input).await?;
+    // Waiting for an accepted transaction is event-driven and owns no timer.
+    // Once a reply begins, retain the whole-frame deadline against partial input.
+    socket.readable().await?;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), read_one(&mut socket))
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+    result_json(&reply)
+}
+
+/// Call a local action that answers with a series of replies (`sessions watch`),
+/// handing each reply's JSON to `each` until it returns false or the infraternal
+/// agent ends the series by closing the socket. Waits between replies have no
+/// clock: a quiet session sends nothing for as long as it is quiet.
+/// # Errors
+/// The same refusals as [`call`], and malformed or oversized replies.
+pub async fn stream(
+    state: &Path,
+    action: &str,
+    input: &[u8],
+    mut each: impl FnMut(Vec<u8>) -> bool,
+) -> io::Result<()> {
+    let mut socket = send_request(state, action, input).await?;
+    let mut wire = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        loop {
+            match decode_muxed_frame(&wire) {
+                Ok(decoded) if decoded.stream_id == 0 => {
+                    let length = decoded.wire_len;
+                    let json = result_json(&wire[..length])?;
+                    wire.drain(..length);
+                    if !each(json) {
+                        return Ok(());
+                    }
+                }
+                Err(DecodeError::Incomplete) => break,
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            }
+        }
+        let read = socket.read(&mut buffer).await?;
+        if read == 0 {
+            return if wire.is_empty() {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            };
+        }
+        if wire.len() + read > LOCAL_WIRE_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        wire.extend_from_slice(&buffer[..read]);
+    }
+}
+
+/// The JSON of one successful `Result` frame for call 1, or the refusal it carries.
+fn result_json(reply: &[u8]) -> io::Result<Vec<u8>> {
+    let decoded = decode_muxed_frame(reply).map_err(|_| io::ErrorKind::InvalidData)?;
+    match decoded.frame {
+        Frame::Result {
+            call_id: 1,
+            ok: true,
+            json,
+        } if json.len() <= MAX_ACTION_BYTES => Ok(json.to_vec()),
+        Frame::Result {
+            call_id: 1,
+            ok: false,
+            ..
+        } => Err(io::ErrorKind::PermissionDenied.into()),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+/// Connect to this account's infraternal agent and send one request frame.
+async fn send_request(state: &Path, action: &str, input: &[u8]) -> io::Result<UnixStream> {
     use std::os::unix::fs::MetadataExt;
     if action.is_empty() || action.len() > 128 || input.len() > MAX_ACTION_BYTES {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -1121,7 +1393,7 @@ pub async fn call(state: &Path, action: &str, input: &[u8]) -> io::Result<Vec<u8
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let mut socket = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut socket = UnixStream::connect(state.join("plugins.sock")).await?;
         if socket.peer_cred()?.uid() != uid {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -1141,27 +1413,7 @@ pub async fn call(state: &Path, action: &str, input: &[u8]) -> io::Result<Vec<u8
         Ok::<_, io::Error>(socket)
     })
     .await
-    .map_err(|_| io::ErrorKind::TimedOut)??;
-    // Waiting for an accepted transaction is event-driven and owns no timer.
-    // Once a reply begins, retain the whole-frame deadline against partial input.
-    socket.readable().await?;
-    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), read_one(&mut socket))
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)??;
-    let decoded = decode_muxed_frame(&reply).map_err(|_| io::ErrorKind::InvalidData)?;
-    match decoded.frame {
-        Frame::Result {
-            call_id: 1,
-            ok: true,
-            json,
-        } if json.len() <= MAX_ACTION_BYTES => Ok(json.to_vec()),
-        Frame::Result {
-            call_id: 1,
-            ok: false,
-            ..
-        } => Err(io::ErrorKind::PermissionDenied.into()),
-        _ => Err(io::ErrorKind::InvalidData.into()),
-    }
+    .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
 const MAX_PENDING: usize = 32;

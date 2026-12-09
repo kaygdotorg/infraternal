@@ -357,7 +357,7 @@ pub const OFF_PLATFORM: &str =
     "auto-update runs only on x86_64 Linux servers, the only server image releases publish";
 /// Why a check stops when the release's signed list does not name the server image
 /// (J1134): only add-host payloads would be left to download, and they cannot run a server.
-pub const NO_SERVER_IMAGE: &str = "the release does not publish a server image for this machine";
+pub const NO_SERVER_IMAGE: &str = "the release does not publish a server image for this host";
 /// Why updates are off in a development build, whose version is not a signed release.
 pub const OFF_DEVELOPMENT: &str =
     "this is a development build; only signed release builds update themselves";

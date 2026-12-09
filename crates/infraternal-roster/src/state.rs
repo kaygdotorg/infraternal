@@ -423,7 +423,7 @@ impl RosterState {
             .map(|d| (d.delegation_id, d))
             .collect();
 
-        let count = usize::try_from(r.u32()?).map_err(|_| DecodeError::OverLimit("machines"))?;
+        let count = usize::try_from(r.u32()?).map_err(|_| DecodeError::OverLimit("hosts"))?;
         r.check_count(
             count,
             limits::MAX_MACHINES,
@@ -441,7 +441,7 @@ impl RosterState {
             if state.by_identity.contains_key(&half)
                 || state.by_mldsa.contains(&record.identity_key.mldsa_rho())
             {
-                return Err(RosterError::Refused("duplicate machine identity key"));
+                return Err(RosterError::Refused("duplicate host identity key"));
             }
             if let Some(wg) = record.wireguard_key
                 && state.by_wireguard.contains_key(&wg)
@@ -605,7 +605,7 @@ impl RosterState {
             }
         }
         if self.by_mldsa.len() != self.machines.len() {
-            return Err(RosterError::Refused("duplicate machine identity key"));
+            return Err(RosterError::Refused("duplicate host identity key"));
         }
         for (half, id) in &self.by_identity {
             if self.retired_keys.contains(half) || self.retired_machines.contains_key(id) {

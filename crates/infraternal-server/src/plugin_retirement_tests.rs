@@ -131,6 +131,8 @@ impl Plugin for NativeEcho {
         })
     }
 }
+/// A short burst of valid commands sent before the worker first polls is queued
+/// in full, not dropped by the bounded native ingress.
 #[cfg(feature = "desktop")]
 #[tokio::test]
 async fn native_ingress_preserves_a_valid_small_command_burst_before_worker_poll() {
@@ -144,7 +146,7 @@ async fn native_ingress_preserves_a_valid_small_command_burst_before_worker_poll
     let runtime = PluginRuntime::new(vec![Arc::new(NativeEcho(8))], "server");
     runtime.set_enabled("desktop", true).await.unwrap();
     let mut socket = SocketPlugins::new(runtime, host);
-    socket.set_peer_capabilities(8);
+    socket.set_peer_capabilities(infraternal_protocol::desktop::CAPABILITY);
     let mut encode = Vec::new();
     let mut opening = Vec::new();
     encode_muxed_frame_into(
@@ -223,6 +225,8 @@ async fn native_ingress_preserves_a_valid_small_command_burst_before_worker_poll
     ));
 }
 
+/// A declared native stream is refused until the peer negotiates its capability,
+/// then carries bulk bytes unchanged, and withdraws cleanly when the plugin is disabled.
 #[cfg(feature = "desktop")]
 #[tokio::test]
 async fn declared_native_streams_require_negotiation_preserve_bulk_bytes_and_withdraw() {
@@ -252,7 +256,7 @@ async fn declared_native_streams_require_negotiation_preserve_bulk_bytes_and_wit
         socket.dispatch(&opening, &mut encode),
         Dispatch::Refused(_)
     ));
-    socket.set_peer_capabilities(8);
+    socket.set_peer_capabilities(infraternal_protocol::desktop::CAPABILITY);
     assert!(matches!(
         socket.dispatch(&opening, &mut encode),
         Dispatch::Queued
@@ -315,32 +319,44 @@ impl infraternal_plugin_api::streams::NodeHost for WindowNode {
             Ok(serde_json::to_vec(&serde_json::json!({"session_id":input["session_id"]})).unwrap())
         })
     }
+    /// Answers like a real host: it echoes the opening's attachment id in
+    /// `AttachAccepted`, then sends one keyframe. Since 28ac8e2949 (#580) the
+    /// relay forwards no media until that echo arrives.
     fn open<'a>(
         &'a self,
         _: &'static infraternal_plugin_api::streams::WireStreamDef,
-        _: &'a [u8],
+        opening: &'a [u8],
     ) -> Operation<'a, Result<Arc<dyn infraternal_plugin_api::streams::WireLane>, ()>> {
+        use infraternal_protocol::desktop::Message;
         Box::pin(async move {
-            let mut wire = Vec::new();
-            infraternal_protocol::encode_frame_into(
-                &Frame::Desktop(infraternal_protocol::desktop::Message::Video {
+            let Frame::Desktop(Message::NativeAttach { attachment_id, .. }) =
+                infraternal_protocol::decode_frame(opening).unwrap().frame
+            else {
+                panic!("the relay opened a native lane without NativeAttach");
+            };
+            let mut packets = std::collections::VecDeque::new();
+            for message in [
+                Message::AttachAccepted { attachment_id },
+                Message::Video {
                     sequence: 1,
                     capture_ns: 1,
                     keyframe: true,
                     bytes: &[7; 100],
-                }),
-                &mut wire,
-            )
-            .unwrap();
-            Ok(Arc::new(WindowLane(tokio::sync::Mutex::new(Some(
-                bytes::Bytes::from(wire),
-            ))))
+                },
+            ] {
+                let mut wire = Vec::new();
+                infraternal_protocol::encode_frame_into(&Frame::Desktop(message), &mut wire)
+                    .unwrap();
+                packets.push_back(bytes::Bytes::from(wire));
+            }
+            Ok(Arc::new(WindowLane(tokio::sync::Mutex::new(packets)))
                 as Arc<dyn infraternal_plugin_api::streams::WireLane>)
         })
     }
 }
+/// A fake host lane that plays back a fixed list of packets, then stays quiet.
 #[cfg(feature = "desktop")]
-struct WindowLane(tokio::sync::Mutex<Option<bytes::Bytes>>);
+struct WindowLane(tokio::sync::Mutex<std::collections::VecDeque<bytes::Bytes>>);
 #[cfg(feature = "desktop")]
 impl infraternal_plugin_api::streams::WireLane for WindowLane {
     fn stream_id(&self) -> u32 {
@@ -348,7 +364,7 @@ impl infraternal_plugin_api::streams::WireLane for WindowLane {
     }
     fn receive(&self) -> Operation<'_, Result<bytes::Bytes, ()>> {
         Box::pin(async move {
-            if let Some(wire) = self.0.lock().await.take() {
+            if let Some(wire) = self.0.lock().await.pop_front() {
                 Ok(wire)
             } else {
                 std::future::pending().await
@@ -401,7 +417,7 @@ async fn queued_viewer_video_is_withdrawn_when_its_host_access_ends() {
         .await
         .unwrap();
     let mut socket = SocketPlugins::new(runtime.clone(), host);
-    socket.set_peer_capabilities(8);
+    socket.set_peer_capabilities(infraternal_protocol::desktop::CAPABILITY);
     let mut opening = Vec::new();
     encode_muxed_frame_into(
         1,
@@ -429,6 +445,8 @@ async fn queued_viewer_video_is_withdrawn_when_its_host_access_ends() {
     runtime.set_enabled("desktop", false).await.unwrap();
 }
 
+/// Subscription generations are a private routing namespace: a withdrawal whose
+/// number matches a public native lane header must not be routed to that lane.
 #[cfg(feature = "desktop")]
 #[tokio::test]
 async fn private_event_withdrawal_generation_cannot_collide_with_public_native_stream() {
@@ -442,7 +460,7 @@ async fn private_event_withdrawal_generation_cannot_collide_with_public_native_s
     let runtime = PluginRuntime::new(vec![Arc::new(NativeEcho(100 * 1024))], "server");
     runtime.set_enabled("desktop", true).await.unwrap();
     let mut socket = SocketPlugins::new(runtime, host);
-    socket.set_peer_capabilities(8);
+    socket.set_peer_capabilities(infraternal_protocol::desktop::CAPABILITY);
     let mut encode = Vec::new();
     let mut opening = Vec::new();
     encode_muxed_frame_into(
@@ -526,7 +544,7 @@ async fn duplicate_native_opening_retires_only_that_viewer_and_keeps_its_sibling
         .await
         .unwrap();
     let mut socket = SocketPlugins::new(runtime.clone(), host);
-    socket.set_peer_capabilities(8);
+    socket.set_peer_capabilities(infraternal_protocol::desktop::CAPABILITY);
     let mut encode = Vec::new();
     let mut first = bytes::Bytes::new();
     for stream in [1, 3] {
@@ -596,6 +614,8 @@ async fn duplicate_native_opening_retires_only_that_viewer_and_keeps_its_sibling
     runtime.set_enabled("desktop", false).await.unwrap();
 }
 
+/// Builds a socket with the desktop capability negotiated and one native echo stream
+/// attached, echoing `payload` bytes per reply. Shared setup for the access-unit tests.
 #[cfg(feature = "desktop")]
 async fn echo_socket(payload: usize) -> SocketPlugins {
     let host: Arc<Host> = Arc::new_cyclic(|weak| {
@@ -607,7 +627,7 @@ async fn echo_socket(payload: usize) -> SocketPlugins {
     let runtime = PluginRuntime::new(vec![Arc::new(NativeEcho(payload))], "server");
     runtime.set_enabled("desktop", true).await.unwrap();
     let mut socket = SocketPlugins::new(runtime, host);
-    socket.set_peer_capabilities(8);
+    socket.set_peer_capabilities(infraternal_protocol::desktop::CAPABILITY);
     let mut opening = Vec::new();
     encode_muxed_frame_into(
         1,

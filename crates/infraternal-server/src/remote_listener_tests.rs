@@ -579,6 +579,34 @@ async fn admitted_connection_moves_to_a_leased_address_and_back_without_readmiss
     drop((channel, connection, endpoint, primary));
 }
 
+/// Reads frames until one arrives off the control stream and returns what
+/// `read` takes from it, answering liveness probes on the way. A live actor may
+/// ping its host at any time, so a probe can land between the terminal open and
+/// the attach. Any other control frame fails the test and is named in the panic.
+#[cfg(feature = "mesh-transport-proof")]
+async fn next_terminal_frame<T>(
+    channel: &impl Channel,
+    receive: &mut Receive,
+    read: impl FnOnce(u32, &Frame<'_>) -> T,
+) -> T {
+    loop {
+        let decoded = receive.next(channel).await.unwrap();
+        if decoded.stream_id != 0 {
+            return read(decoded.stream_id, &decoded.frame);
+        }
+        let Frame::Ping { nonce, sent_us } = decoded.frame else {
+            panic!(
+                "unexpected control frame before the terminal frame: {:?}",
+                decoded.frame
+            );
+        };
+        Transmit::default()
+            .send(channel, 0, &Frame::Pong { nonce, sent_us })
+            .await
+            .unwrap();
+    }
+}
+
 /// Both a leased listener and the primary listener must expose actual TCP/mTLS
 /// admission and a decoded nonempty terminal Output. A fresh authenticated tuple
 /// isolates each assertion from other tests; no current-route hint proves an
@@ -628,14 +656,22 @@ async fn tcp_observer_counts_leased_and_primary_admission_and_nonempty_output() 
             let connection = remote_tls::dial(address, "localhost", &config)
                 .await
                 .unwrap();
-            respond(&connection.channel).await;
-            let mut receive = Receive::default();
-            let attached = receive.next(&connection.channel).await.unwrap();
-            assert_eq!(attached.stream_id, writer);
-            assert!(matches!(attached.frame, Frame::AttachTerm { .. }));
-            let credit = receive.next(&connection.channel).await.unwrap();
-            assert_eq!(credit.stream_id, writer);
-            assert!(matches!(credit.frame, Frame::Credit { .. }));
+            // Keep respond's decoder: it may already hold the next frame (#596).
+            let (_, mut receive) = respond(&connection.channel).await;
+            let (stream, attach) =
+                next_terminal_frame(&connection.channel, &mut receive, |id, frame| {
+                    (id, matches!(frame, Frame::AttachTerm { .. }))
+                })
+                .await;
+            assert_eq!(stream, writer);
+            assert!(attach, "the first terminal frame is not AttachTerm");
+            let (stream, credit) =
+                next_terminal_frame(&connection.channel, &mut receive, |id, frame| {
+                    (id, matches!(frame, Frame::Credit { .. }))
+                })
+                .await;
+            assert_eq!(stream, writer);
+            assert!(credit, "the second terminal frame is not Credit");
             for bytes in [&b""[..], MARKER] {
                 Transmit::default()
                     .send(

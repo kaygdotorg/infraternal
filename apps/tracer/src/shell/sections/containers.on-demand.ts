@@ -43,7 +43,7 @@ export function containersSpec(source: ContainerSource, toast: ToastController):
     facts: (container) => [
       { group: "Container", key: "State", value: word(container.state), mark: container.state === "running" ? "ok" : container.state === "restarting" ? "busy" : "off" },
       { group: "Container", key: "Image", value: container.image },
-      { group: "Container", key: "Machine", value: container.node },
+      { group: "Container", key: "Host", value: container.node },
       { group: "Use", key: "CPU", value: container.cpu },
       { group: "Use", key: "Memory", value: container.memory },
       { group: "Runtime", key: "Port", value: container.port },
@@ -57,7 +57,7 @@ export function containersSpec(source: ContainerSource, toast: ToastController):
         run: () => { void source.stop!(container.id).catch(fail("stop")); },
       }] : []),
     ],
-    empty: "No containers on your machines yet.",
+    empty: "No containers on your hosts yet.",
   };
 }
 

@@ -6,7 +6,7 @@ import { formatAddress, parseAddress } from "../route";
 import { newTerminalTarget, terminalIdentity, terminalRoute, terminalTarget } from "./console-targets";
 
 /** The existing and provisional types have only one public route between them. */
-test("a Console link restores the exact machine and session, and a new shell has no link", () => {
+test("a Console link restores the exact host and session, and a new shell has no link", () => {
   const registry = createWindowRegistry();
   const host = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
   const session = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";

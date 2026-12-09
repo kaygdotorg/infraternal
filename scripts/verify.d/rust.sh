@@ -66,6 +66,7 @@ verify_diff_docs() {
 # row they are counted like every other check (#798).
 verify_release_deployment() {
     python3 scripts/test-gate.py &&
+        python3 scripts/test-merge-train.py &&
         python3 scripts/release/deploy_test.py &&
         python3 scripts/release/staging_artifacts_test.py &&
         bun test scripts/release/deploy-review.test.ts &&
@@ -88,6 +89,8 @@ verify_privileged() {
 }
 
 # Run the real carrier fault proof for both engines in every full gate.
+# `--functional`: this row proves recovery happens, not how fast. Gate hosts are shared
+# and loaded, and the 2 s latency checks failed working paths there (#798, docs/ENGINEERING.md P3).
 verify_mesh_carriers() (
     local scratch case
     scratch="$(mktemp -d "${TMPDIR:-/tmp}/m.XXXX")" || return
@@ -100,7 +103,7 @@ verify_mesh_carriers() (
         successful-handoff unproved-handoff stalled-relay one-way-dead-address; do
         python3 scripts/mesh_nat_censorship_proof.py \
             --model relay --scenario full-cone-both --direct-cuts 1 --direct-case "$case" \
-            --skip-direct-idle --scratch "$scratch/gotatun" \
+            --skip-direct-idle --functional --scratch "$scratch/gotatun" \
             --binary "$CARGO_TARGET_DIR/debug/infraternal" \
             --coordinator "$CARGO_TARGET_DIR/debug/examples/coordinator_fixture" \
             --relay-fixture "$CARGO_TARGET_DIR/debug/examples/relay_fixture" || return
@@ -1047,9 +1050,12 @@ rust_verify_fast() {
         rust_lane_collect "$label" "$dir"
     done
     # Needs the cross lane's static binary and the scripts lane's production web build.
+    # The browser extension row needs the same two, so it runs here too (#580).
     if [[ "$mode" == final ]]; then
         CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$cross_target" \
             rust_run_gate "hidden browser app work" verify_hidden_work
+        CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$cross_target" \
+            rust_run_gate "browser extension end to end" verify_extension_e2e
     fi
     rm -rf -- "$dir"
     rust_print_summary
@@ -1062,8 +1068,8 @@ rust_verify_fast() {
 # the gate over several runner slots (`scripts/verify lane <name>`, #798). Each lane gets
 # the whole target directory to itself, so nothing is nested. The cross lane also runs
 # the hidden browser row, building the production web app itself first, because no other
-# lane's output is on its host. Every lane together runs exactly the rows of
-# rust_verify_fast "final" (scripts/test-verify-architecture.py checks it).
+# lane's output is on its host, and then the browser extension row on that same build.
+# Every lane together runs exactly the rows of rust_verify_fast "final" (scripts/test-verify-architecture.py checks it).
 rust_verify_lane() {
     local lane="$1"
     local target="${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}"
@@ -1082,6 +1088,9 @@ rust_verify_lane() {
     if [[ "$lane" == cross ]]; then
         CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$target" \
             rust_run_gate "hidden browser app work" verify_hidden_work_standalone
+        # Reuses the web build the row above just made and the lane's static binary (#580).
+        CARGO_TARGET_DIR="$target" VERIFY_TARGET_DIR="$target" \
+            rust_run_gate "browser extension end to end" verify_extension_e2e
     fi
     rust_print_summary
     printf 'lane %s wall time: %ss\n' "$lane" "$((SECONDS - started))"

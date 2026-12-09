@@ -52,7 +52,7 @@ const fn action(id: &'static str, effect: Effect) -> ActionDef {
     ActionDef {
         id,
         summary: "Manage the source-redacted log summary",
-        instructions: &["Use the authenticated machine control link."],
+        instructions: &["Use the authenticated host control link."],
         input: SchemaRef("LogsSourceInput"),
         output: SchemaRef("LogsSourceOutput"),
         permission: Permission::One("server.configure"),

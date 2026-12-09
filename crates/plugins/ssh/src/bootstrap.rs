@@ -2495,7 +2495,7 @@ impl Bootstrap {
             target,
             attempt,
             started,
-            "This machine has an infraternal agent from an earlier setup",
+            "This host has an infraternal agent from an earlier setup",
             installed
                 .takeover_failure(target.mode)
                 .with_terminal_confirmation(challenge),

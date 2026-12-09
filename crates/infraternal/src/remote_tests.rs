@@ -135,7 +135,7 @@ async fn restart_refuses_a_mismatched_enrolled_key_before_connecting() {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(
         public_error(&error),
-        "This machine's saved private key does not match its enrollment certificate."
+        "This host's saved private key does not match its enrollment certificate."
     );
     assert!(!state.exists());
     let identity_unchanged = std::fs::read(data.join("identity.json")).unwrap() == *document;

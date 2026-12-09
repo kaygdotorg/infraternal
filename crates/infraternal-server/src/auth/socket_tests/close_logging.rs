@@ -54,9 +54,9 @@ impl Capture {
     }
 }
 
+/// Rootless attach without a live peer logs the host and keeps the socket up.
 #[tokio::test]
 async fn rootless_attach_without_a_live_peer_logs_the_host_and_keeps_the_socket_up() {
-    let _serial = SERIAL.lock().await;
     let (capture, _subscriber) = Capture::start();
     let f = fixture().await;
     let host_id = Uuid::new_v4();
@@ -143,9 +143,9 @@ async fn rootless_attach_without_a_live_peer_logs_the_host_and_keeps_the_socket_
     server.abort();
 }
 
+/// Agent stream loss logs its safe close reason and reaches the browser.
 #[tokio::test]
 async fn agent_stream_loss_logs_its_safe_close_reason_and_reaches_the_browser() {
-    let _serial = SERIAL.lock().await;
     let (capture, _subscriber) = Capture::start();
     let f = fixture().await;
     let session_id = [0x74; 16];
@@ -274,9 +274,9 @@ async fn agent_stream_loss_logs_its_safe_close_reason_and_reaches_the_browser() 
     server.abort();
 }
 
+/// Browser websocket close logs its code and safe reason for attached sessions.
 #[tokio::test]
 async fn browser_websocket_close_logs_its_code_and_safe_reason_for_attached_sessions() {
-    let _serial = SERIAL.lock().await;
     let (capture, _subscriber) = Capture::start();
     let f = fixture().await;
     let session_id = [0x75; 16];
@@ -395,7 +395,6 @@ async fn browser_websocket_close_logs_its_code_and_safe_reason_for_attached_sess
 /// and each writer of the old connection still gets its "refused to resume" close line.
 #[tokio::test]
 async fn failed_client_resume_attempt_logs_each_retained_session() {
-    let _serial = SERIAL.lock().await;
     let (capture, _subscriber) = Capture::start();
     let f = fixture().await;
     let session_id = [0x76; 16];
@@ -582,7 +581,6 @@ async fn failed_client_resume_attempt_logs_each_retained_session() {
 /// stall as `authority_unavailable` and never as an invalid protocol frame.
 #[tokio::test]
 async fn authority_read_timeout_during_a_frame_logs_authority_unavailable() {
-    let _serial = SERIAL.lock().await;
     let (capture, _subscriber) = Capture::start();
     let f = fixture().await;
     let session_id = [0x75; 16];
@@ -721,7 +719,6 @@ async fn authority_read_timeout_during_a_frame_logs_authority_unavailable() {
 /// A store that cannot answer the attach's session lookup is a busy server, not a bad frame.
 #[tokio::test]
 async fn session_lookup_store_error_logs_authority_unavailable() {
-    let _serial = SERIAL.lock().await;
     let (capture, _subscriber) = Capture::start();
     let f = fixture().await;
     let session_id = [0x76; 16];
@@ -819,7 +816,6 @@ enum RevocationStall {
 /// Share the attached-terminal fixture so the only varying inputs are whose
 /// session is deleted and whether the store recovers within the authority wait.
 async fn revocation_stall(stall: RevocationStall) {
-    let _serial = SERIAL.lock().await;
     let clock = if matches!(stall, RevocationStall::Unavailable) {
         None
     } else {

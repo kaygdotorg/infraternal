@@ -458,6 +458,22 @@ pub async fn elevate(
     let marker = format!("[infraternal-{:032x}] ", uuid::Uuid::new_v4().as_u128());
     let (program, argv) =
         command(way, &marker, words).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    run(way, &program, &argv, &marker, secret, token, bound).await
+}
+
+/// The part of [`elevate`] after the command is chosen: open the private
+/// terminal, run `program` with `argv` on it and answer its prompt for `way`
+/// (`marker` is the sudo prompt). Split out so a test can run a stand-in
+/// program through exactly this code without starting PAM (#798).
+async fn run(
+    way: Way,
+    program: &str,
+    argv: &[String],
+    marker: &str,
+    secret: Option<&[u8]>,
+    token: &[u8; 32],
+    bound: Duration,
+) -> io::Result<Try> {
     // J569 P1-2: a terminal that no other process of this account can open,
     // so nothing but the elevation command can read the line typed to it.
     // A terminal someone tried to get into is refused before anything runs,
@@ -482,9 +498,9 @@ pub async fn elevate(
     // J701 F1: sudo, doas or su is executed directly, and the forked copy of
     // this process takes the session and the controlling terminal itself, so
     // no ordinary (dumpable) program ever holds the terminal.
-    let mut command = std::process::Command::new(&program);
+    let mut command = std::process::Command::new(program);
     command
-        .args(&argv)
+        .args(argv)
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("LANG", "C")
@@ -504,7 +520,7 @@ pub async fn elevate(
     // The shim's audited readiness wrapper owns the descriptor for the
     // reactor (tokio's own safe constructors are deprecated as unsound).
     let master = infraternal_shim::readiness::Registration::new(pty.master)?;
-    let mut transcript = Transcript::new(way, &marker);
+    let mut transcript = Transcript::new(way, marker);
     let outcome = tokio::time::timeout(bound, async {
         let mut buffer = [0u8; 512];
         loop {
@@ -653,6 +669,13 @@ mod tests {
 
     /// A stand-in for the random sudo prompt marker.
     const MARK: &str = "[infraternal-0123] ";
+
+    /// The two tests that watch every password terminal and child of this
+    /// process take turns here. Each one's own tries are exactly what the
+    /// other forbids (a terminal another process of the account opened, or a
+    /// non-setuid child holding the terminal), so run side by side they would
+    /// fail each other (#798). Nothing else shares this.
+    static PASSWORD_TERMINAL_WATCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Feed `chunks` in order and collect each step.
     fn steps(way: Way, chunks: &[&str], type_after_first: bool) -> Vec<Step> {
@@ -1009,20 +1032,32 @@ mod tests {
     /// local race on hd01 won 19 of 20 times against a reader already blocked
     /// with echo off (`/tmp/j569/ptyrace.py`, J569 evidence).
     ///
-    /// This drives the real su path with no secret, so nothing ever reaches
-    /// PAM: `elevate` stops at the prompt. Meanwhile a thread of this account
-    /// opens every terminal device of ours that appears. It must not get one.
-    /// (Run it alone: another test's terminal could also be seen.)
+    /// The terminal is made by `elevate`'s own code ([`run`]), the same for
+    /// every way, so the test runs a stand-in for su there: a `/bin/sh` that
+    /// notes which terminal it got, prints su's prompt and waits. Nothing
+    /// starts PAM and nothing runs as root, so the host's authentication log
+    /// and any lockout counter stay untouched (real su logged a failed
+    /// attempt for each try). With no secret, the try stops at the prompt.
+    ///
+    /// Meanwhile a thread of this account opens every new terminal device it
+    /// can. Other tests (in this binary or beside it in the pool) open their
+    /// own, ordinary terminals at the same time, and device numbers are
+    /// reused, so an open counts only when it hit the stand-in's terminal
+    /// while that try was running: the terminal is allocated to the try for
+    /// that whole time, so nothing else can have its number (#798). No such
+    /// open may succeed, and every try must have reported its terminal, so a
+    /// check that saw nothing can't pass.
     #[tokio::test]
     async fn another_process_of_the_account_cannot_open_the_password_terminal() {
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
         use std::sync::atomic::{AtomicBool, Ordering};
-        let posix =
-            root_shell_is_posix(&std::fs::read_to_string("/etc/passwd").unwrap_or_default());
-        if !posix || command(Way::Su, MARK, ["", "", "", ""]).is_none() {
-            eprintln!("no su with a POSIX root shell here; nothing to check");
-            return;
-        }
+        use std::time::Instant;
+        let _watch = PASSWORD_TERMINAL_WATCH.lock().await;
+        let notes = std::env::temp_dir().join(format!(
+            "infraternal-pty-probe-{:032x}",
+            uuid::Uuid::new_v4().as_u128()
+        ));
+        std::fs::create_dir(&notes).unwrap();
         let uid = nix::unistd::getuid().as_raw();
         let names = || -> std::collections::HashSet<std::ffi::OsString> {
             std::fs::read_dir("/dev/pts").map_or_default(|entries| {
@@ -1035,6 +1070,7 @@ mod tests {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let watching = stop.clone();
         let scanner = std::thread::spawn(move || {
+            let mut opened = Vec::new();
             while !watching.load(Ordering::Acquire) {
                 for name in names() {
                     if before.contains(&name) || name == "ptmx" {
@@ -1048,37 +1084,57 @@ mod tests {
                             .open(&path)
                             .is_ok()
                     {
-                        return Some(path);
+                        opened.push((Instant::now(), path));
                     }
                 }
                 std::thread::yield_now();
             }
-            None
+            opened
         });
-        for _ in 0..3 {
-            let attempt = elevate(
+        // Each try's terminal, with the time span the try held it.
+        let mut tries = Vec::new();
+        for index in 0..3 {
+            let note = notes.join(index.to_string());
+            let argv = vec![
+                "-c".to_owned(),
+                "tty > \"$1\"; printf 'Password: '; read line".to_owned(),
+                "su-stand-in".to_owned(),
+                note.to_string_lossy().into_owned(),
+            ];
+            let started = Instant::now();
+            let attempt = run(
                 Way::Su,
+                "/bin/sh",
+                &argv,
+                "",
                 None,
                 &[0; 32],
-                [
-                    "/nonexistent/j569",
-                    &"0".repeat(64),
-                    "/nonexistent/j569.sock",
-                    "65534",
-                ],
                 Duration::from_secs(5),
             )
             .await;
+            let ended = Instant::now();
             assert!(attempt.is_ok_and(|done| done.elevated.is_none()));
-            if scanner.is_finished() {
-                break;
-            }
+            let terminal = std::fs::read_to_string(&note).unwrap_or_default();
+            assert!(
+                terminal.starts_with("/dev/"),
+                "try {index} never reported its terminal ({terminal:?}); the check did not run"
+            );
+            tries.push((started, ended, std::path::PathBuf::from(terminal.trim())));
         }
         stop.store(true, Ordering::Release);
         let opened = scanner.join().unwrap();
+        std::fs::remove_dir_all(&notes).unwrap();
+        let breached: Vec<_> = opened
+            .iter()
+            .filter(|(at, path)| {
+                tries.iter().any(|(started, ended, terminal)| {
+                    path == terminal && started <= at && at <= ended
+                })
+            })
+            .collect();
         assert!(
-            opened.is_none(),
-            "another process of this account opened the password terminal {opened:?}"
+            breached.is_empty(),
+            "another process of this account opened the password terminal {breached:?}"
         );
     }
 
@@ -1308,6 +1364,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_agent_and_the_setuid_command_hold_the_password_terminal() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        let _watch = PASSWORD_TERMINAL_WATCH.lock().await;
         // J716 C: every way in that prompts here, not only su. They share
         // the spawn code, but each setuid program is checked for itself.
         let ways: Vec<Way> = [Way::Su, Way::Sudo, Way::Doas]

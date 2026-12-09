@@ -1,8 +1,9 @@
-//! The one-test-at-a-time lock of the server's auth tests, with a limit on how long a test may keep it (#596).
+//! A one-test-at-a-time lock for the few server tests that share a process-wide resource, with a limit on how long a
+//! test may keep it (#596).
 //!
-//! Many tests share process-wide budgets (for example two Argon2 slots) and take turns through one lock. A test that
-//! never finishes therefore stops every test queued behind it, and the whole test run with them: one gate sat idle for
-//! an hour that way. A future cannot be abandoned from outside while its runtime may be blocked or its clock paused,
+//! Tests that share such a resource (today: the descriptor budget of the 256-socket tests, and the owner-run
+//! measurements) take turns through one of these locks. A test that never finishes would stop every test queued behind
+//! it, and the whole test run with them: one gate sat idle for an hour that way when all auth tests shared one lock. A future cannot be abandoned from outside while its runtime may be blocked or its clock paused,
 //! so the limit is kept by a plain thread: when it expires, the thread names the test on stderr and stops the test
 //! binary. Cargo reports that binary as failed and the run goes on.
 
@@ -14,8 +15,8 @@ use std::{
 use tokio::sync::{Mutex, MutexGuard};
 
 /// How long one test may keep the lock. Only a hang bound, set far above honest tests, because a false stop costs a
-/// whole gate. The slowest holder, the Mesh snapshot headroom test, took 54 to 119 s in full runs on a build host at
-/// load 10 to 30, and a busier host is slower still. The tests' own waits end long before this, so they report first
+/// whole gate. When every auth test shared one lock, the slowest holder took 54 to 119 s in full runs on a build host
+/// at load 10 to 30, and a busier host is slower still. The tests' own waits end long before this, so they report first
 /// with a better message.
 const HOLD_LIMIT: Duration = Duration::from_mins(15);
 

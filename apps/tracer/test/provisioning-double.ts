@@ -180,7 +180,7 @@ const fingerprintOf = (name: string): string => `SHA256:${createHash("sha256").u
 function failureOf(target: Target): Failure | undefined {
   const host = target.fixture;
   const name = target.name;
-  if (/^unsupported/.test(name)) return { phase: 0, beforeLogin: false, kind: "unsupported", message: "This machine cannot keep the infraternal agent running as a background service.", evidence: "init: openrc\nuser service: unavailable" };
+  if (/^unsupported/.test(name)) return { phase: 0, beforeLogin: false, kind: "unsupported", message: "This host cannot keep the infraternal agent running as a background service.", evidence: "init: openrc\nuser service: unavailable" };
   if (/^(newkey|changedkey)/.test(name) && !trusted.has(name)) {
     return { phase: 0, beforeLogin: true, kind: "host-key", message: "The SSH host key is not trusted.", evidence: "Checking SSH and host support.", fingerprints: [fingerprintOf(name)], ...(name.startsWith("changedkey") ? { keyChanged: true } : {}) };
   }
@@ -200,7 +200,7 @@ function failureOf(target: Target): Failure | undefined {
   if (/^connectfail/.test(name)) return { failed_step: "connect", phase: 0, beforeLogin: true, kind: "install", message: "Connecting to the host failed. Check SSH access and the host service, then try again.", evidence: "The SSH connection could not be made." };
   if (/^netbird-ssh/.test(name)) return { failed_step: "connect", phase: 0, beforeLogin: true, kind: "auth", choose: true, sshServer: "netbird", message: "The SSH server rejected sign-in.", evidence: "The SSH server offered sign-in with a password.\nTried signing in without a key or password." };
   if (/^mac-ssh/.test(name)) return { failed_step: "connect", phase: 0, beforeLogin: false, kind: "unsupported", joinLocally: "macos", message: "Macs must be added from their own terminal.", evidence: "" };
-  if (/^(installed|takeover)/.test(name)) return { failed_step: "connect", phase: 0, beforeLogin: false, kind: "unrecognized_install", message: "This machine already has an infraternal agent from an earlier setup, so nothing was changed. If an infraternal server still lists it, remove it there to uninstall it, then add it here again.", evidence: "Setup location: /var/lib/infraternal" };
+  if (/^(installed|takeover)/.test(name)) return { failed_step: "connect", phase: 0, beforeLogin: false, kind: "unrecognized_install", message: "This host already has an infraternal agent from an earlier setup, so nothing was changed. If an infraternal server still lists it, remove it there to uninstall it, then add it here again.", evidence: "Setup location: /var/lib/infraternal" };
   for (const refusal of ["cache", "prepared", "foreign"] as const) {
     if (name.startsWith(`unproven-${refusal}`)) return { failed_step: "upload", phase: 1, beforeLogin: false, kind: "unproven_files", refusal, message: "Setup changed nothing.", evidence: "Setup location: /var/lib/infraternal" };
   }
@@ -329,7 +329,7 @@ export function serveProvisioning(socket: WebSocket, _request: IncomingMessage, 
             target.resume = () => walk(1);
             emit(target, "check", "This host has leftovers from an earlier setup", {
               kind: "stale_previous_attempt",
-              message: "The failed setup on build-node left a lease last held by setup attempt d831a93a (process 254) since 2026-11-02T04:05:06Z. This machine is enrolled with another server, monitor01.example. Its infraternal agent is running and may be connected to monitor01.example now. Joining it here disconnects it from monitor01.example; remove it there afterwards. Joining it to this server makes it a new host with a new key; its old infraternal agent and key are deleted once it has joined. No terminal sessions are open.",
+              message: "The failed setup on build-node left a lease last held by setup attempt d831a93a (process 254) since 2026-11-02T04:05:06Z. This host is enrolled with another server, monitor01.example. Its infraternal agent is running and may be connected to monitor01.example now. Joining it here disconnects it from monitor01.example; remove it there afterwards. Joining it to this server makes it a new host with a new key; its old infraternal agent and key are deleted once it has joined. No terminal sessions are open.",
               log_tail: [],
               setup_lock: { machine: "build-node", pid: 254, since: "2026-11-02T04:05:06Z", active: false, attempt: "d831a93a", sessions: 0, enrolled_with: "monitor01.example", live: true },
             }, undefined, {
@@ -360,7 +360,7 @@ export function serveProvisioning(socket: WebSocket, _request: IncomingMessage, 
             target.resume = () => walk(1);
             emit(target, "check", "This host has leftovers from an earlier setup", {
               kind: "stale_previous_attempt",
-              message: "An earlier add-host on build-node set this machine's infraternal agent aside and did not put it back. Nothing was deleted. Put it back as it was found, then add the host again to continue.",
+              message: "An earlier add-host on build-node set this host's infraternal agent aside and did not put it back. Nothing was deleted. Put it back as it was found, then add the host again to continue.",
               log_tail: [],
               setup_lock: { machine: "build-node", since: "unknown", active: false, attempt: "d831a93a", set_aside: true },
             }, undefined, {
@@ -376,7 +376,7 @@ export function serveProvisioning(socket: WebSocket, _request: IncomingMessage, 
             target.resume = () => walk(1);
             emit(target, "check", "This host has leftovers from an earlier setup", {
               kind: "stale_previous_attempt",
-              message: "The failed setup on build-node left a lease last held by setup attempt d831a93a (process 254) since 2026-11-02T04:05:06Z. This machine is enrolled with another server, monitor01.example. Joining it to this server makes it a new host with a new key; its old infraternal agent and key are deleted once it has joined. 1 open terminal session will end.",
+              message: "The failed setup on build-node left a lease last held by setup attempt d831a93a (process 254) since 2026-11-02T04:05:06Z. This host is enrolled with another server, monitor01.example. Joining it to this server makes it a new host with a new key; its old infraternal agent and key are deleted once it has joined. 1 open terminal session will end.",
               log_tail: [],
               setup_lock: { machine: "build-node", pid: 254, since: "2026-11-02T04:05:06Z", active: false, attempt: "d831a93a", sessions: 1, enrolled_with: "monitor01.example" },
             }, undefined, {
@@ -409,16 +409,16 @@ export function serveProvisioning(socket: WebSocket, _request: IncomingMessage, 
           if (/^takeover/.test(target.name) && target.mode === "root" && !target.fresh) {
             target.challenge = challengeOf(target.id);
             target.resume = () => walk(1);
-            emit(target, "check", "This machine has an infraternal agent from an earlier setup", {
+            emit(target, "check", "This host has an infraternal agent from an earlier setup", {
               failed_step: "connect",
               kind: "unrecognized_install",
-              message: "This machine already has an infraternal agent from an earlier setup that isn't one of this server's hosts. Take it over to set it up here.",
+              message: "This host already has an infraternal agent from an earlier setup that isn't one of this server's hosts. Take it over to set it up here.",
               log_tail: ["Setup location: /var/lib/infraternal"],
               takeover: { install: TAKEOVER_INSTALL, live: true, ...(target.name.startsWith("takeover-terminals") ? { terminals: [{ account: "root", program: "bash", since: 1792195200, tty: "pts/0", others: 1 }], close_challenge: target.challenge } : { terminals: [] }) },
             }, undefined, {
               challenge: target.name.startsWith("takeover-terminals") ? "00000000-0000-0000-0000-000000000000" : target.challenge,
               mode: target.mode,
-              findings: ["An infraternal agent from an earlier setup that isn't one of this server's hosts", "Its infraternal agent is running; Take over stops it", "It is set aside, put back if setup fails, and deleted once this machine has joined"],
+              findings: ["An infraternal agent from an earlier setup that isn't one of this server's hosts", "Its infraternal agent is running; Take over stops it", "It is set aside, put back if setup fails, and deleted once this host has joined"],
             });
             return;
           }

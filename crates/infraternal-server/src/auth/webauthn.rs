@@ -3,7 +3,7 @@ use super::{
     Auth, Authority, B64, CEREMONY, Engine, Error, Login, LoginState, Passkey, Pending,
     PublicKeyCredential, RegisterPublicKeyCredential, Registration, Result, Row, TapAction, Uuid,
     Value, Wrap, action_tap, constant_prf_input, hash, insert_session, json, prf_salt, put_wrap,
-    random, recovery_hash, require_tap_tx, setup::valid_username,
+    random, require_tap_tx, setup::valid_username,
 };
 
 // The successful verifier retains its counter transaction until the caller
@@ -136,7 +136,7 @@ impl Auth {
             &passkey_wrap,
             recovery_wrap.as_ref(),
         )?;
-        let version = registration.install_verifier(verifier).await?;
+        let version = registration.install_verifier(&self.kdf, verifier).await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Hashing and writer contention can outlive any admission timestamp. Sample
         // again under the writer lock; SQLite also checks the consuming statement.
@@ -852,13 +852,19 @@ pub(super) fn registration_aaguid(proof: &RegisterPublicKeyCredential) -> Result
 
 impl Registration {
     // Hash outside the writer lock; mandatory recovery envelopes require a verifier.
-    async fn install_verifier(&mut self, verifier: Option<String>) -> Result<i64> {
+    /// Hash the browser's recovery verifier on `kdf` (the server's Argon2 budget) and return the
+    /// recovery version the new account gets.
+    async fn install_verifier(
+        &mut self,
+        kdf: &super::crypto::KdfBudget,
+        verifier: Option<String>,
+    ) -> Result<i64> {
         if let Some(verifier) = verifier {
             if !self.rotate_recovery {
                 return Err(Error::Invalid);
             }
             super::crypto::valid_secret(&verifier)?;
-            self.recovery_hash = Some(recovery_hash(verifier).await?);
+            self.recovery_hash = Some(kdf.recovery_hash(verifier).await?);
             Ok(2)
         } else {
             // Explicit test-only legacy fixtures can inject an old PHC hash. Every

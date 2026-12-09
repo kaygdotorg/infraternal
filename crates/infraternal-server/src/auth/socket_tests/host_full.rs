@@ -115,7 +115,6 @@ where
 /// answer. A hidden page that is still there keeps its socket.
 #[tokio::test]
 async fn a_vanished_hidden_socket_gives_its_terminal_place_to_a_new_page() {
-    let _serial = SERIAL.lock().await;
     let f = fixture().await;
     let sessions = [[0xa1_u8; 16], [0xa2_u8; 16]];
     for session in sessions {

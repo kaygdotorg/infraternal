@@ -1108,7 +1108,7 @@ fn status_result(
         .map(|(_, step)| step.to_owned())
         .collect();
         result = result
-            .with_text_message("Infraternal isn't set up on this machine.")
+            .with_text_message("Infraternal isn't set up on this host.")
             .with_text_next(steps);
     }
     let down = node.confirmed_down_count();
@@ -3521,9 +3521,9 @@ fn run_remote_agent(
                 operation,
                 "enrolled",
                 if json {
-                    "This machine is enrolled. Connecting now; keep this running."
+                    "This host is enrolled. Connecting now; keep this running."
                 } else {
-                    "Machine joined. Keep this terminal open while the infraternal agent runs."
+                    "Host joined. Keep this terminal open while the infraternal agent runs."
                 },
                 "",
             );
@@ -3548,9 +3548,9 @@ fn run_remote_agent(
                 operation,
                 "enrolled",
                 if json {
-                    "This machine is enrolled. Its identity is saved here."
+                    "This host is enrolled. Its identity is saved here."
                 } else {
-                    "Machine joined."
+                    "Host joined."
                 },
                 "infraternal agent run",
             )

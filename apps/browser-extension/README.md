@@ -7,17 +7,26 @@ admission until the shared engine and terminal caller connect to the extension.
 ## Build
 
 Run `bun test` from this directory. For an unsigned developer preview, run
-`bun run build.ts https://your-deployment.example`. It builds
-`dist/chromium` and `dist/firefox`. In Chromium, load the first directory
-unpacked. In Firefox, load the second directory's manifest through
-`about:debugging`.
+`bun run build.ts`. It builds `dist/chromium` and `dist/firefox`. In
+Chromium, load the first directory unpacked. In Firefox, load the second
+directory's manifest through `about:debugging`.
 
-A preview selects one HTTPS deployment for the toolbar. The toolbar asks
-for optional host permission on a user gesture. Chromium asks for the
-selected HTTPS host and port. Firefox asks for HTTPS across ports on that
-host. Both browsers check the exact origin including port in the worker
-and the top-frame content script. Both refuse private windows. Chromium
-148 or later supplies structured clone for the binary port.
+One package works with any server (#580, owner 2026-12-08). It installs
+with no host access. The first toolbar press opens the setup page
+(`src/setup.ts`), which fills in the address of the tab the person was on
+and asks the browser for access to exactly that HTTPS origin on the press
+of its button. The choice is saved in extension storage
+(`src/deployment.ts`), and every origin check compares against it: the
+worker's sender check, the content script's page check and the signed
+enrollment transcript. Chromium asks for the host and port, Firefox for
+the host across ports. Both refuse private windows. Chromium 148 or later
+supplies structured clone for the binary port.
+
+Once access is granted, by setup or by the browser's own site-access menu,
+the extension registers the page bridge and also runs it once in the
+server's tabs that are already open, so an open infraternal page finds the
+extension without a reload. The bridge posts one `present` message, and
+the Settings row looks again when it hears it.
 
 ## Website releases and updates (D426, D427)
 
@@ -51,10 +60,30 @@ Use a stable update feed on the public site. Test install of version N
 and a browser-driven update to N+1 on each supported channel. Confirm
 that the profile identity, Pause, and site grant persist. Test a missing
 package and an invalid signature. Release fixes at a higher version so
-the automatic updater can deliver them. The preview compiles one node
-address into each build. For a shared release, let the person choose
-their node at setup and approve that exact origin. Browser update checks are
-periodic. Verify the installed version before switching the test node.
+the automatic updater can deliver them. Every build is one package for
+any server: the person chooses their server at setup and approves that
+exact origin. Browser update checks are periodic. Verify the installed
+version before switching the test node.
+
+**Manual check before each extension release (#580).** The browser's own
+"Allow" prompt is browser chrome that automation cannot press, so the E2E
+(`apps/tracer/real/extension-connect.spec.ts`) grants host access up front
+and the `permissions.onAdded` path is covered only by unit tests. Run this by
+hand in current Chrome (or another Chromium-based browser) and in Firefox:
+
+1. Load the new package. Open infraternal and go to Settings → You → Browser
+   Extension. It says **Not found**.
+2. Press the toolbar button, then **Allow and open**. The browser's real
+   prompt names exactly that one server. Allow it.
+3. Without reloading, the tab that was already open says **Connect this
+   browser**. Connect, then Disconnect.
+4. In the setup page, change to a second server and allow it. A page of the
+   second server finds the extension, and a page of the first one no longer
+   does.
+5. Repeat step 2 and refuse the prompt: setup says "Not allowed" and nothing
+   changes.
+
+Write the browser names and versions on the release issue.
 
 Later public listings can coexist with the website downloads. An
 installed Firefox XPI keeps using its configured feed. Keep that feed
@@ -65,9 +94,9 @@ Check the next update from AMO before retiring the old feed.
 [Firefox channel transition](https://extensionworkshop.com/documentation/publish/distribute-manifest-versions/)
 
 Run `bun run build.ts --release dist 0.1.1` to create reproducible, unsigned ZIP inputs.
-This build embeds no test or live deployment address. It installs with no
-host permission and leaves the toolbar flow off until setup can record the
-selected deployment. Both release channels remain off.
+Like every build, it embeds no deployment address and installs with no
+host permission; setup records the chosen server. Both release channels
+remain off.
 
 Firefox uses `browser-peer@infraternal.com` and the stable HTTPS feed at
 `https://infraternal.com/releases/browser-extension/firefox/updates.json`.
@@ -87,13 +116,12 @@ in its release disclosure. This build transmits none of that terminal data.
 
 ## First use and link destination (D429)
 
-The first extension action is the toolbar button. Approve one deployment,
-close all infraternal tabs, and click the toolbar while on another site.
-The button opens that deployment. The product restores the account's
-workspace and lets the person resume an existing shell. The same action
-is available through the optional browser shortcut. The extension already
-opens the chosen deployment. Resuming through the encrypted extension
-route needs the product terminal caller and profile admission described below.
+The first extension action is the toolbar button. Before a server is
+chosen it opens the setup page; after, it opens that server. The product
+restores the account's workspace and lets the person resume an existing
+shell. The same action is available through the optional browser
+shortcut. Resuming through the encrypted extension route needs the
+product terminal caller and profile admission described below.
 
 When a machine supports Browser through Screen sharing, offer an
 explicit **Open in Browser** action for a link. On its first use for a site, ask which

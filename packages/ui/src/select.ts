@@ -47,11 +47,9 @@ export function createSelect(options: {
   const open = (source: "pointer" | "keyboard", direction = 0): void => {
     if (menu) { menu.close(); return; }
     options.onOpen?.();
-    const bounds = trigger.getBoundingClientRect();
-    const viewportBottom = window.visualViewport?.height ?? window.innerHeight;
-    const above = viewportBottom - bounds.bottom < Math.min(bounds.top, 320);
+    // The shared popover decides the side once the rows are in: below, or above when they fit better there, and always between the bars.
     const current = openAnchoredPopover({ stage: options.stage, anchor: trigger, label: options.label,
-      className: "ui-select-list", align: "end", maxWidth: 320, ...(above ? { side: "above" } : {}),
+      className: "ui-select-list", align: "end", maxWidth: 320, side: "auto",
     }, () => { if (menu === current) menu = undefined; });
     menu = current;
     const { root } = current;

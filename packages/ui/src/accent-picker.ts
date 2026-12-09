@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * The accent picker: "From theme", a short row of swatches and a custom colour, with a plain contrast report against
- * the page and card surfaces of the review themes. The chosen swatch is marked by one ring (TASTE: one selection cue).
+ * the page and card surfaces of the review themes. The chosen swatch, or the Custom pill for a colour of the person's own, is marked by
+ * one ring drawn in the accent itself, so the ring shows the colour that was chosen (TASTE: one selection cue).
  *
  * Carried over from the structured canvas study (J1472) so both the web mockups and a later product setting draw the
  * same control. It only draws and reports: the caller applies and stores the colour.
@@ -58,6 +59,8 @@ export function createAccentPicker(value: string, onChange: (colour: string) => 
   row.append(legend, options, status);
   const update = (): void => {
     for (const { button, colour } of buttons) button.setAttribute("aria-pressed", String(colour === chosen));
+    // A colour that is none of the swatches came from the custom field: its pill carries the one ring instead.
+    customLabel.toggleAttribute("data-pressed", Boolean(chosen) && !buttons.some(({ colour }) => colour === chosen));
     custom.value = chosen || THEMES.ink!.accent;
     const ratios = [THEMES.ink!, THEMES.paper!].map((theme) => ({
       name: theme.name,

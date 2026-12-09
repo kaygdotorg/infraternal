@@ -805,6 +805,10 @@ impl Failure {
         self
     }
 
+    /// The failure text a person sees. A held setup lock names the machine,
+    /// the holder and since when, and the real worst case for a stopped
+    /// setup: the lease's 180 s idle limit plus one 30 s check, so "within
+    /// 4 minutes" (#807). Every other failure shows its fixed message.
     fn public_message(&self) -> Cow<'_, str> {
         let Some(lock) = self.ids.as_deref().and_then(|ids| ids.setup_lock.as_ref()) else {
             return Cow::Borrowed(self.message);
@@ -819,7 +823,7 @@ impl Failure {
         );
         if lock.set_aside {
             return Cow::Owned(format!(
-                "An earlier add-host on {} set this machine's infraternal agent aside and did not put it back. Nothing was deleted. Put it back as it was found, then add the host again to continue.",
+                "An earlier add-host on {} set this host's infraternal agent aside and did not put it back. Nothing was deleted. Put it back as it was found, then add the host again to continue.",
                 lock.machine
             ));
         }
@@ -827,7 +831,7 @@ impl Failure {
             // Only an upgrade journal offers a replacement, and only once its
             // lease is gone; a running setup can only be waited for (#305).
             return Cow::Owned(format!(
-                "On {}, {holder} has held the setup lock since {}. Wait for it to finish, then try again. A setup that stopped releases the lock within 3 minutes of its last step.",
+                "On {}, {holder} has held the setup lock since {}. Wait for it to finish, then try again. A setup that stopped releases the lock within 4 minutes of its last step.",
                 lock.machine, lock.since
             ));
         }
@@ -859,12 +863,12 @@ impl Failure {
             // nothing shows that another server enrolled it (#305 P2-2).
             if server.is_empty() {
                 text.push_str(
-                    " This server did not enroll this machine, and its identity cannot be read.",
+                    " This server did not enroll this host, and its identity cannot be read.",
                 );
             } else {
                 let _ = write!(
                     text,
-                    " This machine is enrolled with another server, {server}."
+                    " This host is enrolled with another server, {server}."
                 );
             }
             if lock.live {
@@ -1105,13 +1109,13 @@ pub const AUTHORITY_LOCKED: &str =
     "Set up or unlock host connections with an administrator passkey before adding a host.";
 /// Exit 71 outside the read-only check: a staging step met files at the setup
 /// location that it cannot prove are this setup's own, and changed nothing.
-pub const UNPROVEN_FILES: &str = "Setup found infraternal files on this machine that it can't prove belong to this setup, so it changed nothing.";
+pub const UNPROVEN_FILES: &str = "Setup found infraternal files on this host that it can't prove belong to this setup, so it changed nothing.";
 /// [`Refusal::Cache`]'s sentence.
-pub const UNPROVEN_CACHE: &str = "The infraternal agent's download cache on this machine wasn't made by setup, so setup changed nothing.";
+pub const UNPROVEN_CACHE: &str = "The infraternal agent's download cache on this host wasn't made by setup, so setup changed nothing.";
 /// [`Refusal::Prepared`]'s sentence.
 pub const UNPROVEN_PREPARED: &str = "A copy of the infraternal agent left by an earlier setup is in the way, so setup changed nothing.";
 /// [`Refusal::Foreign`]'s sentence.
-pub const UNPROVEN_FOREIGN: &str = "The setup folder on this machine holds files that no infraternal setup made, so setup changed nothing.";
+pub const UNPROVEN_FOREIGN: &str = "The setup folder on this host holds files that no infraternal setup made, so setup changed nothing.";
 
 /// The host's release check refused the program (#721).
 pub const RELEASE_REJECTED: &str = "The infraternal program does not match a signed release, so setup did not run it. Update the server, then try again.";

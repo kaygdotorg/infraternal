@@ -16,7 +16,7 @@ async function open(page: Page, hash: string): Promise<void> {
 /** The windows a person can see. */
 const shown = (page: Page) => page.locator(".sh-root .ui-window:visible");
 
-test("Containers groups by machine and a row opens its page beside the list", async ({ page }) => {
+test("Containers groups by host and a row opens its page beside the list", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await open(page, "#/containers");
   for (const machine of ["build-01", "nix-cache", "edge-arm"]) await expect(shown(page).getByText(machine, { exact: true }).first()).toBeVisible();

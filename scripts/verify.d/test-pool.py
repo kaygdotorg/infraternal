@@ -42,7 +42,8 @@ Invariants:
   row's failure list and hang report read those.
 - On SIGTERM (the row's hang bound) every running binary's process group is
   stopped and its partial output is printed, so the hang report can still name
-  the tests that never finished.
+  the tests that never finished. The signal handler only marks the stop and
+  kills groups; reaping and printing stay in the main loop (see `Pool.stop`).
 """
 
 from __future__ import annotations
@@ -53,7 +54,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -142,8 +142,8 @@ class Pool:
         self.running: dict[int, tuple[subprocess.Popen, Path, float, dict]] = {}
         self.durations: list[tuple[float, str, int]] = []
         self.failed: list[str] = []
-        self.lock = threading.Lock()
-        self.stopping = False
+        # The signal that stopped the pool (the row's hang bound), or 0 while it runs.
+        self.stop_signal = 0
 
     def start(self, index: int, entry: dict) -> None:
         """Launch one binary in its own process group with its output going to a private file.
@@ -173,32 +173,47 @@ class Pool:
         """Print one binary's whole output under a header and record its result."""
         binary = entry["binary"]
         elapsed = time.monotonic() - started if started else 0.0
-        with self.lock:
-            sys.stdout.write(f"     Running {binary} (cwd {entry['cwd']}; {elapsed:.1f}s; exit {code})\n")
-            sys.stdout.flush()
-            with open(output, "rb") as handle:
-                sys.stdout.buffer.write(handle.read())
-            if note:
-                sys.stdout.write(note)
-            sys.stdout.flush()
-            output.unlink(missing_ok=True)
-            self.durations.append((elapsed, binary, code))
-            if code != 0:
-                self.failed.append(binary)
-                print(f"error: test failed: {binary} exited with {code}", flush=True)
+        sys.stdout.write(f"     Running {binary} (cwd {entry['cwd']}; {elapsed:.1f}s; exit {code})\n")
+        sys.stdout.flush()
+        with open(output, "rb") as handle:
+            sys.stdout.buffer.write(handle.read())
+        if note:
+            sys.stdout.write(note)
+        sys.stdout.flush()
+        output.unlink(missing_ok=True)
+        self.durations.append((elapsed, binary, code))
+        if code != 0:
+            self.failed.append(binary)
+            print(f"error: test failed: {binary} exited with {code}", flush=True)
 
     def stop(self, signum, _frame) -> None:
-        """The hang bound fired: stop every running binary and show what each printed so far."""
-        self.stopping = True
-        for pid, (process, output, started, entry) in list(self.running.items()):
+        """The hang bound fired: mark the stop and kill every running binary's process group.
+
+        Only that, because this is a signal handler and it runs again, nested, when a second
+        signal arrives while it runs. `timeout` always sends two: SIGTERM to the pool, then
+        SIGTERM to its whole process group, which includes the pool again. The handler used to
+        reap and print the binaries itself; under load the second signal landed while the first
+        handler was still inside `Popen.wait` or the print lock, and the nested handler blocked
+        on the lock its own outer frame held. The pool then hung until `timeout` killed it 30 s
+        later: exit 137 with nothing printed, so the hang report named no test (#798, gate #6249,
+        9 of 72 loaded runs on build-std). Killing a group twice is harmless, so nesting is safe.
+        The main loop reaps the killed binaries and prints their output, then exits 124.
+        Later stop signals are ignored from here on: the stop is under way, and Python puts the
+        default action back while it shuts down, so one arriving then would turn 124 into a
+        death by signal.
+        """
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        self.stop_signal = self.stop_signal or signum
+        self.kill_running()
+
+    def kill_running(self) -> None:
+        """Send SIGKILL to the process group of every binary still running."""
+        for pid in list(self.running):
             try:
                 os.killpg(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            process.wait()
-            self.finish(entry, output, started, -signum, "(stopped by the test row's hang bound)\n")
-        self.running.clear()
-        sys.exit(124)
 
     def run(self) -> int:
         """Run every entry with at most `jobs` at once; return 0, or 101 when any binary failed."""
@@ -206,18 +221,28 @@ class Pool:
         signal.signal(signal.SIGINT, self.stop)
         began = time.monotonic()
         pending = list(enumerate(self.entries))
-        while pending or self.running:
-            while pending and len(self.running) < self.jobs and not self.stopping:
+        while (pending and not self.stop_signal) or self.running:
+            while pending and len(self.running) < self.jobs and not self.stop_signal:
                 index, entry = pending.pop(0)
                 self.start(index, entry)
             if not self.running:
                 continue
+            if self.stop_signal:
+                # A binary that the handler could not see yet (the signal arrived while it was
+                # being started) is killed here, before the wait that would otherwise last forever.
+                self.kill_running()
             pid, status = os.wait()
             if pid not in self.running:
                 continue
             process, output, started, entry = self.running.pop(pid)
             process.returncode = os.waitstatus_to_exitcode(status)
-            self.finish(entry, output, started, process.returncode)
+            if self.stop_signal and os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL:
+                # Ours: reported with the bound's signal, as the hang report expects.
+                self.finish(entry, output, started, -self.stop_signal, "(stopped by the test row's hang bound)\n")
+            else:
+                self.finish(entry, output, started, process.returncode)
+        if self.stop_signal:
+            sys.exit(124)
         wall = time.monotonic() - began
         serial = sum(duration for duration, _, _ in self.durations)
         print(f"\ntest pool: {len(self.durations)} binaries, {len(self.failed)} failed, "

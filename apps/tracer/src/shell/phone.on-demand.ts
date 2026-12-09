@@ -1,5 +1,5 @@
 /** The compact shell's window controls, one-page motion and touch navigation. */
-import type { AnchoredPopover } from "../../../../packages/ui/src/anchored-popover";
+import { KEEP_CLEAR, type AnchoredPopover } from "../../../../packages/ui/src/anchored-popover";
 import { createCapsuleTabs, type CapsuleTab, type CapsuleTabs } from "../../../../packages/ui/src/capsule-tabs";
 import { ICONS } from "../../../../packages/ui/src/icons";
 import { EASE_OUT } from "../../../../packages/ui/src/motion";
@@ -124,6 +124,8 @@ export function mountShellPhone(host: PhoneHost): PhoneChrome {
   mergedBar.inert = true;
   mergedBar.append(merged.button);
   root.append(accessory, row, roundTab, mergedBar);
+  // The page bar and the tab bar float over the page: a list or menu opened in a window ends above them and never runs under them.
+  for (const floating of [accessory, row, mergedBar]) floating.setAttribute(KEEP_CLEAR, "");
 
   const events = new AbortController();
   const { signal } = events;

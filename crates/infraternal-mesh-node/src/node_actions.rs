@@ -36,20 +36,20 @@ const fn action(
 pub const ACTIONS: &[ActionDef] = &[
     action(
         "mesh.status",
-        "Show whether the mesh is on for this machine.",
+        "Show whether the mesh is on for this host.",
         "Empty",
         "MeshNodeStatus",
         Effect::Read,
         &[
             "Read whether the mesh is on, its addresses, and which access rules apply.",
-            "Read the UDP port this machine is actually listening on.",
-            "Read how this machine reaches its server: over the mesh, or over the enrolled port.",
+            "Read the UDP port this host is actually listening on.",
+            "Read how this host reaches its server: over the mesh, or over the enrolled port.",
             "With --json, data.public_key is the active public key only; the field is absent without a Mesh identity.",
         ],
     ),
     action(
         "mesh.peers",
-        "List the other machines on the mesh and how they connect.",
+        "List the other hosts on the mesh and how they connect.",
         "MeshPeerPage",
         "MeshPeers",
         Effect::Read,
@@ -61,36 +61,36 @@ pub const ACTIONS: &[ActionDef] = &[
     ),
     action(
         "mesh.up",
-        "Turn the mesh on for this machine.",
+        "Turn the mesh on for this host.",
         "Empty",
         "MeshIdentity",
         Effect::Write,
         &[
-            "Join this machine to a server first (infraternal agent join).",
+            "Join this host to a server first (infraternal agent join).",
             "Run as root: turning the mesh on creates a network interface.",
-            "The server then sends the other machines and the access rules.",
+            "The server then sends the other hosts and the access rules.",
         ],
     ),
     action(
         "mesh.routes",
-        "Show the networks this machine routes for the mesh and the ones it reaches through it.",
+        "Show the networks this host routes for the mesh and the ones it reaches through it.",
         "Empty",
         "MeshRoutes",
         Effect::Read,
         &[
-            "Read the networks this machine advertises, and which ones the server approved and routes.",
-            "Read the networks behind other machines that this machine may reach, and whether each route is installed.",
+            "Read the networks this host advertises, and which ones the server approved and routes.",
+            "Read the networks behind other hosts that this host may reach, and whether each route is installed.",
             "A network is routed only after an administrator approves it on the server.",
         ],
     ),
     action(
         "mesh.routes.advertise",
-        "Offer networks this machine can reach to the mesh, such as its LAN.",
+        "Offer networks this host can reach to the mesh, such as its LAN.",
         r#"{"type":"object","properties":{"networks":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64}},"required":["networks"],"additionalProperties":false}"#,
         "MeshRoutes",
         Effect::Write,
         &[
-            "Run as root on the machine that can reach the network, for example infraternal mesh routes advertise 192.168.1.0/24.",
+            "Run as root on the host that can reach the network, for example infraternal mesh routes advertise 192.168.1.0/24.",
             "Nothing is routed yet: an administrator approves each network on the server first.",
             "Approved networks are masqueraded by default, so hosts there need no route back to the mesh.",
             "The list is kept across restarts; run the command again to add more networks.",
@@ -109,12 +109,12 @@ pub const ACTIONS: &[ActionDef] = &[
     ),
     action(
         "mesh.down",
-        "Turn the mesh off for this machine.",
+        "Turn the mesh off for this host.",
         "Empty",
         "MeshNodeStatus",
         Effect::Write,
         &[
-            "Remove the mesh network interface and its packet filter from this machine.",
+            "Remove the mesh network interface and its packet filter from this host.",
             "The command checks that the mesh is off, and reports a failure if cleanup was incomplete.",
         ],
     ),
@@ -478,7 +478,7 @@ pub fn parse_networks(texts: &[String]) -> Result<Vec<crate::policy::networks::N
     use crate::policy::networks::{Network, NetworkRefusal};
     if texts.len() > MAX_ADVERTISED_NETWORKS {
         return Err(format!(
-            "A machine advertises at most {MAX_ADVERTISED_NETWORKS} networks."
+            "A host advertises at most {MAX_ADVERTISED_NETWORKS} networks."
         ));
     }
     // Only the address-block rules apply here; the mesh range is the server's to check, so a
