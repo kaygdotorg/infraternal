@@ -768,7 +768,8 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         ...(__CLUSTERS_PREVIEW__ && previewSourcesPromise ? await (async () => {
           const [vaults, records] = await previewSourcesPromise;
           const secrets = vaults.createPreviewVaultSource();
-          window.__tracerSecretsPreviewDouble = secrets.double;
+          // A sign-out while the preview code loaded has already removed the double: this older session must not put it back.
+          if (generation === sessionGeneration) window.__tracerSecretsPreviewDouble = secrets.double;
           return { secrets, publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource() };
         })() : {}),
         ...(__CLUSTERS_PREVIEW__ && previewStorePromise ? { previewStore: new (await previewStorePromise).LocalCanvasStore(activeUserId ?? "account") } : {}),
