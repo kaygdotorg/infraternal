@@ -212,12 +212,15 @@ mod tests {
     const ROOT_RELABEL: &str = r#"ExecStartPre=-+/bin/sh -c "[ ! -e /sys/fs/selinux/enforce ] || chcon -t bin_t /var/lib/infraternal/bin/current""#;
 
     /// Run `service_unit!()` with the prelude values of one install mode and
-    /// return the unit it wrote.
+    /// return the unit it wrote. Each call gets its own stage directory:
+    /// tests run in parallel, and two renders of one mode must not share it.
     fn render(base: &str, manager: &str, wanted: &str) -> String {
+        static RENDERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let stage = std::env::temp_dir().join(format!(
-            "infraternal-unit-test-{}-{}",
+            "infraternal-unit-test-{}-{}-{}",
             std::process::id(),
-            wanted
+            wanted,
+            RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&stage).unwrap();
         let status = std::process::Command::new("sh")
