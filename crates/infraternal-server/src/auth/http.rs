@@ -1313,6 +1313,27 @@ async fn execute(
                 .await?;
             return Ok((StatusCode::PRECONDITION_REQUIRED, Json(event)).into_response());
         }
+        "push-status" => {
+            let _: Empty = body(value)?;
+            auth.push_status(cookie(headers)?, now).await?
+        }
+        "push-subscribe" => {
+            let b: crate::push::NewSubscription = body(value)?;
+            auth.push_subscribe(cookie(headers)?, b, now).await?
+        }
+        "push-unsubscribe" => {
+            let _: Empty = body(value)?;
+            auth.push_unsubscribe(cookie(headers)?, now).await?
+        }
+        "push-preferences" => {
+            let b: crate::push::PreferencesUpdate = body(value)?;
+            auth.push_preferences_update(cookie(headers)?, b, now)
+                .await?
+        }
+        "push-open" => {
+            let b: super::push_settings::PushOpen = body(value)?;
+            auth.push_open(cookie(headers)?, &b, now).await?
+        }
         "security-settings" => {
             let _: Empty = body(value)?;
             auth.security_settings(cookie(headers)?, now).await?

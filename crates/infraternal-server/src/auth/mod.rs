@@ -60,6 +60,8 @@ pub(crate) use people_command::{
 mod people_removal;
 pub(crate) use extension_profiles::{ExtensionProfileRoute, extension_profile_route};
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
+/// The signed-in browser's push notification routes (#770).
+mod push_settings;
 mod recovery;
 mod recovery_rotation;
 /// Short-lived confirmation receipts for destructive actions.
@@ -360,6 +362,8 @@ pub struct Auth {
     join_approval_waiters: Arc<tokio::sync::Semaphore>,
     /// How many Argon2 recovery hashes and checks may run at once; every clone shares it.
     kdf: crypto::KdfBudget,
+    /// Push notifications to signed-in browsers for approvals and finished commands (#770).
+    pub(crate) push: crate::push::Push,
     /// Budget for unattended joins, independent of sign-in and approvals.
     #[cfg(feature = "remote")]
     join_key_rate: Arc<Mutex<join_key_rate::JoinKeyRate>>,
@@ -525,6 +529,7 @@ impl Auth {
         // Read before this process writes any Activity: the newest stored row anchors the
         // key prune's idea of the time (see `keys::KeyPrune`).
         let key_prune = Arc::new(keys::KeyPrune::at_start(&pool).await?);
+        let push = crate::push::Push::new(pool.clone(), &url.origin().ascii_serialization());
         Ok(Self {
             pool,
             db,
@@ -547,6 +552,7 @@ impl Auth {
             inbox_role_changes: Arc::default(),
             join_approval_waiters: Arc::new(tokio::sync::Semaphore::new(128)),
             kdf: crypto::KdfBudget::new(),
+            push,
             #[cfg(feature = "remote")]
             join_key_rate: Arc::default(),
             #[cfg(feature = "remote")]

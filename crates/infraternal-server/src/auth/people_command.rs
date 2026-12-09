@@ -633,6 +633,12 @@ impl PeopleCommands {
             .audit(&auth.pool, "approval.asked", &grant.target, now)
             .await?;
         self.expire_at_deadline(auth, &grant, now);
+        // Tell the person's phone (#770). The payload carries only a tap id;
+        // the link fragment is handed out after sign-in, to this account only.
+        if let Some((_, fragment)) = answer.approval_url.split_once('#') {
+            auth.push
+                .approval_waiting(&grant.person, fragment.to_owned(), expires, now);
+        }
         pending.insert(
             grant.request.clone(),
             Entry {

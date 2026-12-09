@@ -514,8 +514,27 @@ impl Auth {
         .bind(approval.lifetime)
         .execute(&mut *tx)
         .await?;
-        self.commit_device_inbox(tx, approval.waiting_device, None)
-            .await?;
+        let device_waiting = approval.waiting_device;
+        // Phones waiting now, this one included, read in the same
+        // transaction: the push sender sends no second join alert while an
+        // earlier phone still waits (#770 P1-1).
+        let waiting: i64 = if device_waiting {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM approvals \
+                 WHERE kind='join_machine' AND user_id IS NULL AND expires>? \
+                 AND json_extract(request_json,'$.mode')='device'",
+            )
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            0
+        };
+        self.commit_device_inbox(tx, device_waiting, None).await?;
+        if device_waiting {
+            // The owner and administrators hear about a waiting phone (#770).
+            self.push.device_waiting(waiting, expires, now);
+        }
         for (network, _) in SOURCE_CAPS.networks(source) {
             sources.0.entry(network).or_default().push(expires);
         }
