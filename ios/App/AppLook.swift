@@ -3,9 +3,9 @@
 ///
 /// Every token comes from `WebAppearance.swift`, which `scripts/ios/gen-appearance.ts`
 /// writes from the web's own theme and background modules. On the web the chosen look
-/// lives in the account's canvas document (D352), and the app does not subscribe to it
-/// yet. Until it does, the app shows what an account that never chose a theme sees
-/// (D390): Ink in dark mode, Paper in light mode, with the default background.
+/// lives in the account's canvas document (D352). Signed out, the app shows what an
+/// account that never chose a theme sees (D390): Ink in dark mode, Paper in light mode,
+/// with the default background, following the device's light or dark setting.
 ///
 /// Once the Console is signed in, the app follows the account's look instead: the
 /// selected theme's colours (when the person chose one, D390), its background, and the
@@ -179,6 +179,13 @@ struct AppLook: Decodable {
                 || (UInt8(ascii: "A")...UInt8(ascii: "F")).contains(byte)
         }
     }
+
+    /// Whether a theme was picked on purpose, by the account (D390) or by the review
+    /// argument. Only then is the app held in that theme's light or dark mode; otherwise
+    /// it follows the device.
+    func themePinned(account: AccountAppearance?) -> Bool {
+        Self.argument("-AppearanceTheme") != nil || account?.themeChosen == true
+    }
 }
 
 /// How the page background is drawn.
@@ -351,12 +358,17 @@ extension View {
     /// Applies the account's theme for `scheme`: the theme and background environment
     /// values, the accent and the matching light or dark system materials. With no
     /// `account` (signed out, never synced) it is the D390 default.
+    ///
+    /// Only a chosen theme holds the app in its light or dark mode. A preferred scheme
+    /// also changes the `colorScheme` the caller reads, so setting one for the D390
+    /// default would freeze the app in whichever mode it launched in.
     func appLook(for scheme: ColorScheme, account: AccountAppearance? = nil) -> some View {
         let theme = AppLook.shared.theme(for: scheme, account: account)
+        let pinned = AppLook.shared.themePinned(account: account)
         return environment(\.appTheme, theme)
             .environment(\.appPaint, AppLook.shared.paint(in: theme, account: account))
             .tint(Color(web: theme.accent))
-            .preferredColorScheme(theme.dark ? .dark : .light)
+            .preferredColorScheme(pinned ? (theme.dark ? .dark : .light) : nil)
     }
 
     /// Puts the account's background behind a grouped list in place of the system's grey.
