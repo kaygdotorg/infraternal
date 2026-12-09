@@ -421,6 +421,13 @@ final class TerminalInputView: MTKView, UIKeyInput {
     var inlinePredictionType: UITextInlinePredictionType = .no
     /// Leave spacing around pasted or deleted words unchanged.
     var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
+    /// Turns typed text into the bytes to send, so the app's armed modifier keys can
+    /// change the next key. Nil sends the text as UTF-8.
+    var encode: ((String) -> Data)?
+    /// The row shown on top of the system keyboard, set by the app.
+    var accessory: UIView?
+    /// UIKit asks for the row each time the keyboard appears.
+    override var inputAccessoryView: UIView? { accessory }
 
     /// Install one tap for the keyboard and one pan for scrollback.
     func installInput() {
@@ -438,7 +445,10 @@ final class TerminalInputView: MTKView, UIKeyInput {
     }
 
     /// UIKit calls this for input from the keyboard.
-    func insertText(_ text: String) { input?(Data((text == "\n" ? "\r" : text).utf8)) }
+    func insertText(_ text: String) {
+        let typed = text == "\n" ? "\r" : text
+        input?(encode?(typed) ?? Data(typed.utf8))
+    }
 
     /// Backspace on the system keyboard.
     func deleteBackward() { input?(Data([127])) }
@@ -471,6 +481,8 @@ struct NativeTerminalSurface {
     let input: (Data) -> Void
     /// Sends an updated fit to the server.
     let resize: (UInt16, UInt16, UInt16, UInt16) -> Void
+    /// Lets the app add its key row and modifier handling to the new view.
+    var configure: ((TerminalInputView) -> Void)? = nil
 
     /// Create a view and wire its one renderer and responder callbacks.
     func make(_ renderer: TerminalMetalRenderer?) -> TerminalInputView {
@@ -481,6 +493,7 @@ struct NativeTerminalSurface {
         #if os(iOS)
         view.installInput()
         #endif
+        configure?(view)
         return view
     }
 }

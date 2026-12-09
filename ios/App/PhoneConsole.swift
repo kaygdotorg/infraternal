@@ -61,6 +61,8 @@ struct PhoneConsole: View {
     @ObservedObject var places: ConsolePlaces
     /// The navigation stack, so the bar can open and leave the terminal.
     @Binding var path: [ConsoleRoute]
+    /// The terminal's key row and keyboard.
+    let keys: TerminalKeys
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -72,7 +74,7 @@ struct PhoneConsole: View {
             .canvasTitle("Console")
             .navigationDestination(for: ConsoleRoute.self) { route in
                 switch route {
-                case .terminal(let id): PhoneTerminal(model: model, places: places, wanted: id)
+                case .terminal(let id): PhoneTerminal(model: model, places: places, keys: keys, wanted: id)
                 }
             }
         }
@@ -205,6 +207,8 @@ struct PhoneConsole: View {
 struct PhoneTerminal: View {
     @ObservedObject var model: NativeConsoleModel
     @ObservedObject var places: ConsolePlaces
+    /// The key row on the keyboard, with its held modifiers.
+    let keys: TerminalKeys
     /// The session this page was opened for; nil shows whichever the server selects next.
     let wanted: String?
     @Environment(\.appTheme) private var theme
@@ -212,7 +216,9 @@ struct PhoneTerminal: View {
     var body: some View {
         let server = consoleServerName(model.origin)
         let id = model.selected
-        NativeTerminalSurface(screen: model.screen, input: model.input, resize: model.resize)
+        NativeTerminalSurface(screen: model.screen, input: model.input, resize: model.resize) { view in
+            keys.attach(to: view, theme: theme)
+        }
             .accessibilityLabel("Terminal")
             .background(Color(web: theme.bg))
             .safeAreaInset(edge: .top, spacing: 0) {

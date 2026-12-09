@@ -1649,7 +1649,46 @@ func aRestartedRelayAcceptsItsFirstPath() async {
 }
 
 /// Every test, by the behaviour it protects.
+/// The key row's keys send what a shell expects.
+func terminalKeysSendShellBytes() async {
+    report.expect(TerminalKey.escape.bytes == Data([0x1b]), "esc sends ESC")
+    report.expect(TerminalKey.tab.bytes == Data([0x09]), "tab sends HT")
+    report.expect(TerminalKey.up.bytes == Data("\u{1b}[A".utf8), "up is ESC [ A")
+    report.expect(TerminalKey.left.bytes == Data("\u{1b}[D".utf8), "left is ESC [ D")
+    report.expect(TerminalKey.control.bytes == nil && TerminalKey.paste.bytes == nil, "acting keys send nothing")
+    for key in TerminalKey.allCases {
+        report.expect((key.word == nil) != (key.symbol == nil), "\(key.label) shows a word or a symbol, not both")
+    }
+}
+
+/// ctrl and opt arm for one key, lock on a second tap and release on a third.
+func terminalModifiersArmLockAndRelease() async {
+    var held = TerminalModifiers()
+    held.control = held.control.tapped
+    report.expect(held.apply(Data("c".utf8)) == Data([0x03]), "ctrl c is ETX")
+    report.expect(held.control == .off, "an armed ctrl releases after one key")
+    report.expect(held.apply(Data("c".utf8)) == Data("c".utf8), "a released ctrl sends the letter")
+    held.control = held.control.tapped.tapped
+    report.expect(held.control == .locked, "a second tap locks ctrl")
+    report.expect(held.apply(Data("D".utf8)) == Data([0x04]), "locked ctrl D is EOT, either case")
+    report.expect(held.apply(Data("[".utf8)) == Data([0x1b]), "ctrl [ is ESC")
+    report.expect(held.apply(Data(" ".utf8)) == Data([0x00]), "ctrl space is NUL")
+    report.expect(held.apply(Data("1".utf8)) == Data("1".utf8), "ctrl leaves a digit as typed")
+    report.expect(held.apply(Data("\u{1b}[A".utf8)) == Data("\u{1b}[A".utf8), "ctrl leaves a sequence whole")
+    report.expect(held.control == .locked, "a locked ctrl stays locked")
+    held.control = held.control.tapped
+    report.expect(held.control == .off, "a third tap releases ctrl")
+    held.option = held.option.tapped
+    report.expect(held.apply(Data("b".utf8)) == Data([0x1b, 0x62]), "opt b is ESC b")
+    report.expect(held.option == .off, "an armed opt releases after one key")
+    held.control = .armed
+    held.option = .armed
+    report.expect(held.apply(Data("x".utf8)) == Data([0x1b, 0x18]), "ctrl+opt x is ESC then CAN")
+}
+
 let tests: [(String, () async -> Void)] = [
+    ("terminal keys send shell bytes", terminalKeysSendShellBytes),
+    ("terminal modifiers arm, lock and release", terminalModifiersArmLockAndRelease),
     ("a restarted relay accepts its first path", aRestartedRelayAcceptsItsFirstPath),
     ("peer facts keep their units", peerFactsKeepTheirUnits),
     ("diagnostics reports the idle interval", diagnosticsReportsTheIdleInterval),

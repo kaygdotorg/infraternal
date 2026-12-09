@@ -881,11 +881,15 @@ private struct ContentView: View {
     @StateObject private var places = ConsolePlaces()
     /// The Console's navigation, so a terminal stays open across sections.
     @State private var consolePath: [ConsoleRoute] = []
+    /// The terminal's key row and keyboard, shared with the section bar.
+    @StateObject private var keys: TerminalKeys
 
     /// Starts the Console with the joined server's address and this iPhone's enrollment.
     init(model: JoinModel) {
         _model = ObservedObject(wrappedValue: model)
-        _console = StateObject(wrappedValue: NativeConsoleModel(origin: model.server, enrollment: model.consoleEnrollment))
+        let console = NativeConsoleModel(origin: model.server, enrollment: model.consoleEnrollment)
+        _console = StateObject(wrappedValue: console)
+        _keys = StateObject(wrappedValue: TerminalKeys(send: { [weak console] bytes in console?.input(bytes) }))
     }
 
     /// Shows the app's only tab bar and runs the observers once for the whole app.
@@ -895,7 +899,7 @@ private struct ContentView: View {
         TabView(selection: $tab) {
             // Console uses a person session that ends when this enrolled device is removed (D427).
             Tab("Console", systemImage: "terminal", value: .console) {
-                PhoneConsole(model: console, places: places, path: $consolePath)
+                PhoneConsole(model: console, places: places, path: $consolePath, keys: keys)
             }
             Tab("Mesh", systemImage: "network", value: .mesh) {
                 NavigationStack(path: $meshPath) {
