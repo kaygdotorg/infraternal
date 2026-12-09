@@ -311,6 +311,8 @@
   gap: var(--sh-space-4);
   font: 450 var(--ui-size-label)/1.5 var(--font-ui);
   color: var(--fg);
+  /* A point can be one long word, such as a key ID: it wraps inside the column instead of widening the page on a phone. */
+  overflow-wrap: anywhere;
 }
 .ui-impact-point[data-tone="warn"] { color: var(--warn); }
 .ui-impact-point[data-tone="danger"] { color: var(--danger); }
