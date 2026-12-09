@@ -424,9 +424,9 @@ fn every_later_window_list_passes_the_helpers_validator() {
     crate::protocol::validate_command(Kind::List, &later).unwrap();
 }
 
-/// While a session's input is refused, a fresh helper is asked at once, then after 2, 4, 8, 16 and
-/// at most 30 s; clearing the refusal (an accepted input or the live helper's yes) starts the pace
-/// over (#580). Time is passed in, so nothing here waits.
+/// While a session's input is refused, a fresh helper is asked at once, then, while each question
+/// is answered, after 2, 4, 8, 16 and at most 30 s; clearing the refusal (an accepted input or the
+/// live helper's yes) starts the pace over (#580). Time is passed in, so nothing here waits.
 #[test]
 fn the_fresh_accessibility_check_is_paced_and_resets_with_the_refusal() {
     let metadata = Metadata::new(start(), 0);
@@ -435,6 +435,7 @@ fn the_fresh_accessibility_check_is_paced_and_resets_with_the_refusal() {
     let mut asked = Vec::new();
     for second in 0..=90 {
         if metadata.fresh_check_due(at(second)) {
+            metadata.fresh_check_answered(at(second));
             asked.push(second);
         }
     }
@@ -468,4 +469,29 @@ fn only_a_fresh_yes_against_a_live_no_marks_the_helper_stale() {
         &json!({"state": "off"})
     ));
     assert!(!stale_helper(&status(json!(false)), &status(json!("yes"))));
+}
+
+/// A fresh helper that could not answer does not grow the pace (#580): the question is due again
+/// two seconds later, and the pace grows only from the first answered question.
+#[test]
+fn a_failed_fresh_question_retries_without_growing_the_pace() {
+    let metadata = Metadata::new(start(), 0);
+    let t0 = tokio::time::Instant::now();
+    let at = |seconds: u64| t0 + std::time::Duration::from_secs(seconds);
+    assert!(
+        metadata.fresh_check_due(at(0)),
+        "the first question is due at once"
+    );
+    // That question failed, so nothing records an answer.
+    assert!(
+        !metadata.fresh_check_due(at(1)),
+        "a failed question still waits"
+    );
+    assert!(metadata.fresh_check_due(at(2)));
+    metadata.fresh_check_answered(at(2));
+    assert!(!metadata.fresh_check_due(at(3)));
+    assert!(
+        metadata.fresh_check_due(at(4)),
+        "the first answered question waits two seconds: the failure did not grow the gap"
+    );
 }

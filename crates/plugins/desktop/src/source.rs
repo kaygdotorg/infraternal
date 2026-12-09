@@ -184,11 +184,19 @@ impl Metadata {
             *check = FreshCheck::default();
         }
     }
-    /// Whether a fresh helper should be asked about Accessibility now; see [`FreshCheck::due`].
+    /// Whether a fresh helper should be asked about Accessibility now; a true answer claims the
+    /// question, so concurrent status calls start one helper. See [`FreshCheck::due`].
     fn fresh_check_due(&self, now: tokio::time::Instant) -> bool {
         self.fresh_check
             .lock()
             .is_ok_and(|mut check| check.due(now))
+    }
+    /// Records that the fresh helper asked at `now` answered, which grows the pace; see
+    /// [`FreshCheck::answered`]. A question that failed is not recorded.
+    fn fresh_check_answered(&self, now: tokio::time::Instant) {
+        if let Ok(mut check) = self.fresh_check.lock() {
+            check.answered(now);
+        }
     }
 }
 /// Paces the fresh-helper question while a session's input is refused for want of Accessibility (#580).
@@ -199,10 +207,12 @@ impl Metadata {
 /// no, the bridge asks a short-lived helper, and when that one says yes it retires the live helper
 /// and the server's lane reconnect starts a new one for the same session.
 ///
-/// Each question starts a process, so it is paced: the first is due at once, then the gap doubles
-/// from [`FreshCheck::FIRST`] up to [`FreshCheck::MAX`]. Nothing runs on a timer; a check happens
-/// only when the viewer asks for the session's status. An accepted input or a yes from the live
-/// helper resets the pace ([`Metadata::clear_input_refusal`]).
+/// Each question starts a process, so it is paced: the first is due at once, then, after each
+/// question a fresh helper answered, the gap doubles from [`FreshCheck::FIRST`] up to
+/// [`FreshCheck::MAX`]. A question that failed (the helper could not start or answer) does not
+/// grow the gap: the next one is due [`FreshCheck::FIRST`] later. Nothing runs on a timer; a check
+/// happens only when the viewer asks for the session's status. An accepted input or a yes from
+/// the live helper resets the pace ([`Metadata::clear_input_refusal`]).
 #[derive(Debug)]
 struct FreshCheck {
     /// The earliest time the next question may be asked; `None` means now.
@@ -215,14 +225,20 @@ impl FreshCheck {
     const FIRST: std::time::Duration = std::time::Duration::from_secs(2);
     /// The longest gap: a person who switches Accessibility on waits at most this long.
     const MAX: std::time::Duration = std::time::Duration::from_secs(30);
-    /// True when a question is due at `now`, and then books the next one.
+    /// True when a question is due at `now`. It then claims the question until [`Self::FIRST`]
+    /// later, so a concurrent caller or a failed question waits that long, and the gap stays.
     fn due(&mut self, now: tokio::time::Instant) -> bool {
         if self.next.is_some_and(|next| now < next) {
             return false;
         }
+        self.next = Some(now + Self::FIRST);
+        true
+    }
+    /// The question asked at `now` was answered: the next one waits the current gap, and the gap
+    /// after it doubles, up to [`Self::MAX`].
+    fn answered(&mut self, now: tokio::time::Instant) {
         self.next = Some(now + self.gap);
         self.gap = (self.gap * 2).min(Self::MAX);
-        true
     }
 }
 impl Default for FreshCheck {
@@ -872,13 +888,16 @@ impl SourceBridge {
             metadata.clear_input_refusal();
             return Ok(value);
         }
-        if metadata.fresh_check_due(tokio::time::Instant::now())
+        let now = tokio::time::Instant::now();
+        if metadata.fresh_check_due(now)
             && let Ok(fresh) = self.idle_request(Kind::Status, b"{}".to_vec()).await
-            && stale_helper(&value, &fresh)
         {
-            // Cancelling releases the lane; the server reconnects it, and attaching to a
-            // finished worker starts a new helper that sees the grant.
-            worker.cancel();
+            metadata.fresh_check_answered(now);
+            if stale_helper(&value, &fresh) {
+                // Cancelling releases the lane; the server reconnects it, and attaching to a
+                // finished worker starts a new helper that sees the grant.
+                worker.cancel();
+            }
         }
         Ok(refused("accessibility"))
     }
