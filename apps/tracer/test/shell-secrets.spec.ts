@@ -592,3 +592,14 @@ test("a QR drawn while an older one still loads shows one code, not two (#830)",
   await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   expect(await view.locator(".ui-field-qr").count()).toBe(1);
 });
+
+for (const width of [1440, 1000]) {
+  test(`a deep link to an item opens its own vault's list beside it, at ${width} px (#830)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await open(page, "#/secrets/vault/personal/mail");
+    await expect(shown(page).getByText("Recovery phone", { exact: true })).toBeVisible();
+    // The list beside the item is the item's vault, with its rows: never a list with no vault in it.
+    await expect(shown(page).getByText("Bank", { exact: true })).toBeVisible();
+    await expect(page.getByText("This vault is unavailable.")).toHaveCount(0);
+  });
+}

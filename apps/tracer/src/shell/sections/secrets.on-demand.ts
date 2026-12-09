@@ -46,6 +46,8 @@ export function registerSecrets(registry: WindowRegistry, source: VaultSource, t
   });
   registry.register({
     section: "secrets", kind: "item", list: "items", title: "Secret", icon: lineIcon(ICONS.key),
+    // An item's list is its own vault's: the part of its reference before the slash.
+    listRef: (ref) => ref.slice(0, Math.max(0, ref.indexOf("/"))),
     route: {
       format: (ref) => ["vault", ...ref.split("/")],
       parse: (parts) => parts.length === 3 && parts[0] === "vault" && parts[1] && parts[2] ? `${parts[1]}/${parts[2]}` : undefined,

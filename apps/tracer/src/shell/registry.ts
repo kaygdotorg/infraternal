@@ -68,6 +68,11 @@ export interface WindowDefinition {
   readonly order?: number;
   /** The list whose choice this shows: its row opens the list as well, with this beside it. */
   readonly list?: string;
+  /**
+   * The reference of that list for a choice `ref`, when the list itself is one of several (a vault's items list belongs to one
+   * vault, so the item `personal/mail` shows beside the list `personal`). Without it the list is the section's only one (ref "").
+   */
+  listRef?(ref: string): string;
   /** The page a wide screen opens for the section's own name. Without one, the section's root page opens. */
   readonly landing?: boolean;
   /** A page that only a phone offers (its tab bar's own choices). */

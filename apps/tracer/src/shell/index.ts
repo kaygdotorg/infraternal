@@ -390,10 +390,14 @@ export function mountShell(options: ShellOptions): Shell {
     layout.commit({ type: "open", place: "section" in address ? { section: address.section } : { workspace: address.workspace } });
     if ("section" in address) {
       const target = address.target ?? landing(address.section);
-      const list = target && !narrow.matches ? registry.get(target)?.list : undefined;
+      const definition = target && !narrow.matches ? registry.get(target) : undefined;
+      const list = definition?.list;
       if (target && list) {
-        const lists = layout.active().columns.flatMap((column) => column.windows).find((item) => item.target.kind === list);
-        if (lists) edit({ type: "focus", id: lists.id }); else open({ section: target.section, kind: list, ref: "" });
+        // The list this choice belongs to: a nested list (a vault's items) is named by the choice's own reference, so a deep
+        // link to an item opens that vault's list beside it, not an empty list with no vault (#830).
+        const listTarget: WindowTarget = { section: target.section, kind: list, ref: definition?.listRef?.(target.ref) ?? "" };
+        const lists = layout.active().columns.flatMap((column) => column.windows).find((item) => sameTarget(item.target, listTarget));
+        if (lists) edit({ type: "focus", id: lists.id }); else open(listTarget);
         follow(target);
         const child = layout.active().columns.flatMap((column) => column.windows).find((item) => sameTarget(item.target, target));
         if (child) focus(child.id);
