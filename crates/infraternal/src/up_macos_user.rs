@@ -33,6 +33,10 @@
 #[path = "up_macos_app.rs"]
 pub(crate) mod app;
 
+/// The permission guide on this Mac and `infraternal permissions` (D238, #580).
+#[path = "up_macos_permissions.rs"]
+pub(crate) mod permissions;
+
 use super::{
     Cancellation, Failure, JoinMode, MACOS_USER_REFRESH_MESSAGE, SUDO_CANDIDATES,
     approval_display_is_terminal, check_server, join_approval_link, joined_message, local_hostname,
@@ -544,6 +548,7 @@ pub(crate) async fn run(
     if !json_output {
         offer_path(paths, cancelled).await;
     }
+    permissions::offer_capture(paths, json_output, cancelled).await;
     Ok(result)
 }
 
@@ -637,18 +642,42 @@ fn installer_already_joined(
 }
 
 /// The optional Local Network prompt follows commit, so cancellation keeps the install.
+///
+/// With a person at a terminal (and no `--json`), a Local Network answer that is not "allowed"
+/// after the first few seconds goes through the permission guide (D238): the reason, the pane,
+/// one progress line, and a confirmation from the agent's own state. Otherwise `up` keeps its
+/// plain wait ([`wait_for_local_network`]), which opens nothing.
 async fn local_network_outcome(
     state: &Path,
     json_output: bool,
     cancelled: &Cancellation,
 ) -> Result<Option<LocalNetwork>, Failure> {
+    let kept = || {
+        eprintln!(
+            "The infraternal agent and mesh helper remain installed. Use Remove host on the server to uninstall this Mac."
+        );
+        Failure::Failed
+    };
+    if permissions::guided(json_output) {
+        let file = state.join(macos_local_network::STATE_FILE);
+        let first = cancelled
+            .during(poll_local_network(&file, Duration::from_secs(5), |_| true))
+            .await
+            .map_err(|_| kept())?;
+        if matches!(
+            first,
+            Some(LocalNetwork::Allowed | LocalNetwork::NoLocalNetwork)
+        ) {
+            return Ok(first);
+        }
+        return permissions::guide_local_network(state, cancelled)
+            .await
+            .map_err(|_| kept());
+    }
     cancelled
         .during(wait_for_local_network(state, json_output))
         .await
-        .map_err(|_| {
-            eprintln!("The infraternal agent and mesh helper remain installed. Use Remove host on the server to uninstall this Mac.");
-            Failure::Failed
-        })
+        .map_err(|_| kept())
 }
 
 /// How long `up` waits for the person to answer the Local Network alert.

@@ -36,6 +36,15 @@ export interface SettingsSource {
   data?(component: string, group: string): import("../settings-rows/catalog").GroupData | undefined;
 }
 
+/**
+ * The words of the per-browser Screen sharing switch in Settings, Hosts (#580).
+ *
+ * Screen sharing is on for every browser unless the person turns it off here, and the server-wide switch is the one
+ * that turns it off for everyone. So this switch only says whether this browser shows the feature, and its detail
+ * says so: off hides Screen sharing here and changes nothing for anyone else.
+ */
+export const APP_WINDOWS_SWITCH = { title: "Screen sharing", label: "Show Screen sharing", hint: "Off hides it in this browser." } as const;
+
 /** Live services used by a Settings panel on either signed-in surface. */
 export interface SettingsPanelContext extends Pick<Ctx, "core" | "toast"> {
   /** Services already available from the signed-in product session. */
@@ -109,7 +118,7 @@ function mountSettingsPanel(cx: SettingsPanelContext, section: string, body: HTM
     },
     // Offered only when the server says it can stream (D208): a server without the feature never shows a switch that does nothing.
     ...(cx.adapters.appWindows?.serverCan() ? [{
-      id: "app-windows", title: "App windows", label: "Stream app windows", hint: "Open an app window or a whole screen from a Mac on the canvas",
+      id: "app-windows", ...APP_WINDOWS_SWITCH,
       get: () => cx.adapters.appWindows?.pref ?? false, set: (on: boolean) => cx.adapters.appWindows?.setWanted(on),
       onChange: (listener: () => void) => cx.adapters.appWindows?.onChange(listener) ?? (() => undefined),
     }] : []),
