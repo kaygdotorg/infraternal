@@ -78,18 +78,18 @@ pub(crate) fn retire(
     // Deleting the link drops its peers, addresses and peer routes with it.
     Device::delete_ifindex(link.ifindex)?;
     eprintln!(
-        "infraternal mesh: this machine ran kernel WireGuard, which is no longer supported; \
+        "infraternal mesh: this host ran kernel WireGuard, which is no longer supported; \
          it now runs the GotaTun engine with the same mesh key"
     );
     Ok(true)
 }
 
-/// The notice for a kernel link that carries this machine's marker but holds a key this
+/// The notice for a kernel link that carries this host's marker but holds a key this
 /// installation cannot prove. It names the link and the exact command that removes it.
 fn mismatch_notice(ifindex: u32) -> String {
     format!(
         "infraternal mesh: the kernel WireGuard link infraternal0 (index {ifindex}) carries this \
-         machine's marker but holds a different key, so the mesh cannot start. Nothing was \
+         host's marker but holds a different key, so the mesh cannot start. Nothing was \
          changed. If no other program uses that link, remove it and start again: \
          sudo ip link delete dev infraternal0"
     )
