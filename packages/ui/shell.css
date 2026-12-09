@@ -5,13 +5,17 @@
 .ui-split { display: grid; place-items: center; touch-action: none; outline: none; -webkit-user-select: none; user-select: none; }
 .ui-split[data-axis="x"] { width: var(--ui-split-hit); cursor: col-resize; }
 .ui-split[data-axis="y"] { height: var(--ui-split-hit); cursor: row-resize; }
-.ui-split-mark { border-radius: var(--r-pill); background: color-mix(in oklab, var(--fg) 40%, transparent); opacity: 0; transition: opacity var(--t-press) var(--ease-out), background-color var(--t-press) var(--ease-out); }
+/* The mark fades by its colour, never by opacity (#691, J691f). An opacity transition makes the browser lift the mark onto a
+   compositing layer of its own while it runs and drop it after, so every hover across the gap beside the sidebar rebuilt
+   the layers around the frosted sidebar and windows, and the glass in the gap flickered between two looks. A colour
+   change only repaints the mark. The faded look is the full colour at 55 %, written as one colour (40 % x 0.55 = 22 %). */
+.ui-split-mark { border-radius: var(--r-pill); background: transparent; transition: background-color var(--t-press) var(--ease-out); }
 .ui-split[data-axis="x"] > .ui-split-mark { width: var(--ui-split-mark-width); height: var(--ui-split-mark-length); }
 .ui-split[data-axis="y"] > .ui-split-mark { height: var(--ui-split-mark-width); width: var(--ui-split-mark-length); }
-.ui-split[data-variant="faded"] > .ui-split-mark { opacity: 0.55; }
-@media (hover: hover) { .ui-split:hover > .ui-split-mark { opacity: 1; } }
-.ui-split[data-dragging] > .ui-split-mark { opacity: 1; background: var(--accent); }
-[data-focus-ring="on"] .ui-split:focus-visible > .ui-split-mark { opacity: 1; background: var(--accent); }
+.ui-split[data-variant="faded"] > .ui-split-mark { background: color-mix(in oklab, var(--fg) 22%, transparent); }
+@media (hover: hover) { .ui-split:hover > .ui-split-mark { background: color-mix(in oklab, var(--fg) 40%, transparent); } }
+.ui-split[data-dragging] > .ui-split-mark { background: var(--accent); }
+[data-focus-ring="on"] .ui-split:focus-visible > .ui-split-mark { background: var(--accent); }
 
 /* ---- Drag shield (drag-shield.ts): one clear sheet takes the pointer during a drag ------------------------------ */
 .ui-drag-shield { position: fixed; z-index: 2147483647; inset: 0; touch-action: none; -webkit-user-select: none; user-select: none; }
@@ -99,10 +103,18 @@
   display: inline-flex; align-items: center; justify-content: center; min-block-size: var(--ui-control-h); min-inline-size: var(--ui-control-h); gap: 0.375rem; padding-inline: 0.5rem;
   border: 1px solid transparent; border-radius: var(--r-pill); background: none; color: var(--fg); font: var(--ui-type-label); cursor: pointer;
 }
-.ui-accent-theme { border-color: var(--overlay-line) !important; padding-inline: 0.75rem !important; }
-.ui-accent-options button[aria-pressed="true"] { border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent); }
+/* "From theme" and "Custom" are the two pills with words; both have the same outline and height as each other and as the dots' hit
+   areas, so every row of the card has the same space above and below it (owner, 2026-12-08: "why is the vertical spacing inconsistent here?"). */
+.ui-accent-theme, .ui-accent-custom { border-color: var(--overlay-line) !important; padding-inline: 0.75rem !important; }
+.ui-accent-custom { padding-inline-end: 0.5rem !important; }
+/* One ring marks the choice, in the accent itself, so it shows the colour that was chosen (owner, 2026-12-08). */
+.ui-accent-options :is(button[aria-pressed="true"], .ui-accent-custom[data-pressed]) { border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent); }
 .ui-accent-swatch::before { content: ""; inline-size: 1.125rem; block-size: 1.125rem; border-radius: 50%; background: var(--swatch); }
-.ui-accent-custom input[type="color"] { inline-size: 1.75rem; block-size: 1.75rem; padding: 0; border: 0; background: transparent; cursor: pointer; }
+/* The custom colour is a dot of the same size as the swatches, inside its pill. */
+.ui-accent-custom input[type="color"] { inline-size: 1.125rem; block-size: 1.125rem; padding: 0; border: 0; border-radius: 50%; background: transparent; cursor: pointer; overflow: hidden; }
+.ui-accent-custom input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+.ui-accent-custom input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 50%; }
+.ui-accent-custom input[type="color"]::-moz-color-swatch { border: 0; border-radius: 50%; }
 .ui-accent-check { display: block; color: var(--ui-text-secondary); font: var(--sh-type-detail, var(--ui-type-label)); }
 .ui-accent-check:not(:empty) { margin-block-start: var(--sh-space-8, 0.5rem); }
 .ui-accent-check[data-low-contrast] { color: var(--warn); }
@@ -311,6 +323,8 @@
   gap: var(--sh-space-4);
   font: 450 var(--ui-size-label)/1.5 var(--font-ui);
   color: var(--fg);
+  /* A point can be one long word, such as a key ID: it wraps inside the column instead of widening the page on a phone. */
+  overflow-wrap: anywhere;
 }
 .ui-impact-point[data-tone="warn"] { color: var(--warn); }
 .ui-impact-point[data-tone="danger"] { color: var(--danger); }

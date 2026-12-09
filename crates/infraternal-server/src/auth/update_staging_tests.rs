@@ -1782,3 +1782,8 @@ async fn cli_root(server: &mut Server, bucket: &Bucket, root: &Path) {
 /// follow its updates (#211 S6). It reuses this module's helpers.
 #[path = "update_adopt_tests.rs"]
 mod adopt;
+
+/// The composite release key handover: an Ed25519-only release is refused, a composite one
+/// is applied (#823). It reuses this module's helpers.
+#[path = "update_handover_tests.rs"]
+mod handover;

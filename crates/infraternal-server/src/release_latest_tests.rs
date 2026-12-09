@@ -1,4 +1,5 @@
-//! Loopback OpenSSH fixtures authenticate pointer VERSION before any channel result is trusted [224,226].
+//! Loopback fixtures authenticate pointer VERSION before any channel result is trusted
+//! [224,226]: composite manifest signatures (#823) and OpenSSH channel pointer signatures.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
 use crate::release_payload::tests::{Bucket, Release};
@@ -40,10 +41,12 @@ async fn mac_install_uses_the_signed_pointer_floor_and_manifest() {
             .success()
     );
     let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
-    let trust = format!(
+    let channel_trust = format!(
         "release@infraternal.com namespaces=\"infraternal-release\" ssh-ed25519 {} fixture\n",
         public.split_whitespace().nth(1).unwrap()
     );
+    let signer = infraternal_sig::release::testing::Throwaway::new();
+    let trust = signer.trust.clone();
     for (channel, version, mac, pointer, listed_channel, expected, count) in [
         (
             "edge",
@@ -150,12 +153,7 @@ async fn mac_install_uses_the_signed_pointer_floor_and_manifest() {
             )
             .unwrap();
         }
-        let signature = sign_fixture(
-            &fixture.root.join("new-sums"),
-            &key,
-            "infraternal-release",
-            manifest.as_bytes(),
-        );
+        let signature = signer.sign(manifest.as_bytes());
         let transcript = if pointer == "wrong" {
             "edge\nedge-20261129T000001Z\n".to_owned()
         } else {
@@ -183,7 +181,7 @@ async fn mac_install_uses_the_signed_pointer_floor_and_manifest() {
                 (format!("/releases/channels/{channel}.json"), serde_json::json!({"version": version, "channel": listed_channel, "files": ["infraternal-macos-arm64.zip"]}).to_string().into_bytes()),
                 (format!("{path}/VERSION"), version_file.into_bytes()),
                 (format!("{path}/SHA256SUMS"), manifest.into_bytes()),
-                (format!("{path}/SHA256SUMS.sig"), signature),
+                (format!("{path}/SHA256SUMS.csig"), signature),
             ].into(),
             headers,
         );
@@ -192,6 +190,7 @@ async fn mac_install_uses_the_signed_pointer_floor_and_manifest() {
             bucket.origin.clone(),
             Arc::new(Engine {
                 trust: Some(trust.clone()),
+                channel_trust: Some(channel_trust.clone()),
             }),
         );
         let result = lookup.latest_mac(channel).await.unwrap();
@@ -204,19 +203,24 @@ async fn mac_install_uses_the_signed_pointer_floor_and_manifest() {
                 bucket.origin.clone(),
                 Arc::new(Engine {
                     trust: Some(fixture.trust.clone()),
+                    channel_trust: Some(channel_trust.clone()),
                 }),
             );
             assert_eq!(
                 untrusted.latest_mac(channel).await.unwrap()["state"],
                 "empty"
             );
-            assert_eq!(bucket.requests.load(Ordering::Relaxed), count + 1);
+            // The pointer is still authentic (OpenSSH channel trust), so the lookup reads it and
+            // the release's VERSION, SHA256SUMS and SHA256SUMS.csig, then refuses the manifest:
+            // its composite key is not in this engine's trust list (#823).
+            assert_eq!(bucket.requests.load(Ordering::Relaxed), count + 4);
             bucket.files.lock().unwrap().insert(
-                format!("{path}/SHA256SUMS.sig"),
+                format!("{path}/SHA256SUMS.csig"),
                 b"bad manifest signature".to_vec(),
             );
             assert_eq!(lookup.latest_mac(channel).await.unwrap()["state"], "empty");
-            assert_eq!(bucket.requests.load(Ordering::Relaxed), count + 5);
+            // The same four files again, with a signature that is not composite.
+            assert_eq!(bucket.requests.load(Ordering::Relaxed), count + 8);
         }
     }
 }
@@ -231,6 +235,7 @@ async fn mac_install_reports_an_http_failure() {
         bucket.origin.clone(),
         Arc::new(Engine {
             trust: Some(fixture.trust.clone()),
+            channel_trust: None,
         }),
     );
     assert_eq!(
@@ -240,6 +245,7 @@ async fn mac_install_reports_an_http_failure() {
     assert_eq!(bucket.requests.load(Ordering::Relaxed), 1);
 }
 
+/// A stable server with no stable release reports the opt-in hint and never asks the edge channel.
 #[tokio::test]
 async fn stable_empty_reports_opt_in_without_edge_request() {
     let release = Release::new(16);
@@ -249,6 +255,7 @@ async fn stable_empty_reports_opt_in_without_edge_request() {
         bucket.origin.clone(),
         Arc::new(Engine {
             trust: Some(release.trust.clone()),
+            channel_trust: None,
         }),
     );
     let result = lookup.latest("stable").await.unwrap();
@@ -273,6 +280,7 @@ async fn stable_empty_reports_opt_in_without_edge_request() {
         0
     );
 }
+/// The channel pointer is trusted only through the release's composite-signed VERSION; replays, edits and duplicates are refused.
 #[tokio::test]
 async fn pointer_authenticates_signed_version_and_refuses_replays_tampering_and_duplicates() {
     let release = Release::new(16);
@@ -287,6 +295,7 @@ async fn pointer_authenticates_signed_version_and_refuses_replays_tampering_and_
         bucket.origin.clone(),
         Arc::new(Engine {
             trust: Some(release.trust.clone()),
+            channel_trust: None,
         }),
     );
     // The unsigned channel field never overrides the authenticated version grammar.
@@ -294,7 +303,7 @@ async fn pointer_authenticates_signed_version_and_refuses_replays_tampering_and_
     assert_eq!(bucket.requests.load(Ordering::Relaxed), 4);
     {
         let mut files = bucket.files.lock().unwrap();
-        for name in ["SHA256SUMS", "SHA256SUMS.sig", "VERSION"] {
+        for name in ["SHA256SUMS", "SHA256SUMS.csig", "VERSION"] {
             let body = files[&format!("/releases/0.1.0/{name}")].clone();
             files.insert(format!("/releases/0.1.1/{name}"), body);
         }
@@ -336,6 +345,7 @@ async fn pointer_authenticates_signed_version_and_refuses_replays_tampering_and_
         assert_eq!(bucket.requests.load(Ordering::Relaxed), before + 1);
     }
 }
+/// An edge pointer is checked against the edge channel and its composite-signed release.
 #[tokio::test]
 async fn edge_pointer_is_verified_in_its_own_channel() {
     let version = "edge-20261011T071500Z";
@@ -350,12 +360,14 @@ async fn edge_pointer_is_verified_in_its_own_channel() {
         bucket.origin.clone(),
         Arc::new(Engine {
             trust: Some(release.trust.clone()),
+            channel_trust: None,
         }),
     );
     assert_eq!(lookup.latest("edge").await.unwrap()["version"], version);
     assert_eq!(bucket.requests.load(Ordering::Relaxed), 4);
 }
 
+/// Measures composite verification of the largest allowed SHA256SUMS, inline and on the blocking pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "local weighted-scope verification latency benchmark"]
 async fn bench_bounded_metadata_verification() {
@@ -375,12 +387,13 @@ async fn bench_bounded_metadata_verification() {
         std::fs::write(&file, &release.files[&format!("{base}VERSION")]).unwrap();
         let fd = Arc::new(std::fs::File::open(file).unwrap());
         let sums = Arc::new(release.files[&format!("{base}SHA256SUMS")].clone());
-        let sig = Arc::new(release.files[&format!("{base}SHA256SUMS.sig")].clone());
+        let sig = Arc::new(release.files[&format!("{base}SHA256SUMS.csig")].clone());
         if extra > 0 {
             assert!((65000..=65536).contains(&sums.len()));
         }
         let engine = Arc::new(Engine {
             trust: Some(release.trust.clone()),
+            channel_trust: None,
         });
         for blocking in [false, true] {
             let mut times = Vec::new();
@@ -444,6 +457,7 @@ fn memory_kib(field: &str) -> u64 {
         })
         .unwrap()
 }
+/// Measures fifty concurrent latest-release lookups sharing one verified result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "local weighted-scope 50-caller real-engine RSS measurement"]
 async fn bench_latest_fifty_callers() {
@@ -462,6 +476,7 @@ async fn bench_latest_fifty_callers() {
         bucket.origin.clone(),
         Arc::new(Engine {
             trust: Some(release.trust.clone()),
+            channel_trust: None,
         }),
     ));
     assert_eq!(lookup.latest("edge").await.unwrap()["version"], version);

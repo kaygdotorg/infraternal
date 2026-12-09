@@ -39,10 +39,10 @@
 .sh-block { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .sh-block:empty, .sh-block[hidden] { display: none; }
 .sh-block-workspaces { flex: none; max-height: var(--sh-block-workspaces); }
+/* The app's items start at the top of their block, under the workspaces, at every height (owner, 2026-12-08: "please make the
+   sidebar start from the top insead of being center aligned"); the space left over is below the list. */
 .sh-block-app { display: flex; flex: 1 1 auto; flex-direction: column; min-height: var(--sh-block-app-min); contain: size layout style; }
-/* A query container restyles what is in it at every size it takes; only the way of centring that asks for its height is one. */
-.sh-sidebar[data-items="fixed"] .sh-block-app { container-type: size; }
-.sh-block-app > .sh-tree { flex: none; margin-block: auto; }
+.sh-block-app > .sh-tree { flex: none; }
 .sh-block-inbox { flex: none; max-height: var(--sh-block-inbox); }
 .sh-block-inbox:has([data-expanded="true"]) { max-height: var(--sh-block-inbox-open); }
 /* The Inbox card keeps its own shape; its heading reads like the other block's, and its rows start on the same left edge. */
@@ -54,14 +54,11 @@
 .sh-block-inbox :is(.ui-inbox-count, .ui-inbox-chevron) { width: var(--sh-trail); }
 .sh-block-inbox .ui-inbox-count { display: flex; justify-content: center; }
 .sh-block-inbox .ui-inbox-glyph { width: var(--sh-icon); height: var(--sh-icon); stroke-width: var(--sh-stroke); }
-/* The other way to centre (`items=fixed`): the closed list is centred and stays; an opened section grows downwards. */
-.sh-sidebar[data-items="fixed"] .sh-block-app > .sh-tree { margin-block: max(0px, calc(50cqh - var(--sh-section-count) * var(--row) / 2)) auto; }
 /* A short window or a phone: one scroll for everything, and the Inbox is one row with its count. */
 .sh-scroll { display: flex; flex: 1 1 auto; flex-direction: column; gap: var(--sh-space-12); min-height: 0; }
 .sh-sidebar[data-one-scroll] .sh-scroll { display: block; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .sh-sidebar[data-one-scroll] .sh-block-workspaces { margin-bottom: var(--sh-space-12); }
 .sh-sidebar[data-one-scroll] .sh-block { flex: none; min-height: auto; max-height: none; overflow: visible; container-type: normal; contain: none; }
-.sh-sidebar[data-one-scroll] .sh-block-app > .sh-tree { margin-block: 0; }
 /* In one scroll the Inbox is below the list's scroller, never over it: no row is ever under the card (owner, 2026-12-06: the Inbox covered "notes"). */
 .sh-sidebar[data-one-scroll] .sh-block-inbox { margin-top: 0; border-radius: var(--sh-radius); background: color-mix(in oklab, var(--sh-sidebar-bg) 70%, transparent); } /* nothing scrolls under it, so it needs no blur of its own */
 /* The sidebar's lists scroll under the wordmark and above the Inbox and the foot: the shared edge, in the sidebar's colour. */
@@ -74,7 +71,10 @@
 /* The tree: no outer trunk or margin, so top-level icons start on the sidebar's one left edge; 16 px per level. */
 .sh-tree.bm { margin-left: 0; padding-left: 0; }
 .sh-tree .bm-sec::before, .sh-tree > .bm-marker { left: calc(var(--sh-sidebar-pad) * -1 + var(--sh-space-2)); }
-.sh-tree .bm-list { --bm-x: calc(var(--sh-tree-indent) - var(--sh-space-4)); --bm-radius: var(--sh-space-4); --bm-stub: var(--sh-space-4); padding-left: var(--sh-tree-indent); }
+.sh-tree .bm-list { --bm-x: calc(var(--sh-tree-indent) - var(--sh-space-4)); --bm-radius: var(--sh-space-4); --bm-stub: var(--sh-space-4); --bm-step: calc(var(--sh-space-4) + var(--sh-space-8) + var(--sh-icon) / 2); padding-left: var(--sh-tree-indent); }
+/* A session sits one level under its host (owner, 2026-12-08: "shouldn't shell be indented under hd01?"): its branch hangs from
+   the host's mark, and its own mark keeps a top-level row's distance from that branch. */
+.sh-tree .bm-leaf[data-depth="1"] { padding-inline-start: calc(var(--sh-space-8) + var(--bm-step)); }
 .sh-tree .bm-head { color: var(--fg-2); }
 .sh-tree .bm-sec.sh-current > .bm-head { color: var(--fg); }
 .sh-tree :is(.bm-head, .bm-subhead, .bm-leaf) { gap: var(--sh-mark-gap); padding-inline: var(--sh-space-8); font: 500 var(--text-body)/var(--sh-lh-row) var(--font-ui); }
@@ -84,7 +84,7 @@
 .sh-tree .bm-sec.sh-current > .bm-head .bm-line-mark { color: var(--fg); }
 .sh-tree .bm-leaf[aria-current] { background: color-mix(in oklab, var(--fg) 8%, transparent); }
 .sh-tree .bm-leaf[aria-current] .bm-line-mark { color: var(--accent); }
-.sh-tree :is(.bm-head, .bm-leaf):focus-visible { background: var(--hover); }
+.sh-tree :is(.bm-head, .bm-subhead[data-id], .bm-leaf):focus-visible { background: var(--hover); }
 .sh-tree .bm-label, .sh-tree .bm-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The person and search, on the same left edge. */
 .sh-sidebar > .ui-sidebar-foot { padding-inline: var(--sh-space-8); padding-bottom: env(safe-area-inset-bottom); box-shadow: none; }
@@ -143,6 +143,10 @@
 .sh-root .sh-content > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.ui-kv-group, .ui-ts-title):first-child,
 .sh-root .sh-content > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.cl-settings-nest, .ui-settings-pane, .ui-sp, .sh-group, .ui-grouped-section, .ui-grouped-list, section):first-child > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
 .sh-root .ui-grouped-section + .ui-grouped-section { margin-top: 0; }
+/* A group after another group already stands one group gap below it (the list rules further down), so its heading adds no space of its
+   own (design-foundations 3.4, rule 1: a heading owns no space above itself). Without this a labelled inset group, as on Developer,
+   stood 48 px plus its heading under the card before it (owner, 2026-12-08, J691a). */
+.sh-root .sh-content > :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + .ui-grouped-section > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
 .sh-root .sh-content > .sh-approval-banner { margin: 0 0 var(--sh-space-12); padding: var(--sh-space-12) var(--sh-space-16); border-radius: var(--sh-radius, 0.75rem); background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); font-size: var(--text-body); line-height: 1.45; }
 .sh-root .sh-content > .sh-approval-banner[data-state="approved"] { background: color-mix(in oklab, var(--ok) 14%, transparent); }
 .sh-root .sh-content > .sh-approval-banner:is([data-state="refused"], [data-state="unavailable"]) { background: color-mix(in oklab, var(--danger) 12%, transparent); }
@@ -212,6 +216,12 @@
 .sh-root .ui-window .ui-window-pill[data-heading] { border-color: transparent !important; background: transparent !important; box-shadow: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
 .sh-root .ui-window-pill[data-heading] > .sh-pill-heading { opacity: 1; }
 .sh-root .ui-window-pill[data-heading] > :not(.sh-pill-heading) { opacity: 0; }
+/* The pill hugs the words it shows (title-pill.ts): at rest the heading is out of the flow (absolute, above); while a heading stands in
+   the pill's place it is in the flow and the pill's own words step out of it, keeping their place, so the pill is exactly as wide as
+   the heading. It starts on the pill's own left edge, where the heading stood before. */
+.sh-root .ui-window-pill[data-heading] { padding-inline-start: 0; }
+.sh-root .ui-window-pill[data-heading] > .sh-pill-heading { position: relative; inset-inline-start: auto; top: auto; translate: none; }
+.sh-root .ui-window-pill[data-heading] > :not(.sh-pill-heading) { position: absolute; }
 /* The heading whose words are in the pill's place is not drawn, but stays for assistive technology (frame.ts). */
 .sh-root [data-handed] { opacity: 0 !important; }
 /* No mask or fade lies over a page's content: the only thing under a header is the light blur of its edge (owner, 2026-12-04: "remove the fade, keep only the progressive blur"; 2026-12-06: "why is there a fade at the top again"). */
@@ -295,6 +305,13 @@
 .sh-main[data-covering] .ui-split { visibility: hidden; }
 /* Maximised: the window covers the whole app; its button or Escape brings it back. */
 .sh-root:not([data-phone]) .sh-column > .ui-window[data-maximised] { position: fixed; z-index: calc(var(--z-sidebar) + 1); inset: 0 !important; width: auto !important; height: auto !important; border: 0; border-radius: 0; padding-top: env(safe-area-inset-top); }
+/* A window flying back to its place (window-strip `glide`) stays screen-fixed, above the others, in the box it will rest in (set inline), so its
+   column never clips it on the way (#691). */
+.sh-root:not([data-phone]) .sh-column > .ui-window[data-flying] { position: fixed; z-index: calc(var(--z-sidebar) + 1); }
+/* A maximised window, and one flying back, covers the other windows and the sidebar, so it is opaque over a moving background too: as glass
+   the sidebar showed through its left part and the page looked cut off there (owner, 2026-12-06, #691). As heavy as the glass rule above. */
+.terminal-screen[data-shell][data-shader-bg] .sh-root:not([data-phone]) .sh-column > .ui-window:is([data-maximised], [data-flying]) { background: var(--bg); }
+.terminal-screen[data-shell][data-shader-bg] .sh-root:not([data-phone]) .sh-column > .ui-window:is([data-maximised], [data-flying])::before { -webkit-backdrop-filter: none; backdrop-filter: none; }
 
 /* No mask on the strip: it faded the windows' fills, and it was a backdrop root for every edge inside. The windows run to
    the strip's edge and are clipped there. */

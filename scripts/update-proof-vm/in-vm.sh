@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The S4 proof's runner inside the microVM (#211 S4); vm.nix starts it at every boot.
-# With /share/mode = adopt it runs the S6 boot-pointer proof instead (#211 S6).
+# With /share/mode = adopt it runs the S6 boot-pointer proof instead (#211 S6), and with
+# /share/mode = handover the composite release key handover proof (#823).
 #
 # Boot 1 runs phase 1 of the proof (`auto_update_failure_matrix`). When that leaves
 # the `reboot` release on trial, this script records "phase 2" on the VM's own disk
@@ -64,6 +65,16 @@ if [ "$(cat "$share/mode" 2>/dev/null)" = adopt ]; then
     log "adopt rc=$rc"
     journalctl -u infraternal-server.service --no-pager -o short-iso > "$out/journal-adopt.log" 2>&1
     finish "$rc" adopt
+fi
+
+# The handover proof (#823): one boot, one test, then power off.
+if [ "$(cat "$share/mode" 2>/dev/null)" = handover ]; then
+    log "handover start run=$run"
+    timeout 2400 ./server-tests --ignored --exact "$tests::handover::composite_only_after_handover" \
+        --nocapture --test-threads=1 > "$out/handover.log" 2>&1
+    rc=$?
+    log "handover rc=$rc"
+    finish "$rc" handover
 fi
 
 if [ "$phase" = 1 ]; then

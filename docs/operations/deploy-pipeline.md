@@ -136,15 +136,16 @@ host's unit-test durations and mandatory gate diagnostics are not performance
 evidence.
 
 Owner D1 on #188 authorizes `staging-trust`, a **non-default** Cargo feature.
-It requires `INFRATERNAL_STAGING_PUBLIC_KEY` to name a fresh public key at build
-time. Production builds ignore that variable. No private key or permanent test
+It requires `INFRATERNAL_STAGING_PUBLIC_KEY` to name a file holding one fresh
+composite release trust line (`release_key generate`, #823) at build time. Production builds ignore that variable. No private key or permanent test
 public key is committed. The normal static gate scans the final ELF before its
 size check and refuses the staging authority marker, including stripped images.
 
 Run `scripts/release/staging-proof` from this worktree on the build host. It
-creates an ephemeral Ed25519 key under the job scratch directory, builds the
-static staging image, signs A/B/C with the real v1 identity-bearing manifest
-and SSHSIG format, and deletes the private key before transport. A and B execute
+creates an ephemeral composite key and an ephemeral OpenSSH key under the job
+scratch directory, builds the static staging image, signs A/B/C in the release
+signer's format (`SHA256SUMS.csig` and `SHA256SUMS.sig`, #823), and deletes both
+private keys before transport. A and B execute
 the same compiled program; B has an inert ELF trailer and a different signed
 version/hash, so live-image confirmation cannot mistake A for B. C is a signed,
 deliberately unusable ELF. The ARM file is a signed placeholder in this x86-only

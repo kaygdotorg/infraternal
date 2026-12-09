@@ -1,14 +1,7 @@
 //! Verifies the signed release metadata before a node accepts Traefik bytes [#281].
 
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
-    process::{Command, Stdio},
-};
+use std::{collections::BTreeMap, io};
 
 /// The upstream component version that release staging and node installation must agree on.
 pub const TRAEFIK_VERSION: &str = "3.8.0";
@@ -16,7 +9,6 @@ pub const MAX_COMPONENT_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_COMPONENT_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_SIGNED_RELEASE_METADATA_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_RELEASE_SIGNATURE_BYTES: usize = 16 * 1024;
-const ALLOWED_SIGNERS: &str = include_str!("../../../../release/allowed_signers");
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -113,70 +105,14 @@ impl VerifiedComponentManifest {
     }
 }
 
-/// Verifies the existing SSH signature over a release checksum list.
+/// Verifies the release signature over a release checksum list. Production uses
+/// [`crate::release_signature::CompositeReleaseVerifier`] (#823).
 pub trait ComponentManifestVerifier {
     /// Refuse unless the checksum list has a trusted release signature.
     ///
     /// # Errors
     /// Returns an error when the release signature is missing, malformed or untrusted.
     fn verify(&self, signed_checksums: &[u8], signature: &[u8]) -> io::Result<()>;
-}
-
-/// Uses the release pipeline's embedded public signers; no new key or crypto format is introduced.
-pub struct OpenSshManifestVerifier;
-
-impl ComponentManifestVerifier for OpenSshManifestVerifier {
-    fn verify(&self, signed_checksums: &[u8], signature: &[u8]) -> io::Result<()> {
-        if signed_checksums.len() > MAX_SIGNED_RELEASE_METADATA_BYTES
-            || signature.is_empty()
-            || signature.len() > MAX_RELEASE_SIGNATURE_BYTES
-        {
-            return Err(invalid_data("release signature input exceeds policy"));
-        }
-        let allowed_signers = TemporaryFile::write(ALLOWED_SIGNERS.as_bytes())?;
-        let signature = TemporaryFile::write(signature)?;
-        let mut child = Command::new("ssh-keygen")
-            .args([
-                "-Y",
-                "verify",
-                "-f",
-                allowed_signers
-                    .path
-                    .to_str()
-                    .ok_or_else(|| invalid_data("temporary allowed-signers path is not UTF-8"))?,
-                "-I",
-                "release@infraternal.com",
-                "-n",
-                "infraternal-release",
-                "-s",
-                signature
-                    .path
-                    .to_str()
-                    .ok_or_else(|| invalid_data("temporary signature path is not UTF-8"))?,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let write_result = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("signature verifier stdin unavailable"))?
-            .write_all(signed_checksums);
-        if let Err(error) = write_result {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-        if child.wait()?.success() {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "release checksum signature is invalid",
-            ))
-        }
-    }
 }
 
 /// Verifies the release signature and manifest digest before parsing signed fields.
@@ -279,33 +215,4 @@ pub(crate) fn valid_release_version(version: &str) -> bool {
 
 fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-struct TemporaryFile {
-    path: PathBuf,
-}
-
-impl TemporaryFile {
-    fn write(bytes: &[u8]) -> io::Result<Self> {
-        let path = std::env::temp_dir().join(format!(
-            "infraternal-signature-{}.tmp",
-            uuid::Uuid::new_v4()
-        ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
-            .open(&path)?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for TemporaryFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
 }

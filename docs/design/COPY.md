@@ -90,6 +90,39 @@ Check every new or edited UI string against these eight rules before shipping:
 
 ---
 
+## 2a. Human words, not explanations (owner, 2026-12-09, #827)
+
+The owner, verbatim: "Please avoid UI copies like [Keep in Secrets], sealed with your
+passkey. I know what you're trying to say, but it's too explicit for the user. It doesn't
+look like very human written." Sources and evidence: `research/ui-copy/REPORT.md`.
+These rules apply now and come before the eight above when they disagree.
+
+1. **Say what the person gets, not how we do it.** "Save to Secrets", not "Keep in
+   Secrets, sealed with your passkey". "Only your devices can open them" is an outcome
+   and can stay when it matters; "sealed", "wrapped" and "encrypted with" are the
+   mechanism. (Material: leave out "how an action or process is performed"; Polaris: the
+   effect on security, not "SSL certificates were activated".)
+2. **No plumbing words unless the person asked for them.** Seal, wrap, encrypt, decrypt,
+   sign (as crypto), certificate, CA, authority, account key, token, envelope, PRF,
+   handshake, coordinator, relay, lease. They are allowed in a technical option's subtitle,
+   in Details, in the CLI's `--verbose` output, or on a screen where the person manages
+   that exact thing (a key list, a certificate setting). Passkey, recovery key and SSH key
+   are the person's own things, so they stay.
+3. **Reassurance is short or absent.** Don't explain why something is safe in a lede or
+   a toast. If one line is needed, say the outcome in plain words ("Only you can open
+   these"). FIDO's passkey research found that technical explanations *raised* worry.
+4. **Errors name the thing the person knows.** "This passkey couldn't open your account",
+   not "...couldn't unlock your account key". Codes and internal names go in Details.
+5. **Write it the way you'd say it.** Short and friendly: one idea, about 12 words for a
+   lede, 25 at most. Active voice, no "we", no metaphors, nothing cute. Read it aloud
+   (Apple, GOV.UK, Yifrah: "Don't write anything you wouldn't say").
+6. **Exact where it matters.** Approvals, untrusted-server warnings and destructive
+   confirmations must stay exact about *consequences* (who gets what, what stops, what
+   can't be undone). Removing the mechanism must not remove a promise or a limit. If a
+   rewrite would change what such a line promises, ask the owner first.
+
+---
+
 ## 3. Ten before/after rewrites of real strings in the app
 
 These are verbatim strings currently in `apps/tracer` and `packages/ui`, with

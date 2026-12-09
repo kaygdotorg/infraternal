@@ -208,12 +208,16 @@ impl Drop for Bucket {
     }
 }
 
-/// A signed release fixture: its private root, the files it serves, and the trust line that
-/// verifies them.
+/// A signed release fixture: its private root, the files it serves, and the trust lines that
+/// verify them: the composite manifest signature the server checks (#823) and the OpenSSH
+/// signature a new host checks with its own `ssh-keygen` (#721).
 pub(crate) struct Release {
     pub(crate) root: PathBuf,
     pub(crate) files: HashMap<String, Vec<u8>>,
+    /// The composite trust line of this release's throwaway key.
     pub(crate) trust: String,
+    /// The `allowed_signers` line of this release's throwaway OpenSSH key.
+    pub(crate) host_trust: String,
     /// Keeps the private fixture root alive while update tests bind its control socket.
     _socket_directory: SocketTempDir,
 }
@@ -267,7 +271,7 @@ impl Release {
         );
         let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
         let fields: Vec<_> = public.split_whitespace().collect();
-        let trust = format!(
+        let host_trust = format!(
             "release@infraternal.com namespaces=\"infraternal-release\" {} {} fixture\n",
             fields[0], fields[1]
         );
@@ -338,13 +342,17 @@ impl Release {
                 .success()
         );
         std::fs::remove_file(key).unwrap();
-        let signature = std::fs::read(sums_file.with_extension("sig")).unwrap();
+        let host_signature = std::fs::read(sums_file.with_extension("sig")).unwrap();
+        let composite = infraternal_sig::release::testing::Throwaway::new();
+        let signature = composite.sign(&sums);
+        let trust = composite.trust;
         let files = full_payloads
             .into_iter()
             .chain([
                 ("VERSION", version),
                 ("SHA256SUMS", sums),
-                ("SHA256SUMS.sig", signature),
+                (crate::release_verify::SIGNATURE_FILE, signature),
+                (HOST_SIGNATURE_FILE, host_signature),
             ])
             .chain(session_files)
             .map(|(name, bytes)| (format!("/releases/{version_name}/{name}"), bytes))
@@ -353,6 +361,7 @@ impl Release {
             root,
             files,
             trust,
+            host_trust,
             _socket_directory: socket_directory,
         }
     }
@@ -373,6 +382,7 @@ impl Release {
             lock: Mutex::new(()),
             progress: tokio::sync::watch::channel(0).0,
             trust: Some(self.trust.clone()),
+            host_trust: Some(self.host_trust.clone()),
         }
     }
 }
@@ -388,7 +398,8 @@ async fn a_release_build_hands_hosts_its_verified_signed_list() {
             HostTrust::Release(_)
         ));
     }
-    assert_eq!(bucket.requests.load(Ordering::Relaxed), 3);
+    // SHA256SUMS, SHA256SUMS.csig, SHA256SUMS.sig and VERSION, once.
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 4);
 }
 
 #[tokio::test]
@@ -438,6 +449,7 @@ async fn a_development_build_asks_for_no_signature() {
     assert_eq!(bucket.requests.load(Ordering::Relaxed), 0);
 }
 
+/// A verified payload is fetched once (list, both signatures, VERSION, payload), reused offline, and re-fetched when the cache is tampered with.
 #[tokio::test]
 async fn signed_download_cache_hit_offline_and_tampered_cache() {
     let release = Release::new(1024);
@@ -445,10 +457,10 @@ async fn signed_download_cache_hit_offline_and_tampered_cache() {
     let resolver = release.resolver(bucket.origin.clone(), "valid", false);
     let arch = remote_arch();
     let path = resolver.resolve(arch).await.unwrap();
-    assert_eq!(bucket.requests.load(Ordering::Relaxed), 4);
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 5);
     assert_eq!(std::fs::read(&path).unwrap(), vec![0x42; 1024]);
     assert_eq!(resolver.resolve(arch).await.unwrap(), path);
-    assert_eq!(bucket.requests.load(Ordering::Relaxed), 4);
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 5);
     drop(bucket);
     assert_eq!(resolver.resolve(arch).await.unwrap(), path);
     std::fs::write(&path, b"tampered").unwrap();
@@ -569,6 +581,7 @@ async fn a_valid_older_release_replayed_under_the_requested_version_is_refused()
     );
 }
 
+/// Eight concurrent add-host requests share one verified download.
 #[tokio::test]
 async fn eight_concurrent_add_hosts_share_one_verified_download() {
     let release = Release::new(1024);
@@ -590,7 +603,7 @@ async fn eight_concurrent_add_hosts_share_one_verified_download() {
     for task in tasks {
         assert_eq!(task.await.unwrap(), expected);
     }
-    assert_eq!(bucket.requests.load(Ordering::Relaxed), 4);
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 5);
 }
 
 #[tokio::test]
@@ -614,6 +627,7 @@ async fn a_missing_payload_never_enables_development_fallback() {
     );
 }
 
+/// Symlinked or shared cache files are refused instead of served.
 #[tokio::test]
 async fn cache_symlinks_and_shared_files_are_refused() {
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -629,7 +643,7 @@ async fn cache_symlinks_and_shared_files_are_refused() {
     std::fs::rename(&path, &retained).unwrap();
     symlink(&retained, &path).unwrap();
     assert!(resolver.resolve(arch).await.is_err());
-    assert_eq!(bucket.requests.load(Ordering::Relaxed), 4);
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 5);
 }
 // This subprocess helper lets the parent stop a real download without running
 // Staging::drop, matching abrupt server termination rather than cancellation.
@@ -653,6 +667,7 @@ fn partial_download_restart_child() {
         lock: Mutex::new(()),
         progress: tokio::sync::watch::channel(0).0,
         trust: Some(std::env::var("REVIEW_RELEASE_TRUST").unwrap()),
+        host_trust: None,
     };
     tokio::runtime::Runtime::new()
         .unwrap()
@@ -681,7 +696,8 @@ async fn restarted_resolution_reclaims_partial_downloads_after_process_stop() {
         let mut sent = Some(sent);
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            for _ in 0..4 {
+            // SHA256SUMS, both signatures, VERSION, then the payload.
+            for _ in 0..5 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = [0; 4096];
                 let size = socket.read(&mut request).await.unwrap();
@@ -846,6 +862,7 @@ fn resolver_startup_removes_only_owned_inactive_private_staging() {
     drop(active_lock);
 }
 
+/// An edge server hands out the payload of exactly its own version and reuses the verified cache.
 #[tokio::test]
 async fn edge_add_host_keeps_exact_server_version_and_verified_cache() {
     let version = "edge-20261011T071500Z";
@@ -862,9 +879,9 @@ async fn edge_add_host_keeps_exact_server_version_and_verified_cache() {
     let payload = resolver.resolve(arch).await.unwrap();
     assert!(payload.to_string_lossy().contains(version));
     assert_eq!(std::fs::read(&payload).unwrap(), vec![0x42; 1024]);
-    assert_eq!(bucket.requests.load(Ordering::Relaxed), 4);
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 5);
     assert_eq!(resolver.resolve(arch).await.unwrap(), payload);
-    assert_eq!(bucket.requests.load(Ordering::Relaxed), 4);
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 5);
 }
 
 /// Optional session artifacts still require this server's signed release on both architectures.
@@ -891,13 +908,14 @@ async fn session_payloads_are_signed_on_both_architectures_and_reused_offline() 
         assert_ne!(path, resolver.executable);
         assert_eq!(std::fs::read(path).unwrap(), expected);
     }
-    assert_eq!(bucket.requests.load(Ordering::Relaxed), 8);
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 10);
     drop(bucket);
     for arch in [Architecture::X86_64, Architecture::Aarch64] {
         assert!(resolver.session(arch).await.unwrap().is_some());
     }
 }
 
+/// Concurrent session payload requests publish one verified artifact.
 #[tokio::test]
 async fn concurrent_session_requests_publish_one_verified_artifact() {
     let release = Release::with_sessions("0.1.0");
@@ -920,9 +938,10 @@ async fn concurrent_session_requests_publish_one_verified_artifact() {
     for task in tasks {
         assert_eq!(task.await.unwrap(), expected);
     }
-    assert_eq!(bucket.requests.load(Ordering::Relaxed), 4);
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 5);
 }
 
+/// A release that lists no session payload is remembered as such and re-authenticated offline.
 #[tokio::test]
 async fn signed_session_absence_is_cached_and_reauthenticated_offline() {
     let release = Release::new(1024);
@@ -931,7 +950,7 @@ async fn signed_session_absence_is_cached_and_reauthenticated_offline() {
     for arch in [Architecture::X86_64, Architecture::Aarch64] {
         assert!(resolver.session(arch).await.unwrap().is_none());
     }
-    assert_eq!(bucket.requests.load(Ordering::Relaxed), 6);
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 8);
     drop(bucket);
     assert!(
         resolver
@@ -941,11 +960,12 @@ async fn signed_session_absence_is_cached_and_reauthenticated_offline() {
             .is_none()
     );
     let cached = resolver.cache.join("0.1.0/session/x86_64");
-    assert!(cached.join("SHA256SUMS.sig").is_file());
+    assert!(cached.join(crate::release_verify::SIGNATURE_FILE).is_file());
     std::fs::write(cached.join("VERSION"), b"another-version\n").unwrap();
     assert!(resolver.session(Architecture::X86_64).await.is_err());
 }
 
+/// A session payload the release advertises but cannot prove (no digest, bad signature) never falls back to another file.
 #[tokio::test]
 async fn advertised_session_missing_digest_or_signature_never_falls_back() {
     let release = Release::with_sessions("0.1.0");
@@ -956,7 +976,11 @@ async fn advertised_session_missing_digest_or_signature_never_falls_back() {
             "infraternal-x86_64-session-musl",
             Some(b"tampered".as_slice()),
         ),
-        ("signature", "SHA256SUMS.sig", Some(b"invalid".as_slice())),
+        (
+            "signature",
+            crate::release_verify::SIGNATURE_FILE,
+            Some(b"invalid".as_slice()),
+        ),
         ("version-digest", "VERSION", Some(b"other\n".as_slice())),
         ("manifest", "SHA256SUMS", Some(b"invalid\n".as_slice())),
     ] {
@@ -1012,6 +1036,7 @@ async fn signed_session_version_replay_and_untrusted_key_are_refused() {
     assert!(resolver.session(Architecture::X86_64).await.is_err());
 }
 
+/// The session cache refuses shared payloads, symlinks and an absence record it cannot trust.
 #[tokio::test]
 async fn session_cache_refuses_shared_payloads_symlinks_and_unsafe_absence() {
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1033,7 +1058,7 @@ async fn session_cache_refuses_shared_payloads_symlinks_and_unsafe_absence() {
     std::fs::rename(&path, &retained).unwrap();
     symlink(&retained, &path).unwrap();
     assert!(resolver.session(Architecture::X86_64).await.is_err());
-    assert_eq!(bucket.requests.load(Ordering::Relaxed), 4);
+    assert_eq!(bucket.requests.load(Ordering::Relaxed), 5);
     let absent = Release::new(1024);
     let bucket = Bucket::new(absent.files.clone());
     let resolver = absent.resolver(bucket.origin.clone(), "unsafe-absence", false);
