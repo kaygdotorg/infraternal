@@ -5,9 +5,9 @@
 //! browser's subscription key, and a short ES256 token that names our server.
 //! There is no other choice to make here, and no post-quantum variant exists
 //! in the standard (#770 Q1). We keep the exposure small instead: the
-//! encrypted payload holds only a kind word, a fixed title and a random id,
-//! never content. The app fetches the details over our own channel after
-//! sign-in.
+//! encrypted payload holds only a notice word (`kind`) and a random tap id,
+//! never a title or content; the service worker picks the title for each
+//! word. The app fetches the details over our own channel after sign-in.
 //!
 //! Everything uses the OpenSSL the server already links for WebAuthn, so this
 //! module adds no crate.
