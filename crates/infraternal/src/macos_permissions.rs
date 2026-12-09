@@ -15,8 +15,8 @@
 //! nothing. Each capture-app check starts a new process, because macOS answers a running one
 //! from what it learned at launch.
 //!
-//! Nothing here prompts, opens a pane or waits unless the caller has checked that a person is
-//! at a terminal and asked for human-readable output: [`guide`] is for that case only, and
+//! Nothing here prompts, opens a pane or waits unless [`Terminal::may_guide`] says a person is at
+//! a terminal and asked for human-readable output: [`guide`] is for that case only, and
 //! [`report`] reads the state without side effects for everything else (`--json`, pipes, CI).
 //!
 //! macOS also asks, the first time a window is shared, whether the capture app may bypass its
@@ -92,6 +92,37 @@ impl State {
             Self::Off => "off",
             Self::Unknown => "unknown",
         }
+    }
+}
+
+/// What decides whether a run may prompt, open a pane or wait, read once from the process.
+///
+/// Guiding needs a person on both ends: input on a terminal for the question, and stdout and
+/// stderr on a terminal so a pipe (`infraternal permissions | grep …`, `up … | tee`) never
+/// opens System Settings or waits. A dumb or missing `TERM` and a CI run (`CI` set) count as no
+/// person.
+// Each bool is an independent fact about the process; a state machine would add nothing.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Terminal {
+    /// The command was asked for `--json`.
+    pub(crate) json: bool,
+    /// stdin is a terminal.
+    pub(crate) stdin: bool,
+    /// stdout is a terminal.
+    pub(crate) stdout: bool,
+    /// stderr is a terminal.
+    pub(crate) stderr: bool,
+    /// `TERM` names a real terminal: set, not empty and not `dumb`.
+    pub(crate) term: bool,
+    /// `CI` is set to a non-empty value.
+    pub(crate) ci: bool,
+}
+
+impl Terminal {
+    /// True only when a person is at a terminal and asked for human-readable output.
+    pub(crate) const fn may_guide(self) -> bool {
+        !self.json && self.stdin && self.stdout && self.stderr && self.term && !self.ci
     }
 }
 
@@ -326,7 +357,9 @@ pub(crate) mod copy {
 mod tests {
     //! The guide's order of steps, its promises (reason first, confirm only on a real grant),
     //! and the words, with scripted macOS answers.
-    use super::{Line, Outcome, Permission, Probe, State, copy, guide, product_major, report};
+    use super::{
+        Line, Outcome, Permission, Probe, State, Terminal, copy, guide, product_major, report,
+    };
     use std::collections::VecDeque;
 
     /// A scripted Mac: each `state` call takes the next answer (the last one repeats), and
@@ -523,6 +556,46 @@ mod tests {
         let mut script = Script::new(&[State::Allowed, State::Off, State::Allowed], 0);
         report(&mut script, true);
         assert!(script.calls.iter().all(|call| call.starts_with("state")));
+    }
+
+    /// Only a person at a terminal, on every stream, outside CI and without `--json`, is guided:
+    /// a pipe on stdout (`permissions | grep`, `up | tee`) never prompts or opens a pane.
+    #[test]
+    fn only_a_person_at_a_terminal_is_guided() {
+        let person = Terminal {
+            json: false,
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            term: true,
+            ci: false,
+        };
+        assert!(person.may_guide());
+        for other in [
+            Terminal {
+                json: true,
+                ..person
+            },
+            Terminal {
+                stdin: false,
+                ..person
+            },
+            Terminal {
+                stdout: false,
+                ..person
+            },
+            Terminal {
+                stderr: false,
+                ..person
+            },
+            Terminal {
+                term: false,
+                ..person
+            },
+            Terminal { ci: true, ..person },
+        ] {
+            assert!(!other.may_guide(), "{other:?}");
+        }
     }
 
     /// The pane is named as the Mac shows it; macOS 27 renamed Accessibility's.

@@ -9,7 +9,7 @@
 
 use super::{Cancellation, Paths};
 use crate::cli::output::{CommandResult, CommandState, Exit, Progress, emit};
-use crate::macos_permissions::{self, Line, Outcome, Permission, Probe, State, copy};
+use crate::macos_permissions::{self, Line, Outcome, Permission, Probe, State, Terminal, copy};
 use infraternal_plugin_api::present::{self, Glyph, OutputStyle, Tone};
 use infraternal_plugin_mesh::macos_local_network::{self, LocalNetwork};
 use serde_json::{Map, Value, json};
@@ -44,9 +44,17 @@ fn macos_major() -> Option<u32> {
 }
 
 /// Whether a person is at a terminal for a human-readable run: the only case the guide may
-/// prompt, open a pane or wait in.
+/// prompt, open a pane or wait in. See [`Terminal::may_guide`].
 pub(super) fn guided(json_output: bool) -> bool {
-    !json_output && io::stdin().is_terminal() && present::interactive(io::stderr().is_terminal())
+    Terminal {
+        json: json_output,
+        stdin: io::stdin().is_terminal(),
+        stdout: io::stdout().is_terminal(),
+        stderr: io::stderr().is_terminal(),
+        term: present::interactive(true),
+        ci: std::env::var_os("CI").is_some_and(|value| !value.is_empty()),
+    }
+    .may_guide()
 }
 
 /// Asks this Mac's real processes, opens real panes and waits in real time.
@@ -264,7 +272,7 @@ pub(super) async fn offer_capture(paths: &Paths, json_output: bool, cancelled: &
         return;
     }
     let unicode = OutputStyle::detect(io::stderr().is_terminal()).unicode;
-    if !guided(false) {
+    if !guided(json_output) {
         eprint!(
             "\n{}",
             present::next_steps(
