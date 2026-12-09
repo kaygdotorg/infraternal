@@ -439,13 +439,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// certificate. No redirect is followed, so it reaches only the enrolled origin.
     private func retireOnServer() async -> ServerRetirement {
         let profile = sessionLock.withLock { self.profile }
-        let saved: SavedEnrolment
-        do {
-            guard !profile.isEmpty, let found = try vault.load(profile: profile) else { return .nothingSaved }
-            saved = found
-        } catch {
-            return .unreadable
-        }
+        // `peek`, not `load`: `load` erases a record it cannot use, which would
+        // turn an unreadable join into "nothing saved" and let the phone erase
+        // itself while the server still lists it.
+        let found = vault.peek(profile: profile)
+        if let outcome = found.outcomeWithoutRequest { return outcome }
+        guard case .matched(let saved) = found else { return .unreadable }
         let request: JoinHttpRequest
         do {
             request = try deviceRetirementRequest(

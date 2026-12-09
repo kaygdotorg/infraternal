@@ -20,6 +20,29 @@ struct SavedEnrolment: Codable, Equatable {
     var serverLeaf: Int64?
 }
 
+/// What `EnrolmentVault.peek` found in the store.
+enum SavedJoin: Equatable {
+    /// Nothing is saved: this phone kept no join.
+    case empty
+    /// The join saved for the current VPN profile.
+    case matched(SavedEnrolment)
+    /// Something is saved but cannot be used to sign: corrupt, for another
+    /// profile, or the store could not be read.
+    case unreadable
+
+    /// The server outcome Forget reports without sending a request, or nil when
+    /// the saved join can sign one. Only `empty` lets the phone erase on its own;
+    /// an unusable record keeps everything, so the person decides whether to
+    /// clear this iPhone while the server still lists it.
+    var outcomeWithoutRequest: ServerRetirement? {
+        switch self {
+        case .empty: .nothingSaved
+        case .matched: nil
+        case .unreadable: .unreadable
+        }
+    }
+}
+
 /// One secret record in protected storage.
 protocol SecretStore: AnyObject {
     /// The record, or nil when none was written.
@@ -54,6 +77,25 @@ final class EnrolmentVault: @unchecked Sendable {
                 return nil
             }
             return saved
+        }
+    }
+
+    /// What is saved for `profile`, read without changing anything (#726).
+    ///
+    /// Unlike `load`, this never erases: Forget uses it before asking the server,
+    /// and a record it cannot use must stay so the person can still choose to
+    /// clear it. A record saved for another profile, one that does not decode,
+    /// any record when `profile` is empty, and a store that cannot be read are all
+    /// `unreadable`. Only a store that really holds nothing is `empty`.
+    func peek(profile: String) -> SavedJoin {
+        lock.withLock {
+            let data: Data?
+            do { data = try store.read() } catch { return .unreadable }
+            guard let data else { return .empty }
+            guard !profile.isEmpty,
+                  let saved = try? JSONDecoder().decode(SavedEnrolment.self, from: data),
+                  saved.profile == profile else { return .unreadable }
+            return .matched(saved)
         }
     }
 

@@ -1027,6 +1027,44 @@ func anUnreadableStoreKeepsItsRecord() async {
     report.expect(store.record.value != nil, "a locked store lost its record")
 }
 
+/// Forget reads a corrupt record without erasing it, and sends nothing (#726 P2).
+func forgetKeepsACorruptRecord() async {
+    let store = MemoryStore()
+    let vault = EnrolmentVault(store: store)
+    store.record.update { $0 = Data("not json".utf8) }
+    let found = vault.peek(profile: "a")
+    report.expect(found == .unreadable, "a corrupt record was not unreadable: \(found)")
+    report.expect(store.record.value == Data("not json".utf8), "peek erased a corrupt record")
+    let outcome = found.outcomeWithoutRequest
+    report.expect(outcome == .unreadable, "a corrupt record reported \(String(describing: outcome))")
+    report.expect(outcome.map { !$0.allowsErase && $0.problem != nil } == true, "a corrupt record allowed the erase")
+}
+
+/// A record saved for another profile, or any record with no profile, is kept
+/// and blocks the erase; only an empty store counts as nothing saved (#726 P2).
+func forgetKeepsAnotherProfilesRecord() async {
+    let store = MemoryStore()
+    let vault = EnrolmentVault(store: store)
+    try? vault.save(savedA)
+    for profile in ["b", ""] {
+        let found = vault.peek(profile: profile)
+        report.expect(found == .unreadable, "profile '\(profile)' saw \(found)")
+        report.expect(found.outcomeWithoutRequest?.allowsErase == false, "profile '\(profile)' allowed the erase")
+    }
+    report.expect(store.record.value != nil, "peek erased another profile's record")
+    report.expect(vault.peek(profile: "a") == .matched(savedA), "the matching profile did not find its record")
+    report.expect(vault.peek(profile: "a").outcomeWithoutRequest == nil, "a usable record skipped the server")
+    store.locked.update { $0 = true }
+    report.expect(vault.peek(profile: "a") == .unreadable, "a locked store was not unreadable")
+    store.locked.update { $0 = false }
+    try? vault.forgetAll()
+    for profile in ["a", ""] {
+        let found = vault.peek(profile: profile)
+        report.expect(found == .empty && found.outcomeWithoutRequest == .nothingSaved,
+                      "an empty store with profile '\(profile)' saw \(found)")
+    }
+}
+
 /// Only the enrollment that owns the record can erase or raise it.
 func onlyTheSavedKeyChangesItsRecord() async {
     let store = MemoryStore()
@@ -1625,6 +1663,8 @@ let tests: [(String, () async -> Void)] = [
     ("a saved enrollment comes back", aSavedEnrolmentComesBack),
     ("an enrollment of another profile is erased", anEnrolmentOfAnotherProfileIsErased),
     ("an unreadable store keeps its record", anUnreadableStoreKeepsItsRecord),
+    ("forget keeps a corrupt record", forgetKeepsACorruptRecord),
+    ("forget keeps another profile's record", forgetKeepsAnotherProfilesRecord),
     ("only the saved key changes its record", onlyTheSavedKeyChangesItsRecord),
     ("the keychain item is private to this device", theKeychainItemIsPrivateToThisDevice),
     ("a restored enrollment makes its first connection", aRestoredEnrolmentMakesItsFirstConnection),
