@@ -112,6 +112,43 @@ export class PqHandshake {
     receive(datagram: Uint8Array | number[]): boolean;
 }
 
+/**
+ * A roster the tab verified; see [`TabRoster`].
+ */
+export class RosterPin {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * The anchor bytes to save and seal now.
+     */
+    anchor(): Uint8Array;
+    /**
+     * The checkpoint bytes for the browser's saved copy.
+     */
+    checkpoint(): Uint8Array;
+    /**
+     * The verified generation (a roster has far fewer than 2^53 generations).
+     */
+    generation(): number;
+    /**
+     * Verify a roster; see [`TabRoster::open`]. `saved_checkpoint` and `saved_pin` come
+     * together or not at all, and `changes` is `[u32 BE length][change]...`.
+     *
+     * # Errors
+     * A `kind: detail` string (see the module docs).
+     */
+    constructor(anchor: Uint8Array | number[], saved_checkpoint: Uint8Array | number[] | null | undefined, saved_pin: Uint8Array | number[] | null | undefined, genesis: Uint8Array | number[] | null | undefined, changes: Uint8Array | number[]);
+    /**
+     * The composite identity key the roster lists for the 16-byte `host_id`, or
+     * `undefined` when the host is not a roster member.
+     */
+    node_identity(host_id: Uint8Array | number[]): Uint8Array | undefined;
+    /**
+     * The pin bytes for the browser's saved copy.
+     */
+    pin(): Uint8Array;
+}
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
@@ -119,6 +156,7 @@ export interface InitOutput {
     readonly __wbg_browserpeer_free: (a: number, b: number) => void;
     readonly __wbg_localkey_free: (a: number, b: number) => void;
     readonly __wbg_pqhandshake_free: (a: number, b: number) => void;
+    readonly __wbg_rosterpin_free: (a: number, b: number) => void;
     readonly browserpeer_initiate: (a: number, b: number) => void;
     readonly browserpeer_poll_timer: (a: number, b: number) => void;
     readonly browserpeer_receive_datagram: (a: number, b: number, c: number, d: number) => void;
@@ -129,6 +167,12 @@ export interface InitOutput {
     readonly pqhandshake_hello: (a: number, b: number) => void;
     readonly pqhandshake_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => void;
     readonly pqhandshake_receive: (a: number, b: number, c: number, d: number) => void;
+    readonly rosterpin_anchor: (a: number, b: number) => void;
+    readonly rosterpin_checkpoint: (a: number, b: number) => void;
+    readonly rosterpin_generation: (a: number) => number;
+    readonly rosterpin_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => void;
+    readonly rosterpin_node_identity: (a: number, b: number, c: number, d: number) => void;
+    readonly rosterpin_pin: (a: number, b: number) => void;
     readonly __wbindgen_export: (a: number) => void;
     readonly __wbindgen_export2: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;

@@ -2370,6 +2370,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gotatun",
  "hkdf",
+ "infraternal-roster",
  "infraternal-sig",
  "libcrux-ml-kem",
  "sha2",

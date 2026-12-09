@@ -1,0 +1,309 @@
+//! The tab's roster pin: which node identity keys a browser may trust (D449, D491, #580).
+//!
+//! The browser mesh handshake checks the node's proof against one composite identity key. That
+//! key must come from a source the server cannot forge. This module is that source. It verifies
+//! the passkey-signed machine roster from an [`Anchor`] the server never gets to choose, and then
+//! answers "which key does host X hold?" from the verified roster only.
+//!
+//! # Where the anchor comes from
+//!
+//! The anchor is the deployment ID, the genesis digest and the highest generation this account
+//! has seen. A browser gets it in one of three ways, and never from a plain server answer:
+//! - its own saved copy (IndexedDB, written only after a verification succeeded);
+//! - the account's sealed copy, which the server stores but cannot read or forge: the tab seals
+//!   it with a key derived from the account key that only a passkey sign-in unlocks (owner,
+//!   2026-12-09, JPIN A);
+//! - a pin code shown by a device that already trusts the roster (for a browser whose passkey
+//!   cannot unlock the account key).
+//!
+//! # Rollback
+//!
+//! The floor is the highest of the anchor's generation and the saved copy's generation. A roster
+//! below the floor is refused ([`PinError::Rollback`]), and a change that does not extend the
+//! saved head is refused as tampering. So a server can withhold newer generations (the accepted
+//! D449 cost), but it cannot hand back an older one to a browser that has seen newer.
+//!
+//! # Cost
+//!
+//! Verifying runs once per new generation: genesis and each change carry composite signatures.
+//! After that, [`TabRoster::node_identity`] is one hash-map lookup with no signature check.
+
+use infraternal_roster::{
+    DeploymentId, Digest, GenesisPin, InstallationId, Offer, Pin, RosterError, Verifier,
+};
+use thiserror::Error;
+
+/// Format marker at the start of an encoded [`Anchor`] ("infraternal roster pin, version 1").
+const ANCHOR_MARKER: [u8; 4] = *b"IRP1";
+
+/// The trust a browser starts from: which roster it accepts and how far it has seen.
+///
+/// It holds no secret. It must reach the tab over a path the server cannot forge (see the
+/// module docs); the server may only carry it sealed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Anchor {
+    /// The deployment and genesis digest this account trusts.
+    pub genesis: GenesisPin,
+    /// The highest roster generation this account has verified. Older rosters are refused.
+    pub floor: u64,
+}
+
+impl Anchor {
+    /// Encoded size: marker, deployment ID, genesis digest and floor.
+    pub const BYTES: usize = 4 + 32 + 64 + 8;
+
+    /// Encode as `marker | deployment | genesis digest | floor (big endian)`.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::BYTES);
+        out.extend_from_slice(&ANCHOR_MARKER);
+        out.extend_from_slice(&self.genesis.deployment.0);
+        out.extend_from_slice(&self.genesis.digest.0);
+        out.extend_from_slice(&self.floor.to_be_bytes());
+        out
+    }
+
+    /// Decode exactly [`Anchor::BYTES`] bytes.
+    ///
+    /// # Errors
+    /// [`PinError::Malformed`] for a wrong length or marker.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PinError> {
+        if bytes.len() != Self::BYTES || bytes[..4] != ANCHOR_MARKER {
+            return Err(PinError::Malformed);
+        }
+        let mut deployment = [0; 32];
+        deployment.copy_from_slice(&bytes[4..36]);
+        let mut digest = [0; 64];
+        digest.copy_from_slice(&bytes[36..100]);
+        let mut floor = [0; 8];
+        floor.copy_from_slice(&bytes[100..108]);
+        Ok(Self {
+            genesis: GenesisPin {
+                deployment: DeploymentId(deployment),
+                digest: Digest(digest),
+            },
+            floor: u64::from_be_bytes(floor),
+        })
+    }
+}
+
+/// Why the tab refused a roster. Each case means the mesh path must not start.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PinError {
+    /// The anchor or saved pin bytes are not in the expected format.
+    #[error("roster pin is malformed")]
+    Malformed,
+    /// There is no saved copy and the server sent no genesis, so nothing can be verified.
+    #[error("no roster to verify")]
+    Missing,
+    /// A signature, digest, parent or deployment check failed: the server sent bytes the
+    /// administrators did not sign, or a branch that does not extend what this browser saw.
+    #[error("roster refused: {0}")]
+    Tampered(RosterError),
+    /// The verified roster is older than one this account has already seen.
+    #[error("roster generation {got} is older than {floor}")]
+    Rollback {
+        /// The highest generation this account has seen.
+        floor: u64,
+        /// The generation the server's roster reaches.
+        got: u64,
+    },
+}
+
+/// A roster this tab verified from its anchor.
+pub struct TabRoster {
+    /// The verified chain and its current view.
+    verifier: Verifier,
+    /// The deployment and genesis the roster was checked against.
+    genesis: GenesisPin,
+}
+
+impl TabRoster {
+    /// Verify the roster from `anchor`, starting from the saved copy when there is one.
+    ///
+    /// - `saved` is this browser's own checkpoint and pin (from [`TabRoster::saved`]). Its
+    ///   generation raises the floor.
+    /// - `genesis` is the server's genesis, needed only without a saved copy.
+    /// - `changes` are the server's changes after the starting generation, in order. A change
+    ///   already known is skipped. The list may stop early (the server can withhold newer
+    ///   changes), but every change it does carry must verify.
+    ///
+    /// # Errors
+    /// [`PinError::Missing`] with neither a saved copy nor genesis, [`PinError::Tampered`] when
+    /// any check fails (including a saved copy of another deployment), and
+    /// [`PinError::Rollback`] when the result is below the floor.
+    pub fn open(
+        anchor: &Anchor,
+        saved: Option<(&[u8], &[u8])>,
+        genesis: Option<&[u8]>,
+        changes: &[&[u8]],
+    ) -> Result<Self, PinError> {
+        let mut floor = anchor.floor;
+        let mut verifier = match (saved, genesis) {
+            (Some((checkpoint, pin)), _) => {
+                let pin = Pin::from_bytes(pin).map_err(|_| PinError::Malformed)?;
+                if pin.deployment != anchor.genesis.deployment {
+                    return Err(PinError::Tampered(RosterError::WrongDeployment));
+                }
+                floor = floor.max(pin.generation);
+                Verifier::from_checkpoint(checkpoint, &pin).map_err(PinError::Tampered)?
+            }
+            (None, Some(genesis)) => {
+                Verifier::from_genesis(genesis, &anchor.genesis).map_err(PinError::Tampered)?
+            }
+            (None, None) => return Err(PinError::Missing),
+        };
+        for change in changes {
+            match verifier.offer(change).map_err(PinError::Tampered)? {
+                Offer::Applied | Offer::Known | Offer::Stale => {}
+                // The server skipped a change: keep what verified so far. Withholding is the one
+                // thing a server can do; the floor check below still applies.
+                Offer::Gap { .. } => break,
+            }
+        }
+        let got = verifier.head().generation;
+        if got < floor {
+            return Err(PinError::Rollback { floor, got });
+        }
+        Ok(Self {
+            verifier,
+            genesis: anchor.genesis,
+        })
+    }
+
+    /// The verified generation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.verifier.head().generation
+    }
+
+    /// The anchor to save and seal now: the same genesis with the floor raised to this roster.
+    #[must_use]
+    pub fn anchor(&self) -> Anchor {
+        Anchor {
+            genesis: self.genesis,
+            floor: self.generation(),
+        }
+    }
+
+    /// This roster's checkpoint and pin bytes, for the browser's own saved copy. Reopening from
+    /// them verifies only the changes after this generation.
+    #[must_use]
+    pub fn saved(&self) -> (Vec<u8>, Vec<u8>) {
+        let (checkpoint, pin) = self.verifier.checkpoint();
+        (checkpoint, pin.to_bytes())
+    }
+
+    /// The raw composite identity key the roster lists for `host_id`, or `None` when the host is
+    /// not a roster member. The host's 16-byte ID is its roster installation ID.
+    #[must_use]
+    pub fn node_identity(&self, host_id: [u8; 16]) -> Option<Vec<u8>> {
+        self.verifier
+            .view()
+            .machine(&InstallationId(host_id))
+            .map(|machine| machine.identity_key.0.to_vec())
+    }
+}
+
+/// WebAssembly bindings for [`TabRoster`]. Errors are strings starting with the [`PinError`]
+/// kind (`missing:`, `tampered:`, `rollback:`, `malformed:`) so the tab can tell "no roster
+/// yet" apart from evidence of tampering.
+#[cfg(target_arch = "wasm32")]
+pub mod wasm {
+    use super::{Anchor, PinError, TabRoster};
+    use wasm_bindgen::prelude::*;
+
+    /// A roster the tab verified; see [`TabRoster`].
+    #[wasm_bindgen]
+    pub struct RosterPin(TabRoster);
+
+    /// Turn a [`PinError`] into the `kind: detail` string the tab classifies.
+    fn to_js(error: &PinError) -> JsValue {
+        let kind = match error {
+            PinError::Malformed => "malformed",
+            PinError::Missing => "missing",
+            PinError::Tampered(_) => "tampered",
+            PinError::Rollback { .. } => "rollback",
+        };
+        JsValue::from_str(&format!("{kind}: {error}"))
+    }
+
+    /// Split `[u32 BE length][bytes]...` into slices.
+    fn split(framed: &[u8]) -> Result<Vec<&[u8]>, PinError> {
+        let mut out = Vec::new();
+        let mut rest = framed;
+        while !rest.is_empty() {
+            let (len, tail) = rest.split_first_chunk::<4>().ok_or(PinError::Malformed)?;
+            let len = usize::try_from(u32::from_be_bytes(*len)).map_err(|_| PinError::Malformed)?;
+            if tail.len() < len {
+                return Err(PinError::Malformed);
+            }
+            let (change, tail) = tail.split_at(len);
+            out.push(change);
+            rest = tail;
+        }
+        Ok(out)
+    }
+
+    #[wasm_bindgen]
+    impl RosterPin {
+        /// Verify a roster; see [`TabRoster::open`]. `saved_checkpoint` and `saved_pin` come
+        /// together or not at all, and `changes` is `[u32 BE length][change]...`.
+        ///
+        /// # Errors
+        /// A `kind: detail` string (see the module docs).
+        #[wasm_bindgen(constructor)]
+        // wasm-bindgen hands optional byte arrays over as owned vectors.
+        #[allow(clippy::needless_pass_by_value)]
+        pub fn new(
+            anchor: &[u8],
+            saved_checkpoint: Option<Vec<u8>>,
+            saved_pin: Option<Vec<u8>>,
+            genesis: Option<Vec<u8>>,
+            changes: &[u8],
+        ) -> Result<Self, JsValue> {
+            let anchor = Anchor::from_bytes(anchor).map_err(|e| to_js(&e))?;
+            let saved = match (&saved_checkpoint, &saved_pin) {
+                (Some(checkpoint), Some(pin)) => Some((checkpoint.as_slice(), pin.as_slice())),
+                (None, None) => None,
+                _ => return Err(to_js(&PinError::Malformed)),
+            };
+            let changes = split(changes).map_err(|e| to_js(&e))?;
+            TabRoster::open(&anchor, saved, genesis.as_deref(), &changes)
+                .map(Self)
+                .map_err(|e| to_js(&e))
+        }
+
+        /// The verified generation (a roster has far fewer than 2^53 generations).
+        #[allow(clippy::cast_precision_loss)]
+        #[must_use]
+        pub fn generation(&self) -> f64 {
+            self.0.generation() as f64
+        }
+
+        /// The anchor bytes to save and seal now.
+        #[must_use]
+        pub fn anchor(&self) -> Vec<u8> {
+            self.0.anchor().to_bytes()
+        }
+
+        /// The checkpoint bytes for the browser's saved copy.
+        #[must_use]
+        pub fn checkpoint(&self) -> Vec<u8> {
+            self.0.saved().0
+        }
+
+        /// The pin bytes for the browser's saved copy.
+        #[must_use]
+        pub fn pin(&self) -> Vec<u8> {
+            self.0.saved().1
+        }
+
+        /// The composite identity key the roster lists for the 16-byte `host_id`, or
+        /// `undefined` when the host is not a roster member.
+        #[must_use]
+        pub fn node_identity(&self, host_id: &[u8]) -> Option<Vec<u8>> {
+            self.0.node_identity(host_id.try_into().ok()?)
+        }
+    }
+}
