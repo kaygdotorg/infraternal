@@ -582,8 +582,65 @@ enum BootLayer {
     /// undo unit at this path runs every undo script left in the guard folder at
     /// boot, so the guard only writes its scripts. The unit must exist before
     /// the guard is armed: without it a reboot mid-move would leave the move
-    /// half done.
-    Module(PathBuf),
+    /// half done. [`check_module_undo_unit`] proves that before arming.
+    Module {
+        /// The undo unit's path in the unit directory.
+        unit: PathBuf,
+        /// The store the configuration's units must resolve into (`/nix/store`).
+        store: PathBuf,
+    },
+}
+
+/// Prove that the infraternal NixOS module's undo unit will run at the next
+/// boot before a root upgrade relies on it (#795). Each check closes a way the
+/// unit could look present and still never run the undo scripts:
+/// - it is a link, as every unit NixOS generates is, not a file someone wrote;
+/// - the link resolves into the store, which also refuses a masked unit (a
+///   link to /dev/null);
+/// - the target is a regular file whose first line is the module's marker, so
+///   it is this module's unit, not another one under the same name;
+/// - the configuration enables it: the `multi-user.target.wants` link beside it
+///   exists. This reads the file system rather than asking the manager, so the
+///   check needs no running systemd and reads the same thing at boot.
+///
+/// Any failure is `NotFound` with the reason, before the guard writes anything.
+fn check_module_undo_unit(unit: &Path, store: &Path) -> io::Result<()> {
+    use std::io::{BufRead as _, Read as _};
+    let refuse = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("a root upgrade on NixOS needs the infraternal NixOS module: {why}"),
+        )
+    };
+    let link = std::fs::symlink_metadata(unit).map_err(|_| refuse("its undo unit is missing"))?;
+    if !link.file_type().is_symlink() {
+        return Err(refuse(
+            "its undo unit does not come from the NixOS configuration",
+        ));
+    }
+    let target = std::fs::canonicalize(unit)
+        .map_err(|_| refuse("its undo unit does not come from the NixOS configuration"))?;
+    if !target.starts_with(store) || !std::fs::metadata(&target).is_ok_and(|meta| meta.is_file()) {
+        return Err(refuse(
+            "its undo unit is masked or does not come from the NixOS configuration",
+        ));
+    }
+    let mut first = String::new();
+    let file = std::fs::File::open(&target).map_err(|_| refuse("its undo unit cannot be read"))?;
+    std::io::BufReader::new(file.take(256))
+        .read_line(&mut first)
+        .map_err(|_| refuse("its undo unit cannot be read"))?;
+    if first.trim_end() != infraternal_plugin_api::install_scope::NIXOS_MODULE_MARKER {
+        return Err(refuse("its undo unit is not the module's"));
+    }
+    let name = unit
+        .file_name()
+        .ok_or_else(|| refuse("its undo unit is missing"))?;
+    let wants = unit.with_file_name("multi-user.target.wants").join(name);
+    if std::fs::symlink_metadata(wants).is_err() {
+        return Err(refuse("its undo unit is not enabled"));
+    }
+    Ok(())
 }
 
 /// Paths used by the production guard and its filesystem tests.
@@ -610,7 +667,10 @@ impl GuardConfig {
             unit_root: PathBuf::from(SYSTEMD_UNIT_ROOT),
             install_base: PathBuf::from(INSTALL_BASE),
             boot: if Path::new("/etc/NIXOS").exists() {
-                BootLayer::Module(PathBuf::from(NIXOS_UNDO_UNIT))
+                BootLayer::Module {
+                    unit: PathBuf::from(NIXOS_UNDO_UNIT),
+                    store: PathBuf::from("/nix/store"),
+                }
             } else {
                 BootLayer::TransactionUnit
             },
@@ -1130,14 +1190,7 @@ async fn arm_guard_for_relay<R: GuardCommandRunner>(
             BootLayer::TransactionUnit => {
                 ensure_guard_directory(&config.unit_root, false, 0o755)?;
             }
-            BootLayer::Module(unit) => {
-                if std::fs::metadata(unit).is_err() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "a root upgrade on NixOS needs the infraternal NixOS module",
-                    ));
-                }
-            }
+            BootLayer::Module { unit, store } => check_module_undo_unit(unit, store)?,
         }
         ensure_guard_directory(&config.guard_root, true, 0o700)?;
         ensure_guard_directory(&files.directory, false, 0o700).or_else(|error| {
@@ -2654,15 +2707,39 @@ mod tests {
         assert_guard_fixture_removed(&files);
     }
 
-    /// The NixOS module's undo unit, as a scratch file, for a config whose boot
-    /// layer is the module (#795). The unit directory stays empty and
+    /// Lay out the NixOS module's undo unit the way NixOS does: a link in a
+    /// scratch unit directory into a scratch store, enabled by a wants link,
+    /// with `text` as the unit. Returns the boot layer that points at it.
+    fn module_boot_layer(scratch: &Path, text: &[u8]) -> BootLayer {
+        let store = scratch.join("store");
+        let stored = store.join("abc-unit-infraternal-agent-undo.service");
+        std::fs::create_dir_all(&stored).unwrap();
+        std::fs::write(stored.join("infraternal-agent-undo.service"), text).unwrap();
+        let units = scratch.join("module-units");
+        std::fs::create_dir_all(units.join("multi-user.target.wants")).unwrap();
+        let unit = units.join("infraternal-agent-undo.service");
+        std::os::unix::fs::symlink(stored.join("infraternal-agent-undo.service"), &unit).unwrap();
+        std::os::unix::fs::symlink(
+            "../infraternal-agent-undo.service",
+            units.join("multi-user.target.wants/infraternal-agent-undo.service"),
+        )
+        .unwrap();
+        BootLayer::Module {
+            unit,
+            store: std::fs::canonicalize(store).unwrap(),
+        }
+    }
+
+    /// The NixOS module's undo unit, laid out as NixOS does, for a config whose
+    /// boot layer is the module (#795). The unit directory stays empty and
     /// read-only, as on NixOS.
     fn module_guard_config() -> GuardConfig {
         use std::os::unix::fs::PermissionsExt;
         let mut config = test_guard_config();
-        let unit = config.scratch_root.join("module-undo.service");
-        std::fs::write(&unit, b"# infraternal nixos module\n").unwrap();
-        config.boot = BootLayer::Module(unit);
+        config.boot = module_boot_layer(
+            &config.scratch_root,
+            b"# infraternal nixos module\n[Unit]\n",
+        );
         std::fs::set_permissions(&config.unit_root, std::fs::Permissions::from_mode(0o555))
             .unwrap();
         config
@@ -2720,7 +2797,10 @@ mod tests {
     #[tokio::test]
     async fn a_module_boot_layer_without_the_module_refuses() {
         let mut config = test_guard_config();
-        config.boot = BootLayer::Module(config.scratch_root.join("missing.service"));
+        config.boot = BootLayer::Module {
+            unit: config.scratch_root.join("missing.service"),
+            store: config.scratch_root.join("store"),
+        };
         let runner = TestGuardCommands::successful();
         let error = arm_guard_with(&config, uuid::Uuid::from_u128(0xe), "true", &runner)
             .await
@@ -2729,6 +2809,82 @@ mod tests {
         assert!(error.to_string().contains("NixOS module"), "{error}");
         assert!(!config.guard_root.exists());
         assert!(!runner.called("start"));
+    }
+
+    /// One way to break the module's undo unit: its name, the breakage, and the reason the
+    /// refusal gives.
+    type BrokenUndoUnit<'a> = (&'a str, &'a dyn Fn(&GuardConfig), &'a str);
+
+    /// An undo unit that is there but would not run at boot is refused like a
+    /// missing one, before the guard writes anything (#795): masked (a link to
+    /// /dev/null), another unit under the module's name (no marker), one not in
+    /// the store, and one the configuration does not enable.
+    #[tokio::test]
+    async fn a_module_undo_unit_that_would_not_run_is_refused() {
+        let masked = |config: &GuardConfig| {
+            let BootLayer::Module { unit, .. } = &config.boot else {
+                unreachable!()
+            };
+            std::fs::remove_file(unit).unwrap();
+            std::os::unix::fs::symlink("/dev/null", unit).unwrap();
+        };
+        let unmarked = |config: &GuardConfig| {
+            let BootLayer::Module { unit, .. } = &config.boot else {
+                unreachable!()
+            };
+            std::fs::write(std::fs::canonicalize(unit).unwrap(), b"[Unit]\n").unwrap();
+        };
+        let outside = |config: &GuardConfig| {
+            let BootLayer::Module { unit, .. } = &config.boot else {
+                unreachable!()
+            };
+            let copy = config.scratch_root.join("outside.service");
+            std::fs::write(&copy, b"# infraternal nixos module\n").unwrap();
+            std::fs::remove_file(unit).unwrap();
+            std::os::unix::fs::symlink(&copy, unit).unwrap();
+        };
+        let written = |config: &GuardConfig| {
+            let BootLayer::Module { unit, .. } = &config.boot else {
+                unreachable!()
+            };
+            std::fs::remove_file(unit).unwrap();
+            std::fs::write(unit, b"# infraternal nixos module\n").unwrap();
+        };
+        let not_enabled = |config: &GuardConfig| {
+            let BootLayer::Module { unit, .. } = &config.boot else {
+                unreachable!()
+            };
+            std::fs::remove_file(
+                unit.with_file_name("multi-user.target.wants")
+                    .join("infraternal-agent-undo.service"),
+            )
+            .unwrap();
+        };
+        let cases: [BrokenUndoUnit<'_>; 5] = [
+            ("masked", &masked, "masked"),
+            ("unmarked", &unmarked, "not the module's"),
+            ("outside the store", &outside, "masked or does not come"),
+            (
+                "a written file",
+                &written,
+                "does not come from the NixOS configuration",
+            ),
+            ("not enabled", &not_enabled, "not enabled"),
+        ];
+        for (name, break_it, reason) in cases {
+            let mut config = test_guard_config();
+            config.boot = module_boot_layer(&config.scratch_root, b"# infraternal nixos module\n");
+            break_it(&config);
+            let runner = TestGuardCommands::successful();
+            let error = arm_guard_with(&config, uuid::Uuid::from_u128(0xe1), "true", &runner)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{name}: armed"));
+            assert_eq!(error.kind(), io::ErrorKind::NotFound, "{name}");
+            assert!(error.to_string().contains(reason), "{name}: {error}");
+            assert!(!config.guard_root.exists(), "{name}: guard written");
+            assert!(!runner.called("start"), "{name}: watcher started");
+        }
     }
 
     /// A failed systemd reload is visible and does not erase the transaction's undo script.
