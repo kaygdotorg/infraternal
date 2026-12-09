@@ -5819,8 +5819,12 @@ access (#341 B19).
      - **Key storage.** Proxy keys come from a small KeePass vault on the
        proxy node. The AI agent uses keys through the proxy and never reads
        them.
-     - **Node separation.** The AI agent's own machine may never hold the
-       proxy role.
+     - **Node separation.** *Dropped by the owner on 2026-12-09 (#830).* The
+       line said the AI agent's own host may never hold the proxy role. It
+       contradicted D439, which says the proxy should not care about AI
+       agents. kayg: "why do we care about this? ultimately where the user
+       chooses to run harnesses is not in our control?" Asked whether to
+       drop the line, kayg chose "Drop the line".
      - **Grants.** Grants come from the app only (D410, no exception).
      - *Amended by D439.*
 
