@@ -1768,6 +1768,7 @@ func diagnosticJournalKeepsTimedRedactedLines() async {
     report.expect(after.first?.isNumber == true, "the cut falls on a line boundary")
 }
 
+/// Every test this runner executes, by name, in order.
 let tests: [(String, () async -> Void)] = [
     ("diagnostics redact secrets", diagnosticsRedactSecrets),
     ("the diagnostic journal keeps timed, redacted lines", diagnosticJournalKeepsTimedRedactedLines),

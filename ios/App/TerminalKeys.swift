@@ -63,7 +63,9 @@ final class TerminalKeys: ObservableObject {
 
 /// The row itself: one glass capsule of equal round keys.
 struct TerminalKeyRow: View {
+    /// The keys' state and where their bytes go.
     @ObservedObject var keys: TerminalKeys
+    /// The theme the row's keys are drawn in.
     @Environment(\.appTheme) private var theme
     /// Drives the selection haptic.
     @State private var taps = 0
@@ -71,6 +73,7 @@ struct TerminalKeyRow: View {
     /// Each key's size, the gap between keys and the capsule's end padding, in points.
     static let key: CGFloat = 48, gap: CGFloat = 2, inset: CGFloat = 7
 
+    /// One row of keys above the keyboard.
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Self.gap) {

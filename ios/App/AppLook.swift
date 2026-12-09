@@ -42,6 +42,7 @@ struct AppLook: Decodable {
         /// Row-major samples, top-left first, as `#rrggbb`.
         let colours: [String]
 
+        /// The packed JSON keys the generator writes.
         private enum CodingKeys: String, CodingKey { case id, name, grid, colours }
 
         /// Reads `colours` from the generator's packed form: every sample's six hex digits
@@ -163,6 +164,7 @@ extension Color {
 
 /// The theme in effect, handed down the view tree.
 private struct AppThemeKey: EnvironmentKey {
+    /// Ink, the dark default, until `appLook(for:)` sets the real theme.
     static let defaultValue: AppLook.Theme = AppLook.shared.theme(for: .dark)
 }
 
@@ -177,8 +179,10 @@ extension EnvironmentValues {
 /// The account's background behind every page: the web's samples drawn as a mesh, or a
 /// shader preset's palette as a soft gradient (the animated shader is not native yet).
 struct AppBackground: View {
+    /// The theme whose background is drawn.
     @Environment(\.appTheme) private var theme
 
+    /// The background, filling the whole screen behind the safe areas.
     var body: some View {
         let look = AppLook.shared
         if let bg = look.background(in: theme), bg.grid {
@@ -230,7 +234,9 @@ extension View {
 
 /// The web's default card material behind one list row.
 private struct AppRow: ViewModifier {
+    /// The theme whose card material the row takes.
     @Environment(\.appTheme) private var theme
+    /// The row with the card fill and separator colour.
     func body(content: Content) -> some View {
         content
             .listRowBackground(Color(web: theme.card.overlay))

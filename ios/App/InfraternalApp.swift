@@ -1447,10 +1447,12 @@ private struct ShareSheet: UIViewControllerRepresentable {
     /// What to share.
     let items: [Any]
 
+    /// The system share sheet for the given items.
     func makeUIViewController(context: Context) -> UIActivityViewController {
         UIActivityViewController(activityItems: items, applicationActivities: nil)
     }
 
+    /// Nothing to update: the items are fixed for the sheet's life.
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 

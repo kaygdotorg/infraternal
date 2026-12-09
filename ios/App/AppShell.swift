@@ -59,6 +59,7 @@ struct ShellPill {
     var keyboard: () -> Void = {}
     /// Shows the previous and next window, or nil when there is none.
     var previous: (() -> Void)?
+    /// Shows the next window, or nil when there is none.
     var next: (() -> Void)?
 }
 
@@ -74,7 +75,9 @@ struct AppShell<Page: View>: View {
     /// The current section's page.
     @ViewBuilder let page: () -> Page
 
+    /// The account's theme: the sidebar tone, accent and card colours.
     @Environment(\.appTheme) private var theme
+    /// Reduce Motion: the card moves at once instead of animating.
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 0 closed, 1 open; between while the finger moves the card.
     @State private var progress: CGFloat = 0
@@ -88,6 +91,7 @@ struct AppShell<Page: View>: View {
     /// The card's open offset as a share of the width: 73%, a 27% strip in view.
     private static var openShare: CGFloat { 0.73 }
 
+    /// The sidebar under the page card, the card's offset and the swipe that moves it.
     var body: some View {
         GeometryReader { proxy in
             let width = proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing

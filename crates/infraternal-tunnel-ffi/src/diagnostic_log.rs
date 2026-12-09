@@ -63,6 +63,8 @@ pub fn tunnel_diagnostic_lines() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    //! The record keeps a bounded, stamped tail of lines.
+
     use super::*;
 
     /// The record keeps the newest lines and stamps each one.

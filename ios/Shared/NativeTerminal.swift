@@ -22,6 +22,7 @@ final class NativeTerminalScreen {
     private var cells = [UInt32](repeating: 0, count: 80 * 24)
     /// Each visible cell's foreground and background colour codes (`TerminalColours`).
     private var foreground = [UInt32](repeating: 0, count: 80 * 24)
+    /// Each cell's background colour, row-major, matching `foreground`.
     private var background = [UInt32](repeating: 0, count: 80 * 24)
     /// Skip the scroll-to-bottom operation for ordinary typing.
     private var scrolled = false

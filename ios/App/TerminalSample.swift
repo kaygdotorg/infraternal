@@ -13,6 +13,7 @@ import SwiftUI
 
 /// The sample in the launch theme, with the theme's colour scheme.
 struct TerminalSampleRoot: View {
+    /// Picks the light or dark default theme.
     @Environment(\.colorScheme) private var colorScheme
 
     /// Inside a navigation stack with a title, as the Console's terminal is, so the top
@@ -28,10 +29,12 @@ struct TerminalSample: View {
     /// Whether this launch asked for the sample.
     static var requested: Bool { ProcessInfo.processInfo.arguments.contains("-TerminalSample") }
 
+    /// The theme the sample terminal is drawn in.
     @Environment(\.appTheme) private var theme
     /// One engine, written once.
     @State private var screen = TerminalSample.filled()
 
+    /// The sample terminal filling the page.
     var body: some View {
         NativeTerminalSurface(screen: screen, input: { _ in }, resize: { _, _, _, _ in }) { view in
             view.clearColor = AppLook.metalColour(theme.bg)

@@ -64,6 +64,7 @@ struct PhoneConsole: View {
     /// The terminal's key row and keyboard.
     let keys: TerminalKeys
 
+    /// The Console's navigation stack: sign-in or the terminal list, then a terminal.
     var body: some View {
         NavigationStack(path: $path) {
             Group {
@@ -219,14 +220,18 @@ struct PhoneConsole: View {
 /// One terminal, full screen: the session's name over its host in the title, and the
 /// system keyboard with the terminal's own traits.
 struct PhoneTerminal: View {
+    /// The signed-in Console that owns the connection and the screen.
     @ObservedObject var model: NativeConsoleModel
+    /// Which host each terminal was opened on, for the title.
     @ObservedObject var places: ConsolePlaces
     /// The key row on the keyboard, with its held modifiers.
     let keys: TerminalKeys
     /// The session this page was opened for; nil shows whichever the server selects next.
     let wanted: String?
+    /// The theme's page colour behind the terminal.
     @Environment(\.appTheme) private var theme
 
+    /// The terminal view with its insets, title and key row.
     var body: some View {
         let server = consoleServerName(model.origin)
         let id = model.selected
