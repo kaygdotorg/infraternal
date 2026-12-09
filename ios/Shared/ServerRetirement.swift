@@ -44,6 +44,22 @@ enum ServerRetirement: String, Codable, Equatable, Sendable {
         }
     }
 
+    /// What the person reads after an erase this outcome allowed, or nil when it
+    /// allows none. Only `retired` may say the server removed this iPhone:
+    /// `nothingSaved` and `skipped` never reached the server.
+    var doneDetail: String? {
+        switch self {
+        case .retired:
+            "This iPhone is removed from the server and its key is erased."
+        case .nothingSaved:
+            "This iPhone had no saved join, so nothing was removed from the server. Its VPN setup is cleared here."
+        case .skipped:
+            "This iPhone's key is erased. Remove it on the web to end its access."
+        case .unknown, .unreachable, .unreadable:
+            nil
+        }
+    }
+
     /// What the person reads when the server part did not happen, or nil.
     var problem: String? {
         switch self {
