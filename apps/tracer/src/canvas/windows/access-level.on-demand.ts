@@ -134,7 +134,14 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
   };
   const bar = (...buttons: HTMLElement[]): HTMLElement => { const b = el("div", "ui-confirm-bar cl-pv-actions"); b.append(...buttons); return b; };
   const pane = (...children: HTMLElement[]): HTMLElement => { const p = el("div", "cl-pv-pane"); p.append(...children); return p; };
+  /** Empties every password field the pane holds, including one on a step that is sliding out. */
+  const forgetTyped = (): void => { for (const field of root.querySelectorAll<HTMLInputElement>("input[type=password]")) field.value = ""; };
+  /**
+   * Shows the next step. A password typed on the step being left is dropped first: whatever moved the pane on (a refusal from
+   * `prepare` while the person types, a late answer, a send), that field is about to be detached and nothing reads it again.
+   */
   const go = (next: HTMLElement, direction: 1 | -1 | 0, focus?: () => void): void => {
+    forgetTyped();
     stepper.show(next, direction);
     if (focus) requestAnimationFrame(focus);
   };
@@ -319,7 +326,7 @@ export function createPrivilegeCard(host: string, env: PrivilegeCardEnv): Privil
     nextStep();
     // A typed password never outlives the pane, whether it was cancelled, escaped or closed from outside (the outgoing step of a
     // transition may hold a field too).
-    for (const field of root.querySelectorAll<HTMLInputElement>("input[type=password]")) field.value = "";
+    forgetTyped();
     // An attempt opened for this pane and never tried is given back, so the host is free again at once.
     if (!busy && !finished) service.release?.(host);
     // A run in progress goes on on the host by itself; the pane just stops following it (the host list shows the result).
