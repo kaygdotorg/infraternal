@@ -15,7 +15,14 @@ To see your browser's Chromium version, open `chrome://version` and read the fir
 
 ## Get the package
 
-Download the zip for your browser from the issue or release where it was posted, or build it from the source (`nix develop`, then `cd apps/browser-extension && bun run build.ts`). The build writes `dist/chromium` and `dist/firefox`.
+Your server offers the package that matches its own version. Download the zip for your browser:
+
+- [Chromium-based browsers](/downloads/infraternal-browser-extension-chromium.zip)
+- [Firefox](/downloads/infraternal-browser-extension-firefox.zip)
+
+If you are reading this page somewhere else, add `/downloads/infraternal-browser-extension-chromium.zip` (or `-firefox.zip`) to your server's address. An update to your server brings a new package; load it again the same way.
+
+A server built from source has no package. Build it yourself (`nix develop`, then `cd apps/browser-extension && bun run build.ts`). The build writes `dist/chromium` and `dist/firefox`.
 
 ## Chromium-based browsers
 
