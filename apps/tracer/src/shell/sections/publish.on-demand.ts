@@ -9,7 +9,8 @@ import type { ToastController } from "../../../../../packages/ui/src/toast";
 import type { WindowRegistry } from "../registry";
 import { recordNavigation, registerRecordSection, type RecordSectionSpec, type RecordSource } from "./record-section";
 
-/** One published service. `status` is what the address does now: it answers, its certificate is being made, or the service does not answer. */
+/** One published service. `status` is what the address does now: it answers, its certificate is being made, or the service does not answer.
+ * The status names are the data's; {@link STATE_WORDS} holds the words a person reads (#827: no "certificate" in a status). */
 export interface PublishedService {
   readonly id: string;
   readonly node: string;
@@ -27,6 +28,9 @@ export interface PublishSource extends RecordSource<PublishedService> {
 /** The badge of each state; the row also says it in words. */
 const TONE = { Ready: "ok", "Issuing certificate": "warn", Unreachable: "danger" } as const;
 
+/** What each state reads as: the outcome the person waits for, not the step the server is doing. */
+const STATE_WORDS = { Ready: "Ready", "Issuing certificate": "Getting the address ready", Unreachable: "Not answering" } as const;
+
 /** What Publish hands the shared record section. */
 export function publishSpec(source: PublishSource, toast: ToastController): RecordSectionSpec<PublishedService> {
   const copy = (service: PublishedService): void => {
@@ -35,11 +39,11 @@ export function publishSpec(source: PublishSource, toast: ToastController): Reco
   return {
     section: "publish", title: "Publish", noun: "Service", icon: ICONS.publish, source,
     id: (service) => service.id, name: (service) => service.url, group: (service) => service.node,
-    row: (service) => ({ detail: service.audience, trailing: service.status === "Ready" ? `:${service.port}` : service.status === "Unreachable" ? "Unreachable" : "Issuing", tone: TONE[service.status] }),
+    row: (service) => ({ detail: service.audience, trailing: service.status === "Ready" ? `:${service.port}` : service.status === "Unreachable" ? "Not answering" : "Getting ready", tone: TONE[service.status] }),
     facts: (service) => [
       { group: "Address", key: "Address", value: `https://${service.url}` },
       { group: "Address", key: "Who can open it", value: service.audience },
-      { group: "Address", key: "State", value: service.status, mark: service.status === "Ready" ? "ok" : service.status === "Unreachable" ? "warn" : "busy" },
+      { group: "Address", key: "State", value: STATE_WORDS[service.status], mark: service.status === "Ready" ? "ok" : service.status === "Unreachable" ? "warn" : "busy" },
       { group: "Service", key: "Host", value: service.node },
       { group: "Service", key: "Port", value: service.port },
     ],

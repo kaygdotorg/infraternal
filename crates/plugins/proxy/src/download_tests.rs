@@ -110,7 +110,10 @@ fn signed_fixture(archive: &[u8]) -> (Vec<(String, Vec<u8>)>, String, String) {
                 manifest_bytes,
             ),
             (format!("{base}SHA256SUMS"), checksum.into_bytes()),
-            (format!("{base}SHA256SUMS.sig"), b"valid signature".to_vec()),
+            (
+                format!("{base}SHA256SUMS.csig"),
+                b"valid signature".to_vec(),
+            ),
         ],
         format!("{base}{}", manifest.mirror_path),
         manifest.archive_url,
@@ -168,6 +171,7 @@ fn mirror_archive_is_streamed_after_the_product_signature_is_verified() {
     assert!(!requests.contains(&upstream_archive));
 }
 
+/// An imported, composite-signed component bundle restarts with no transport or network metadata.
 #[test]
 fn imported_bundle_restarts_without_transport_or_network_metadata() {
     let archive = fixture_archive();
@@ -181,7 +185,7 @@ fn imported_bundle_restarts_without_transport_or_network_metadata() {
         .remove("https://mirror.example/releases/0.1.0/SHA256SUMS")
         .expect("signed checksum list");
     let signature = bundle_files
-        .remove("https://mirror.example/releases/0.1.0/SHA256SUMS.sig")
+        .remove("https://mirror.example/releases/0.1.0/SHA256SUMS.csig")
         .expect("release signature");
     let state = TempState::new();
     let installer = ComponentInstaller::new(&state.0);

@@ -259,43 +259,126 @@ fn review_j254_tcp_bounds_idle_and_oversized_connections() {
     drop(resolver);
 }
 
+/// Hang guard for the bound test's reads. The resolver answers or closes each of them; the
+/// guard only catches one that does neither, so it must not be mistaken for a speed limit.
+const BOUND_HANG: Duration = Duration::from_secs(60);
+
+/// How often the bound test rebuilds its 64 connections when the host was too slow to hold
+/// them all open at once (see `review_j254_tcp_rejects_connections_over_the_bound`).
+const BOUND_ATTEMPTS: usize = 5;
+
+/// What the resolver did with the connection above the bound after it was sent a question.
+#[derive(Debug, PartialEq)]
+enum ExcessFate {
+    /// Closed or reset without an answer: refused at the bound.
+    Closed,
+    /// Answered: it was admitted.
+    Answered,
+    /// Neither within the hang guard.
+    Hung,
+}
+
+/// Sends one question on `excess` and reports whether the resolver answered or closed it.
+fn excess_fate(excess: &mut TcpStream) -> ExcessFate {
+    let query = question("secret.internal", 1);
+    let mut framed = u16::try_from(query.len()).unwrap().to_be_bytes().to_vec();
+    framed.extend_from_slice(&query);
+    // A refused connection may already be closed, so the write itself can fail.
+    if excess.write_all(&framed).is_err() {
+        return ExcessFate::Closed;
+    }
+    excess.set_read_timeout(Some(BOUND_HANG)).unwrap();
+    let mut byte = [0];
+    match excess.read(&mut byte) {
+        Ok(0) => ExcessFate::Closed,
+        Ok(_) => ExcessFate::Answered,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            ExcessFate::Closed
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            ExcessFate::Hung
+        }
+        Err(error) => panic!("reading the connection above the bound failed: {error}"),
+    }
+}
+
+/// Whether the resolver still holds `client` open: nothing to read yet, and no EOF or reset.
+fn still_open(client: &TcpStream) -> bool {
+    client.set_nonblocking(true).unwrap();
+    let mut byte = [0];
+    let open = match client.peek(&mut byte) {
+        Ok(read) => read > 0,
+        Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+    };
+    client.set_nonblocking(false).unwrap();
+    open
+}
+
 /// Refuses a connection above the global active-client bound across distinct source addresses.
+///
+/// The resolver closes a client after 5 s idle (and a silent new one after 2 s), so on a loaded
+/// host the first of the 64 clients can time out before the last is open, freeing a slot that
+/// the 65th then takes (#798, T3c #6330). Short reads cannot tell those apart, and long ones
+/// would pass for the wrong reason. Instead the 65th sends a question: refused means closed
+/// without an answer, admitted means answered. Then every one of the 64 is checked: a client
+/// still open now was open when the 65th arrived, so only a run where all 64 are still open
+/// proves the bound. A run where the host let some time out proves nothing either way and is
+/// rebuilt from a fresh resolver, at most `BOUND_ATTEMPTS` times.
 #[test]
 fn review_j254_tcp_rejects_connections_over_the_bound() {
     let mut config = snapshot();
     config.addresses.ipv4 = Ipv4Addr::LOCALHOST;
-    let resolver = TestResolver::bind(&config).unwrap();
-    let mut clients = Vec::new();
-    for source_last_octet in 1..=8 {
-        let source = Ipv4Addr::new(127, 0, 0, source_last_octet);
-        for _ in 0..8 {
-            let mut client = tcp_stream_from(source, resolver.tcp_address);
-            client
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let response =
-                Message::from_vec(&exchange_tcp(&mut client, &question("secret.internal", 1)))
-                    .unwrap();
-            if source == Ipv4Addr::LOCALHOST {
-                assert_eq!(response.answers.len(), 1);
-            } else {
-                assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+    for attempt in 1..=BOUND_ATTEMPTS {
+        let resolver = TestResolver::bind(&config).unwrap();
+        let mut clients = Vec::new();
+        for source_last_octet in 1..=8 {
+            let source = Ipv4Addr::new(127, 0, 0, source_last_octet);
+            for _ in 0..8 {
+                let mut client = tcp_stream_from(source, resolver.tcp_address);
+                client.set_read_timeout(Some(BOUND_HANG)).unwrap();
+                let response =
+                    Message::from_vec(&exchange_tcp(&mut client, &question("secret.internal", 1)))
+                        .unwrap();
+                if source == Ipv4Addr::LOCALHOST {
+                    assert_eq!(response.answers.len(), 1);
+                } else {
+                    assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+                }
+                clients.push(client);
             }
-            clients.push(client);
         }
+        let mut excess = tcp_stream_from(Ipv4Addr::new(127, 0, 0, 9), resolver.tcp_address);
+        let fate = excess_fate(&mut excess);
+        let open = clients.iter().filter(|client| still_open(client)).count();
+        drop(clients);
+        drop(resolver);
+        if open == 64 {
+            assert_eq!(
+                fate,
+                ExcessFate::Closed,
+                "the connection above the active-client bound is closed without an answer"
+            );
+            return;
+        }
+        eprintln!(
+            "attempt {attempt}: only {open} of 64 clients were still open (idle timeout on a slow \
+             host), so this run cannot judge the bound; rebuilding"
+        );
     }
-    let mut excess = tcp_stream_from(Ipv4Addr::new(127, 0, 0, 9), resolver.tcp_address);
-    excess
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut byte = [0];
-    assert_eq!(
-        excess.read(&mut byte).unwrap(),
-        0,
-        "the connection above the active-client bound is closed"
+    panic!(
+        "no attempt held all 64 clients open long enough to test the bound \
+         ({BOUND_ATTEMPTS} attempts)"
     );
-    drop(clients);
-    drop(resolver);
 }
 
 /// One source cannot consume the global listener's entire TCP connection budget.

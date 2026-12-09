@@ -15,7 +15,13 @@
  */
 import { MuxConnection } from "./connection";
 import { onBrowserMeshPeerFlagChange } from "./browser-peer-flag";
-import { openMeshPeerSocket, type MeshPeerMetrics, type MeshPeerSocket } from "../../../packages/browser-peer/src/index";
+import {
+  fetchNodePin,
+  openMeshPeerSocket,
+  type MeshPeerMetrics,
+  type MeshPeerSocket,
+  type NodePin,
+} from "../../../packages/browser-peer/src/index";
 
 /** Active transport path reported to Connection Details and diagnostics (D422). */
 export type BrowserMeshPath = "mesh" | "server" | "sleeping";
@@ -45,6 +51,13 @@ declare global {
 export interface ConnectBrowserMeshOptions {
   /** Terminal window identifier used to scope Connection Details route labels per terminal. */
   windowId: string;
+  /** The enrolled host the terminal runs on (its UUID); the server's own host never takes this path. */
+  hostId: string;
+  /**
+   * The terminal's session once it has one. A wake asks a lease for this session so the node
+   * re-attaches it instead of opening a new shell.
+   */
+  sessionId?: () => string | undefined;
   /** Optional `AbortSignal` to cancel an in-flight first join immediately on hide or dispose. */
   signal?: AbortSignal;
 }
@@ -102,6 +115,36 @@ export class WakeAttemptGuard<T extends ClosableSocket> {
   }
 }
 
+/**
+ * Node identity pins this tab has seen, by host. The first pin wins for the life of the tab, so a
+ * later answer cannot swap a node key under an open terminal.
+ */
+const pins = new Map<string, Promise<NodePin>>();
+
+/** The pin for `hostId`, fetched once per tab; a failed fetch is forgotten so a later try can retry. */
+function pinFor(hostId: string, signal: AbortSignal): Promise<NodePin> {
+  let pin = pins.get(hostId);
+  if (!pin) {
+    pin = fetchNodePin(hostId, { signal });
+    pins.set(hostId, pin);
+    pin.catch(() => {
+      if (pins.get(hostId) === pin) pins.delete(hostId);
+    });
+  }
+  return pin;
+}
+
+/** Open one mesh socket to `hostId`, attaching `sessionId` when the terminal already has one. */
+async function openToHost(hostId: string, sessionId: string | undefined, signal: AbortSignal): Promise<MeshPeerSocket> {
+  const pin = await pinFor(hostId, signal);
+  return openMeshPeerSocket({
+    signal,
+    targetHostId: hostId,
+    ...pin,
+    ...(sessionId ? { sessionId } : {}),
+  });
+}
+
 /** Update the per-terminal route map entry for `windowId`. */
 function setWindowRoute(windowId: string, path: BrowserMeshPath | undefined): void {
   if (typeof window === "undefined") return;
@@ -140,7 +183,7 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
 
   let currentSocket: MeshPeerSocket;
   try {
-    currentSocket = await openMeshPeerSocket({ signal: joinController.signal });
+    currentSocket = await openToHost(options.hostId, options.sessionId?.(), joinController.signal);
   } finally {
     document.removeEventListener("visibilitychange", onHideDuringJoin, { capture: true });
     signal?.removeEventListener("abort", onExternalAbort);
@@ -203,7 +246,7 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
       const { gen, signal: wakeSignal } = wakeGuard.begin();
       const returnStart = performance.now();
       const sleepingSocket = currentSocket;
-      void openMeshPeerSocket({ signal: wakeSignal }).then((fresh) => {
+      void openToHost(options.hostId, options.sessionId?.(), wakeSignal).then((fresh) => {
         const eligible = !disposed && !document.hidden && status.path === "sleeping";
         if (!wakeGuard.acceptOrClose(gen, fresh, eligible, "stale wake socket retired")) {
           return;

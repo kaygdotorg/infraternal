@@ -15,7 +15,7 @@ use crate::{
     sessions,
 };
 use infraternal_plugin_api::{admission::NodeContext, login_access::LoginGrant};
-use infraternal_plugin_remote::node_permission::{Grant, Permission, Scope, Subject};
+use infraternal_plugin_remote::node_permission::{Grant, Scope, Subject};
 use infraternal_protocol::Frame;
 use openssl::sha::Sha256;
 use serde::Deserialize;
@@ -133,7 +133,7 @@ impl Terminals {
     /// open. A shell that ended is never opened again under the same id.
     async fn open(
         &self,
-        permission: &Permission,
+        expires_at: u64,
         person: Uuid,
         session: Uuid,
         account: Option<String>,
@@ -144,7 +144,7 @@ impl Terminals {
         self.attempted_opens
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let socket = sessions::rendezvous(&self.state, session.into_bytes());
-        let cell = self.opening(session, permission.expires_at, crate::node_service::now());
+        let cell = self.opening(session, expires_at, crate::node_service::now());
         cell.get_or_try_init(|| async {
             if ended(&socket)? {
                 return Err(refused("the session has ended"));
@@ -201,6 +201,50 @@ impl Terminals {
         Ok(())
     }
 
+    /// Open the one new shell a browser mesh link's grant names, or find it already open
+    /// (`crate::browser_peers`). The coordinator checked ownership, upgrade admission, the login
+    /// grant and the account when it opened the link, exactly as for a `terminal_open`
+    /// permission; this passes the same host checks (component admission, the account exists,
+    /// an ended shell never reopens).
+    ///
+    /// # Errors
+    /// Refuses as a direct open does.
+    #[cfg(feature = "remote")]
+    pub(crate) async fn open_for_browser(
+        &self,
+        person: Uuid,
+        session: Uuid,
+        account: Option<String>,
+        login: LoginGrant,
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<()> {
+        // The opening cell lives as long as a permission would: the link exists only while the
+        // coordinator keeps it, so the longest permission lifetime bounds the entry.
+        let expires_at = crate::node_service::now()
+            .saturating_add(infraternal_plugin_remote::node_permission::MAX_LIFETIME);
+        self.open(
+            expires_at,
+            person,
+            session,
+            account,
+            login,
+            Size { cols, rows },
+        )
+        .await
+    }
+
+    /// Check an attach-only browser mesh grant (`crate::browser_peers`): the shell of `session`
+    /// must already run here and not have ended, as for a signed `TerminalAttach` permission.
+    /// It never starts a shell.
+    ///
+    /// # Errors
+    /// Refuses as a direct attach does.
+    #[cfg(feature = "remote")]
+    pub(crate) fn attach_for_browser(&self, session: Uuid) -> io::Result<()> {
+        self.require_live(session)
+    }
+
     /// Refuse unless the shell of `session` is running on this host and has not ended.
     fn require_live(&self, session: Uuid) -> io::Result<()> {
         let socket = sessions::rendezvous(&self.state, session.into_bytes());
@@ -251,7 +295,7 @@ impl Terminals {
                     let size = serde_json::from_value(admitted.request.clone())
                         .map_err(|_| refused("a new terminal needs its size"))?;
                     self.open(
-                        &admitted.permission,
+                        admitted.permission.expires_at,
                         person,
                         *session,
                         account.clone(),

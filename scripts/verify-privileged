@@ -75,6 +75,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 # A test that runs longer than this is treated as hung and killed (with its
@@ -83,6 +84,14 @@ TEST_TIMEOUT_SECONDS = int(os.environ.get('VERIFY_PRIVILEGED_TEST_TIMEOUT', '900
 # Memory ceiling for one sandbox (tmpfs pages included), applied through a
 # systemd user scope when the user manager is reachable from this runner.
 SANDBOX_MEMORY_MAX = os.environ.get('VERIFY_PRIVILEGED_MEMORY_MAX', '4G')
+# The run's exit code when the user manager could not start its scope, so the
+# test never ran: an infrastructure failure, reported as INFRA, not as a test
+# failure (#798).
+SCOPE_UNAVAILABLE = 125
+# How long a run whose scope could not start waits for the user manager to
+# answer again before its one retry. A manager re-executing after a library
+# upgrade is back within seconds; this only bounds a manager that never is.
+SCOPE_RECOVERY_SECONDS = 60
 
 # Paths whose change needs the real-root TUN proof (the one TUN check the
 # one-uid sandbox cannot make). The row prints the requirement; the job runs
@@ -590,9 +599,63 @@ def run_sandboxed(command, environment, cwd, scratch, target, scope, capture=Fal
     A new session means no controlling terminal, so /dev/tty opens nothing.
     When `on_start` is provided, it runs immediately after `Popen` spawns the
     sandbox (after pre-start host sockets have already been snapshotted).
+
+    With a `scope`, the user manager must start that scope before anything
+    runs, and it can be briefly unreachable: it re-executes when the host
+    upgrades libc or systemd, and drops its bus meanwhile (#6332, #798). A
+    first command inside the scope touches a marker file, so a missing marker
+    after a failed run proves the scope never started and the test never ran.
+    Only that case waits for the manager (up to SCOPE_RECOVERY_SECONDS) and
+    retries once, logged as INFRA; if the scope still cannot start the result
+    is SCOPE_UNAVAILABLE. A run that started is never retried, whatever its
+    result.
     """
     timeout = TEST_TIMEOUT_SECONDS if timeout is None else timeout
-    argv = scope + sandboxed(command, environment, cwd, scratch, target, checkout=checkout)
+    inner = sandboxed(command, environment, cwd, scratch, target, checkout=checkout)
+    if not scope:
+        return _run_once(inner, capture, timeout, on_start)
+    for attempt in (1, 2):
+        marker = Path(scratch) / f'.scope-started-{uuid.uuid4().hex}'
+        argv = [*scope, '/bin/sh', '-c', ': > "$0" && exec "$@"', str(marker), *inner]
+        # `on_start` runs once: the retry reuses the same sandbox command, so the
+        # host-socket snapshot it was built from still predates whatever
+        # `on_start` created, and a second call would redo that (a bind would fail).
+        result = _run_once(argv, capture, timeout, on_start if attempt == 1 else None)
+        started = marker.exists()
+        marker.unlink(missing_ok=True)
+        if started or result.returncode in (0, 124):
+            return result
+        if attempt == 1:
+            print(f'privileged integration: INFRA: the user manager did not start this run\'s scope '
+                  f'(exit {result.returncode}); waiting up to {SCOPE_RECOVERY_SECONDS} s for it, '
+                  'then retrying once', flush=True)
+            if not wait_for_user_manager(scope, SCOPE_RECOVERY_SECONDS):
+                break
+    print('privileged integration: INFRA: the scope still could not start; the test did not run',
+          flush=True)
+    return subprocess.CompletedProcess(result.args, SCOPE_UNAVAILABLE, result.stdout, result.stderr)
+
+
+def wait_for_user_manager(scope, seconds, interval=1.0):
+    """Wait until `scope` (the `memory_scope()` prefix) starts `true` again; whether it did in time."""
+    deadline = time.monotonic() + seconds
+    while True:
+        # A manager that accepts the call but never answers must not outlast the bound.
+        try:
+            probe = subprocess.run([*scope, 'true'], capture_output=True,
+                                   timeout=max(1.0, deadline - time.monotonic()))
+            if probe.returncode == 0:
+                return True
+        except subprocess.TimeoutExpired:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        # sleep: poll the user manager until it answers again or the bound passes.
+        time.sleep(interval)
+
+
+def _run_once(argv, capture, timeout, on_start):
+    """Start `argv` once under the hang guard; the body of `run_sandboxed`."""
     process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, start_new_session=True,
                                preexec_fn=_die_with_parent, text=True,
                                stdout=subprocess.PIPE if capture else None,
@@ -1122,7 +1185,7 @@ def run(root, selected, target):
             command = listing_command(path, [*test_args, '--test-threads=1', '--nocapture'])
             result = run_sandboxed(command, environment, root / directory, scratch, target, scope,
                                    checkout=root)
-            verdict = 'TIMEOUT' if result.returncode == 124 else ('PASS' if result.returncode == 0 else 'FAIL')
+            verdict = {0: 'PASS', 124: 'TIMEOUT', SCOPE_UNAVAILABLE: 'INFRA'}.get(result.returncode, 'FAIL')
             print(f'=== [{index}/{len(runs)}] {label}: {verdict}', flush=True)
             if result.returncode:
                 failed.append(f'{label} ({verdict.lower()})')

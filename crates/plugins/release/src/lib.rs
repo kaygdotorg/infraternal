@@ -1,4 +1,9 @@
 //! Owns stable-by-default release settings, explicit edge opt-in and verified metadata as a removable server feature [16,198,201,226].
+/// The file next to `SHA256SUMS` holding its composite ML-DSA-65 + Ed25519 signature (#823,
+/// D434). The server checks it with `infraternal_sig::release`, which defines the same name.
+pub const SIGNATURE_FILE: &str = "SHA256SUMS.csig";
+/// The exact size of [`SIGNATURE_FILE`]: one raw composite signature.
+pub const SIGNATURE_BYTES: u64 = 3373;
 /// Switching to a staged release and the D295 undo (#211 S4).
 #[cfg(feature = "server")]
 pub mod apply;

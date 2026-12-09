@@ -517,19 +517,22 @@ rust_check_browser_core() {
 # compiles them; running them waits for those fixes.
 #
 # staging-trust bakes a staging signer into the build and refuses to build without
-# INFRATERNAL_STAGING_PUBLIC_KEY. The row makes one Ed25519 key per target directory
-# and deletes its private half at once, so the key cannot sign anything and the
-# path and contents stay the same between runs (a new key per run would recompile
-# the server every time). Nothing built here ships.
+# INFRATERNAL_STAGING_PUBLIC_KEY, one composite release trust line (#823). The row
+# makes one composite key per target directory with the offline `release_key` tool
+# and deletes its secret half at once, so the key cannot sign anything and the path
+# and contents stay the same between runs (a new key per run would recompile the
+# server every time). Nothing built here ships.
 rust_check_server_features() {
-    local keys key
+    local keys key target
+    target="$(realpath -m -- "${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}")" || return
     # The build script wants an absolute path.
-    keys="$(realpath -m -- "${CARGO_TARGET_DIR:-${VERIFY_TARGET_DIR:-target}}/staging-check")" || return
-    key="$keys/staging.pub"
+    keys="$target/staging-check"
+    key="$keys/staging.trust"
     if [[ ! -s "$key" ]]; then
         mkdir -p -m 0700 "$keys" || return
-        rm -f -- "$keys/staging" "$keys/staging.pub"
-        ssh-keygen -q -t ed25519 -N '' -C '' -f "$keys/staging" || return
+        rm -f -- "$keys/staging" "$key"
+        cargo build --quiet --locked -p infraternal-sig --example release_key || return
+        "$target/debug/examples/release_key" generate "$keys/staging" "$key" staging-check || return
         rm -f -- "$keys/staging"
     fi
     INFRATERNAL_STAGING_PUBLIC_KEY="$key" cargo check --locked -p infraternal-server --all-targets \
@@ -835,6 +838,10 @@ rust_lane_host() {
 # the workspace run builds neither. Its shim lib tests are the gate.
 rust_lane_host_shim_ppu() {
     rust_run_gate "shim process-per-user" cargo test --locked --package infraternal-shim --features process-per-user --lib
+    # The workspace clippy row never builds this feature set, so its lints went unchecked
+    # and 10 errors reached dev (T798-rust-rest, #798).
+    rust_run_gate "shim process-per-user clippy" cargo clippy --locked --package infraternal-shim \
+        --features process-per-user --lib --tests -- -D warnings
 }
 
 # Host lane, group 2.
@@ -899,7 +906,8 @@ rust_lane_scripts_release() {
     rust_run_gate "nightly latency run" python3 scripts/test-nightly-latency.py
     rust_run_gate "Traefik component manifest" python3 -m unittest discover -s scripts/release -p traefik_component_test.py
     rust_run_gate "release component publication" python3 scripts/release/test.py
-    rust_run_gate "release signer" bun test scripts/release/worker.test.ts
+    # The Worker signs with the shared composite signer as wasm (#823); build it first.
+    rust_run_gate "release signer" bash -c 'scripts/build-release-signer-wasm >/dev/null && bun test scripts/release/worker.test.ts'
 }
 
 # Scripts lane, group 2: formatting, lints, policy ratchets and the kits' own tests.

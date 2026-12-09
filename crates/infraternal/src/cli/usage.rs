@@ -82,10 +82,17 @@ fn server_elsewhere_result() -> CommandResult<Value> {
 /// person typed, which may be a pasted key, a URL with a password or a path: only `-x` (one
 /// letter) or `--` followed by a [`plain_word`] is repeated, never a `<…>` (#794). For other
 /// errors clap names its own definitions (`--server <SERVER>`, `<HOST>`), which are safe to
-/// show, still bounded to short names.
+/// show, still bounded to short names. A list placeholder from clap keeps its name without
+/// the `...` clap adds (`<TMUX-COMMAND>...` → `<TMUX-COMMAND>`, #797); typed text is never
+/// trimmed.
 fn argument_name(raw: &str, typed: bool) -> Option<String> {
     let first = raw.split_whitespace().next()?;
     let first = first.split('=').next()?;
+    let first = if typed {
+        first
+    } else {
+        first.strip_suffix("...").unwrap_or(first)
+    };
     let short =
         first.len() == 2 && first.starts_with('-') && first.as_bytes()[1].is_ascii_alphabetic();
     let long = first
@@ -414,6 +421,17 @@ mod tests {
     /// The headline for `args`.
     fn result_message(args: &[String], error: &clap::Error) -> String {
         result(&tree(), args, error).message
+    }
+
+    /// A list placeholder loses clap's `...`; a name with a space is not a placeholder at all.
+    #[test]
+    fn a_missing_list_argument_is_named_without_its_dots() {
+        assert_eq!(
+            super::argument_name("<TMUX-COMMAND>...", false),
+            Some("<TMUX-COMMAND>".to_owned())
+        );
+        assert_eq!(super::argument_name("<HOST>", false), Some("<HOST>".to_owned()));
+        assert_eq!(super::argument_name("TMUX COMMAND", false), None);
     }
 
     #[test]

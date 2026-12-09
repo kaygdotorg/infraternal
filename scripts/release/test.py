@@ -17,6 +17,15 @@ import zipfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def release_key_tool():
+    """The offline composite release key tool (#823), built once from this checkout into
+    the normal target folder; the isolated release copies get it via RELEASE_KEY_TOOL."""
+    target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target'))
+    subprocess.run(['cargo', 'build', '--quiet', '--locked', '-p', 'infraternal-sig', '--example', 'release_key'],
+                   cwd=ROOT, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), check=True)
+    return target / 'debug/examples/release_key'
 LICENSE_NOTICE_PATHS = (
     'licenses/libghostty-vt/README.md',
     'licenses/libghostty-vt/Unicode-3.0.txt',
@@ -328,7 +337,11 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True)
             public = key.with_suffix('.pub').read_text().split()
             (repo / 'release/allowed_signers').write_text('release@infraternal.com namespaces="infraternal-release" ' + ' '.join(public[:2]) + ' test\n')
-            # Only this isolated copy trusts the generated fixture key.
+            # And a throwaway composite key, the signature every binary checks (#823).
+            tool = release_key_tool()
+            composite = repo / 'composite-key'
+            subprocess.run([str(tool), 'generate', str(composite), str(repo / 'release/composite_signers'), 'test'], check=True)
+            # Only this isolated copy trusts the generated fixture keys.
             target = repo / 'target'
             bundle = target / 'releases' / version
             bundle.mkdir(parents=True)
@@ -390,7 +403,11 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                 signature = sums.with_suffix('.sig')
                 signature.unlink(missing_ok=True)
                 subprocess.run(['ssh-keygen', '-Y', 'sign', '-f', str(key), '-n', 'infraternal-release', str(sums)], check=True, capture_output=True)
+                composite_signature = sums.with_suffix('.csig')
+                composite_signature.unlink(missing_ok=True)
+                subprocess.run([str(tool), 'sign', str(composite), str(sums), str(composite_signature)], check=True)
                 store[version + '/SHA256SUMS'] = manifest
+                store[version + '/SHA256SUMS.csig'] = composite_signature.read_bytes()
                 store[version + '/SHA256SUMS.sig'] = signature.read_bytes()
             class Handler(http.server.BaseHTTPRequestHandler):
                 def log_message(self, *args):
@@ -474,7 +491,7 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
-            env = dict(os.environ, CARGO_TARGET_DIR=str(target), XDG_STATE_HOME=str(repo / 'state'), CLOUDFLARE_ACCOUNT_ID='fixture', R2_ACCESS_KEY_ID=ACCESS_KEY, R2_SECRET_ACCESS_KEY=SECRET_KEY, RELEASE_CALLER_TOKEN='fixture-caller+/~=', RELEASE_TEST_ORIGIN=f'http://127.0.0.1:{server.server_port}')
+            env = dict(os.environ, CARGO_TARGET_DIR=str(target), XDG_STATE_HOME=str(repo / 'state'), CLOUDFLARE_ACCOUNT_ID='fixture', R2_ACCESS_KEY_ID=ACCESS_KEY, R2_SECRET_ACCESS_KEY=SECRET_KEY, RELEASE_CALLER_TOKEN='fixture-caller+/~=', RELEASE_TEST_ORIGIN=f'http://127.0.0.1:{server.server_port}', RELEASE_KEY_TOOL=str(tool))
             env.pop('CLOUDFLARE_API_TOKEN', None)
             def run(script, requested=version):
                 return subprocess.run([str(repo / 'scripts/release' / script), requested], env=env, capture_output=True, text=True)
@@ -553,7 +570,7 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                 self.assertTrue(set(LICENSE_NOTICE_PATHS).issubset(signed_names), "signed release manifest omits engine or dependency notices")
                 published_names = {
                     key[len(version) + 1:] for key in store
-                    if key.startswith(version + '/') and key not in (version + '/SHA256SUMS', version + '/SHA256SUMS.sig')
+                    if key.startswith(version + '/') and key not in (version + '/SHA256SUMS', version + '/SHA256SUMS.sig', version + '/SHA256SUMS.csig')
                 }
                 self.assertTrue(set(LICENSE_NOTICE_PATHS).issubset(published_names), "published release objects omit engine or dependency notices")
                 downloaded_names = {
@@ -576,6 +593,12 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                 self.assertNotEqual(run('verify').returncode, 0)
                 self.assertNotEqual(run('verify', '999.999.999').returncode, 0)
                 self.assertNotEqual(run('publish', '999.999.999').returncode, 0)
+                store[version + '/infraternal-aarch64-musl'] = files['infraternal-aarch64-musl']
+                self.assertEqual(run('verify').returncode, 0)
+                # Only the OpenSSH Ed25519 signature: refused (#823).
+                composite_signature = store.pop(version + '/SHA256SUMS.csig')
+                self.assertNotEqual(run('verify').returncode, 0)
+                store[version + '/SHA256SUMS.csig'] = composite_signature
                 del store[version + '/SHA256SUMS.sig']
                 self.assertNotEqual(run('verify').returncode, 0)
             finally:

@@ -28,6 +28,9 @@ mod access_units;
 mod access_write;
 /// Kernel UID observations that verify session shutdown and report leftovers.
 mod account_processes;
+/// Browser mesh peers that end on this node: post-quantum responder, tunnel and terminal (#580).
+#[cfg(all(feature = "remote", target_os = "linux"))]
+pub mod browser_peers;
 #[path = "daemon_portable.rs"]
 pub mod control;
 /// Fuzz entry point for local control-socket messages and the Hello OS token (tests and `parser-checks` only).

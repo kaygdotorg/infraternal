@@ -296,6 +296,11 @@ impl Connection {
 struct Leg {
     connection: Connection,
     notices: mpsc::Sender<Notice>,
+    /// The one pair a browser stream's lease binds it to (`None` for hosts, which carry many).
+    /// A browser stream has no other use once that pair is unlinked, so the relay closes it then:
+    /// a browser that stopped reading must not keep its queued datagrams, and the sending node's
+    /// forwarding budget they hold, after its link is gone.
+    bound: Option<Token>,
 }
 
 /// A host can hold QUIC and TCP together. Both charge the same request and forwarding budgets.
@@ -690,10 +695,15 @@ impl Table {
 }
 
 /// A host whose notice queue is full is not reading its control stream;
-/// closing it is the only bounded choice.
+/// closing it is the only bounded choice. A browser stream whose one pair is unlinked is closed
+/// too: its writer may be blocked on a browser that stopped reading, and closing is what makes
+/// the stream drop its queue and release the sending node's forwarding budget.
 fn notify(host: &Leg, notice: Notice) {
+    let ends_bound_pair = matches!(notice, Notice::Unlinked { token } if host.bound == Some(token));
     if host.notices.try_send(notice).is_err() {
         host.connection.close(2, b"control queue full");
+    } else if ends_bound_pair {
+        host.connection.close(4, b"pair unlinked");
     }
 }
 
@@ -756,6 +766,18 @@ impl Shared {
         connection: &Connection,
         notices: mpsc::Sender<Notice>,
     ) -> bool {
+        self.register_bound(host, connection, notices, None)
+    }
+
+    /// [`Self::register`] for a carrier bound to one pair (`bound`), which the relay closes as
+    /// soon as that pair is unlinked (see [`Leg::bound`]).
+    fn register_bound(
+        &self,
+        host: HostId,
+        connection: &Connection,
+        notices: mpsc::Sender<Notice>,
+        bound: Option<Token>,
+    ) -> bool {
         let mut table = self.write();
         // The TLS admission check happens before the client sends its control hello. Recheck
         // under the table lock so `recheck()` cannot miss a host that is still opening that
@@ -789,6 +811,7 @@ impl Shared {
             entry.legs[slot] = Some(Leg {
                 connection: connection.clone(),
                 notices,
+                bound,
             });
         }
         true
@@ -1677,7 +1700,6 @@ impl StreamAcceptor {
         if remaining_secs <= 0 {
             return Err(LeaseError::Expired);
         }
-        let lease_deadline = Duration::from_secs(u64::try_from(remaining_secs).unwrap_or(1));
         let bound_token = Token(payload.pair_token);
         let expected_target = payload.target_host_id;
 
@@ -1690,7 +1712,7 @@ impl StreamAcceptor {
             datagrams,
             close,
         };
-        if !shared.register(payload.peer_id, &connection, notices) {
+        if !shared.register_bound(payload.peer_id, &connection, notices, Some(bound_token)) {
             return Ok(());
         }
         drop(permit);
@@ -1748,7 +1770,9 @@ impl StreamAcceptor {
         tokio::select! {
             _ = io => {}
             _ = closing.changed() => {}
-            () = tokio::time::sleep(lease_deadline) => {}
+            // The lease bounds admission only: an admitted stream lives until the browser closes
+            // it, its session is revoked, or the relay closes it. D416: a working connection does
+            // not stop because its grant aged; sign-out and revocation still end it here.
             _ = revoked.wait_for(|is_revoked| *is_revoked) => {}
         }
         Ok(())
@@ -1827,12 +1851,18 @@ impl LocalRelayPeer {
 
     /// Forward one `WireGuard` ciphertext datagram with async backpressure to stream peers.
     pub async fn send_datagram_async(&self, link_id: LinkId, ciphertext: &[u8]) -> bool {
-        let mut frame = Vec::with_capacity(wire::HEADER + ciphertext.len());
-        frame.extend_from_slice(&link_id.0.to_be_bytes());
-        frame.extend_from_slice(ciphertext);
-        self.shared
-            .forward_async(self.id, bytes::Bytes::from(frame))
-            .await
+        self.sender().send_datagram_async(link_id, ciphertext).await
+    }
+
+    /// A handle that forwards this peer's datagrams from other tasks, so one slow link can wait
+    /// for its own room while the peer keeps receiving and serving its other links. It forwards
+    /// only while this peer is registered and only over links this peer is part of.
+    #[must_use]
+    pub fn sender(&self) -> LocalRelaySender {
+        LocalRelaySender {
+            shared: Arc::clone(&self.shared),
+            id: self.id,
+        }
     }
 
     /// Wait for the next control notice (`Linked` / `Unlinked`), or `None` if closed.
@@ -1859,6 +1889,28 @@ impl LocalRelayPeer {
             packet = self.datagrams.recv() => packet.map(LocalRelayEvent::Datagram),
             _ = self.closing.changed() => None,
         }
+    }
+}
+
+/// The sending half of a [`LocalRelayPeer`], cloneable into per-link tasks
+/// ([`LocalRelayPeer::sender`]). It carries no authority of its own: the relay checks every
+/// datagram against the peer's links, and once the peer is dropped nothing it sends is forwarded.
+#[derive(Clone)]
+pub struct LocalRelaySender {
+    shared: Arc<Shared>,
+    id: ConnectionId,
+}
+
+impl LocalRelaySender {
+    /// Forward one `WireGuard` ciphertext datagram over `link_id`, waiting for the receiving
+    /// leg's room (no silent drop). Returns `false` once the link ended or the target closed.
+    pub async fn send_datagram_async(&self, link_id: LinkId, ciphertext: &[u8]) -> bool {
+        let mut frame = Vec::with_capacity(wire::HEADER + ciphertext.len());
+        frame.extend_from_slice(&link_id.0.to_be_bytes());
+        frame.extend_from_slice(ciphertext);
+        self.shared
+            .forward_async(self.id, bytes::Bytes::from(frame))
+            .await
     }
 }
 
@@ -2319,6 +2371,138 @@ mod browser_relay_tests {
 
         drop(client);
         server_task.await.unwrap().unwrap();
+    }
+
+    /// Admit one browser for `pair_token` on a 2 KiB carrier (so it stalls as soon as it stops
+    /// reading); return its client end, its serving task and its link id.
+    async fn stalled_capable_browser(
+        acceptor: &StreamAcceptor,
+        issuer: &BrowserLeaseIssuer,
+        node: HostId,
+        pair_token: [u8; 16],
+        peer: HostId,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<Result<(), crate::browser_lease::LeaseError>>,
+        LinkId,
+    ) {
+        let secret = random_connection_secret().unwrap();
+        let scope = BrowserAdmissionScope {
+            account_id: [0x17; 16],
+            session_id: [0x1d; 16],
+        };
+        let (_, lease_wire) = issuer
+            .issue(
+                scope.account_id,
+                scope.session_id,
+                node,
+                pair_token,
+                peer,
+                [0x48; 32],
+                proof_commitment(&secret),
+                60,
+            )
+            .unwrap();
+        let verifier = Arc::new(issuer.verifier());
+        let (mut client, mut server_carrier) = tokio::io::duplex(2 * 1024);
+        let server_acceptor = acceptor.clone();
+        let server_task = tokio::spawn(async move {
+            let (_revoked_tx, revoked_rx) = watch::channel(false);
+            server_acceptor
+                .serve_browser(
+                    &mut server_carrier,
+                    "192.0.2.14".parse().unwrap(),
+                    &verifier,
+                    scope,
+                    revoked_rx,
+                    || {},
+                )
+                .await
+        });
+        let link_id = admit_and_link(&mut client, &lease_wire, &secret, Token(pair_token)).await;
+        (client, server_task, link_id)
+    }
+
+    /// The node's forwarding budget units still held by queued datagrams.
+    fn host_budget_in_use(acceptor: &StreamAcceptor, host: HostId) -> usize {
+        acceptor.0.read().hosts.get(&host).map_or(0, |entry| {
+            entry.datagrams.queued_units.load(Ordering::Acquire)
+        })
+    }
+
+    /// A browser that stopped reading, whose pair its node then unlinks, is closed at once: its
+    /// queued datagrams are dropped and the node's forwarding budget they held comes back, so
+    /// stalled browsers cannot pile up until healthy pairs on that node starve. Before, the
+    /// relay only queued `Unlinked` behind the stalled writer and the stream (and its share of
+    /// the node's 4 MiB budget) lived on until the browser's socket died.
+    #[tokio::test]
+    async fn unlinking_a_stalled_browser_closes_it_and_releases_its_host_budget() {
+        let acceptor = StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true));
+        let issuer = BrowserLeaseIssuer::generate([5; 16], "relay.test".to_owned()).unwrap();
+        let node = HostId([0x26; 16]);
+        let (stalled_token, healthy_token) = ([0x71; 16], [0x72; 16]);
+        let node_peer = acceptor.attach_local_peer(node).unwrap();
+        assert!(node_peer.link(Token(stalled_token)));
+        assert!(node_peer.link(Token(healthy_token)));
+        let (_stalled_client, stalled_task, stalled_link) =
+            stalled_capable_browser(&acceptor, &issuer, node, stalled_token, HostId([0x37; 16]))
+                .await;
+        let (mut healthy_client, healthy_task, healthy_link) =
+            stalled_capable_browser(&acceptor, &issuer, node, healthy_token, HostId([0x38; 16]))
+                .await;
+
+        // Fill the stalled browser's path until the sender blocks on its backpressure.
+        let sender = node_peer.sender();
+        let filler = tokio::spawn(async move {
+            while sender
+                .send_datagram_async(stalled_link, &[0xaa; 1_024])
+                .await
+            {}
+        });
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            host_budget_in_use(&acceptor, node) > 0,
+            "the stalled browser holds part of the node's budget"
+        );
+
+        assert!(node_peer.unlink(Token(stalled_token)));
+        tokio::time::timeout(Duration::from_secs(2), stalled_task)
+            .await
+            .expect("an unlinked stalled browser is closed promptly")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), filler)
+            .await
+            .expect("the blocked send ends with the link")
+            .unwrap();
+        assert_eq!(
+            host_budget_in_use(&acceptor, node),
+            0,
+            "the node's budget is released"
+        );
+
+        // A healthy browser on the same node keeps flowing.
+        assert!(
+            node_peer
+                .send_datagram_async(healthy_link, b"still flowing")
+                .await
+        );
+        match tokio::time::timeout(Duration::from_secs(2), Frame::read(&mut healthy_client))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Frame::Datagram(bytes) => {
+                let (id, body) = wire::split(&bytes).unwrap();
+                assert_eq!(id, healthy_link);
+                assert_eq!(body, b"still flowing");
+            }
+            Frame::Control(_) => panic!("expected the healthy browser's datagram"),
+        }
+        drop(healthy_client);
+        healthy_task.await.unwrap().unwrap();
     }
 
     /// Verify live revocation terminates an already-admitted browser relay stream immediately.

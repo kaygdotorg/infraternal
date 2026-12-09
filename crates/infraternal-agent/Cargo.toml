@@ -16,7 +16,7 @@ native-streams = ["infraternal-plugin-api/native-streams", "infraternal-link/nat
 desktop = ["native-streams", "dep:infraternal-plugin-desktop", "infraternal-shim/desktop-user"]
 # Linux log sources and the SQLite logs role are part of the mesh-enabled build.
 logs = ["dep:infraternal-plugin-logs"]
-remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-roots", "infraternal-plugin-api/name-lookup", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/agent", "infraternal-link/quic", "infraternal-link/public-https-tls12", "dep:openssl", "dep:tokio-openssl", "dep:quinn", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:url", "dep:zeroize"]
+remote = ["infraternal-plugin-api/native-wire", "infraternal-plugin-api/tls-roots", "infraternal-plugin-api/name-lookup", "dep:infraternal-plugin-remote", "infraternal-plugin-remote/agent", "infraternal-link/quic", "infraternal-link/public-https-tls12", "dep:openssl", "dep:tokio-openssl", "dep:quinn", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:url", "dep:zeroize", "dep:infraternal-browser-peer", "dep:infraternal-sig"]
 default = ["plugin-host-facts"]
 plugin-host-facts = ["dep:infraternal-plugin-host-facts"]
 
@@ -54,6 +54,10 @@ futures-util = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
+# The browser mesh peer's tunnel, post-quantum responder and node identity key (#580, D434).
+# Pure Rust (D457): the browser build of the same crate has no C compiler either.
+infraternal-browser-peer = { workspace = true, optional = true }
+infraternal-sig = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 infraternal-plugin-logs = { path = "../plugins/logs", version = "0.1.0", optional = true }

@@ -561,3 +561,55 @@ async fn an_attach_is_checked_against_the_accounts_the_shell_runs_as() {
         .unwrap();
     assert!(fixture.ask(fixture.host, Some(session)).await.is_ok());
 }
+
+/// A browser mesh link that opens a new shell records the account it runs as, exactly as a
+/// signed open does, so the same person can attach it again (a mesh wake) when their rules
+/// allow only named accounts (#580). Without the record the attach read an unknown account,
+/// which only any-account allows, and was refused.
+#[cfg(feature = "ssh")]
+#[tokio::test]
+async fn a_mesh_open_records_its_account_so_a_named_account_person_can_reattach() {
+    let fixture = Fixture::new().await;
+    // The person may become only their own named account, the one a new shell resolves to.
+    sqlx::query("DELETE FROM login_rules WHERE subject=?")
+        .bind(fixture.person.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO login_rules (subject, account_kind, account, host_id, created_at) VALUES (?, 'named', 'kayg', NULL, unixepoch())")
+        .bind(fixture.person.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let person = fixture.person.to_string();
+    let opened = browser_terminal(&fixture.state, &person, TOKEN, fixture.host, None)
+        .await
+        .unwrap();
+    assert!(opened.opens);
+    assert_eq!(opened.account.as_deref(), Some("kayg"));
+    let ends = fixture.hosts.grant_keys().ends();
+    assert_eq!(
+        ends.shell_account(opened.session).await,
+        Ok(Some(Some("kayg".to_owned()))),
+        "the new shell's account is on record"
+    );
+    // The node's census has reported the shell, which places it on this machine.
+    sqlx::query("UPDATE terminal_sessions SET remote_host_id=? WHERE id=?")
+        .bind(fixture.host.as_bytes().as_slice())
+        .bind(opened.session.as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let attached = browser_terminal(
+        &fixture.state,
+        &person,
+        TOKEN,
+        fixture.host,
+        Some(opened.session),
+    )
+    .await
+    .unwrap();
+    assert!(!attached.opens, "a wake attaches, it never opens again");
+    assert_eq!(attached.session, opened.session);
+    assert_eq!(attached.account.as_deref(), Some("kayg"));
+}
