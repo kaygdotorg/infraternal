@@ -389,7 +389,10 @@
 @media (pointer: coarse) { .sh-root .ui-row-card > .ui-setting { min-height: var(--sh-row-two); } }
 /* The size of a touch label is the body size, whatever the control. */
 .sh-root[data-phone] :is(.ui-kv-key, .cl-colour-label, .ui-setting-title, .ui-select-label) { font-size: var(--text-body); }
-.sh-root[data-phone] :is(.ui-kv-value, .sh-dock-name, .sh-column .ui-tab, .ui-select) { font-size: var(--text-secondary); }
+/* A row's trailing value is the label's size on a touch screen and recedes by colour alone (owner, 2026-12-09, #691: "17 px, like
+   iOS"). The 15 px value beside a 17 px label read as small print. Sub-lines under a row's name keep the secondary size. */
+.sh-root[data-phone] :is(.ui-kv-value, .ui-grouped-trailing) { font-size: var(--text-body); line-height: var(--sh-lh-row); }
+.sh-root[data-phone] :is(.sh-dock-name, .sh-column .ui-tab, .ui-select) { font-size: var(--text-secondary); }
 .sh-root[data-phone] .sh-content:not(:has(.ui-theme-strip)) { touch-action: pan-y; }
 /* A phone's page only pans up and down (J1751, owner: a thin strip of the background at the right edge, and a two-finger sideways drag showing the background). The shared guard
    gives every element `pan-x pan-y`, which lets a two-finger sideways drag pan the page itself on iOS. The shell's boxes say `pan-y`; a box that scrolls sideways on its own
