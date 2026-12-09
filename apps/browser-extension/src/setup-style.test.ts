@@ -20,10 +20,14 @@ test("the page's stylesheet is the product's own regions and sign-in card, verba
   for (const piece of ['"Maple Mono NF"', "--ui-size-title:", ".ui-overlay-surface", '[data-focus-ring="on"]']) expect(css).toContain(piece);
 });
 
-test("a missing or doubled region marker fails the build instead of shipping a page without it (#784)", () => {
+test("a missing, doubled or empty region fails the build instead of shipping a page without it (#784)", () => {
   expect(() => region("a { }", "tokens", "x.css")).toThrow('x.css must mark the region "tokens" exactly once');
   const twice = "/* @shared t { */ a /* } @shared t */ /* @shared t { */ b /* } @shared t */";
   expect(() => region(twice, "t", "x.css")).toThrow("exactly once");
+  const endTwice = "/* @shared t { */ a { } /* } @shared t */ b { } /* } @shared t */";
+  expect(() => region(endTwice, "t", "x.css")).toThrow("exactly once");
+  expect(() => region("/* @shared t { */ /* moved away */ \n /* } @shared t */", "t", "x.css")).toThrow('x.css region "t" holds no rules');
+  expect(region("/* @shared t { */ a { } /* } @shared t */", "t", "x.css")).toContain("a { }");
 });
 
 test("the page's own stylesheet restates no token and no product component (#784)", () => {

@@ -22,13 +22,19 @@ import { join } from "node:path";
 /** This package's folder, so the paths work from any working directory. */
 const here = import.meta.dir;
 
-/** One marked region of `css` (named `from` in errors), markers included. */
+/**
+ * One marked region of `css` (named `from` in errors), markers included. Each marker must appear exactly once, the end
+ * after the start, and the region must hold at least one rule: a stray, doubled or emptied region fails the build.
+ */
 export function region(css: string, name: string, from: string): string {
   const start = `/* @shared ${name} { */`;
   const end = `/* } @shared ${name} */`;
   const i = css.indexOf(start);
   const j = css.indexOf(end);
-  if (i < 0 || j < i || css.indexOf(start, i + 1) >= 0) throw new Error(`${from} must mark the region "${name}" exactly once`);
+  if (i < 0 || j < i || css.indexOf(start, i + 1) >= 0 || css.indexOf(end, j + 1) >= 0) {
+    throw new Error(`${from} must mark the region "${name}" exactly once`);
+  }
+  if (!compact(css.slice(i + start.length, j))) throw new Error(`${from} region "${name}" holds no rules`);
   return css.slice(i, j + end.length);
 }
 
