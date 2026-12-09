@@ -206,6 +206,11 @@ pub(crate) fn guide(
             return Outcome::Cancelled;
         }
         probe.request(permission);
+        // The request can block while macOS's prompt is up; a cancel then must not run another
+        // check of the capture app.
+        if probe.stopped() {
+            return Outcome::Cancelled;
+        }
         if probe.state(permission) == State::Allowed {
             out(Line::Done(copy::granted(permission)));
             return Outcome::Granted;
@@ -775,6 +780,20 @@ mod tests {
         assert_eq!(outcome, Outcome::Cancelled);
         assert_eq!(lines, Vec::<Line>::new());
         assert_eq!(script.calls, ["state screen_recording"]);
+
+        // A cancel while macOS's prompt was up: nothing more is read, opened or shown.
+        let mut script = Script::new(&[State::Off], 5);
+        script.cancel_after = Some(2);
+        let (outcome, lines) = run(Permission::ScreenRecording, Some(26), &mut script);
+        assert_eq!(outcome, Outcome::Cancelled);
+        assert_eq!(
+            lines,
+            [Line::Next(copy::why(Permission::ScreenRecording).into())]
+        );
+        assert_eq!(
+            script.calls,
+            ["state screen_recording", "request screen_recording"]
+        );
 
         let mut script = Script::new(&[State::Off], 5);
         // state, request, state, open, state, then the wait sees the cancel.

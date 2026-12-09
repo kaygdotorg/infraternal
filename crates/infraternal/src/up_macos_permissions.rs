@@ -247,21 +247,20 @@ pub(super) async fn guide_local_network(
     state: &Path,
     cancelled: &Cancellation,
 ) -> io::Result<Option<LocalNetwork>> {
-    let stop = Arc::new(AtomicBool::new(false));
     let file = state.join(macos_local_network::STATE_FILE);
+    // The signal handler sets this flag itself, so the blocking guide sees a cancel before its
+    // next step even while this task is not polled.
     let mut probe = MacProbe {
         local_network: file.clone(),
         capture: None,
         deadline: Instant::now(),
-        stop: Arc::clone(&stop),
+        stop: cancelled.flag(),
     };
     let task = tokio::task::spawn_blocking(move || {
         guide_on_terminal(&[Permission::LocalNetwork], &mut probe);
     });
-    if let Err(error) = cancelled.during(task).await {
-        stop.store(true, Ordering::Release);
-        return Err(error);
-    }
+    // A panic inside the guide loses only its lines; the agent's own state below still answers.
+    let _ = cancelled.during(task).await?;
     Ok(fs::read_to_string(file)
         .ok()
         .and_then(|text| LocalNetwork::from_word(&text)))
@@ -278,8 +277,8 @@ pub(super) async fn offer_capture(paths: &Paths, json_output: bool, cancelled: &
         return;
     }
     let guided = guided(json_output);
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut probe = MacProbe::new(paths, Arc::clone(&stop));
+    // The signal handler sets this flag itself; the blocking guide checks it before each step.
+    let mut probe = MacProbe::new(paths, cancelled.flag());
     if probe.capture.is_none() {
         return;
     }
@@ -329,10 +328,8 @@ pub(super) async fn offer_capture(paths: &Paths, json_output: bool, cancelled: &
     let task = tokio::task::spawn_blocking(move || {
         guide_on_terminal(&missing, &mut probe);
     });
-    if cancelled.during(task).await.is_err() {
-        // The blocking thread sees this before its next step and stops there.
-        stop.store(true, Ordering::Release);
-    }
+    // A cancel already reached the guide through the shared flag; nothing is left to do here.
+    let _ = cancelled.during(task).await;
 }
 
 /// `infraternal permissions`: on a terminal, guides each permission that is off; otherwise, and
@@ -348,6 +345,8 @@ pub(crate) fn run_command(json_output: bool) -> ExitCode {
             return emit(result, json_output, exit);
         }
     };
+    // This command installs no signal handler, so Ctrl-C ends the process at once and nothing
+    // ever sets this flag.
     let mut probe = MacProbe::new(&paths, Arc::new(AtomicBool::new(false)));
     let capture = probe.capture.is_some();
     if guided(json_output) {
