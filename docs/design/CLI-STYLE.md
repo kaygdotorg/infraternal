@@ -14,6 +14,7 @@ Use this small set of symbols. Put a symbol before the word or action it describ
 | State | `●` | Show the word without a symbol. |
 | Waiting | `…` | Show the word without a symbol. |
 | Next action | `→` | `->` |
+| Question | `?` | Show the question without a symbol. |
 
 Long work uses one progress line on terminal stderr. It starts after 300 ms,
 uses the next-action arrow, and cycles its final dots as `.`, `..`, and `...`.
@@ -36,9 +37,12 @@ An empty `NO_COLOR` value has no effect.
 
 ## Color
 
-Use color for state words and for values with a known role. Keep ordinary prose,
-headings, and next actions uncolored. A word keeps its color when it appears in
-a sentence or a table. Color does not replace the state word or the state mark.
+Use color for state words and for values with a known role. Keep ordinary prose
+uncolored. A state word is colored only where it *is* the state: a state cell,
+a state field, or a value that is exactly the state word. Inside a sentence it
+keeps the text color, so "Part of this host's setup is not running" never shows
+*running* in green (#833). Color does not replace the state word or the state
+mark.
 
 | Role | Truecolor | ANSI light / dark | Examples |
 | --- | --- | --- | --- |
@@ -107,15 +111,57 @@ color when the output is not a terminal, `TERM=dumb`, the locale is not UTF-8,
 or `NO_COLOR` is non-empty. CI uses the 16-color palette but turns off truecolor,
 progress, and OSC 8 links.
 
-The palette has no dim role. Keep state marks, state words, names, sizes,
-addresses, paths, errors, and next actions at full contrast. Keep ordinary
-prose uncolored.
+The *label* tone (#833, owner 2026-12-09) mutes what frames a value rather
+than the value itself: labels in label/value blocks, uppercase table headers,
+table and card frames, sub-headings inside a body, and the default hint of a
+question such as `(y/N)`. Truecolor uses grey `#767676`, which measures 4.54:1
+on white and 4.62:1 on black. Terminals without truecolor use SGR 2 (faint),
+whose contrast depends on the theme; check it on macOS Terminal.app when the
+look changes. Keep state marks, state words, names, sizes, addresses, paths,
+errors, and values at full contrast.
 
 `NO_COLOR` is an established convention for disabling ANSI color. `FORCE_COLOR`
 is a separate, informal convention that can force color in pipes. This CLI does
 not implement `FORCE_COLOR`; the approved plain-output rule takes priority.
 `COLORTERM` identifies terminals that request truecolor. The 16-color values
 remain the fallback when that capability is absent.
+
+## Modern output (#833, owner approved 2026-12-09)
+
+The owner asked for "the CLI like modern output style with good formatting and
+colours everywhere" and approved this look from before/after screenshots.
+
+- **Headline.** The answer or question line after its mark is bold (SGR 1). It
+  takes weight, not color; only its mark is colored.
+- **Indentation.** Detail blocks sit under their headline, indented two spaces.
+  Labels are padded to the longest label plus two spaces. One blank line
+  separates the headline, each block, and the next actions.
+- **Literals.** Something to type or compare is bold: a command in a next
+  action, an approval code, a release ID.
+- **Next actions.** The `→` takes the attention color; the action text stays
+  plain, and a command in it is bold.
+- **Links.** A visible HTTP or HTTPS URL is underlined in the name color and
+  carries OSC 8 where the terminal check allows. A URL inside a sentence or a
+  value stays where it is. A *call-to-action* URL (approve, open, sign in) goes
+  in its own small card: a frame around only the link, one space on each side
+  and nothing after it, so a double-click or a drag selects just the URL. A
+  card wider than the terminal prints the bare URL instead. Without Unicode
+  the card uses `+`, `-` and `|`. Owner, verbatim: "the link should be in its
+  own ascii card / only the links that are calling to action btw, not in-line
+  links that are really part of a sentence."
+  Keeping sentence URLs inline means no copy changes around them: "Add this
+  Mac to https://…", "Could not reach https://…" and the `Server` row keep
+  their words (Q6, owner 2026-12-09: "5 and 6 agreed").
+- **Questions.** A question starts with the `?` mark in the attention color,
+  the question in bold, then the default in the label tone: `? Continue? (y/N)`.
+  A typed-word confirmation shows the word in the failure color. Every yes/no
+  and type-a-word question goes through the shared helper.
+- **Tables.** The approved bordered shape stays. The frame and the uppercase
+  header take the label tone. A state cell shows its mark before its word, such
+  as `● running` or `✗ failed`.
+- **One implementation per language.** Rust output goes through
+  `infraternal_plugin_api::present` and the CLI result renderer. The POSIX
+  installer has one helper block with the same detection order.
 
 ## Terminal detection
 
@@ -171,6 +217,8 @@ next action when one is available.
 - Disable state symbols, Unicode frames, and ANSI color for pipes, dumb or
   missing terminal metadata, non-UTF-8 locales, and non-empty `NO_COLOR`.
 - Use the role-color table for state words, names, sizes, addresses, and paths.
+- Use the label tone for labels, table headers, frames, and question hints.
+- Put call-to-action URLs in their own link card; keep sentence URLs inline.
 - Check the truecolor accents against light and dark terminal backgrounds.
 - Keep `--json` byte-for-byte compatible at the schema and field level.
 - Keep errors in plain language and include a concrete next action when it is

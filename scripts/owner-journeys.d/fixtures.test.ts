@@ -8,9 +8,11 @@
 import { expect, test } from "bun:test";
 import { JOIN_MACHINE_KEY, JOIN_READY } from "./fixtures";
 
-test("the machine key is read from the CLI's column and from the older colon form", () => {
+test("the host key is read from the CLI column, in color, and from the older machine-key forms", () => {
   expect("Code         abcdefghijklmnop\r\nMachine key  G58R 7rfQ bUX9 7CaV\r\n".match(JOIN_MACHINE_KEY)?.[1]).toBe("G58R 7rfQ bUX9 7CaV");
   expect("Machine key: C+R8 qNae yqTD XWT/".match(JOIN_MACHINE_KEY)?.[1]).toBe("C+R8 qNae yqTD XWT/");
+  expect("  Code      abcdefghijklmnop\r\n  Host key  G58R 7rfQ bUX9 7CaV\r\n".match(JOIN_MACHINE_KEY)?.[1]).toBe("G58R 7rfQ bUX9 7CaV");
+  expect("  \x1b[2mHost key\x1b[0m  G58R 7rfQ bUX9 7CaV\r\n".match(JOIN_MACHINE_KEY)?.[1]).toBe("G58R 7rfQ bUX9 7CaV");
 });
 
 test("a finished join is recognised in the current and older wording", () => {

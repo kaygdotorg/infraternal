@@ -744,7 +744,13 @@ pub(crate) async fn run(
             let refreshed = invoke_sudo(sudo, &[], json_output, cancelled).await;
             if cancelled.received().is_some() {
                 if refreshed.is_ok() {
-                    eprintln!("The system-mode update finished and the service remains installed.");
+                    eprintln!(
+                        "{}",
+                        crate::cli::output::stderr_status(
+                            infraternal_plugin_api::present::Glyph::Done,
+                            "The system-mode update finished and the service remains installed."
+                        )
+                    );
                 }
                 return Err(Failure::Failed);
             }
@@ -841,7 +847,7 @@ pub(crate) async fn run(
         .await
         .unwrap_or(Err(Failure::Failed));
     let (mut invitation, key_pkcs8, key_digest, fingerprint, short_key) =
-        approved.inspect_err(|_| eprintln!("No system service was installed."))?;
+        approved.inspect_err(|_| eprintln!("{}", nothing_installed()))?;
     let payload = encode_handoff(&invitation.0, &key_pkcs8, &key_digest, &admin_rules)?;
     #[cfg(all(target_os = "linux", feature = "plugin-ssh"))]
     let retire = match old {
@@ -854,7 +860,13 @@ pub(crate) async fn run(
     let installed = invoke_sudo(sudo, &payload, json_output, cancelled).await;
     if cancelled.received().is_some() {
         if installed.is_ok() {
-            eprintln!("The installation finished and the system service remains installed.");
+            eprintln!(
+                "{}",
+                crate::cli::output::stderr_status(
+                    infraternal_plugin_api::present::Glyph::Done,
+                    "The installation finished and the system service remains installed."
+                )
+            );
         }
         return Err(Failure::Failed);
     }
@@ -1193,7 +1205,13 @@ pub(crate) async fn settle_join<E>(
     if finished.is_err() {
         let host = host.simple().to_string();
         if crate::remote::retire_unfinished_install(data, &host).await {
-            eprintln!("Removed this host from the server.");
+            eprintln!(
+                "{}",
+                crate::cli::output::stderr_status(
+                    infraternal_plugin_api::present::Glyph::Done,
+                    "Removed this host from the server."
+                )
+            );
         } else {
             eprintln!(
                 "The server may still list this host. In the web app, open the command palette and choose Forget for it, or Remove host first if it shows offline."
@@ -1314,6 +1332,14 @@ fn needs_terminal(origin: &str, json_output: bool) -> ExitCode {
     )
 }
 
+/// The line that tells the person a stopped join left nothing behind, with the state mark.
+fn nothing_installed() -> String {
+    crate::cli::output::stderr_status(
+        infraternal_plugin_api::present::Glyph::State,
+        "No system service was installed.",
+    )
+}
+
 /// Print the link and matching codes on the interactive stream used for approval.
 fn print_approval(
     json_output: bool,
@@ -1324,8 +1350,6 @@ fn print_approval(
     use infraternal_plugin_api::present;
     let options =
         crate::cli::output::RenderOptions::detect(approval_display_is_terminal(json_output));
-    let details = format!("Code         {user_code}\nMachine key  {short_key}");
-    let codes = present::panel(&details, 0, options.usable_width(), options.terminal);
     let qr = if options.terminal {
         let qr = approval_qr(link)?;
         if qr
@@ -1345,11 +1369,17 @@ fn print_approval(
     } else {
         String::new()
     };
-    let link = present::style_role_value(link, present::ColorRole::Address, options.color);
-    let link = present::hyperlink_urls(&link, options.hyperlinks);
-    let out = format!(
-        "Open this link to approve the host with your passkey.\n{link}\n\n{codes}\n{qr}\n\n"
+    // "Host key", never "machine": a computer a person manages is a host (J1958).
+    let approval = crate::cli::output::render_approval(
+        "Open this link to approve the host with your passkey.",
+        link,
+        &[
+            ("Code", user_code.to_owned()),
+            ("Host key", short_key.to_owned()),
+        ],
+        options,
     );
+    let out = format!("{approval}\n{qr}\n\n");
     let write = |stream: &mut dyn Write| {
         stream
             .write_all(out.as_bytes())
@@ -1762,7 +1792,7 @@ async fn invoke_sudo(
     cancelled: &Cancellation,
 ) -> Result<(), Failure> {
     if cancelled.received().is_some() {
-        eprintln!("No system service was installed.");
+        eprintln!("{}", nothing_installed());
         return Err(Failure::Failed);
     }
     system_elevation_prompt().print_to_stderr(json_output);
@@ -1811,7 +1841,7 @@ async fn run_sudo_helper(
             return Ok(());
         }
         if !installation_started {
-            eprintln!("No system service was installed.");
+            eprintln!("{}", nothing_installed());
         }
         if code == Failure::Permission.exit_code()
             && let Some(reason) = parse_reason_marker(&output)
@@ -1822,10 +1852,14 @@ async fn run_sudo_helper(
     }
     if installation_started {
         eprintln!(
-            "The system installer did not confirm cleanup. Check the local installation before retrying."
+            "{}",
+            crate::cli::output::stderr_status(
+                infraternal_plugin_api::present::Glyph::Failed,
+                "The system installer did not confirm cleanup. Check the local installation before retrying."
+            )
         );
     } else {
-        eprintln!("No system service was installed.");
+        eprintln!("{}", nothing_installed());
     }
     if status.code() == Some(1) && sent.is_ok() {
         Err(Failure::SudoDenied)
