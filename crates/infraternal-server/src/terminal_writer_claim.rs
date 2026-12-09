@@ -28,7 +28,11 @@ use crate::auth::Auth;
 use infraternal_db::rusqlite::{OptionalExtension, Transaction, params};
 
 /// Whether the login session (identified by its token hash) is live and unlocked.
-const SQL_AUTHORITY: &str = "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>unixepoch())";
+const SQL_AUTHORITY: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+    crate::auth::primary_address!(),
+    " AND user_id=? AND unlocked=1 AND expires>unixepoch())"
+);
 
 /// Whether this socket already holds a writer row for the stream.
 const SQL_EXISTS: &str =

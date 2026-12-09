@@ -495,12 +495,15 @@ impl Auth {
         // The handoff carries the old session over as it was: live (it was unlocked), with
         // the same deadline and the same last passkey tap. A handoff is not a tap, so it
         // must never open or extend an admin window.
-        sqlx::query("UPDATE sessions SET unlocked=1,fresh=?,expires=? WHERE token_hash=?")
-            .bind(fresh)
-            .bind(expires)
-            .bind(hash(&token))
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(concat!(
+            "UPDATE sessions SET unlocked=1,fresh=?,expires=? WHERE token_hash=? AND ",
+            crate::auth::primary_address!()
+        ))
+        .bind(fresh)
+        .bind(expires)
+        .bind(hash(&token))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         self.sessions_ended();
         Ok(token)

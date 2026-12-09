@@ -85,6 +85,7 @@ pub(crate) use crypto::{hash, session_incarnation};
 #[cfg(feature = "remote")]
 pub(crate) use http::cookie as session_cookie_from_headers;
 pub use sessions::Session;
+pub(crate) use sessions::primary_address;
 #[cfg(feature = "secrets")]
 pub(crate) use sessions::require_live_session_rusqlite;
 use sessions::{insert_session, require_live_session_tx};
@@ -101,6 +102,9 @@ mod migration_data_tests;
 /// Timestamp ordering and strict upgrade-history regression tests [D347].
 #[cfg(test)]
 mod migration_timestamp_tests;
+/// The guard that keeps old-address sessions out of every query on `sessions` (D478, #784).
+#[cfg(test)]
+mod session_query_guard_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

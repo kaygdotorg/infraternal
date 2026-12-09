@@ -685,7 +685,7 @@ async fn issue_invitation(
     }
     // An existing id must have exactly the same authority: collisions cannot move a host.
     let insert = if let Some(session_hash) = &session_hash {
-        sqlx::query("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,?,?,?,? FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>unixepoch() AND u.removed_at IS NULL ON CONFLICT(id) DO NOTHING")
+        sqlx::query(concat!("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at) SELECT ?,?,?,?,? FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND ", crate::auth::primary_address!("s"), " AND s.user_id=? AND s.unlocked=1 AND s.expires>unixepoch() AND u.removed_at IS NULL ON CONFLICT(id) DO NOTHING"))
             .bind(request.host_id.as_bytes().as_slice()).bind(&person_id).bind(request.mode.as_str())
             .bind(i64::from(request.execution_uid)).bind(now).bind(session_hash).bind(&person_id).execute(&mut *transaction).await
     } else {
@@ -840,10 +840,10 @@ async fn issue_approved_machine_join(
     // A device approval can create only its requested owner-bound host row;
     // the SELECT below refuses a row that existed before this approval.
     sqlx::query(
-        "INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname,login_restore_pending) \
+        concat!("INSERT INTO remote_hosts(id,owner_id,mode,execution_uid,created_at,device_approved,hostname,login_restore_pending) \
          SELECT ?,?,?,?,?,1,?,? WHERE EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id \
-             WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND (? OR u.owner=1 OR u.admin=1)) \
-         ON CONFLICT(id) DO NOTHING",
+             WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND ", crate::auth::primary_address!("s"), " AND (? OR u.owner=1 OR u.admin=1)) \
+         ON CONFLICT(id) DO NOTHING"),
     )
     .bind(request.host_id.as_bytes().as_slice())
     .bind(&approval.user_id)

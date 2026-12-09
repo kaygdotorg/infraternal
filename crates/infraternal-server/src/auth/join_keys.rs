@@ -1379,15 +1379,18 @@ mod tests {
         ));
 
         let set_tap = |policy_id| {
-            sqlx::query("UPDATE sessions SET tap_action=? WHERE token_hash=?")
-                .bind(super::super::action_tap::digest(
-                    &TapAction::RevokeJoinKey {
-                        key_id: key_id.clone(),
-                        policy_id,
-                    },
-                ))
-                .bind(&token_hash)
-                .execute(&f.auth.pool)
+            sqlx::query(concat!(
+                "UPDATE sessions SET tap_action=? WHERE token_hash=? AND ",
+                crate::auth::primary_address!()
+            ))
+            .bind(super::super::action_tap::digest(
+                &TapAction::RevokeJoinKey {
+                    key_id: key_id.clone(),
+                    policy_id,
+                },
+            ))
+            .bind(&token_hash)
+            .execute(&f.auth.pool)
         };
         set_tap(Uuid::from_u128(77)).await.unwrap();
         assert!(matches!(
@@ -1406,7 +1409,7 @@ mod tests {
                 .policy(&f.policy)
                 .is_none()
         );
-        let row: (bool, bool) = sqlx::query_as("SELECT k.dead,s.tap_spent FROM api_keys k,sessions s WHERE k.token_hash=? AND s.token_hash=?")
+        let row: (bool, bool) = sqlx::query_as(concat!("SELECT k.dead,s.tap_spent FROM api_keys k,sessions s WHERE k.token_hash=? AND s.token_hash=? AND ", crate::auth::primary_address!("s")))
             .bind(&key_id).bind(&token_hash).fetch_one(&f.auth.pool).await.unwrap();
         assert_eq!(row, (true, true));
         assert!(matches!(

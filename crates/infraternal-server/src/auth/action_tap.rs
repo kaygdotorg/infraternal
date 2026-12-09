@@ -242,11 +242,13 @@ pub(crate) async fn require_tap_tx(
     action: &TapAction,
     now: i64,
 ) -> Result<()> {
-    let spent = sqlx::query(
-        "UPDATE sessions SET tap_spent=1 WHERE token_hash=? AND user_id=? AND unlocked=1 \
+    let spent = sqlx::query(concat!(
+        "UPDATE sessions SET tap_spent=1 WHERE token_hash=? AND ",
+        crate::auth::primary_address!(),
+        " AND user_id=? AND unlocked=1 \
          AND expires>MAX(?,unixepoch()) AND tap_spent=0 AND tap_action=? \
-         AND fresh>MAX(?,unixepoch())-? AND fresh<=MAX(?,unixepoch())",
-    )
+         AND fresh>MAX(?,unixepoch())-? AND fresh<=MAX(?,unixepoch())"
+    ))
     .bind(token_hash)
     .bind(user)
     .bind(now)
@@ -272,10 +274,12 @@ pub(super) async fn tap_ready(
     action: &TapAction,
     now: i64,
 ) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 \
-         AND expires>? AND tap_spent=0 AND tap_action=? AND fresh>?-? AND fresh<=?)",
-    )
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+        crate::auth::primary_address!(),
+        " AND user_id=? AND unlocked=1 \
+         AND expires>? AND tap_spent=0 AND tap_action=? AND fresh>?-? AND fresh<=?)"
+    ))
     .bind(token_hash)
     .bind(user)
     .bind(now)
@@ -296,10 +300,12 @@ pub(super) async fn tap_spent_on_tx(
     action: &TapAction,
     now: i64,
 ) -> Result<()> {
-    let spent: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 \
-         AND expires>MAX(?,unixepoch()) AND tap_spent=1 AND tap_action=?)",
-    )
+    let spent: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+        crate::auth::primary_address!(),
+        " AND user_id=? AND unlocked=1 \
+         AND expires>MAX(?,unixepoch()) AND tap_spent=1 AND tap_action=?)"
+    ))
     .bind(token_hash)
     .bind(user)
     .bind(now)

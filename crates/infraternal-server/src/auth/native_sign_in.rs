@@ -102,11 +102,13 @@ impl Auth {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        let changed = sqlx::query(
+        let changed = sqlx::query(concat!(
             "UPDATE sessions SET token_hash=?,expires=MAX(?,unixepoch())+60 \
-             WHERE token_hash=? AND unlocked=0 AND tap_action=? AND expires>MAX(?,unixepoch()) \
-             AND fresh>MAX(?,unixepoch())-? AND fresh<=MAX(?,unixepoch())",
-        )
+             WHERE token_hash=? AND unlocked=0 AND tap_action=? AND ",
+            crate::auth::primary_address!(),
+            " AND expires>MAX(?,unixepoch()) \
+             AND fresh>MAX(?,unixepoch())-? AND fresh<=MAX(?,unixepoch())"
+        ))
         .bind(grant_key(&code))
         .bind(now)
         .bind(hash(token))
@@ -156,15 +158,15 @@ impl Auth {
         // The passkey opened the app. A native credential starts with no admin window.
         let mut tx = self.pool.begin().await?;
         let owner: Option<(String, i64)> = sqlx::query_as(
-            "UPDATE sessions SET token_hash=?,unlocked=1,expires=MAX(?,unixepoch())+?,fresh=0,tap_action=NULL,native_console=1,host_id=? \
-             WHERE token_hash=? AND unlocked=0 AND tap_action=? AND expires>MAX(?,unixepoch()) \
+            concat!("UPDATE sessions SET token_hash=?,unlocked=1,expires=MAX(?,unixepoch())+?,fresh=0,tap_action=NULL,native_console=1,host_id=? \
+             WHERE token_hash=? AND unlocked=0 AND tap_action=? AND ", crate::auth::primary_address!(), " AND expires>MAX(?,unixepoch()) \
              AND EXISTS(SELECT 1 FROM passkeys WHERE id=sessions.passkey_id AND user_id=sessions.user_id) \
              AND (? IS NULL OR EXISTS( \
                  SELECT 1 FROM remote_hosts h \
                  WHERE h.id=? AND h.owner_id=sessions.user_id AND h.revoked_at IS NULL \
                  AND NOT EXISTS(SELECT 1 FROM remote_host_removals r WHERE r.host_id=h.id) \
              )) \
-             RETURNING user_id,login_sequence",
+             RETURNING user_id,login_sequence"),
         )
         .bind(hash(&token))
         .bind(now)
@@ -205,12 +207,14 @@ impl Auth {
     ) -> Result<Vec<ConsoleSession>> {
         let before = request.before.as_deref().map(console_id).transpose()?;
         let owner = self.session(token, now).await?;
-        let rows: Vec<(i64, String, i64, Option<Vec<u8>>)> = sqlx::query_as(
+        let rows: Vec<(i64, String, i64, Option<Vec<u8>>)> = sqlx::query_as(concat!(
             "SELECT login_sequence,device,expires,host_id FROM sessions \
-             WHERE user_id=? AND native_console=1 AND expires>MAX(?,unixepoch()) \
+             WHERE user_id=? AND native_console=1 AND expires>MAX(?,unixepoch()) AND ",
+            crate::auth::primary_address!(),
+            " \
              AND (?3 IS NULL OR login_sequence<?3) \
-             ORDER BY login_sequence DESC LIMIT 128",
-        )
+             ORDER BY login_sequence DESC LIMIT 128"
+        ))
         .bind(&owner.user_id)
         .bind(now)
         .bind(before)
@@ -245,9 +249,9 @@ impl Auth {
         super::committed::run(Box::pin(async move {
             let mut tx = pool.begin().await?;
             let mut rows: Vec<(String, String, i64)> = sqlx::query_as(
-                "DELETE FROM sessions WHERE native_console=1 AND login_sequence=? AND expires>MAX(?,unixepoch()) \
-                 AND user_id=(SELECT user_id FROM sessions WHERE token_hash=? AND unlocked=1 AND expires>MAX(?,unixepoch())) \
-                 RETURNING user_id,token_hash,login_sequence",
+                concat!("DELETE FROM sessions WHERE native_console=1 AND login_sequence=? AND expires>MAX(?,unixepoch()) \
+                 AND user_id=(SELECT user_id FROM sessions WHERE token_hash=? AND ", crate::auth::primary_address!(), " AND unlocked=1 AND expires>MAX(?,unixepoch())) \
+                 RETURNING user_id,token_hash,login_sequence"),
             )
             .bind(id)
             .bind(now)

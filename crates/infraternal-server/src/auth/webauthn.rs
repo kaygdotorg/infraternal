@@ -496,6 +496,9 @@ impl Auth {
         self.finish_login(id, proof, device, now, true).await
     }
 
+    /// Checks a sign-in assertion and opens a new session on the primary address
+    /// for its person. With `pending_unlock` the session starts locked and lives
+    /// only for one ceremony until the local unlock is confirmed.
     async fn finish_login(
         &self,
         id: &str,
@@ -515,18 +518,24 @@ impl Auth {
         insert_session(&mut tx, &token, &user, device, now, Some(&credential)).await?;
         if let Some(action) = action {
             // The new session carries the one action this tap was made for (D336).
-            sqlx::query("UPDATE sessions SET tap_action=? WHERE token_hash=?")
-                .bind(action)
-                .bind(hash(&token))
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(concat!(
+                "UPDATE sessions SET tap_action=? WHERE token_hash=? AND ",
+                crate::auth::primary_address!()
+            ))
+            .bind(action)
+            .bind(hash(&token))
+            .execute(&mut *tx)
+            .await?;
         }
         if pending_unlock {
-            sqlx::query("UPDATE sessions SET unlocked=0,expires=? WHERE token_hash=?")
-                .bind(now + CEREMONY)
-                .bind(hash(&token))
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(concat!(
+                "UPDATE sessions SET unlocked=0,expires=? WHERE token_hash=? AND ",
+                crate::auth::primary_address!()
+            ))
+            .bind(now + CEREMONY)
+            .bind(hash(&token))
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(token)

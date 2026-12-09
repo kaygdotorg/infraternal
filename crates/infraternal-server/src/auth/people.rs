@@ -86,7 +86,7 @@ impl Auth {
     pub(super) async fn people_list(&self, token: &str, now: i64) -> Result<Value> {
         let mut tx = self.pool.begin().await?;
         let caller: String = sqlx::query_scalar(
-            "SELECT u.id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.unlocked=1 AND s.expires>MAX(?,unixepoch()) AND (u.owner=1 OR u.admin=1) AND u.removed_at IS NULL",
+            concat!("SELECT u.id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND ", crate::auth::primary_address!("s"), " AND s.unlocked=1 AND s.expires>MAX(?,unixepoch()) AND (u.owner=1 OR u.admin=1) AND u.removed_at IS NULL"),
         )
         .bind(hash(token))
         .bind(now)
@@ -635,7 +635,7 @@ pub(super) async fn spend_admin_tap(
     command: Option<&CommandGrant>,
 ) -> Result<String> {
     let user: String = sqlx::query_scalar(
-        "SELECT u.id FROM sessions s JOIN users u ON u.id=s.user_id          WHERE s.token_hash=? AND (u.owner=1 OR u.admin=1) AND u.removed_at IS NULL",
+        concat!("SELECT u.id FROM sessions s JOIN users u ON u.id=s.user_id          WHERE s.token_hash=? AND ", crate::auth::primary_address!("s"), " AND (u.owner=1 OR u.admin=1) AND u.removed_at IS NULL"),
     )
     .bind(session)
     .fetch_optional(&mut **tx)

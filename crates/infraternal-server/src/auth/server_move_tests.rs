@@ -14,6 +14,8 @@
 //! - reading the roster never pushes, and a machine's confirmation counts for its move only;
 //! - the moved notice reaches HTTP/2 clients, which send no `Host`;
 //! - two ends at once leave one whole outcome, and a member gets no move action;
+//! - every other route that reads `sessions` itself (people list, recovery waiver, Console
+//!   revoke, the CA gate, unlock) refuses an old-address session too;
 //! - the old origin may only read the move and start a handoff over HTTP;
 //! - the end (either way) needs its own tap and cleans the address it gives up;
 //! - a restart reads the committed move.
@@ -984,4 +986,127 @@ async fn a_confirmation_counts_only_for_the_move_it_was_sent_for() {
     assert_eq!(roster["move"]["id"], second);
     push.confirmed(&second, host, NOW + 4).await.unwrap();
     assert!(push.is_confirmed(&second, host).await.unwrap());
+}
+
+/// Insert one more session row for the fixture owner at `now`, as a sign-in would, and return
+/// its token. `unlocked` false makes it a pending login.
+async fn extra_session(f: &Fixture, device: &str, unlocked: bool, now: i64) -> String {
+    let token = random();
+    let mut tx = f.auth.pool.begin().await.unwrap();
+    insert_session(&mut tx, &token, &f.user, device, now, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    if !unlocked {
+        sqlx::query("UPDATE sessions SET unlocked=0,expires=? WHERE token_hash=?")
+            .bind(now + CEREMONY)
+            .bind(hash(&token))
+            .execute(&f.auth.pool)
+            .await
+            .unwrap();
+    }
+    token
+}
+
+/// The people list proves its caller with its own query; an old-address session gets nothing.
+#[tokio::test]
+async fn the_people_list_refuses_an_old_address_session() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    f.auth.set_test_http_time(NOW);
+    let (status, _) = post(&f.auth, "people-list", ORIGIN, &f.session, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    start_move(&f, NOW).await;
+    let (status, _) = post(&f.auth, "people-list", NEW, &f.session, json!({})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A signed-in session may skip D113's recovery wait, but an old-address session is not
+/// signed in any more, so it waives nothing (M3).
+#[tokio::test]
+async fn an_old_address_session_waives_no_recovery_wait() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    start_move(&f, NOW).await;
+    let (_, ready) = f
+        .auth
+        .recovery_start_with_session(&f.user, f.words.clone(), Some(&f.session), NOW + 1)
+        .await
+        .unwrap();
+    assert!(ready >= NOW + 1 + DAY, "the full wait applies: {ready}");
+}
+
+/// Ending a Console sign-in needs a live session of the current address.
+#[tokio::test]
+async fn native_revoke_refuses_an_old_address_session() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    f.auth.set_test_http_time(NOW);
+    start_move(&f, NOW).await;
+    let console = extra_session(&f, "console", true, NOW).await;
+    let id: i64 = sqlx::query_scalar(
+        "UPDATE sessions SET native_console=1 WHERE token_hash=? RETURNING login_sequence",
+    )
+    .bind(hash(&console))
+    .fetch_one(&f.auth.pool)
+    .await
+    .unwrap();
+    let (status, _) = post(
+        &f.auth,
+        "native-revoke",
+        NEW,
+        &f.session,
+        json!({"id": id.to_string()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(f.auth.session(&console, NOW).await.is_ok());
+}
+
+/// The CA administrators' gate reads `sessions` itself; an old-address session is no one.
+/// The fixture owner is usually already an administrator (the initial-owner trigger),
+/// so the grant is idempotent.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn the_ca_gate_refuses_an_old_address_session() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    sqlx::query("INSERT OR IGNORE INTO ca_administrators(user_id,generation,active) VALUES(?,1,1)")
+        .bind(&f.user)
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(
+        crate::ca_membership::peek_live(&f.auth.pool, &hash(&f.session), NOW)
+            .await
+            .is_ok()
+    );
+    start_move(&f, NOW).await;
+    assert!(
+        crate::ca_membership::peek_live(&f.auth.pool, &hash(&f.session), NOW + 1)
+            .await
+            .is_err()
+    );
+}
+
+/// A sign-in left pending on the old address cannot be finished once the move started.
+#[tokio::test]
+async fn unlock_finish_refuses_an_old_address_pending_sign_in() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    let pending = extra_session(&f, "phone", false, NOW).await;
+    start_move(&f, NOW).await;
+    let transaction = super::sessions::pending_transaction(&pending);
+    assert!(
+        f.auth
+            .unlock_finish(&pending, &transaction, NOW + 1)
+            .await
+            .is_err()
+    );
+    let unlocked: bool = sqlx::query_scalar("SELECT unlocked FROM sessions WHERE token_hash=?")
+        .bind(hash(&pending))
+        .fetch_one(&f.auth.pool)
+        .await
+        .unwrap();
+    assert!(!unlocked);
 }

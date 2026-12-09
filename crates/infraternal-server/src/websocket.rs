@@ -4474,8 +4474,15 @@ async fn require_socket_authority_tx(
     authority: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     if let Some(hash) = authority {
-        let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND unlocked=1 AND expires>unixepoch())")
-            .bind(hash).bind(user).fetch_one(&mut **tx).await?;
+        let live: bool = sqlx::query_scalar(concat!(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=? AND ",
+            crate::auth::primary_address!(),
+            " AND user_id=? AND unlocked=1 AND expires>unixepoch())"
+        ))
+        .bind(hash)
+        .bind(user)
+        .fetch_one(&mut **tx)
+        .await?;
         if !live {
             return Err(sqlx::Error::Protocol("session authority ended".into()));
         }
@@ -4519,7 +4526,7 @@ impl SocketHost for PluginHost {
             }
             // Resolve both the current login and host owner at selection. The
             // returned host lease deliberately contains no browser credential.
-            let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM remote_hosts h JOIN sessions s ON s.user_id=h.owner_id WHERE h.id=? AND h.owner_id=? AND h.revoked_at IS NULL AND h.mode IN ('rootless','rootful') AND s.token_hash=? AND s.unlocked=1 AND s.expires>unixepoch())")
+            let allowed: bool = sqlx::query_scalar(concat!("SELECT EXISTS(SELECT 1 FROM remote_hosts h JOIN sessions s ON s.user_id=h.owner_id WHERE h.id=? AND h.owner_id=? AND h.revoked_at IS NULL AND h.mode IN ('rootless','rootful') AND s.token_hash=? AND ", crate::auth::primary_address!("s"), " AND s.unlocked=1 AND s.expires>unixepoch())"))
                 .bind(id.as_bytes().as_slice()).bind(&self.user).bind(&self.hash).fetch_one(&self.state.pool).await.ok()?;
             if !allowed || !self.authority.permits() {
                 return None;
