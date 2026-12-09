@@ -119,11 +119,18 @@ relay leaf is installed for new handshakes without a restart; open connections
 keep the leaf they were made with. The server keeps the relay leaf in its CA's
 `active/relay-leaf.pem` (mode 0600, written durably before it is served), 7
 days from `notBefore`, renewed at half-life while the CA is unlocked, so a
-locked cold start still serves the retained leaf. The relay role is opt-in in
-slice 1: the server runs with `--relay-port <udp-port>`. The persistent host
-firewall rule is written by `infraternal server init --system --relay-port
-<udp-port>`; a direct `infraternal server run` only binds the relay socket and
-does not change firewall state. The relay currently binds IPv4 `0.0.0.0`, so
+locked cold start still serves the retained leaf. The relay role is on by
+default wherever the server serves enrolled hosts (`--remote-listen`; owner,
+2026-12-09, D416). It runs in the server machine's infraternal agent process,
+not in the server process (D436), on UDP 443 (D391). `--relay-port <udp-port>`
+moves it; `--no-relay` turns it off. A relay port equal to the
+`--remote-listen` port is refused at start. A port that cannot be bound does
+not stop the server: the node and the coordinator both log an error that
+names the port and both flags, and no node lists the relay. The role never
+moves to another port by itself. The persistent host firewall rule is written
+by `infraternal server init --system` for the relay port in effect; a direct
+`infraternal server run` only binds the relay socket and does not change
+firewall state. The relay currently binds IPv4 `0.0.0.0`, so
 init opens the IPv4 UDP port even when `--remote-listen` is IPv6.
 
 A message with the maximum revoked list stays inside one 8 KiB action frame.

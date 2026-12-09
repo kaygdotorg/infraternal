@@ -9,18 +9,23 @@
 //! (`infraternal_plugin_mesh::relay_list`). Once the node reports the port it bound, every
 //! other node's relay list names this relay.
 //!
-//! Opt-in for slice 1: the operator passes `--relay-port` (UDP; D391 proposes 443). Without it
-//! no relay runs, so a server whose UDP port is used by something else changes nothing.
+//! On by default (owner, 2026-12-09, D416): wherever a server serves enrolled hosts, its
+//! machine runs a relay on UDP 443 (D391), in the infraternal agent process and never in the
+//! server process (D436). `--relay-port` moves it and `--no-relay` turns it off; the command line
+//! decides the port and calls [`enable`]. A taken port does not stop the server: the node logs
+//! why it could not bind, and the coordinator logs which flag fixes it.
 
 use crate::{ca_administration::CaAdministrationConfig, server_leaf};
 use infraternal_plugin_mesh::relay_list::{ServeIdentity, ServeSource, set_serve_source};
 use openssl::x509::X509;
 use std::sync::{Arc, OnceLock, RwLock};
 
-/// The UDP port `--relay-port` asked for; unset means the relay role is off.
+/// The UDP port the relay binds (443 unless `--relay-port`); unset means `--no-relay` or no
+/// remote listener.
 static PORT: OnceLock<u16> = OnceLock::new();
 
-/// Ask for the relay role on UDP `port` (from the command line). Call before the server runs.
+/// Turn the relay role on, on UDP `port` (chosen by the command line). Call before the server
+/// runs.
 pub fn enable(port: u16) {
     let _ = PORT.set(port);
 }

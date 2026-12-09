@@ -287,6 +287,17 @@ pub(crate) async fn push(
                 return;
             }
             if let Some(serve) = &list.serve {
+                if reply.serving.is_none() {
+                    // The relay is on by default (D416, 2026-12-09); nodes get no relay until
+                    // the operator frees the port or picks another. The node logged the cause.
+                    tracing::error!(
+                        port = serve.port,
+                        "relay: the relay on this server's machine is not running on UDP {}; \
+                         other nodes get no relay. Start the server with --relay-port <port> \
+                         or --no-relay",
+                        serve.port
+                    );
+                }
                 service.set_server_relay(reply.serving.map(|port| RelayEntry {
                     name: serve.name.clone(),
                     port,

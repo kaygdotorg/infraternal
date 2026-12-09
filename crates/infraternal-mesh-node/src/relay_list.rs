@@ -79,8 +79,8 @@ impl RelayEntry {
 pub struct ServeRelay {
     /// The DNS name the leaf certifies; relay clients verify it.
     pub name: String,
-    /// The UDP port to bind; when it is taken (or not allowed), the role binds another and
-    /// reports it.
+    /// The UDP port to bind. When it is taken (or not allowed) the role does not serve and
+    /// reports no port, so the coordinator lists no relay; it never moves to another port.
     pub port: u16,
     /// Open the local entrance for the server's HTTPS WebSocket route.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

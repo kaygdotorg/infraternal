@@ -1267,7 +1267,21 @@ impl RelayManager {
                 (true, port, websocket)
             }
             Err(error) => {
-                tracing::warn!(port = serve.port, %error, "relay: could not bind the relay port");
+                // The relay is on by default, so a taken port is the likeliest way for it to be
+                // missing; say what happened and both ways out, not only the OS error.
+                let reason = match error.kind() {
+                    std::io::ErrorKind::AddrInUse => "another program already uses it",
+                    std::io::ErrorKind::PermissionDenied => "this account may not bind it",
+                    _ => "the system refused it",
+                };
+                tracing::error!(
+                    port = serve.port,
+                    %error,
+                    "relay: not serving: UDP port {} could not be bound ({reason}); start the \
+                     server with --relay-port <port> to use another port, or --no-relay to turn \
+                     the relay off",
+                    serve.port
+                );
                 (true, None, false)
             }
         }
