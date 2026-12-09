@@ -20,34 +20,49 @@ beforeAll(() => {
 });
 afterAll(() => { globalThis.fetch = realFetch; });
 
-/** A minimal in-memory IndexedDB: one database, object stores of structured-cloned values. */
+/**
+ * A minimal in-memory IndexedDB: one database, object stores of structured-cloned values. Like the
+ * real one, transactions run one at a time in creation order, requests answer in order, and a
+ * transaction commits once it has no request left (requests placed in `onsuccess` keep it open).
+ */
 function installFakeIndexedDb(): void {
   const stores = new Map<string, Map<string, unknown>>();
-  const later = (run: () => void): void => { queueMicrotask(run); };
+  let queue: Promise<void> = Promise.resolve();
   const db = {
     createObjectStore: (name: string) => { stores.set(name, new Map()); },
     transaction: (name: string) => {
+      const map = stores.get(name)!;
+      const turn = queue;
+      let release!: () => void;
+      queue = new Promise((resolve) => { release = resolve; });
       const tx: { oncomplete?: () => void; onerror?: () => void; onabort?: () => void; error: null; objectStore: (n: string) => unknown } = {
         error: null,
-        objectStore: () => ({
-          get: (key: string) => {
-            const request: { result?: unknown; onsuccess?: () => void } = {};
-            later(() => { request.result = structuredClone(stores.get(name)!.get(key)); request.onsuccess?.(); });
-            return request;
-          },
-          put: (value: unknown, key: string) => {
-            stores.get(name)!.set(key, value);
-            later(() => tx.oncomplete?.());
-          },
-        }),
+        objectStore: () => store,
       };
+      let pending = 1; // the transaction's own start, so an empty one still commits
+      const settle = (): void => {
+        pending -= 1;
+        if (pending === 0) setTimeout(() => { if (pending === 0) { tx.oncomplete?.(); release(); } }, 0);
+      };
+      const request = (run: (request: { result?: unknown }) => void) => {
+        const req: { result?: unknown; onsuccess?: () => void } = {};
+        pending += 1;
+        void turn.then(() => queueMicrotask(() => { run(req); req.onsuccess?.(); settle(); }));
+        return req;
+      };
+      const store = {
+        get: (key: string) => request((req) => { req.result = structuredClone(map.get(key)); }),
+        put: (value: unknown, key: string) => request(() => { map.set(key, structuredClone(value)); }),
+        delete: (key: string) => request(() => { map.delete(key); }),
+      };
+      void turn.then(settle);
       return tx;
     },
   };
   (globalThis as unknown as { indexedDB: unknown }).indexedDB = {
     open: () => {
       const request: { result: typeof db; onupgradeneeded?: () => void; onsuccess?: () => void } = { result: db };
-      later(() => { if (stores.size === 0) request.onupgradeneeded?.(); request.onsuccess?.(); });
+      setTimeout(() => { if (stores.size === 0) request.onupgradeneeded?.(); request.onsuccess?.(); }, 0);
       return request;
     },
   };
@@ -140,5 +155,28 @@ describe("roster anchor (#580 JPIN)", () => {
     await roster.rememberRosterKey(await base(), "alice", await roster.sealAnchor(key, "alice", anchor(2, 3)));
     expect(await roster.trustedAnchor()).toEqual(anchor(1, 8));
     expect(posted).toEqual([]);
+  });
+
+  test("concurrent raises keep the highest floor whatever order they land in (#580 review P2.6)", async () => {
+    const results = await Promise.all([roster.adoptAnchor(anchor(1, 9)), roster.adoptAnchor(anchor(1, 4)), roster.adoptAnchor(anchor(1, 7))]);
+    expect(results).toEqual([true, true, true]);
+    expect(await roster.trustedAnchor()).toEqual(anchor(1, 9));
+  });
+
+  test("a check that verified an older generation never replaces a newer saved copy (#580 review P2.6)", async () => {
+    const newer = { anchor: anchor(1, 10), checkpoint: new Uint8Array([10]), pin: new Uint8Array([10]), generation: 10 };
+    const older = { anchor: anchor(1, 7), checkpoint: new Uint8Array([7]), pin: new Uint8Array([7]), generation: 7 };
+    await Promise.all([roster.keepVerifiedRoster(newer), roster.keepVerifiedRoster(older)]);
+    expect(await roster.savedRoster()).toEqual(newer);
+    await roster.keepVerifiedRoster(older);
+    expect(await roster.savedRoster()).toEqual(newer);
+    expect(await roster.trustedAnchor()).toEqual(anchor(1, 10));
+  });
+
+  test("a verified copy of another roster than the trusted one is not saved", async () => {
+    await roster.adoptAnchor(anchor(1, 3));
+    await roster.keepVerifiedRoster({ anchor: anchor(2, 9), checkpoint: new Uint8Array([1]), pin: new Uint8Array([2]), generation: 9 });
+    expect(await roster.savedRoster()).toBeUndefined();
+    expect(await roster.trustedAnchor()).toEqual(anchor(1, 3));
   });
 });

@@ -25,7 +25,7 @@
  * deployment is a deliberate reset (clearing site data), never a server answer.
  */
 import { post } from "./auth";
-import { anchorFloor, decodeAnchorCode, encodeAnchorCode, higherAnchor } from "../../../packages/browser-peer/src/anchor";
+import { anchorFloor, decodeAnchorCode, encodeAnchorCode, higherAnchor, sameRoster } from "../../../packages/browser-peer/src/anchor";
 import type { SavedRoster } from "../../../packages/browser-peer/src/roster";
 
 /** IndexedDB database of this origin's roster trust. */
@@ -96,6 +96,24 @@ async function write(key: string, value: unknown): Promise<void> {
   });
 }
 
+/**
+ * Read and write in one readwrite transaction, so two tabs (or two checks in one tab) can never
+ * interleave a read and a write and lower what the other just raised. `body` places its requests
+ * on `store` (further requests go in their `onsuccess`, which keeps the transaction open) and
+ * reports its answer through `done`; the promise settles once the transaction commits.
+ */
+async function readModifyWrite<T>(body: (store: IDBObjectStore, done: (result: T) => void) => void): Promise<T> {
+  const db = await open();
+  return new Promise<T>((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    let result: T | undefined;
+    tx.oncomplete = () => resolve(result as T);
+    tx.onerror = () => reject(tx.error ?? new Error("roster storage update failed"));
+    tx.onabort = () => reject(tx.error ?? new Error("roster storage update aborted"));
+    body(tx.objectStore(STORE), (value) => { result = value; });
+  });
+}
+
 /** Standard base64 of `bytes`. */
 function toBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -147,14 +165,19 @@ export function deriveSealKey(base: CryptoKey, userId: string): Promise<CryptoKe
 /**
  * Keep `anchor` as this browser's trusted anchor if it is the first one, or raise the floor of the
  * one it has. Returns `false` (and keeps the current anchor) for an anchor of a different roster.
+ * The compare and the write share one transaction, so the floor never goes down.
  */
 export async function adoptAnchor(anchor: Uint8Array): Promise<boolean> {
   anchorFloor(anchor);
-  const current = await read<Uint8Array>(ANCHOR_KEY);
-  const next = current ? higherAnchor(current, anchor) : anchor;
-  if (!next) return false;
-  if (next !== current) await write(ANCHOR_KEY, next.slice());
-  return true;
+  return readModifyWrite<boolean>((store, done) => {
+    const request = store.get(ANCHOR_KEY);
+    request.onsuccess = () => {
+      const current = request.result as Uint8Array | undefined;
+      const next = current ? higherAnchor(current, anchor) : anchor;
+      done(next !== undefined);
+      if (next && next !== current) store.put(next.slice(), ANCHOR_KEY);
+    };
+  });
 }
 
 /** Adopt the anchor in a pin code from a trusted device (the path for browsers without the sealed copy). */
@@ -181,11 +204,29 @@ export function savedRoster(): Promise<SavedRoster | undefined> {
 /**
  * Keep a newly verified roster: save the copy, raise the trusted anchor, and seal the higher floor
  * for the account. Sealing is best effort; the local copy already protects this browser.
+ *
+ * One transaction reads the saved copy and the anchor and writes both, so a slower check that
+ * verified an older generation never replaces a newer copy another check saved meanwhile, and a
+ * copy of a roster other than the trusted one is never saved.
  */
 export async function keepVerifiedRoster(saved: SavedRoster): Promise<void> {
-  await write(SAVED_KEY, saved);
-  await adoptAnchor(saved.anchor);
-  void sealForAccount(saved.anchor).catch(() => undefined);
+  anchorFloor(saved.anchor);
+  const trusted = await readModifyWrite<Uint8Array | undefined>((store, done) => {
+    const savedRequest = store.get(SAVED_KEY);
+    const anchorRequest = store.get(ANCHOR_KEY);
+    // Requests in one transaction answer in order, so the saved copy is read by now.
+    anchorRequest.onsuccess = () => {
+      const current = savedRequest.result as SavedRoster | undefined;
+      const anchor = anchorRequest.result as Uint8Array | undefined;
+      const next = anchor ? higherAnchor(anchor, saved.anchor) : saved.anchor;
+      if (!next) return; // another roster than the trusted one: keep everything as it is
+      const newer = !current || !sameRoster(current.anchor, saved.anchor) || saved.generation > current.generation;
+      if (newer) store.put(saved, SAVED_KEY);
+      if (next !== anchor) store.put(next.slice(), ANCHOR_KEY);
+      done(next);
+    };
+  });
+  if (trusted) void sealForAccount(trusted).catch(() => undefined);
 }
 
 /** The sealing in progress. Sealing runs one at a time, so two checks never send the same floor twice. */
