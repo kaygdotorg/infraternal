@@ -680,7 +680,11 @@ export class MeshPeerSocket {
     }
   }
 
-  /** Encrypt every queued leg-A message as one and forward its WireGuard datagrams over the relay. */
+  /**
+   * Encrypt every queued leg-A message as one and forward its WireGuard datagrams over the relay.
+   * It runs from a microtask or from send() and close(), so it never throws: a tunnel or relay
+   * failure closes the socket (code 4011), which frees the WASM peer and tells the caller once.
+   */
   private flushOutbox(): void {
     this.flushQueued = false;
     if (this.outbox.length === 0) return;
@@ -692,18 +696,23 @@ export class MeshPeerSocket {
       this.close(4008, "relay backpressure exceeded");
       return;
     }
-    const batch = this.peer.send_message(bytes);
-    let offset = 0;
-    while (offset + 2 <= batch.length) {
-      const len = (batch[offset]! << 8) | batch[offset + 1]!;
-      offset += 2;
-      if (offset + len > batch.length) break;
-      if (this.relayWs.bufferedAmount >= MAX_BUFFERED_AMOUNT_BYTES) {
-        this.close(4008, "relay backpressure exceeded");
-        return;
+    try {
+      const batch = this.peer.send_message(bytes);
+      let offset = 0;
+      while (offset + 2 <= batch.length) {
+        const len = (batch[offset]! << 8) | batch[offset + 1]!;
+        offset += 2;
+        if (offset + len > batch.length) break;
+        if (this.relayWs.bufferedAmount >= MAX_BUFFERED_AMOUNT_BYTES) {
+          this.close(4008, "relay backpressure exceeded");
+          return;
+        }
+        this.sendWgDatagram(batch.subarray(offset, offset + len));
+        offset += len;
       }
-      this.sendWgDatagram(batch.subarray(offset, offset + len));
-      offset += len;
+    } catch {
+      this.close(4011, "wireguard send failure");
+      return;
     }
     // Schedule a single rekey check only after outbound traffic; stays disarmed while idle.
     this.armOneShotTimer(REKEY_CHECK_MS);
@@ -712,23 +721,28 @@ export class MeshPeerSocket {
   /** Close the relay WebSocket using a valid browser close code and safe <=123-byte reason, and free WASM memory. */
   close(code = 1000, reason = ""): void {
     if (this.closed) return;
-    // Messages sent before close() leave first, as a WebSocket sends its queue before closing.
-    if (!this.sleeping && this.outbox.length > 0) this.flushOutbox();
-    if (this.closed) return;
-    this.readyState = MeshPeerSocket.CLOSING;
     const wireCode = safeCloseCode(code);
     const wireReason = safeCloseReason(reason);
+    // Whatever happens below, teardown runs: WASM objects are freed and `onclose` fires once.
     try {
-      this.relayWs.close(wireCode, wireReason);
-    } catch {
-      // Fallback to 1000 with empty reason if the host WebSocket rejects even normalized args.
+      // Messages sent before close() leave first, as a WebSocket sends its queue before closing.
+      // A flush that fails closes the socket itself (4011), and that close is the one reported.
+      if (!this.sleeping && this.outbox.length > 0) this.flushOutbox();
+      if (this.closed) return;
+      this.readyState = MeshPeerSocket.CLOSING;
       try {
-        this.relayWs.close(1000);
+        this.relayWs.close(wireCode, wireReason);
       } catch {
-        // Ignore teardown errors.
+        // Fallback to 1000 with empty reason if the host WebSocket rejects even normalized args.
+        try {
+          this.relayWs.close(1000);
+        } catch {
+          // Ignore teardown errors.
+        }
       }
+    } finally {
+      this.finishClose(wireCode, wireReason);
     }
-    this.finishClose(wireCode, wireReason);
   }
 
   /** Wrap one WireGuard datagram with the 4-byte relay `linkId` and send as a relay Datagram frame. */

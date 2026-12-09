@@ -328,6 +328,46 @@ describe("browser-peer hardening (#580)", () => {
     expect(encrypted.length).toBe(2);
     expect(encrypted.every((m) => m.length <= OUTBOX_FLUSH_BYTES || m.every((b) => b === 8))).toBe(true);
   });
+
+  test("MeshPeerSocket closes cleanly when sending its queue fails, in the microtask or in close() (#580)", async () => {
+    /** A socket whose tunnel (or relay) throws on send, recording frees and close codes. */
+    const failing = (where: "tunnel" | "relay") => {
+      const state = { peerFreed: false, keyFreed: false, closes: [] as number[] };
+      const ws = {
+        readyState: 1, bufferedAmount: 0, onmessage: null, onclose: null, onerror: null,
+        send() { if (where === "relay") throw new Error("relay gone"); },
+        close() {},
+      } as unknown as WebSocket;
+      const peer = {
+        free() { state.peerFreed = true; },
+        send_message(bytes: Uint8Array) {
+          if (where === "tunnel") throw new Error("MessageTooLarge");
+          return Uint8Array.from([0, bytes.length, ...bytes]);
+        },
+      } as never;
+      const sock = new MeshPeerSocket(ws, peer, { free() { state.keyFreed = true; } } as never, 7,
+        { memory: { buffer: new ArrayBuffer(8) } } as never, { leaseMs: 1, relayConnectMs: 1, handshakeMs: 1 }, new Uint8Array(0));
+      sock.onclose = (event) => state.closes.push(event.code);
+      return { sock, state };
+    };
+    for (const where of ["tunnel", "relay"] as const) {
+      // In the microtask: nothing throws out of it, and the socket ends instead of staying stuck open.
+      const queued = failing(where);
+      queued.sock.send(new Uint8Array([1]));
+      await Promise.resolve();
+      expect(queued.state.closes).toEqual([4011]);
+      expect(queued.sock.readyState).toBe(MeshPeerSocket.CLOSED);
+      expect(queued.state.peerFreed && queued.state.keyFreed).toBe(true);
+      // In close(): it does not throw, frees the WASM objects and reports one close.
+      const closing = failing(where);
+      closing.sock.send(new Uint8Array([2]));
+      expect(() => closing.sock.close(1000, "done")).not.toThrow();
+      expect(closing.state.closes).toEqual([4011]);
+      expect(closing.state.peerFreed && closing.state.keyFreed).toBe(true);
+      await Promise.resolve();
+      expect(closing.state.closes).toEqual([4011]);
+    }
+  });
 });
 
 /** One fixed vector from contracts/vectors/browser-relay/proof-commitment-v2.json. */
