@@ -4,8 +4,8 @@
  *
  * The package installs with no host access, and the setup page asks for one server at a time. This spec presses
  * **Allow and open** and answers Chromium's prompt with the keyboard, so it needs a display (`DISPLAY`, for example
- * under `xvfb-run`) and `xdotool`; ImageMagick's `import` captures the screen with the prompt on it. Without them it
- * skips: headless Chromium keeps the prompt open and unanswerable. The steps:
+ * under `xvfb-run`), `xdotool`, and ImageMagick's `import` to capture the screen with the prompt on it. Without any of
+ * them it skips: headless Chromium keeps the prompt open and unanswerable. The steps:
  *
  *   1. a refused prompt changes nothing: no access, no page script, no chosen server;
  *   2. allowing server A grants exactly A's origin and port, and only A's page reaches the extension;
@@ -29,8 +29,9 @@ import { EXTENSION_CHANNEL } from "../../browser-extension/src/channel";
 /** The repository's extension package. */
 const PACKAGE = resolve(fileURLToPath(new URL(".", import.meta.url)), "../../browser-extension");
 
-/** Whether this machine can show and answer the browser's own prompt. */
-const canPrompt = Boolean(process.env.DISPLAY) && spawnSync("xdotool", ["version"]).status === 0;
+/** Whether this machine can show, answer and capture the browser's own prompt: a display, xdotool and ImageMagick. */
+const canPrompt = Boolean(process.env.DISPLAY) && spawnSync("xdotool", ["version"]).status === 0 &&
+  spawnSync("import", ["-version"]).status === 0;
 
 /** Press keys on the focused browser window: the prompt takes focus when it opens. */
 function keys(...names: string[]): void {
@@ -89,7 +90,7 @@ async function openSetup(page: Page, extensionId: string, origin: string): Promi
 }
 
 test("refuse, allow, change server and Disconnect, through the browser's own prompt", async () => {
-  test.skip(!canPrompt, "needs a display and xdotool to answer the browser's prompt (run under xvfb-run)");
+  test.skip(!canPrompt, "needs a display, xdotool and ImageMagick's import to answer and capture the browser's prompt (run under xvfb-run)");
   test.setTimeout(240_000);
   const scratch = mkdtempSync(join(tmpdir(), "x"));
   const build = spawnSync("bun", ["run", "build.ts", join(scratch, "build")], { cwd: PACKAGE, stdio: "inherit" });
