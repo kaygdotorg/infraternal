@@ -48,6 +48,8 @@ struct FontLicence: View {
                 .padding()
                 .textSelection(.enabled)
         }
+        // A pushed page keeps its parent's background (#726).
+        .background(AppBackground())
         .canvasTitle("Font licence")
     }
 

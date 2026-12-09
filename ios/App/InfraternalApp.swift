@@ -979,6 +979,8 @@ private struct ContentView: View {
     @State private var peerQuery = ""
     /// A detail uses the same peer address as the engine's live report.
     @State private var meshPath: [String] = []
+    /// The Settings pages pushed over its root, so the sidebar swipe knows a back swipe owns the drag.
+    @State private var settingsPath: [SettingsRoute] = []
     /// Preserves whether the review build's diagnostics rows are open.
     @State private var diagnosticsExpanded = false
     /// The Console's session and terminal, kept across sections.
@@ -1035,7 +1037,7 @@ private struct ContentView: View {
                         }
                 }
             case .settings:
-                DeviceSettings(model: model)
+                DeviceSettings(model: model, path: $settingsPath)
             }
         }
         .font(.canvas())
@@ -1065,7 +1067,7 @@ private struct ContentView: View {
         switch tab {
         case .console: !consolePath.isEmpty
         case .mesh: !meshPath.isEmpty
-        case .settings: false
+        case .settings: !settingsPath.isEmpty
         }
     }
 
@@ -1306,15 +1308,26 @@ private struct PeerDetails: View {
                 LabeledContent("Received", value: peer.receivedLabel)
                 LabeledContent("Address", value: peer.address)
             }
+            .appRow()
         }
+        // A pushed page keeps its parent's background and card rows (#726).
+        .appListLook()
         .canvasTitle(peer.label)
     }
+}
+
+/// A page pushed over Settings.
+enum SettingsRoute: Hashable {
+    /// The bundled font notices.
+    case fontLicence
 }
 
 /// Device details and actions that change this phone's enrollment.
 private struct DeviceSettings: View {
     /// The enrollment shown in Settings and the actions it supports.
     @ObservedObject var model: JoinModel
+    /// The pages pushed over Settings, owned by the shell for its swipe.
+    @Binding var path: [SettingsRoute]
     /// The last row asks before it erases the enrollment.
     @State private var confirmingForget = false
     /// Asks before forgetting on this iPhone only, which leaves the server's record.
@@ -1328,7 +1341,7 @@ private struct DeviceSettings: View {
 
     /// Shows device details, the font licence and a final destructive action.
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Form {
                 Group {
                 Section("This device") {
@@ -1338,7 +1351,7 @@ private struct DeviceSettings: View {
                     }
                 }
                 Section {
-                    NavigationLink("Font licence") { FontLicence() }
+                    NavigationLink("Font licence", value: SettingsRoute.fontLicence)
                 }
                 Section {
                     Button {
@@ -1396,6 +1409,11 @@ private struct DeviceSettings: View {
             }
             .appListLook()
             .canvasTitle("Settings")
+            .navigationDestination(for: SettingsRoute.self) { route in
+                switch route {
+                case .fontLicence: FontLicence()
+                }
+            }
             .sheet(item: $sharedDiagnostics) { file in
                 ShareSheet(items: [file.url])
             }

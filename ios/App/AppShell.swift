@@ -9,8 +9,11 @@
 /// the button opens in 280 ms and closes in 240 ms. With Reduce Motion it moves at once.
 ///
 /// The swipe does not start while the keyboard is up (a field or the terminal has
-/// focus), and not from the left edge while the page has somewhere to go back to, which
-/// keeps the system's back swipe. kayg, G3: "yes all native! pay attention to detail".
+/// focus), and never opens while the page has somewhere to go back to: then every
+/// left-to-right drag belongs to the system's back swipe, which since iOS 26 starts
+/// anywhere on the page, not only at the edge. Letting both run moved the page and its
+/// parent together and showed the sidebar under a back swipe (#726, kayg: "this double
+/// swipe back should not be possible?"). kayg, G3: "yes all native! pay attention to detail".
 
 import SwiftUI
 
@@ -277,12 +280,12 @@ struct AppShell<Page: View>: View {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .onChanged { value in
                 if dragStart == nil {
-                    // Claim only a sideways drag, and leave fields and the back edge alone.
+                    // Claim only a sideways drag, leave fields alone, and open only on a
+                    // root page: a pushed page's drag is the system's back swipe.
                     let sideways = abs(value.translation.width) > abs(value.translation.height) * 1.2
-                    let opening = progress == 0 && value.translation.width > 0
+                    let opening = progress == 0 && !canGoBack && value.translation.width > 0
                     let closing = progress > 0
-                    let backEdge = progress == 0 && canGoBack && value.startLocation.x < 28
-                    guard sideways, opening || closing, !keyboardUp, !backEdge else { return }
+                    guard sideways, opening || closing, !keyboardUp else { return }
                     dragStart = progress
                 }
                 guard let start = dragStart else { return }
