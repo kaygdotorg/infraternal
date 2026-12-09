@@ -1,80 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
-/* The extension's own pages in the product's look (#784, owner 2026-12-09).
+/* The one rule the extension's setup page adds to the product's sign-in screen (#784).
  *
- * The setup page is the product's sign-in card: build.ts writes this file and then the product's own
- * apps/tracer/auth.css into setup.css, so the card, field, button and notice are the same components the
- * person already saw when signing in, in the same monochrome dark and light schemes. This file holds only
- * what auth.css takes from the product shell: the font, the design tokens it reads, and the page around the
- * card. The scheme follows the system (scheme.ts sets data-auth-scheme="light" before the first paint).
- *
- * The token values are the product's (packages/ui/styles.css and apps/tracer/style.css); setup-style.test.ts
- * fails when one drifts from them. */
+ * Everything else on the page comes from the product's own stylesheets, which build.ts writes into setup.css before
+ * this file: the root and font faces (apps/tracer/style.css, region "root"), the design tokens, the focus ring and
+ * the glass material (packages/ui/styles.css, regions "tokens", "base" and "overlay"), and the sign-in card itself
+ * (apps/tracer/auth.css, whole). Nothing here may restate a token or a component rule: a change in the product must
+ * reach this page by itself (owner 2026-12-09: "make sure you are reusing components … so that the look does not
+ * diverge"). setup-style.test.ts checks that. */
 
-/* The product's default family, bundled: an extension page cannot load a remote font. Latin subset only. */
-@font-face {
-  font-family: "Maple Mono NF";
-  src: url("./maple-mono-nf.woff2") format("woff2");
-  font-style: normal;
-  font-weight: 400 700;
-  font-display: block;
-}
-
-:root {
-  --font-face: "Maple Mono NF", ui-monospace, monospace;
-  --fw-secondary: 450;
-  --fw-body: 500;
-  --fw-label: 550;
-  --fw-title: 650;
-  --ui-size-body: 0.875rem;
-  --ui-size-label: 0.8125rem;
-  --ui-size-button: 0.84375rem;
-  --ui-size-eyebrow: 0.75rem;
-  --ui-size-title: 1.25rem;
-  --ui-tracking: -0.01em;
-  --ui-press-scale-soft: 0.98;
-  --focus-ring-room: 0.375rem;
-  --z-content: 1;
-  --r-sm: 0.5rem;
-  --r-md: 0.75rem;
-  --r-lg: 1.125rem;
-  --r-pill: 999px;
-  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --t-press: 120ms;
-  --t-pop: 180ms;
-  --t-panel: 240ms;
-  color-scheme: dark;
-  background: #101113;
-  color: #e6e7e9;
-  font-family: var(--font-face);
-  font-synthesis: none;
-  font-variant-ligatures: contextual common-ligatures;
-  -webkit-text-size-adjust: 100%;
-}
-
-* { box-sizing: border-box; }
-*[hidden] { display: none !important; }
-html, body { margin: 0; min-height: 100%; }
-button, input { font: inherit; }
-button { color: inherit; }
-
-/* The server the extension works with now, under the field: quiet, and the address itself in the body ink. */
-.setup-current { margin: 0.5rem 0 0; color: var(--fg-3); font-size: var(--ui-size-eyebrow); line-height: 1.5; overflow-wrap: anywhere; }
-.setup-current b { color: var(--fg-2); font-weight: var(--fw-label); }
-
-/* The answer to the press sits in the notice row above the button (auth.css .auth-note grows it open). Waiting and
-   done read as plain text; a refusal or a problem takes the product's error line. */
-#status { margin: 1rem 0 0; }
-#status[data-tone="ok"] { color: var(--fg); }
-#status[data-tone="warn"] { min-height: 0; padding: 0.625rem 0.75rem; border-radius: var(--r-sm); background: var(--hover); color: var(--fg); font-size: var(--ui-size-button); }
-.setup-footer { margin-top: 1.25rem; }
-
-/* The keyboard focus ring, as in the product: only while navigating with keys, never on a click. */
-.auth-input:focus-visible { outline: none; }
-.auth-primary:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-.auth-primary:focus:not(:focus-visible) { outline: none; }
-
-/* The card here is the solid one (no glass material on a flat page), whose shadow in auth.css is a fixed dark 0.9,
-   right for the dark scheme only: on the light page it read as a heavy grey slab that banded. It takes the scheme's own
-   shadow token instead (0.9 dark, 0.28 light, the values the glass card uses). More specific than auth.css, which
-   build.ts writes after this file. */
-.auth-screen .auth-card:not(.ui-overlay-surface) { box-shadow: 0 1.875rem 5rem -1.875rem var(--shade); }
+/* The server's address inside a sentence: the same ink as the sentence's strongest words, at the label weight. */
+.setup-origin { color: var(--fg); font-weight: var(--fw-label); overflow-wrap: anywhere; }
