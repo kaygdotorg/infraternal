@@ -20,32 +20,51 @@ interface ExtensionBrowser {
     connect(details: { name: string }): Port;
     getURL(path: string): string;
     onConnect: BrowserEvent<(port: Port) => void>;
+    /** Fires after an install, an update, or a reload of the unpacked folder. */
+    onInstalled: BrowserEvent<() => void>;
+    /** Fires when the browser starts with this extension already installed. */
+    onStartup: BrowserEvent<() => void>;
   };
-  action: { onClicked: BrowserEvent<() => void> };
+  /** The toolbar click carries the active tab; its address is visible because the click grants temporary access. */
+  action: { onClicked: BrowserEvent<(tab?: { url?: string }) => void> };
   commands: { onCommand: BrowserEvent<(command: string) => void> };
   permissions: {
     request(details: { origins: string[] }): Promise<boolean>;
     contains(details: { origins: string[] }): Promise<boolean>;
+    remove(details: { origins: string[] }): Promise<boolean>;
+    onAdded: BrowserEvent<(details: { origins?: string[] }) => void>;
     onRemoved: BrowserEvent<(details: { origins?: string[] }) => void>;
   };
   scripting: {
     getRegisteredContentScripts(filter: { ids: string[] }): Promise<unknown[]>;
+    unregisterContentScripts(filter: { ids: string[] }): Promise<void>;
     registerContentScripts(scripts: {
       id: string; matches: string[]; js: string[]; runAt: "document_start";
     }[]): Promise<void>;
+    /** Runs a packaged script file once in one tab's top frame. */
+    executeScript(details: { target: { tabId: number }; files: string[] }): Promise<unknown>;
   };
-  tabs: { create(details: { url: string }): Promise<unknown> };
+  tabs: {
+    create(details: { url: string }): Promise<unknown>;
+    /** Lists tabs whose address matches; only tabs on granted hosts report their address. */
+    query(details: { url: string[] }): Promise<{ id?: number; incognito?: boolean }[]>;
+  };
+  /** The extension's own small key/value store. The chosen server address lives here (`deployment.ts`). */
+  storage: {
+    local: {
+      get(key: string): Promise<Record<string, unknown>>;
+      set(items: Record<string, unknown>): Promise<void>;
+      remove(key: string): Promise<void>;
+    };
+    onChanged: BrowserEvent<(changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void>;
+  };
 }
 
-/** The build replaces this constant with the single approved deployment for this package. */
-declare const DEPLOYMENT_ORIGIN: string | undefined;
-/** The build provides the browser-specific optional host pattern. */
-declare const DEPLOYMENT_GRANT: string | undefined;
+/** The build names the browser family it packages for: "chromium" or "firefox". */
+declare const TARGET_BROWSER: string;
 
-/** Compare the origin of every browser-supplied sender against the exact deployment. */
-export const origin = DEPLOYMENT_ORIGIN;
-/** Share one host permission descriptor between the toolbar and worker. */
-export const hostGrant = DEPLOYMENT_GRANT && { origins: [DEPLOYMENT_GRANT] };
+/** Chromium can limit a host grant to one port; Firefox grants a host across ports (`hostPattern`). */
+export const exactPortGrants = TARGET_BROWSER === "chromium";
 
 /** Both manifest targets expose this promise-based subset. */
 const api = globalThis as typeof globalThis & { browser?: ExtensionBrowser; chrome: ExtensionBrowser };
