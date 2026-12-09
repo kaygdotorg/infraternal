@@ -824,7 +824,7 @@ mod tests {
             "kernel_guard":{"state":"failed","missing":["forwarding drops"],"detail":"nft could not inspect tables"}
         });
         let shown = status(value, 120).expect("stopped status");
-        assert_eq!(shown.message, "Mesh is off on this machine.");
+        assert_eq!(shown.message, "Mesh is off on this host.");
         for row in ["Enforcement", "Proxy", "Kernel guard", "nft"] {
             assert!(!shown.body.contains(row), "{row}: {}", shown.body);
         }
