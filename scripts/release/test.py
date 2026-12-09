@@ -377,6 +377,12 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
     def test_whole_prefix_is_revalidated_after_412_and_before_signing(self):
         self.local_publication('edge-20261209T101610Z', scenario='relist')
 
+    def test_leftover_unsigned_manifest_resumes(self):
+        self.local_publication('edge-20261209T101610Z', scenario='leftover-manifest')
+
+    def test_listing_and_download_retry_transient_failures(self):
+        self.local_publication('edge-20261209T101610Z', scenario='read-retries')
+
     def test_conditional_upload_race_is_verified(self):
         self.local_publication('edge-20261209T101610Z', scenario='race')
 
@@ -587,9 +593,24 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                         return
                     sign_store()
                     self.respond(200, b'{}')
+                def get_fault(self, target):
+                    # A signed GET fault for "list" or an object name: 429, or a dropped connection.
+                    fault = next((f for f in faults if f[0] == 'GET' and f[1] == target), None)
+                    if not fault:
+                        return False
+                    faults.remove(fault)
+                    if fault[2] == 'drop':
+                        self.close_connection = True
+                    else:
+                        self.respond(429)
+                    return True
                 def do_GET(self):
                     requests.append(('GET', self.path))
                     parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == '/s3/infraternal-builds' and self.get_fault('list'):
+                        return
+                    if parsed.path.startswith('/s3/infraternal-builds/releases/') and self.get_fault(self.object_name().split('/', 1)[-1]):
+                        return
                     if parsed.path == '/s3/infraternal-builds':
                         self.check_curl_argv()
                         problem = sigv4_problem(self, b'')
@@ -918,6 +939,32 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             self.assertEqual(result.returncode, 1)
             self.assertIn('VERSION: the upload was refused as existing, but the object is not listed', result.stderr)
             self.assertFalse(any(m == 'POST' for m, _ in requests))
+        elif scenario == 'leftover-manifest':
+            # The signer's SHA256SUMS without any signature is overwritten when signing: resume.
+            keep('VERSION')
+            store[f'{version}/SHA256SUMS'] = b'stale manifest from a failed signing'
+            result = run('publish')
+            published(result)
+            self.assertIn('is partial but resumable: 1 of', result.stderr)
+        elif scenario == 'read-retries':
+            # 429 and a dropped connection are retried on the listing and on the
+            # signed download that proves a multipart-ETag object.
+            keep('MACOS-BUILD')
+            multipart.add(f'{version}/MACOS-BUILD')
+            faults.extend([('GET', 'list', '429'), ('GET', 'list', 'drop'),
+                           ('GET', 'MACOS-BUILD', '429'), ('GET', 'MACOS-BUILD', 'drop')])
+            result = run('publish')
+            published(result)
+            self.assertEqual(faults, [])
+            self.assertIn('transient S3 failure (HTTP 429, curl 22), attempt 1 of 3', result.stderr)
+            self.assertIn('transient S3 failure (HTTP 000, curl 52), attempt 2 of 3', result.stderr)
+            self.assertEqual(result.stderr.count('attempt 2 of 3'), 2, 'list and download each retried twice')
+            # Three failures in a row on the listing stop before any write.
+            requests.clear()
+            for key in [k for k in store if k.startswith(version + '/')]:
+                del store[key]
+            faults.extend([('GET', 'list', 'drop')] * 3)
+            refused(run('publish'), f'release {version} cannot be verified: listing its objects failed (HTTP 000)')
         elif scenario == 'first-upload-unknown':
             # A 5xx or a lost connection on the first PUT says nothing about whether it
             # committed: never "was not written" (#820 review P2-d).
