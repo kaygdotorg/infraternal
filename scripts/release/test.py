@@ -340,6 +340,9 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
     def test_provider_error_mid_upload_then_rerun_completes(self):
         self.local_publication('edge-20261209T101610Z', scenario='fail-midway')
 
+    def test_final_error_before_any_write_is_not_partial(self):
+        self.local_publication('edge-20261209T101610Z', scenario='not-started')
+
     def test_conditional_upload_race_is_verified(self):
         self.local_publication('edge-20261209T101610Z', scenario='race')
 
@@ -437,7 +440,8 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             curl_leaks = []
             truncated_empty_pages = [truncated_pages]
             # Injected provider behaviour, consumed in order: (method, object name, action).
-            # "error": answer 500 without storing; "commit-error": store, then answer 500
+            # "error": answer 500 without storing; "forbidden": a final 403;
+            # "commit-error": store, then answer 500
             # (a write whose reply was lost); "foreign": another writer stores other bytes
             # first, so the PUT meets 412.
             faults = []
@@ -492,6 +496,9 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                         if fault[2] == 'error':
                             self.respond(500, b'<Error><Code>InternalError</Code></Error>')
                             return
+                        if fault[2] == 'forbidden':
+                            self.respond(403)
+                            return
                         if fault[2] == 'commit-error':
                             store[name] = body
                             self.respond(500)
@@ -512,6 +519,10 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
                         self.respond(401)
                         return
                     body = self.rfile.read(int(self.headers['Content-Length']))
+                    if ('POST', 'sign', 'error') in faults:
+                        faults.remove(('POST', 'sign', 'error'))
+                        self.respond(503)
+                        return
                     if json.loads(body) != {'version': version}:
                         error[0] = 'wrong version requested'
                         self.respond(400)
@@ -753,11 +764,26 @@ manifest={"component":"traefik","version":"3.8.0","release_version":a.release_ve
             stored = {key.split('/', 1)[1] for key in store}
             self.assertIn('infraternal', stored)
             self.assertNotIn('infraternal-web.tar', stored)
+            # The re-run uploads only what is missing; then the signer fails once.
             before = len(requests)
+            faults.append(('POST', 'sign', 'error'))
             second = run('publish')
-            published(second)
+            self.assertEqual(second.returncode, 1)
             self.assertIn('is partial but resumable', second.stderr)
+            self.assertIn(f'release {version} is uploaded but signing failed', second.stderr)
             self.assertEqual(sorted(puts(before)), sorted(set(bundle) - stored))
+            # The third run writes no object and resumes at signing.
+            before = len(requests)
+            third = run('publish')
+            published(third)
+            self.assertIn(f'{len(bundle)} of {len(bundle)} objects already stored', third.stderr)
+            self.assertEqual(puts(before), [])
+        elif scenario == 'not-started':
+            faults.append(('PUT', 'VERSION', 'forbidden'))
+            result = run('publish')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(f'release {version} was not written: uploading VERSION failed (HTTP 403)', result.stderr)
+            self.assertNotIn('transient', result.stderr, 'a 403 is final, not retried')
         elif scenario == 'race':
             # Our PUT commits but its reply is lost; the retry meets 412 and is verified.
             faults.append(('PUT', 'infraternal-x86_64-musl', 'commit-error'))

@@ -77,6 +77,9 @@ plan_status=0
 python3 "$state" plan "$version" "$bundle" "$staging/names" "$staging/listing" > "$staging/plan" || plan_status=$?
 [[ "$plan_status" != 3 ]] || { printf 'nothing to publish\n' >&2; exit 1; }
 [[ "$plan_status" == 0 ]] || exit 1
+# Whether the prefix holds any object of this bundle yet; only then is a failed run "partial".
+stored=0
+[[ ! -s "$staging/listing" ]] || stored=1
 while read -r step name; do
     [[ "$step" != fetch ]] || same_bytes "$name" || exit 1
 done < "$staging/plan"
@@ -92,18 +95,29 @@ while read -r step name; do
         verdict="$(python3 "$state" check "$version" "$bundle" "$name" "$staging/listing")" || exit 1
         [[ "$verdict" == match ]] || same_bytes "$name" || exit 1
         printf '%s already stored with the same bytes\n' "$name" >&2
+        stored=1
         continue
     fi
     [[ "$code" == 2?? ]] || {
-        printf 'release %s is partial: uploading %s failed (HTTP %s); run publish again to resume\n' "$version" "$name" "$code" >&2
+        if [[ "$stored" == 1 ]]; then
+            printf 'release %s is partial: uploading %s failed (HTTP %s); run publish again to resume\n' "$version" "$name" "$code" >&2
+        else
+            printf 'release %s was not written: uploading %s failed (HTTP %s)\n' "$version" "$name" "$code" >&2
+        fi
         exit 1
     }
+    stored=1
     python3 "$release_root/scripts/release/response.py" uploaded < "$staging/put"
 done < "$staging/plan"
 # Signing comes last: the Worker refuses an already signed release and hashes
 # what the bucket holds, which is now exactly this bundle.
+# Not retried here: the Worker refuses to sign twice, and a re-run of publish finds
+# every object stored and resumes at this step (or reports a signed release).
 request "$RELEASE_CALLER_TOKEN" --request POST --header 'Content-Type: application/json' \
-    --data "{\"version\":\"$1\"}" "$release_signer/sign" | python3 "$release_root/scripts/release/response.py" signed
+    --data "{\"version\":\"$1\"}" "$release_signer/sign" | python3 "$release_root/scripts/release/response.py" signed || {
+    printf 'release %s is uploaded but signing failed or its reply cannot be verified; run publish again to resume at signing\n' "$version" >&2
+    exit 1
+}
 verify_download "$1" "$staging"
 for name in "${files[@]}"; do
     cmp -- "$bundle/$name" "$staging/$name" || { printf 'published bytes differ from the built bundle\n' >&2; exit 1; }
