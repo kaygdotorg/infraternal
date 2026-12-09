@@ -687,6 +687,14 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
   const coreScreenPromise = import("./core-screen");
   const productShellPromise = useShell ? import("./canvas/product") : undefined;
   const terminalPromise = import("./terminal");
+  // The preview build's invented sources start with the rest too; awaited one after the other inside the shell's options
+  // below, they added two round trips before the shell could start (#580). A production build drops both branches.
+  const previewSourcesPromise = __CLUSTERS_PREVIEW__ && useShell && productTestMode
+    ? Promise.all([import("./shell/sections/secrets-preview"), import("./shell/sections/records-preview")]) : undefined;
+  const previewStorePromise = __CLUSTERS_PREVIEW__ && useShell && productTestMode && query.get("layout") !== "server"
+    ? import("./canvas/model/store") : undefined;
+  previewSourcesPromise?.catch(() => undefined);
+  previewStorePromise?.catch(() => undefined);
   void terminalPromise.then(({ TerminalClient }) => TerminalClient.warmEngine()).catch(() => undefined);
   const font = initialFont(activeUserId);
   const fontPromise = loadFont(font);
@@ -744,11 +752,11 @@ async function showTerminal(knownSession?: DrawingIdentity, instant = false): Pr
         ...(identity?.username ? { person: { name: identity.display_name ?? "", username: identity.username } } : {}),
         // Reload/reconnect regressions can select the real server store while retaining preview-only probes.
         // The preview build has invented vaults to try the Secrets section with; a production build has no source, so no section.
-        ...(__CLUSTERS_PREVIEW__ && productTestMode ? await (async () => {
-          const [vaults, records] = await Promise.all([import("./shell/sections/secrets-preview"), import("./shell/sections/records-preview")]);
+        ...(__CLUSTERS_PREVIEW__ && previewSourcesPromise ? await (async () => {
+          const [vaults, records] = await previewSourcesPromise;
           return { secrets: vaults.createPreviewVaultSource(), publish: records.createPreviewPublishSource(), containers: records.createPreviewContainerSource() };
         })() : {}),
-        ...(__CLUSTERS_PREVIEW__ && productTestMode && query.get("layout") !== "server" ? { previewStore: new (await import("./canvas/model/store")).LocalCanvasStore(activeUserId ?? "account") } : {}),
+        ...(__CLUSTERS_PREVIEW__ && previewStorePromise ? { previewStore: new (await previewStorePromise).LocalCanvasStore(activeUserId ?? "account") } : {}),
         ...(productTestMode ? { onFirstClient: (client: TerminalClient) => {
           if (generation === sessionGeneration) exposeProductTerminal(client);
         } } : {}),
