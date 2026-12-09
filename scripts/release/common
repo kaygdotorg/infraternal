@@ -71,13 +71,30 @@ s3_request() {
 publication_version() {
     valid_version "$1" || { printf 'version must be x.y.z or edge-YYYYMMDDTHHMMSSZ\n' >&2; exit 2; }
 }
+# The offline composite release verifier (#823): RELEASE_KEY_TOOL if set, else the
+# `release_key` example built from this checkout. It is the shared signer crate, the same
+# code every infraternal binary verifies with (D434).
+release_key_tool() {
+    if [[ -n "${RELEASE_KEY_TOOL:-}" ]]; then
+        printf '%s\n' "$RELEASE_KEY_TOOL"
+        return
+    fi
+    (cd -- "$release_root" && CARGO_TARGET_DIR="$release_target" \
+        cargo build --quiet --locked -p infraternal-sig --example release_key) >&2
+    printf '%s\n' "$release_target/debug/examples/release_key"
+}
 verify_download() {
     local version="$1" directory="$2"
-    local license_names
+    local license_names tool
     printf -v license_names '%s ' "${release_license_files[@]}"
     license_names=${license_names% }
+    tool="$(release_key_tool)"
     request '' --max-filesize 65536 "$release_public/releases/$version/SHA256SUMS" -o "$directory/SHA256SUMS"
+    request '' --max-filesize 3373 "$release_public/releases/$version/SHA256SUMS.csig" -o "$directory/SHA256SUMS.csig"
     request '' --max-filesize 1024 "$release_public/releases/$version/SHA256SUMS.sig" -o "$directory/SHA256SUMS.sig"
+    # Every infraternal binary checks only the composite signature (D434, #823).
+    "$tool" verify "$release_root/release/composite_signers" "$directory/SHA256SUMS" "$directory/SHA256SUMS.csig"
+    # The public installer and a new host's own check can only use ssh-keygen (#721).
     ssh-keygen -Y verify -f "$release_root/release/allowed_signers" -I release@infraternal.com \
         -n infraternal-release -s "$directory/SHA256SUMS.sig" < "$directory/SHA256SUMS"
     # Only fixed bundle names are accepted, even in a trusted signed manifest.

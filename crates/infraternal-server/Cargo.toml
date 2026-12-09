@@ -101,6 +101,8 @@ sha2.workspace = true
 
 [dev-dependencies]
 infraternal-test-support.workspace = true
+# Throwaway composite release keys for release fixtures (#823).
+infraternal-sig = { workspace = true, features = ["test-support"] }
 # The owner-run D379 checker snapshots live WAL data with SQLite's backup API.
 rusqlite = { workspace = true, features = ["backup"] }
 # A real mutual-TLS relay behind the HTTPS proxy fixture.

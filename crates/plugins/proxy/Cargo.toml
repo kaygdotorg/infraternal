@@ -11,6 +11,8 @@ infraternal-plugin-api = { path = "../../infraternal-plugin-api", version = "0.1
 infraternal-mesh = { path = "../../infraternal-mesh", version = "0.1.0" }
 infraternal-shim.workspace = true
 base64.workspace = true
+# The shared composite release verifier (#823, D434).
+infraternal-sig.workspace = true
 nix.workspace = true
 openssl.workspace = true
 serde.workspace = true
@@ -35,6 +37,7 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [dev-dependencies]
+infraternal-sig = { workspace = true, features = ["test-support"] }
 flate2 = "1"
 tar = "0.4"
 xattr = "1"

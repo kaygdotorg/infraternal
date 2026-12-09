@@ -24,3 +24,6 @@ __pycache__/
 *.pyc
 # The built website; its installer carries build configuration (#725).
 site-dist/
+
+# The release-signer Worker core, built by scripts/build-release-signer-wasm (#823).
+/apps/release-signer/src/generated/

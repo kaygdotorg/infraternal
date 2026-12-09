@@ -64,7 +64,7 @@ fn release(scratch: &Scratch, name: &str, image: &[u8], web: Option<&[u8]>) -> P
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join(IMAGE), image).unwrap();
     std::fs::write(folder.join("VERSION"), format!("{VERSION}\n")).unwrap();
-    std::fs::write(folder.join("SHA256SUMS.sig"), b"signature").unwrap();
+    std::fs::write(folder.join("SHA256SUMS.csig"), b"signature").unwrap();
     let mut names = vec!["VERSION", IMAGE];
     if let Some(page) = web {
         let mut builder =

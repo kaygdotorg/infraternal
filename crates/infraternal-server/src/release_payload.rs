@@ -13,6 +13,13 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+/// The release's OpenSSH Ed25519 signature of `SHA256SUMS`. The server never trusts it; it is
+/// only handed to a new host, whose `ssh-keygen` cannot check the composite signature (#721,
+/// #823). The server itself verifies [`crate::release_verify::SIGNATURE_FILE`].
+const HOST_SIGNATURE_FILE: &str = "SHA256SUMS.sig";
+/// The exact size of the composite signature file, as a download bound.
+const SIGNATURE_LIMIT: u64 = crate::release_verify::SIGNATURE_BYTES as u64;
+
 /// Cache folders of one version that hold its verified signed list: the list-only fetch first,
 /// then each place a download publishes a program with its metadata.
 const HELD_LISTS: [&str; 5] = [
@@ -56,8 +63,13 @@ pub(crate) struct ReleasePayload {
     lock: Mutex<()>,
     /// Actual saved release bytes renew callers waiting on this shared resolver.
     progress: tokio::sync::watch::Sender<u64>,
+    /// Composite manifest keys in place of [`crate::release_verify::TRUST`].
     #[cfg(test)]
     trust: Option<String>,
+    /// OpenSSH keys for the host-side check in place of
+    /// [`crate::release_verify::OPENSSH_TRUST`].
+    #[cfg(test)]
+    host_trust: Option<String>,
 }
 impl ReleasePayload {
     /// Create the version-scoped resolver and retire abandoned private downloads.
@@ -88,6 +100,8 @@ impl ReleasePayload {
             progress: tokio::sync::watch::channel(0).0,
             #[cfg(test)]
             trust: None,
+            #[cfg(test)]
+            host_trust: None,
         })
     }
     async fn resolve(&self, arch: Architecture) -> Result<PathBuf, Failure> {
@@ -125,9 +139,12 @@ impl ReleasePayload {
         let staging =
             Staging::new(&version_dir).map_err(|_| fail("the release cache is unavailable."))?;
         let base = format!("{}/releases/{}", self.origin, self.version);
+        // The server checks the composite signature (#823). A new host can only check the
+        // OpenSSH signature with its own `ssh-keygen`, so that one is fetched for it.
         for (file, limit) in [
             ("SHA256SUMS", 65_536),
-            ("SHA256SUMS.sig", 1024),
+            (crate::release_verify::SIGNATURE_FILE, SIGNATURE_LIMIT),
+            (HOST_SIGNATURE_FILE, 1024),
             ("VERSION", 128),
         ] {
             crate::release_http::download_progress(
@@ -161,13 +178,13 @@ impl ReleasePayload {
                 .map_err(|_| Failure::install("the cached release could not be read."))
         };
         #[cfg(not(test))]
-        let signers = crate::release_verify::TRUST;
+        let signers = crate::release_verify::OPENSSH_TRUST;
         #[cfg(test)]
         let signers = self
-            .trust
+            .host_trust
             .as_deref()
-            .unwrap_or(crate::release_verify::TRUST);
-        SignedRelease::new(&read("SHA256SUMS")?, &read("SHA256SUMS.sig")?, signers)
+            .unwrap_or(crate::release_verify::OPENSSH_TRUST);
+        SignedRelease::new(&read("SHA256SUMS")?, &read(HOST_SIGNATURE_FILE)?, signers)
             .map(|release| HostTrust::Release(Arc::new(release)))
     }
     /// Acquire and authenticate one architecture image, reporting saved network bytes.
@@ -243,7 +260,13 @@ impl ReleasePayload {
             return Ok(Some(self.local.get(arch).to_owned()));
         }
         result.map_err(|error| fail(error.reason()))?;
-        for (file, limit) in [("SHA256SUMS.sig", 1024), ("VERSION", 128)] {
+        // The host's own signature check comes with the program, so a held list can serve
+        // a new host without another fetch (#721).
+        for (file, limit) in [
+            (crate::release_verify::SIGNATURE_FILE, SIGNATURE_LIMIT),
+            (HOST_SIGNATURE_FILE, 1024),
+            ("VERSION", 128),
+        ] {
             crate::release_http::download_progress(
                 &format!("{base}/{file}"),
                 &staging.path.join(file),
@@ -335,10 +358,10 @@ fn lock_directory(
     nix::fcntl::Flock::lock(file, mode).map_err(|(_, error)| error.into())
 }
 
-// Only our canonical UUID directories and private, single-link files are
-// eligible. A nonblocking lifetime lock distinguishes abandoned work from a
-// live downloader, including another process sharing this server state.
-// Keep the conventional group/other permission mask explicit for auditing.
+/// Only our canonical UUID directories and private, single-link files are
+/// eligible. A nonblocking lifetime lock distinguishes abandoned work from a
+/// live downloader, including another process sharing this server state.
+/// Keep the conventional group/other permission mask explicit for auditing.
 #[allow(clippy::verbose_bit_mask)]
 fn cleanup_downloads(version: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -372,7 +395,8 @@ fn cleanup_downloads(version: &Path) -> std::io::Result<()> {
                 file.file_name().to_str(),
                 Some(
                     "SHA256SUMS"
-                        | "SHA256SUMS.sig"
+                        | crate::release_verify::SIGNATURE_FILE
+                        | HOST_SIGNATURE_FILE
                         | "VERSION"
                         | "infraternal-x86_64-musl"
                         | "infraternal-aarch64-musl"
@@ -466,7 +490,7 @@ impl ReleasePayload {
                 Ok(bytes)
             };
             let sums = read("SHA256SUMS", 65_536)?;
-            let sig = read("SHA256SUMS.sig", 1024)?;
+            let sig = read(crate::release_verify::SIGNATURE_FILE, SIGNATURE_LIMIT)?;
             let verify = |file: &std::fs::File, filename: &str| {
                 #[cfg(test)]
                 if let Some(trust) = &trust {

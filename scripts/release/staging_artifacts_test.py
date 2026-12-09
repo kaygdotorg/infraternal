@@ -17,6 +17,20 @@ proof = importlib.util.module_from_spec(spec)
 loader.exec_module(proof)
 
 
+def signing_keys(root, openssh):
+    """The (release_key tool, composite secret, OpenSSH key) triple `staging-proof`'s bundle
+    signs with (#823). The composite key is a throwaway made here."""
+    repository = Path(__file__).resolve().parents[2]
+    target = Path(os.environ.get("CARGO_TARGET_DIR", repository / "target"))
+    subprocess.run(["cargo", "build", "--quiet", "--locked", "-p", "infraternal-sig", "--example", "release_key"],
+                   cwd=repository, check=True)
+    tool = target / "debug/examples/release_key"
+    secret = root / "composite-key"
+    if not secret.exists():
+        subprocess.run([str(tool), "generate", str(secret), str(root / "composite.trust"), "fixture"], check=True)
+    return (tool, secret, openssh)
+
+
 class StagingArtifactsTests(unittest.TestCase):
     def test_distinct_images_and_version_are_authenticated_by_one_ephemeral_key(self):
         scratch = Path(os.environ.get("INFRATERNAL_RELEASE_TEST_SCRATCH",
@@ -34,7 +48,8 @@ class StagingArtifactsTests(unittest.TestCase):
             image.write_bytes(b"\x7fELFfixture-image\n")
             for name, suffix, stamp in (("A", b"", "01"), ("B", b"new-image", "02"), ("C", b"broken-image", "03")):
                 directory = root / name
-                proof.bundle(directory, image, key, "edge-20261012T0000" + stamp + "Z", suffix)
+                proof.bundle(directory, image, signing_keys(root, key), "edge-20261012T0000" + stamp + "Z", suffix)
+                self.assertEqual((directory / "SHA256SUMS.csig").stat().st_size, 3373)
                 checksums(directory)
                 verify_signed(directory, trust, directory / "infraternal", complete=True)
             key.unlink()
@@ -63,7 +78,7 @@ class StagingArtifactsTests(unittest.TestCase):
             image = root / "image"
             image.write_bytes(b"\x7fELFfixture-image\n")
             directory = root / "release"
-            proof.bundle(directory, image, root / "key", "edge-20261114T000001Z")
+            proof.bundle(directory, image, signing_keys(root, root / "key"), "edge-20261114T000001Z")
 
             def resign(lines):
                 (directory / "SHA256SUMS").write_text("".join(lines))

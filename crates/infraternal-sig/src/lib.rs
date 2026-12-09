@@ -5,6 +5,11 @@
 //! values of §4. Each use must define a stable, distinct, non-empty context.
 //! Use a fixed context at the verifier and keep these keys exclusive to this
 //! composite algorithm, as required by §9.3.
+//!
+//! [`release`] fixes the release manifest format on top of this (#823).
+
+/// The release manifest format on the composite signer: trust lists, signing and checks (#823).
+pub mod release;
 
 use ed25519_dalek::{
     Signature as EdSignature, VerifyingKey,

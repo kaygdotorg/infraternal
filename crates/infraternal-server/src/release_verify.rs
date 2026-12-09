@@ -1,28 +1,52 @@
-//! Verifies bounded OpenSSH release signatures and hashes an already-open payload [184,224].
+//! Verifies composite release signatures and hashes an already-open payload [184,224,434] (#823).
 //!
-//! The one signed release format is what the release-signer Worker writes (#211 S1):
-//! `SHA256SUMS`, its OpenSSH signature `SHA256SUMS.sig` (namespace `infraternal-release`),
-//! and a `VERSION` file listed in `SHA256SUMS`. The signature therefore covers the
-//! version, and the channel comes from that version [226]. Add-host payloads, the update
-//! check and `restart --binary` all verify this same format.
+//! The one signed release format is what the release-signer Worker writes (#211 S1, #823):
+//! `SHA256SUMS`, its composite ML-DSA-65 + Ed25519 signature `SHA256SUMS.csig`
+//! ([`SIGNATURE_FILE`]), and a `VERSION` file listed in `SHA256SUMS`. The signature therefore
+//! covers the version, and the channel comes from that version [226]. Add-host payloads, the
+//! update check and `restart --binary` all verify this same format, through the shared
+//! verifier in `infraternal_sig::release`. An Ed25519-only signature is never accepted.
 //!
-//! Trust is compiled in. Parsing consumes every byte, and positional file reads preserve
-//! the caller's descriptor offset for the authenticated update handoff (#154).
+//! Trust is compiled in (`release/composite_signers`). A release signed with the previous
+//! Ed25519 key can still carry this binary (the handover release, #823), and from then on
+//! this binary accepts only composite signatures: that is the rotation D224 describes.
+//!
+//! The installer's channel pointer signature is still an OpenSSH Ed25519 signature over
+//! `<channel>\n<version>\n` ([`verify_channel`]). It only selects which version to fetch;
+//! that version's manifest is then checked here with the composite key.
+//!
+//! Parsing consumes every byte, and positional file reads preserve the caller's descriptor
+//! offset for the authenticated update handoff (#154).
+// The OpenSSH channel signature reader is built only with the `release` feature.
+#[cfg(feature = "release")]
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
+#[cfg(feature = "release")]
 use openssl::{
     pkey::{Id, PKey},
     sign::Verifier,
 };
-use sha2::{Digest, Sha256, Sha512};
+#[cfg(feature = "release")]
+use sha2::Sha512;
+use sha2::{Digest, Sha256};
 use std::{fs::File, os::unix::fs::FileExt};
 
+/// The composite release keys every manifest signature must come from.
 #[cfg(not(feature = "staging-trust"))]
-pub(crate) const TRUST: &str = include_str!("../../../release/allowed_signers");
+pub(crate) const TRUST: &str = include_str!("../../../release/composite_signers");
+/// The production keys plus one per-run staging key (#188 D1).
 #[cfg(feature = "staging-trust")]
 pub(crate) const TRUST: &str = include_str!(concat!(env!("OUT_DIR"), "/staging-trust"));
-const NAMESPACE: &[u8] = b"infraternal-release";
+/// The OpenSSH Ed25519 keys that sign installer channel pointers.
+#[cfg_attr(not(feature = "release"), allow(dead_code))]
+pub(crate) const OPENSSH_TRUST: &str = include_str!("../../../release/allowed_signers");
+/// The file next to `SHA256SUMS` that holds its composite signature.
+pub use infraternal_sig::release::SIGNATURE_FILE;
+/// The exact size of [`SIGNATURE_FILE`].
+pub const SIGNATURE_BYTES: usize = infraternal_sig::SIGNATURE_BYTES;
 const MAX_SUMS: usize = 65_536;
-const MAX_SIGNATURE: usize = 1024;
+/// The largest OpenSSH channel signature armor.
+#[cfg(feature = "release")]
+const MAX_CHANNEL_SIGNATURE: usize = 1024;
 
 /// Sanitized verification failure; no executable or crypto-engine diagnostics escape.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -218,12 +242,26 @@ fn hex(v: u8) -> Result<u8, ReleaseError> {
     }
 }
 
-/// Verify the manifest using the release signing namespace.
-pub(crate) fn verify_signature(sums: &[u8], armor: &[u8], trust: &str) -> Result<(), ReleaseError> {
-    verify_signature_in(sums, armor, trust, NAMESPACE)
+/// Verify the manifest's composite signature against `trust` (#823).
+///
+/// `signature` is the raw [`SIGNATURE_FILE`]. A wrong length is a malformed signature, a
+/// trust list with no usable key is untrusted, and a well-formed signature that no trusted
+/// key made is invalid.
+pub(crate) fn verify_signature(
+    sums: &[u8],
+    signature: &[u8],
+    trust: &str,
+) -> Result<(), ReleaseError> {
+    use infraternal_sig::release::{ReleaseSignatureError, verify_manifest};
+    verify_manifest(trust, sums, signature).map_err(|error| match error {
+        ReleaseSignatureError::Malformed => ReleaseError::Signature,
+        ReleaseSignatureError::Trust => ReleaseError::Untrusted,
+        ReleaseSignatureError::Invalid => ReleaseError::Invalid,
+    })
 }
 
-/// Verify the installer transcript with the same key, scoped to the channel namespace.
+/// Verify the installer transcript with an OpenSSH channel key from `trust`, scoped to the
+/// channel namespace. Production callers pass [`OPENSSH_TRUST`].
 #[cfg(feature = "release")]
 pub(crate) fn verify_channel(
     channel: &str,
@@ -249,14 +287,18 @@ pub(crate) fn verify_channel(
     )
 }
 
-/// Read an SSHSIG in the expected namespace and verify it with a trusted release key.
+/// Read an SSHSIG in the expected namespace and verify it with a trusted channel key.
+///
+/// Only channel pointers are OpenSSH-signed since #823, and only builds with the
+/// `release` feature read channels, so the SSHSIG reader exists only there.
+#[cfg(feature = "release")]
 fn verify_signature_in(
     data: &[u8],
     armor: &[u8],
     trust: &str,
     namespace: &[u8],
 ) -> Result<(), ReleaseError> {
-    if armor.len() > MAX_SIGNATURE {
+    if armor.len() > MAX_CHANNEL_SIGNATURE {
         return Err(ReleaseError::Signature);
     }
     let text = std::str::from_utf8(armor).map_err(|_| ReleaseError::Signature)?;
@@ -311,6 +353,8 @@ fn verify_signature_in(
             parts.len() == 5
                 && parts[0] == "release@infraternal.com"
                 && parts[1] == "namespaces=\"infraternal-release\""
+                // The channel keys are listed for the release namespace; the signature's
+                // own namespace field is checked above.
                 && parts[2] == "ssh-ed25519"
                 && B64.decode(parts[3]).is_ok_and(|blob| blob == public)
         });
@@ -338,11 +382,15 @@ fn verify_signature_in(
     }
     Ok(())
 }
+/// Split the next `size` bytes off an SSHSIG blob.
+#[cfg(feature = "release")]
 fn take<'a>(input: &mut &'a [u8], size: usize) -> Result<&'a [u8], ReleaseError> {
     let value = input.get(..size).ok_or(ReleaseError::Signature)?;
     *input = input.get(size..).ok_or(ReleaseError::Signature)?;
     Ok(value)
 }
+/// Read one length-prefixed SSHSIG field of at most `max` bytes.
+#[cfg(feature = "release")]
 fn field<'a>(input: &mut &'a [u8], max: usize) -> Result<&'a [u8], ReleaseError> {
     let size = u32::from_be_bytes(
         take(input, 4)?

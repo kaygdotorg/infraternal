@@ -125,6 +125,8 @@ workspace = true
 
 [dev-dependencies]
 infraternal-test-support.workspace = true
+# Throwaway composite release keys for restart and adopt fixtures (#823).
+infraternal-sig = { workspace = true, features = ["test-support"] }
 # Names the join test makes up, so it can say which address family answers late.
 infraternal-plugin-api = { workspace = true, features = ["test-resolver"] }
 nix.workspace = true

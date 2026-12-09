@@ -195,8 +195,10 @@ impl ComponentInstaller {
                 &target.join("SHA256SUMS"),
                 MAX_SIGNED_RELEASE_METADATA_BYTES,
             )?;
-            let signature =
-                read_signed_metadata(&target.join("SHA256SUMS.sig"), MAX_RELEASE_SIGNATURE_BYTES)?;
+            let signature = read_signed_metadata(
+                &target.join(crate::release_signature::SIGNATURE_FILE),
+                MAX_RELEASE_SIGNATURE_BYTES,
+            )?;
             let candidate = verify_component_manifest(
                 &manifest_bytes,
                 &manifest_filename,
@@ -251,6 +253,9 @@ impl ComponentInstaller {
     }
 }
 
+/// Keep a verified component's signed metadata (its manifest, SHA256SUMS and composite
+/// signature) under `bundles/<release>/<os>/<arch>`, so a restart can re-verify it offline.
+/// An existing copy must match byte for byte.
 fn store_signed_bundle(
     component_directory: &Path,
     verified: &VerifiedComponentManifest,
@@ -273,7 +278,11 @@ fn store_signed_bundle(
                 MAX_SIGNED_RELEASE_METADATA_BYTES,
             ),
             ("SHA256SUMS", checksums, MAX_SIGNED_RELEASE_METADATA_BYTES),
-            ("SHA256SUMS.sig", signature, MAX_RELEASE_SIGNATURE_BYTES),
+            (
+                crate::release_signature::SIGNATURE_FILE,
+                signature,
+                MAX_RELEASE_SIGNATURE_BYTES,
+            ),
         ] {
             if read_signed_metadata(&destination.join(name), limit)? != expected {
                 return Err(invalid_data(
@@ -288,7 +297,7 @@ fn store_signed_bundle(
     for (name, bytes) in [
         (manifest_filename, manifest_bytes),
         ("SHA256SUMS", checksums),
-        ("SHA256SUMS.sig", signature),
+        (crate::release_signature::SIGNATURE_FILE, signature),
     ] {
         write_signed_metadata(&staging.path.join(name), bytes)?;
     }
