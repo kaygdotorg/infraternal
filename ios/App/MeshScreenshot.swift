@@ -49,7 +49,7 @@ struct FontLicence: View {
 
     /// Read the original font licence and the included glyph notices.
     private var licence: String {
-        ["MapleMono-NF-OFL", "MapleMono-NF-Glyphs"].map { name in
+        ["MapleMono-NF-OFL", "MapleMono-NF-Glyphs", "VictorMono-OFL"].map { name in
             guard let url = Bundle.main.url(forResource: name, withExtension: "txt"),
                   let text = try? String(contentsOf: url, encoding: .utf8) else {
                 return "The font licence could not be read."
