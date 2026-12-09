@@ -279,6 +279,14 @@ impl InvitationIssuer {
         )
         .await
     }
+    /// True while the CA source reports itself locked, so no machine
+    /// certificate can be signed (#799). A source with no lock never is.
+    pub(crate) fn ca_locked(&self) -> bool {
+        self.0
+            .source
+            .subscribe_locked()
+            .is_some_and(|locked| *locked.borrow())
+    }
     /// Issue the existing one-machine invitation for an owner-approved device-code request.
     pub(crate) async fn issue_approved_machine_join(
         &self,
