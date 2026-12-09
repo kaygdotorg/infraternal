@@ -271,7 +271,13 @@ export function attachRowMenu(host: HTMLElement, source: RowMenuSource): RowMenu
     });
   };
 
-  const closeMenu = (how: "keyboard" | "pointer" = "pointer"): void => { menu?.close(how); };
+  /**
+   * Counts menu requests. The menu's code arrives a promise turn after `open` asks for it; a close (or a newer open) in
+   * that gap moves the count on, so the late answer sees it is stale and draws nothing. Without it a list that emptied
+   * meanwhile (a vault locking) would still get a menu whose actions hold its old rows' values.
+   */
+  let menuTurn = 0;
+  const closeMenu = (how: "keyboard" | "pointer" = "pointer"): void => { menuTurn += 1; menu?.close(how); };
 
   const open = (row: HTMLElement, how: "keyboard" | "pointer", at?: { x: number; y: number }): void => {
     const actions = source.actions(row);
@@ -281,7 +287,9 @@ export function attachRowMenu(host: HTMLElement, source: RowMenuSource): RowMenu
     const anchor = anchorOf(row);
     const box = row.getBoundingClientRect();
     const point = at ?? { x: box.left + Math.min(40, box.width / 2), y: box.bottom - 2 };
+    const turn = menuTurn;
     void import("./window-menu.on-demand").then((m) => {
+      if (turn !== menuTurn || signal.aborted || !row.isConnected) return;
       const popover = m.openWindowMenu(source.stage, anchor, actions.map((a) => ({
         id: a.id, label: a.label, icon: a.icon, ...(a.danger ? { danger: true } : {}),
         run: (event) => perform(row, a, event?.detail === 0 ? "keyboard" : how),

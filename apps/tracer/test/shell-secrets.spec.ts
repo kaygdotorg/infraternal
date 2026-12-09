@@ -258,6 +258,26 @@ test("an open item menu in a vault's list closes when the vaults stop being read
   await expect(page.getByRole("menuitem")).toHaveCount(0);
 });
 
+test("an item menu asked for in the same moment the vaults lock never opens (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  const mail = shown(page).getByText("Mail", { exact: true }).first();
+  // Open and close one menu first, so the menu's code is loaded and the race below is only its promise turn.
+  await mail.click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Copy password" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+  await mail.evaluate(async (label) => {
+    const box = label.getBoundingClientRect();
+    label.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box.left + 4, clientY: box.top + 4 }));
+    // The lock lands before the menu's code has answered: the menu must not open afterwards over an emptied list.
+    window.__tracerSecretsPreviewDouble!.setStatus("error");
+    for (let frame = 0; frame < 3; frame += 1) await new Promise((done) => requestAnimationFrame(done));
+  });
+  await expect(page.locator(".ui-window-menu")).toHaveCount(0);
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
+});
+
 /** Deletes a field from its row menu and answers the row's question. */
 async function deleteField(page: Page, name: string): Promise<void> {
   await fieldAction(page, name, "Delete field…");
