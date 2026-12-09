@@ -247,8 +247,9 @@ for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900
   }
 }
 
-/** The pages whose title-to-content gap is checked: Settings pages with and without a heading of their own, and a container's details. */
-const LEAD_PAGES = ["#/settings/developer", "#/settings/connection", "#/settings/this-device", "#/containers/container/web-api"] as const;
+
+/** The pages whose title-to-content gap is checked: Settings pages, a container's details, and Docs, whose page draws its own title. */
+const LEAD_PAGES = ["#/settings/developer", "#/settings/connection", "#/settings/this-device", "#/containers/container/web-api", "#/docs"] as const;
 
 // The lead gap (design-foundations 3.4, --sh-gap-lead): from the page title, or from the window header when the title is hidden, to
 // the first block is 16. The shell cleared the title with the older 12 (--sh-content-gap) after the rhythm tokens landed, so every
@@ -258,7 +259,8 @@ for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900
     test(`the first block on ${hash} stands one lead gap under the title, on the ${label}`, async ({ browser }) => {
       const page = await pageFor(browser, label);
       await open(page, width, height, hash);
-      const found = await page.evaluate(() => {
+      // Some pages (Docs) fill their content after the window opens: measure once something in it paints.
+      const measure = () => page.evaluate(() => {
         const body = [...document.querySelectorAll<HTMLElement>(".sh-root .sh-content")].find((e) => e.getClientRects().length)!;
         const probe = document.createElement("div");
         probe.style.height = "var(--sh-gap-lead)";
@@ -272,10 +274,20 @@ for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900
         const head = body.closest(".ui-window")?.querySelector<HTMLElement>(".ui-window-head");
         if (!shown && !(head && head.getClientRects().length)) return { want, gap: undefined, from: "none" };
         const from = shown ? shown.getBoundingClientRect().bottom : head!.getBoundingClientRect().bottom;
-        // The first pixel of the page: the highest visible box inside the content.
-        const tops = [...body.querySelectorAll<HTMLElement>("*")].filter((e) => e.getClientRects().length && e.getBoundingClientRect().height > 0).map((e) => e.getBoundingClientRect().top);
-        return { want, gap: Math.round((Math.min(...tops) - from) * 2) / 2, from: shown ? "title" : "header" };
+        // The first pixel of the page: the highest box inside the content that paints something (its own text, a fill, a border or
+        // an image). A bare wrapper is skipped: in a flex column a child's top margin does not collapse into it, so the wrapper's top
+        // would stay at the clear line while a heading inside sat lower.
+        const paints = (e: Element): boolean => {
+          const cs = getComputedStyle(e);
+          return [...e.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent!.trim() !== "")
+            || cs.backgroundColor !== "rgba(0, 0, 0, 0)" || cs.backgroundImage !== "none" || parseFloat(cs.borderTopWidth) > 0
+            || /^(svg|img|input|canvas|video)$/i.test(e.tagName);
+        };
+        const tops = [...body.querySelectorAll<HTMLElement>("*")].filter((e) => e.getClientRects().length && e.getBoundingClientRect().height > 0 && getComputedStyle(e).visibility !== "hidden" && paints(e)).map((e) => e.getBoundingClientRect().top);
+        return { want, gap: tops.length ? Math.round((Math.min(...tops) - from) * 2) / 2 : null, from: shown ? "title" : "header" };
       });
+      await expect.poll(async () => (await measure()).gap !== null, { message: "nothing in the content paints" }).toBe(true);
+      const found = await measure();
       test.skip(found.gap === undefined, "the page has neither a title nor a header to measure from at this size");
       expect(Math.abs(found.gap! - found.want), `${found.from} to the first block is ${found.gap} px, wanted ${found.want}`).toBeLessThanOrEqual(0.5);
     });
