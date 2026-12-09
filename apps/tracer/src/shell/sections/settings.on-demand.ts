@@ -70,7 +70,7 @@ function pathFor({ comp, group }: Spot): readonly string[] {
  * page is listed with a picture of what it holds, including the pages whose picture is their component's own (Profile, Published
  * Services, Version). Glyphs the product already ships come first; the palette, the puzzle piece and the certificate were drawn for this.
  * A page the catalog adds later falls back to its component's mark until it gets a line here; settings-icons.test.ts catches
- * the repeat.
+ * the repeat, and test/settings-sidebar-icons.spec.ts checks the whole live sidebar, other sections' pages included.
  */
 const PAGE_ICON: Readonly<Record<string, string>> = {
   "appearance-themes": SECTION_ICON.palette!,
