@@ -69,7 +69,7 @@ struct AppSearchSheet: View {
         NavigationStack {
             List {
                 if matches.isEmpty {
-                    Text("Nothing matches \u{201C}\(query)\u{201D}").foregroundStyle(.secondary)
+                    Text("Nothing matches \u{201C}\(query)\u{201D}").font(.canvas()).foregroundStyle(.secondary)
                 } else if query.isEmpty {
                     ForEach(SearchGroup.allCases, id: \.self) { group in
                         let rows = matches.filter { $0.group == group }
@@ -115,17 +115,22 @@ struct AppSearchSheet: View {
             chosen = item.go
             dismiss()
         } label: {
+            // The app's list look: the canvas font, primary text, the accent only on the
+            // symbol (the Mesh and Console rows do the same).
             Label {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title).foregroundStyle(.primary)
+                    Text(item.title).font(.canvas())
                     if let detail = item.detail {
                         Text(detail).font(.canvas(.footnote)).foregroundStyle(.secondary)
                     }
                 }
             } icon: {
-                Image(systemName: item.symbol)
+                Image(systemName: item.symbol).foregroundStyle(.tint)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(.rect)
         }
+        .buttonStyle(.plain)
         .accessibilityIdentifier("search-\(item.group.rawValue)-\(item.title)")
     }
 
