@@ -1094,7 +1094,7 @@ mod source_tests {
 
     /// A loopback view whose own node is called `name`, so `probe.internal` resolves only in a
     /// view named `probe`.
-    fn view(name: &str) -> Records {
+    fn view(name: &str) -> io::Result<Records> {
         let config: Config = serde_json::from_value(serde_json::json!({
             "node": 1,
             "version": 1,
@@ -1104,8 +1104,8 @@ mod source_tests {
             "default_policy": "Deny",
             "peers": {}
         }))
-        .expect("loopback test configuration");
-        Records::from_config(&config).expect("valid loopback view")
+        .map_err(io::Error::other)?;
+        Records::from_config(&config)
     }
 
     /// Checks that `reply` answers `id` with `probe.internal` at 127.0.0.1, which only the
@@ -1138,8 +1138,9 @@ mod source_tests {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = socket.local_addr()?;
-        let resolver = Resolver::serve_sockets(view("retired"), socket, listener, None)?;
+        let resolver = Resolver::serve_sockets(view("retired")?, socket, listener, None)?;
         let published = Arc::clone(&resolver.records);
+        let newer = Arc::new(view("probe")?);
         let (fired, hook_ran) = mpsc::channel();
         AFTER_LOCAL_PLAN
             .lock()
@@ -1150,8 +1151,7 @@ mod source_tests {
                     // Stands in for the re-enrollment publishing this listener's new names.
                     *published
                         .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(Arc::new(view("probe")));
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(newer);
                     let _ = fired.send(());
                 }),
             ));
@@ -1161,10 +1161,16 @@ mod source_tests {
         client.send_to(&probe_query(0x0836), address)?;
         let mut reply = [0; MAX_PACKET];
         let length = client.recv(&mut reply);
-        hook_ran
-            .try_recv()
-            .expect("the seam ran between planning and sending");
-        let length = length.expect("the question was answered after the publication");
+        assert!(
+            hook_ran.try_recv().is_ok(),
+            "the seam ran between planning and sending"
+        );
+        let length = length.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("the question was answered after the publication: {error}"),
+            )
+        })?;
         assert_new_view_answer(&reply[..length], 0x0836);
         drop(resolver);
         Ok(())
@@ -1179,10 +1185,10 @@ mod source_tests {
         let (writer, address) = listener.accept()?;
         writer.set_nonblocking(true)?;
         let mut client = TcpClient::new(writer, address);
-        let published = Arc::new(Published::new(Some(Arc::new(view("retired")))));
+        let published = Arc::new(Published::new(Some(Arc::new(view("retired")?))));
         let drops = DropLog::default();
         let query = probe_query(0x0837);
-        let length = u16::try_from(query.len()).expect("short query");
+        let length = u16::try_from(query.len()).map_err(io::Error::other)?;
         reader.write_all(&length.to_be_bytes())?;
         reader.write_all(&query)?;
         // The length prefix and the message arrive as two reads.
@@ -1197,7 +1203,7 @@ mod source_tests {
         assert!(!client.output.is_empty(), "the first plan queued a reply");
         *published
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(view("probe")));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(view("probe")?));
         assert!(
             service_tcp_client(&mut client, PollFlags::POLLOUT, &published, &drops),
             "a retired, unwritten reply keeps the connection"
