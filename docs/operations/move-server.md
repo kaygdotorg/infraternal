@@ -31,11 +31,16 @@ Sizes below are from a small single-owner server with a handful of hosts.
   [Safe server replacement](replacement.md) (`SHA256SUMS`, its signature and
   `VERSION`). Upgrade after the move, never during it.
 - **Find what you have.** On the old machine, read the unit:
-  `systemctl cat infraternal` (or your unit's name). Note every flag:
-  `--data`, `--remote-ca-dir`, `--public-origin`, `--listen`, `--remote-listen`,
-  `--relay-port`, `--behind-proxy`, `--trusted-proxy`, `--tls-*`, the
-  `--host-firewall-*` rules and `--web-root`. You will repeat them on the new
-  machine with the new machine's own addresses.
+  `systemctl cat infraternal-server` (the name `server init --system` gives
+  it; check `systemctl list-units 'infraternal*'` if yours differs). Note
+  every flag: `--data`, `--remote-ca-dir`, `--public-origin`, `--listen`,
+  `--remote-listen`, `--relay-port`, `--behind-proxy`, `--trusted-proxy`,
+  `--tls-*`, the `--host-firewall-*` rules and `--web-root`. You will repeat
+  them on the new machine with the new machine's own addresses.
+- **Your own TLS files.** If the server terminates TLS itself (`--tls-cert`,
+  `--tls-key`), copy both files to NEW the same way as the state (section 3).
+  Both must be mode 0600 and owned by the service account: the server refuses
+  a certificate file that others can read, even though a certificate is public.
 - **Plan a short outage.** Writing new data stops while the old service is
   down. With the copy over a LAN or a decent WAN link the outage is a couple
   of minutes, mostly typing and the name change.
@@ -50,7 +55,7 @@ shares that base) and the CA folder (`--remote-ca-dir`).
 |---|---|---|---|
 | `infraternal.sqlite` | 1.2 MB | **yes** | everything: people, passkeys, hosts, rules, sessions, audit, moves |
 | `infraternal.sqlite-wal`, `-shm` | 0 after a clean stop (a few MB while running) | only if not empty | a clean stop folds the WAL into the database (section 3) |
-| `remote-ca/` (or your `--remote-ca-dir`), minus `pending` | 2.5 KB | **yes** | CA certificate, the server and relay certificates and keys, sealed CA copies. Hosts pin this CA: without it no host reconnects |
+| `remote-ca/` (or your `--remote-ca-dir`), all of it | 2.5 KB | **yes** | CA certificate, the server and relay certificates and keys, sealed CA copies. Hosts pin this CA: without it no host reconnects. On a server that never added a host it holds only an empty `pending` file, which marks "CA not created yet"; copy that too, or the server refuses to start |
 | `mesh/` | 5 KB | **yes, except two files** | the server's mesh key and state; peers keep trusting the same key |
 | `mesh/.mesh-host-binding` | | **no** | ties the mesh key to the old machine's `/etc/machine-id`; a copy makes start refuse. Start writes a new one |
 | `mesh/.mesh-runtime-mirror` | | **no** | rebuilt at start |
@@ -59,6 +64,7 @@ shares that base) and the CA folder (`--remote-ca-dir`).
 | `roster-keeper/` | often absent | yes, if present | |
 | `logs-summary.sqlite`, `mesh/credential-proxy/` | often absent | yes, if present | |
 | `updates/` | 260 MB | optional | old releases and the pre-update database copy. Not needed: you install the release yourself |
+| `releases/` | 28 MB per release | no | release copies the updater keeps; rebuilt |
 | `privilege/`, `restart/`, sockets | | no | working folders, rebuilt at start |
 | `agent/`, `state/`, `sessions/`, `bin/`, `host-firewall-agent.json`, `.bootstrap-*` | | **no** | these belong to the old machine's own infraternal agent, not to the server |
 | `host-firewall-server.json`, the systemd units | | no | `server init` writes them for the new machine |
@@ -94,23 +100,25 @@ flags you noted. The examples are for a system install with
    not run `server init` yet.
 2. **Stop OLD and keep it stopped:**
    ```sh
-   ssh OLD 'sudo systemctl disable --now infraternal'
+   ssh OLD 'sudo systemctl disable --now infraternal-server'
    ```
    Disabling matters: two running copies of the same server would hold the same
    mesh key and the same CA, and hosts would flap between them.
 3. **Check the stop was clean.** The WAL file should be gone or 0 bytes:
    ```sh
-   ssh OLD 'sudo ls -l /var/lib/infraternal/infraternal.sqlite*'
+   ssh OLD "sudo sh -c 'ls -l /var/lib/infraternal/infraternal.sqlite*'"
    ```
+   The `sh -c` matters: the folder is readable by root only, so a `*` typed
+   outside `sudo` matches nothing and `ls` reports that no file exists.
    If a non-empty `-wal` is left (the service was killed), copy it together with
    the database. Never copy the database without its WAL.
 4. **Copy the state, OLD to NEW, over SSH** (run on OLD, or anywhere that can
    reach both; nothing is written in between):
    ```sh
    ssh OLD 'sudo tar -C /var/lib/infraternal -cpf - \
-       --exclude=./updates --exclude=./privilege --exclude=./restart \
-       --exclude=./agent --exclude=./state --exclude=./sessions --exclude=./bin \
-       --exclude=./remote-ca/pending \
+       --exclude=./updates --exclude=./releases --exclude=./privilege \
+       --exclude=./restart --exclude=./agent --exclude=./state \
+       --exclude=./sessions --exclude=./bin \
        --exclude=./mesh/.mesh-host-binding --exclude=./mesh/.mesh-runtime-mirror \
        --exclude="*.sock" .' \
      | ssh NEW 'sudo install -d -m 0700 /var/lib/infraternal && \
@@ -122,14 +130,19 @@ flags you noted. The examples are for a system install with
 5. **Write the service on NEW** with `infraternal server init --system`, from
    the release folder, repeating OLD's flags with NEW's own addresses. Keep
    `--public-origin` exactly as it was. Run it with `--dry-run` first and check
-   that it names `/var/lib/infraternal` as the data folder and plans no data
-   move. Then run it for real. Typically that means `--listen <NEW's
-   address>:<port>`, `--trusted-proxy <the proxy in front of NEW>`, and the
-   host firewall rules rewritten for NEW's interfaces.
+   that it names `/var/lib/infraternal` as the data folder and plans to write
+   only the units, `host-firewall-server.json` and the `/usr/local/bin` link;
+   it leaves the copied state as it is. Then run it again without `--dry-run`
+   and with `--yes` (it asks for confirmation otherwise, and refuses without a
+   terminal). Typically the flags are `--listen <NEW's address>:<port>`,
+   `--trusted-proxy <the proxy in front of NEW>`, and the host firewall rules
+   rewritten for NEW's interfaces. Keep an explicit rule for SSH, for example
+   `--host-firewall-allow eth0,*,tcp,22`: `server init` refuses to install a
+   firewall that could cut off your own SSH session.
    `--remote-listen` and the relay: see section 6.
-6. **Start NEW and watch it:**
+6. **Watch NEW start.** `server init` starts the service itself:
    ```sh
-   ssh NEW 'sudo systemctl status infraternal; sudo journalctl -u infraternal -n 50'
+   ssh NEW 'sudo systemctl status infraternal-server; sudo journalctl -u infraternal-server -n 50'
    ```
    It must report the passkey domain (the RP ID) it had before (for
    `https://ssh.example.org`: `ssh.example.org`) and no refusal from the mesh
@@ -145,7 +158,10 @@ flags you noted. The examples are for a system install with
 - Sign in with your existing passkey. It works without a new passkey because the
   address did not change.
 - The server starts with its CA locked, as after any cold restart. Unlock it
-  from the app as usual.
+  from the app as usual; it unlocks with the CA copies you moved, so the same
+  passkey works.
+- Devices signed in with `infraternal sign-in` keep working: their keys live
+  in the database you moved.
 - Hosts come back: their infraternal agents retry with backoff (up to 30 s
   between tries) and reconnect over the public HTTPS address. The host list
   shows them online within about a minute.
@@ -193,9 +209,9 @@ Once the server runs on NEW with the old address:
 
 Nothing on OLD changes during the move, so going back is quick:
 
-1. `ssh NEW 'sudo systemctl disable --now infraternal'`
+1. `ssh NEW 'sudo systemctl disable --now infraternal-server'`
 2. Point the name back at OLD.
-3. `ssh OLD 'sudo systemctl enable --now infraternal'`
+3. `ssh OLD 'sudo systemctl enable --now infraternal-server'`
 
 Anything written on NEW in between (a new session, a new passkey) is lost when
 you go back. Never run OLD and NEW at the same time.
