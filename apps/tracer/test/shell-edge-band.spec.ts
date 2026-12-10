@@ -80,3 +80,104 @@ test("the top blur band covers the header row and the heading in it, at every wi
   }
   expect(wrong, "widths where the blur band and the header row do not line up").toEqual([]);
 });
+
+/** One phone page to check, and how far down its list to scroll so the page's heading has handed its words to the sticky row. */
+type PhonePage = { name: string; hash: string; scroll: number };
+
+/** The phone pages from #839's report, scrolled until their sticky row is on. Access has no list long enough in the test double. */
+const PHONE_PAGES: PhonePage[] = [
+  { name: "Settings", hash: "#/settings", scroll: 361 },
+  { name: "Shortcuts", hash: "#/settings/shortcuts", scroll: 300 },
+];
+
+/** One band layer as the page computes it: its blur in px and its mask's stops, each as px up from the band's lower end and an alpha. */
+type Layer = { blur: number; stops: { at: number; alpha: number }[] | string };
+
+/** How much of `layer` shows at `up` px above the band's lower end: its mask's alpha there, linear between stops, as CSS draws it. */
+function shown(layer: { stops: { at: number; alpha: number }[] }, up: number): number {
+  const s = layer.stops;
+  if (up <= s[0]!.at) return s[0]!.alpha;
+  for (let i = 1; i < s.length; i++) {
+    const a = s[i - 1]!, b = s[i]!;
+    if (up <= b.at) return b.at === a.at ? b.alpha : a.alpha + ((b.alpha - a.alpha) * (up - a.at)) / (b.at - a.at);
+  }
+  return s[s.length - 1]!.alpha;
+}
+
+/**
+ * The band's blur at `up` px above its lower end, in CSS px. Stacked blurs add like Gaussians (the root of the sum of squares), each
+ * weighted by how much of its layer the mask shows there. A pixel comparison on the phone matched this within about 0.3 px
+ * (#839: 4.09 px at the top, 2.79 at the words, 0.25 at the lower end), and unlike pixels it does not depend on what rows pass under.
+ */
+function blurAt(layers: { blur: number; stops: { at: number; alpha: number }[] }[], up: number): number {
+  return Math.sqrt(layers.reduce((sum, l) => sum + (shown(l, up) * l.blur) ** 2, 0));
+}
+
+test("on a phone, the sticky band's blur grows smoothly to the top, about 3 px at the words and nearly none at its lower end (#839)", async ({ page }) => {
+  // #839: the rows passing under the sticky words ("Settings", "Terminal") read crisp, text on text, because the shared edge's masks showed
+  // the 4 px layer only above the words. The owner picked an eased ramp over the whole band ("this one", 2026-12-10): it only grows toward
+  // the top, the words' line gets at least 2.5 px, the lower end stays under 0.6 px so the first row under the header is sharp (TASTE
+  // 331), and nothing passes the owner's 4 px (TASTE 364).
+  test.setTimeout(90_000);
+  const wrong: string[] = [];
+  await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+  for (const { name, hash, scroll } of PHONE_PAGES) {
+    await page.setViewportSize({ width: 393, height: 852 });
+    await page.goto("about:blank");
+    await page.request.post("/__mock/reset");
+    await page.goto(`/?mock=1&proto=product&fresh=1&theme=ink${hash}`);
+    const body = page.locator(".sh-root[data-phone] .sh-body > .sh-content:visible").first();
+    await expect(body).toBeVisible({ timeout: 15_000 });
+    // The list may still be loading, so scroll again until the page is long enough and the heading has handed over its words.
+    await expect.poll(async () => {
+      await body.evaluate((e, top) => e.scrollTo({ top, behavior: "instant" }), scroll);
+      return page.locator(".sh-compact-title[data-on]:visible").count();
+    }, { timeout: 10_000 }).toBe(1);
+    // Settled: the band's layers fade in once the row is on, so wait until every layer has reached full opacity.
+    await expect.poll(() => page.evaluate(() => {
+      const title = [...document.querySelectorAll(".sh-compact-title[data-on]")].find((e) => e.getClientRects().length);
+      const layers = title ? [...title.querySelectorAll(".sh-compact-band > i")] : [];
+      return layers.length > 0 && layers.every((i) => getComputedStyle(i).opacity === "1");
+    }), { timeout: 5_000 }).toBe(true);
+    const seen = await page.evaluate(() => {
+      const title = [...document.querySelectorAll(".sh-compact-title[data-on]")].find((e) => e.getClientRects().length)!;
+      const band = title.querySelector(".sh-compact-band")!.getBoundingClientRect();
+      const words = title.querySelector(".sh-compact-text")!;
+      const box = words.getBoundingClientRect(), pad = parseFloat(getComputedStyle(words).paddingTop);
+      const layers = [...title.querySelectorAll(".sh-compact-band > i")].map((i) => {
+        const style = getComputedStyle(i);
+        const blur = parseFloat(/blur\(([\d.]+)px\)/.exec(style.backdropFilter)?.[1] ?? "0");
+        const mask = style.maskImage || style.webkitMaskImage;
+        // Read a "to top" gradient of black at some alpha: each stop's alpha and its place, px or % of the band, up from its lower end.
+        // Any other shape is handed back as it is, and reported rather than guessed.
+        const inner = /^linear-gradient\(to top, (.*)\)$/.exec(mask)?.[1];
+        const stops = inner?.split(/,\s*(?![^()]*\))/).map((part) => {
+          const m = /^rgba?\(0, 0, 0(?:, ([\d.]+))?\) (-?[\d.]+)(px|%)$/.exec(part.trim());
+          return m ? { at: m[3] === "%" ? (Number(m[2]) / 100) * band.height : Number(m[2]), alpha: m[1] === undefined ? 1 : Number(m[1]) } : undefined;
+        });
+        return { blur, stops: stops && stops.length >= 2 && stops.every(Boolean) ? (stops as { at: number; alpha: number }[]) : mask };
+      });
+      return { band: [band.top, band.bottom] as [number, number], line: [box.top + pad, box.bottom] as [number, number], layers };
+    });
+    const at = `${name} at ${scroll}`;
+    const odd = seen.layers.filter((l): l is { blur: number; stops: string } => typeof l.stops === "string");
+    if (!seen.layers.length || odd.length) { wrong.push(`${at}: band layers not read: ${odd.map((l) => l.stops).join(" | ") || "none"}`); continue; }
+    const layers = seen.layers as { blur: number; stops: { at: number; alpha: number }[] }[];
+    const [top, bottom] = seen.band, height = bottom - top;
+    const strongest = Math.max(...layers.map((l) => l.blur));
+    if (strongest > 4) wrong.push(`${at}: a layer blurs ${strongest} px, past the owner's 4 px`);
+    // Up from the lower end in 1 px steps: never weaker than the step below, and never past 4 px plus the softer layers' share.
+    let below = 0;
+    for (let up = 0; up <= height; up++) {
+      const b = blurAt(layers, up);
+      if (b < below - 0.01) { wrong.push(`${at}: the blur drops from ${below.toFixed(2)} to ${b.toFixed(2)} px at ${up} px above the lower end`); break; }
+      below = b;
+    }
+    if (below > 4.2) wrong.push(`${at}: the band reaches ${below.toFixed(2)} px at its top`);
+    const words = blurAt(layers, bottom - (seen.line[0] + seen.line[1]) / 2);
+    if (words < 2.5) wrong.push(`${at}: the words' line (${seen.line[0]}..${seen.line[1]}) is blurred ${words.toFixed(2)} px, under 2.5`);
+    const end = blurAt(layers, 2);
+    if (end >= 0.6) wrong.push(`${at}: 2 px above the band's lower end the blur is ${end.toFixed(2)} px, not under 0.6`);
+  }
+  expect(wrong, "pages where the sticky band's blur does not ramp from nearly none to about 3 px at the words").toEqual([]);
+});
