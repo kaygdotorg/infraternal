@@ -70,7 +70,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// The latest join or link state shown on screen.
     @Published var status = "Not joined"
     /// A short explanation of the current state.
-    @Published var detail = "This device's key stays inside the VPN extension."
+    @Published var detail = "Join to reach your devices from this iPhone."
     /// Whether an approval and join operation is in progress.
     @Published var busy = false
     /// The request the server is holding for approval, while there is one.
@@ -183,8 +183,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         // otherwise stay under a working connection.
         forgetFailure = nil
         serverKeptDevice = false
-        status = "Connecting"
-        detail = "Starting the VPN."
+        (status, detail) = MeshReport.words(at: .connecting)
         let phase = journal.begin("connect.start")
         // Diagnostics only (#726 Q-V1): what the network looked like as Connect was
         // pressed, to learn how another VPN shows. Off the Connect path, so it adds no wait.
@@ -209,17 +208,17 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             phase.end("VPN \(TunnelStart.Status(session.status))")
         } catch is SavedTunnelStart.MissingProfile {
             phase.end("the VPN profile is missing")
-            status = "VPN off"
-            detail = "The saved VPN profile is missing. Check VPN in iPhone Settings."
+            status = MeshReport.offWords.title
+            detail = "Infraternal is missing from this iPhone’s VPN settings. Check Settings → VPN."
         } catch {
             let failure = error as NSError
             if failure.domain == NEVPNErrorDomain {
                 logger.notice("J687_CONNECT_FAILED vpn_code=\(failure.code, privacy: .public)")
             }
             phase.end("failed: \(failure.domain) \(failure.code)")
-            status = "VPN off"
+            status = MeshReport.offWords.title
             let reason = JoinFailure.words(for: error, simulator: Self.isSimulator)
-                ?? "The VPN could not start. Try Connect again."
+                ?? "This iPhone couldn’t connect to your mesh. Try Connect again."
             detail = "\(reason) Your approval is saved."
         }
     }
@@ -556,7 +555,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             refreshOtherVPN()
             showTunnelEnd(of: connection)
         } catch {
-            detail = "The VPN profile could not be loaded."
+            detail = "This iPhone’s mesh setup couldn’t be read. Open the app again."
         }
     }
 
@@ -595,7 +594,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             let approval = try join.onStart(reply: started)
             guard let link = URL(string: approval.approvalUrl) else { throw JoinFlowError.badURL }
             status = "Waiting for approval"
-            detail = "The VPN connects after the approval."
+            detail = "This iPhone connects to your mesh after the approval."
             waiting = WaitingApproval(link: link, words: approval.matchWords)
             phase = phase.next("join.approval", "expires in \(approval.expiresInSeconds) s")
 
@@ -666,8 +665,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                     .flatMap { try? JSONDecoder().decode(MeshReport.self, from: $0) }?.hostId
                 rememberJoin(hostId: existingHostId ?? report?.hostId)
                 tunnelUp = true
-                status = "VPN on"
-                detail = "This device is already joined."
+                status = MeshReport.words(at: .connected).title
+                detail = "This iPhone is already joined."
             } else {
                 status = "Join failed"
                 // System errors arrive as a domain and a number; say them in words (#804).

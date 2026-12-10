@@ -1,4 +1,5 @@
-/// A diagnostics-only reading of the iPhone's network interfaces (#726, Q-V1 step 1).
+/// A reading of the iPhone's network interfaces, for diagnostics and for one inference:
+/// whether another VPN is connected (#726, Q-V1).
 ///
 /// Why it exists: the Connect row should say when another VPN is on, because starting
 /// ours turns that one off (only one personal VPN can be enabled at a time). An app can't
