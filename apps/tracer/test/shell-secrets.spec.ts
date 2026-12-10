@@ -1205,3 +1205,24 @@ for (const { width, touch } of [{ width: 393, touch: true }, { width: 1440, touc
     });
   }
 });
+
+// A phone (touch: 44 px fields) and a desktop window. In New login's card every row, the item's Name included, ends its input the
+// same distance above the divider under it (#830: Name's input sat on its divider, the field rows' 4 px above theirs).
+for (const { width, touch } of [{ width: 393, touch: true }, { width: 1440, touch: false }]) test.describe("New login's rows end alike (#830)", () => {
+  test.use({ deviceScaleFactor: 3, hasTouch: touch, isMobile: touch });
+  test(`each input sits as far above its row's divider as the others, Name included, at ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await open(page, "#/secrets/vault/personal/+new");
+    await expect(page.getByLabel("Value of Username")).toBeVisible();
+    const rows = await page.evaluate(() => [...document.querySelectorAll(".ui-kv-rows > .ui-item-name, .ui-kv-rows > .ui-field-edit")].map((row) => {
+      // The row's value input (not a field's editable name): its bottom against the row's bottom, where the divider is drawn.
+      const input = row.querySelector("input.ui-field-input:not(.ui-field-name), textarea.ui-field-input")!;
+      return { name: input.getAttribute("aria-label") ?? "", below: row.getBoundingClientRect().bottom - input.getBoundingClientRect().bottom };
+    }));
+    expect(rows.length, "the Name row and some field rows").toBeGreaterThan(2);
+    expect(rows[0]!.name, "the first row is the item's Name").toBe("Name");
+    for (const row of rows.slice(1)) expect.soft(Math.abs(row.below - rows[0]!.below), `${row.name} ends ${row.below} above its divider, Name ${rows[0]!.below}`).toBeLessThanOrEqual(0.5);
+    // Not on the divider: the space under an input is the row's own, the same 0.25rem as between a label and its input.
+    expect(rows[0]!.below, "Name's input stands off its divider").toBeGreaterThanOrEqual(3.5);
+  });
+});

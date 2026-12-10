@@ -378,6 +378,9 @@
    has the same rules in the shared row's own tokens. */
 :is(.sh-content, .sh-approval) > .ui-kv .ui-field:not(.ui-field-edit) { padding-block: calc((var(--sh-row-one) - var(--sh-lh-row)) / 2); }
 :is(.sh-content, .sh-approval) > .ui-kv .ui-field-end > .ui-field-more { margin-block: calc((var(--sh-lh-row) - var(--ui-field-btn)) / 2); }
+/* In an item's field card (New login, Edit) every row keeps the same 0.25rem under its input as between its label and the input,
+   the item's Name row included, so no input sits on the divider below it (#830). The shell zeroes a row's block padding above. */
+:is(.sh-content, .sh-approval) > .ui-kv :is(.ui-kv-rows > .ui-item-name, .ui-field-edit) { padding-block-end: var(--sh-space-4); }
 /* A field that takes its own lines (a note) keeps the space of its one-line form (TASTE): its label's line starts, and its
    value's last line ends, half a one-line row's slack from the row's edges. The label's press tint pad is drawn, not laid out
    (packages/ui styles.css, `.ui-field .ui-kv-key > .ui-kv-text`), so the top needs nothing taken back for it. */
