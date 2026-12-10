@@ -22,32 +22,44 @@
 use std::{
     fmt::{self, Write as _},
     io::Write as _,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Once,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// Whether [`log_line!`](crate::log_line!) puts a time in front of each line. Set once by
+/// Whether [`log_line!`](crate::log_line!) puts a time in front of each line. Set by
 /// [`init`]; read on every line, so it is a plain relaxed atomic rather than a lock.
 static STAMP: AtomicBool = AtomicBool::new(false);
 
-/// Decide, once per process and before any thread logs, whether log lines carry their own
-/// time: yes when standard error is a regular file, no otherwise. Call it first thing in
-/// `main`. Calling it again (after a same-process re-exec, say) decides afresh.
+/// Guards the panic hook, so it is installed once however often [`init`] runs.
+static PANIC_HOOK: Once = Once::new();
+
+/// Decide, before any thread logs, whether log lines carry their own time: yes when standard
+/// error is a regular file, no otherwise. Call it first thing in `main`. Calling it again
+/// (after a same-process re-exec, say) decides afresh from what standard error is then.
 ///
-/// When stamping is on, a panic also writes one stamped line before the usual panic text, so a
-/// crash in the log file has a time as well.
+/// While stamping is on, a panic also writes one stamped line before the usual panic text, so
+/// a crash in the log file has a time as well. The hook is installed once, the first time
+/// stamping turns on, and checks [`stamped`] at each panic, so a later `init` that turns
+/// stamping off silences it and a repeated `init` never doubles it.
 pub fn init() {
     let stamp = stderr_is_file();
     STAMP.store(stamp, Ordering::Relaxed);
     if stamp {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            write_stamped(format_args!(
-                "panic in thread {}",
-                std::thread::current().name().unwrap_or("unnamed")
-            ));
-            previous(info);
-        }));
+        PANIC_HOOK.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if stamped() {
+                    write_stamped(format_args!(
+                        "panic in thread {}",
+                        std::thread::current().name().unwrap_or("unnamed")
+                    ));
+                }
+                previous(info);
+            }));
+        });
     }
 }
 
@@ -92,15 +104,38 @@ pub fn write_stamped(args: fmt::Arguments<'_>) {
 }
 
 /// The bytes of one stamped log line: `stamp`, a space and the message, ending in a newline.
-/// A message that holds newlines gets the stamp in front of each of its lines.
+/// A message that holds newlines gets the stamp in front of each of its lines. A final
+/// newline adds no line of its own, and an empty line gets the stamp with no space after it.
+///
+/// The stamp is formatted once. A one-line message, nearly every one, is built in a single
+/// buffer; only a message that holds newlines is copied into a second, with the formatted
+/// stamp repeated in front of each line.
 fn render(stamp: Rfc3339Millis, args: fmt::Arguments<'_>) -> String {
-    let mut message = String::with_capacity(128);
-    let _ = message.write_fmt(args);
-    let mut line = String::with_capacity(message.len() + 26);
-    for part in message.split('\n') {
-        let _ = writeln!(line, "{stamp} {part}");
+    let mut line = String::with_capacity(160);
+    let _ = write!(line, "{stamp} ");
+    let start = line.len();
+    let _ = line.write_fmt(args);
+    if line.ends_with('\n') {
+        line.pop();
     }
-    line
+    if !line[start..].contains('\n') {
+        if line.len() == start {
+            line.pop();
+        }
+        line.push('\n');
+        return line;
+    }
+    let (prefix, message) = line.split_at(start - 1);
+    let mut lines = String::with_capacity(line.len() + 32 * message.matches('\n').count());
+    for part in message[1..].split('\n') {
+        lines.push_str(prefix);
+        if !part.is_empty() {
+            lines.push(' ');
+            lines.push_str(part);
+        }
+        lines.push('\n');
+    }
+    lines
 }
 
 /// Write one log line like `eprintln!`, behind a UTC RFC 3339 time when standard error is
@@ -114,6 +149,9 @@ fn render(stamp: Rfc3339Millis, args: fmt::Arguments<'_>) -> String {
 /// ```
 #[macro_export]
 macro_rules! log_line {
+    () => {
+        $crate::log_line!("")
+    };
     ($($arg:tt)*) => {
         if $crate::log_line::stamped() {
             $crate::log_line::write_stamped(::std::format_args!($($arg)*))

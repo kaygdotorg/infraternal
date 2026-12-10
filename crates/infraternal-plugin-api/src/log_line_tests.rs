@@ -113,3 +113,88 @@ fn only_a_regular_file_is_a_log_file() {
         .unwrap();
     assert!(!is_regular_file(null.as_fd()));
 }
+
+/// A message that ends in a newline gets no extra stamped empty line, and an empty line inside
+/// a message gets the time with no space after it, so no stamped line ends in a space.
+#[test]
+fn trailing_and_empty_lines_carry_no_bare_stamp() {
+    let stamp = Rfc3339Millis::from_unix_millis(0);
+    assert_eq!(
+        render(stamp, format_args!("done\n")),
+        "1970-01-01T00:00:00.000Z done\n"
+    );
+    assert_eq!(
+        render(stamp, format_args!("first\n\nthird")),
+        "1970-01-01T00:00:00.000Z first\n1970-01-01T00:00:00.000Z\n1970-01-01T00:00:00.000Z third\n"
+    );
+    assert_eq!(
+        render(stamp, format_args!("")),
+        "1970-01-01T00:00:00.000Z\n"
+    );
+}
+
+/// `log_line!()` takes no arguments, as `eprintln!()` does, and writes an empty line.
+#[test]
+fn log_line_takes_no_arguments() {
+    crate::log_line!();
+}
+
+/// Environment variable that turns one of the panic-header tests below into its child run.
+const PANIC_CHILD: &str = "INFRATERNAL_LOG_LINE_PANIC_CHILD";
+
+/// Run the test `name` again in a child process whose standard error is a regular file, so
+/// `init` turns stamping on there, and return what the child wrote to standard error. The
+/// child is expected to panic.
+#[cfg(unix)]
+fn panicking_child(name: &str) -> String {
+    let path = std::env::temp_dir().join(format!("log-line-{name}-{}.log", std::process::id()));
+    let file = std::fs::File::create(&path).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("log_line::tests::{name}"),
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(PANIC_CHILD, name)
+        .stdout(std::process::Stdio::null())
+        .stderr(file)
+        .status()
+        .unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(!status.success(), "the child must panic: {written}");
+    written
+}
+
+/// Calling `init` twice installs the stamped panic header once, not twice.
+#[cfg(unix)]
+#[test]
+fn a_second_init_keeps_one_panic_header() {
+    const NAME: &str = "a_second_init_keeps_one_panic_header";
+    if std::env::var(PANIC_CHILD).as_deref() == Ok(NAME) {
+        super::init();
+        super::init();
+        assert!(super::stamped(), "standard error is a file in the child");
+        panic!("child panic");
+    }
+    let written = panicking_child(NAME);
+    assert_eq!(written.matches("panic in thread").count(), 1, "{written}");
+}
+
+/// Once stamping is off again (a later `init` found standard error is no file), a panic writes
+/// no stamped header.
+#[cfg(unix)]
+#[test]
+fn no_panic_header_once_stamping_is_off() {
+    const NAME: &str = "no_panic_header_once_stamping_is_off";
+    if std::env::var(PANIC_CHILD).as_deref() == Ok(NAME) {
+        super::init();
+        assert!(super::stamped(), "standard error is a file in the child");
+        super::STAMP.store(false, std::sync::atomic::Ordering::Relaxed);
+        panic!("child panic");
+    }
+    let written = panicking_child(NAME);
+    assert!(written.contains("child panic"), "{written}");
+    assert_eq!(written.matches("panic in thread").count(), 0, "{written}");
+}
