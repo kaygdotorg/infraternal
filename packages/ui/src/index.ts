@@ -28,6 +28,7 @@ export * from "./setup-ring";
 export * from "./toast";
 export * from "./pane-stepper";
 export * from "./chip-input";
+export * from "./button-label";
 export * from "./icons";
 export * from "./status-line";
 export * from "./terminal-cursor-layer";

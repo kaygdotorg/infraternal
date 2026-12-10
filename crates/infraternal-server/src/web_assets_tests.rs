@@ -13,6 +13,7 @@ fn fixture() -> (PathBuf, Router) {
         .join(format!("web-assets-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(root.join("fonts/a")).unwrap();
+    std::fs::create_dir_all(root.join("downloads")).unwrap();
     for (name, bytes) in [
         ("chunk-1234abcd.js", b"identity payload".as_slice()),
         ("chunk-1234abcd.js.gz", b"gzip".as_slice()),
@@ -30,6 +31,10 @@ fn fixture() -> (PathBuf, Router) {
             b"fingerprinted font".as_slice(),
         ),
         ("favicon.ico", b"\0\0\x01\0icon".as_slice()),
+        (
+            "downloads/infraternal-browser-extension-chromium.zip",
+            b"PK\x03\x04zip".as_slice(),
+        ),
     ] {
         std::fs::write(root.join(name), bytes).unwrap();
     }
@@ -332,6 +337,48 @@ async fn no_other_site_may_frame_the_app() {
         assert_eq!(
             response.headers()[header::X_FRAME_OPTIONS],
             "DENY",
+            "{path}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// #784: no response may be read as another type than it is sent as, and the extension packages under `/downloads/`
+/// are saved, never opened in the tab. `nosniff` is on every answer, including the app page, a docs miss and a `404`;
+/// `attachment` only on a download that exists.
+#[tokio::test]
+async fn every_answer_says_nosniff_and_downloads_are_attachments() {
+    let (root, app) = fixture();
+    for (path, status, attachment) in [
+        ("/", StatusCode::OK, false),
+        ("/approve/anything", StatusCode::OK, false),
+        ("/chunk-1234abcd.js", StatusCode::OK, false),
+        ("/docs/nonexistent-page/", StatusCode::NOT_FOUND, false),
+        ("/missing.png", StatusCode::NOT_FOUND, false),
+        (
+            "/downloads/infraternal-browser-extension-chromium.zip",
+            StatusCode::OK,
+            true,
+        ),
+        (
+            "/downloads/infraternal-browser-extension-firefox.zip",
+            StatusCode::NOT_FOUND,
+            false,
+        ),
+    ] {
+        let response = get(&app, path, &[]).await;
+        assert_eq!(response.status(), status, "{path}");
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff",
+            "{path}"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .map(|value| value.to_str().unwrap()),
+            attachment.then_some("attachment"),
             "{path}"
         );
     }

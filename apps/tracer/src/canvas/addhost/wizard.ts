@@ -538,6 +538,7 @@ export class Wizard {
     else this.startBatch(false);
   }
 
+  /** Draws the root-consent step into `page`: which hosts would get a root infraternal agent, the consent box, and Back, Install as user and Install as root. */
   private renderRoot(page: HTMLElement): void {
     const roots = this.rootCandidates();
     const directRoot = roots.some((entry) => entry.user === "root");
@@ -548,7 +549,7 @@ export class Wizard {
       <p class="ah-text">A root infraternal agent can manage packages, services and containers, and can read every file on the host. ${directRoot ? "To install as a user, go Back and change the SSH sign-in user." : "You can also install as a user now and switch to root later."}</p>
       <label class="ah-consent check"><input type="checkbox" data-consent /><span>I trust infraternal with root on ${escapeHtml(subject)}</span></label>`;
     for (const input of page.querySelectorAll<HTMLInputElement>(".ah-consent input")) springCheckbox(input);
-    this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back">Back</button>${directRoot ? "" : '<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="as-user">Install as user</button>'}<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="as-root" disabled>${svg(ICON.shieldCheck)}<span>Install as root</span></button>`);
+    this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back"><span>Back</span></button>${directRoot ? "" : '<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="as-user"><span>Install as user</span></button>'}<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="as-root" disabled>${svg(ICON.shieldCheck)}<span>Install as root</span></button>`);
   }
 
   // ── Runs and jobs ──────────────────────────────────────────────────────────
@@ -599,7 +600,7 @@ export class Wizard {
     page.innerHTML = `${this.hero(ICON.shield)}<h1 class="ah-title">${this.authorityInitialized ? "Unlock" : "Set up"} host connections</h1>
       <p class="ah-lede">Confirm with your administrator passkey to let this server connect to your hosts.</p>
       <p class="ah-text">Your account key never leaves this browser. Each host's access lasts seven days and renews on its own.</p>`;
-    this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back">Back</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="unlock-authority">${svg(ICON.shieldCheck)}<span>Confirm with passkey</span></button>`);
+    this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back"><span>Back</span></button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="unlock-authority">${svg(ICON.shieldCheck)}<span>Confirm with passkey</span></button>`);
   }
 
   /**
@@ -827,6 +828,7 @@ export class Wizard {
     this.footForProgress();
   }
 
+  /** Sets the progress step's footer once every run has settled: Close or Back beside a failure, Done when all went well, nothing while runs are still working. */
   private footForProgress(): void {
     if (this.page !== "progress") return;
     const settled = !this.jobs.some(working);
@@ -834,7 +836,7 @@ export class Wizard {
     const failed = this.jobs.some((job) => shownState(job) === "failed" || awaitingKey(job.view));
     const done = this.jobs.some((job) => job.view.state === "done");
     this.setFoot(failed
-      ? `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="${done ? "finish" : "back"}">${done ? "Close" : "Back"}</button>`
+      ? `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="${done ? "finish" : "back"}"><span>${done ? "Close" : "Back"}</span></button>`
       : `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="finish"><span>Done</span></button>`);
   }
 
@@ -966,8 +968,8 @@ export class Wizard {
     const takeOver = guide.fix === "take-over" ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="review-take-over"><span>Take over</span></button>` : "";
     const retire = retirement ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="retire-install"><span>${retirement.install ? "Retire and continue" : "Check installation"}</span></button>` : "";
     const secondary = retirement?.skip_challenge
-      ? `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="keep-install">${retirement.install ? "Keep earlier installation" : "Continue setup"}</button>`
-      : `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back-progress">Back</button>`;
+      ? `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="keep-install"><span>${retirement.install ? "Keep earlier installation" : "Continue setup"}</span></button>`
+      : `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back-progress"><span>Back</span></button>`;
     this.setFoot(`${secondary}${open}${takeOver}${unlock}${retire}${retirement || guide.fix === "none" || guide.fix === "take-over" || guide.fix === "unlock" ? "" : guide.fix === "start-fresh" ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="start-fresh"><span>Start fresh</span></button>` : (used ? `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="retry">${svg(ICON.key)}<span>Sign in again</span></button>` : `<button class="ui-button ah-primary" data-button="primary" type="button" data-ah="retry">${svg(ICON.retry)}<span>${guide.tone === "info" ? "Try again" : "Retry"}</span></button>`)}`);
     if (closing.length) {
       const label = this.foot.querySelector<HTMLElement>('[data-ah="start-fresh"] span');
@@ -999,7 +1001,7 @@ export class Wizard {
     const list = createKeyValueList("The install that is taken over");
     list.set(offer ? [{ key: "Old install", value: offer.install }, ...terminals.map((terminal, index) => ({ key: `Terminal ${index + 1}`, value: takeoverTerminalLabel(terminal) }))] : []);
     page.querySelector<HTMLElement>("[data-kv]")!.append(list.root);
-    this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back-failure">Back</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="take-over"><span>${action}</span></button>`);
+    this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back-failure"><span>Back</span></button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="take-over"><span>${action}</span></button>`);
   }
 
   /** Confirmed on the Take over page: continue the paused attempt, only for a root-mode offer (D359). */
@@ -1028,7 +1030,7 @@ export class Wizard {
     // The fingerprint and the key's type are two rows; the type row shows only when the type is known (no middle dots: TASTE).
     list.set(print ? [{ key: "Host key", value: print }, ...(key.command ? [{ key: "Key type", value: key.label }] : [])] : []);
     page.querySelector<HTMLElement>("[data-kv]")!.append(list.root);
-    this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="${changed ? "back-progress" : "back"}">${changed ? "Back" : "Cancel"}</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="trust-key">${svg(ICON.shieldCheck)}<span>${changed ? "Replace trusted key" : "Trust and continue"}</span></button>`);
+    this.setFoot(`<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="${changed ? "back-progress" : "back"}"><span>${changed ? "Back" : "Cancel"}</span></button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="trust-key">${svg(ICON.shieldCheck)}<span>${changed ? "Replace trusted key" : "Trust and continue"}</span></button>`);
   }
 
   /** The sign-in choice page: the server's key, a saved key, a key from the computer, or a one-off password. */
@@ -1069,9 +1071,10 @@ export class Wizard {
 
   private chosen = "key";
 
+  /** The footer markup of the sign-in method step: Back, and the main action named for `method` ("Try again" for the server's key, "Sign in" otherwise). */
   private chooseFoot(method: string): string {
     const label = method === "server" ? "Try again" : "Sign in";
-    return `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back-progress">Back</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="submit-method"><span>${label}</span></button>`;
+    return `<button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="back-progress"><span>Back</span></button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="submit-method"><span>${label}</span></button>`;
   }
 
   /** Shows the chosen sign-in method's fields (and only those in the Tab order) and names the foot button for it. */
@@ -1184,11 +1187,12 @@ export class Wizard {
     });
   }
 
+  /** Closes the card, or, while an installation is still running, asks first in the footer: Keep installing or Stop installing. */
   private requestClose(): void {
     const running = this.jobs.some((job) => job.view.state === "pending" || job.view.state === "running");
     if (!running) { this.dismiss(); return; }
     // Cancellation asks for rollback; losing SSH can leave cleanup pending.
-    this.setFoot(`<span class="ah-count">Closing stops installation and asks the server to undo this attempt. Cleanup can remain pending if the host is unavailable.</span><button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="keep">Keep installing</button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="cancel-install">Stop installing</button>`);
+    this.setFoot(`<span class="ah-count">Closing stops installation and asks the server to undo this attempt. Cleanup can remain pending if the host is unavailable.</span><button class="ui-button ah-secondary" data-button="secondary" type="button" data-ah="keep"><span>Keep installing</span></button><button class="ui-button ah-primary" data-button="primary" type="button" data-ah="cancel-install"><span>Stop installing</span></button>`);
   }
 
   /** Closes the card and runs `after` once it is gone: at once after a key, with a short fade after a pointer (#427). */

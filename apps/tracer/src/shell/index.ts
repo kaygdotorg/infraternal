@@ -2,6 +2,7 @@
 /** Reconciles registered live views into the signed-in shell. */
 import type { CapsuleTab } from "../../../../packages/ui/src/capsule-tabs";
 import type { CapsuleAction } from "../../../../packages/ui/src/toolbar-capsule";
+import { createButton } from "../../../../packages/ui/src/button-label";
 import type { BranchLeaf, BranchSection } from "../../../../packages/ui/src/branched";
 import type { RowAction } from "../../../../packages/ui/src/row-menu";
 import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-demand";
@@ -148,11 +149,7 @@ function createEmptyPage(open: () => void): { root: HTMLElement; update(shown: b
   mark.className = "sh-nothing-mark";
   mark.innerHTML = lineIcon(ICONS.views);
   const words = document.createElement("p");
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "ui-button";
-  button.dataset.button = "primary";
-  button.textContent = "Open the default windows";
+  const button = createButton("Open the default windows", "primary");
   button.addEventListener("click", open);
   root.append(mark, words, button);
   return { root, update(shown, workspace) {

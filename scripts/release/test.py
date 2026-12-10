@@ -1016,14 +1016,20 @@ class WebArchiveTests(unittest.TestCase):
                 '  "install --frozen-lockfile") ;;\n'
                 '  "run build") mkdir -p "$TRACER_DIST"; printf "app\\n" > "$TRACER_DIST/index.html" ;;\n'
                 '  "run build.ts --server "*) out="$4"; mkdir -p "$out/chromium" "$out/firefox"\n'
+                '     if [ -n "${INFRATERNAL_EXTENSION_SIGNATURE_ASSETS+set}" ]; then\n'
+                '       printf "signer assets came from outside the build\\n" >&2; exit 8; fi\n'
                 '     printf "unpacked\\n" > "$out/chromium/manifest.json"\n'
                 '     for b in chromium firefox; do printf "zip-%s\\n" "$b" > "$out/infraternal-browser-extension-$b.zip"; done ;;\n'
                 '  *) printf "unexpected bun %s\\n" "$*" >&2; exit 9 ;;\n'
                 'esac\n')
             bun.chmod(0o755)
             output = Path(folder) / 'infraternal-web.tar'
+            # A signer WASM folder left in the environment must not reach the signed release tar: the
+            # extension in it is always built from this checkout, so the archive clears the variable.
+            env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}',
+                       INFRATERNAL_EXTENSION_SIGNATURE_ASSETS=str(Path(folder) / 'outside-wasm'))
             result = subprocess.run([str(repo / 'scripts/release/web-archive'), str(output)], text=True,
-                                    capture_output=True, env=dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}'))
+                                    capture_output=True, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
             with tarfile.open(output) as archive:
                 names = sorted(name.removeprefix('./') for name in archive.getnames())
