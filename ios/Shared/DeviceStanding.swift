@@ -83,7 +83,7 @@ extension MeshReport {
     /// connected." Never a bare "VPN on" or "VPN off" (TASTE).
     static func words(at status: TunnelStart.Status) -> (title: String, detail: String) {
         switch status {
-        case .connected: ("Connected to your mesh", "Checking the server connection.")
+        case .connected: ("Checking the server connection", "This iPhone is connected to your mesh.")
         case .connecting: ("Connecting to your mesh", "This iPhone is joining your mesh.")
         case .reasserting: ("Reconnecting to your mesh", "The connection is coming back.")
         case .disconnected, .disconnecting, .invalid: offWords

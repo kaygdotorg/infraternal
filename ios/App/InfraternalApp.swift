@@ -123,10 +123,12 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         return .notEnrolled
     }
 
-    /// Read the server connection separately from the peer list.
+    /// Read the server connection separately from the peer list. Until the extension
+    /// reports, the title is the status words for where the tunnel is ("Connecting to
+    /// your mesh", "Checking the server connection"), not one fixed line for all of them.
     var linkTitle: String {
         guard standing == .on else { return status }
-        return report?.headline ?? "Checking the server connection"
+        return report?.headline ?? status
     }
 
     /// The app-owned VPN profile currently loaded from Network Extension.
