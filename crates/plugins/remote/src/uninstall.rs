@@ -439,6 +439,10 @@ impl AgentPlugin for UninstallPlugin {
     fn descriptor(&self) -> &'static PluginDescriptor {
         &crate::NODE_DESCRIPTOR
     }
+    /// The uninstall handoff is a control action: only the admitted server link reaches it.
+    fn control_actions(&self) -> &'static [infraternal_plugin_api::ActionDef] {
+        crate::NODE_CONTROL_ACTIONS
+    }
     fn call(&mut self, _: &str, _: &[u8]) -> Result<Vec<u8>, PluginError> {
         Err(PluginError::Rejected)
     }
@@ -1299,6 +1303,35 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// #835: the uninstall handoff is a link-only control action. A same-uid process on
+    /// `plugins.sock` reaches only `call_public`, which no longer finds it, not even a dry run;
+    /// the admitted server link (`call_with_reply`) still does.
+    #[test]
+    fn uninstall_is_reachable_only_through_the_admitted_server_link() {
+        // Each test owns its fixture name: tests run in parallel in one process, and a
+        // shared name lets one test's cleanup delete another's half-built layout.
+        let Some((home, context, uid)) = installation("admitted-link", false) else {
+            return;
+        };
+        let plugin = UninstallPlugin::new(context.clone(), home.clone(), uid, Kernel::NONE)
+            .expect("an installed fixture registers its handler");
+        let mut registry = infraternal_plugin_api::PluginRegistry::default();
+        registry.register(Box::new(plugin)).unwrap();
+        let input =
+            serde_json::to_vec(&serde_json::json!({"host":context.host,"dry_run":true})).unwrap();
+        let public = registry.call_public(crate::UNINSTALL.id, &input);
+        let admitted = registry
+            .call_with_reply(crate::UNINSTALL.id, &input)
+            .map(|_| ());
+        std::fs::remove_dir_all(home).unwrap();
+        assert_eq!(
+            public.map(|_| ()),
+            Err(PluginError::UnknownAction),
+            "plugins.sock reached the uninstall handoff"
+        );
+        assert_eq!(admitted, Ok(()), "the server's dry run still answers");
     }
 
     #[test]

@@ -340,7 +340,8 @@ impl Control {
         worker.await.unwrap();
     }
 
-    /// Send one coordinator request and decode its matching reply.
+    /// Send one coordinator request and decode its matching reply. Relay wakes the device
+    /// sends in between are passed over, as the server's device link does (#837).
     async fn call(&self, action: DeviceMeshAction, input: &[u8]) -> serde_json::Value {
         Transmit::default()
             .send(
@@ -355,16 +356,17 @@ impl Control {
             .await
             .unwrap();
         let mut receive = Receive::default();
-        let reply = receive.next(self).await.unwrap();
-        let Frame::Result {
-            call_id: 7,
-            ok: true,
-            json,
-        } = reply.frame
-        else {
-            panic!("coordinator call rejected")
-        };
-        serde_json::from_slice(json).unwrap()
+        loop {
+            match receive.next(self).await.unwrap().frame {
+                Frame::MeshRelayWake(_) => {}
+                Frame::Result {
+                    call_id: 7,
+                    ok: true,
+                    json,
+                } => return serde_json::from_slice(json).unwrap(),
+                _ => panic!("coordinator call rejected"),
+            }
+        }
     }
 }
 

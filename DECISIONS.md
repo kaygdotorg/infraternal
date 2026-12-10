@@ -453,8 +453,12 @@ access (#341 B19).
     performant: rendered once to a still image (zero idle CPU), and rendered
     again only when the theme or the window size changes. Slow drift is
     opt-in. Your own photo stays on your device. Unsplash is an optional
-    integration only when the server admin adds a key. Paper Shaders cannot
-    be used (PolyForm Shield is not compatible with AGPL).
+    integration only when the server admin adds a key. Paper Shaders was
+    first ruled out because it was licensed under PolyForm Shield, which is
+    not compatible with AGPL. Upstream later relicensed it to Apache-2.0, so
+    `@paper-design/shaders` may be used (owner, 2026-12-10, Q-L1; it ships
+    since c2cf63e9d9 under D426, with its notice in
+    THIRD_PARTY_NOTICES.md).
 84. **Zoom changes the text, not the UI.** On touch devices, page zoom is
     off. A pinch changes the terminal font size. Inputs are 16 px, so iOS
     never zooms when one takes focus. The safe areas follow the theme.
@@ -4701,6 +4705,11 @@ access (#341 B19).
      theme, terminal font and transparency follow the account across
      devices (D352). The owner chose "Follow the account" for the interface
      font too, over keeping it per device.
+     - **Amendment (owner, 2026-12-10, #323):** picking an appearance preset
+       sets all four fonts (interface, headings, numbers, terminal). Each
+       font can still be changed afterwards, and the choice still follows
+       the account. UI size is not part of a preset, so it sits above the
+       presets on the Appearance page.
 
 367. **The revoke report ships with a coverage caveat (owner, 2026-11-08,
      #355; refines D360 and D364):** six review rounds each found another
@@ -5897,11 +5906,32 @@ access (#341 B19).
        to the owner as a recommendation on #580; nothing is built yet.
      - **UI passkeys amendment (owner, 2026-12-09, #580, UI1; with D248,
        D437, D491):** owner replied "agreed" to the recommendation:
-       - New deployments use the parent domain as the passkey RP ID (a
+       - ~~New deployments use the parent domain as the passkey RP ID (a
          server at `ssh.example.org` registers for `example.org`), so every
-         UI served under that domain shares one passkey. A deployment that
-         already has passkeys keeps its RP ID, and its passkeys keep
-         working at their current address.
+         UI served under that domain shares one passkey.~~ *(Amended
+         2026-12-10 below.)* A deployment that already has passkeys keeps
+         its RP ID, and its passkeys keep working at their current address.
+       - *Amended (owner, 2026-12-10, #580, JRPID-SCOPE):* "passkeys are
+         tied to the server's address and its childern <server>.<domain>
+         *.<server>.<domain> how many times will we go through this?" The
+         passkey RP ID is the server's own host name (`ssh.kayg.org`), never
+         its parent domain, for self-hosted and hosted servers alike
+         (earlier the same day: "kayg.my.infraternal.cloud passkey should
+         apply to *.kayg.my.infraternal.cloud and kayg.my.infraternal.cloud
+         but NOT *.NOT-KAYG.my.infraternal.cloud OR
+         NOT-KAYG.my.infraternal.cloud"). Every address under it
+         (`a.ssh.kayg.org`) is covered and may run the ceremony; parents and
+         siblings (`kayg.org`, `other.kayg.org`) never are. This replaces the
+         2026-12-09 answers Q-RP1 "Browser decides" and Q-RP2 "Immediate
+         parent": a parent RP ID let sibling addresses use the passkey and get
+         the same PRF output (`my.infraternal.cloud` is every hosted account
+         until it is on the Public Suffix List). `--passkey-domain` accepts
+         only the server's own host. A server whose first passkey already
+         pinned another RP ID keeps it, so nobody is locked out. A move to a
+         different address always makes a new passkey (D478).
+         - **Rejected:** the immediate parent, with the hosted zone treated as
+           a public suffix (self-hosted siblings, such as other `kayg.org`
+           services, would still share the passkey).
        - A UI on `http://localhost` never gets a server passkey: WebAuthn
          lets a localhost page use only RP ID `localhost`, which every local
          program shares, and Related Origin Requests cannot list it. The
@@ -6358,6 +6388,7 @@ access (#341 B19).
      - *Amended by D440.*
      - *Amended by D444.*
      - *Amended by D447.*
+     - *Amended by D495.*
 
 433. **Own machines by default, the Mac viewer, pictures (owner, 2026-12-02,
      #686, #223, #691; amends D216, builds on D421 and D425):**
@@ -6729,6 +6760,15 @@ access (#341 B19).
      the build.
      - **Rejected:** keeping ring only in the browser WASM build (3a), and a
        separate crypto stack per browser crate.
+     - **One recorded exception (owner, 2026-12-10, #855):** quinn-proto
+       lists ring as an unconditional wasm32 dependency, so ring appears in
+       the resolved wasm32 graph of the crates that use QUIC (the infraternal
+       agent's `remote` feature and infraternal-link's `quic`). Those crates
+       are never built for wasm32, and no shipped build contains ring.
+       cargo-deny allows only this path (`wrappers = ["quinn-proto"]`) and
+       still bans quinn-proto's ring features. The exception ends when a
+       Quinn release carries the upstream fix (Quinn #2930); the wrapper is
+       then removed. No crate built for the browser may depend on QUIC.
 
 458. **Liquid glass is dropped (owner, 2026-12-06, #691; ends D454):**
      "agreed", to dropping the Liquid glass option after the bend outside
@@ -7255,3 +7295,100 @@ access (#341 B19).
        window's own rows.
      - **Open (Q-S11):** what clicking a host chip opens. kayg asked
        "where would it take us?". Not built until answered.
+
+495. **Secrets core UX answers (owner, 2026-12-09, #830; amends D432, follows
+     D452, D455):** kayg answered the core-UX mockup questions (#830 comment
+     132384) and the browser import question:
+     - **Top priority.** "yes please let's get this done ASAP": the real
+       vault client in the web app, wired to these screens.
+     - **Q1, the mockup.** "otherwise fine yes", except the field rows: "no
+       drag handles please / make the title of the field and empty space in
+       that row draggable".
+     - **Q2, a + at the right of the phone's window pill.** "yes please but
+       what about the single tab bar design?" (D487's one tab bar).
+     - **Q3, renaming an item.** (b) a Name field in Edit: "yes".
+     - **Q4, item kinds.** Login only for now, Note next: "agreed, these are
+       templates that 1password has. i think we can easily improve the UX on
+       this". Templates are a later grill.
+     - **Q5, the password generator.** Not settled: "this is like the most
+       easy thing to design and implement? we need a very versatile password
+       generator with great normie defaults". A proposal comes to a later
+       grill (D452).
+       - **The generator proposal's answers (around 19:30 IST):** "4(1)
+         agrred (2) does keepass/1p/bitwaden also follow this? (3) agreed (4)
+         why cap it at 10? version history for text is very cheap (5) agreed
+         (6) keep (7) agreed (8) every change but don’t save it
+         automatically". The proposal's defaults stand: Random with 20
+         characters, Avoid look-alikes on, per-site rules remembered, the
+         symbol set kept, and no strength word for a PIN. The generator
+         history has no cap. A new candidate comes with every change, and
+         none is saved until it is used. The word list (2) is asked back, not
+         answered.
+     - **Browser import (amends D432).** The web app may import a ZIP: "yes
+       ofc!". A browser cannot lock its memory; the Mac app and the CLI keep
+       D432's lock.
+     - **Q7, order.** "agreed": Chrome fill and iPhone AutoFill run in
+       parallel, iPhone first in line for review.
+     - **Roles.** "agreed, secrets and credential proxies are roles so great
+       design".
+     - **Q6, who authorises vault reads and writes (around 17:45 IST).**
+       "both awesome proposals": a per-vault write proof for writes, (b), and
+       owner calls routed by the server for reads, (a). The server cannot
+       forge or replace a vault write.
+
+497. **Where Secrets are kept, and what "Saved" means (owner, 2026-12-10,
+     #830; follows D416, D436, D491, D495):** kayg answered the storage
+     questions K1 to K3 from the always-on answer (A3), and said "agreed" to
+     recording them as one decision (Q-DSEC).
+     - **Default storing place (K1).** "this is what i was also thinking,
+       sounds great" and "use server but with e2ee is also how the traffic
+       goes today". At account creation (genesis), the separate infraternal
+       agent on the server's own host (D436) gets the `role:secrets` tag, so
+       a person with no other host still has a place where vaults are kept.
+       It is an ordinary storing host: it holds only ciphertext, reports its
+       role like any other host, and signs its save receipts like any other.
+       Clients encrypt end to end. D416 is unchanged (Secrets is a host
+       role, not a server duty), and so is D491: the server stays untrusted
+       for content and authority.
+     - **A full encrypted copy on every device (K2).** "absolutely!". Every
+       device keeps a full encrypted copy of each vault it opens, so a
+       storing host that deletes or withholds a vault never loses secrets.
+     - **"Saved" on the first save (K3).** "just saved on the first save,
+       background syncing is something the user shouldn't care about. if
+       saving fails, that's an inbox item". A save shows "Saved" as soon as
+       the first storing host's signed receipt is verified. Copies to the
+       other storing hosts happen in the background and are never shown as
+       a count. A background copy that fails becomes an Inbox item, never
+       text on the page. This replaces the earlier "Saved on N of M"
+       wording from the 2026-12-10 A2 answer on #830.
+
+498. **Joining is proved with a one-time secret in the approval link, never
+     with words to compare (owner, 2026-12-10, #801 Q-U5MW):** (L) "agreed";
+     (4a) "agreed, simple, automatic security".
+     - **The joining host or device.** A host that joins via `up`, or a device
+       that joins interactively, draws a fresh 256-bit secret for each
+       approval request. It carries the secret to the approving device only in
+       the approval link's URL fragment, or the same link as a QR code;
+       browsers never send the fragment to the server. It sends
+       HMAC-SHA-256(secret, its offer: installation ID, identity key digest,
+       WireGuard key, kind, mode, uid).
+     - **The approver.** It checks that tag before it offers Approve. It
+       answers with HMAC-SHA-256(secret, offer ‖ its own verified roster
+       anchor ‖ origin digest).
+     - **Pinning.** The joining host or device pins the anchor only when that
+       tag checks.
+     - **Encoding.** The exact bytes, labels and fragment format are in
+       `contracts/join-link.md`.
+     - **Words are gone.** No join compares words or fingerprints; the 3-word
+       match code is removed.
+     - **Setup keys.** They carry the anchor in the key itself (`ifk_` v1,
+       made on the admin's device).
+     - **Hosts that predate the roster.** They take the anchor once, silently,
+       at cutover; a split view shows up as mismatched gossip head tuples.
+     - **Limit.** The approver's own code is the trust boundary. A
+       server-served web approver can read the fragment, as it can read every
+       other device-side U5 secret; native and verified (U19) approvers close
+       that gap.
+     - **Rejected.** Match words (grindable at 3 words, too heavy at 8); PAKE
+       (the person types a code, and it needs a new library); trusting the
+       server at join (breaks D491).

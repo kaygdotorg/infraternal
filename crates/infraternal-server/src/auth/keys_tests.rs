@@ -1193,6 +1193,7 @@ async fn bearer_key_review_binds_actor_and_target_and_revocation_closes_authorit
             listen: "127.0.0.1:0".parse().unwrap(),
             data_dir: directory.clone(),
             public_origin: ORIGIN.to_owned(),
+            passkey_domain: None,
             web_root: None,
             tls: Some(TlsFiles {
                 certificate: PathBuf::from("unused.crt"),

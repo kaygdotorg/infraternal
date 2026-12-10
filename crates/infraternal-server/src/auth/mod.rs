@@ -57,11 +57,14 @@ mod people_command;
 pub(crate) use people_command::{
     ApprovalDelivery, ApprovedHostRemoval, HostRemoveActor, HostRemoveIntent,
 };
+/// Which domain the passkeys belong to, pinned per deployment (D416 UI1, #580).
+mod passkey_domain;
 /// Account retirement and durable host login cleanup.
 #[cfg(feature = "remote")]
 mod people_removal;
 pub(crate) use extension_profiles::{ExtensionProfileRoute, extension_profile_route};
 pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
+pub use passkey_domain::PasskeyDomainRefusal;
 /// The signed-in browser's push notification routes (#770).
 mod push_settings;
 mod recovery;
@@ -266,6 +269,9 @@ pub enum Error {
     #[cfg(feature = "secrets")]
     #[error("unlock request refused")]
     SecretsUnlock(infraternal_plugin_secrets::unlock::relay::RelayError),
+    /// The passkey domain cannot be used at startup; the refusal says what to change.
+    #[error("{0}")]
+    PasskeyDomain(PasskeyDomainRefusal),
 }
 // JSON diagnostics can echo attacker-supplied strings; never retain them in auth errors.
 impl From<serde_json::Error> for Error {
@@ -275,10 +281,34 @@ impl From<serde_json::Error> for Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
-/// One passkey registration ceremony between its start and finish: who it is for, under which
-/// authority, and the verifier it must finish with.
-struct Registration {
+/// Where [`Auth::build`] gets its passkey domain (RP ID).
+enum RpId<'a> {
+    /// Use this RP ID as given and store nothing (tests and tools with a fixed domain).
+    Fixed(&'a str),
+    /// Settle and pin the deployment's RP ID, with the owner's `--passkey-domain` if any.
+    Settle(Option<&'a str>),
+}
+
+/// One RP ID a registration ceremony offered, with the verifier it started with: the
+/// browser's proof must verify against one of them, and the one it verifies against is the RP
+/// ID the new passkey belongs to. A move mid-ceremony cannot change it (D478).
+struct Offer {
     state: PasskeyRegistration,
+    rp_id: Arc<str>,
+    verifier: Arc<Webauthn>,
+}
+
+/// One passkey registration ceremony between its start and finish: who it is for, under which
+/// authority, and the verifiers it must finish with.
+struct Registration {
+    /// The RP IDs offered, preferred first: one, or the parent and the host before the first
+    /// passkey of a server (`passkey_domain`, kayg 2026-12-09 "Browser decides"). The finish
+    /// stores the passkey as one of the current address (`rp_id IS NULL`) only while the RP
+    /// ID it used is still offered; a move that started or ended in between refuses it
+    /// (D478, #784).
+    offers: Vec<Offer>,
+    /// Whether finishing pins the RP ID used (`Addresses::pins`).
+    pins: bool,
     user: String,
     username: String,
     display_name: String,
@@ -289,12 +319,6 @@ struct Registration {
     binding: Option<String>,
     /// Start order (see [`Pending::started`]); eviction drops the lowest.
     order: u64,
-    /// The verifier this ceremony started with; a move mid-ceremony cannot change it (D478).
-    verifier: Arc<Webauthn>,
-    /// The RP ID of `verifier`, from the same address snapshot. The finish stores the passkey
-    /// as one of the current address (`rp_id IS NULL`) only while this is still the current RP
-    /// ID; a move that started or ended in between refuses it (D478, #784).
-    rp_id: Arc<str>,
 }
 /// The capability and purpose bound to one registration ceremony.
 enum Authority {
@@ -366,6 +390,9 @@ pub struct Auth {
     address_change: Arc<tokio::sync::RwLock<()>>,
     /// One-use browser handoff codes of the open move (in memory, like ceremonies).
     move_handoffs: Arc<Mutex<server_move::Handoffs>>,
+    /// Whether a registration pins the RP ID it used (`passkey_domain::pin_first`): true for
+    /// the server ([`Auth::for_server`]), false for the fixed-RP-ID constructor ([`Auth::new`]).
+    pins_passkey_domain: bool,
     /// Told when sign-ins ended, so direct node connections under them can be cut (#580).
     sign_out_observer: Arc<std::sync::OnceLock<SessionObserver>>,
     /// Told when activity moves a sign-in's deadline, so a direct connection
@@ -552,11 +579,99 @@ impl Auth {
     }
 
     /// Migrate storage and pin `WebAuthn` to an HTTPS RP origin without wildcard ports/subdomains.
+    /// `rp_id` is used as given and never stored; the server itself starts through
+    /// [`Auth::for_server`], which settles and pins the RP ID instead.
     ///
     /// `origin` is the configured address. When the database records a move that involves this
     /// address, the move decides the addresses instead (see `server_move::startup_addresses`).
     pub async fn new(pool: SqlitePool, rp_id: &str, origin: &str) -> Result<Self> {
-        let configured = addresses::Addresses::single(rp_id, origin)?;
+        Self::build(pool, RpId::Fixed(rp_id), origin).await
+    }
+
+    /// The server's constructor: migrate storage, then settle this deployment's passkey domain
+    /// (`passkey_domain::settle`: the pinned one once passkeys exist, else `named`, else the
+    /// immediate parent of the origin's host with the host as fallback, else the host) and
+    /// build the verifiers for it. The first passkey pins the RP ID it was made for.
+    ///
+    /// # Errors
+    /// [`Error::PasskeyDomain`] when `named` or the origin disagrees with the pinned domain.
+    pub async fn for_server(pool: SqlitePool, origin: &str, named: Option<&str>) -> Result<Self> {
+        Self::build(pool, RpId::Settle(named), origin).await
+    }
+
+    /// After a registration for `rp_id` committed, stop offering the RP ID it did not use.
+    /// The caller holds `address_change` for reading, so no move can swap in between.
+    fn settle_passkey_domain(&self, rp_id: &str) {
+        let mut addresses = self
+            .addresses
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(settled) = addresses.settled(rp_id) {
+            *addresses = Arc::new(settled);
+        }
+    }
+
+    /// The RP IDs the next registration offers: the preferred one and the fallback, if any.
+    #[cfg(test)]
+    pub(crate) fn offered_passkey_domains(&self) -> (String, Option<String>) {
+        let addresses = self.addresses();
+        (
+            addresses.rp_id.to_string(),
+            addresses
+                .fallback
+                .as_ref()
+                .map(|(rp_id, _)| rp_id.to_string()),
+        )
+    }
+
+    /// The addresses this start answers on. The newest move decides the address first
+    /// (`server_move::startup_plan`), so the passkey domain is settled for the address the
+    /// server really answers on: after a move kept the new address, a configuration that
+    /// still names the old origin must not be checked against the new pin. `--passkey-domain`
+    /// applies to the configured origin only. During an open move nothing is settled: the move
+    /// start already pinned the new host, and the record names the old RP ID.
+    async fn startup_addresses(
+        pool: &SqlitePool,
+        rp_id: RpId<'_>,
+        origin: &str,
+    ) -> Result<addresses::Addresses> {
+        let named = match rp_id {
+            RpId::Fixed(rp_id) => {
+                return server_move::startup_addresses(pool, rp_id, origin).await;
+            }
+            RpId::Settle(named) => named,
+        };
+        match server_move::startup_plan(pool, origin).await? {
+            server_move::StartupPlan::Moving {
+                previous_origin,
+                previous_rp_id,
+                new_origin,
+            } => addresses::Addresses::moving(&previous_origin, &previous_rp_id, &new_origin),
+            server_move::StartupPlan::Single {
+                origin,
+                configured,
+                former,
+            } => {
+                let (_, _, host) = addresses::parse_origin(&origin)?;
+                let named = if configured { named } else { None };
+                let choice = passkey_domain::settle(pool, &host, named).await?;
+                let addresses = addresses::Addresses::offering(
+                    &choice.rp_id,
+                    choice.fallback.as_deref(),
+                    &origin,
+                )?;
+                Ok(match former {
+                    Some(former) => addresses.after_move_from(&former),
+                    None => addresses,
+                })
+            }
+        }
+    }
+
+    /// Shared body of [`Auth::new`] and [`Auth::for_server`]: check the origin, migrate, then
+    /// fix the RP ID and build the addresses with their verifiers.
+    async fn build(pool: SqlitePool, rp_id: RpId<'_>, origin: &str) -> Result<Self> {
+        addresses::parse_origin(origin)?;
         migration_compat::normalize_production_index(&pool).await?;
         let db = open_session_database(&pool).await?;
         if let Some(db) = &db {
@@ -568,6 +683,17 @@ impl Auth {
             // SQLx fixtures without an on-disk WAL keep their existing connection and runner.
             migration_compat::MIGRATIONS.run(&pool).await?;
         }
+        // The pin and the moves live in migrated tables, so the addresses come after migrating.
+        let pins_passkey_domain = matches!(rp_id, RpId::Settle(_));
+        let addresses = match Self::startup_addresses(&pool, rp_id, origin).await {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                if let Some(db) = &db {
+                    db.close().await;
+                }
+                return Err(error);
+            }
+        };
         let admin_window = security_settings::load_admin_window(&pool).await?;
         let recovery_clock = Arc::new(recovery::Clock::load(&pool).await?);
         recovery_clock.start_checkpointing(pool.clone());
@@ -577,9 +703,8 @@ impl Auth {
         // Read before this process writes any Activity: the newest stored row anchors the
         // key prune's idea of the time (see `keys::KeyPrune`).
         let key_prune = Arc::new(keys::KeyPrune::at_start(&pool).await?);
-        let addresses: addresses::SharedAddresses = Arc::new(std::sync::RwLock::new(Arc::new(
-            server_move::startup_addresses(&pool, configured).await?,
-        )));
+        let addresses: addresses::SharedAddresses =
+            Arc::new(std::sync::RwLock::new(Arc::new(addresses)));
         // The push contact (the VAPID subject) follows the address this process answers on, which
         // a move changes while the server runs (D478).
         let push = crate::push::Push::new(
@@ -592,6 +717,7 @@ impl Auth {
             addresses,
             address_change: Arc::default(),
             move_handoffs: Arc::default(),
+            pins_passkey_domain,
             sign_out_observer: Arc::default(),
             session_extended_observer: Arc::default(),
             move_observer: Arc::default(),

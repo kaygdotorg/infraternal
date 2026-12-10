@@ -152,6 +152,7 @@ async fn maintain_relay_host_routes<F>(
 /// Exercise the same asynchronous queue with a helper that can refuse or stall.
 #[cfg(all(test, feature = "relay"))]
 mod relay_retry_tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     /// Retry each refused update, including a clear, without a new publication.

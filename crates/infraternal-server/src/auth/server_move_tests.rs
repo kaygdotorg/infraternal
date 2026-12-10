@@ -21,6 +21,10 @@
 //! - the old origin may only read the move and start a handoff over HTTP;
 //! - the end (either way) needs its own tap and cleans the address it gives up;
 //! - a restart reads the committed move.
+//! - on a server whose passkeys belong to a parent domain, a registration racing the move
+//!   stores nothing, the pin follows the current address and comes back on "move back", the
+//!   old (parent) passkeys keep working through the window, and a start from the old
+//!   configuration lands on the kept address.
 use super::*;
 use axum::{body::Body, http::Request, http::StatusCode};
 
@@ -1269,4 +1273,152 @@ async fn unlock_finish_refuses_an_old_address_pending_sign_in() {
         .await
         .unwrap();
     assert!(!unlocked);
+}
+
+/// The owner's fixture on a server started with `Auth::for_server`, whose browser took the
+/// parent `example.test` as passkey domain (D416 UI1, #580). Returns it with its pool.
+async fn parent_fixture() -> (Fixture, SqlitePool) {
+    let pool = SqlitePoolOptions::new()
+        .test_before_acquire(false)
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let auth = Auth::for_server(pool.clone(), ORIGIN, None).await.unwrap();
+    *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
+    let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
+    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    assert_eq!(start["options"]["publicKey"]["rp"]["id"], "example.test");
+    let user = str_field(&start, "user_id").to_owned();
+    let words = str_field(&start, "recovery_words").to_owned();
+    let mut software = Software::new();
+    software.rp_id = "example.test";
+    let dek = rand::random::<[u8; 32]>();
+    let session = auth
+        .registration_finish(
+            str_field(&start, "ceremony"),
+            software.registration(&start, ORIGIN, true),
+            browser_wrap(&software.prf(&start), &dek, &user, "passkey"),
+            Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored_pin(&pool).await.as_deref(), Some("example.test"));
+    let fixture = Fixture {
+        auth,
+        software,
+        user,
+        session,
+        words,
+        dek,
+    };
+    (fixture, pool)
+}
+
+/// A registration racing a move on a server whose passkeys belong to a parent domain: the
+/// finish is refused and stores nothing, the move takes the pin to the new host and records
+/// the parent as the old passkeys' RP ID, so the old passkey still signs in on the new origin,
+/// a restart in the window rebuilds both addresses, and moving back restores the parent pin
+/// (#580 review finding 3, D478).
+#[tokio::test]
+async fn a_registration_racing_a_move_from_a_parent_domain_leaves_one_consistent_pin() {
+    let _guard = SERIAL.lock().await;
+    let (mut f, pool) = parent_fixture().await;
+    let secret = invite(&f.auth, &f.session, "asha", NOW).await;
+    let racing = f
+        .auth
+        .people_invite_start(&secret, None, NOW)
+        .await
+        .unwrap();
+    assert_eq!(racing["options"]["publicKey"]["rp"]["id"], "example.test");
+    assert!(racing.get("fallback_options").is_none());
+    // The finish took its ceremony before the move committed.
+    let id = str_field(&racing, "ceremony").to_owned();
+    let taken = f
+        .auth
+        .pending
+        .lock()
+        .await
+        .registrations
+        .remove(&id)
+        .unwrap();
+    start_move(&f, NOW + 1).await;
+    f.auth.pending.lock().await.registrations.insert(id, taken);
+    assert!(matches!(
+        enroll_on(&f.auth, &racing, ORIGIN, "example.test", NOW + 2).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(passkeys_of(&f.auth, str_field(&racing, "user_id")).await, 0);
+
+    // The pin follows the current address; the parent stays the old passkeys' RP ID.
+    assert_eq!(stored_pin(&pool).await.as_deref(), Some(NEW_RP));
+    assert_eq!(
+        &*f.auth.addresses().previous.as_ref().unwrap().rp_id,
+        "example.test"
+    );
+    // The old (parent) passkey signs in on the new origin and adds the new-address passkey,
+    // which the pin accepts.
+    make_new_passkey(&mut f, NOW + 3).await;
+
+    let during = Auth::for_server(pool.clone(), ORIGIN, None).await.unwrap();
+    {
+        let addresses = during.addresses();
+        assert_eq!(&*addresses.primary, NEW);
+        assert_eq!(&*addresses.rp_id, NEW_RP);
+        assert_eq!(&*addresses.previous.as_ref().unwrap().rp_id, "example.test");
+    }
+
+    end_move(&f, server_move::Keep::Old, NOW + 4).await.unwrap();
+    assert_eq!(stored_pin(&pool).await.as_deref(), Some("example.test"));
+    let back = Auth::for_server(pool.clone(), ORIGIN, None).await.unwrap();
+    assert_eq!(
+        back.offered_passkey_domains(),
+        ("example.test".to_owned(), None)
+    );
+    let start = back.login_start(&f.user, NOW + 5).await.unwrap();
+    let proof = f.software.login(&start, ORIGIN, true);
+    back.login_finish(str_field(&start, "ceremony"), proof, "phone", NOW + 5)
+        .await
+        .unwrap();
+}
+
+/// After a move from a parent-domain server kept the new address, the pin is the new host,
+/// and a service still configured with the old origin (and its old `--passkey-domain`) starts
+/// on the new address instead of refusing the pin.
+#[tokio::test]
+async fn keeping_the_new_address_moves_the_pin_and_starts_from_the_old_configuration() {
+    let _guard = SERIAL.lock().await;
+    let (mut f, pool) = parent_fixture().await;
+    start_move(&f, NOW).await;
+    make_new_passkey(&mut f, NOW + 1).await;
+    end_move(&f, server_move::Keep::New, NOW + 2).await.unwrap();
+    assert_eq!(stored_pin(&pool).await.as_deref(), Some(NEW_RP));
+    for (configured, named) in [(ORIGIN, Some("example.test")), (ORIGIN, None), (NEW, None)] {
+        let again = Auth::for_server(pool.clone(), configured, named)
+            .await
+            .unwrap();
+        assert_eq!(&*again.origin(), NEW, "{configured}");
+        assert_eq!(again.offered_passkey_domains(), (NEW_RP.to_owned(), None));
+    }
+}
+
+/// A move recorded before `previous_rp_id` existed falls back to the old host as the old RP
+/// ID, which is what every server used then.
+#[tokio::test]
+async fn a_move_recorded_before_the_old_rp_id_column_uses_the_old_host() {
+    let _guard = SERIAL.lock().await;
+    let f = fixture().await;
+    start_move(&f, NOW).await;
+    sqlx::query("UPDATE server_moves SET previous_rp_id=NULL")
+        .execute(&f.auth.pool)
+        .await
+        .unwrap();
+    let again = Auth::new(f.auth.pool.clone(), "auth.example.test", ORIGIN)
+        .await
+        .unwrap();
+    assert_eq!(
+        &*again.addresses().previous.as_ref().unwrap().rp_id,
+        "auth.example.test"
+    );
 }

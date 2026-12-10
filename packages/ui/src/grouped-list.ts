@@ -66,6 +66,12 @@ export interface GroupedListOptions {
   onExit?(direction: "left" | "right"): void;
   /** The row's menu and swipe actions. */
   actions?(id: string): RowAction[];
+  /**
+   * The selection fill marks only the row the owner names with `mark` (the one whose page is open beside the list), never just
+   * the row that holds the keys. A list whose rows open beside it sets this, so a row is filled only while its page is open
+   * (TASTE "One selection mark"); the keys' row still takes the tab stop, and shows a ring only under Tab.
+   */
+  fillMarkedOnly?: boolean;
   /** `false` keeps a sideways trackpad swipe for whatever scrolls sideways around the list (row-menu.ts `wheel`). */
   wheelSwipe?: boolean;
   /** The strip at the screen's left edge that starts no row swipe, in pixels (row-menu.ts `edge`). */
@@ -85,6 +91,8 @@ export interface GroupedList {
   set(groups: readonly ListGroup[], selected: string): void;
   /** Moves the selection without telling the owner (the owner is the one who knows). */
   select(id: string): void;
+  /** With `fillMarkedOnly`: names the row whose page is open beside the list, "" for none. The fill and `aria-selected` follow it. */
+  mark(id: string): void;
   /** Puts the keys on the selected row. */
   focus(): void;
   dispose(): void;
@@ -106,6 +114,8 @@ export function createGroupedList(options: GroupedListOptions): GroupedList {
   const events = new AbortController();
   const { signal } = events;
   let selected = "";
+  /** With `fillMarkedOnly`, the row the owner says is open beside the list. */
+  let marked = "";
   let drawn = "";
 
   const rows = (): HTMLElement[] => [...root.querySelectorAll<HTMLElement>(".ui-grouped-row")];
@@ -117,8 +127,11 @@ export function createGroupedList(options: GroupedListOptions): GroupedList {
     for (const row of rows()) {
       const on = row.dataset.id === selected;
       any ||= on;
-      row.dataset.selected = String(on);
-      leafOf(row).setAttribute("aria-selected", String(on));
+      // The fill and `aria-selected` say what is shown; the tab stop says where the keys are. They are the same row unless the
+      // owner fills only what it marked.
+      const filled = options.fillMarkedOnly ? row.dataset.id === marked && marked !== "" : on;
+      row.dataset.selected = String(filled);
+      leafOf(row).setAttribute("aria-selected", String(filled));
       leafOf(row).tabIndex = on ? 0 : -1;
     }
     // A list whose selection is filtered away still needs a tab stop.
@@ -384,6 +397,7 @@ export function createGroupedList(options: GroupedListOptions): GroupedList {
       paintSelection();
     },
     select(id) { selected = id; paintSelection(); rowOf(id)?.scrollIntoView({ block: "nearest", inline: "nearest" }); },
+    mark(id) { if (id === marked) return; marked = id; paintSelection(); },
     focus() {
       const row = rowOf(selected) ?? rows()[0];
       if (row) leafOf(row).focus({ preventScroll: true });

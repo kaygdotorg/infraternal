@@ -25,19 +25,28 @@ struct PeerLine: Codable, Equatable {
     /// The machine name, or its mesh address when no name was published.
     var label: String { name.flatMap { $0.isEmpty ? nil : $0 } ?? address }
 
-    /// Show a path only after the peer answered a handshake on this tunnel.
+    /// How the tunnel names a linked relay path (`RELAY_PREFIX` in the tunnel's mobile_mesh.rs).
+    static let relayPrefix = "Relay via "
+    /// How the tunnel names a relay path that waits for the peer to join (`WAITING_PREFIX`).
+    static let waitingPrefix = "Waiting for relay via "
+
+    /// Show a path only after the peer answered a handshake on this tunnel. A relayed peer
+    /// whose other end has not joined yet waits; that is no path either, but it is not idle.
     var path: PeerPathState {
+        if let endpoint, endpoint.hasPrefix(Self.waitingPrefix) { return .waiting }
         guard let endpoint, let age = handshakeAgeSeconds, age <= Self.freshHandshakeSeconds else {
             return .noPath
         }
-        return endpoint.hasPrefix("Relay via ") ? .relay : .direct
+        return endpoint.hasPrefix(Self.relayPrefix) ? .relay : .direct
     }
 
-    /// Pull the relay host out of the active endpoint label.
+    /// Pull the relay host out of a linked or waiting relay label.
     var relay: String? {
-        let prefix = "Relay via "
-        guard let endpoint, endpoint.hasPrefix(prefix) else { return nil }
-        return String(endpoint.dropFirst(prefix.count))
+        guard let endpoint else { return nil }
+        for prefix in [Self.relayPrefix, Self.waitingPrefix] where endpoint.hasPrefix(prefix) {
+            return String(endpoint.dropFirst(prefix.count))
+        }
+        return nil
     }
 
     /// Keep the handshake age and its unit together in the details view.
@@ -91,7 +100,12 @@ struct MeshReport: Codable, Equatable {
 enum PeerPathState: String, Equatable {
     case direct = "Direct"
     case relay = "Relay"
+    /// Relayed by this phone, still waiting for the peer to join (#837).
+    case waiting = "Waiting"
     case noPath = "No path"
+
+    /// Whether packets reach the peer now.
+    var reachable: Bool { self == .direct || self == .relay }
 }
 
 /// Partitions the current report and filters both groups without changing the total.
@@ -108,7 +122,7 @@ struct MeshPeerGroups {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var reachableCount = 0
         for peer in peers {
-            let online = peer.path != .noPath
+            let online = peer.path.reachable
             if online { reachableCount += 1 }
             guard query.isEmpty || peer.label.localizedStandardContains(query)
                     || peer.address.localizedStandardContains(query) else { continue }

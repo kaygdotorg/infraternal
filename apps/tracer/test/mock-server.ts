@@ -356,6 +356,14 @@ async function routeHttp(request: IncomingMessage, response: ServerResponse): Pr
     meshDouble.openDefaultUnderPortRule = body.openDefaultUnderPortRule === true;
     return sendJson(response, 200, { nodes: meshDouble.hostCount() });
   }
+  // Puts one host of the served mesh online or offline and tells the subscribers, as a host that drops or comes back would
+  // (`{name, state: "online" | "offline"}`): the S3 host-storage mockup shows a switch that cannot change while its host is offline.
+  if (url.pathname === "/__mock/mesh/node" && request.method === "POST") {
+    const body = (await readJson(request)) ?? {};
+    if (!meshDouble || typeof body.name !== "string" || (body.state !== "online" && body.state !== "offline")) return sendJson(response, 400, { error: "needs a served mesh, a name and a state" });
+    meshDouble.patchNode(body.name, { state: body.state });
+    return sendJson(response, 200, { name: body.name, state: body.state });
+  }
   // What the Mesh actions received, in order, so a spec can prove what a page sent.
   if (url.pathname === "/__mock/mesh/calls" && request.method === "GET") return sendJson(response, 200, { calls: meshDouble?.calls ?? [] });
   if (url.pathname === "/__mock/restart" && request.method === "POST") {

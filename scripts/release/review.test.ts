@@ -109,10 +109,10 @@ test("publication with two build directories admits only one writer", async () =
   }
 }, 30_000);
 
-// An existing-object entry hidden behind a zero count is ambiguous. The
-// preflight must refuse that state before the publisher receives write permission.
+// An object entry hidden behind a zero count is ambiguous: the listing cannot say
+// what the prefix holds, so the preflight refuses it before any write (#820).
 test("storage preflight refuses ambiguous existing-object results", async () => {
-  const child = Bun.spawn(["python3", join(root, "scripts/release/response.py"), "s3-empty-prefix", "infraternal-builds", "releases/0.1.0/"], {
+  const child = Bun.spawn(["python3", join(root, "scripts/release/response.py"), "s3-list", "infraternal-builds", "releases/0.1.0/"], {
     stdin: "pipe", stdout: "pipe", stderr: "pipe",
   });
   child.stdin.write('<ListBucketResult><Name>infraternal-builds</Name><Prefix>releases/0.1.0/</Prefix><KeyCount>0</KeyCount><MaxKeys>10</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>releases/0.1.0/infraternal</Key></Contents></ListBucketResult>');

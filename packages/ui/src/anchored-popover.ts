@@ -162,6 +162,9 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
   root.setAttribute("aria-label", options.label);
 
   const above = options.side === "above";
+  // The side it actually opened on, set by every placement: an `auto` list (and an `above` one with no room) resolves its side
+  // there, and the open and close motion must start from that side, never from the side asked for (#830, D471).
+  let opensUp = above;
   const placeAt = (at: { x: number; y: number }): void => {
     const screen = stage.getBoundingClientRect();
     const view = window.visualViewport;
@@ -179,6 +182,7 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
     let flip = above ? roomAbove >= height || roomAbove >= roomBelow : height > roomBelow && roomAbove > roomBelow;
     const covers = (y: number): boolean => (options.avoid?.() ?? []).some((box) => left < box.right && left + width > box.left && y < box.bottom && y + height > box.top);
     if (above && flip && covers(at.y - height)) flip = false;
+    opensUp = flip;
     const top = Math.round(Math.max(topEdge + INSET, flip ? at.y - height : Math.min(above ? options.atBelow ?? at.y : at.y, bottom - height)));
     // A popover with a glass bed is fixed in the page, so its coordinates are the client's, not the stage's.
     const [originX, originY] = options.glassBed ? [0, 0] : [screen.left, screen.top];
@@ -228,6 +232,7 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
           root.style.bottom = `${Math.round(innerH - (aTop - INSET))}px`;
           root.style.maxHeight = `${Math.max(0, Math.floor(roomAbove))}px`;
           root.style.transformOrigin = `${Math.round(aLeft + (aRight - aLeft) / 2 - left)}px 100%`;
+          opensUp = true;
           return;
         }
         root.style.bottom = "";
@@ -235,6 +240,7 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
       root.style.top = `${top}px`;
       root.style.maxHeight = `${Math.max(0, Math.floor(bottom - top))}px`;
       root.style.transformOrigin = `${Math.round(aLeft + (aRight - aLeft) / 2 - left)}px 0`;
+      opensUp = false;
       return;
     }
     const screen = stage.getBoundingClientRect();
@@ -258,6 +264,7 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
     const ceiling = Math.max(win.top + inset, screen.top + INSET, bars.top + INSET);
     // An `auto` list flips above when it does not fit below and there is more room above (see the window path).
     const up = above || options.side === "auto" && contentHeight(root) > bottom - top && box.top - INSET - ceiling > bottom - top;
+    opensUp = up;
     if (up) {
       const bottom = Math.round(box.top - INSET);
       const limit = ceiling;
@@ -275,8 +282,19 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
   // Placed before it is attached: the measurements are read while no new content is pending, so the browser
   // lays out once, after the single write below.
   let bed: GlassBed | undefined;
-  /** Places the popover, and the glass bed under it, in step. */
-  const place = (): void => { placeBox(); bed?.sync(); };
+  /** The open motion's first frame: it starts a little toward its anchor, on whichever side it opened. */
+  const openFrom = (): Keyframe => ({ opacity: 0, transform: `translateY(${opensUp ? 4 : -4}px) scale(0.96)` });
+  let opening: Animation | undefined;
+  /**
+   * Places the popover, and the glass bed under it, in step. A list's side is only known once the caller has filled it and
+   * placed it again, so a side that changes while it is still opening turns its motion round to match.
+   */
+  const place = (): void => {
+    const was = opensUp;
+    placeBox();
+    bed?.sync();
+    if (opensUp !== was && opening && opening.playState !== "finished") (opening.effect as KeyframeEffect).setKeyframes([openFrom(), { opacity: 1, transform: "none" }]);
+  };
   place();
   if (options.at && options.glassBed) {
     root.style.position = "fixed";
@@ -289,7 +307,7 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
   } else (inside ?? stage).append(root);
   if (!triggeredByKeyboard()) {
     if (reduced()) root.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, easing: EASE_OUT });
-    else root.animate([{ opacity: 0, transform: `translateY(${above ? 4 : -4}px) scale(0.96)` }, { opacity: 1, transform: "none" }], { duration: 200, easing: EASE_OUT });
+    else opening = root.animate([openFrom(), { opacity: 1, transform: "none" }], { duration: 200, easing: EASE_OUT });
   }
   anchor.setAttribute("aria-expanded", "true");
 
@@ -304,7 +322,7 @@ export function openAnchoredPopover(options: AnchoredPopoverOptions, onClosed: (
     const done = (): void => { root.remove(); bed?.dispose(); onClosed(); };
     if (triggeredByKeyboard() || reduced()) { done(); return; }
     root.style.pointerEvents = "none";
-    root.animate([{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateY(${above ? 2 : -2}px) scale(0.98)` }],
+    root.animate([{ opacity: 1, transform: "none" }, { opacity: 0, transform: `translateY(${opensUp ? 2 : -2}px) scale(0.98)` }],
       { duration: 130, easing: EASE_OUT, fill: "forwards" }).onfinish = done;
   };
   // A confirmation anchored inside the popover lives on the body; pressing it must not dismiss the popover.

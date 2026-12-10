@@ -33,6 +33,7 @@ fn write(path: &Path, bytes: &[u8]) {
         .unwrap();
     file.write_all(bytes).unwrap();
 }
+/// A private data folder with server identity material, its remote startup and a matching config.
 fn fixture() -> (Directory, RemoteStartup, ServerConfig) {
     let directory = Directory::new();
     let (identity, material) = crate::remote_runtime::tests::server_material();
@@ -56,6 +57,7 @@ fn fixture() -> (Directory, RemoteStartup, ServerConfig) {
         listen: "127.0.0.1:4701".parse().unwrap(),
         data_dir: directory.0.join("db"),
         public_origin: "https://localhost:4701".into(),
+        passkey_domain: None,
         web_root: None,
         tls: Some(crate::TlsFiles {
             certificate: directory.0.join("server.pem"),

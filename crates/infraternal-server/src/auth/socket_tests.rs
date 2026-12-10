@@ -944,6 +944,9 @@ async fn non_owner_without_host_configure_permission_is_refused_before_leg_b() {
         "host-wide configuration reached leg B without owner authority or a permission grant"
     );
 }
+/// #835: the generic browser plugin call refuses `fresh_passkey` actions before the agent.
+#[path = "socket_tests/fresh_plugin_call.rs"]
+mod fresh_plugin_call;
 /// D432 governed Publish removal window and dispatch tests.
 #[cfg(feature = "proxy")]
 #[path = "socket_tests/publish_window.rs"]

@@ -10,6 +10,7 @@
  * - A window's title pill hugs its words, also after a heading stood in its place.
  * - The closed sidebar's "Show sidebar" button is never drawn over a window's title pill.
  * - On a phone, an open select list stays clear of the floating page bar and tab bar.
+ * - The first block stands one lead gap under the page title.
  */
 import { expect, test, type Browser, type Page } from "playwright/test";
 
@@ -244,4 +245,80 @@ for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900
       for (const gap of found.gaps) expect(Math.abs(gap - found.want), `gaps ${found.gaps.join(", ")} px, wanted ${found.want}`).toBeLessThanOrEqual(0.5);
     });
   }
+}
+
+
+/** The pages whose title-to-content gap is checked: Settings pages, a container's details, and Docs, whose page draws its own title. */
+const LEAD_PAGES = ["#/settings/developer", "#/settings/connection", "#/settings/this-device", "#/containers/container/web-api", "#/docs"] as const;
+
+// The lead gap (design-foundations 3.4, --sh-gap-lead): from the page title, or from the window header when the title is hidden, to
+// the first block is 16. The shell cleared the title with the older 12 (--sh-content-gap) after the rhythm tokens landed, so every
+// page's first group stood 4 px closer to its title than the rhythm says (JSECRETS-SHIP, #830: title to first heading 12, token 16).
+for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900]] as const) {
+  for (const hash of LEAD_PAGES) {
+    test(`the first block on ${hash} stands one lead gap under the title, on the ${label}`, async ({ browser }) => {
+      const page = await pageFor(browser, label);
+      await open(page, width, height, hash);
+      // Some pages (Docs) fill their content after the window opens: measure once something in it paints.
+      const measure = () => page.evaluate(() => {
+        const body = [...document.querySelectorAll<HTMLElement>(".sh-root .sh-content")].find((e) => e.getClientRects().length)!;
+        const probe = document.createElement("div");
+        probe.style.height = "var(--sh-gap-lead)";
+        body.append(probe);
+        const want = probe.getBoundingClientRect().height;
+        probe.remove();
+        // The title when it is drawn, else the window header (the phone has no header: the screen's top stands in for it there).
+        const frame = body.closest(".sh-body")!;
+        const title = frame.querySelector<HTMLElement>(":scope > .sh-h1:not([hidden])");
+        const shown = title && title.getClientRects().length && !frame.hasAttribute("data-quiet") ? title : undefined;
+        const head = body.closest(".ui-window")?.querySelector<HTMLElement>(".ui-window-head");
+        if (!shown && !(head && head.getClientRects().length)) return { want, gap: undefined, from: "none" };
+        const from = shown ? shown.getBoundingClientRect().bottom : head!.getBoundingClientRect().bottom;
+        // The first pixel of the page: the highest box inside the content that paints something (its own text, a fill, a border or
+        // an image). A bare wrapper is skipped: in a flex column a child's top margin does not collapse into it, so the wrapper's top
+        // would stay at the clear line while a heading inside sat lower.
+        const paints = (e: Element): boolean => {
+          const cs = getComputedStyle(e);
+          return [...e.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent!.trim() !== "")
+            || cs.backgroundColor !== "rgba(0, 0, 0, 0)" || cs.backgroundImage !== "none" || parseFloat(cs.borderTopWidth) > 0
+            || /^(svg|img|input|canvas|video)$/i.test(e.tagName);
+        };
+        const tops = [...body.querySelectorAll<HTMLElement>("*")].filter((e) => e.getClientRects().length && e.getBoundingClientRect().height > 0 && getComputedStyle(e).visibility !== "hidden" && paints(e)).map((e) => e.getBoundingClientRect().top);
+        return { want, gap: tops.length ? Math.round((Math.min(...tops) - from) * 2) / 2 : null, from: shown ? "title" : "header" };
+      });
+      await expect.poll(async () => (await measure()).gap !== null, { message: "nothing in the content paints" }).toBe(true);
+      const found = await measure();
+      test.skip(found.gap === undefined, "the page has neither a title nor a header to measure from at this size");
+      expect(Math.abs(found.gap! - found.want), `${found.from} to the first block is ${found.gap} px, wanted ${found.want}`).toBeLessThanOrEqual(0.5);
+    });
+  }
+}
+
+// A hidden block between two groups does not cancel the group gap between them (JSECRETS polish, #691). A Secrets item keeps its
+// Save and Cancel bar, hidden out of an edit, between the item's fields and its Record group. The gap rule read the two groups as
+// neighbours only when nothing stood between them, and a key/value heading owns no margin of its own, so Record stood 0 px under the
+// card above it, against one group gap (24) everywhere else.
+for (const [label, width, height] of [["phone", 393, 852], ["desktop", 1440, 900]] as const) {
+  test(`a hidden block between two groups leaves them one group gap apart, on the ${label}`, async ({ browser }) => {
+    const page = await pageFor(browser, label);
+    await open(page, width, height, "#/secrets/vault/personal/mail");
+    const record = page.locator(".sh-root .sh-content:visible .ui-kv-group", { hasText: /^Record$/ });
+    await expect(record).toBeVisible();
+    const found = await record.evaluate((heading) => {
+      const body = heading.closest<HTMLElement>(".sh-content")!;
+      const probe = document.createElement("div");
+      probe.style.height = "var(--sh-gap-group)";
+      body.append(probe);
+      const want = probe.getBoundingClientRect().height;
+      probe.remove();
+      // The hidden block this case is about, and the drawn card just above the heading.
+      const group = heading.closest(".ui-kv")!;
+      const between = group.previousElementSibling as HTMLElement | null;
+      const cards = [...body.querySelectorAll(".ui-row-card")].filter((card) => card.getClientRects().length && !group.contains(card));
+      const above = cards.at(-1)!.getBoundingClientRect().bottom;
+      return { want, hiddenBetween: !!between?.hidden, gap: Math.round((heading.getBoundingClientRect().top - above) * 2) / 2 };
+    });
+    expect(found.hiddenBetween, "a hidden block stands between the item's fields and its Record group").toBe(true);
+    expect(Math.abs(found.gap - found.want), `Record stands ${found.gap} px under the card above it, wanted ${found.want}`).toBeLessThanOrEqual(0.5);
+  });
 }

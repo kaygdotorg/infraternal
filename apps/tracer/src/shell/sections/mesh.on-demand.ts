@@ -16,9 +16,10 @@ import type { AccessActions } from "./access-api";
 import { suffixRoute } from "../route";
 import { mountShellPeople } from "./shell-people";
 import { sectionHeading } from "./section-heading";
+import { hostListItem, pathWord } from "./mesh-host-row";
 
-/** One node of the permission-filtered source. */
-type MeshNodeRow = ReturnType<MeshSource["data"]>["nodes"] extends ReadonlyMap<string, infer Row> ? Row : never;
+/** True in the preview build only (build.ts `define`); a production build drops every branch it guards. */
+declare const __CLUSTERS_PREVIEW__: boolean;
 
 /** The signed-in services shared with the existing Mesh and People surfaces. */
 export interface MeshSectionServices {
@@ -54,9 +55,6 @@ export function registerMesh(registry: WindowRegistry, services: MeshSectionServ
   registerAccess(registry, mesh, actions, peopleAdmin);
 }
 
-/** How a node is reached, in one word: the path while it is online, else that it is not. */
-const pathWord = (node: MeshNodeRow): string => node.state === "offline" ? "Offline" : node.path === "direct" ? "Direct" : node.path === "relay" ? "Relayed" : "Online";
-
 /** The nodes as rows of the sidebar, under Mesh. */
 export function meshNavigation(mesh: MeshSource): NavigationTarget[] {
   if (mesh.status() !== "ready" || !mesh.canView()) return [];
@@ -89,13 +87,7 @@ function mountNodes(context: ViewContext, mesh: MeshSource): MountedView {
     retry.hidden = state !== "error";
     const nodes = state !== "ready" || !mesh.canView() ? [] : [...mesh.data().nodes.values()];
     void ensureHostMarks(nodes.map((node) => node.os));
-    const items: ListItem[] = nodes.map((node) => ({
-      id: String(node.id), title: node.name,
-      ...(node.address ? { detail: node.address } : {}),
-      trailing: pathWord(node),
-      mark: hostIconMarkup(node.os ?? "unknown", "ui-host-mark"),
-      tone: node.state === "offline" ? "off" : "ok",
-    }));
+    const items: ListItem[] = nodes.map(hostListItem);
     status.textContent = state === "loading" ? "Loading the mesh…"
       : state === "unavailable" ? "Mesh is unavailable for this account."
         : state === "error" ? "Couldn’t load the mesh. Try again."
@@ -140,5 +132,20 @@ function mountNode(context: ViewContext, mesh: MeshSource): MountedView {
   };
   const off = mesh.onChange(update);
   update();
-  return { dispose: () => { off(); facts.dispose(); } };
+  // The S3 mockup of a host's Roles card (#830, D452), under the facts. Preview build only, and only with `?storage=`: the
+  // import sits inside the flag's block so a production build drops it and its chunks.
+  let roles: { dispose(): void } | undefined;
+  if (__CLUSTERS_PREVIEW__) {
+    if (new URLSearchParams(location.search).has("storage")) {
+      void Promise.all([import("./vault-storage-preview"), import("./host-roles-mockup.on-demand")]).then(([{ vaultStoragePreview }, { mountHostRoles }]) => {
+        const storage = vaultStoragePreview();
+        if (!storage || context.signal.aborted) return;
+        storage.attachMesh(mesh);
+        const card = mountHostRoles(mesh, target.ref, storage);
+        body.append(card.root);
+        roles = card;
+      });
+    }
+  }
+  return { dispose: () => { off(); facts.dispose(); roles?.dispose(); } };
 }
