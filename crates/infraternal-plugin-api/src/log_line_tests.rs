@@ -144,7 +144,8 @@ const PANIC_CHILD: &str = "INFRATERNAL_LOG_LINE_PANIC_CHILD";
 
 /// Run the test `name` again in a child process whose standard error is a regular file, so
 /// `init` turns stamping on there, and return what the child wrote to standard error. The
-/// child is expected to panic.
+/// child is expected to panic. `RUST_BACKTRACE=0` keeps a backtrace out of the output, so
+/// the tests can check it line by line.
 #[cfg(unix)]
 fn panicking_child(name: &str) -> String {
     let path = std::env::temp_dir().join(format!("log-line-{name}-{}.log", std::process::id()));
@@ -157,6 +158,7 @@ fn panicking_child(name: &str) -> String {
             "--test-threads=1",
         ])
         .env(PANIC_CHILD, name)
+        .env("RUST_BACKTRACE", "0")
         .stdout(std::process::Stdio::null())
         .stderr(file)
         .status()
@@ -165,6 +167,44 @@ fn panicking_child(name: &str) -> String {
     std::fs::remove_file(&path).unwrap();
     assert!(!status.success(), "the child must panic: {written}");
     written
+}
+
+/// Check, line by line, what a child that panicked with "child panic" wrote: with `header`, a
+/// first line of exactly the 24-byte time, a space and `panic in thread <test thread>`; then
+/// the usual panic text from the hook that was there before (an optional empty line,
+/// `thread '<test thread>' ... panicked at ...` and the message); then at most the note on
+/// how to see a backtrace.
+#[cfg(unix)]
+fn assert_panic_lines(written: &str, name: &str, header: bool) {
+    let thread = format!("log_line::tests::{name}");
+    let mut lines = written.lines();
+    if header {
+        let first = lines.next().unwrap_or_default();
+        let (stamp, rest) = first.split_at_checked(24).unwrap_or(("", first));
+        assert!(
+            stamp.len() == 24
+                && stamp.ends_with('Z')
+                && stamp.as_bytes()[10] == b'T'
+                && stamp.as_bytes()[19] == b'.',
+            "line 0 starts with an RFC 3339 millisecond time: {written}"
+        );
+        assert_eq!(rest, format!(" panic in thread {thread}"), "{written}");
+    }
+    // The standard hook starts its text with an empty line.
+    let mut panicked = lines.next().unwrap_or_default();
+    if panicked.is_empty() {
+        panicked = lines.next().unwrap_or_default();
+    }
+    assert!(
+        panicked.starts_with(&format!("thread '{thread}'")) && panicked.contains("panicked at"),
+        "the previous hook's line follows: {written}"
+    );
+    assert_eq!(lines.next(), Some("child panic"), "{written}");
+    let rest: Vec<&str> = lines.collect();
+    assert!(
+        rest.is_empty() || (rest.len() == 1 && rest[0].starts_with("note: ")),
+        "nothing else is written: {written}"
+    );
 }
 
 /// Calling `init` twice installs the stamped panic header once, not twice.
@@ -178,8 +218,7 @@ fn a_second_init_keeps_one_panic_header() {
         assert!(super::stamped(), "standard error is a file in the child");
         panic!("child panic");
     }
-    let written = panicking_child(NAME);
-    assert_eq!(written.matches("panic in thread").count(), 1, "{written}");
+    assert_panic_lines(&panicking_child(NAME), NAME, true);
 }
 
 /// Once stamping is off again (a later `init` found standard error is no file), a panic writes
@@ -194,7 +233,5 @@ fn no_panic_header_once_stamping_is_off() {
         super::STAMP.store(false, std::sync::atomic::Ordering::Relaxed);
         panic!("child panic");
     }
-    let written = panicking_child(NAME);
-    assert!(written.contains("child panic"), "{written}");
-    assert_eq!(written.matches("panic in thread").count(), 0, "{written}");
+    assert_panic_lines(&panicking_child(NAME), NAME, false);
 }
