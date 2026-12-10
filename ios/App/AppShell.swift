@@ -396,14 +396,15 @@ struct SidebarPan: UIGestureRecognizerRepresentable {
         /// Sideways first, and only when the shell allows it.
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
-            let velocity = pan.velocity(in: nil)
+            // Both components from one vector: the translation so far, or the velocity when
+            // the finger has not moved yet. Mixing them (points on one axis, points per
+            // second on the other) let a vertical scroll with a sideways twitch open the
+            // sidebar and refused a clean sideways swipe (Neon review, P1).
             let translation = pan.translation(in: nil)
-            // The release-time translation is a few points; velocity says the direction
-            // even when the first step was small.
-            let dx = abs(translation.x) > 0 ? translation.x : velocity.x
-            let dy = abs(translation.y) > 0 ? translation.y : velocity.y
-            guard abs(dx) > abs(dy) * 1.2 else { return false }
-            return begins(dx)
+            let moved = translation != .zero
+            let step = moved ? translation : pan.velocity(in: nil)
+            guard abs(step.x) > abs(step.y) * 1.2 else { return false }
+            return begins(step.x)
         }
 
         /// A vertical-only scroll view's pan waits until this pan fails, so the two never

@@ -46,12 +46,32 @@ final class SidebarDragTests: XCTestCase {
                    withVelocity: .default, thenHoldForDuration: 0)
     }
 
+    /// Closes the sidebar from its strip and waits until the page is back and readable
+    /// (VoiceOver and the test only see the page while the sidebar is shut).
+    private func closeSidebar() {
+        let strip = app.buttons["Close sections"]
+        if strip.waitForExistence(timeout: 2) { strip.tap() } else { app.buttons["Sections"].tap() }
+        XCTAssertTrue(wordmark.waitForNonExistence(timeout: 3), "the sidebar should close")
+        XCTAssertTrue(header.waitForExistence(timeout: 3), "the page should be back")
+    }
+
+    /// A clean sideways drag opens the sidebar.
+    func testCleanSidewaysDragOpensTheSidebar() {
+        let before = header.frame.minY
+        drag(from: CGVector(dx: 0.2, dy: 0.6), to: CGVector(dx: 0.85, dy: 0.6))
+        XCTAssertTrue(wordmark.waitForExistence(timeout: 5), "a clean sideways drag should open the sidebar")
+        closeSidebar()
+        XCTAssertEqual(header.frame.minY, before, accuracy: 1, "the page moved under a sideways drag")
+    }
+
     /// A mostly sideways drag that also climbs opens the sidebar and leaves the list where
-    /// it was.
+    /// it was. The page is measured once the sidebar is shut again: while it is open the
+    /// page is hidden from accessibility, so its frame would read stale.
     func testDiagonalDragOpensTheSidebarAndNeverScrollsThePage() {
         let before = header.frame.minY
         drag(from: CGVector(dx: 0.2, dy: 0.6), to: CGVector(dx: 0.85, dy: 0.45))
         XCTAssertTrue(wordmark.waitForExistence(timeout: 5), "the sideways drag should open the sidebar")
+        closeSidebar()
         XCTAssertEqual(header.frame.minY, before, accuracy: 1, "the page scrolled under the sidebar drag")
     }
 
@@ -61,6 +81,15 @@ final class SidebarDragTests: XCTestCase {
         let before = header.frame.minY
         drag(from: CGVector(dx: 0.5, dy: 0.7), to: CGVector(dx: 0.6, dy: 0.35))
         XCTAssertFalse(wordmark.waitForExistence(timeout: 1), "a vertical drag opened the sidebar")
+        XCTAssertLessThan(header.frame.minY, before - 20, "the vertical drag should scroll the list")
+    }
+
+    /// A vertical scroll with a small sideways twitch is still a scroll: the sidebar stays
+    /// shut (Neon review, P1: mixing points and points per second let it open).
+    func testVerticalScrollWithASidewaysTwitchKeepsTheSidebarShut() {
+        let before = header.frame.minY
+        drag(from: CGVector(dx: 0.45, dy: 0.75), to: CGVector(dx: 0.5, dy: 0.3))
+        XCTAssertFalse(wordmark.waitForExistence(timeout: 1), "a vertical scroll opened the sidebar")
         XCTAssertLessThan(header.frame.minY, before - 20, "the vertical drag should scroll the list")
     }
 }
