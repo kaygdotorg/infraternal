@@ -112,10 +112,13 @@ export class ExtensionTerminalSocket extends EventTarget {
   private readonly port: MessagePort;
   private readonly deadline: ReturnType<typeof setTimeout>;
 
-  /** The tab obtains its one-use, session-bound ticket before constructing the socket. */
-  constructor(id: string, ticket: string) {
+  /**
+   * The tab obtains its one-use, session-bound ticket before constructing the socket. `host` is the host the terminal
+   * runs on, and `session` names a terminal to re-attach (#784 U7a); the server binds both into the ticket.
+   */
+  constructor(id: string, ticket: string, host: string, session?: string) {
     super();
-    this.port = requestPort({ type: "open", id, ticket });
+    this.port = requestPort({ type: "open", id, ticket, host, ...(session ? { session } : {}) });
     // Bound outstanding admission only. A ready or closed port owns no deadline.
     this.deadline = setTimeout(() => this.close(), 12_000);
     this.port.onmessage = ({ data }) => {

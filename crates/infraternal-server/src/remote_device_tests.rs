@@ -314,7 +314,7 @@ async fn a_device_has_no_logins_and_no_terminal_sessions() {
                 session_id: *host.as_bytes(),
                 user_id: "owner",
                 host: Some(host.as_bytes().to_vec()),
-                session_token: "t",
+                session_token_hash: &crate::auth::hash("t"),
                 now: NOW,
             },
         )

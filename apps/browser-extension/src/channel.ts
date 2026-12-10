@@ -19,6 +19,13 @@ export const isTicket = (value: unknown): value is string =>
 export const isProfileId = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(value);
 
+/**
+ * A host or terminal session id as the server writes it: a lower-case UUID. The opener puts it in a request body and
+ * signs it, so anything else (upper case, path pieces) is refused here rather than normalised.
+ */
+export const isUuid = (value: unknown): value is string =>
+  typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
+
 /** Borrow the native getter to check a buffer from another browser realm without copying it. */
 const getBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!;
 
@@ -46,7 +53,7 @@ export type Request =
   /** Disconnect this browser: forget the link key and give back the server's host access (#784). */
   | { type: "disconnect"; id: string; ids?: never }
   | { type: "redeem"; ticket: string }
-  | { type: "open"; id: string; ticket: string };
+  | { type: "open"; id: string; ticket: string; host: string; session?: string };
 
 /** Only recognized, size-checked fields cross the page and worker boundary. */
 export function readRequest(value: unknown): Request | undefined {
@@ -78,7 +85,12 @@ export function readRequest(value: unknown): Request | undefined {
       if (isTicket(input.ticket)) return { type: input.type, ticket: input.ticket };
       return;
     case "open":
-      if (isProfileId(input.id) && isTicket(input.ticket)) return { type: input.type, id: input.id, ticket: input.ticket };
+      // A terminal names the host it runs on, and a session only when it re-attaches one (#784 U7a).
+      if (!isProfileId(input.id) || !isTicket(input.ticket) || !isUuid(input.host)) return;
+      if (input.session === undefined) return { type: input.type, id: input.id, ticket: input.ticket, host: input.host };
+      if (isUuid(input.session)) {
+        return { type: input.type, id: input.id, ticket: input.ticket, host: input.host, session: input.session };
+      }
   }
 }
 

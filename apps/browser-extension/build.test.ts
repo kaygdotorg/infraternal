@@ -95,6 +95,13 @@ test("both unsigned inputs are reproducible and the Firefox website feed can adv
         expect(await Bun.file(join(n, browser, entry)).text()).toContain(`"./${shared[0]}"`);
       }
     }
+    // The browser peer WASM ships inside each package under the fixed name the worker loads (#784 U7a, engine.ts),
+    // byte for byte the vendored build, so a store or a signer reviews exactly the module that runs.
+    const peer = await Bun.file(join(root, "../../packages/browser-peer/vendor/infraternal_browser_peer_bg.wasm")).bytes();
+    for (const browser of ["chromium", "firefox"]) {
+      expect(await Bun.file(join(n, browser, "infraternal_browser_peer_bg.wasm")).bytes()).toEqual(peer);
+      expect(await Bun.file(join(n, browser, "background.js")).text()).not.toContain("infraternal_browser_peer_bg-");
+    }
     const wasm = (directory: string, browser: string) => Bun.file(join(directory, browser, "signature-core_bg.wasm")).bytes();
     const chromium = await wasm(n, "chromium");
     expect(chromium.subarray(0, 4)).toEqual(new Uint8Array([0, 97, 115, 109]));

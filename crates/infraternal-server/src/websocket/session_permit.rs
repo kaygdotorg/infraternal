@@ -119,8 +119,9 @@ pub(super) async fn permit(
         .revision()
         .await
         .map_err(|_| unavailable())?;
+    let hash = crate::auth::hash(token);
     let (login, shell_account, grant) =
-        terminal_grant(state, user, token, host, request.session_id).await?;
+        terminal_grant(state, user, &hash, host, request.session_id).await?;
     let session = grant.terminal_session().ok_or_else(unavailable)?;
     let now = unix_seconds().map_err(|()| unavailable())?;
     // A permission never outlives the sign-in session that asked for it.
@@ -129,7 +130,7 @@ pub(super) async fn permit(
         concat!("SELECT s.expires FROM sessions s JOIN users u ON u.id=s.user_id \
          WHERE s.token_hash=? AND s.user_id=? AND s.unlocked=1 AND s.expires>? AND u.removed_at IS NULL AND ", crate::auth::primary_address!("s")),
     )
-    .bind(crate::auth::hash(token))
+    .bind(&hash)
     .bind(user)
     .bind(now)
     .fetch_optional(&state.pool)
@@ -147,13 +148,12 @@ pub(super) async fn permit(
         .map_err(|_| unavailable())?
         .min(issued_at.saturating_add(MAX_STREAM));
     let opens = matches!(grant, Grant::TerminalOpen { .. });
-    let sign_in = crate::node_sign_in::sign_in_id(&crate::auth::hash(token));
+    let sign_in = crate::node_sign_in::sign_in_id(&hash);
     // Recorded and signed in one transaction, so a permission that exists is
     // always on record under its generation, a failed signature records nothing
     // and leaves an older permission's row alone, and a full record refuses the
     // permission instead of dropping a row.
     let ends = state.remote_hosts.grant_keys().ends();
-    let hash = crate::auth::hash(token);
     let signed = ends
         .issue(
             &crate::node_sign_in::Authorization {
@@ -200,7 +200,7 @@ pub(super) async fn permit(
     if opens {
         // Recorded before the node creates it, so the server path can attach to
         // it too. It is listed once the node's census reports its shell.
-        record_open(state, user, token, session, host, now).await?;
+        record_open(state, user, &hash, session, host, now).await?;
     }
     let response = serde_json::to_vec(&json!({
         "session_id": session,
@@ -241,7 +241,7 @@ pub(super) async fn permit(
 pub(super) async fn terminal_grant(
     state: &WebSocketState,
     user: &str,
-    token: &str,
+    token_hash: &str,
     host: Uuid,
     session_id: Option<Uuid>,
 ) -> Result<(LoginGrant, Option<String>, Grant), AgentError> {
@@ -282,18 +282,13 @@ pub(super) async fn terminal_grant(
         Grant::TerminalAttach { session }
     } else {
         #[cfg(feature = "ssh")]
-        let account = crate::preferred_accounts::resolve(
-            &state.pool,
-            user,
-            &crate::auth::hash(token),
-            Some(host),
-        )
-        .await
-        .map_err(|_| unavailable())?;
-        // Without ssh there are no preferred accounts, so the sign-in token goes unused.
+        let account = crate::preferred_accounts::resolve(&state.pool, user, token_hash, Some(host))
+            .await
+            .map_err(|_| unavailable())?;
+        // Without ssh there are no preferred accounts, so the sign-in's hash goes unused.
         #[cfg(not(feature = "ssh"))]
         let account = {
-            let _ = token;
+            let _ = token_hash;
             None
         };
         // A new shell with no named account runs as the node's execution account,
@@ -325,7 +320,7 @@ pub(super) async fn terminal_grant(
 pub(super) async fn record_open(
     state: &WebSocketState,
     user: &str,
-    token: &str,
+    token_hash: &str,
     session: Uuid,
     host: Uuid,
     now: i64,
@@ -337,7 +332,7 @@ pub(super) async fn record_open(
             session_id: session.into_bytes(),
             user_id: user,
             host: Some(host.as_bytes().to_vec()),
-            session_token: token,
+            session_token_hash: token_hash,
             now,
         },
     )
@@ -371,14 +366,17 @@ pub(crate) struct BrowserTerminal {
 /// (D422). No permission is signed: the coordinator hands the grant to the node over its
 /// authenticated leg B, so there is no classical-only signature on this path (D434).
 ///
-/// The caller holds the browser's sign-in authority for the whole call.
+/// The caller holds the browser's sign-in authority for the whole call. `token_hash` is the
+/// sign-in's hash (`crate::auth::hash` of its cookie), not the cookie: a terminal opened through
+/// the browser extension is checked against the web session that approved the extension, whose
+/// cookie the server never keeps.
 ///
 /// # Errors
 /// Answers every failed check with the ordinary refusals.
 pub(crate) async fn browser_terminal(
     state: &WebSocketState,
     user: &str,
-    token: &str,
+    token_hash: &str,
     host: Uuid,
     session_id: Option<Uuid>,
 ) -> Result<BrowserTerminal, AgentError> {
@@ -397,7 +395,7 @@ pub(crate) async fn browser_terminal(
                 crate::remote_runtime::AdmissionRefused::Unavailable => OpenRefusal::Unavailable,
             })
         })?;
-    let (login, account, grant) = terminal_grant(state, user, token, host, session_id).await?;
+    let (login, account, grant) = terminal_grant(state, user, token_hash, host, session_id).await?;
     let session = grant.terminal_session().ok_or_else(unavailable)?;
     let now = unix_seconds().map_err(|()| unavailable())?;
     // A browser link needs the same unlocked, live sign-in a permission does.
@@ -408,7 +406,7 @@ pub(crate) async fn browser_terminal(
         crate::auth::primary_address!("s"),
         ")",
     ))
-    .bind(crate::auth::hash(token))
+    .bind(token_hash)
     .bind(user)
     .bind(now)
     .fetch_one(&state.pool)
@@ -434,7 +432,7 @@ pub(crate) async fn browser_terminal(
                 u64::try_from(now).unwrap_or(0),
             )
             .await;
-        record_open(state, user, token, session, host, now).await?;
+        record_open(state, user, token_hash, session, host, now).await?;
     }
     Ok(BrowserTerminal {
         person,
