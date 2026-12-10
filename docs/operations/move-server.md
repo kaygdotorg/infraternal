@@ -13,14 +13,13 @@ for you: "Move to a new address" (D478) in the app. If you want both, move the
 machine first with this page while keeping the old address, then move the
 address in the app. Section 7 explains how.
 
-Worked numbers come from `ssh.kayg.org` on 2026-12-10 (#857).
+Sizes below are from a small single-owner server with a handful of hosts.
 
 ## 1. Before you start
 
 - **Same address, new machine.** Keep the public address (for example
-  `https://ssh.kayg.org`). Passkeys belong to the server's own address
-  (D416, owner 2026-12-10: the passkey RP ID is always the server's own
-  address), so keeping the address keeps every passkey working with no new
+  `https://ssh.example.org`). Passkeys belong to the server's own address
+  (D416: the passkey RP ID is always the server's own address), so keeping the address keeps every passkey working with no new
   passkey and no browser handoff.
 - **The new machine** runs the same OS family and CPU architecture the release
   supports, has root, reaches the old machine over SSH, and is reachable by your
@@ -47,25 +46,25 @@ Everything below lives under the data folder (`--data`, `/var/lib/infraternal`
 on a system install, `/var/lib/infraternal/server` when an infraternal agent
 shares that base) and the CA folder (`--remote-ca-dir`).
 
-| Item | ssh.kayg.org, bytes | Copy? | Why |
+| Item | Small server, about | Copy? | Why |
 |---|---|---|---|
-| `infraternal.sqlite` | 1,236,992 | **yes** | everything: people, passkeys, hosts, rules, sessions, audit, moves |
-| `infraternal.sqlite-wal`, `-shm` | 0 after a clean stop (4,597,952 while running) | only if not empty | a clean stop folds the WAL into the database (section 3) |
-| `remote-ca/` (or your `--remote-ca-dir`), minus `pending` | 2,449 | **yes** | CA certificate, the server and relay certificates and keys, sealed CA copies. Hosts pin this CA: without it no host reconnects |
-| `mesh/` | 4,920 | **yes, except two files** | the server's mesh key and state; peers keep trusting the same key |
+| `infraternal.sqlite` | 1.2 MB | **yes** | everything: people, passkeys, hosts, rules, sessions, audit, moves |
+| `infraternal.sqlite-wal`, `-shm` | 0 after a clean stop (a few MB while running) | only if not empty | a clean stop folds the WAL into the database (section 3) |
+| `remote-ca/` (or your `--remote-ca-dir`), minus `pending` | 2.5 KB | **yes** | CA certificate, the server and relay certificates and keys, sealed CA copies. Hosts pin this CA: without it no host reconnects |
+| `mesh/` | 5 KB | **yes, except two files** | the server's mesh key and state; peers keep trusting the same key |
 | `mesh/.mesh-host-binding` | | **no** | ties the mesh key to the old machine's `/etc/machine-id`; a copy makes start refuse. Start writes a new one |
 | `mesh/.mesh-runtime-mirror` | | **no** | rebuilt at start |
-| `push-vapid.key` | 138 | **yes** | without it every browser has to subscribe to notifications again |
-| `ssh-trust/` | 722 | **yes** | pinned SSH host keys of your machines |
-| `roster-keeper/` | absent on ssh.kayg.org | yes, if present | |
-| `logs-summary.sqlite`, `mesh/credential-proxy/` | absent | yes, if present | |
-| `updates/` | 261,543,058 | optional | old releases and the pre-update database copy. Not needed: you install the release yourself |
+| `push-vapid.key` | 138 B | **yes** | without it every browser has to subscribe to notifications again |
+| `ssh-trust/` | 1 KB | **yes** | pinned SSH host keys of your machines |
+| `roster-keeper/` | often absent | yes, if present | |
+| `logs-summary.sqlite`, `mesh/credential-proxy/` | often absent | yes, if present | |
+| `updates/` | 260 MB | optional | old releases and the pre-update database copy. Not needed: you install the release yourself |
 | `privilege/`, `restart/`, sockets | | no | working folders, rebuilt at start |
 | `agent/`, `state/`, `sessions/`, `bin/`, `host-firewall-agent.json`, `.bootstrap-*` | | **no** | these belong to the old machine's own infraternal agent, not to the server |
 | `host-firewall-server.json`, the systemd units | | no | `server init` writes them for the new machine |
 
-Without `updates/`, the whole copy is about **6 MB** on ssh.kayg.org (about
-1.3 MB after a clean stop). Copying takes seconds.
+On a small server the copy is about **6 MB** without `updates/` (about 1.3 MB
+after a clean stop). Copying takes seconds.
 
 Every copied file must end up owned by the service account (root for a system
 install), folders mode 0700 and files 0600. The server refuses files that are
@@ -124,19 +123,19 @@ flags you noted. The examples are for a system install with
    the release folder, repeating OLD's flags with NEW's own addresses. Keep
    `--public-origin` exactly as it was. Run it with `--dry-run` first and check
    that it names `/var/lib/infraternal` as the data folder and plans no data
-   move. Then run it for real. For ssh.kayg.org moving to VM 3164 that means
-   `--listen <NEW's address>:7011`, `--trusted-proxy <the proxy in front of
-   NEW>`, and the host firewall rules rewritten for NEW's interfaces.
+   move. Then run it for real. Typically that means `--listen <NEW's
+   address>:<port>`, `--trusted-proxy <the proxy in front of NEW>`, and the
+   host firewall rules rewritten for NEW's interfaces.
    `--remote-listen` and the relay: see section 6.
 6. **Start NEW and watch it:**
    ```sh
    ssh NEW 'sudo systemctl status infraternal; sudo journalctl -u infraternal -n 50'
    ```
    It must report the passkey domain (the RP ID) it had before (for
-   ssh.kayg.org: `ssh.kayg.org`) and no refusal from the mesh state.
+   `https://ssh.example.org`: `ssh.example.org`) and no refusal from the mesh
+   state.
 7. **Point the name at NEW**: change the reverse proxy route (or DNS) for the
-   public address to NEW's `--listen` address. For ssh.kayg.org this is the
-   `ssh.kayg.org` route in the ingress, from the old VM to VM 3164.
+   public address to NEW's `--listen` address.
 8. **Check from outside** (section 5). Only then call the move done.
 
 ## 5. Checks
@@ -159,23 +158,23 @@ flags you noted. The examples are for a system install with
 ## 6. Things that do not follow on their own
 
 - **The direct leg-B endpoint.** Hosts saved the old `--remote-listen` address
-  (for ssh.kayg.org `10.69.69.89:7443`). After the move that address is dead,
+  (for example `10.0.0.5:7443`). After the move that address is dead,
   and hosts keep using the HTTPS fallback on the public address, which works.
   To give them a direct path again, re-add the host or reinstall its agent.
 - **The relay** runs beside the server on UDP 443 (`--relay-port`). On NEW it
-  needs that port reachable from outside; for VM 3164 that is the UDP 443
-  forward on compute01 to 10.70.3.164:443.
+  needs that port reachable from outside, for example a UDP 443 forward on
+  your router or hypervisor to NEW.
 - **Terminals running on the old machine's own host** end; they ran on OLD.
   The server's own host is now NEW.
-- **The test server** on the old VM (`infraternal-test`) is a separate service
-  with its own data folder. Leave it alone.
+- **Other servers on OLD** (a second infraternal server for testing, say) are
+  separate services with their own data folders. Leave them alone.
 
 ## 7. Moving the address too
 
 Once the server runs on NEW with the old address:
 
-1. Route the new address to NEW as well (for ssh.kayg.org:
-   `kayg.my.infraternal.cloud` already reaches VM 3164 on :7011).
+1. Route the new address to NEW as well (for example `new.example.org` to
+   NEW's `--listen` port).
 2. In the app, open "Move to a new address" and follow it (D478). Both
    addresses now reach the same process, so browsers hand over their sessions,
    old passkeys sign in once through the new address, and each person makes one
@@ -206,4 +205,4 @@ you go back. Never run OLD and NEW at the same time.
 When you are sure: on OLD, remove the server unit (`infraternal uninstall
 --system` removes the local install; check its plan first) and delete the
 server's data folder and CA folder. Leave any other service on that machine
-(for ssh.kayg.org, the test server) in place.
+in place.
