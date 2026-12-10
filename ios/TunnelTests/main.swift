@@ -1874,7 +1874,7 @@ func theAccentIsRepairedAsOnTheWeb() async {
         report.expect(AccentRepair.ink(on: mine) == ink, "text on \(mine): web \(ink)")
     }
     // Lightness alone cannot always reach the ratio, on the web too: black on a dark page,
-    // white on a light one, navy on Nord (stops at #09002b) and yellow on Solarized Light
+    // white on a light one, navy on Nord (stops at #09002b) and yellow on Kanagawa Lotus
     // (#ffff2a). The web's picker warns about these; every other pick clears 4.5:1.
     let short = webAccentRepairs.filter { AccentRepair.contrast($0.2, $0.1) < 4.5 }.map { "\($0.0) on \($0.1)" }
     report.expect(short == ["#000000 on #0d0e10", "#ffffff on #f6f6f4", "#000080 on #2e3440", "#000000 on #2e3440",
