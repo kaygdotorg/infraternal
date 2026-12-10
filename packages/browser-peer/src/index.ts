@@ -192,6 +192,35 @@ export async function fetchNodePin(
   return { nodeHostId, nodeIdentity };
 }
 
+/**
+ * The node identity pins one page or one extension worker has seen, by host (D449 interim, #580, #784).
+ *
+ * The first pin for a host wins for the life of its holder: a tab keeps it until it reloads, the extension's worker
+ * until the browser stops it. A later answer can never swap a node key under a terminal, and a reconnect needs no new
+ * pin request (owner, Q-EXT3). Asks that overlap share one fetch. A failed fetch is forgotten, so the next ask tries
+ * again. The keys are public; nothing here is secret.
+ */
+export class FirstPins {
+  /** The kept pin, or the fetch in flight, for each key. */
+  readonly #pins = new Map<string, Promise<NodePin>>();
+
+  /**
+   * The pin kept for `key`, or the one `fetchPin` gets when there is none yet. `key` names everything the pin depends
+   * on: the host, and for a holder that serves more than one server, the server too.
+   */
+  get(key: string, fetchPin: () => Promise<NodePin>): Promise<NodePin> {
+    let pin = this.#pins.get(key);
+    if (!pin) {
+      pin = fetchPin();
+      this.#pins.set(key, pin);
+      pin.catch(() => {
+        if (this.#pins.get(key) === pin) this.#pins.delete(key);
+      });
+    }
+    return pin;
+  }
+}
+
 /** Non-secret performance and memory telemetry for an active browser mesh peer tunnel. */
 export interface MeshPeerMetrics {
   /** Time spent fetching the signed lease from the server in milliseconds. */

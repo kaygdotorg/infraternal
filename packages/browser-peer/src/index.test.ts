@@ -10,6 +10,7 @@ import {
   MAX_RELAY_CONTROL_BYTES,
   MAX_RELAY_DATAGRAM_BYTES,
   fetchNodePin,
+  FirstPins,
   MeshPeerSocket,
   openMeshPeerSocket,
   relaySocketUrl,
@@ -467,5 +468,44 @@ describe("relay address (#784 U7a)", () => {
     for (const path of ["https://elsewhere.example/v1/mesh/browser-relay", "//elsewhere.example/relay", "https://ssh.example.org:8443/relay", "ftp://ssh.example.org/relay"]) {
       expect(() => relaySocketUrl(path, "https://ssh.example.org")).toThrow();
     }
+  });
+});
+
+describe("first pin per host (D449, #784 U7a)", () => {
+  /** A pin whose key bytes are all `fill`, so two pins can be told apart. */
+  const pinOf = (fill: number) => ({ nodeHostId, nodeIdentity: new Uint8Array(1984).fill(fill) });
+
+  test("the first pin for a host is kept: later asks neither fetch nor see another key", async () => {
+    const pins = new FirstPins();
+    let fetches = 0;
+    const first = await pins.get("h", async () => { fetches += 1; return pinOf(1); });
+    const again = await pins.get("h", async () => { fetches += 1; return pinOf(2); });
+    expect(fetches).toBe(1);
+    expect(again).toBe(first);
+    expect(again.nodeIdentity[0]).toBe(1);
+  });
+
+  test("asks that overlap share one fetch", async () => {
+    const pins = new FirstPins();
+    let fetches = 0;
+    let finish: (pin: ReturnType<typeof pinOf>) => void = () => undefined;
+    const fetch = () => { fetches += 1; return new Promise<ReturnType<typeof pinOf>>((resolve) => { finish = resolve; }); };
+    const both = Promise.all([pins.get("h", fetch), pins.get("h", fetch)]);
+    finish(pinOf(3));
+    const [a, b] = await both;
+    expect(fetches).toBe(1);
+    expect(a).toBe(b);
+  });
+
+  test("a failed fetch is forgotten, so the next ask tries again", async () => {
+    const pins = new FirstPins();
+    await expect(pins.get("h", async () => { throw new Error("refused"); })).rejects.toThrow("refused");
+    expect((await pins.get("h", async () => pinOf(4))).nodeIdentity[0]).toBe(4);
+  });
+
+  test("each host keeps its own pin", async () => {
+    const pins = new FirstPins();
+    await pins.get("a", async () => pinOf(5));
+    expect((await pins.get("b", async () => pinOf(6))).nodeIdentity[0]).toBe(6);
   });
 });
