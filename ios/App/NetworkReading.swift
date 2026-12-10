@@ -11,18 +11,22 @@
 /// of address each one has (IPv4, IPv6 global, unique local or link-local). Never an
 /// address, a gateway or a network name, so the reading says nothing about where the
 /// person is. It goes into the app's journal at each Connect and into "Share
-/// diagnostics" as `network.txt`. Nothing on screen reads it.
+/// diagnostics" as `network.txt`.
+///
+/// The Connect row reads one inference from it, `anotherTunnelUp()`, to say that
+/// connecting turns another VPN off (kayg, 2026-12-10). The reading stays in the zip so
+/// kayg's phone can confirm or correct that rule.
 
 import Foundation
 import Network
 
 /// Reads the interface list and the system's current path, as plain text lines.
 enum NetworkReading {
-    /// One line per interface, sorted by name, such as
-    /// `utun4 up point-to-point: ipv4, ipv6-link-local`.
-    static func interfaces() -> [String] {
+    /// Each interface's flags and the kinds of address it has, or nil when the list
+    /// can't be read.
+    private static func scan() -> (flags: [String: UInt32], kinds: [String: Set<String>])? {
         var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0, let first = head else { return ["interfaces: unreadable"] }
+        guard getifaddrs(&head) == 0, let first = head else { return nil }
         defer { freeifaddrs(head) }
         var flags: [String: UInt32] = [:]
         var kinds: [String: Set<String>] = [:]
@@ -33,6 +37,43 @@ enum NetworkReading {
                 kinds[name, default: []].insert(kind)
             }
         }
+        return (flags, kinds)
+    }
+
+    /// Whether another VPN looks connected. Call it only while this app's own tunnel is
+    /// off, since ours would match too.
+    ///
+    /// iOS has no API that names another app's VPN, so this reads the network: a VPN
+    /// tunnel interface (`utun`, `ipsec`, `ppp`) that is up and running with an address
+    /// that routes (IPv4, global or unique-local IPv6). The system keeps a few `utun`
+    /// interfaces of its own, but with link-local IPv6 only, so they don't count. This is
+    /// an inference: the diagnostics reading (`interfaces()`) on kayg's phone, with
+    /// another VPN on and off, is what confirms it (#726, Q-V1).
+    static func anotherTunnelUp() -> Bool {
+        guard let (flags, kinds) = scan() else { return false }
+        let live = UInt32(IFF_UP) | UInt32(IFF_RUNNING)
+        return flags.contains { name, bits in
+            ["utun", "ipsec", "ppp"].contains { name.hasPrefix($0) }
+                && bits & live == live
+                && !(kinds[name] ?? []).isDisjoint(with: ["ipv4", "ipv6-global", "ipv6-unique-local"])
+        }
+    }
+
+    /// Yields once for every change of the system's network path, for as long as the
+    /// caller listens. Another VPN connecting or stopping changes the path.
+    static func pathChanges() -> AsyncStream<Void> {
+        AsyncStream { continuation in
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { _ in continuation.yield() }
+            continuation.onTermination = { _ in monitor.cancel() }
+            monitor.start(queue: DispatchQueue(label: "org.kayg.infraternal.path-changes"))
+        }
+    }
+
+    /// One line per interface, sorted by name, such as
+    /// `utun4 up point-to-point: ipv4, ipv6-link-local`.
+    static func interfaces() -> [String] {
+        guard let (flags, kinds) = scan() else { return ["interfaces: unreadable"] }
         return flags.keys.sorted().map { name in
             let bits = flags[name] ?? 0
             var words = [bits & UInt32(IFF_UP) != 0 ? "up" : "down"]

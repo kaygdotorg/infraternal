@@ -79,6 +79,10 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     @Published var kept: KeptJoin?
     /// Whether the system reports the tunnel up or coming up.
     @Published var tunnelUp = false
+    /// Whether another VPN looks connected while this iPhone's mesh connection is off, so
+    /// the Connect row can say that connecting turns it off (#726, Q-V1). An inference
+    /// from the network (`NetworkReading.anotherTunnelUp`); iOS names no other VPN.
+    @Published private(set) var otherVPN = false
     /// The extension's latest word on its server link and mesh peers.
     @Published var report: MeshReport?
     /// Whether the join is being erased.
@@ -472,6 +476,20 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         }
     }
 
+    /// Reads again whether another VPN looks connected. Only while ours is off: our own
+    /// tunnel would look the same.
+    func refreshOtherVPN() {
+        let seen = standing == .off && NetworkReading.anotherTunnelUp()
+        guard seen != otherVPN else { return }
+        journal.note(seen ? "another VPN looks connected" : "no other VPN seen")
+        otherVPN = seen
+    }
+
+    /// Reads it again on every network change, for as long as the app runs.
+    func watchNetwork() async {
+        for await _ in NetworkReading.pathChanges() { refreshOtherVPN() }
+    }
+
     /// Shows why the tunnel ended whenever the extension takes it down itself.
     func watchTunnel() async {
         for await change in NotificationCenter.default.notifications(named: .NEVPNStatusDidChange) {
@@ -486,6 +504,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                 self.status = words.title
                 detail = words.detail
             }
+            refreshOtherVPN()
             showTunnelEnd(of: connection)
         }
     }
@@ -534,6 +553,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             if kept != nil || tunnelUp {
                 (status, detail) = MeshReport.words(at: TunnelStart.Status(connection.status))
             }
+            refreshOtherVPN()
             showTunnelEnd(of: connection)
         } catch {
             detail = "The VPN profile could not be loaded."
@@ -1080,6 +1100,7 @@ private struct ContentView: View {
         }
         .task { await model.loadExistingProfile() }
         .task { await model.watchTunnel() }
+        .task { await model.watchNetwork() }
         .task(id: scenePhase) {
             if scenePhase == .active { await model.watchMesh() }
         }
@@ -1176,8 +1197,20 @@ private struct ContentView: View {
                 case .joining:
                     EmptyView()
                 case .off:
-                    Button("Connect") { Task { await model.connect() } }
-                        .disabled(model.preparingConnect)
+                    Button { Task { await model.connect() } } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Connect")
+                            // kayg chose this place, inside the Connect row (Q-V1), and
+                            // these words as the base (2026-12-10).
+                            if model.otherVPN {
+                                Text("Another VPN is currently connected. Pressing Connect will turn it off and connect this iPhone to your mesh.")
+                                    .font(.canvas(.footnote))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .disabled(model.preparingConnect)
                 case .forgetting:
                     Button("Forgetting") {}.disabled(true)
                 case .on:
