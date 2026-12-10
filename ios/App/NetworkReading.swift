@@ -115,7 +115,10 @@ enum NetworkReading {
             let once = Once(continuation)
             monitor.pathUpdateHandler = { once.resume($0) }
             monitor.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + .milliseconds(Int(timeout.components.seconds * 1000))) {
+            // The whole timeout, attoseconds too: `.seconds` alone dropped any fraction.
+            let (seconds, attoseconds) = timeout.components
+            let milliseconds = Int(seconds) * 1000 + Int(attoseconds / 1_000_000_000_000_000)
+            queue.asyncAfter(deadline: .now() + .milliseconds(milliseconds)) {
                 once.resume(nil)
             }
         }
