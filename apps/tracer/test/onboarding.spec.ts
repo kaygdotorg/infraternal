@@ -82,9 +82,12 @@ test("system-service setup shows and copies its sudo command", async ({ page }, 
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
 });
 
-/** A long foreground-server command wraps inside the card: no clipped text, no sideways scroll (#765). */
-for (const width of [320, 393]) {
-  test(`a long setup command is fully visible at ${width} px and copies whole`, async ({ page }, testInfo) => {
+/**
+ * A long foreground-server command wraps inside the card: no clipped text, no sideways scroll (#765). It runs on the dark
+ * and the light theme, because the copy button's 44 px tap target must hold on both (#875).
+ */
+for (const [theme, scheme] of [["ink", "dark"], ["paper", "light"]] as const) for (const width of [320, 393]) {
+  test(`a long setup command is fully visible at ${width} px in ${theme} and copies whole`, async ({ page }, testInfo) => {
     const context = page.context();
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     const command = "cd '/home/kayg/.local/share/infraternal/a-long-server-folder/state' && infraternal server setup-token --data .";
@@ -93,7 +96,8 @@ for (const width of [320, 393]) {
       json: { setup_required: true, setup_token_command: command },
     }));
     await page.setViewportSize({ width, height: 852 });
-    await page.goto("/install?mock=1");
+    await page.goto(`/install?mock=1&theme=${theme}`);
+    await expect(page.locator("html")).toHaveAttribute("data-auth-scheme", scheme);
     const code = page.locator("[data-setup-token-command]");
     await expect(code).toHaveText(command);
     // Wrapped text has no hidden overflow: the scroll box equals the visible box.
@@ -114,9 +118,9 @@ for (const width of [320, 393]) {
     expect(copyBox.x + copyBox.width).toBeLessThanOrEqual(width);
     expect(copyBox.width).toBeGreaterThanOrEqual(44);
     expect(copyBox.height).toBeGreaterThanOrEqual(44);
-    const screenshot = testInfo.outputPath(`long-setup-command-${width}.png`);
+    const screenshot = testInfo.outputPath(`long-setup-command-${theme}-${width}.png`);
     await page.screenshot({ path: screenshot, fullPage: true, animations: "disabled" });
-    await testInfo.attach(`long-setup-command-${width}`, { path: screenshot, contentType: "image/png" });
+    await testInfo.attach(`long-setup-command-${theme}-${width}`, { path: screenshot, contentType: "image/png" });
     await copy.click();
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command);
   });
