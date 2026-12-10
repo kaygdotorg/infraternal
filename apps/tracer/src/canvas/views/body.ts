@@ -9,6 +9,7 @@ import type { Ctx, WinRec } from "../context";
 import { el } from "../dom";
 import { onDemand } from "../../on-demand";
 import { paintLink } from "../windows/link";
+import { createButton } from "../../../../../packages/ui/src/button-label";
 
 /** True for kinds whose window is a terminal session: the only kind that can split. */
 export const isTerminal = (rec: WinRec): boolean => rec.model.kind === "terminal" && !rec.model.noAccess;
@@ -67,11 +68,7 @@ export function makeBody(cx: Ctx, rec: WinRec): void {
         if (rec.closing) return;
         const line = document.createElement("p");
         line.textContent = "Could not load app windows.";
-        const retry = document.createElement("button");
-        retry.type = "button";
-        retry.className = "ui-button";
-        retry.dataset.button = "primary";
-        retry.textContent = "Try again";
+        const retry = createButton("Try again", "primary");
         retry.addEventListener("click", () => { body.replaceChildren(); load(); }, { once: true });
         body.replaceChildren(line, retry);
       });

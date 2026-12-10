@@ -4,6 +4,7 @@ import { paletteSearchDocument, paletteSearchMatches, paletteSearchWords, type P
 import type { IndexedPalette, IndexedPaletteHost } from "./palette-index";
 import type { WindowPlacement } from "./shell/registry";
 import { bindInputToolbar } from "../../../packages/ui/src/input-toolbar";
+import { createButton } from "../../../packages/ui/src/button-label";
 import { branchedMenu, type BranchSection, type BranchedMenu, type BranchedOptions } from "../../../packages/ui/src/branched";
 import { applyTheme, DEFAULT_CARD, DEFAULT_WINDOW, LEVEL_NAMES, terminalTheme, THEMES, type Theme } from "../../../packages/ui/src/themes";
 import { refreshTip } from "../../../packages/ui/src/tooltip";
@@ -1482,11 +1483,7 @@ export function mountCoreScreen(app: HTMLElement, options: CoreScreenOptions): C
         const notice = document.createElement("span");
         notice.textContent = "Could not load settings.";
         // The shared secondary button (packages/ui `.ui-button`), so this retry looks like every other one in the app.
-        const retry = document.createElement("button");
-        retry.type = "button";
-        retry.className = "ui-button";
-        retry.dataset.button = "primary";
-        retry.textContent = "Try again";
+        const retry = createButton("Try again", "primary");
         retry.addEventListener("click", load, { once: true });
         container.replaceChildren(notice, retry);
       });

@@ -21,6 +21,7 @@
  */
 import { ICONS } from "./icons";
 import { createSidebarCard } from "./sidebar-card";
+import { setButtonLabel } from "./button-label";
 
 export interface InboxAction {
   label: string;
@@ -173,7 +174,7 @@ export function createInbox(options: InboxOptions): InboxController {
       button.type = "button";
       button.className = "ui-inbox-action ui-button";
       button.dataset.button = action.primary ? "primary" : "secondary";
-      button.textContent = action.label;
+      setButtonLabel(button, action.label);
       button.addEventListener("click", () => action.run());
       return button;
     }));
