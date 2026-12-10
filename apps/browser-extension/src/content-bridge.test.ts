@@ -37,7 +37,7 @@ function connect(request: Request) {
 }
 
 test("terminal frames cross either side with only type and bytes", () => {
-  const request = { type: "open", id: "p".repeat(43), ticket: "t".repeat(43) } as const;
+  const request = { type: "open", id: "p".repeat(43), ticket: "t".repeat(43), host: "0b7c2f3e-5a1d-4c8e-9f60-1d2e3f4a5b6c" } as const;
   const bridge = connect(request);
   const bytes = new Uint8Array([1]).buffer;
   const incoming = { type: "bytes", bytes, extra: { ignored: true } };

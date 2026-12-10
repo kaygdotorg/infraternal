@@ -33,8 +33,11 @@ pub(crate) struct NewSession<'a> {
     pub(crate) user_id: &'a str,
     /// The remote host's id bytes, or `None` for the local host.
     pub(crate) host: Option<Vec<u8>>,
-    /// The opening login session's cookie; only its hash reaches SQL.
-    pub(crate) session_token: &'a str,
+    /// The hash of the opening login session's cookie (`crate::auth::hash`), the form SQL
+    /// stores. A hash, not the cookie, so a caller that holds only the hash (a browser
+    /// extension's terminal, whose approving session's cookie the server never keeps) can
+    /// record a shell too.
+    pub(crate) session_token_hash: &'a str,
     /// Unix seconds for `created_at` and `last_seen`.
     pub(crate) now: i64,
 }
@@ -43,7 +46,7 @@ pub(crate) struct NewSession<'a> {
 /// logged-out session, a revoked or foreign host, a duplicate id, or a storage
 /// error all return `false` and the caller refuses the open.
 pub(crate) async fn record(auth: &Auth, pool: &SqlitePool, new: NewSession<'_>) -> bool {
-    let token_hash = crate::auth::hash(new.session_token);
+    let token_hash = new.session_token_hash.to_owned();
     if let Some(db) = auth.database() {
         let (session_id, user, host, now) =
             (new.session_id, new.user_id.to_owned(), new.host, new.now);

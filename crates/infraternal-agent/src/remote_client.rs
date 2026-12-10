@@ -38,11 +38,17 @@ pub struct RemoteIdentity {
     pub server_leaf: std::sync::Arc<crate::server_leaf_floor::ServerLeafFloor>,
 }
 
+/// Pass `result` through unchanged; when `INFRATERNAL_REMOTE_LINK_TRACE` is set and it is an
+/// error, first log which dial `phase` failed and the error kind (never the message, which can
+/// name hosts or paths).
 fn trace_attempt<T>(phase: &'static str, result: io::Result<T>) -> io::Result<T> {
     if std::env::var_os("INFRATERNAL_REMOTE_LINK_TRACE").is_some()
         && let Err(error) = &result
     {
-        eprintln!("remote agent attempt phase={phase} kind={:?}", error.kind());
+        infraternal_plugin_api::log_line!(
+            "remote agent attempt phase={phase} kind={:?}",
+            error.kind()
+        );
     }
     result
 }
@@ -299,7 +305,9 @@ async fn start_node_service(
         return;
     }
     let Ok(executable) = std::env::current_exe() else {
-        eprintln!("Direct connections are unavailable: this program's path cannot be read");
+        infraternal_plugin_api::log_line!(
+            "Direct connections are unavailable: this program's path cannot be read"
+        );
         return;
     };
     // The leaf renews while the process runs, so each connection reads it.
@@ -389,7 +397,7 @@ async fn run_inner(
                     let managed = cfg!(target_os = "linux") && installation.is_some();
                     startup_advice(error.kind(), managed).to_owned()
                 }) {
-                    eprintln!("{line}");
+                    infraternal_plugin_api::log_line!("{line}");
                 }
             };
             // Host time is only a hint: try recovery early when it calls a leaf

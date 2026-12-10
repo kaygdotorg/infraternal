@@ -190,9 +190,12 @@
    `text-box` keeps today's layout. */
 .ui-button[data-button] > span { text-box: trim-both cap alphabetic; }
 .ui-button[data-button]:active:not(:disabled) { transform: scale(var(--ui-press-scale)); }
-.ui-button[data-button]:disabled { cursor: default; }
-/* Lower emphasis comes from the quiet fill. The label keeps the normal text contrast line over that opaque fill, including on glass. */
-.ui-button[data-button="primary"]:disabled { background: var(--ui-button-disabled-background, color-mix(in oklab, var(--fg) 12%, var(--bg))); color: var(--ui-button-disabled-color, var(--fg)); }
+/* Disabled buttons read the three disabled tokens, declared in the tokens region below (TASTE 56, #853). */
+.ui-button[data-button]:disabled { cursor: default; color: var(--ui-disabled-text); }
+/* A filled primary loses its fill and takes an edge. The edge is an inset shadow, not a border, so
+   the button keeps its size when it turns on or off. */
+.ui-button[data-button="primary"]:disabled { background: var(--ui-disabled-fill); box-shadow: inset 0 0 0 1px var(--ui-disabled-edge); }
+.ui-button-pair > .ui-button[data-button="secondary"]:disabled { border-color: var(--ui-disabled-edge); background: var(--ui-disabled-fill); }
 @media (hover: hover) and (pointer: fine) { .ui-button[data-button="secondary"]:hover:not(:disabled) { color: var(--ui-button-hover-color, var(--fg)); } }
 .ui-source-icon { display: block; width: var(--ui-icon); height: var(--ui-icon); flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
@@ -561,6 +564,29 @@
 }
 @media (pointer: coarse) {
   :root { --ui-control-h: 2.75rem; --ui-icon: 1.125rem; --ui-size-body: 0.9375rem; --ui-size-button: 0.9375rem; --ui-size-eyebrow: 0.8125rem; --ui-size-title: 1.375rem; --text-body: var(--ui-size-body); --text-secondary: var(--ui-size-body); --text-caption: var(--ui-size-label); --text-input: 1rem; /* ui-literal: D372, iOS never zooms at 16 px */ }
+}
+/* The disabled state of every button (TASTE 56, #671, #853). A disabled label is text, so it keeps 4.5:1 on page, card and
+   glass, and the button's edge keeps 3:1 against what is around it. Lower emphasis comes from colour, fill and edge only: the
+   element is never dimmed by `opacity`, which faded the label to 2.5:1 and, over glass, let the backdrop show through the
+   glyphs. Never blur or glow either (TASTE 58).
+   The three tokens are declared on the disabled element itself, not on the root: a glass surface redeclares `--fg-2` and
+   `--fg-3` with the solver's answer for its own fill (glass-rules.on-demand.ts), and a token computed on the root would keep
+   the page's colours inside the glass.
+   - `--ui-disabled-text` is the label: the second text colour, held at 4.5:1 on the page and card by the theme audit and on
+     glass by the solver.
+   - `--ui-disabled-fill` is no fill. The second text colour sits close to 4.5:1 in many themes, and even a 6% wash of the
+     text colour under it took 11 of the 28 themes below the line (everforest-dark on its card: 3.93:1).
+   - `--ui-disabled-edge` is the third text colour, at least 4.5:1 on every surface, so a 1 px edge clears the 3:1 control line.
+   A button in a stylesheet of its own (an app's) reads these tokens; it never picks a colour for its disabled state. The block
+   is in this shared region so the pages built from it (the browser extension's sign-in card) have the tokens too.
+   The tokens are also declared under `[aria-disabled="true"]` for custom controls that stay focusable while unavailable and
+   style themselves (the keybar's canvas keys, `.keybar button[data-disabled]` in the tracer's style.css). The button rules
+   (`.ui-button`, `.ui-btn`, `.auth-primary`, step pills) match `:disabled` only: every button the product turns off gets the
+   `disabled` attribute, and a button marked only with `aria-disabled` would keep its enabled look and hover. */
+:is(:disabled, [aria-disabled="true"]) {
+  --ui-disabled-text: var(--fg-2, var(--fg));
+  --ui-disabled-fill: transparent;
+  --ui-disabled-edge: var(--fg-3, var(--fg-2, var(--fg)));
 }
 /* } @shared tokens */
 
@@ -1382,22 +1408,34 @@
    own, and never upper-cases a name (a heading's eyebrow style does not reach it) (TASTE "Chips match their text", #580).
 
    Icon, one rule for every kind: the drawn part of the icon is as big as the text's capitals (its longer side is `1cap`,
-   so a wide mark matches a tall one) and its centre sits half a cap above the baseline, the text's optical centre. The
-   stroked glyphs fit an 18-unit square of their 24 (stroke included), so their box is 4/3 cap; an operating-system mark
-   reaches the edges of its 24, so `.ui-entity-mark` insets it by 1/6 cap each side to draw the same size. The icon sits on the baseline with the name, then drops 1/6 cap, the part of its box
-   below the drawn capitals. Centring on the line box instead (`align-items: center`) misses by up to 2 px, because a
-   font's ascent and descent are not equal. The `em` values are the fallback for a browser without the `cap` unit.
+   so a wide mark matches a tall one). The stroked glyphs fit an 18-unit square of their 24 (stroke included), so their
+   box is 4/3 cap; an operating-system mark reaches the edges of its 24, so `.ui-entity-mark` insets it by 1/6 cap each
+   side to draw the same size. Either way the drawn part sits in the middle of the box, so centring the box on the pill
+   (`align-self: center`) centres the ink: as much space above it as below, inside the pill (TASTE "A chip's glyph is
+   centred on the pill by its ink.", kayg 2026-12-10, #863). Placing it from the text's baseline instead (half a cap
+   above it) left the ink 1 px high in a 13 px chip, 3 px above and 5 below, because the pill's line box is not centred
+   on the capitals. The name stays on the baseline, so the chip still sits on the sentence's baseline.
+
+   Whole pixels: the browser paints the pill's background and the glyph each at a whole CSS pixel, rounding each on its
+   own. With a 17.55 px pill and a 12.64 px glyph box the two roundings drift apart by up to half a pixel, so the same
+   rule drew a centred glyph on one line and a glyph 0.67 px high on the next (#863, measured from pixels). So the pill
+   is a whole number of pixels tall (`round(1.35em, 1px)`), and the glyph box is that height less a whole number of
+   pixels on each side; the pill and the glyph then round together wherever the chip falls. The glyph stays within a
+   few percent of 4/3 cap. The plain values before each `round()` are the fallback for a browser without it (or without
+   the `cap` unit), which keeps the half-pixel drift but nothing worse.
    The rules are `.ui-entity > svg.…` on purpose: a container's own `.x svg { width: … }` (the sign-in card, the terminal
    screen) used to outrank a single class and resize the mark to 22 px (#580). */
 .ui-entity {
   display: inline-flex; align-items: baseline; gap: 0.3em; box-sizing: border-box; max-width: 100%; padding: 0 0.55em 0 0.45em;
-  border-radius: var(--r-pill); font-family: var(--font-ui, inherit); font-weight: inherit; line-height: 1.35; white-space: nowrap;
+  border-radius: var(--r-pill); font-family: var(--font-ui, inherit); font-weight: inherit; line-height: 1.35; line-height: round(1.35em, 1px); white-space: nowrap;
   text-shadow: none; text-transform: none; vertical-align: baseline; letter-spacing: 0; transition: none; animation: none;
 }
 .ui-entity-name { min-width: 0; align-self: baseline; overflow: clip; text-overflow: ellipsis; }
 .ui-entity > svg.ui-entity-glyph {
-  position: relative; top: 0.12em; top: calc(1cap / 6); flex: none; align-self: baseline; box-sizing: border-box;
+  flex: none; align-self: center; box-sizing: border-box;
   width: 0.95em; height: 0.95em; width: calc(4cap / 3); height: calc(4cap / 3); padding: 0; margin: 0;
+  width: calc(round(1.35em, 1px) - 2 * round((round(1.35em, 1px) - 4cap / 3) / 2, 1px));
+  height: calc(round(1.35em, 1px) - 2 * round((round(1.35em, 1px) - 4cap / 3) / 2, 1px));
   fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
 }
 .ui-entity > svg.ui-entity-glyph.ui-entity-fill { fill: currentColor; stroke: none; }

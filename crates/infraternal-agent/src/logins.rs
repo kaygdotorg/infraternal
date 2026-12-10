@@ -412,7 +412,7 @@ async fn ensure_login(
             // where an operator learns why (#401: SELinux label, noexec cache,
             // untrusted image). `<4>` makes journald record it as a warning.
             // The error text names no person, account or path beyond the cache.
-            eprintln!(
+            infraternal_plugin_api::log_line!(
                 "<4>infraternal agent: login image in {LOGIN_IMAGES} unavailable ({:?}): {error}",
                 error.kind()
             );

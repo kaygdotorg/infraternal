@@ -262,6 +262,23 @@ export interface MeshPeerOptions {
 }
 
 /**
+ * The WebSocket address of the relay named by a lease reply's `relay_path`, on `serverOrigin`.
+ *
+ * The path is resolved against the server that issued the lease and must stay on its scheme, host and port: a reply
+ * that names another place is refused, so a lease (and the one-time secret revealed after it) never goes anywhere but
+ * the server it came from (#784 U7a review). `https` becomes `wss` and `http` becomes `ws`.
+ */
+export function relaySocketUrl(relayPath: string, serverOrigin: string): string {
+  const server = new URL(serverOrigin);
+  const relay = new URL(relayPath, server);
+  if (relay.origin !== server.origin || (relay.protocol !== "https:" && relay.protocol !== "http:")) {
+    throw new Error("Browser mesh lease names a relay on another server");
+  }
+  relay.protocol = relay.protocol === "https:" ? "wss:" : "ws:";
+  return relay.toString();
+}
+
+/**
  * Normalize a WebSocket close code into a valid browser `WebSocket.close()` code (`1000` or
  * `4000..4999`) so tearing down the relay carrier never throws `InvalidAccessError` on `1006`
  * or `1011` and leaves the underlying socket open.
@@ -972,9 +989,7 @@ export async function openMeshPeerSocket(options: MeshPeerOptions = {}): Promise
 
     // 2. Connect to the WSS relay: lease admission, Link, post-quantum exchange, WireGuard handshake.
     const relayStart = performance.now();
-    const relayHttpUrl = new URL(leaseData.relay_path, origin || location.href);
-    relayHttpUrl.protocol = relayHttpUrl.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(relayHttpUrl.toString());
+    ws = new WebSocket(relaySocketUrl(leaseData.relay_path, origin || location.origin));
     ws.binaryType = "arraybuffer";
 
     const key = localKey;

@@ -170,9 +170,9 @@ pub fn watch(state: &Path) {
             loop {
                 let now = check();
                 if last != Some(now) {
-                    eprintln!("{}", sentence(now));
+                    infraternal_plugin_api::log_line!("{}", sentence(now));
                     if let Err(error) = write_state(&file, now) {
-                        eprintln!(
+                        infraternal_plugin_api::log_line!(
                             "infraternal: the Local Network state could not be saved ({:?})",
                             error.kind()
                         );
@@ -185,7 +185,7 @@ pub fn watch(state: &Path) {
             }
         });
     if let Err(error) = spawned {
-        eprintln!(
+        infraternal_plugin_api::log_line!(
             "infraternal: Local Network access is not watched ({:?})",
             error.kind()
         );

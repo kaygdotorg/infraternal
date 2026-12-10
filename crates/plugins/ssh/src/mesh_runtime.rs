@@ -68,7 +68,10 @@ impl SessionRuntime for ShimRuntime {
         .await
         .map_err(|error| {
             // The kind only: never the account, the person or any path.
-            eprintln!("mesh SSH: a shell could not open ({:?})", error.kind());
+            infraternal_plugin_api::log_line!(
+                "mesh SSH: a shell could not open ({:?})",
+                error.kind()
+            );
             Refusal::LoginAccess
         })?;
         Ok(bridge(session, size))

@@ -102,7 +102,7 @@ impl LinkNotes {
                     window.armed = false;
                     if let Some(line) = window.flush(tokio::time::Instant::now()) {
                         drop(window);
-                        eprintln!("{line}");
+                        infraternal_plugin_api::log_line!("{line}");
                     }
                 });
             }
@@ -234,7 +234,7 @@ where
                 }
                 // Never format arbitrary adapter errors, which can carry private
                 // context. A returned success is unexpected too: keep retrying.
-                eprintln!(
+                infraternal_plugin_api::log_line!(
                     "Infraternal agent server link ended ({:?}); retrying",
                     result.err().map(|error| error.kind())
                 );
@@ -249,7 +249,7 @@ where
         tokio::select! {
             result = retrying => return result,
             () = offline(status) => {
-                eprintln!("Infraternal agent has had no server link for 5 minutes; restarting its link");
+                infraternal_plugin_api::log_line!("Infraternal agent has had no server link for 5 minutes; restarting its link");
             }
         }
     }
