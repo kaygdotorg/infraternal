@@ -7347,3 +7347,34 @@ access (#341 B19).
        a count. A background copy that fails becomes an Inbox item, never
        text on the page. This replaces the earlier "Saved on N of M"
        wording from the 2026-12-10 A2 answer on #830.
+
+498. **Joining is proved with a one-time secret in the approval link, never
+     with words to compare (owner, 2026-12-10, #801 Q-U5MW):** (L) "agreed";
+     (4a) "agreed, simple, automatic security".
+     - **The joining machine.** A machine that joins interactively (a host via
+       `up`, or a device) draws a fresh 256-bit secret for each approval
+       request. It carries the secret to the approving device only in the
+       approval link's URL fragment, or the same link as a QR code; browsers
+       never send the fragment to the server. It sends HMAC-SHA-256(secret,
+       its offer: installation ID, identity key digest, WireGuard key, kind,
+       mode, uid).
+     - **The approver.** It checks that tag before it offers Approve. It
+       answers with HMAC-SHA-256(secret, offer ‖ its own verified roster
+       anchor ‖ origin digest).
+     - **Pinning.** The joining machine pins the anchor only when that tag
+       checks.
+     - **Encoding.** The exact bytes, labels and fragment format are in
+       `contracts/join-link.md`.
+     - **Words are gone.** No join compares words or fingerprints; the 3-word
+       match code is removed.
+     - **Setup keys.** They carry the anchor in the key itself (`ifk_` v1,
+       made on the admin's device).
+     - **Hosts that predate the roster.** They take the anchor once, silently,
+       at cutover; a split view shows up as mismatched gossip head tuples.
+     - **Limit.** The approver's own code is the trust boundary. A
+       server-served web approver can read the fragment, as it can read every
+       other device-side U5 secret; native and verified (U19) approvers close
+       that gap.
+     - **Rejected.** Match words (grindable at 3 words, too heavy at 8); PAKE
+       (the person types a code, and it needs a new library); trusting the
+       server at join (breaks D491).
