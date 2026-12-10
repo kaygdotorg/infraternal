@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Writes the web's interface fonts into the iPhone app (#726), so the phone can draw the
+# account's Interface, Headings and Numbers fonts the way the web does.
+#
+# Every family comes from the web's own self-hosted subsets (apps/tracer/fonts, D87, D175),
+# never from elsewhere: the same latin glyphs, the same licences. Only the upright faces are
+# bundled (orchestrator, 2026-12-10, option B on #726: +1,165 KiB to the IPA); a role that
+# needs italics draws the upright slanted until the terminal font work adds them. Fonts are
+# never fetched from the server: it is untrusted (D491), and parsing server-supplied fonts
+# in CoreText is attack surface the app does not need.
+#
+# For each family other than Maple Mono NF (the app already ships its full Nerd Font build):
+#   ios/App/Fonts/Web/<id>-<400|700|var>.ttf   the upright faces as TrueType (iOS cannot load
+#                                              woff2 from the bundle), each with its own
+#                                              PostScript name, IFR-<id>-<Regular|Bold|Var>.
+#                                              iOS registers bundled fonts by that name, and
+#                                              the web's subsets share one name per family.
+#                                              The IFR prefix keeps clear of Reserved Font
+#                                              Names, which the OFL forbids on a subset.
+#   ios/App/Fonts/Web/<id>-LICENSE.txt         the family's licence text, as the OFL requires.
+#   ios/App/WebFonts.swift                     the table the app reads: id, label, x-height,
+#                                              the web's four UI weights and the faces.
+#   ios/App/Info.plist UIAppFonts              the app's own fonts, then every face above.
+#
+# The x-heights and weights are the web's (packages/ui/src/ui-fonts.ts X_HEIGHT and
+# packages/ui/src/fonts.ts uiWeights), so a font looks the same size and weight on both.
+#
+# Needs bun, and python3 with fonttools and brotli. Under nix:
+#   nix shell --impure --expr 'with import <nixpkgs> {}; python3.withPackages (p: [p.fonttools p.brotli])' \
+#     -c scripts/ios/gen-fonts
+set -euo pipefail
+
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+cd "$repo"
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+
+# The web's font facts as JSON, from the modules the web itself runs.
+cat > "$work/dump.ts" <<'EOF'
+import { FONTS, uiWeights } from "./packages/ui/src/fonts";
+import { X_HEIGHT } from "./packages/ui/src/ui-fonts";
+console.log(JSON.stringify(FONTS.map((font) => ({
+  id: font.id, label: font.label, xHeight: X_HEIGHT[font.id] ?? null, weights: uiWeights(font),
+  faces: font.faces.filter((face) => face.style === "normal").map((face) => ({ file: face.file, weight: face.weight })),
+}))));
+EOF
+cp "$work/dump.ts" "$repo/.gen-fonts-dump.ts"
+trap 'rm -rf -- "$work"; rm -f -- "$repo/.gen-fonts-dump.ts"' EXIT
+bun run "$repo/.gen-fonts-dump.ts" > "$work/fonts.json"
+rm -f -- "$repo/.gen-fonts-dump.ts"
+
+python3 -I - "$repo" "$work/fonts.json" <<'EOF'
+import json, os, shutil, sys
+from fontTools.ttLib import TTFont
+
+repo, facts = sys.argv[1], json.load(open(sys.argv[2]))
+src = os.path.join(repo, "apps/tracer/fonts")
+out = os.path.join(repo, "ios/App/Fonts/Web")
+shutil.rmtree(out, ignore_errors=True)
+os.makedirs(out)
+
+# Faces the app already bundles under its own names (ios/App/Fonts).
+BUNDLED = {
+    "maple-mono-nf": [("MapleMono-NF-Regular", 400), ("MapleMono-NF-SemiBold", 600)],
+}
+EXTRA = {"victor-mono": [("VictorMono-Bold", 700)]}  # the headings' bold, bundled since A1
+RENAMED = (1, 3, 4, 6, 16, 17, 21, 22)
+
+def convert(woff2: str, ps: str, family: str, sub: str, target: str) -> None:
+    # No fresh timestamp in `head`, so the same sources always write the same bytes.
+    font = TTFont(woff2, recalcTimestamp=False)
+    font.flavor = None
+    name = font["name"]
+    for record in list(name.names):
+        if record.nameID in RENAMED:
+            name.removeNames(nameID=record.nameID)
+    for nid, value in ((1, family), (2, sub), (3, ps), (4, f"{family} {sub}"), (6, ps), (16, family), (17, sub)):
+        name.setName(value, nid, 3, 1, 0x409)
+        name.setName(value, nid, 1, 0, 0)
+    font.save(target)
+
+rows, plist = [], []
+for f in facts:
+    fid = f["id"]
+    faces = []
+    if fid in BUNDLED:
+        faces = [(ps, w, False) for ps, w in BUNDLED[fid]]
+    else:
+        fam = f"IFR {fid}"
+        for face in f["faces"]:
+            variable = " " in face["weight"]
+            weight = 400 if variable else int(face["weight"])
+            if fid in EXTRA and any(w == weight for _, w in EXTRA[fid]):
+                continue
+            sub = "Var" if variable else ("Bold" if weight == 700 else "Regular")
+            ps = f"IFR-{fid}-{sub}"
+            fname = f"{fid}-{'var' if variable else weight}.ttf"
+            convert(os.path.join(src, face["file"]), ps, fam, sub, os.path.join(out, fname))
+            plist.append(f"Web/{fname}")
+            faces.append((ps, weight, variable))
+        faces += [(ps, w, False) for ps, w in EXTRA.get(fid, [])]
+        licence = [n for n in os.listdir(os.path.join(src, fid)) if not n.endswith(".woff2")]
+        assert len(licence) == 1, (fid, licence)
+        shutil.copy(os.path.join(src, fid, licence[0]), os.path.join(out, f"{fid}-LICENSE.txt"))
+    w = f["weights"]
+    face_src = ", ".join(f'.init(postScript: "{ps}", weight: {wt}, variable: {"true" if var else "false"})' for ps, wt, var in faces)
+    rows.append(f'    WebFont(id: "{fid}", label: "{f["label"]}", xHeight: {"nil" if f["xHeight"] is None else f["xHeight"]}, '
+                f'weights: .init(secondary: {w["secondary"]}, body: {w["body"]}, label: {w["label"]}, title: {w["title"]}), '
+                f'faces: [{face_src}]),')
+
+swift = os.path.join(repo, "ios/App/WebFonts.swift")
+with open(swift, "w") as fh:
+    fh.write("""// Generated by scripts/ios/gen-fonts from packages/ui/src/fonts.ts and ui-fonts.ts. Do not edit.
+
+/// The web's interface fonts as the app draws them (#726): each family's x-height, the
+/// web's four UI weights and the upright faces bundled in `Fonts/Web` (or, for Maple Mono
+/// NF and Victor Mono Bold, in `Fonts`).
+let webFonts: [WebFont] = [
+""" + "\n".join(rows) + "\n]\n")
+# UIAppFonts: the fonts the app ships itself, then the web's, in the table's order.
+OWN = ["MapleMono-NF-Regular.ttf", "MapleMono-NF-SemiBold.ttf", "MapleMono-NF-SemiBoldItalic.ttf", "VictorMono-Bold.ttf"]
+info = os.path.join(repo, "ios/App/Info.plist")
+text = open(info).read()
+start = text.index("\t<key>UIAppFonts</key>\n\t<array>\n")
+end = text.index("\t</array>\n", start) + len("\t</array>\n")
+block = "\t<key>UIAppFonts</key>\n\t<array>\n" + "".join(f"\t\t<string>{n}</string>\n" for n in OWN + plist) + "\t</array>\n"
+open(info, "w").write(text[:start] + block + text[end:])
+print(f"{len(plist)} faces, {len(rows)} families")
+EOF

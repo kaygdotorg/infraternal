@@ -1904,6 +1904,60 @@ func aProminentButtonsTextFollowsItsFill() async {
     }
 }
 
+/// The web's `uiSizeAdjust` for every font, in percent, from `packages/ui/src/ui-fonts.ts`
+/// (bun, 2026-12-10). The phone must size each family as the web does.
+let webSizeAdjust: [(String, Double)] = [
+    ("maple-mono-nf", 100), ("geist-mono", 105.7), ("jetbrains-mono", 101.8), ("commit-mono", 103.7),
+    ("monaspace-neon", 107.7), ("ibm-plex-mono", 107.7), ("cascadia-code", 107.7), ("fira-code", 103.7),
+    ("source-code-pro", 114.3), ("iosevka", 107.7), ("victor-mono", 98.2), ("departure-mono", 101.8),
+    ("openmono", 107.7), ("recursive-mono", 100), ("martian-mono", 93.3), ("intel-one-mono", 119.1),
+    ("fantasque-sans-mono", 105.7), ("hack", 101.8), ("inconsolata", 121.7), ("0xproto", 101.8),
+    ("lilex", 107.7), ("paper-mono", 100), ("monaspace-argon", 107.7), ("monaspace-xenon", 107.7),
+    ("monaspace-radon", 103.7), ("monaspace-krypton", 109.8),
+]
+
+/// Every web font is bundled, and each is sized so its lowercase has Maple's height,
+/// to the web's tenth of a percent.
+func everyWebFontIsSizedAsOnTheWeb() async {
+    report.expect(webFonts.map(\.id) == webSizeAdjust.map(\.0), "the bundled fonts are the web's, in order")
+    for (id, percent) in webSizeAdjust {
+        guard let font = WebFont.named(id) else { report.expect(false, "\(id) is not bundled"); continue }
+        report.expect(abs(font.sizeAdjust * 100 - percent) < 0.0001, "\(id): web \(percent)%, phone \(font.sizeAdjust * 100)%")
+        report.expect(!font.faces.isEmpty, "\(id) has a face")
+    }
+}
+
+/// A family of static faces draws the face a browser would pick (CSS Fonts 4), and a
+/// variable one draws the exact weight.
+func aRoleDrawsTheFaceTheWebPicks() async {
+    // wanted weight, available static weights, the browser's pick
+    let cases = [(450, [400, 600], 400), (500, [400, 600], 400), (550, [400, 600], 600), (650, [400, 600], 600),
+                 (600, [400, 700], 700), (450, [400], 400), (300, [400, 700], 400), (450, [300, 500, 700], 500),
+                 (450, [300, 700], 300), (700, [400, 700], 700)]
+    for (wanted, available, pick) in cases {
+        let got = WebFont.match(wanted, in: available)
+        report.expect(got == pick, "\(wanted) from \(available): \(pick), got \(got)")
+    }
+    let maple = WebFont.named("maple-mono-nf")!
+    report.expect(maple.face(for: maple.weights.body).face.postScript == "MapleMono-NF-Regular", "Maple body stays Regular")
+    report.expect(maple.face(for: maple.weights.label).face.postScript == "MapleMono-NF-SemiBold", "Maple labels stay SemiBold")
+    let victor = WebFont.named("victor-mono")!
+    report.expect(victor.face(for: 600).face.postScript == "VictorMono-Bold", "a Victor Mono title draws Bold")
+    let geist = WebFont.named("geist-mono")!
+    let drawn = geist.face(for: 450)
+    report.expect(drawn.face.variable && drawn.axis == 450, "Geist Mono draws 450 on its axis, got \(drawn)")
+}
+
+/// The Numbers font goes only to wholly numeric values, as the web's `NUMERIC_VALUE`.
+func onlyNumericValuesTakeTheNumbersFont() async {
+    for text in ["12 ms", "3.2 MiB", "Today 12:08", "100%", "4 days", "10.0.0.1", " 42 "] {
+        report.expect(WebFont.isNumericValue(text), "\(text) is numeric")
+    }
+    for text in ["jios3-01", "—", "Direct", "12 apples", "v1.2", ""] {
+        report.expect(!WebFont.isNumericValue(text), "\(text) is not numeric")
+    }
+}
+
 /// Each theme's tokens from the generated `WebAppearance.swift`: its id, text colours,
 /// row overlay and every colour each of its backgrounds can put behind a row.
 func webThemesForContrast() -> [(id: String, fg: String, fg2: String, overlay: String, backgrounds: [(String, [String])])] {
@@ -2038,6 +2092,9 @@ let tests: [(String, () async -> Void)] = [
     ("a path change during open discards the connection", aPathChangeDuringOpenDiscardsTheConnection),
     ("the accent is repaired as on the web", theAccentIsRepairedAsOnTheWeb),
     ("a prominent button's text follows its fill", aProminentButtonsTextFollowsItsFill),
+    ("every web font is sized as on the web", everyWebFontIsSizedAsOnTheWeb),
+    ("a role draws the face the web picks", aRoleDrawsTheFaceTheWebPicks),
+    ("only numeric values take the numbers font", onlyNumericValuesTakeTheNumbersFont),
 ]
 
 /// How many tests failed.

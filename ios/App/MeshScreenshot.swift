@@ -41,28 +41,42 @@ extension View {
 struct FontLicence: View {
     /// Shows the bundled notices at the user’s chosen text size.
     var body: some View {
+        // One text block per licence, laid out lazily: the web fonts add about 25 licences,
+        // and a single Text of all of them would lay out every line before the first shows.
         ScrollView {
-            Text(licence)
-                .font(.canvas(.footnote))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-                .textSelection(.enabled)
+            LazyVStack(alignment: .leading, spacing: 24) {
+                ForEach(Array(Self.licences.enumerated()), id: \.offset) { _, text in
+                    Text(text)
+                        .font(.canvas(.footnote))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding()
         }
         // A pushed page keeps its parent's background (#726).
         .background(AppBackground())
         .canvasTitle("Font licence")
     }
 
-    /// Read the original font licence and the included glyph notices.
-    private var licence: String {
-        ["MapleMono-NF-OFL", "MapleMono-NF-Glyphs", "VictorMono-OFL"].map { name in
+    /// Read the original font licences and the included glyph notices: the app's own
+    /// fonts, then each web interface font bundled in `Web` (scripts/ios/gen-fonts). Read
+    /// once: the bundle never changes while the app runs.
+    private static let licences: [String] = {
+        let own = ["MapleMono-NF-OFL", "MapleMono-NF-Glyphs", "VictorMono-OFL"].map { name in
             guard let url = Bundle.main.url(forResource: name, withExtension: "txt"),
                   let text = try? String(contentsOf: url, encoding: .utf8) else {
                 return "The font licence could not be read."
             }
             return text
-        }.joined(separator: "\n\n")
-    }
+        }
+        let web = webFonts.compactMap { font -> String? in
+            guard let url = Bundle.main.url(forResource: "\(font.id)-LICENSE", withExtension: "txt", subdirectory: "Web"),
+                  let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+            return "\(font.label)\n\n\(text)"
+        }
+        return own + web
+    }()
 }
 
 /// Owns the scene's screenshot delegate for the lifetime of the app view.
