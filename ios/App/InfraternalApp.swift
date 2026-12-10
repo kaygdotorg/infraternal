@@ -1122,32 +1122,33 @@ private struct ContentView: View {
         }
     }
 
-    /// The bar's middle: the terminal in front with its window buttons, else the
-    /// Console's server, else the section's name. Its menu lists the open terminals.
     /// Everything Search can go to now: the sections, the hosts that can start a terminal,
     /// the server's open terminals, the mesh peers and the Settings pages. Built when the
     /// sheet opens, so it lists what is true at that moment.
     private var searchItems: [SearchItem] {
         var items: [SearchItem] = []
         func add(_ title: String, _ detail: String?, _ symbol: String, _ group: SearchGroup,
-                 _ keywords: String, _ go: @escaping () -> Void) {
+                 _ keywords: String, enabled: Bool = true, _ go: @escaping () -> Void) {
             items.append(SearchItem(id: UInt32(items.count), title: title, detail: detail, symbol: symbol,
-                                    group: group, keywords: keywords, go: go))
+                                    group: group, keywords: keywords, enabled: enabled, go: go))
         }
         for section in AppSection.allCases {
             add(section.title, nil, section.symbol, .sections, "section page") { tab = section }
         }
         let server = consoleServerName(console.origin)
         if console.hasCredential {
-            add(server, "New terminal on the server", "server.rack", .hosts, "host terminal shell new") {
+            // Offline hosts stay listed but cannot be chosen, as on the Console page.
+            add(server, console.connected ? "New terminal on the server" : "Offline", "server.rack", .hosts,
+                "host terminal shell new", enabled: console.connected) {
                 places.opening(on: server)
                 console.open(host: nil)
                 tab = .console
                 consolePath = [.terminal(nil)]
             }
             for host in console.hosts {
-                add(host.name, host.online ? "New terminal" : "Offline", "desktopcomputer", .hosts,
-                    "host terminal shell new") {
+                let online = console.connected && host.online
+                add(host.name, online ? "New terminal" : "Offline", "desktopcomputer", .hosts,
+                    "host terminal shell new", enabled: online) {
                     places.opening(on: host.name)
                     console.open(host: host.id)
                     tab = .console
@@ -1176,6 +1177,8 @@ private struct ContentView: View {
         return items
     }
 
+    /// The bar's middle: the terminal in front with its window buttons, else the
+    /// Console's server, else the section's name. Its menu lists the open terminals.
     private var pill: ShellPill {
         guard tab == .console else { return ShellPill(title: tab.title, symbol: nil) }
         let server = consoleServerName(console.origin)

@@ -28,12 +28,28 @@ struct SearchItem: Identifiable {
     let detail: String?
     /// The row's system symbol.
     let symbol: String
+    /// Whether the row can be chosen now. An offline host is listed, dimmed, as the
+    /// Console's own New terminal row is, and never opens a terminal that cannot start.
+    var enabled = true
     /// The heading the row is listed under.
     let group: SearchGroup
     /// Extra words that find the row, such as "terminal" for a host.
     let keywords: String
     /// Goes there. Runs after the sheet has closed.
     let go: () -> Void
+
+    /// A row of a catalogue; `enabled` is last so most rows can leave it out.
+    init(id: UInt32, title: String, detail: String?, symbol: String, group: SearchGroup,
+         keywords: String, enabled: Bool = true, go: @escaping () -> Void) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        self.symbol = symbol
+        self.group = group
+        self.keywords = keywords
+        self.enabled = enabled
+        self.go = go
+    }
 }
 
 /// The headings Search lists rows under, in this order.
@@ -47,8 +63,16 @@ enum SearchGroup: String, CaseIterable {
 
 /// The search sheet: a field at the top and the matching rows under their headings.
 struct AppSearchSheet: View {
-    /// Everything Search can find, built by the shell when the sheet opens.
-    let items: [SearchItem]
+    /// Everything Search can find, as it was when the sheet opened. The shell rebuilds
+    /// its catalogue on every change while the sheet is up (a host comes online, a
+    /// terminal ends), and the search core knows rows by their position in it; keeping the
+    /// first catalogue keeps every id pointing at the row it was indexed with (Neon P2).
+    @State private var items: [SearchItem]
+
+    /// Opens on `items`, which the sheet keeps for as long as it is up.
+    init(items: [SearchItem]) {
+        _items = State(initialValue: items)
+    }
 
     /// Closes the sheet.
     @Environment(\.dismiss) private var dismiss
@@ -92,7 +116,7 @@ struct AppSearchSheet: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .submitLabel(.go)
-                        .onSubmit { if let first = matches.first { choose(first) } }
+                        .onSubmit { if let first = matches.first(where: \.enabled) { choose(first) } }
                         .accessibilityIdentifier("search-field")
                     if !query.isEmpty {
                         Button { query = "" } label: {
@@ -155,7 +179,12 @@ struct AppSearchSheet: View {
             focused = true
         }
         .onChange(of: query) { match() }
-        .onDisappear { chosen?() }
+        // Runs the chosen row once and forgets it, so a sheet shown again starts clean.
+        .onDisappear {
+            let go = chosen
+            chosen = nil
+            go?()
+        }
     }
 
     /// One row: symbol, name and its second line. Choosing it closes the sheet.
@@ -177,6 +206,7 @@ struct AppSearchSheet: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .disabled(!item.enabled)
         // The shared card material the Mesh and Console rows use.
         .appRow()
         .accessibilityIdentifier("search-\(item.group.rawValue)-\(item.title)")
