@@ -133,6 +133,8 @@ struct ServerArgs {
     listen: SocketAddr,
     data: PathBuf,
     public_origin: Option<String>,
+    /// The owner's passkey domain (`--passkey-domain`), see `ServerConfig::passkey_domain`.
+    passkey_domain: Option<String>,
     web_root: Option<PathBuf>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
@@ -1750,6 +1752,7 @@ fn server_configuration_was_supplied(matches: &ArgMatches) -> bool {
         "listen",
         "data",
         "public_origin",
+        "passkey_domain",
         "web_root",
         "tls_cert",
         "tls_key",
@@ -1858,6 +1861,7 @@ fn server_args(matches: &ArgMatches) -> Result<ServerArgs, String> {
             infraternal_status::Roots::detect,
         ),
         public_origin: matches.get_one::<String>("public_origin").cloned(),
+        passkey_domain: matches.get_one::<String>("passkey_domain").cloned(),
         web_root: matches.get_one::<String>("web_root").map(PathBuf::from),
         tls_cert: matches.get_one::<String>("tls_cert").map(PathBuf::from),
         tls_key: matches.get_one::<String>("tls_key").map(PathBuf::from),
@@ -3231,6 +3235,8 @@ fn serve_release_web(args: &mut ServerArgs) -> Option<(Option<PathBuf>, PathBuf)
     Some((replaced, web))
 }
 
+/// Turn parsed `server` options into the server's config: TLS files come as a pair, and a
+/// missing public origin is derived from the listener.
 #[cfg(feature = "plugin-server")]
 fn server_config(args: ServerArgs) -> Result<infraternal_server::ServerConfig, String> {
     let tls = match (args.tls_cert, args.tls_key) {
@@ -3248,6 +3254,7 @@ fn server_config(args: ServerArgs) -> Result<infraternal_server::ServerConfig, S
         listen: args.listen,
         data_dir: args.data,
         public_origin,
+        passkey_domain: args.passkey_domain,
         web_root: args.web_root,
         tls,
         behind_proxy: args.behind_proxy,

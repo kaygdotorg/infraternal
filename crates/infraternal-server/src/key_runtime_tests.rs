@@ -49,6 +49,7 @@ async fn configured_startup_generates_once_and_settings_shares_its_cold_lock() {
         listen: "127.0.0.1:4787".parse().unwrap(),
         data_dir: directory.0.clone(),
         public_origin: "https://auth.example.test".into(),
+        passkey_domain: None,
         web_root: None,
         tls: None,
         behind_proxy: true,

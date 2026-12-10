@@ -14,6 +14,7 @@ async fn review_default_server_must_register_remote_join() {
         listen: "127.0.0.1:4748".parse().unwrap(),
         data_dir: data.clone(),
         public_origin: "https://localhost:4748".into(),
+        passkey_domain: None,
         web_root: None,
         tls: Some(TlsFiles {
             certificate: "unused.crt".into(),
@@ -107,6 +108,7 @@ async fn independent_review_configured_server_mounts_ca_unlock_routes() {
         listen: "127.0.0.1:4786".parse().unwrap(),
         data_dir: data.clone(),
         public_origin: "https://localhost:4786".into(),
+        passkey_domain: None,
         web_root: None,
         tls: Some(TlsFiles {
             certificate: "unused.crt".into(),

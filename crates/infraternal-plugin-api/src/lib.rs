@@ -72,6 +72,9 @@ pub mod present;
 /// Shared publication removal request and selector validation.
 pub mod publication;
 pub mod release_version;
+/// The memory-only proof of one verified passkey tap for one fresh action (D333, D425, #835).
+pub mod tap_proof;
+pub use tap_proof::TapProof;
 /// Shared upstream DNS transport for split DNS and server-link lookups.
 #[cfg(feature = "upstream-dns")]
 pub mod upstream_dns;
@@ -1209,18 +1212,7 @@ impl PluginRegistry {
         if input.len() > MAX_ACTION_BYTES {
             return Err(PluginError::MessageTooLarge);
         }
-        let plugin = self
-            .plugins
-            .iter_mut()
-            .find(|plugin| {
-                plugin
-                    .descriptor()
-                    .actions
-                    .iter()
-                    .chain(plugin.control_actions())
-                    .any(|action| action.id == action_id)
-            })
-            .ok_or(PluginError::UnknownAction)?;
+        let plugin = self.resolve(action_id, Reach::Admitted, None)?;
         let operation = if let Some(operation) = plugin.call_async(action_id, input) {
             operation
         } else {
@@ -1418,7 +1410,9 @@ impl PluginRegistry {
                     .descriptor()
                     .actions
                     .iter()
-                    .filter(|action| action.effect == Effect::Read)
+                    // `Proof::Live` is a read that needs no tap. A read on the tap-each-time list
+                    // must go through `resolve`, which a concurrent reader would skip (#835).
+                    .filter(|action| action.proof() == authority::Proof::Live)
                     .filter_map(|action| {
                         plugin
                             .concurrent_read(action.id, ready.clone())
@@ -1428,62 +1422,143 @@ impl PluginRegistry {
             .collect()
     }
 
+    /// Find the plugin that declares `action_id` and decide whether this call may reach it.
+    ///
+    /// This is the registry's only action lookup, and so the one place D333's tap-each-time rule
+    /// is enforced for plugin actions (D425, #835). Every dispatch path goes through it:
+    /// [`Self::call_public`] (`plugins.sock`), [`Self::call`], [`Self::call_with_reply`] and
+    /// [`Self::begin_call`] (the admitted node link) and [`Self::call_with_tap`].
+    ///
+    /// - [`Reach::Public`] sees only the plugin's public `descriptor().actions`; [`Reach::Admitted`]
+    ///   also sees its link-only `control_actions()`.
+    /// - An action whose [`ActionDef::proof`] is [`authority::Proof::EachTime`] is refused with
+    ///   [`PluginError::TapRequired`] unless `tap` approves exactly that action. It fails closed:
+    ///   no handler, no future and no concurrent reader runs.
+    fn resolve(
+        &mut self,
+        action_id: &str,
+        reach: Reach,
+        tap: Option<TapProof>,
+    ) -> Result<&mut dyn AgentPlugin, PluginError> {
+        let (index, action) = self
+            .plugins
+            .iter()
+            .enumerate()
+            .find_map(|(index, plugin)| {
+                let control: &'static [ActionDef] = match reach {
+                    Reach::Public => &[],
+                    Reach::Admitted => plugin.control_actions(),
+                };
+                plugin
+                    .descriptor()
+                    .actions
+                    .iter()
+                    .chain(control)
+                    .find(|action| action.id == action_id)
+                    .map(|action| (index, *action))
+            })
+            .ok_or(PluginError::UnknownAction)?;
+        if action.proof() == authority::Proof::EachTime
+            && !tap.is_some_and(|tap| tap.approves(&action))
+        {
+            return Err(PluginError::TapRequired);
+        }
+        Ok(self.plugins[index].as_mut())
+    }
+
     /// Dispatch only public node actions from a local operator surface.
     /// # Errors
-    /// Machine control actions remain available only through the admitted channel adapter.
+    /// Machine control actions remain available only through the admitted channel adapter, and a
+    /// `fresh_passkey` action is refused here: this path carries no tap proof (#835).
     pub fn call_public(&mut self, action_id: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
-        if !self.plugins.iter().any(|plugin| {
-            plugin
-                .descriptor()
-                .actions
-                .iter()
-                .any(|action| action.id == action_id)
-        }) {
-            return Err(PluginError::UnknownAction);
-        }
-        self.call(action_id, input)
+        self.dispatch(action_id, input, Reach::Public, None)
+            .and_then(Self::without_deferred)
     }
 
     /// Executes one declared action while bounding both directions of its JSON body.
     /// # Errors
-    /// Returns a bounded error for an unknown action, oversized message, or plugin rejection.
+    /// Returns a bounded error for an unknown action, oversized message, plugin rejection, or a
+    /// `fresh_passkey` action (this path carries no tap proof, #835).
     pub fn call(&mut self, action_id: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
-        let reply = self.call_with_reply(action_id, input)?;
-        if reply.after_write.is_some() {
-            return Err(PluginError::Rejected);
-        }
-        Ok(reply.json)
+        self.call_with_reply(action_id, input)
+            .and_then(Self::without_deferred)
     }
 
     /// Dispatch with a continuation owned by the transport writer until transmission.
     /// # Errors
-    /// Refuses undeclared actions, oversized bodies and rejected plugin calls.
+    /// Refuses undeclared actions, oversized bodies, rejected plugin calls and `fresh_passkey`
+    /// actions: the node link carries no tap proof (#835).
     pub fn call_with_reply(
         &mut self,
         action_id: &str,
         input: &[u8],
     ) -> Result<ActionReply, PluginError> {
+        self.dispatch(action_id, input, Reach::Admitted, None)
+    }
+
+    /// Run one action, public or control, with the passkey tap the caller just verified for it.
+    ///
+    /// The only way a `fresh_passkey` action reaches its handler. `tap` is spent by this call;
+    /// a tap for another action is refused like no tap at all. An ordinary action runs as it would
+    /// through [`Self::call_with_reply`].
+    ///
+    /// No production code can make a [`TapProof`] yet (see its module docs), so outside this
+    /// crate's tests nothing calls this.
+    /// # Errors
+    /// Same as [`Self::call_with_reply`], and [`PluginError::TapRequired`] when `tap` names
+    /// another action.
+    pub fn call_with_tap(
+        &mut self,
+        action_id: &str,
+        input: &[u8],
+        tap: TapProof,
+    ) -> Result<ActionReply, PluginError> {
+        self.dispatch(action_id, input, Reach::Admitted, Some(tap))
+    }
+
+    /// Bound the input, resolve the action (with its tap rule), run it and bound the output.
+    fn dispatch(
+        &mut self,
+        action_id: &str,
+        input: &[u8],
+        reach: Reach,
+        tap: Option<TapProof>,
+    ) -> Result<ActionReply, PluginError> {
         if input.len() > MAX_ACTION_BYTES {
             return Err(PluginError::MessageTooLarge);
         }
-        let plugin = self.plugins.iter_mut().find(|plugin| {
-            plugin
-                .descriptor()
-                .actions
-                .iter()
-                .chain(plugin.control_actions())
-                .any(|action| action.id == action_id)
-        });
-        let Some(plugin) = plugin else {
-            return Err(PluginError::UnknownAction);
-        };
-        let output = plugin.call_with_reply(action_id, input)?;
+        let output = self
+            .resolve(action_id, reach, tap)?
+            .call_with_reply(action_id, input)?;
         if output.json.len() > MAX_ACTION_BYTES {
             return Err(PluginError::MessageTooLarge);
         }
         Ok(output)
     }
+
+    /// The JSON of a reply whose caller cannot hold a transport continuation. A reply that needs
+    /// its frame written first is refused before its deferred effect can start.
+    fn without_deferred(reply: ActionReply) -> Result<Vec<u8>, PluginError> {
+        if reply.after_write.is_some() {
+            return Err(PluginError::Rejected);
+        }
+        Ok(reply.json)
+    }
 }
+
+/// Which of a plugin's actions a dispatch path may address.
+#[derive(Clone, Copy)]
+enum Reach {
+    /// Only public `descriptor().actions`: the local `plugins.sock` operator surface.
+    Public,
+    /// Public and link-only `control_actions()`: the admitted server link.
+    Admitted,
+}
+
+/// #835: no `fresh_passkey` action runs through the registry without a tap proof for it.
+#[cfg(test)]
+#[path = "fresh_tests.rs"]
+mod fresh_tests;
 
 /// Fixed-size plugin call failures safe to return over the control protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1498,16 +1573,22 @@ pub enum PluginError {
     Rejected,
     /// Kernel `WireGuard` refused because no fixed root-owned nft tool is usable.
     KernelFirewallUnavailable,
+    /// The action declares `fresh_passkey` and the call carried no tap proof for it (D333, #835).
+    /// Its handler never ran.
+    TapRequired,
 }
 
 impl PluginError {
     /// Return the short, safe reason a local operator can act on.
     ///
-    /// Only the D346 firewall refusal carries a reason, naming where nft is looked for (D384);
-    /// all other plugin failures keep the existing generic message.
+    /// The D346 firewall refusal names where nft is looked for (D384). A missing tap says
+    /// "approval needed", the same words every surface uses for D333's tap-each-time challenge
+    /// ([`authority::Challenge::APPROVE_ACTION`]). All other plugin failures keep the generic
+    /// message.
     #[must_use]
     pub const fn control_error_message(self) -> &'static str {
         match self {
+            Self::TapRequired => authority::Challenge::APPROVE_ACTION.message(),
             Self::KernelFirewallUnavailable => {
                 "Kernel WireGuard requires a root-owned nft executable in /usr/sbin, /usr/bin, a root or system Nix profile, or the Nix store; none was usable or it could not apply its firewall rules."
             }

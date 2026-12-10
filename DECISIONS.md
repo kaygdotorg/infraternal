@@ -453,8 +453,12 @@ access (#341 B19).
     performant: rendered once to a still image (zero idle CPU), and rendered
     again only when the theme or the window size changes. Slow drift is
     opt-in. Your own photo stays on your device. Unsplash is an optional
-    integration only when the server admin adds a key. Paper Shaders cannot
-    be used (PolyForm Shield is not compatible with AGPL).
+    integration only when the server admin adds a key. Paper Shaders was
+    first ruled out because it was licensed under PolyForm Shield, which is
+    not compatible with AGPL. Upstream later relicensed it to Apache-2.0, so
+    `@paper-design/shaders` may be used (owner, 2026-12-10, Q-L1; it ships
+    since c2cf63e9d9 under D426, with its notice in
+    THIRD_PARTY_NOTICES.md).
 84. **Zoom changes the text, not the UI.** On touch devices, page zoom is
     off. A pinch changes the terminal font size. Inputs are 16 px, so iOS
     never zooms when one takes focus. The safe areas follow the theme.

@@ -321,6 +321,7 @@ async fn server() -> Server {
         listen: SocketAddr::from(([127, 0, 0, 1], 47362)),
         data_dir: data_dir.clone(),
         public_origin: ORIGIN.to_owned(),
+        passkey_domain: None,
         web_root: None,
         tls: Some(TlsFiles {
             certificate: PathBuf::from("unused.crt"),

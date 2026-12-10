@@ -2626,10 +2626,16 @@ where
             // Node-side actions retain their owner-only grant source. Mesh tag roles
             // authorize Mesh operations, never host-wide reads or configuration.
             // A valid unlocked session alone must not forward work to leg B.
+            // D333's tap-each-time actions are never forwarded from here, not even for the
+            // owner inside the admin window (#835, D425): this arm carries no per-action tap.
+            // They fall through to the same "action unavailable" refusal as an unknown id, the
+            // way the HTTP adapter answers 404 for them. The infraternal agent's registry
+            // refuses them as well, so this is the second of two independent checks.
             if action_id.len() <= 128
                 && input_json.len() <= infraternal_plugin_api::MAX_ACTION_BYTES
                 && let Some(action) = state.action(action_id).filter(|action| {
                     owner
+                        && !action.fresh_passkey
                         && match action.permission {
                             Permission::One(permission) => !permission.is_empty(),
                             Permission::Any(permissions) => !permissions.is_empty(),

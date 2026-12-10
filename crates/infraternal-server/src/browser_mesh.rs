@@ -1954,7 +1954,8 @@ mod tests {
         let (auth, user_id, _token, cookie) = test_auth_and_session().await;
         // A move in progress: the new address is primary, and this person has no passkey for it.
         auth.set_addresses(
-            crate::auth::addresses::Addresses::moving("https://test.example", NEW).unwrap(),
+            crate::auth::addresses::Addresses::moving("https://test.example", "test.example", NEW)
+                .unwrap(),
         );
         let state = Arc::new(BrowserMeshState::new(auth.clone(), None).unwrap());
         let app = router_with_state(Arc::clone(&state));

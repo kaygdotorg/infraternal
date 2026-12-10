@@ -377,6 +377,7 @@ async fn missing_ca_refuses_before_database_or_listener_creation() {
         listen: "127.0.0.1:4701".parse().unwrap(),
         data_dir: directory.join("db"),
         public_origin: "https://localhost:4701".into(),
+        passkey_domain: None,
         web_root: None,
         tls: Some(infraternal_server::TlsFiles {
             certificate: directory.join("server.pem"),
@@ -450,6 +451,7 @@ fn failed_cold_configuration_still_disposes_handoff_stdin() {
             listen: "127.0.0.1:0".parse().unwrap(),
             data_dir: directory.join("db"),
             public_origin: "https://localhost".into(),
+            passkey_domain: None,
             web_root: None,
             tls: Some(infraternal_server::TlsFiles {
                 certificate: directory.join("missing.pem"),

@@ -722,6 +722,11 @@ mod install_removal_registry_tests {
             &infraternal_plugin_remote::NODE_DESCRIPTOR
         }
 
+        /// Declared like the real handlers: a control action only.
+        fn control_actions(&self) -> &'static [infraternal_plugin_api::ActionDef] {
+            infraternal_plugin_remote::NODE_CONTROL_ACTIONS
+        }
+
         fn call(&mut self, _: &str, _: &[u8]) -> Result<Vec<u8>, PluginError> {
             Ok(b"probe".to_vec())
         }
