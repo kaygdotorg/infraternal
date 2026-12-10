@@ -64,9 +64,9 @@ mod people_removal;
 pub(crate) use extension_profiles::test_extension_proof;
 pub(crate) use extension_profiles::{
     ExtensionProfileRoute, ExtensionRelay, TerminalUse, extension_profile_route,
-    extension_profile_scope,
+    extension_profile_scope, extension_proof_headers_well_formed,
 };
-pub(crate) use http::{AdmittedBrowserSession, refresh_api_cookie};
+pub(crate) use http::{AdmittedBrowserSession, no_store, refresh_api_cookie};
 /// The signed-in browser's push notification routes (#770).
 mod push_settings;
 mod recovery;

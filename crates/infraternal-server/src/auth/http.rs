@@ -642,7 +642,9 @@ async fn move_probe(
 }
 
 /// Tell the browser and intermediaries to discard responses that can carry auth state.
-pub(super) async fn no_store(mut response: Response) -> Response {
+/// Mount it with `middleware::map_response` on any router whose answers carry sessions,
+/// tickets, keys or leases.
+pub(crate) async fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

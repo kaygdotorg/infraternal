@@ -413,6 +413,14 @@ fn proof_headers(headers: &HeaderMap) -> HttpResult<(&str, Signature)> {
     Ok((ticket, proof))
 }
 
+/// Whether `headers` carry an extension ticket and proof of the right shape: the
+/// `Infraternal-Extension` ticket and a fixed-size composite proof. Routes that take the
+/// ticket check this before they read or parse a body, so a request without them costs
+/// nothing; [`Auth::extension_terminal`] still verifies both in full.
+pub(crate) fn extension_proof_headers_well_formed(headers: &HeaderMap) -> bool {
+    proof_headers(headers).is_ok()
+}
+
 /// Verify both parts of the D434 proof with the deployment-bound transcript.
 fn verify_enrollment_proof(
     key: &[u8; PUBLIC_KEY_BYTES],

@@ -279,13 +279,26 @@ impl BrowserMeshState {
     }
 }
 
+/// The largest request body the lease and pin routes read. The largest valid body, a lease
+/// that reattaches a session, is 238 bytes as the page sends it (two base64 keys, two UUIDs).
+/// The cap leaves room for field order and whitespace while keeping an unauthenticated caller
+/// from making the server buffer and parse up to the default 2 MiB before its ticket is
+/// checked.
+const MAX_BODY_BYTES: usize = 4096;
+
 /// Mount browser mesh routes with an explicit [`BrowserMeshState`].
+///
+/// The HTTP routes (lease and pins) read at most [`MAX_BODY_BYTES`] (`413` past it) and answer
+/// `Cache-Control: no-store`, since a lease or a pin is never to be kept by the browser or
+/// anything between. The relay route is a WebSocket upgrade and gets neither.
 pub(crate) fn router_with_state(state: Arc<BrowserMeshState>) -> Router {
     Router::new()
         .route(BROWSER_LEASE_PATH, post(issue_lease))
-        .route(BROWSER_RELAY_PATH, get(upgrade_relay))
         .route(BROWSER_PIN_PATH, get(node_pin))
         .route(BROWSER_EXTENSION_PIN_PATH, post(extension_pin))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(axum::middleware::map_response(crate::auth::no_store))
+        .route(BROWSER_RELAY_PATH, get(upgrade_relay))
         .with_state(state)
 }
 
@@ -376,8 +389,9 @@ fn extension_origin(origin: &str) -> bool {
 }
 
 /// Gate `POST /v1/mesh/browser-lease`. A request with an extension ticket goes to
-/// [`issue_extension_lease`]; any other gets the cookie checks below, exactly as before the
-/// extension path existed (the body is read as JSON first, as the extractor did).
+/// [`issue_extension_lease`], once its ticket and proof headers have the right shape (before
+/// the body is read); any other gets the cookie checks below, exactly as before the extension
+/// path existed (the body is read as JSON first, as the extractor did).
 async fn issue_lease(
     State(state): State<Arc<BrowserMeshState>>,
     client_addr: Option<axum::Extension<ClientAddress>>,
@@ -386,6 +400,10 @@ async fn issue_lease(
 ) -> Response {
     use axum::extract::FromRequest as _;
     if extension_request(request.headers()) {
+        // A ticket or proof that cannot be right is refused before the body is read.
+        if !crate::auth::extension_proof_headers_well_formed(request.headers()) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         let headers = request.headers().clone();
         return match axum::body::Bytes::from_request(request, &()).await {
             Ok(body) => issue_extension_lease(&state, &headers, client_addr, connect, &body).await,
@@ -769,18 +787,27 @@ async fn node_pin(
 
 /// The extension's read of a node's key to pin, authenticated like its lease (ticket and proof
 /// over the exact body `{"host_id": "<uuid>"}`, which must name the ticket's host) but without
-/// spending the ticket. Answers what `GET /v1/mesh/browser-pin` answers.
+/// spending the ticket. Answers what `GET /v1/mesh/browser-pin` answers. A request whose ticket
+/// or proof header is missing or malformed is refused before its body is read.
 async fn extension_pin(
     State(state): State<Arc<BrowserMeshState>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
+    request: axum::extract::Request,
 ) -> Response {
+    use axum::extract::FromRequest as _;
     /// The one field the pin body carries.
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct PinRequest {
         host_id: String,
     }
+    if !crate::auth::extension_proof_headers_well_formed(request.headers()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let headers = request.headers().clone();
+    let body = match axum::body::Bytes::from_request(request, &()).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
     let Ok(request) = serde_json::from_slice::<PinRequest>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -2281,6 +2308,107 @@ mod tests {
             status(app.oneshot(cookie_lease).await.unwrap()),
             StatusCode::FORBIDDEN
         );
+    }
+
+    /// The lease and pin routes cap their bodies and are never cached: a body past
+    /// [`MAX_BODY_BYTES`] is `413` on both lease paths and the extension pin, every answer
+    /// carries `Cache-Control: no-store`, and an extension request whose ticket or proof header
+    /// is missing or malformed is refused before its body is read (`401`, not `413`). The
+    /// largest valid lease body fits well inside the cap.
+    #[tokio::test]
+    async fn lease_and_pin_routes_cap_their_bodies_and_are_never_cached() {
+        let _freeze = FREEZE_FLAG.lock().await;
+        let (auth, user_id, token, cookie) = test_auth_and_session().await;
+        let (key, id) = extension_profile(&auth, &user_id, &token);
+        let state = Arc::new(BrowserMeshState::new(auth.clone(), None).unwrap());
+        let app = router_with_state(state);
+        let host = uuid::Uuid::new_v4();
+        let ticket =
+            auth.test_extension_terminal_ticket(&id, host, None, unix_seconds().unwrap() + 60);
+        let origin = "https://test.example";
+
+        // The largest valid body: a lease that reattaches a session.
+        let largest = json!({
+            "wg_public_key": BASE64.encode([0xff_u8; 32]),
+            "proof_commitment": BASE64.encode([0xff_u8; 32]),
+            "target_host_id": uuid::Uuid::new_v4(),
+            "session_id": uuid::Uuid::new_v4(),
+        })
+        .to_string();
+        assert!(
+            largest.len() * 4 < MAX_BODY_BYTES,
+            "{} bytes",
+            largest.len()
+        );
+
+        let oversized = format!(r#"{{"pad":"{}"}}"#, "a".repeat(MAX_BODY_BYTES));
+        let no_store = |response: &Response| {
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                == Some("no-store")
+        };
+        let cookie_post = |path: &str, body: &str| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(body.to_owned()))
+                .unwrap()
+        };
+        let proof = crate::auth::test_extension_proof(&key, origin, "lease", &ticket, &oversized);
+        for (name, request) in [
+            ("cookie lease", cookie_post(BROWSER_LEASE_PATH, &oversized)),
+            (
+                "extension lease",
+                extension_post(BROWSER_LEASE_PATH, &proof, &oversized),
+            ),
+            (
+                "extension pin",
+                extension_post(BROWSER_EXTENSION_PIN_PATH, &proof, &oversized),
+            ),
+        ] {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{name}");
+            assert!(no_store(&response), "{name}");
+        }
+
+        // A malformed proof is refused before the oversized body is read.
+        let mut malformed = proof.clone();
+        malformed.insert("x-infraternal-proof", "not-a-proof".parse().unwrap());
+        let mut no_ticket = proof.clone();
+        no_ticket.remove(header::AUTHORIZATION);
+        for (name, headers) in [("malformed proof", malformed), ("no ticket", no_ticket)] {
+            for path in [BROWSER_LEASE_PATH, BROWSER_EXTENSION_PIN_PATH] {
+                let response = app
+                    .clone()
+                    .oneshot(extension_post(path, &headers, &oversized))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{name} {path}");
+                assert!(no_store(&response), "{name} {path}");
+            }
+        }
+
+        // Answers that get past the cap are not cached either.
+        let response = app
+            .clone()
+            .oneshot(cookie_post(BROWSER_LEASE_PATH, &largest))
+            .await
+            .unwrap();
+        assert_ne!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(no_store(&response));
+        let pin = Request::builder()
+            .uri(format!("{BROWSER_PIN_PATH}?host_id={host}"))
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(pin).await.unwrap();
+        assert!(no_store(&response));
     }
 
     /// Open the relay from the extension's Origin and send `lease`; `Ok` with the socket once
