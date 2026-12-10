@@ -4,6 +4,9 @@
  * kinds (`.ui-button[data-button]`) centre an icon and a `<span>` label; the label's capitals must be centred too, not
  * its line box. Both kinds are mounted on a real page with the build's own stylesheet, in the body and the label sizes.
  */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { stripTypeScriptTypes } from "node:module";
 import { expect, test } from "playwright/test";
 
 test("an icon button's label is centred on its capitals, within half a pixel of the icon", async ({ page }) => {
@@ -110,4 +113,56 @@ test("a filled and an outlined button in a pair share one height, one baseline a
     }
     for (const button of [filled, outlined]) expect(Math.abs(button.capOffset), `capitals off the centre (${where})`).toBeLessThanOrEqual(0.5);
   }
+});
+
+/**
+ * The shared label helpers (packages/ui/src/button-label.ts), run in a real browser DOM. The module is compiled from
+ * its source here and loaded on its own, so this checks the helpers themselves, not a caller. Relabelling must keep
+ * everything else a button carries: its icon, its aria and disabled state and its click listeners. Stray words written
+ * straight in are dropped, so the span is the only label, and a label that looks like HTML is taken as text.
+ */
+test("setButtonLabel and createButton keep a button whole and its words in one span", async ({ page }) => {
+  const source = readFileSync(resolve(import.meta.dirname, "../../../packages/ui/src/button-label.ts"), "utf8");
+  // Types are stripped (the module has no other syntax to compile), and it runs as a module script that hands its exports over.
+  const compiled = stripTypeScriptTypes(source);
+  await page.goto("/health");
+  await page.addScriptTag({ type: "module", content: `${compiled}\nwindow.buttonLabel = { setButtonLabel, createButton };` });
+  await page.waitForFunction(() => "buttonLabel" in window);
+  const result = await page.evaluate(() => {
+    const { setButtonLabel, createButton } = (window as unknown as { buttonLabel: typeof import("../../../packages/ui/src/button-label") }).buttonLabel;
+    // An icon button with words written straight in, a stray text node, state and a listener.
+    const button = document.createElement("button");
+    button.innerHTML = '<svg class="ui-icon" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14"/></svg>Old';
+    button.append(document.createTextNode(" words"));
+    button.setAttribute("aria-label", "Install as root");
+    button.setAttribute("aria-busy", "true");
+    button.disabled = true;
+    let clicks = 0;
+    button.addEventListener("click", () => clicks++);
+    document.body.append(button);
+    setButtonLabel(button, "First");
+    const span = button.querySelector(":scope > span");
+    setButtonLabel(button, "<b>Second</b>");
+    button.disabled = false;
+    button.click();
+    const made = createButton("Approve", "primary", "cl-node-button");
+    made.disabled = true;
+    setButtonLabel(made, "Approving");
+    return {
+      children: [...button.childNodes].map((node) => node.nodeType === Node.TEXT_NODE ? `#text:${node.textContent}` : (node as Element).tagName.toLowerCase()),
+      sameSpan: button.querySelector(":scope > span") === span,
+      label: button.querySelector(":scope > span")!.textContent,
+      boldInside: button.querySelector("b") !== null,
+      aria: [button.getAttribute("aria-label"), button.getAttribute("aria-busy")],
+      clicks,
+      made: { tag: made.tagName, type: made.type, className: made.className, kind: made.dataset.button, html: made.innerHTML, disabled: made.disabled },
+    };
+  });
+  expect(result.children).toEqual(["svg", "span"]);
+  expect(result.sameSpan).toBe(true);
+  expect(result.label).toBe("<b>Second</b>");
+  expect(result.boldInside).toBe(false);
+  expect(result.aria).toEqual(["Install as root", "true"]);
+  expect(result.clicks).toBe(1);
+  expect(result.made).toEqual({ tag: "BUTTON", type: "button", className: "ui-button cl-node-button", kind: "primary", html: "<span>Approving</span>", disabled: true });
 });
