@@ -1310,7 +1310,9 @@ mod tests {
     /// the admitted server link (`call_with_reply`) still does.
     #[test]
     fn uninstall_is_reachable_only_through_the_admitted_server_link() {
-        let Some((home, context, uid)) = installation("p", false) else {
+        // Each test owns its fixture name: tests run in parallel in one process, and a
+        // shared name lets one test's cleanup delete another's half-built layout.
+        let Some((home, context, uid)) = installation("admitted-link", false) else {
             return;
         };
         let plugin = UninstallPlugin::new(context.clone(), home.clone(), uid, Kernel::NONE)
