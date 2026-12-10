@@ -182,6 +182,14 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         status = "Connecting"
         detail = "Starting the VPN."
         let phase = journal.begin("connect.start")
+        // Diagnostics only (#726 Q-V1): what the network looked like as Connect was
+        // pressed, to learn how another VPN shows. Off the Connect path, so it adds no wait.
+        let notes = self.journal
+        let ours = manager.map { "\(TunnelStart.Status($0.connection.status))" } ?? "no profile"
+        Task.detached(priority: .utility) {
+            let reading = await NetworkReading.report(context: "at Connect, our VPN \(ours)")
+            notes.note(reading.replacingOccurrences(of: "\n", with: "; "))
+        }
         do {
             let profile = try await SavedTunnelStart.prepare(profileID: saved.profile) {
                 try await NETunnelProviderManager.loadAllFromPreferences()
@@ -311,7 +319,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 #endif
 
     /// Builds the "Share diagnostics" zip (#726): a summary of what the screen shows,
-    /// the app's journal and system log, and the VPN extension's journal, system log,
+    /// the app's journal and system log, the network reading, and the VPN extension's journal, system log,
     /// Rust record and state when it is running. Everything is redacted again as it is
     /// written. Nil when the zip could not be made.
     func diagnosticsArchive() async -> URL? {
@@ -325,6 +333,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             "summary.txt": diagnosticsSummary(),
             "app-journal.txt": journal.contents(),
             "app-system-log.txt": await Task.detached { LogExport.recent() }.value,
+            "network.txt": await NetworkReading.report(
+                context: "at share, our VPN " + (manager.map { "\(TunnelStart.Status($0.connection.status))" } ?? "no profile")),
         ]
         if let session = manager?.connection as? NETunnelProviderSession, Self.isUp(session.status),
            let bytes = try? await sendProviderMessage(session, command: DiagnosticsBundle.command, timeout: .seconds(30)),
