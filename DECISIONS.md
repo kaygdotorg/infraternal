@@ -7403,10 +7403,10 @@ access (#341 B19).
          link: a person runs `infraternal up --rejoin` at SSH or the console,
          never in a terminal session the server relays, and approves it on a
          device. There is no cutover anchor and no trust on first use. The
-         genesis holds the admins and the server's own host only, and a
-         remote host never takes a genesis or roster from the server outside
-         the link flow or a setup key. A host that only the server can reach
-         stays outside the roster. Details are in `contracts/join-link.md`
+         genesis holds the admins, the keeper delegation and the server's own
+         host only, and a remote host never takes a genesis or roster from
+         the server outside the link flow or a setup key. A host that only
+         the server can reach stays outside the roster. Details are in `contracts/join-link.md`
          §9.
      - **Limit.** The approver's own code is the trust boundary. A
        server-served web approver can read the fragment, as it can read every
