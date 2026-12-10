@@ -2,7 +2,7 @@
 /// it, as the web phone's Search button opens the command palette.
 ///
 /// kayg, 2026-12-10: "and where is the search button on the bottom tab bar?" D487 puts it
-/// third in the bar: the round section button, the pill, then Search.
+/// third in the bar: the round sidebar button, the pill, then Search.
 ///
 /// What it finds is what the app can go to today: its sections, the hosts that can start
 /// a terminal, the server's open terminals, the mesh peers and the Settings pages. The web

@@ -198,7 +198,12 @@ struct AppShell<Page: View>: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    /// D487's bar from system glass parts: the round section button, the pill, then Search.
+    /// D487's bar from system glass parts: the round sidebar button, the pill, then Search.
+    ///
+    /// The round button shows the sidebar symbol, as the web's phone bar does for its
+    /// "Show sidebar" button (the web's sidebar icon is a rounded rectangle with a left
+    /// column, SF Symbols' `sidebar.left`). The section's own symbol is in the pill, so
+    /// each symbol shows once (kayg, 12-09: the gear showed twice on Settings).
     private var bar: some View {
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
@@ -206,7 +211,7 @@ struct AppShell<Page: View>: View {
                     taps += 1
                     settle(open: progress < 0.5, duration: progress < 0.5 ? 0.28 : 0.24)
                 } label: {
-                    Image(systemName: section.symbol)
+                    Image(systemName: "sidebar.left")
                         .font(.system(size: 20, weight: .medium))
                         .foregroundStyle(Color(web: theme.accent))
                         .frame(width: 52, height: 52)
