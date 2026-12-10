@@ -16,8 +16,12 @@
 /// The headings' Victor Mono Bold is the web's `apps/tracer/fonts/victor-mono/roman-700.latin.woff2`
 /// decompressed to TrueType (fontTools), shipped with its OFL notice.
 ///
-/// For review captures, `-AppearanceTheme <id>` and `-AppearanceBackground <id>` pick
-/// any other look at launch.
+/// The accent override is repaired to 4.5:1 against the theme's page colour before it
+/// is handed down, exactly as the web does (`AccentRepair`), so a pale or dark pick stays
+/// readable on every theme and the phone draws the same colour as the web.
+///
+/// For review captures, `-AppearanceTheme <id>`, `-AppearanceBackground <id>` and
+/// `-AppearanceAccent <#rrggbb>` pick any other look at launch.
 
 import MetalKit
 import SwiftUI
@@ -83,6 +87,8 @@ struct AppLook: Decodable {
         /// The accent colour. It is `var` so an account's override can replace it in the
         /// theme handed down the tree.
         var accent: String
+        /// The text colour on an accent fill: black or white, whichever reads at 4.5:1.
+        var accentInk: String { AccentRepair.ink(on: accent) }
         /// The success colour.
         let ok: String
         /// The sixteen terminal colours, normal then bright.
@@ -127,14 +133,15 @@ struct AppLook: Decodable {
     }
 
     /// The theme to show: the review argument, else the account's chosen theme, else the
-    /// D390 default for this scheme. An account's accent override replaces the theme's.
+    /// D390 default for this scheme. An account's accent override replaces the theme's,
+    /// repaired to 4.5:1 against the page as on the web.
     func theme(for scheme: ColorScheme, account: AccountAppearance? = nil) -> Theme {
         let fallback = scheme == .dark ? "ink" : "paper"
         let chosen = account.flatMap { $0.themeChosen ? $0.colors : nil }
         let id = Self.argument("-AppearanceTheme") ?? chosen ?? fallback
         var theme = themes.first { $0.id == id } ?? themes.first { $0.id == fallback } ?? themes[0]
-        if let accent = account?.accent, Self.isColour(accent) {
-            theme.accent = accent
+        if let accent = Self.argument("-AppearanceAccent") ?? account?.accent, Self.isColour(accent) {
+            theme.accent = AccentRepair.repair(accent.lowercased(), on: theme.bg)
         }
         return theme
     }

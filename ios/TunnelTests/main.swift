@@ -1799,6 +1799,91 @@ func diagnosticJournalKeepsTimedRedactedLines() async {
     report.expect(after.first?.isNumber == true, "the cut falls on a line boundary")
 }
 
+/// The web's accent repair results for the five swatches and five extremes on six themes,
+/// from `packages/ui/src/theme-audit.ts` `repair(colour, theme.bg, 4.5)` (bun, 2026-12-10):
+/// accent, page, repaired accent, text colour on it.
+let webAccentRepairs: [(String, String, String, String)] = [
+    ("#527cda", "#0d0e10", "#527cda", "#000000"), // ink
+    ("#008686", "#0d0e10", "#0a8989", "#000000"), // ink
+    ("#46813b", "#0d0e10", "#4d8842", "#000000"), // ink
+    ("#a36a18", "#0d0e10", "#a86e1f", "#000000"), // ink
+    ("#ac5278", "#0d0e10", "#b85d83", "#000000"), // ink
+    ("#ff8800", "#0d0e10", "#ff8800", "#000000"), // ink
+    ("#ffff00", "#0d0e10", "#ffff00", "#000000"), // ink
+    ("#000080", "#0d0e10", "#4174eb", "#000000"), // ink
+    ("#ffffff", "#0d0e10", "#ffffff", "#000000"), // ink
+    ("#000000", "#0d0e10", "#000000", "#ffffff"), // ink
+    ("#527cda", "#f6f6f4", "#456dca", "#ffffff"), // paper
+    ("#008686", "#f6f6f4", "#007e7f", "#ffffff"), // paper
+    ("#46813b", "#f6f6f4", "#437e38", "#ffffff"), // paper
+    ("#a36a18", "#f6f6f4", "#9d640d", "#ffffff"), // paper
+    ("#ac5278", "#f6f6f4", "#ac5278", "#ffffff"), // paper
+    ("#ff8800", "#f6f6f4", "#bf4d00", "#ffffff"), // paper
+    ("#ffff00", "#f6f6f4", "#797300", "#ffffff"), // paper
+    ("#000080", "#f6f6f4", "#000080", "#ffffff"), // paper
+    ("#ffffff", "#f6f6f4", "#ffffff", "#000000"), // paper
+    ("#000000", "#f6f6f4", "#000000", "#ffffff"), // paper
+    ("#527cda", "#2e3440", "#6d9afb", "#000000"), // nord
+    ("#008686", "#2e3440", "#41abab", "#000000"), // nord
+    ("#46813b", "#2e3440", "#6eab63", "#000000"), // nord
+    ("#a36a18", "#2e3440", "#cb9046", "#000000"), // nord
+    ("#ac5278", "#2e3440", "#de7ea4", "#000000"), // nord
+    ("#ff8800", "#2e3440", "#ff8800", "#000000"), // nord
+    ("#ffff00", "#2e3440", "#ffff00", "#000000"), // nord
+    ("#000080", "#2e3440", "#09002b", "#ffffff"), // nord
+    ("#ffffff", "#2e3440", "#ffffff", "#000000"), // nord
+    ("#000000", "#2e3440", "#000000", "#ffffff"), // nord
+    ("#527cda", "#fdf6e3", "#456dca", "#ffffff"), // solarized-light
+    ("#008686", "#fdf6e3", "#007e7f", "#ffffff"), // solarized-light
+    ("#46813b", "#fdf6e3", "#437e38", "#ffffff"), // solarized-light
+    ("#a36a18", "#fdf6e3", "#9d650f", "#ffffff"), // solarized-light
+    ("#ac5278", "#fdf6e3", "#ac5278", "#ffffff"), // solarized-light
+    ("#ff8800", "#fdf6e3", "#bf4d00", "#ffffff"), // solarized-light
+    ("#ffff00", "#fdf6e3", "#797300", "#ffffff"), // solarized-light
+    ("#000080", "#fdf6e3", "#000080", "#ffffff"), // solarized-light
+    ("#ffffff", "#fdf6e3", "#ffffff", "#000000"), // solarized-light
+    ("#000000", "#fdf6e3", "#000000", "#ffffff"), // solarized-light
+    ("#527cda", "#011627", "#527cda", "#000000"), // owl-night
+    ("#008686", "#011627", "#148d8d", "#000000"), // owl-night
+    ("#46813b", "#011627", "#508c45", "#000000"), // owl-night
+    ("#a36a18", "#011627", "#ac7224", "#000000"), // owl-night
+    ("#ac5278", "#011627", "#bd6187", "#000000"), // owl-night
+    ("#ff8800", "#011627", "#ff8800", "#000000"), // owl-night
+    ("#ffff00", "#011627", "#ffff00", "#000000"), // owl-night
+    ("#000080", "#011627", "#4578ef", "#000000"), // owl-night
+    ("#ffffff", "#011627", "#ffffff", "#000000"), // owl-night
+    ("#000000", "#011627", "#000000", "#ffffff"), // owl-night
+    ("#527cda", "#f2ecbc", "#3d65c1", "#ffffff"), // kanagawa-lotus
+    ("#008686", "#f2ecbc", "#007676", "#ffffff"), // kanagawa-lotus
+    ("#46813b", "#f2ecbc", "#3b7630", "#ffffff"), // kanagawa-lotus
+    ("#a36a18", "#f2ecbc", "#955d00", "#ffffff"), // kanagawa-lotus
+    ("#ac5278", "#f2ecbc", "#a54b71", "#ffffff"), // kanagawa-lotus
+    ("#ff8800", "#f2ecbc", "#b64500", "#ffffff"), // kanagawa-lotus
+    ("#ffff00", "#f2ecbc", "#ffff2a", "#000000"), // kanagawa-lotus
+    ("#000080", "#f2ecbc", "#000080", "#ffffff"), // kanagawa-lotus
+    ("#ffffff", "#f2ecbc", "#ffffff", "#000000"), // kanagawa-lotus
+    ("#000000", "#f2ecbc", "#000000", "#ffffff"), // kanagawa-lotus
+]
+
+/// The phone repairs the person's accent exactly as the web does, colour for colour, and
+/// picks the same text colour for an accent fill.
+func theAccentIsRepairedAsOnTheWeb() async {
+    for (accent, page, repaired, ink) in webAccentRepairs {
+        let mine = AccentRepair.repair(accent, on: page)
+        report.expect(mine == repaired, "\(accent) on \(page): web \(repaired), phone \(mine)")
+        report.expect(AccentRepair.ink(on: mine) == ink, "text on \(mine): web \(ink)")
+    }
+    // Lightness alone cannot always reach the ratio, on the web too: black on a dark page,
+    // white on a light one, navy on Nord (stops at #09002b) and yellow on Solarized Light
+    // (#ffff2a). The web's picker warns about these; every other pick clears 4.5:1.
+    let short = webAccentRepairs.filter { AccentRepair.contrast($0.2, $0.1) < 4.5 }.map { "\($0.0) on \($0.1)" }
+    report.expect(short == ["#000000 on #0d0e10", "#ffffff on #f6f6f4", "#000080 on #2e3440", "#000000 on #2e3440",
+                            "#ffffff on #fdf6e3", "#000000 on #011627", "#ffff00 on #f2ecbc", "#ffffff on #f2ecbc"],
+                  "only the known unreachable picks stay under 4.5:1, got \(short)")
+    report.expect(AccentRepair.repair("#527cda", on: "#0d0e10") == "#527cda", "a passing accent is unchanged")
+    report.expect(AccentRepair.repair("red", on: "#0d0e10") == "red", "a non-hex value is left for the caller")
+}
+
 /// Every test this runner executes, by name, in order.
 let tests: [(String, () async -> Void)] = [
     ("diagnostics redact secrets", diagnosticsRedactSecrets),
@@ -1879,6 +1964,7 @@ let tests: [(String, () async -> Void)] = [
     ("an unchanged path keeps the backoff", anUnchangedPathKeepsTheBackoff),
     ("a path change restarts an attempt in flight", aPathChangeRestartsAnAttemptInFlight),
     ("a path change during open discards the connection", aPathChangeDuringOpenDiscardsTheConnection),
+    ("the accent is repaired as on the web", theAccentIsRepairedAsOnTheWeb),
 ]
 
 /// How many tests failed.
