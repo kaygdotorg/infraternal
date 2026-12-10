@@ -14,8 +14,6 @@ export interface AuthStart {
   recovery_words?: string | null;
   recovery_version?: number;
   options: { publicKey: Record<string, unknown> };
-  /** A second registration offer for the host, sent only before a server's first passkey. */
-  fallback_options?: { publicKey: Record<string, unknown> };
 }
 
 /** The signed-in browser identity and its optional layout-session binding. */
@@ -552,14 +550,13 @@ async function registerNewAccount(
 ): Promise<string> {
   const userId = canonicalUuid(start.user_id, "new account id");
   const recoveryWords = await generateRecoveryWords();
-  let prfInput: Uint8Array | undefined;
+  const publicKey = creationOptions(start.options.publicKey);
+  const prfInput = prfInputFrom(publicKey);
   let prf: Uint8Array | undefined;
   let dek: Uint8Array | undefined;
 
   try {
-    const offered = await createOffered(start);
-    const { created, publicKey } = offered;
-    prfInput = offered.prfInput;
+    const created = await navigator.credentials.create({ publicKey });
     if (!(created instanceof PublicKeyCredential)) throw new AuthError("Passkey registration was cancelled.");
     const creationOutputs = credentialOutputs(created);
     if (creationOutputs.prf?.enabled !== true) {
@@ -603,7 +600,7 @@ async function registerNewAccount(
   } finally {
     prf?.fill(0);
     dek?.fill(0);
-    prfInput?.fill(0);
+    prfInput.fill(0);
   }
 }
 
@@ -1030,28 +1027,6 @@ export async function post<Result = unknown>(action: string, body: unknown, head
   }
 }
 
-/**
- * Create the passkey a registration start offers. Before a server's first passkey it offers
- * its parent domain first and its host as `fallback_options` (the server's passkey domain
- * rules, #580). A browser refuses a parent that is a public suffix with a `SecurityError`
- * before it shows any prompt, so retrying with the host costs no extra tap. Any other error,
- * and a refusal with nothing to fall back to, is the caller's.
- */
-async function createOffered(start: AuthStart): Promise<{
-  created: Credential | null;
-  publicKey: PublicKeyCredentialCreationOptions;
-  prfInput: Uint8Array;
-}> {
-  const publicKey = creationOptions(start.options.publicKey);
-  try {
-    return { created: await navigator.credentials.create({ publicKey }), publicKey, prfInput: prfInputFrom(publicKey) };
-  } catch (error) {
-    if (!start.fallback_options || !(error instanceof DOMException) || error.name !== "SecurityError") throw error;
-    const fallback = creationOptions(start.fallback_options.publicKey);
-    return { created: await navigator.credentials.create({ publicKey: fallback }), publicKey: fallback, prfInput: prfInputFrom(fallback) };
-  }
-}
-
 function creationOptions(value: Record<string, unknown>): PublicKeyCredentialCreationOptions {
   const options = normalizePublicKey(value, true);
   const extensions = record(options.extensions, "registration extensions");
@@ -1356,7 +1331,7 @@ function canonicalUuid(value: unknown, name: string): string {
 
 /** Shares existing ceremony and crypto implementations with account-key workflows; binary handling stays here. */
 export const recoveryAuth = {
-  post, createOffered, creationOptions, requestOptions, copyBytes, base64url, decodeBase64url, toArrayBuffer, prfInputFrom, credentialOutputs, prfFrom, credentialPrf,
+  post, creationOptions, requestOptions, copyBytes, base64url, decodeBase64url, toArrayBuffer, prfInputFrom, credentialOutputs, prfFrom, credentialPrf,
   credentialProof, wrapDek, unwrapDek, requiredString, canonicalUuid,
   generateRecoveryWords, recoverySecrets, unwrapRecoveryDek,
 };
