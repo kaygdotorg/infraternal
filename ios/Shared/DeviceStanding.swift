@@ -69,16 +69,30 @@ extension MeshReport {
         status == .connected ? report : nil
     }
 
-    /// What the screen says at `status` until the extension reports, or nil when
-    /// the status says nothing new.
-    static func words(at status: TunnelStart.Status) -> (title: String, detail: String)? {
+    /// What the screen says about this iPhone's own mesh connection at `status`, until
+    /// the extension reports.
+    ///
+    /// Every status has words, the stopped ones too. iOS stops this tunnel without a reason
+    /// when another VPN connects (only one runs at a time), and the extension then has no
+    /// end to report. With no words for "disconnected", the row kept saying the tunnel was
+    /// on above a Connect button (#726, 2026-12-10). The extension's reason, when it has
+    /// one, still replaces these words after the stop.
+    ///
+    /// The words name whose connection it is. kayg, 2026-12-10: "saying "VPN on" is
+    /// misleading, it makes me feel like our VPN is connected while it's netbird is what's
+    /// connected." Never a bare "VPN on" or "VPN off" (TASTE).
+    static func words(at status: TunnelStart.Status) -> (title: String, detail: String) {
         switch status {
-        case .connected: ("VPN on", "Asking the VPN for its state.")
-        case .connecting: ("Connecting", "Starting the VPN.")
-        case .reasserting: ("Reconnecting", "The VPN is coming back.")
-        case .disconnected, .disconnecting, .invalid: nil
+        case .connected: ("Connected to your mesh", "Checking the server connection.")
+        case .connecting: ("Connecting to your mesh", "This iPhone is joining your mesh.")
+        case .reasserting: ("Reconnecting to your mesh", "The connection is coming back.")
+        case .disconnected, .disconnecting, .invalid: offWords
         }
     }
+
+    /// The words while this iPhone keeps a join and its mesh connection is off.
+    static let offWords: (title: String, detail: String) =
+        ("Not connected to your mesh", "Connect to reach your devices. No new approval is needed.")
 }
 
 /// The join this app knows the extension keeps. It holds no secret: the key and

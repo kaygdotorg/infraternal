@@ -1543,7 +1543,17 @@ func aReconnectingTunnelShowsNoOldReport() async {
         report.expect(MeshReport.current(old, at: status) == nil, "\(status) kept an old report")
     }
     report.expect(MeshReport.current(old, at: .connected) == old, "a current report was dropped")
-    report.expect(MeshReport.words(at: .reasserting)?.title == "Reconnecting", "no words")
+    report.expect(MeshReport.words(at: .reasserting).title == "Reconnecting to your mesh", "no words")
+    // iOS stops this tunnel without a reason when another VPN connects: the row must
+    // stop claiming it is on (#726, 2026-12-10).
+    for status in [TunnelStart.Status.disconnected, .disconnecting, .invalid] {
+        report.expect(MeshReport.words(at: status) == MeshReport.offWords, "\(status) kept the old words")
+    }
+    for status in [TunnelStart.Status.connected, .connecting, .reasserting, .disconnected, .disconnecting, .invalid] {
+        let words = MeshReport.words(at: status)
+        report.expect(!words.title.contains("VPN") && !words.detail.contains("VPN"),
+                      "\(status) says a bare VPN instead of whose connection it is")
+    }
 }
 
 /// A report that arrives after the tunnel left "connected", for another profile,

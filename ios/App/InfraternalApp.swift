@@ -226,8 +226,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         journal.note("disconnect asked")
         manager.connection.stopVPNTunnel()
         report = nil
-        status = "VPN off"
-        detail = "Connect to reach your devices. No new approval is needed."
+        (status, detail) = MeshReport.offWords
     }
 
     /// Asks the extension about its link and peers while the tunnel is up.
@@ -482,7 +481,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             let status = TunnelStart.Status(connection.status)
             journal.note("VPN status \(status)")
             report = MeshReport.current(report, at: status)
-            if kept != nil, !busy, let words = MeshReport.words(at: status) {
+            if kept != nil, !busy {
+                let words = MeshReport.words(at: status)
                 self.status = words.title
                 detail = words.detail
             }
@@ -531,12 +531,8 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             profileLoaded = true
             guard let connection = manager?.connection else { return }
             tunnelUp = Self.isUp(connection.status)
-            if tunnelUp {
-                status = "VPN on"
-                detail = "Asking the VPN for its state."
-            } else if kept != nil {
-                status = "VPN off"
-                detail = "Connect to reach your devices. No new approval is needed."
+            if kept != nil || tunnelUp {
+                (status, detail) = MeshReport.words(at: TunnelStart.Status(connection.status))
             }
             showTunnelEnd(of: connection)
         } catch {
