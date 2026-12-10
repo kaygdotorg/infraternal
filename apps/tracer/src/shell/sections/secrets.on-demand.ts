@@ -46,6 +46,8 @@ export function registerSecrets(registry: WindowRegistry, source: VaultSource, t
   });
   registry.register({
     section: "secrets", kind: "item", list: "items", title: "Secret", icon: lineIcon(ICONS.key),
+    // An item's list is its own vault's: the part of its reference before the slash.
+    listRef: (ref) => ref.slice(0, Math.max(0, ref.indexOf("/"))),
     route: {
       format: (ref) => ["vault", ...ref.split("/")],
       parse: (parts) => parts.length === 3 && parts[0] === "vault" && parts[1] && parts[2] ? `${parts[1]}/${parts[2]}` : undefined,
@@ -93,6 +95,34 @@ export function itemListCopyActions(source: VaultSource, itemRef: string, toast:
   return found ? copyActions(found.item, toast) : [];
 }
 
+/**
+ * The row of a Secrets list that `target` shows, or "" when it shows none of them. The vaults list's rows are vaults (an
+ * `items` page names its vault), and a vault's list rows are its items (an `item` page's ref is `<vault>/<item>`), so an item of
+ * another vault is not a row here.
+ */
+export function listRowOf(kind: "vaults" | "items", ref: string, target: WindowTarget): string {
+  if (kind === "vaults") return target.kind === "items" ? target.ref : "";
+  // Only a reference with a vault part before its slash: with none, `slice(0, -1)` would compare a cut-off copy of the reference.
+  const slash = target.ref.indexOf("/");
+  return target.kind === "item" && slash > 0 && target.ref.slice(0, slash) === ref ? target.ref.slice(slash + 1) : "";
+}
+
+/** A list's choice: the row the shell last named, whether its page is open beside the list, and the row holding the keys. */
+export interface ListChoice { chosen: string; open: boolean; keys: string }
+
+/**
+ * What a list does when the shell names the page beside it: `next` is the row that page shows ("" when it shows none of this
+ * list's rows) and `open` whether a page is open there at all. A new choice, or one whose page opens, takes the keys; anything
+ * else leaves them where the person has them now. A page that shows none of the rows keeps the last choice but fills nothing.
+ */
+export function chooseRow(before: ListChoice, next: string, open: boolean): ListChoice {
+  const moved = next !== "" && next !== before.chosen;
+  const chosen = next || before.chosen;
+  const chosenOpen = open && next !== "";
+  // `chosenOpen`, not `open`: a page open beside the list that shows none of its rows is no reason to pull the keys back.
+  return { chosen, open: chosenOpen, keys: moved || chosenOpen ? chosen : before.keys };
+}
+
 /** One list page: every vault, or the items of the vault named by `ref`. A tap on a phone and a press or arrow on a wide screen both open the row beside. */
 function mountList(context: ViewContext, source: VaultSource, toast: ToastController, kind: "vaults" | "items", ref: string): MountedView {
   const { body, signal } = context;
@@ -105,8 +135,14 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
   /** The page a row opens. An item's reference is its vault and its own id, so a row of the items list adds the vault. */
   const child = (id: string): WindowTarget => kind === "vaults" ? { section: "secrets", kind: "items", ref: id } : { section: "secrets", kind: "item", ref: `${ref}/${id}` };
   const open = (id: string): void => context.open(child(id), "follow");
+  const rowOf = (target: WindowTarget): string => listRowOf(kind, ref, target);
+  /** The list's choice as the shell last said (it outranks the first row for the keys), and whether its page is open beside. */
+  let chosen = "";
+  let chosenOpen = false;
   const list = createGroupedList({
     label: kind === "vaults" ? "Vaults" : "Secrets in this vault", stage: context.stage,
+    // A row is filled only while its page is open beside the list (the shell says which through setChosen).
+    fillMarkedOnly: true,
     onSelect: (id, from) => { if (from === "pointer" || !matchMedia("(max-width: 639px)").matches) open(id); },
     onOpen: open, onExit: (direction) => { if (direction === "right" && list.selected) open(list.selected); },
     actions: (id) => {
@@ -115,8 +151,11 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
     },
   });
   body.append(status, retry, list.root);
-  /** Reads only the source; when the vault goes away its rows go at once. */
-  const update = (): void => {
+  /**
+   * Reads only the source; when the vault goes away its rows go at once. `keys` moves the keys to that row (a new choice from the
+   * shell); otherwise they stay where the person left them.
+   */
+  const update = (keys = ""): void => {
     const state = source.status();
     retry.hidden = state !== "error";
     // Only a ready source names its vaults: a locked one may still hold them in memory, and its name must go with its rows.
@@ -131,11 +170,25 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
           : kind === "items" && !vault ? "This vault is unavailable."
             : !items.length ? kind === "vaults" ? "No vaults yet." : "Nothing in this vault yet." : "";
     status.hidden = status.textContent === "";
-    list.set(items.length ? [{ id: kind, items }] : [], list.selected || items[0]?.id || "");
+    list.set(items.length ? [{ id: kind, items }] : [], keys || list.selected || chosen || items[0]?.id || "");
+    list.mark(chosenOpen ? chosen : "");
   };
-  const off = source.onChange(update);
+  const off = source.onChange(() => update());
   update();
-  return { focus: list.focus, dispose: () => { off(); list.dispose(); } };
+  return {
+    focus: list.focus,
+    // Repainted through `update`, not `list.select`: select scrolls the row into view, which would also slide the window strip
+    // sideways when the shell, not the person, moved the choice.
+    setChosen(target, open) {
+      const next = target ? rowOf(target) : "";
+      if (next === chosen && open === chosenOpen) return;
+      const after = chooseRow({ chosen, open: chosenOpen, keys: list.selected }, next, open);
+      chosen = after.chosen;
+      chosenOpen = after.open;
+      update(after.keys);
+    },
+    dispose: () => { off(); list.dispose(); },
+  };
 }
 
 /** One item: its fields in the shared field list, its record as facts, with Reveal, Add field and Edit in the window's actions. */

@@ -565,7 +565,7 @@ export function createItemFields(options: ItemFieldsOptions): ItemFields {
         const dismissed = adder === popover && !picked;
         if (adder === popover) adder = undefined;
         if (dismissed && anchor.isConnected) anchor.focus({ preventScroll: true });
-      }, { label: "Add field", align: "start", side: "below" });
+      }, { label: "Add field", align: "start" });
       adder = popover;
     });
   }

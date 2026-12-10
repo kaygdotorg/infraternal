@@ -8,11 +8,11 @@
  */
 import { expect, test, type Page } from "playwright/test";
 
-/** Opens the shell at `hash` in a fresh mock session. */
-async function open(page: Page, hash: string): Promise<void> {
+/** Opens the shell at `hash` in a fresh mock session, in the Ink look unless `theme` names another. */
+async function open(page: Page, hash: string, theme: "ink" | "paper" = "ink"): Promise<void> {
   await page.goto("about:blank");
   await page.request.post("/__mock/reset");
-  await page.goto(`/?mock=1&proto=product&fresh=1&theme=ink${hash}`);
+  await page.goto(`/?mock=1&proto=product&fresh=1&theme=${theme}${hash}`);
   await expect(page.locator(".sh-root").first()).toBeVisible({ timeout: 20_000 });
 }
 
@@ -592,3 +592,305 @@ test("a QR drawn while an older one still loads shows one code, not two (#830)",
   await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   expect(await view.locator(".ui-field-qr").count()).toBe(1);
 });
+
+for (const width of [1440, 1000]) {
+  test(`a deep link to an item opens its own vault's list beside it, at ${width} px (#830)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await open(page, "#/secrets/vault/personal/mail");
+    await expect(shown(page).getByText("Recovery phone", { exact: true })).toBeVisible();
+    // The list beside the item is the item's vault, with its rows: never a list with no vault in it.
+    await expect(shown(page).getByText("Bank", { exact: true })).toBeVisible();
+    await expect(page.getByText("This vault is unavailable.")).toHaveCount(0);
+  });
+
+  test(`a window opened from a list is scrolled fully into view, so its actions can be pressed, at ${width} px (#830)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await open(page, "#/secrets");
+    await shown(page).getByText("Personal", { exact: true }).first().click();
+    await shown(page).getByText("Mail", { exact: true }).first().click();
+    const item = page.locator(".sh-root .ui-window:visible", { hasText: "Recovery phone" });
+    await expect(item).toBeVisible();
+    // The strip's scroll may glide: wait for the window to come to rest inside the screen.
+    await expect.poll(async () => item.evaluate((element) => {
+      const box = element.getBoundingClientRect();
+      return box.left >= -0.5 && box.right <= innerWidth + 0.5;
+    })).toBe(true);
+    // A person's press reaches Edit: no script click.
+    await item.getByRole("button", { name: "Edit", exact: true }).click({ timeout: 5_000 });
+    await expect(page.getByLabel("Value of Username")).toBeVisible();
+  });
+}
+
+test("a note that takes its own lines keeps its label in the same column as the other labels (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  const left = async (name: string) => fieldRow(page, name).locator(".ui-kv-key").evaluate((key) => key.getBoundingClientRect().left);
+  await expect(fieldRow(page, "Security notes")).toHaveAttribute("data-long", "");
+  const label = await left("Username");
+  expect(Math.abs((await left("Security notes")) - label)).toBeLessThanOrEqual(0.5);
+  // The note's text starts under its label, at the same edge.
+  const text = await fieldRow(page, "Security notes").locator(".ui-kv-value").evaluate((value) => value.getBoundingClientRect().left);
+  expect(Math.abs(text - label)).toBeLessThanOrEqual(0.5);
+});
+
+for (const size of [{ width: 1440, height: 900, touch: false }, { width: 393, height: 852, touch: true }]) {
+  // TASTE: a row that wraps keeps the space of its one-line form. The note's label sits as far below the row's top, and
+  // its last line as far above the row's bottom, as a one-line row's label sits below its top.
+  test(`at ${size.width} px a note that takes its own lines keeps a one-line row's space above its label and below its text (#830)`, async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: size.width, height: size.height }, hasTouch: size.touch, isMobile: size.touch });
+    const page = await context.newPage();
+    await open(page, "#/secrets/vault/personal/mail");
+    await expect(fieldRow(page, "Security notes")).toHaveAttribute("data-long", "");
+    // Measured on the text, not the boxes: the label's text box carries its press tint's padding, so a box edge is not
+    // where its line starts. Above = the row's top to the label's first line; below = the value's last line to the row's bottom.
+    const gaps = (name: string) => fieldRow(page, name).evaluate((row) => {
+      const lines = (element: Element) => { const range = document.createRange(); range.selectNodeContents(element); return [...range.getClientRects()].filter((rect) => rect.height > 0); };
+      const box = row.getBoundingClientRect();
+      const label = lines(row.querySelector(".ui-kv-key .ui-kv-text")!);
+      const value = lines(row.querySelector(".ui-kv-value .ui-kv-text")!);
+      return { above: label[0]!.top - box.top, below: box.bottom - value.at(-1)!.bottom, height: box.height };
+    });
+    const one = await gaps("Username");
+    const note = await gaps("Security notes");
+    expect(note.height, "the note is taller than a one-line row").toBeGreaterThan(one.height);
+    expect(one.above, "a one-line row has space above its label").toBeGreaterThan(0);
+    expect(Math.abs(note.above - one.above), `above: note ${JSON.stringify(note)}, one-line ${JSON.stringify(one)}`).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(note.below - one.below), `below: note ${JSON.stringify(note)}, one-line ${JSON.stringify(one)}`).toBeLessThanOrEqual(0.5);
+    await context.close();
+  });
+}
+
+test("the Add field menu near the bottom of its window shows every row inside the window and the screen (#830)", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const add = page.locator(".ui-field-add");
+  // Add field at the window's lower edge: the room under it is far less than the menu.
+  await add.evaluate((element) => element.scrollIntoView({ block: "end" }));
+  await add.click();
+  const menu = page.getByRole("menu", { name: "Add field" });
+  await expect(menu.getByRole("menuitem").first()).toBeVisible();
+  const box = await menu.evaluate((element) => {
+    const own = element.getBoundingClientRect(), frame = element.closest(".ui-window")!.getBoundingClientRect();
+    return { top: own.top, bottom: own.bottom, scroll: element.scrollHeight, client: element.clientHeight, frameTop: frame.top, frameBottom: frame.bottom, view: innerHeight };
+  });
+  // Every row is shown: the menu is not cut to a scrolling sliver.
+  expect(box.scroll).toBeLessThanOrEqual(box.client + 1);
+  expect(box.top).toBeGreaterThanOrEqual(box.frameTop);
+  expect(box.bottom).toBeLessThanOrEqual(Math.min(box.frameBottom, box.view));
+});
+
+/** Records every scroll the window strip is asked for, with its behaviour, from now on. */
+async function watchStripScrolls(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const strip = document.querySelector<HTMLElement>(".sh-window-strip")!;
+    const calls: string[] = [];
+    (window as unknown as { __stripScrolls: string[] }).__stripScrolls = calls;
+    const own = strip.scrollTo.bind(strip);
+    strip.scrollTo = ((options?: ScrollToOptions | number, y?: number) => {
+      calls.push(typeof options === "object" ? String(options.behavior ?? "auto") : "auto");
+      return typeof options === "object" ? own(options) : own(options ?? 0, y ?? 0);
+    }) as typeof strip.scrollTo;
+  });
+}
+/** The strip scrolls recorded since `watchStripScrolls`, each as its behaviour ("smooth", "instant" or "auto"). */
+const stripScrolls = (page: Page) => page.evaluate(() => (window as unknown as { __stripScrolls: string[] }).__stripScrolls);
+/** How far the window strip is scrolled sideways, in CSS pixels. */
+const stripLeft = (page: Page) => page.locator(".sh-window-strip").evaluate((strip) => strip.scrollLeft);
+
+test("a row chosen while its window is already in view does not move the strip (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await open(page, "#/secrets");
+  await shown(page).getByText("Personal", { exact: true }).first().click();
+  await shown(page).getByText("Mail", { exact: true }).first().click();
+  const item = page.locator(".sh-root .ui-window:visible", { hasText: "Recovery phone" });
+  await expect.poll(() => item.evaluate((element) => element.getBoundingClientRect().right <= innerWidth + 0.5)).toBe(true);
+  const before = await stripLeft(page);
+  await watchStripScrolls(page);
+  // The item window is whole on screen: choosing another row shows it in that same window, and the strip stays put.
+  await shown(page).getByText("Bank", { exact: true }).first().click();
+  await expect(shown(page).getByText("kayg@example.com", { exact: true }).last()).toBeVisible();
+  expect(await stripScrolls(page)).toEqual([]);
+  expect(await stripLeft(page)).toBe(before);
+});
+
+test("arrowing through a list reveals its choice without a smooth scroll (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await open(page, "#/secrets");
+  await shown(page).getByText("Personal", { exact: true }).first().click();
+  await shown(page).getByText("Mail", { exact: true }).first().click();
+  const item = page.locator(".sh-root .ui-window:visible", { hasText: "Recovery phone" });
+  await expect.poll(() => item.evaluate((element) => element.getBoundingClientRect().right <= innerWidth + 0.5)).toBe(true);
+  // Back to the start of the row, so the item window is partly off screen and the next choice must be revealed.
+  await page.locator(".sh-window-strip").evaluate((strip) => strip.scrollTo({ left: 0, behavior: "instant" }));
+  await expect.poll(() => stripLeft(page)).toBe(0);
+  await expect.poll(() => item.evaluate((element) => element.getBoundingClientRect().right > innerWidth + 0.5)).toBe(true);
+  await watchStripScrolls(page);
+  await page.keyboard.press("ArrowDown");
+  const bank = page.locator(".sh-root .ui-window:visible", { has: page.locator(".ui-window-title", { hasText: "Bank" }) });
+  await expect(bank).toBeVisible();
+  // A key's result is shown at once (TASTE: keyboard actions never animate): revealed, never with a smooth scroll.
+  await expect.poll(() => bank.evaluate((element) => element.getBoundingClientRect().right <= innerWidth + 0.5)).toBe(true);
+  expect(await stripScrolls(page)).not.toContain("smooth");
+});
+
+/** The rows each visible list window draws with the selection fill, by window title, and the sidebar's lit row. */
+async function choices(page: Page): Promise<{ lists: Record<string, string[]>; sidebar: string[] }> {
+  return page.evaluate(() => {
+    const lists: Record<string, string[]> = {};
+    for (const frame of document.querySelectorAll<HTMLElement>(".sh-root .ui-window")) {
+      if (!frame.checkVisibility() || !frame.querySelector(".ui-grouped-list")) continue;
+      const title = frame.querySelector(".ui-window-title")?.textContent?.trim() ?? "";
+      lists[title] = [...frame.querySelectorAll('.ui-grouped-list .ui-grouped-row[data-selected="true"]')].map((row) => row.querySelector(".ui-grouped-title")?.textContent?.trim() ?? "");
+    }
+    const sidebar = [...document.querySelectorAll(".sh-sidebar [aria-current]")].map((row) => row.textContent?.trim() ?? "");
+    return { lists, sidebar };
+  });
+}
+
+for (const theme of ["ink", "paper"] as const) {
+  test(`moving between items of two vaults by address keeps one list, its open item chosen, and the vault lit (${theme}, #830)`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await open(page, "#/secrets/vault/personal/mail", theme);
+    await expect(shown(page).getByText("Recovery phone", { exact: true })).toBeVisible();
+    const titles = () => page.locator(".sh-root .ui-window:visible .ui-window-title").allTextContents();
+    await page.evaluate(() => { location.hash = "#/secrets/vault/team/dns"; });
+    await expect(shown(page).getByText("ops@example.com", { exact: true }).last()).toBeVisible();
+    await expect.poll(titles).toEqual(["Secrets → Team", "Team → DNS account"]);
+    // The list lights the item open beside it, and only that one, and the sidebar lights the vault, not the section.
+    await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Team": ["DNS account"] }, sidebar: ["Team"] });
+    await page.goBack();
+    await expect(shown(page).getByText("Recovery phone", { exact: true })).toBeVisible();
+    await expect.poll(titles).toEqual(["Secrets → Personal", "Personal → Mail"]);
+    await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Personal": ["Mail"] }, sidebar: ["Personal"] });
+  });
+}
+
+test("a deep link to an item that is not its vault's first lights that item and its vault (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/team/dns");
+  await expect(shown(page).getByText("ops@example.com", { exact: true }).last()).toBeVisible();
+  await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Team": ["DNS account"] }, sidebar: ["Team"] });
+  // Back within one vault moves the light with the item, though the list window stays.
+  await page.evaluate(() => { location.hash = "#/secrets/vault/team/oncall"; });
+  await page.goBack();
+  await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Team": ["DNS account"] }, sidebar: ["Team"] });
+});
+
+/** The title of the row in each visible list that holds the keys' tab stop (the roving `tabindex="0"`). */
+async function tabStops(page: Page): Promise<string[]> {
+  return page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".sh-root .ui-window .ui-grouped-list .ui-grouped-row")]
+    .filter((row) => row.checkVisibility() && (row.firstElementChild as HTMLElement | null)?.tabIndex === 0)
+    .map((row) => row.querySelector(".ui-grouped-title")?.textContent?.trim() ?? ""));
+}
+
+test("on a phone, Back from an item leaves no row filled and the keys on the row it came from (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 393, height: 852 });
+  // From the list, so Back has a list to return to: a deep link straight to an item pushes no list entry on a phone.
+  await open(page, "#/secrets/vault/personal");
+  await shown(page).getByText("Bank", { exact: true }).click();
+  await expect(page).toHaveURL(/#\/secrets\/vault\/personal\/bank$/);
+  await page.evaluate(() => { location.hash = "#/secrets/vault/team/dns"; });
+  await expect(shown(page).getByText("ops@example.com", { exact: true }).last()).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(/#\/secrets\/vault\/personal\/bank$/);
+  await page.goBack();
+  await expect(page).toHaveURL(/#\/secrets\/vault\/personal$/);
+  await expect(shown(page).getByText("Mail", { exact: true })).toBeVisible();
+  // Nothing is open beside the list, so no row carries the selection fill (TASTE "One selection mark"); an empty page fails here too.
+  await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Personal": [] }, sidebar: ["Personal"] });
+  // The keys rest on the row the person came back from, so Tab and the arrows go on from there.
+  await expect.poll(() => tabStops(page)).toEqual(["Bank"]);
+});
+
+test("closing the item beside a list leaves no row filled and the keys on that row (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  await shown(page).getByText("Bank", { exact: true }).click();
+  // The vaults list beside it keeps Personal lit throughout: its choice, the Personal list, stays open.
+  await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets": ["Personal"], "Secrets → Personal": ["Bank"] }, sidebar: ["Personal"] });
+  const item = page.locator(".sh-root .ui-window:visible", { has: page.locator(".ui-window-title", { hasText: "Bank" }) });
+  await item.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page.locator(".sh-root .ui-window:visible .ui-window-title")).toHaveText(["Secrets", "Secrets → Personal"]);
+  await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets": ["Personal"], "Secrets → Personal": [] }, sidebar: ["Personal"] });
+  await expect.poll(() => tabStops(page)).toEqual(["Personal", "Bank"]);
+});
+
+test("a hovered row still tints, and an arrow key marks the next row in its first frame (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  const row = (title: string) => page.locator(".sh-root .ui-window:visible .ui-grouped-row", { has: page.locator(".ui-grouped-title", { hasText: title }) }).first();
+  await expect(row("Mail")).toHaveAttribute("data-selected", "true");
+  // The pointer's hover tint is untouched: a row that is not open turns the hover colour, not the selection fill.
+  const fill = await row("Mail").evaluate((element) => getComputedStyle(element).backgroundColor);
+  await row("Forge").hover();
+  await expect.poll(() => row("Forge").evaluate((element) => getComputedStyle(element).backgroundColor)).not.toMatch(/rgba\(0, 0, 0, 0\)/);
+  expect(await row("Forge").evaluate((element) => getComputedStyle(element).backgroundColor)).not.toBe(fill);
+  await page.mouse.move(1430, 890);
+  // A key's choice opens beside at once, and its row is marked in the first frame after the key, not after the window opens.
+  // (The fill colour itself still fades in on the shared row transition, as it did before this change; reported on #830.)
+  await row("Mail").locator(".ui-grouped-leaf").focus();
+  await page.keyboard.press("ArrowDown");
+  const after = await row("Bank").evaluate((bank) => new Promise<string | undefined>((done) => requestAnimationFrame(() => done(bank.dataset.selected))));
+  expect(after).toBe("true");
+  await expect(row("Mail")).toHaveAttribute("data-selected", "false");
+});
+
+
+test("a menu that opens above its anchor grows from the anchor's side (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const add = page.locator(".ui-field-add");
+  await add.evaluate((element) => element.scrollIntoView({ block: "end" }));
+  // The open motion is read where it ends up, not after it has run: on a loaded host 200 ms is gone before a read comes back.
+  await page.evaluate(() => {
+    const motions = new Map<Element, Animation>();
+    (window as unknown as { popoverMotions: Map<Element, Animation> }).popoverMotions = motions;
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (this: Element, ...args: Parameters<Element["animate"]>) {
+      const animation = animate.apply(this, args);
+      if (this.classList.contains("ui-anchored-popover") && !motions.has(this)) { animation.pause(); motions.set(this, animation); }
+      return animation;
+    };
+  });
+  await add.click();
+  const menu = page.getByRole("menu", { name: "Add field" });
+  await expect(menu.getByRole("menuitem").first()).toBeAttached();
+  const placed = await menu.evaluate((element) => {
+    const anchor = document.querySelector(".ui-field-add")!.getBoundingClientRect();
+    const popover = element.closest(".ui-anchored-popover") ?? element;
+    const motion = (window as unknown as { popoverMotions: Map<Element, Animation> }).popoverMotions.get(popover);
+    const start = String((motion?.effect as KeyframeEffect | undefined)?.getKeyframes()[0]?.transform ?? "");
+    motion?.finish();
+    return { above: popover.getBoundingClientRect().bottom <= anchor.top, start };
+  });
+  expect(placed.above).toBe(true);
+  // Above its anchor, it starts a little lower (toward the anchor) and rises into place.
+  expect(placed.start).toMatch(/translateY\(4px\)/);
+});
+
+for (const width of [393, 320]) {
+  // A save on a phone announces itself with the shared toast; the toast must sit above the window bar, never across it.
+  test(`on a ${width} px phone, the Saved toast stays clear of the window bar and its title (#830)`, async ({ browser }) => {
+    const context = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width, height: 852 } });
+    const page = await context.newPage();
+    await open(page, "#/secrets/vault/personal/forge");
+    await fieldRow(page, "Username").getByRole("button", { name: "Actions for Username" }).tap();
+    await page.getByRole("menuitem", { name: "Edit", exact: true }).tap();
+    await page.getByLabel("Value of Username").fill("phone-edit");
+    await page.locator(".sh-edit-bar").getByRole("button", { name: "Save" }).tap();
+    const toast = page.locator(".ui-toast", { hasText: "Saved." }).first();
+    await expect(toast).toBeVisible();
+    const title = page.locator(".sh-accessory .sh-dock-name");
+    await expect(title).toBeVisible();
+    // Read once the toast has settled, so the boxes are its resting place rather than a frame of its entrance.
+    await expect.poll(() => toast.evaluate((element) => element.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length)).toBe(0);
+    const [note, name, bar] = await Promise.all([toast.boundingBox(), title.boundingBox(), page.locator(".sh-accessory").boundingBox()]);
+    const meets = (a: NonNullable<typeof note>, b: NonNullable<typeof note>) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+    expect(meets(note!, name!), `toast ${JSON.stringify(note)} over title ${JSON.stringify(name)}`).toBe(false);
+    expect(meets(note!, bar!), `toast ${JSON.stringify(note)} over window bar ${JSON.stringify(bar)}`).toBe(false);
+    await context.close();
+  });
+}

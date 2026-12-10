@@ -18,7 +18,7 @@ import { arrangeActions, neighbour } from "./window-arrange";
 import { followPaletteViewport, keyboardUp } from "./palette-viewport";
 import type { ShellDestination, ShellLayout, ShellPlace, ShellWindow } from "./layout";
 import type { WindowPlacement, WindowRegistry, WindowTarget } from "./registry";
-import { formatAddress, parseAddress, type ShellAddress } from "./route";
+import { formatAddress, listAddress, parseAddress, type ShellAddress } from "./route";
 import { createShellSidebar, type RowSource } from "./sidebar";
 import type { ShellStrip } from "./window-strip.on-demand";
 
@@ -188,6 +188,8 @@ export function mountShell(options: ShellOptions): Shell {
   const depth = (): number => history.state?.shellHistory === historyId ? history.state.shellDepth ?? 0 : 0;
   let arrangementKey = "";
   const slots = new Map<string, Slot>();
+  /** Each list's last choice this session, by the list's own target, so a list shown again keeps the keys on it (#830). */
+  const lastChoice = new Map<string, WindowTarget>();
   const listeners = new Set<() => void>();
   const destinations = new Map<string, ShellAddress>();
   /** The product's own data for each sidebar row, by the same id. */
@@ -307,7 +309,10 @@ export function mountShell(options: ShellOptions): Shell {
       });
       if ("section" in place && place.section === id && target) {
         const hash = formatAddress(registry, { section: id, target });
+        // A choice with no row of its own (an item) lights the row of the list it belongs to (its vault), as the list does.
+        const parent = listAddress(registry, id, target);
         if (hash && navigationRows.has(hash)) active = hash;
+        else if (parent && navigationRows.has(parent)) active = parent;
         else {
           // A list lights the row of the choice that its window beside shows.
           const chosen = layout.active().columns.flatMap((column) => column.windows).find((item) => registry.get(item.target)?.list === target.kind)?.target ?? target;
@@ -390,10 +395,20 @@ export function mountShell(options: ShellOptions): Shell {
     layout.commit({ type: "open", place: "section" in address ? { section: address.section } : { workspace: address.workspace } });
     if ("section" in address) {
       const target = address.target ?? landing(address.section);
-      const list = target && !narrow.matches ? registry.get(target)?.list : undefined;
+      const definition = target && !narrow.matches ? registry.get(target) : undefined;
+      const list = definition?.list;
       if (target && list) {
-        const lists = layout.active().columns.flatMap((column) => column.windows).find((item) => item.target.kind === list);
-        if (lists) edit({ type: "focus", id: lists.id }); else open({ section: target.section, kind: list, ref: "" });
+        // The list this choice belongs to: a nested list (a vault's items) is named by the choice's own reference, so a deep
+        // link to an item opens that vault's list beside it, not an empty list with no vault (#830).
+        const listTarget: WindowTarget = { section: target.section, kind: list, ref: definition?.listRef?.(target.ref) ?? "" };
+        // One list of a kind at a time, as `follow` keeps one choice: a list of this kind already open is reused, and shows the
+        // new list in place when it is another one (another vault), so moving between vaults by address, Back or Forward never
+        // leaves the old list behind as a column of its own. Only with no such list does a new one open.
+        const lists = layout.active().columns.flatMap((column) => column.windows).find((item) => item.target.section === listTarget.section && item.target.kind === listTarget.kind);
+        if (lists) {
+          edit({ type: "focus", id: lists.id });
+          if (!sameTarget(lists.target, listTarget)) layout.replaceTarget(lists.id, listTarget, registry.get(listTarget)?.persist !== false);
+        } else open(listTarget);
         follow(target);
         const child = layout.active().columns.flatMap((column) => column.windows).find((item) => sameTarget(item.target, target));
         if (child) focus(child.id);
@@ -439,6 +454,12 @@ export function mountShell(options: ShellOptions): Shell {
       if (list && child) layout.commit({ type: "arrange", place: layout.current().current, operation: { type: "resize", divider: { type: "columns", first: list.id, second: child.id }, first: 0.3, second: 0.5 } });
     }
     if (from) edit({ type: "focus", id: from });
+    // The choice is what the person asked to see: bring its window fully on screen, even where the row is wider than the screen
+    // (a third column at 1000 px opened 150 px past the edge, with its actions out of reach, #830). The list keeps the keys.
+    // A window already whole on screen does not move the row, and a choice made with the keys is shown at once, without a
+    // smooth scroll (TASTE: keyboard actions never animate).
+    const chosen = layout.active().columns.flatMap((column) => column.windows).find((item) => sameTarget(item.target, target));
+    if (chosen) strip.reveal(chosen.id, !triggeredByKeyboard());
     writeAddress(true);
   };
 
@@ -564,6 +585,22 @@ export function mountShell(options: ShellOptions): Shell {
       }, frameActions(item.id));
       const pill = frame.root.querySelector<HTMLElement>(".ui-window-pill")!;
       slots.set(item.id, { item, frame, offTitle: strip.bindTitle(pill, item.id) });
+    }
+    // Each list hears its choice: the window beside it whose definition names this list's kind and, for a nested list, this
+    // list's reference, or else the last such page shown in this session (closed, or left with Back on a phone). A list swapped
+    // in place or reached by address, Back or Forward fills only a row that is open, and keeps the keys on its last choice (#830).
+    const listKey = (target: WindowTarget): string => `${target.section}\n${target.kind}\n${target.ref}`;
+    for (const item of windows) {
+      const definition = registry.get(item.target);
+      if (definition?.list) lastChoice.set(listKey({ section: item.target.section, kind: definition.list, ref: definition.listRef?.(item.target.ref) ?? "" }), item.target);
+    }
+    for (const slot of slots.values()) {
+      const own = slot.item.target;
+      const beside = windows.find((item) => {
+        const definition = registry.get(item.target);
+        return item.target.section === own.section && definition?.list === own.kind && (definition.listRef?.(item.target.ref) ?? "") === own.ref;
+      });
+      slot.frame.choose(beside?.target ?? lastChoice.get(listKey(own)), Boolean(beside));
     }
     // Deactivate the old terminal before the new one takes the common input tray.
     const covering = arrangement.maximised;

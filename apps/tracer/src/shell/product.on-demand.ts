@@ -277,7 +277,9 @@ export async function mountProductShell(services: ProductShellServices, isCurren
     quickPeek: (progress) => quick?.peek(progress),
     quickSettle: (open, velocity) => quick?.settle(open, velocity),
     resized(px) {
-      mounted.root.style.setProperty("--sh-dock-height", `${px}px`);
+      // Set on the stage, not the shell root: the shared toast stack is the stage's own child (core-screen) and has to read
+      // the dock's height to stand above it. Everything inside the shell root inherits the same value.
+      core.stage.style.setProperty("--sh-dock-height", `${px}px`);
       // What stands over the content changed, so the windows' edges place themselves again.
       core.stage.dispatchEvent(new Event("sh:edges"));
     },

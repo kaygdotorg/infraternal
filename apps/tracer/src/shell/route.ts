@@ -18,6 +18,18 @@ export function suffixRoute(prefix: readonly string[], ref: "none" | "required" 
   };
 }
 
+/**
+ * The address of the list that `target` is a choice of, inside `section`: what the sidebar lights for a choice with no row of
+ * its own (an item lights its vault). Undefined when the target's kind names no list.
+ */
+export function listAddress(registry: WindowRegistry, section: string, target: WindowTarget): string | undefined {
+  // A window of another section (opened beside from elsewhere) names no list here, even where this section has one of that kind.
+  if (target.section !== section) return undefined;
+  const definition = registry.get(target);
+  if (!definition?.list) return undefined;
+  return formatAddress(registry, { section, target: { section, kind: definition.list, ref: definition.listRef?.(target.ref) ?? "" } });
+}
+
 /** Writes an address using one encoding pass per segment. Undefined marks an unavailable or transient target. */
 export function formatAddress(registry: WindowRegistry, address: ShellAddress): string | undefined {
   if ("workspace" in address) {

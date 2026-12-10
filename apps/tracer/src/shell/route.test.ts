@@ -2,7 +2,7 @@
 /** Route tests cover reference identity, section registration and exact suffix matching. */
 import { expect, test } from "bun:test";
 import { createWindowRegistry } from "./registry";
-import { formatAddress, parseAddress, suffixRoute } from "./route";
+import { formatAddress, listAddress, parseAddress, suffixRoute } from "./route";
 
 /** Provides two live-route shapes and an unaddressable action. */
 function registry() {
@@ -38,4 +38,17 @@ test("a workspace can open to a stable window slot", () => {
   const hash = formatAddress(views, address);
   expect(hash).toBe("#/workspaces/work/window/win");
   expect(parseAddress(views, hash!)).toEqual(address);
+});
+
+test("a choice's list address stays in its own section: a window from another section lights nothing there (#830)", () => {
+  const views = createWindowRegistry();
+  const mount = () => ({ dispose() {} });
+  views.register({ section: "secrets", kind: "items", title: "Vault", icon: "", route: suffixRoute(["vault"], "required"), mount });
+  views.register({ section: "secrets", kind: "item", title: "Item", icon: "", list: "items", listRef: (ref) => ref.slice(0, Math.max(0, ref.indexOf("/"))), route: suffixRoute(["item"], "required"), mount });
+  views.register({ section: "mesh", kind: "items", title: "Nodes", icon: "", route: suffixRoute(["vault"], "required"), mount });
+  const item = { section: "secrets", kind: "item", ref: "team/dns" };
+  expect(listAddress(views, "secrets", item)).toBe("#/secrets/vault/team");
+  // Shown in the Mesh section (a window opened beside from elsewhere), it names no list there, though Mesh has a list of that kind.
+  expect(listAddress(views, "mesh", item)).toBeUndefined();
+  expect(listAddress(views, "secrets", { section: "secrets", kind: "items", ref: "team" })).toBeUndefined();
 });
