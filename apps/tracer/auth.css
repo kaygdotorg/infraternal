@@ -225,7 +225,9 @@
   transition: transform var(--t-press) var(--ease-out), opacity var(--t-pop) var(--ease-out);
 }
 .auth-primary:active { transform: scale(var(--ui-press-scale-soft)); }
-.auth-primary[disabled] { transform: none; opacity: 0.35; cursor: default; }
+/* Disabled through the shared disabled tokens (packages/ui styles.css, TASTE 56, #853): no fill, a 1 px edge at 3:1, the label at 4.5:1.
+   An opacity fade put the label near 2:1. */
+.auth-primary[disabled] { transform: none; background: var(--ui-disabled-fill); box-shadow: inset 0 0 0 1px var(--ui-disabled-edge); color: var(--ui-disabled-text); cursor: default; }
 .auth-primary svg { width: 1.125rem; height: 1.125rem; flex: none; }
 .auth-footer .auth-primary { min-width: 8.75rem; }
 .auth-back, .auth-text-button {

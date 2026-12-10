@@ -626,7 +626,10 @@
   color: var(--fg);
 }
 .sh-step-item[data-state="done"] .sh-step-pill { color: var(--fg); }
-.sh-step-pill:disabled { opacity: 0.45; cursor: default; }
+/* A step that cannot be reached yet takes the shared disabled label colour (TASTE 56, #853), never an opacity fade, which put
+   its name at 2.1 to 2.9:1. On a solved glass window the disabled and secondary colours can land within a few hundredths of
+   each other, so the lower emphasis comes from the edge: a step that cannot be reached drops the hairline the others have. */
+.sh-step-pill:disabled { border-color: transparent; color: var(--ui-disabled-text); cursor: default; }
 .sh-step-pane { display: flex; flex-direction: column; gap: var(--sh-space-12); }
 .sh-picker-row {
   display: flex;
