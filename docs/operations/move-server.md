@@ -150,7 +150,7 @@ flags you noted. The examples are for a system install with
        --exclude=./restart --exclude=./agent --exclude=./state \
        --exclude=./sessions --exclude=./bin \
        --exclude=./host-firewall-agent.json --exclude=./host-firewall-server.json \
-       --exclude="./.bootstrap-*" --exclude=./.promotion-transaction \
+       --exclude='./.bootstrap-*' --exclude=./.promotion-transaction \
        --exclude=./mesh/.mesh-host-binding --exclude=./mesh/.mesh-runtime-mirror \
        --exclude='*.sock' ." \
      | ssh NEW "sudo install -d -m 0700 $DST && \
@@ -167,7 +167,7 @@ flags you noted. The examples are for a system install with
    ```sh
    ssh NEW "sudo chown -R <account>: $DST"   # and the CA folder, if separate
    ```
-   Then check owners and modes on NEW (`sudo ls -la $DST`). Compare sizes with
+   Then check owners and modes on NEW (`ssh NEW "sudo ls -la $DST"`). Compare sizes with
    section 2, and compare `sha256sum` of `infraternal.sqlite` on both sides.
 5. **Write the service on NEW** with `infraternal server init --system`, from
    the release folder, repeating OLD's flags with NEW's own addresses. Keep
