@@ -1289,7 +1289,7 @@ private struct ContentView: View {
             if model.idleStart == nil {
                 Button("Read measurements") { Task { await model.measure(.refresh) } }
             } else {
-                Text("Leave the VPN connected and the phone idle. Return here to finish the sample.")
+                Text("Leave this iPhone's mesh connection on and the phone idle. Return here to finish the sample.")
                     .font(.canvas(.footnote)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
