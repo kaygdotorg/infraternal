@@ -307,7 +307,11 @@ export function mountShell(options: ShellOptions): Shell {
       });
       if ("section" in place && place.section === id && target) {
         const hash = formatAddress(registry, { section: id, target });
+        // A choice with no row of its own (an item) lights the row of the list it belongs to (its vault), as the list does.
+        const definition = registry.get(target);
+        const parent = definition?.list ? formatAddress(registry, { section: id, target: { section: id, kind: definition.list, ref: definition.listRef?.(target.ref) ?? "" } }) : undefined;
         if (hash && navigationRows.has(hash)) active = hash;
+        else if (parent && navigationRows.has(parent)) active = parent;
         else {
           // A list lights the row of the choice that its window beside shows.
           const chosen = layout.active().columns.flatMap((column) => column.windows).find((item) => registry.get(item.target)?.list === target.kind)?.target ?? target;
@@ -580,6 +584,17 @@ export function mountShell(options: ShellOptions): Shell {
       }, frameActions(item.id));
       const pill = frame.root.querySelector<HTMLElement>(".ui-window-pill")!;
       slots.set(item.id, { item, frame, offTitle: strip.bindTitle(pill, item.id) });
+    }
+    // Each list hears which of its rows the window beside shows: the window whose definition names this list's kind and, for a
+    // nested list, this list's reference. A list swapped in place or reached by address, Back or Forward lights that row, never
+    // its first row or a row chosen before (#830).
+    for (const slot of slots.values()) {
+      const own = slot.item.target;
+      const beside = windows.find((item) => {
+        const definition = registry.get(item.target);
+        return item.target.section === own.section && definition?.list === own.kind && (definition.listRef?.(item.target.ref) ?? "") === own.ref;
+      });
+      slot.frame.choose(beside?.target);
     }
     // Deactivate the old terminal before the new one takes the common input tray.
     const covering = arrangement.maximised;

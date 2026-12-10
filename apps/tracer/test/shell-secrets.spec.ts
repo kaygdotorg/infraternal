@@ -8,11 +8,11 @@
  */
 import { expect, test, type Page } from "playwright/test";
 
-/** Opens the shell at `hash` in a fresh mock session. */
-async function open(page: Page, hash: string): Promise<void> {
+/** Opens the shell at `hash` in a fresh mock session, in the Ink look unless `theme` names another. */
+async function open(page: Page, hash: string, theme: "ink" | "paper" = "ink"): Promise<void> {
   await page.goto("about:blank");
   await page.request.post("/__mock/reset");
-  await page.goto(`/?mock=1&proto=product&fresh=1&theme=ink${hash}`);
+  await page.goto(`/?mock=1&proto=product&fresh=1&theme=${theme}${hash}`);
   await expect(page.locator(".sh-root").first()).toBeVisible({ timeout: 20_000 });
 }
 
@@ -703,22 +703,65 @@ test("arrowing through a list reveals its choice without a smooth scroll (#830)"
   await page.keyboard.press("ArrowDown");
   const bank = page.locator(".sh-root .ui-window:visible", { has: page.locator(".ui-window-title", { hasText: "Bank" }) });
   await expect(bank).toBeVisible();
-  // A key's result is shown at once (TASTE "Work is instant"): revealed, never with a smooth scroll.
+  // A key's result is shown at once (TASTE: keyboard actions never animate): revealed, never with a smooth scroll.
   await expect.poll(() => bank.evaluate((element) => element.getBoundingClientRect().right <= innerWidth + 0.5)).toBe(true);
   expect(await stripScrolls(page)).not.toContain("smooth");
 });
 
-test("moving between items of two vaults by address keeps one list and one item window (#830)", async ({ page }) => {
+/** The rows each visible list window shows as chosen, by window title, and the sidebar's lit row. */
+async function choices(page: Page): Promise<{ lists: Record<string, string[]>; sidebar: string[] }> {
+  return page.evaluate(() => {
+    const lists: Record<string, string[]> = {};
+    for (const frame of document.querySelectorAll<HTMLElement>(".sh-root .ui-window")) {
+      if (!frame.checkVisibility() || !frame.querySelector(".ui-grouped-list")) continue;
+      const title = frame.querySelector(".ui-window-title")?.textContent?.trim() ?? "";
+      lists[title] = [...frame.querySelectorAll('.ui-grouped-list [aria-selected="true"]')].map((row) => row.querySelector(".ui-grouped-title")?.textContent?.trim() ?? "");
+    }
+    const sidebar = [...document.querySelectorAll(".sh-sidebar [aria-current]")].map((row) => row.textContent?.trim() ?? "");
+    return { lists, sidebar };
+  });
+}
+
+for (const theme of ["ink", "paper"] as const) {
+  test(`moving between items of two vaults by address keeps one list, its open item chosen, and the vault lit (${theme}, #830)`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await open(page, "#/secrets/vault/personal/mail", theme);
+    await expect(shown(page).getByText("Recovery phone", { exact: true })).toBeVisible();
+    const titles = () => page.locator(".sh-root .ui-window:visible .ui-window-title").allTextContents();
+    await page.evaluate(() => { location.hash = "#/secrets/vault/team/dns"; });
+    await expect(shown(page).getByText("ops@example.com", { exact: true }).last()).toBeVisible();
+    await expect.poll(titles).toEqual(["Secrets → Team", "Team → DNS account"]);
+    // The list lights the item open beside it, and only that one, and the sidebar lights the vault, not the section.
+    await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Team": ["DNS account"] }, sidebar: ["Team"] });
+    await page.goBack();
+    await expect(shown(page).getByText("Recovery phone", { exact: true })).toBeVisible();
+    await expect.poll(titles).toEqual(["Secrets → Personal", "Personal → Mail"]);
+    await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Personal": ["Mail"] }, sidebar: ["Personal"] });
+  });
+}
+
+test("a deep link to an item that is not its vault's first lights that item and its vault (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/team/dns");
+  await expect(shown(page).getByText("ops@example.com", { exact: true }).last()).toBeVisible();
+  await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Team": ["DNS account"] }, sidebar: ["Team"] });
+  // Back within one vault moves the light with the item, though the list window stays.
+  await page.evaluate(() => { location.hash = "#/secrets/vault/team/oncall"; });
+  await page.goBack();
+  await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Team": ["DNS account"] }, sidebar: ["Team"] });
+});
+
+test("on a phone, Back from a second vault's item lights nothing stale in the list it returns to (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 393, height: 852 });
   await open(page, "#/secrets/vault/personal/mail");
-  await expect(shown(page).getByText("Recovery phone", { exact: true })).toBeVisible();
-  const titles = () => page.locator(".sh-root .ui-window:visible .ui-window-title").allTextContents();
   await page.evaluate(() => { location.hash = "#/secrets/vault/team/dns"; });
   await expect(shown(page).getByText("ops@example.com", { exact: true }).last()).toBeVisible();
-  await expect.poll(titles).toEqual(["Secrets → Team", "Team → DNS account"]);
   await page.goBack();
   await expect(shown(page).getByText("Recovery phone", { exact: true })).toBeVisible();
-  await expect.poll(titles).toEqual(["Secrets → Personal", "Personal → Mail"]);
+  await page.goBack();
+  // The phone's page is the list again; the row it lights is the one the person came back from, or none, never another.
+  const lit = await choices(page);
+  for (const rows of Object.values(lit.lists)) expect(rows.length <= 1 && rows.every((row) => row === "Mail")).toBe(true);
 });
 
 test("a menu that opens above its anchor grows from the anchor's side (#830)", async ({ page }) => {

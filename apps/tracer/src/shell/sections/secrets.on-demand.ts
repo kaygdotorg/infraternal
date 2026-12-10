@@ -107,6 +107,14 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
   /** The page a row opens. An item's reference is its vault and its own id, so a row of the items list adds the vault. */
   const child = (id: string): WindowTarget => kind === "vaults" ? { section: "secrets", kind: "items", ref: id } : { section: "secrets", kind: "item", ref: `${ref}/${id}` };
   const open = (id: string): void => context.open(child(id), "follow");
+  /** The row of a page this list opens, or "" for a page that is not one of its rows (another vault's item). */
+  const rowOf = (target: WindowTarget): string => {
+    if (kind === "vaults") return target.kind === "items" ? target.ref : "";
+    const slash = target.ref.indexOf("/");
+    return target.kind === "item" && target.ref.slice(0, slash) === ref ? target.ref.slice(slash + 1) : "";
+  };
+  /** The row the window beside shows, as the shell last said; it outranks the list's own first row. */
+  let chosen = "";
   const list = createGroupedList({
     label: kind === "vaults" ? "Vaults" : "Secrets in this vault", stage: context.stage,
     onSelect: (id, from) => { if (from === "pointer" || !matchMedia("(max-width: 639px)").matches) open(id); },
@@ -133,11 +141,22 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
           : kind === "items" && !vault ? "This vault is unavailable."
             : !items.length ? kind === "vaults" ? "No vaults yet." : "Nothing in this vault yet." : "";
     status.hidden = status.textContent === "";
-    list.set(items.length ? [{ id: kind, items }] : [], list.selected || items[0]?.id || "");
+    list.set(items.length ? [{ id: kind, items }] : [], chosen || list.selected || items[0]?.id || "");
   };
   const off = source.onChange(update);
   update();
-  return { focus: list.focus, dispose: () => { off(); list.dispose(); } };
+  return {
+    focus: list.focus,
+    // Repainted through `update`, not `list.select`: select scrolls the row into view, which would also slide the window strip
+    // sideways when the shell, not the person, moved the choice.
+    setChosen(target) {
+      const next = target ? rowOf(target) : "";
+      if (next === chosen) return;
+      chosen = next;
+      update();
+    },
+    dispose: () => { off(); list.dispose(); },
+  };
 }
 
 /** One item: its fields in the shared field list, its record as facts, with Reveal, Add field and Edit in the window's actions. */

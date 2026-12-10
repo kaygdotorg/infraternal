@@ -10,7 +10,8 @@ import { createToolbarCapsule, type CapsuleAction } from "../../../../packages/u
 import { createWindowCard } from "../../../../packages/ui/src/window-card";
 import { controlHasEffect, type ControlContext } from "../../../../packages/ui/src/window-controls";
 import type { WindowMenuItem } from "../../../../packages/ui/src/window-menu.on-demand";
-import type { MountedView, ViewContext, WindowDefinition } from "./registry";
+import { sameTarget } from "./layout-model";
+import type { MountedView, ViewContext, WindowDefinition, WindowTarget } from "./registry";
 import { createTitlePill } from "./title-pill";
 
 /** Events the frame hands back to its arrangement. */
@@ -47,6 +48,8 @@ export interface WindowFrame {
   setMaximised(on: boolean): void;
   /** Hides the header controls that would do nothing in this situation, by the one rule in `window-controls.ts`. */
   setControls(context: ControlContext): void;
+  /** Tells a list which of its rows the window beside shows (see `MountedView.setChosen`); held until the view mounts. */
+  choose(target: WindowTarget | undefined): void;
   dispose(): void;
 }
 
@@ -221,6 +224,8 @@ export function createWindowFrame(
   let menu: AnchoredPopover | undefined;
   let menuLoading = false;
   let focusPending = false;
+  /** The row the window beside shows, as last told, so a view that mounts later still lights it. */
+  let chosen: WindowTarget | undefined;
 
   /** The item's actions, with the keyboard switch first where the view can take every key. */
   const shownActions = (): CapsuleAction[] => [
@@ -294,6 +299,7 @@ export function createWindowFrame(
       if (view.setCapture) paintActions();
       view.setVisible?.(visible);
       view.setActive?.(active);
+      view.setChosen?.(chosen);
       if (focusPending && active && visible) view.focus?.();
     }, () => { if (!signal.aborted) actions.failed(); });
   });
@@ -331,6 +337,11 @@ export function createWindowFrame(
       visible = nextVisible;
     },
     setPreview(on) { card.root.toggleAttribute("data-preview", on); },
+    choose(target) {
+      if (target === chosen || (target && chosen && sameTarget(target, chosen))) return;
+      chosen = target;
+      mounted?.setChosen?.(target);
+    },
     setMaximised(on) {
       if (card.root.hasAttribute("data-maximised") === on) return;
       card.root.toggleAttribute("data-maximised", on);

@@ -51,6 +51,12 @@ export interface MountedView {
   setActive?(active: boolean): void;
   setCapture?(active: boolean): void;
   setVisible?(visible: boolean): void;
+  /**
+   * For a list: the window beside it that shows one of its rows, or `undefined` when none does. The shell calls it once the
+   * view is mounted and again whenever that window changes (a row, a deep link, Back or Forward), so the list lights the row
+   * that is actually open, not its first row or one chosen before.
+   */
+  setChosen?(target: WindowTarget | undefined): void;
   focus?(): void;
   dispose(): void;
 }
