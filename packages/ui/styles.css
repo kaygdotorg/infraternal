@@ -578,7 +578,11 @@
      text colour under it took 11 of the 28 themes below the line (everforest-dark on its card: 3.93:1).
    - `--ui-disabled-edge` is the third text colour, at least 4.5:1 on every surface, so a 1 px edge clears the 3:1 control line.
    A button in a stylesheet of its own (an app's) reads these tokens; it never picks a colour for its disabled state. The block
-   is in this shared region so the pages built from it (the browser extension's sign-in card) have the tokens too. */
+   is in this shared region so the pages built from it (the browser extension's sign-in card) have the tokens too.
+   The tokens are also declared under `[aria-disabled="true"]` for custom controls that stay focusable while unavailable and
+   style themselves (the keybar's canvas keys, `.keybar button[data-disabled]` in the tracer's style.css). The button rules
+   (`.ui-button`, `.ui-btn`, `.auth-primary`, step pills) match `:disabled` only: every button the product turns off gets the
+   `disabled` attribute, and a button marked only with `aria-disabled` would keep its enabled look and hover. */
 :is(:disabled, [aria-disabled="true"]) {
   --ui-disabled-text: var(--fg-2, var(--fg));
   --ui-disabled-fill: transparent;
