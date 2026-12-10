@@ -1776,7 +1776,8 @@
 .ui-field[data-long] .ui-kv-text[data-kind="note"] { white-space: pre-wrap; }
 /* A long field is a column: the spacer between label and value would be a 1rem empty line in it. */
 .ui-field[data-long]::before { content: none; }
-.ui-field-file-size { margin-inline-start: 0.5rem; color: var(--fg-3); }
+/* A size is one short fact ("1.7 KB"): it may follow the name onto a new line but never splits there (TASTE "Key/value rows"). */
+.ui-field-file-size { margin-inline-start: 0.5rem; color: var(--fg-3); white-space: nowrap; }
 .ui-field-more, .ui-field-delete {
   position: relative; flex: none; display: grid; place-items: center; inline-size: var(--ui-field-btn); block-size: var(--ui-field-btn);
   margin: 0; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: var(--fg-3); cursor: pointer;

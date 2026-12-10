@@ -1142,3 +1142,23 @@ test.describe("a field's value stays beside its label or starts under it (#830)"
     });
   }
 });
+
+test("a file's size stays on one line beside its name (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 393, height: 900 });
+  await open(page, "#/secrets/vault/servers/api-keys");
+  const size = page.locator('.ui-field[data-id="key-file"] .ui-field-file-size').filter({ visible: true }).first();
+  await expect(size).toHaveText("1.7 KB");
+  // Where the long file name ends depends on the width and the font, so sweep phone widths: at some of them the size lands
+  // where a line ends. TASTE "Key/value rows": short values stay together, so "1.7" and "KB" always share one drawn line.
+  const split: number[] = [];
+  for (let width = 320; width <= 440; width += 2) {
+    await page.setViewportSize({ width, height: 900 });
+    const lines = await size.evaluate((element) => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      return new Set([...range.getClientRects()].map((line) => Math.round(line.top))).size;
+    });
+    if (lines > 1) split.push(width);
+  }
+  expect(split, "widths where the size is split over two lines").toEqual([]);
+});
