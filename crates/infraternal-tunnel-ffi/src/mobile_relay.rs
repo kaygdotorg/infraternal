@@ -243,8 +243,8 @@ impl Driver {
         }) else {
             return;
         };
-        let changed = self.desired != desired;
-        if changed {
+        let retargeted = self.desired != desired;
+        if retargeted {
             diag!(
                 "relay target {:?}",
                 desired.as_ref().map(|(name, _)| name.as_str())
@@ -267,7 +267,7 @@ impl Driver {
             return;
         }
         let now = Instant::now();
-        if changed {
+        if retargeted {
             for (&node, pair) in &mut self.schedule.pairs {
                 // A previous relay handshake cannot prove that the direct path works.
                 let relay_again = pair.relayed.take().is_some();
