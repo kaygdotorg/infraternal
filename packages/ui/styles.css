@@ -190,9 +190,12 @@
    `text-box` keeps today's layout. */
 .ui-button[data-button] > span { text-box: trim-both cap alphabetic; }
 .ui-button[data-button]:active:not(:disabled) { transform: scale(var(--ui-press-scale)); }
-.ui-button[data-button]:disabled { cursor: default; }
-/* Lower emphasis comes from the quiet fill. The label keeps the normal text contrast line over that opaque fill, including on glass. */
-.ui-button[data-button="primary"]:disabled { background: var(--ui-button-disabled-background, color-mix(in oklab, var(--fg) 12%, var(--bg))); color: var(--ui-button-disabled-color, var(--fg)); }
+/* Disabled buttons read the three disabled tokens, declared in the tokens region below (TASTE 56, #853). */
+.ui-button[data-button]:disabled { cursor: default; color: var(--ui-disabled-text); }
+/* A filled primary loses its fill and takes an edge. The edge is an inset shadow, not a border, so
+   the button keeps its size when it turns on or off. */
+.ui-button[data-button="primary"]:disabled { background: var(--ui-disabled-fill); box-shadow: inset 0 0 0 1px var(--ui-disabled-edge); }
+.ui-button-pair > .ui-button[data-button="secondary"]:disabled { border-color: var(--ui-disabled-edge); background: var(--ui-disabled-fill); }
 @media (hover: hover) and (pointer: fine) { .ui-button[data-button="secondary"]:hover:not(:disabled) { color: var(--ui-button-hover-color, var(--fg)); } }
 .ui-source-icon { display: block; width: var(--ui-icon); height: var(--ui-icon); flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
@@ -561,6 +564,29 @@
 }
 @media (pointer: coarse) {
   :root { --ui-control-h: 2.75rem; --ui-icon: 1.125rem; --ui-size-body: 0.9375rem; --ui-size-button: 0.9375rem; --ui-size-eyebrow: 0.8125rem; --ui-size-title: 1.375rem; --text-body: var(--ui-size-body); --text-secondary: var(--ui-size-body); --text-caption: var(--ui-size-label); --text-input: 1rem; /* ui-literal: D372, iOS never zooms at 16 px */ }
+}
+/* The disabled state of every button (TASTE 56, #671, #853). A disabled label is text, so it keeps 4.5:1 on page, card and
+   glass, and the button's edge keeps 3:1 against what is around it. Lower emphasis comes from colour, fill and edge only: the
+   element is never dimmed by `opacity`, which faded the label to 2.5:1 and, over glass, let the backdrop show through the
+   glyphs. Never blur or glow either (TASTE 58).
+   The three tokens are declared on the disabled element itself, not on the root: a glass surface redeclares `--fg-2` and
+   `--fg-3` with the solver's answer for its own fill (glass-rules.on-demand.ts), and a token computed on the root would keep
+   the page's colours inside the glass.
+   - `--ui-disabled-text` is the label: the second text colour, held at 4.5:1 on the page and card by the theme audit and on
+     glass by the solver.
+   - `--ui-disabled-fill` is no fill. The second text colour sits close to 4.5:1 in many themes, and even a 6% wash of the
+     text colour under it took 11 of the 28 themes below the line (everforest-dark on its card: 3.93:1).
+   - `--ui-disabled-edge` is the third text colour, at least 4.5:1 on every surface, so a 1 px edge clears the 3:1 control line.
+   A button in a stylesheet of its own (an app's) reads these tokens; it never picks a colour for its disabled state. The block
+   is in this shared region so the pages built from it (the browser extension's sign-in card) have the tokens too.
+   The tokens are also declared under `[aria-disabled="true"]` for custom controls that stay focusable while unavailable and
+   style themselves (the keybar's canvas keys, `.keybar button[data-disabled]` in the tracer's style.css). The button rules
+   (`.ui-button`, `.ui-btn`, `.auth-primary`, step pills) match `:disabled` only: every button the product turns off gets the
+   `disabled` attribute, and a button marked only with `aria-disabled` would keep its enabled look and hover. */
+:is(:disabled, [aria-disabled="true"]) {
+  --ui-disabled-text: var(--fg-2, var(--fg));
+  --ui-disabled-fill: transparent;
+  --ui-disabled-edge: var(--fg-3, var(--fg-2, var(--fg)));
 }
 /* } @shared tokens */
 
