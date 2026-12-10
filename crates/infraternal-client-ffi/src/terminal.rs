@@ -72,6 +72,10 @@ pub enum TerminalError {
 
 /// A server update in the order it must be applied to the terminal.
 #[derive(uniffi::Enum)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the account look rides one event per change and crosses the FFI by value; uniffi records cannot hold a box"
+)]
 pub enum TerminalEvent {
     /// The server accepted the connection and can receive actions.
     Connected,
