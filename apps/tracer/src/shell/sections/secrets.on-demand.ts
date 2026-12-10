@@ -95,6 +95,18 @@ export function itemListCopyActions(source: VaultSource, itemRef: string, toast:
   return found ? copyActions(found.item, toast) : [];
 }
 
+/**
+ * The row of a Secrets list that `target` shows, or "" when it shows none of them. The vaults list's rows are vaults (an
+ * `items` page names its vault), and a vault's list rows are its items (an `item` page's ref is `<vault>/<item>`), so an item of
+ * another vault is not a row here.
+ */
+export function listRowOf(kind: "vaults" | "items", ref: string, target: WindowTarget): string {
+  if (kind === "vaults") return target.kind === "items" ? target.ref : "";
+  // Only a reference with a vault part before its slash: with none, `slice(0, -1)` would compare a cut-off copy of the reference.
+  const slash = target.ref.indexOf("/");
+  return target.kind === "item" && slash > 0 && target.ref.slice(0, slash) === ref ? target.ref.slice(slash + 1) : "";
+}
+
 /** One list page: every vault, or the items of the vault named by `ref`. A tap on a phone and a press or arrow on a wide screen both open the row beside. */
 function mountList(context: ViewContext, source: VaultSource, toast: ToastController, kind: "vaults" | "items", ref: string): MountedView {
   const { body, signal } = context;
@@ -107,12 +119,7 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
   /** The page a row opens. An item's reference is its vault and its own id, so a row of the items list adds the vault. */
   const child = (id: string): WindowTarget => kind === "vaults" ? { section: "secrets", kind: "items", ref: id } : { section: "secrets", kind: "item", ref: `${ref}/${id}` };
   const open = (id: string): void => context.open(child(id), "follow");
-  /** The row of a page this list opens, or "" for a page that is not one of its rows (another vault's item). */
-  const rowOf = (target: WindowTarget): string => {
-    if (kind === "vaults") return target.kind === "items" ? target.ref : "";
-    const slash = target.ref.indexOf("/");
-    return target.kind === "item" && target.ref.slice(0, slash) === ref ? target.ref.slice(slash + 1) : "";
-  };
+  const rowOf = (target: WindowTarget): string => listRowOf(kind, ref, target);
   /** The row the window beside shows, as the shell last said; it outranks the list's own first row. */
   let chosen = "";
   const list = createGroupedList({

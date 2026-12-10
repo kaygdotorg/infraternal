@@ -8,7 +8,7 @@ import { itemByRef, vaultById } from "./secrets-source";
 
 // The section's modules read `matchMedia` when they load (the shared pointer check); this test has no page, so it answers "no match".
 (globalThis as { matchMedia?: unknown }).matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-const { itemListCopyActions, registerSecrets, secretsNavigation } = await import("./secrets.on-demand");
+const { itemListCopyActions, listRowOf, registerSecrets, secretsNavigation } = await import("./secrets.on-demand");
 
 /** A registry with the section registered over the preview vaults. The toast is never reached by these tests. */
 function setup() {
@@ -77,4 +77,15 @@ test("the preview carries one field of every type, so each row and view can be t
   const { source } = setup();
   const mail = itemByRef(source, "personal/mail")!.item;
   expect(new Set(mail.fields.map((field) => field.type))).toEqual(new Set(["text", "hidden", "url", "email", "phone", "otp", "date", "note", "file"]));
+});
+
+test("a list lights only its own rows: a vault's items, never another vault's or a malformed reference (#830)", () => {
+  expect(listRowOf("vaults", "", { section: "secrets", kind: "items", ref: "team" })).toBe("team");
+  expect(listRowOf("vaults", "", { section: "secrets", kind: "item", ref: "team/dns" })).toBe("");
+  expect(listRowOf("items", "team", { section: "secrets", kind: "item", ref: "team/dns" })).toBe("dns");
+  expect(listRowOf("items", "team", { section: "secrets", kind: "item", ref: "personal/mail" })).toBe("");
+  // An item reference with no vault part names no row, even where its text starts with this vault's name.
+  expect(listRowOf("items", "tea", { section: "secrets", kind: "item", ref: "team" })).toBe("");
+  expect(listRowOf("items", "", { section: "secrets", kind: "item", ref: "dns" })).toBe("");
+  expect(listRowOf("items", "", { section: "secrets", kind: "item", ref: "/dns" })).toBe("");
 });
