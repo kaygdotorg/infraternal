@@ -218,6 +218,10 @@ struct Paths {
     running: Arc<RelayPaths>,
     /// Discards status notices queued by a replaced paths instance.
     generation: u64,
+    /// Started on this process's own relay role rather than a host leaf. A pool of one kind
+    /// is never reconciled into the other: the own relay has a single in-memory slot and no
+    /// inner TLS, so a switch either way closes the pool and starts a fresh one.
+    own: bool,
 }
 
 /// Pair-local setup and registration state. A retry backoff is a timestamp, never a timer.
@@ -361,6 +365,11 @@ struct State {
     role: Option<Role>,
     /// Set while the node runs on its own relay role because no relay is listed.
     own_relay: Option<OwnRelay>,
+    /// The own relay entry the node just left, which was published without host DNS. The
+    /// next install must refresh even an unchanged list (that entry, now listed), so its
+    /// names get host DNS. Linux owes this as `pending_relays` instead.
+    #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
+    left_own: Option<RelayEntry>,
     paths: Option<Paths>,
     /// A mesh-down pool that must finish closing before any new drivers can start.
     retiring_paths: Option<Arc<RelayPaths>>,
@@ -412,6 +421,14 @@ impl State {
         self.own_relay
             .as_ref()
             .is_some_and(|own| relays == std::slice::from_ref(&own.entry))
+    }
+
+    /// Whether a start for `own` (or for a new mesh identity) must close the running pool
+    /// instead of reconciling its relays in place. An own relay that changed, or a switch to
+    /// or from it, gets fresh drivers: its single slot cannot be reconciled onto another
+    /// relay, and a leaf pool cannot take the leafless carrier, nor the reverse.
+    fn rebuilds_pool(&self, reidentify: bool, own: bool) -> bool {
+        reidentify || own || self.paths.as_ref().is_some_and(|paths| paths.own)
     }
 
     /// The list the manager is working toward: a staged startup replacement, or the list
@@ -875,7 +892,7 @@ impl RelayManager {
     ) -> SetListOutcome {
         lock(&self.state).relay_directory = directory.map(std::path::Path::to_owned);
         let role = self.set_role(list, directory);
-        let relays = self.listed_or_own(list);
+        let (relays, switched) = self.listed_or_own(list);
         let ready = self.install_relays(&relays, refresh_dns);
         if let Err(error) = ready {
             tracing::warn!(%error, "relay: host DNS could not be updated");
@@ -884,22 +901,53 @@ impl RelayManager {
                 ..role
             };
         }
+        if switched {
+            // The list may be unchanged (the own relay's entry, now listed), so installing it
+            // started nothing; the pool still has to change identity.
+            self.start_paths();
+        }
         role
     }
 
     /// The relays this node runs on: the listed ones, or its own relay role when none is
-    /// listed and it serves one (#837). Records which, so the paths start the right way.
-    fn listed_or_own(&self, list: &RelayList) -> Vec<RelayEntry> {
+    /// listed and it serves one (#837). Records which, so the paths start the right way, and
+    /// returns whether the node switched to or from its own relay. A switch retires the
+    /// running pool or any start in flight: neither kind of pool can carry the other.
+    fn listed_or_own(&self, list: &RelayList) -> (Vec<RelayEntry>, bool) {
         let mut state = lock(&self.state);
-        state.own_relay = if list.relays.is_empty() {
+        let own = if list.relays.is_empty() {
             state.role.as_ref().and_then(Role::own_relay)
         } else {
             None
         };
-        state
+        let switched =
+            state.own_relay.as_ref().map(|own| &own.entry) != own.as_ref().map(|own| &own.entry);
+        // The own relay was published without host DNS. A list that needs it must not
+        // inherit that: owing it as pending makes the install refresh, even when the listed
+        // entry equals the own one and the list itself does not change.
+        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+        if state.own_relay.is_some()
+            && own.is_none()
+            && state.pending_relays.is_none()
+            && requires_host_dns(&list.relays)
+        {
+            state.pending_relays = Some(list.relays.clone());
+        }
+        #[cfg(not(all(target_os = "linux", feature = "mesh-dns")))]
+        if own.is_none()
+            && let Some(left) = &state.own_relay
+        {
+            state.left_own = Some(left.entry.clone());
+        }
+        state.own_relay = own;
+        if switched {
+            state.request_replacement();
+        }
+        let relays = state
             .own_relay
             .as_ref()
-            .map_or_else(|| list.relays.clone(), |own| vec![own.entry.clone()])
+            .map_or_else(|| list.relays.clone(), |own| vec![own.entry.clone()]);
+        (relays, switched)
     }
 
     /// Retries saved or deferred intent on activation. Returns true when a path can start.
@@ -1025,12 +1073,16 @@ impl RelayManager {
         relays: &[RelayEntry],
         refresh_dns: impl FnOnce() -> R,
     ) -> io::Result<bool> {
-        let state = lock(&self.state);
-        if state.intended() == relays {
+        let mut state = lock(&self.state);
+        // A list owed host DNS since the node left its own relay is refreshed even when it
+        // looks unchanged. The debt is cleared only once an install settles, so a failed
+        // refresh is retried by the next one, as Linux keeps `pending_relays`.
+        if state.intended() == relays && state.left_own.is_none() {
             return Ok(true);
         }
         if state.is_own(relays) {
             // The own relay is an in-memory pipe: nothing for host DNS to resolve (#837).
+            state.left_own = None;
             self.publish_relays(state, relays);
             return Ok(true);
         }
@@ -1055,7 +1107,9 @@ impl RelayManager {
         if !result? && !relays.is_empty() {
             return Ok(false);
         }
-        self.publish_relays(lock(&self.state), relays);
+        let mut state = lock(&self.state);
+        state.left_own = None;
+        self.publish_relays(state, relays);
         Ok(true)
     }
 
@@ -1967,9 +2021,7 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
         if state.paths_generation != generation {
             return;
         }
-        if reidentify || own {
-            // An own relay that changed (or a switch to or from it) gets fresh drivers: its
-            // single slot cannot be reconciled onto another relay.
+        if state.rebuilds_pool(reidentify, own) {
             state.reidentify = false;
             state.paths.take()
         } else {
@@ -2031,6 +2083,7 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
                 locked.paths = Some(Paths {
                     running: Arc::new(paths),
                     generation,
+                    own,
                 });
                 (queue, take_rejudges(&mut locked))
             })
@@ -2740,6 +2793,255 @@ mod tests {
         assert_eq!(start.relays, vec![entry]);
     }
 
+    /// Switching between the own relay and a listed relay never reuses the running pool,
+    /// in either direction, even when the listed entry equals the own one so the relay list
+    /// itself does not change (#837).
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn switching_to_or_from_the_own_relay_rebuilds_the_pool() {
+        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+        let _guard = crate::node_actions::relay_dns_test_guard();
+        let manager = bare_manager();
+        assert!(
+            manager
+                .set_list(&serving(Vec::new()), None, || Ok(true))
+                .accepted
+        );
+        let own = lock(&manager.state).own_relay.clone().expect("own relay");
+        let listed = serving(vec![own.entry.clone()]);
+        let credentials: CredentialSource = Arc::new(|| Err(io::ErrorKind::NotConnected.into()));
+
+        // Own to listed: the own pool runs; the same entry arrives listed.
+        {
+            let mut state = lock(&manager.state);
+            state.paths = Some(Paths {
+                running: super::test_paths::idle_paths(HostId([1; 16])),
+                generation: state.paths_generation,
+                own: true,
+            });
+        }
+        let refreshed = std::cell::Cell::new(false);
+        assert!(
+            manager
+                .set_list(&listed, None, || {
+                    refreshed.set(true);
+                    Ok(true)
+                })
+                .accepted
+        );
+        #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+        assert!(
+            refreshed.get(),
+            "a listed name needs host DNS even when the own relay had the same entry"
+        );
+        {
+            let mut state = lock(&manager.state);
+            assert!(state.own_relay.is_none());
+            #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
+            assert_eq!(state.pending_relays, None);
+            assert_eq!(state.relays, vec![own.entry.clone()]);
+            let start = state
+                .begin_paths(PathsIdentity::Leaf(credentials.clone()))
+                .expect("the switch queues a replacement of the own pool");
+            assert!(!start.reidentify);
+            assert!(
+                state.rebuilds_pool(start.reidentify, false),
+                "a leaf start must not reconcile the own pool"
+            );
+            state.paths_starting = None;
+        }
+
+        // Listed to own: a leaf pool runs; the listed entry goes away and the role stays.
+        {
+            let mut state = lock(&manager.state);
+            state.paths = Some(Paths {
+                running: super::test_paths::idle_paths(HostId([2; 16])),
+                generation: state.paths_generation,
+                own: false,
+            });
+        }
+        assert!(
+            manager
+                .set_list(&serving(Vec::new()), None, || Ok(true))
+                .accepted
+        );
+        {
+            let state = lock(&manager.state);
+            assert!(state.own_relay.is_some());
+            assert_eq!(state.relays, vec![own.entry.clone()]);
+        }
+        // The switch started the own relay at once, and that start closes the leaf pool.
+        let closed = async {
+            while lock(&manager.state)
+                .paths
+                .as_ref()
+                .is_some_and(|paths| !paths.own)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("the own start closes the leaf pool");
+    }
+
+    /// Every switch between no relay, a listed relay and the own relay settles the same way
+    /// whatever host DNS was doing when it came (#837): idle, still refreshing, or failed.
+    /// The listed relay is the own relay's own entry, the edge where the list itself does
+    /// not change. The own relay never waits for host DNS, even with a refresh in flight for
+    /// its entry; a listed name always gets a refresh unless it is already resolved.
+    #[cfg(all(target_os = "linux", feature = "mesh-dns", feature = "test-support"))]
+    #[test]
+    fn every_switch_between_no_relay_listed_and_own_settles() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Runs {
+            Nothing,
+            Listed,
+            Own,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Dns {
+            Idle,
+            Refreshing,
+            Failed,
+        }
+        const ALL: [Runs; 3] = [Runs::Nothing, Runs::Listed, Runs::Own];
+
+        let _guard = crate::node_actions::relay_dns_test_guard();
+        let entry = RelayEntry {
+            name: "relay.example.org".into(),
+            port: 0,
+            addresses: Vec::new(),
+            websocket: true,
+        };
+        let list = |runs: Runs| match runs {
+            Runs::Nothing => RelayList::default(),
+            Runs::Listed => serving(vec![entry.clone()]),
+            Runs::Own => serving(Vec::new()),
+        };
+        // Apply `list` with host DNS ending in `dns`; a refreshing job waits on `held`.
+        let apply = |manager: &Arc<RelayManager>,
+                     list: &RelayList,
+                     dns: Dns,
+                     held: std::sync::mpsc::Receiver<()>| {
+            let _ = match dns {
+                Dns::Idle => manager.set_list(list, None, || Ok(true)),
+                Dns::Failed => {
+                    manager.set_list(list, None, || Err(io::ErrorKind::NotConnected.into()))
+                }
+                Dns::Refreshing => manager.set_list(list, None, move || {
+                    DnsRefresh::Blocking(Box::new(move || {
+                        let _ = held.recv();
+                        Err(io::ErrorKind::NotConnected.into())
+                    }))
+                }),
+            };
+        };
+
+        for from in ALL {
+            for dns in [Dns::Idle, Dns::Refreshing, Dns::Failed] {
+                for to in ALL {
+                    let case = format!("{from:?} with host DNS {dns:?}, then {to:?}");
+                    let manager = bare_manager();
+                    let (release, held) = std::sync::mpsc::channel::<()>();
+                    match from {
+                        Runs::Listed => apply(&manager, &list(Runs::Listed), dns, held),
+                        Runs::Nothing => {
+                            let _ = manager.set_list(&list(Runs::Listed), None, || Ok(true));
+                            apply(&manager, &list(Runs::Nothing), dns, held);
+                        }
+                        Runs::Own => {
+                            apply(&manager, &list(Runs::Listed), dns, held);
+                            let _ =
+                                manager.set_list(&list(Runs::Own), None, || -> io::Result<bool> {
+                                    panic!("{case}: the own relay must not wait for host DNS")
+                                });
+                        }
+                    }
+
+                    let refreshed = std::cell::Cell::new(false);
+                    let _ = manager.set_list(&list(to), None, || {
+                        refreshed.set(true);
+                        Ok(true)
+                    });
+                    let state = lock(&manager.state);
+                    assert_eq!(state.pending_relays, None, "{case}: nothing owed");
+                    match to {
+                        Runs::Own => {
+                            assert!(!refreshed.get(), "{case}: own waited for host DNS");
+                            assert!(state.own_relay.is_some(), "{case}");
+                            assert_eq!(state.relays, vec![entry.clone()], "{case}");
+                        }
+                        Runs::Listed => {
+                            assert_eq!(
+                                refreshed.get(),
+                                !(from == Runs::Listed && dns == Dns::Idle),
+                                "{case}: a listed name gets host DNS unless already resolved"
+                            );
+                            assert!(state.own_relay.is_none(), "{case}");
+                            assert_eq!(state.relays, vec![entry.clone()], "{case}");
+                        }
+                        Runs::Nothing => {
+                            assert!(state.own_relay.is_none(), "{case}");
+                            assert!(state.relays.is_empty(), "{case}");
+                        }
+                    }
+                    drop(state);
+                    drop(release);
+                }
+            }
+        }
+    }
+
+    /// Off Linux, leaving the own relay for a list that names the same entry still refreshes
+    /// host DNS, though the list itself did not change (#837).
+    #[cfg(all(
+        not(target_os = "linux"),
+        feature = "mesh-dns",
+        feature = "test-support"
+    ))]
+    #[test]
+    fn leaving_the_own_relay_for_its_listed_entry_refreshes_host_dns() {
+        #[cfg(target_os = "macos")]
+        let _guard = crate::node_actions::relay_dns_test_guard();
+        let manager = bare_manager();
+        let outcome = manager.set_list(&serving(Vec::new()), None, || -> io::Result<bool> {
+            panic!("the own relay must not wait for host DNS")
+        });
+        assert!(outcome.accepted);
+        let entry = lock(&manager.state)
+            .own_relay
+            .as_ref()
+            .expect("a serving node runs on its own relay")
+            .entry
+            .clone();
+        // The first refresh fails: the next install of the same list must refresh again.
+        let outcome = manager.set_list(&serving(vec![entry.clone()]), None, || {
+            Err(io::ErrorKind::NotConnected.into())
+        });
+        assert!(!outcome.accepted);
+        let refreshed = std::cell::Cell::new(false);
+        let outcome = manager.set_list(&serving(vec![entry.clone()]), None, || {
+            refreshed.set(true);
+            Ok(true)
+        });
+        assert!(outcome.accepted);
+        assert!(
+            refreshed.get(),
+            "a failed refresh is retried for the listed name"
+        );
+        {
+            let state = lock(&manager.state);
+            assert!(state.own_relay.is_none());
+            assert_eq!(state.relays, vec![entry.clone()]);
+        }
+        // Settled: the same list again owes nothing.
+        let outcome = manager.set_list(&serving(vec![entry]), None, || -> io::Result<bool> {
+            panic!("a settled list is not refreshed again")
+        });
+        assert!(outcome.accepted);
+    }
+
     /// Replacing paths keeps one deadline task for waiting pairs and rejudges failures only.
     #[test]
     fn replacement_paths_do_not_duplicate_waiting_pair_deadlines() {
@@ -3353,14 +3655,40 @@ mod mesh_down_review_tests {
     }
 }
 
+/// Relay path fixtures shared by the test modules of this file.
+#[cfg(all(test, feature = "test-support"))]
+mod test_paths {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::relay_path::PairSecret;
+    use infraternal_plugin_relay::testing::{Authority, Purpose};
+    use tokio::sync::mpsc;
+
+    /// Start idle relay paths; the empty relay list sends no network traffic.
+    pub(super) fn idle_paths(host: HostId) -> Arc<RelayPaths> {
+        let mut authority = Authority::new();
+        let credentials = authority.issue(Purpose::Host(host));
+        let (events, _receiver) = mpsc::channel(16);
+        Arc::new(
+            RelayPaths::start(
+                PairSecret::from_private(&[1; 32]).unwrap(),
+                9,
+                Vec::new(),
+                credentials,
+                events,
+            )
+            .unwrap(),
+        )
+    }
+}
+
 /// A removed pair cannot keep the loopback shim after an async relay judgement completes.
 #[cfg(all(test, feature = "test-support"))]
 mod stale_relay_path_review_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::test_paths::idle_paths;
     use super::*;
     use crate::{dataplane::Peer, relay_path::PairSecret};
-    use infraternal_plugin_relay::testing::{Authority, Purpose};
-    use tokio::sync::mpsc;
 
     /// A data-plane adapter whose callbacks succeed without touching a `WireGuard` device.
     struct TestUpdater;
@@ -3397,23 +3725,6 @@ mod stale_relay_path_review_tests {
             ipv4_only: false,
             side_port: false,
         }
-    }
-
-    /// Start idle relay paths; the empty relay list sends no network traffic.
-    fn idle_paths(host: HostId) -> Arc<RelayPaths> {
-        let mut authority = Authority::new();
-        let credentials = authority.issue(Purpose::Host(host));
-        let (events, _receiver) = mpsc::channel(16);
-        Arc::new(
-            RelayPaths::start(
-                PairSecret::from_private(&[1; 32]).unwrap(),
-                9,
-                Vec::new(),
-                credentials,
-                events,
-            )
-            .unwrap(),
-        )
     }
 
     /// A pair removed during its relay await releases its now-stale shim and task.
@@ -3458,6 +3769,7 @@ mod stale_relay_path_review_tests {
             paths: Some(Paths {
                 running: paths.clone(),
                 generation: 1,
+                own: false,
             }),
             recovery: BTreeMap::from([(node, request)]),
             ..State::default()
