@@ -3781,7 +3781,7 @@ async fn open_terminal(
             session_id,
             user_id,
             host: host.map(|id| id.as_bytes().to_vec()),
-            session_token,
+            session_token_hash: &crate::auth::hash(session_token),
             now,
         },
     )
