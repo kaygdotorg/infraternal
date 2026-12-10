@@ -183,6 +183,9 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> ExitCode {
     // The start-up timeline in the status output counts from here (#580).
     infraternal_plugin_api::startup::begin();
+    // Log lines carry their own UTC time when standard error is a log file (launchd's
+    // agent.log); journald and terminals keep their lines as they were (#843).
+    infraternal_plugin_api::log_line::init();
     // OpenSSL's first initialization decides, once for the process, whether it registers
     // `OPENSSL_cleanup` with `atexit` (#578). Some `openssl` crate calls (X25519 key generation,
     // for one) initialize without opting out, so the mesh node's first key used to register

@@ -1,0 +1,115 @@
+//! The log-line time format, the stamped and plain line shapes, and which standard error
+//! counts as the process's own log file (#843).
+use super::{Rfc3339Millis, civil_from_days, render};
+use std::time::Duration;
+
+/// Known instants, checked against `date -u -d @<seconds>`: the epoch, the owner's raw
+/// `power event Wake at 1796840230334` from a real agent.log, leap days in a century leap
+/// year and an ordinary one, the last millisecond of a non-leap February, and the end of the
+/// four-digit years.
+#[test]
+fn times_show_as_utc_rfc3339_with_milliseconds() {
+    let cases = [
+        (0, "1970-01-01T00:00:00.000Z"),
+        (1_796_840_230_334, "2026-12-09T18:17:10.334Z"),
+        (951_782_400_123, "2000-02-29T00:00:00.123Z"),
+        (1_709_164_799_999, "2024-02-28T23:59:59.999Z"),
+        (1_709_164_800_000, "2024-02-29T00:00:00.000Z"),
+        (1_677_628_799_999, "2023-02-28T23:59:59.999Z"),
+        (1_677_628_800_000, "2023-03-01T00:00:00.000Z"),
+        (4_102_444_800_000, "2100-01-01T00:00:00.000Z"),
+        (253_402_300_799_999, "9999-12-31T23:59:59.999Z"),
+    ];
+    for (millis, shown) in cases {
+        assert_eq!(
+            Rfc3339Millis::from_unix_millis(millis).to_string(),
+            shown,
+            "{millis}"
+        );
+    }
+}
+
+/// Every day from the epoch to 2400 follows the previous one: the day of the month goes up
+/// by one, or the month or year rolls over to day 1, with month lengths and leap years right.
+#[test]
+fn calendar_days_follow_each_other() {
+    let mut previous = civil_from_days(0);
+    assert_eq!(previous, (1970, 1, 1));
+    for days in 1..(430 * 366) {
+        let next = civil_from_days(days);
+        let (year, month, day) = previous;
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let length = match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        let expected = if day < length {
+            (year, month, day + 1)
+        } else if month < 12 {
+            (year, month + 1, 1)
+        } else {
+            (year + 1, 1, 1)
+        };
+        assert_eq!(next, expected, "day {days}");
+        previous = next;
+    }
+}
+
+/// Sub-millisecond parts are cut, not rounded, so a line never shows a time later than it
+/// was written.
+#[test]
+fn sub_millisecond_parts_are_cut() {
+    let time = Rfc3339Millis(Duration::new(1_796_840_230, 334_999_999));
+    assert_eq!(time.to_string(), "2026-12-09T18:17:10.334Z");
+}
+
+/// A stamped line is the time, one space and the message, and a message that holds
+/// newlines gets the time on each of its lines, so every line in the file can be sorted and
+/// filtered by time on its own.
+#[test]
+fn stamped_lines_start_with_the_time() {
+    let stamp = Rfc3339Millis::from_unix_millis(1_796_840_230_334);
+    assert_eq!(
+        render(stamp, format_args!("relay {} carries again", 0)),
+        "2026-12-09T18:17:10.334Z relay 0 carries again\n"
+    );
+    assert_eq!(
+        render(
+            Rfc3339Millis::from_unix_millis(0),
+            format_args!("first\nsecond")
+        ),
+        "1970-01-01T00:00:00.000Z first\n1970-01-01T00:00:00.000Z second\n"
+    );
+}
+
+/// A regular file counts as the process's own log file; a pipe (a parent reading the
+/// output), a socket (journald's stream), and a character device (`/dev/null`, a terminal)
+/// do not.
+#[cfg(unix)]
+#[test]
+fn only_a_regular_file_is_a_log_file() {
+    use super::is_regular_file;
+    use std::os::fd::AsFd as _;
+    use std::os::unix::net::UnixStream;
+
+    let path = std::env::temp_dir().join(format!("log-line-{}.log", std::process::id()));
+    let file = std::fs::File::create(&path).unwrap();
+    assert!(is_regular_file(file.as_fd()));
+    drop(file);
+    std::fs::remove_file(&path).unwrap();
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    assert!(!is_regular_file(writer.as_fd()));
+    drop(reader);
+
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    assert!(!is_regular_file(socket.as_fd()));
+
+    let null = std::fs::File::options()
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    assert!(!is_regular_file(null.as_fd()));
+}
