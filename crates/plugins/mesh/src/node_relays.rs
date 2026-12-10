@@ -19,6 +19,19 @@
 //!   ([`relay_path::direct_failed`]) and records why. This is the slice-1 backstop: the
 //!   hard-NAT prediction (D402 Q6) and fast failover (Q7) build on it.
 //!
+//! **The server's own node** (#837): the mesh node embedded in the server process has no
+//! host leaf, so it cannot pass the relay's TLS entrance, and the coordinator lists it no
+//! relay. When it serves the relay role and is listed none, it uses that role as its own
+//! relay over an in-memory pipe ([`OwnRelay`], `StreamAcceptor::serve_own_node`). That is the
+//! lowest-latency way in (no socket, no TLS, no loopback hop) and the least code: the same
+//! [`RelayPaths`] drivers, judge and shims run unchanged; only the carrier differs. A peer
+//! with no UDP route to the server can then still finish a `WireGuard` handshake with it.
+//!
+//! Limits (docs/design/untrusted-server.md §5.3, D491): the embedded node uses the relay
+//! only as a client for its coordinator and mesh roles. It must never end terminal or
+//! screen traffic; that belongs to a separate infraternal agent service on the server's
+//! host (D436). Nothing here adds such an endpoint, and none may be added on this path.
+//!
 //! Idle cost (D81): outbound traffic starts an in-flight check or retries pending recovery.
 //! Without a check in flight there is no monitor timer. Relay connections start only when a
 //! pair requests one and use their existing keep-alive (see `tls::KEEP_ALIVE`).
@@ -39,7 +52,7 @@ use crate::{
     relay_list::{RelayEntry, RelayList},
     relay_path::{
         self, DirectMove, DirectRace, EndpointUpdater, Event, PublishedPath, RelayPaths,
-        RouteMtuUpdater, TcpFallback, resolve_relays as resolve,
+        RouteMtuUpdater, StreamAuth, TcpFallback, resolve_relays as resolve,
     },
 };
 #[cfg(test)]
@@ -52,8 +65,8 @@ use infraternal_mesh_node::{
 };
 use infraternal_plugin_api::network_change::NetworkChanges;
 use infraternal_plugin_relay::{
-    relay::{Admission, Limits, Relay},
-    stream::OpenCarrier,
+    relay::{Admission, Limits, Relay, StreamAcceptor},
+    stream::{Carrier, OpenCarrier},
     tls::Credentials,
     wire::HostId,
 };
@@ -131,6 +144,9 @@ fn test_credentials(_websocket: Option<OpenCarrier>) -> Option<CredentialSource>
 /// The running relay role.
 struct Role {
     relay: Relay,
+    /// The relay's UUID from its leaf's relay URI. It names the server's own node in the
+    /// relay table (see [`OwnRelay`]); no enrolled host can hold it.
+    id: Option<HostId>,
     /// Lifetime of the local WebSocket bridge, when configured by the server.
     bridge: Option<stream_bridge::Listener>,
     revoked: Arc<RwLock<HashSet<HostId>>>,
@@ -138,6 +154,66 @@ struct Role {
     port: u16,
     leaf: String,
     roots: Vec<String>,
+}
+
+impl Role {
+    /// This role as the relay of the node that runs it, when the role has a relay id.
+    fn own_relay(&self) -> Option<OwnRelay> {
+        Some(OwnRelay {
+            entry: RelayEntry {
+                name: self.name.clone(),
+                port: self.port,
+                addresses: Vec::new(),
+                websocket: true,
+            },
+            acceptor: self.relay.stream_acceptor(),
+            host: self.id?,
+        })
+    }
+}
+
+/// The relay role of this process, used by its own node when the coordinator lists it no
+/// relay (the server's embedded node, #837). See the module doc for the §5.3 limits.
+#[derive(Clone)]
+struct OwnRelay {
+    /// The one list entry the node runs on. Never saved: it exists only while the role does.
+    entry: RelayEntry,
+    /// The role's forwarding table, entered without TLS.
+    acceptor: StreamAcceptor,
+    /// The registration name in the relay table: the relay's own id.
+    host: HostId,
+}
+
+/// Bytes buffered in each direction of the in-memory pipe: room for many full datagrams, so
+/// a burst never waits on the other task while it is still runnable.
+const OWN_RELAY_PIPE: usize = 64 * 1024;
+
+impl OwnRelay {
+    /// A carrier source whose every dial is a fresh in-memory pipe into the relay role.
+    fn carrier(&self) -> TcpFallback {
+        let acceptor = self.acceptor.clone();
+        let host = self.host;
+        TcpFallback {
+            open: Arc::new(move || {
+                let acceptor = acceptor.clone();
+                Box::pin(async move {
+                    let (node, relay) = tokio::io::duplex(OWN_RELAY_PIPE);
+                    tokio::spawn(async move { acceptor.serve_own_node(relay, host).await });
+                    Ok(Box::new(node) as Box<dyn Carrier>)
+                })
+            }),
+            auth: StreamAuth::OwnRelay,
+        }
+    }
+}
+
+/// What a start of the relay paths authenticates with.
+#[derive(Clone)]
+enum PathsIdentity {
+    /// The enrolled host leaf: QUIC and the HTTPS fallback, with inner TLS.
+    Leaf(CredentialSource),
+    /// The process's own relay role, over an in-memory pipe.
+    OwnRelay(OwnRelay),
 }
 
 /// The running relay paths and what they were started for.
@@ -286,6 +362,8 @@ struct State {
     #[cfg(all(target_os = "linux", feature = "mesh-dns"))]
     dns_queue: DnsQueue,
     role: Option<Role>,
+    /// Set while the node runs on its own relay role because no relay is listed.
+    own_relay: Option<OwnRelay>,
     paths: Option<Paths>,
     /// A mesh-down pool that must finish closing before any new drivers can start.
     retiring_paths: Option<Arc<RelayPaths>>,
@@ -412,7 +490,7 @@ impl State {
     }
 
     /// Reserves paths for a queued replacement or the first pair that needs one.
-    fn begin_paths(&mut self, credentials: CredentialSource) -> Option<PathsStart> {
+    fn begin_paths(&mut self, identity: PathsIdentity) -> Option<PathsStart> {
         let wanted = self.needs_carrier();
         let replace =
             std::mem::take(&mut self.starting) && (self.paths.is_some() || !self.relays.is_empty());
@@ -429,7 +507,7 @@ impl State {
         Some(PathsStart {
             relays: self.relays.clone(),
             generation,
-            credentials,
+            identity,
             reidentify: self.reidentify,
         })
     }
@@ -791,7 +869,8 @@ impl RelayManager {
     ) -> SetListOutcome {
         lock(&self.state).relay_directory = directory.map(std::path::Path::to_owned);
         let role = self.set_role(list, directory);
-        let ready = self.install_relays(&list.relays, refresh_dns);
+        let relays = self.listed_or_own(list);
+        let ready = self.install_relays(&relays, refresh_dns);
         if let Err(error) = ready {
             tracing::warn!(%error, "relay: host DNS could not be updated");
             return SetListOutcome {
@@ -800,6 +879,21 @@ impl RelayManager {
             };
         }
         role
+    }
+
+    /// The relays this node runs on: the listed ones, or its own relay role when none is
+    /// listed and it serves one (#837). Records which, so the paths start the right way.
+    fn listed_or_own(&self, list: &RelayList) -> Vec<RelayEntry> {
+        let mut state = lock(&self.state);
+        state.own_relay = if list.relays.is_empty() {
+            state.role.as_ref().and_then(Role::own_relay)
+        } else {
+            None
+        };
+        state
+            .own_relay
+            .as_ref()
+            .map_or_else(|| list.relays.clone(), |own| vec![own.entry.clone()])
     }
 
     /// Retries saved or deferred intent on activation. Returns true when a path can start.
@@ -1228,6 +1322,10 @@ impl RelayManager {
                 ..SetListOutcome::unchanged()
             };
         };
+        let id = credentials
+            .chain
+            .first()
+            .and_then(|leaf| infraternal_plugin_relay::tls::relay_id(leaf.as_ref()));
         let revoked = Arc::new(RwLock::new(revoked));
         let admission: Admission = {
             let revoked = revoked.clone();
@@ -1260,6 +1358,7 @@ impl RelayManager {
                 state.role = Some(Role {
                     bridge,
                     relay,
+                    id,
                     revoked,
                     name: serve.name.clone(),
                     port: serve.port,
@@ -1586,18 +1685,25 @@ impl RelayManager {
 struct PathsStart {
     relays: Vec<RelayEntry>,
     generation: u64,
-    credentials: CredentialSource,
+    identity: PathsIdentity,
     /// The current paths belong to a former mesh identity.
     reidentify: bool,
 }
 
 /// Commit only a list that is safe to start with after a process exit.
 fn persist_list(state: &mut State) {
-    if state.saved_relays == state.relays || state.relay_directory.is_none() {
+    // The own relay lives only as long as the role; after a restart the coordinator sends
+    // the role again, so the saved list stays empty.
+    let relays = if state.own_relay.is_some() {
+        Vec::new()
+    } else {
+        state.relays.clone()
+    };
+    if state.saved_relays == relays || state.relay_directory.is_none() {
         return;
     }
     let list = RelayList {
-        relays: state.relays.clone(),
+        relays,
         serve: None,
     };
     if let Some(directory) = &state.relay_directory {
@@ -1627,11 +1733,17 @@ fn requires_host_dns(relays: &[RelayEntry]) -> bool {
 /// Withdrawal and identity changes close it. A node whose pairs stay direct skips relay
 /// keepalives (D81), and its first relayed pair waits for a QUIC handshake after install grace.
 fn begin_paths(state: &Arc<Mutex<State>>) -> Option<PathsStart> {
-    let credentials = CREDENTIALS
-        .get()
-        .cloned()
-        .or_else(|| test_credentials(None))?;
-    lock(state).begin_paths(credentials)
+    let own = lock(state).own_relay.clone();
+    let identity = match own {
+        Some(own) => PathsIdentity::OwnRelay(own),
+        None => PathsIdentity::Leaf(
+            CREDENTIALS
+                .get()
+                .cloned()
+                .or_else(|| test_credentials(None))?,
+        ),
+    };
+    lock(state).begin_paths(identity)
 }
 
 /// Start the relay paths now if [`begin_paths`] says so, from inside a relay task. A plain
@@ -1794,14 +1906,20 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
     let PathsStart {
         relays,
         generation,
-        credentials,
+        identity,
         reidentify,
     } = start;
     let _starting = Starting {
         state: state.clone(),
         generation,
     };
-    let specs = resolve(&relays).await;
+    // The own relay is a pipe in this process: there is no name to look up.
+    let own = matches!(identity, PathsIdentity::OwnRelay(_));
+    let specs = if own {
+        Vec::new()
+    } else {
+        resolve(&relays).await
+    };
     let _serial = pool_turn(&state).await;
     if relays.is_empty() {
         let old = {
@@ -1818,7 +1936,7 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
     }
     // Keep the live paths and their registrations through resolution and setup. A failed
     // replacement leaves both the engine endpoint and the manager's path state usable.
-    if specs.is_empty() {
+    if specs.is_empty() && !own {
         tracing::warn!("relay: no transport is reachable for the listed relays");
         return;
     }
@@ -1827,7 +1945,9 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
         if state.paths_generation != generation {
             return;
         }
-        if reidentify {
+        if reidentify || own {
+            // An own relay that changed (or a switch to or from it) gets fresh drivers: its
+            // single slot cannot be reconciled onto another relay.
             state.reidentify = false;
             state.paths.take()
         } else {
@@ -1842,21 +1962,7 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
     if let Some(old) = old_identity {
         old.running.shutdown(false).await;
     }
-    let fallback = credentials()
-        .ok()
-        .and_then(|host| host.websocket)
-        .map(|open| TcpFallback {
-            open,
-            auth: relay_path::StreamAuth::Leaf({
-                let credentials = credentials.clone();
-                Arc::new(move || credentials()?.credentials().try_into())
-            }),
-        });
-    let client_config = move || {
-        credentials()
-            .map(HostLeaf::credentials)
-            .and_then(infraternal_plugin_relay::tls::client_config)
-    };
+    let start = paths_starter(identity, specs);
     let started = {
         let mut owner = owner
             .lock()
@@ -1886,7 +1992,7 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
                 .map(|answers| (probes, answers))
         });
         let (events, queue) = tokio::sync::mpsc::channel(256);
-        RelayPaths::start_with_fallback(secret, port, specs, client_config, fallback, events)
+        start(secret, port, events)
             .map(|paths| match probes {
                 Some((probes, answers)) => paths.with_retained_direct_probes(probes, answers),
                 _ => paths,
@@ -1956,6 +2062,59 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
             }
         }
     });
+}
+
+/// Starts the relay paths for one identity, once the node's pair secret and port are known.
+type PathsStarter = Box<
+    dyn FnOnce(
+            relay_path::PairSecret,
+            u16,
+            tokio::sync::mpsc::Sender<Event>,
+        ) -> io::Result<RelayPaths>
+        + Send,
+>;
+
+/// Build the start of the relay paths for `identity`: QUIC with the HTTPS fallback for an
+/// enrolled leaf, or the single in-memory carrier into this process's own relay role.
+fn paths_starter(identity: PathsIdentity, specs: Vec<relay_path::RelaySpec>) -> PathsStarter {
+    match identity {
+        PathsIdentity::Leaf(credentials) => {
+            let fallback = credentials()
+                .ok()
+                .and_then(|host| host.websocket)
+                .map(|open| TcpFallback {
+                    open,
+                    auth: {
+                        let credentials = credentials.clone();
+                        StreamAuth::Leaf(Arc::new(move || credentials()?.credentials().try_into()))
+                    },
+                });
+            let client_config = move || {
+                credentials()
+                    .map(HostLeaf::credentials)
+                    .and_then(infraternal_plugin_relay::tls::client_config)
+            };
+            Box::new(move |secret, port, events| {
+                RelayPaths::start_with_fallback(
+                    secret,
+                    port,
+                    specs,
+                    client_config,
+                    fallback,
+                    events,
+                )
+            })
+        }
+        PathsIdentity::OwnRelay(own) => Box::new(move |secret, port, events| {
+            Ok(RelayPaths::start_own_relay(
+                secret,
+                port,
+                own.entry.name.clone(),
+                own.carrier(),
+                events,
+            ))
+        }),
+    }
 }
 
 /// Read this node's static mesh secret as a relay [`relay_path::PairSecret`] (D402 Q8).
@@ -2401,7 +2560,11 @@ mod tests {
         assert!(request.park_race().is_none());
         state.recovery.insert(node, request);
         let credentials: CredentialSource = Arc::new(|| Err(io::ErrorKind::NotConnected.into()));
-        assert!(state.begin_paths(credentials.clone()).is_none());
+        assert!(
+            state
+                .begin_paths(PathsIdentity::Leaf(credentials.clone()))
+                .is_none()
+        );
         assert_eq!(
             take_rejudges(&mut state),
             Vec::<(NodeId, u64, Reason)>::new()
@@ -2413,7 +2576,70 @@ mod tests {
                 .unwrap()
                 .attempt(Instant::now())
         );
-        assert!(state.begin_paths(credentials).is_some());
+        assert!(
+            state
+                .begin_paths(PathsIdentity::Leaf(credentials))
+                .is_some()
+        );
+    }
+
+    /// The server's node as the relay manager sees it once its role serves and no relay is
+    /// listed: its own relay is the one entry it runs on (#837).
+    fn own_relay_state() -> State {
+        let own = OwnRelay {
+            entry: RelayEntry {
+                name: "relay.test".into(),
+                port: 443,
+                addresses: Vec::new(),
+                websocket: true,
+            },
+            acceptor: StreamAcceptor::in_process(Limits::default(), Arc::new(|_| true)),
+            host: HostId([7; 16]),
+        };
+        State {
+            relays: vec![own.entry.clone()],
+            own_relay: Some(own),
+            ..State::default()
+        }
+    }
+
+    /// A node on its own relay starts its paths with no host leaf: the server's node has
+    /// none, and before #837 it could therefore never relay a pair.
+    #[test]
+    fn a_node_on_its_own_relay_starts_paths_without_a_host_leaf() {
+        let node = NodeId(3);
+        let state = Arc::new(Mutex::new(own_relay_state()));
+        {
+            let mut state = lock(&state);
+            state.schedule.pairs.insert(node, pair(1, None));
+            let mut request = Recovery::new(1, Reason::NoHandshake, false);
+            assert!(request.attempt(Instant::now()));
+            state.recovery.insert(node, request);
+        }
+        let start = begin_paths(&state).expect("a pending pair starts the own relay");
+        assert!(matches!(start.identity, PathsIdentity::OwnRelay(_)));
+        assert_eq!(start.relays, lock(&state).relays);
+    }
+
+    /// The own relay exists only while the coordinator sends the role, so it is never saved
+    /// as a list a restarted node would dial.
+    #[test]
+    fn the_own_relay_is_never_saved() {
+        let directory = std::env::temp_dir().join(format!(
+            "infraternal-own-relay-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let mut state = own_relay_state();
+        state.relay_directory = Some(directory.clone());
+        persist_list(&mut state);
+        assert_eq!(state.saved_relays, Vec::new());
+        assert_eq!(crate::relay_list::load(&directory), RelayList::default());
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// Replacing paths keeps one deadline task for waiting pairs and rejudges failures only.
@@ -2454,7 +2680,9 @@ mod tests {
             state
                 .recovery
                 .insert(node, Recovery::new(1, Reason::NoHandshake, false));
-            state.begin_paths(credentials.clone()).expect("first start")
+            state
+                .begin_paths(PathsIdentity::Leaf(credentials.clone()))
+                .expect("first start")
         };
         let retiring = Starting {
             state: state.clone(),
@@ -2467,7 +2695,9 @@ mod tests {
             state.schedule.pairs.clear();
             state.recovery.clear();
             assert!(!state.matches_start(old.generation, &old.relays));
-            state.begin_paths(credentials).expect("replacement start")
+            state
+                .begin_paths(PathsIdentity::Leaf(credentials))
+                .expect("replacement start")
         };
         drop(retiring);
         let state = lock(&state);
@@ -3302,7 +3532,7 @@ mod stale_relay_path_review_tests {
                 websocket: false,
             }],
             generation: 1,
-            credentials,
+            identity: PathsIdentity::Leaf(credentials),
             reidentify: false,
         };
         {
