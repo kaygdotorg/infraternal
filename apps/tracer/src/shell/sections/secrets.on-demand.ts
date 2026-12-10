@@ -107,6 +107,21 @@ export function listRowOf(kind: "vaults" | "items", ref: string, target: WindowT
   return target.kind === "item" && slash > 0 && target.ref.slice(0, slash) === ref ? target.ref.slice(slash + 1) : "";
 }
 
+/** A list's choice: the row the shell last named, whether its page is open beside the list, and the row holding the keys. */
+export interface ListChoice { chosen: string; open: boolean; keys: string }
+
+/**
+ * What a list does when the shell names the page beside it: `next` is the row that page shows ("" when it shows none of this
+ * list's rows) and `open` whether a page is open there at all. A new choice, or one whose page opens, takes the keys; anything
+ * else leaves them where the person has them now. A page that shows none of the rows keeps the last choice but fills nothing.
+ */
+export function chooseRow(before: ListChoice, next: string, open: boolean): ListChoice {
+  const moved = next !== "" && next !== before.chosen;
+  const chosen = next || before.chosen;
+  const chosenOpen = open && next !== "";
+  return { chosen, open: chosenOpen, keys: moved || open ? chosen : before.keys };
+}
+
 /** One list page: every vault, or the items of the vault named by `ref`. A tap on a phone and a press or arrow on a wide screen both open the row beside. */
 function mountList(context: ViewContext, source: VaultSource, toast: ToastController, kind: "vaults" | "items", ref: string): MountedView {
   const { body, signal } = context;
@@ -166,11 +181,10 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
     setChosen(target, open) {
       const next = target ? rowOf(target) : "";
       if (next === chosen && open === chosenOpen) return;
-      // A new choice, or one that opens, takes the keys; one that only closed leaves them where the person has them now.
-      const moved = next !== "" && next !== chosen;
-      if (next) chosen = next;
-      chosenOpen = open && next !== "";
-      update(moved || open ? chosen : "");
+      const after = chooseRow({ chosen, open: chosenOpen, keys: list.selected }, next, open);
+      chosen = after.chosen;
+      chosenOpen = after.open;
+      update(after.keys);
     },
     dispose: () => { off(); list.dispose(); },
   };
