@@ -40,7 +40,19 @@ Sizes below are from a small single-owner server with a handful of hosts.
   `--remote-listen`, `--relay-port`, `--behind-proxy`, `--trusted-proxy`,
   `--tls-*`, `--passkey-domain`, `--no-relay`, the `--host-firewall-*` rules
   and `--web-root`. You will repeat them on the new machine with the new
-  machine's own addresses; keep `--passkey-domain` exactly as it was.
+  machine's own addresses; keep `--passkey-domain` exactly as it was. Also
+  note the account the unit runs as (`User=`, root when absent) and any
+  `Environment=` line, for example `INFRATERNAL_MESH_PORT`: `systemctl cat`
+  shows the drop-ins too, and none of this is in the data folder.
+- **The update channel moves with the data.** It lives in the database, so
+  NEW follows OLD's channel (stable or edge). Check it right after NEW starts,
+  before its first update check (section 4, step 6).
+- **NEW has never run an infraternal server.** A machine that ran one keeps
+  its mesh identity under `/run/infraternal` and its `infraternal0` link until
+  the next reboot, and the moved server refuses to start beside them ("the
+  Mesh identity at the shared runtime path is not recorded as this server's
+  own node", then `AlreadyExists`). If NEW did run one, clear it first (section
+  4, step 1).
 - **Your own TLS files.** If the server terminates TLS itself (`--tls-cert`,
   `--tls-key`), copy both files to NEW the same way as the state (section 3).
   Both must be mode 0600 and owned by the service account: the server refuses
@@ -103,6 +115,17 @@ flags you noted. The examples are for a system install with
 1. **Install the release on NEW** (same version as OLD, section 1), into a
    folder only root can change, for example `/opt/infraternal/<version>/`. Do
    not run `server init` yet.
+
+   If NEW ever ran an infraternal server, clear it now: stop and disable its
+   unit (`sudo systemctl disable --now infraternal-server`), empty its data and
+   CA folders, then reboot NEW, which empties `/run/infraternal` and removes
+   the `infraternal0` link. Without a reboot, and only when no infraternal
+   agent runs on NEW, do the same by hand:
+   ```sh
+   sudo ip link delete infraternal0
+   sudo rm -rf /run/infraternal
+   ```
+   Step 5 then needs `--force`, because a unit with the same name exists.
 2. **Stop OLD and keep it stopped:**
    ```sh
    ssh OLD 'sudo systemctl disable --now infraternal-server'
@@ -120,20 +143,32 @@ flags you noted. The examples are for a system install with
 4. **Copy the state, OLD to NEW, over SSH** (run on OLD, or anywhere that can
    reach both; nothing is written in between):
    ```sh
-   ssh OLD 'sudo tar -C /var/lib/infraternal -cpf - \
+   SRC=/var/lib/infraternal   # OLD's --data
+   DST=/var/lib/infraternal   # NEW's data folder
+   ssh OLD "sudo tar -C $SRC -cpf - \
        --exclude=./updates --exclude=./releases --exclude=./privilege \
        --exclude=./restart --exclude=./agent --exclude=./state \
        --exclude=./sessions --exclude=./bin \
        --exclude=./host-firewall-agent.json --exclude=./host-firewall-server.json \
-       --exclude="./.bootstrap-*" --exclude=./.promotion-transaction \
+       --exclude='./.bootstrap-*' --exclude=./.promotion-transaction \
        --exclude=./mesh/.mesh-host-binding --exclude=./mesh/.mesh-runtime-mirror \
-       --exclude="*.sock" .' \
-     | ssh NEW 'sudo install -d -m 0700 /var/lib/infraternal && \
-       sudo tar -C /var/lib/infraternal --numeric-owner -xpf -'
+       --exclude='*.sock' ." \
+     | ssh NEW "sudo install -d -m 0700 $DST && \
+       sudo tar -C $DST --numeric-owner -xpf -"
    ```
-   Then check owners and modes on NEW (`sudo ls -la /var/lib/infraternal`).
-   Compare sizes with section 2, and compare `sha256sum` of
-   `infraternal.sqlite` on both sides.
+   If OLD's `--remote-ca-dir` is outside its data folder, copy that folder the
+   same way, with its own `SRC` and `DST` and no excludes.
+
+   `--numeric-owner` keeps OLD's user numbers. When the server on OLD ran as
+   root and will on NEW too, that is already right. Otherwise (OLD ran as a
+   service user, uid 994 say) the files arrive owned by a number that means
+   nothing on NEW, and the server refuses them. Give them to the account NEW's
+   service will run as (root for `server init --system`):
+   ```sh
+   ssh NEW "sudo chown -R <account>: $DST"   # and the CA folder, if separate
+   ```
+   Then check owners and modes on NEW (`ssh NEW "sudo ls -la $DST"`). Compare sizes with
+   section 2, and compare `sha256sum` of `infraternal.sqlite` on both sides.
 5. **Write the service on NEW** with `infraternal server init --system`, from
    the release folder, repeating OLD's flags with NEW's own addresses. Keep
    `--public-origin` exactly as it was. Run it with `--dry-run` first and check
@@ -145,14 +180,23 @@ flags you noted. The examples are for a system install with
    `--trusted-proxy <the proxy in front of NEW>`, and the host firewall rules
    rewritten for NEW's interfaces. Keep an explicit rule for SSH, for example
    `--host-firewall-allow eth0,*,tcp,22`: `server init` refuses to install a
-   firewall that could cut off your own SSH session.
+   firewall that could cut off your own SSH session. For now `server init
+   --system` also needs an sshd installed on NEW (it may stay disabled), and an
+   SSH rule that is not pinned to one source address (#867).
    `--remote-listen` and the relay: see section 6.
 6. **Watch NEW start.** `server init` starts the service itself:
    ```sh
    ssh NEW 'sudo systemctl status infraternal-server; sudo journalctl -u infraternal-server -n 50'
    ```
    It must report the same passkey domain (the RP ID) that OLD logged (see
-   section 1) and no refusal from the mesh state.
+   section 1) and no refusal from the mesh state. Then check the update
+   channel, and set it before the first update check if it is not the one you
+   want:
+   ```sh
+   ssh NEW 'sudo infraternal server channel'
+   ssh NEW 'sudo infraternal server channel edge --yes'   # or stable
+   ```
+   Add `--data` when NEW's data folder is not the default.
 7. **Point the name at NEW**: change the reverse proxy route (or DNS) for the
    public address to NEW's `--listen` address.
 8. **Check from outside** (section 5). Only then call the move done.
@@ -183,9 +227,14 @@ flags you noted. The examples are for a system install with
   (for example `10.0.0.5:7443`). After the move that address is dead,
   and hosts keep using the HTTPS fallback on the public address, which works.
   To give them a direct path again, re-add the host or reinstall its infraternal agent.
-- **The relay** runs beside the server on UDP 443 (`--relay-port`). On NEW it
-  needs that port reachable from outside, for example a UDP 443 forward on
-  your router or hypervisor to NEW.
+- **The relay** runs beside the server on the UDP port `--relay-port` names
+  (443 when the flag is absent; none with `--no-relay`). On NEW that port must
+  be reachable from outside, for example a UDP forward on your router or
+  hypervisor to NEW, and allowed by NEW's host firewall with an explicit rule
+  in step 5, for example `--host-firewall-allow eth0,*,udp,443`.
+- **The mesh port** is UDP 10254 unless OLD's unit set `INFRATERNAL_MESH_PORT`
+  (section 1). That setting is not in the data folder: put the same line in
+  NEW's unit (`sudo systemctl edit infraternal-server`, then restart).
 - **Terminals running on the old machine's own host** end; they ran on OLD.
   The server's own host is now NEW.
 - **Other servers on OLD** (a second infraternal server for testing, say) are
