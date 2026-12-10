@@ -43,6 +43,7 @@ interface Place {
   edge: boolean;
 }
 
+/** The product places measured: one disabled button per surface a disabled button lives on (see the module note). */
 const PLACES: readonly Place[] = [
   { id: "add-host continue", surface: "glass", hash: "#/mesh/add-host", selector: '.ah-float [data-ah="continue"]', edge: true },
   { id: "add rule continue", surface: "card", hash: "#/mesh/access-rules/add/who", selector: ".sh-step-pane .ui-btn-primary", edge: true },
