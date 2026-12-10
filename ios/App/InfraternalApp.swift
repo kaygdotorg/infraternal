@@ -1024,6 +1024,21 @@ private struct ContentView: View {
     /// Whether Search is open, from the bar's round button (D487).
     @State private var searching = false
 
+    /// One journal line for what the Console heard of the account's look, so a Share
+    /// diagnostics zip shows whether the look arrived and which accent it carried (#726:
+    /// an accent that didn't follow while signed in). Only ids and colours, nothing that
+    /// identifies the account.
+    static func lookNote(_ state: AccountLookState) -> String {
+        switch state {
+        case .unheard: "look unheard"
+        case .signedOut: "look dropped: signed out"
+        case .account(nil): "look heard: none this version can read, defaults shown"
+        case let .account(look?):
+            "look heard: theme \(look.colors) chosen=\(look.themeChosen) background \(look.background) "
+                + "accent \(look.accent.isEmpty ? "theme's" : look.accent) fonts \(look.interfaceFont)/\(look.headingsFont)/\(look.numbersFont)"
+        }
+    }
+
     /// Starts the Console with the joined server's address and this iPhone's enrollment.
     init(model: JoinModel) {
         _model = ObservedObject(wrappedValue: model)
@@ -1092,6 +1107,7 @@ private struct ContentView: View {
                           phase: scenePhase)
         .appLook(for: colorScheme, account: accountLook)
         .onChange(of: console.accountLook) { _, state in
+            model.journal.note(Self.lookNote(state))
             switch state {
             case .unheard:
                 return
