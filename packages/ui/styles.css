@@ -1382,22 +1382,34 @@
    own, and never upper-cases a name (a heading's eyebrow style does not reach it) (TASTE "Chips match their text", #580).
 
    Icon, one rule for every kind: the drawn part of the icon is as big as the text's capitals (its longer side is `1cap`,
-   so a wide mark matches a tall one) and its centre sits half a cap above the baseline, the text's optical centre. The
-   stroked glyphs fit an 18-unit square of their 24 (stroke included), so their box is 4/3 cap; an operating-system mark
-   reaches the edges of its 24, so `.ui-entity-mark` insets it by 1/6 cap each side to draw the same size. The icon sits on the baseline with the name, then drops 1/6 cap, the part of its box
-   below the drawn capitals. Centring on the line box instead (`align-items: center`) misses by up to 2 px, because a
-   font's ascent and descent are not equal. The `em` values are the fallback for a browser without the `cap` unit.
+   so a wide mark matches a tall one). The stroked glyphs fit an 18-unit square of their 24 (stroke included), so their
+   box is 4/3 cap; an operating-system mark reaches the edges of its 24, so `.ui-entity-mark` insets it by 1/6 cap each
+   side to draw the same size. Either way the drawn part sits in the middle of the box, so centring the box on the pill
+   (`align-self: center`) centres the ink: as much space above it as below, inside the pill (TASTE "A chip's glyph is
+   centred on the pill by its ink.", kayg 2026-12-10, #863). Placing it from the text's baseline instead (half a cap
+   above it) left the ink 1 px high in a 13 px chip, 3 px above and 5 below, because the pill's line box is not centred
+   on the capitals. The name stays on the baseline, so the chip still sits on the sentence's baseline.
+
+   Whole pixels: the browser paints the pill's background and the glyph each at a whole CSS pixel, rounding each on its
+   own. With a 17.55 px pill and a 12.64 px glyph box the two roundings drift apart by up to half a pixel, so the same
+   rule drew a centred glyph on one line and a glyph 0.67 px high on the next (#863, measured from pixels). So the pill
+   is a whole number of pixels tall (`round(1.35em, 1px)`), and the glyph box is that height less a whole number of
+   pixels on each side; the pill and the glyph then round together wherever the chip falls. The glyph stays within a
+   few percent of 4/3 cap. The plain values before each `round()` are the fallback for a browser without it (or without
+   the `cap` unit), which keeps the half-pixel drift but nothing worse.
    The rules are `.ui-entity > svg.…` on purpose: a container's own `.x svg { width: … }` (the sign-in card, the terminal
    screen) used to outrank a single class and resize the mark to 22 px (#580). */
 .ui-entity {
   display: inline-flex; align-items: baseline; gap: 0.3em; box-sizing: border-box; max-width: 100%; padding: 0 0.55em 0 0.45em;
-  border-radius: var(--r-pill); font-family: var(--font-ui, inherit); font-weight: inherit; line-height: 1.35; white-space: nowrap;
+  border-radius: var(--r-pill); font-family: var(--font-ui, inherit); font-weight: inherit; line-height: 1.35; line-height: round(1.35em, 1px); white-space: nowrap;
   text-shadow: none; text-transform: none; vertical-align: baseline; letter-spacing: 0; transition: none; animation: none;
 }
 .ui-entity-name { min-width: 0; align-self: baseline; overflow: clip; text-overflow: ellipsis; }
 .ui-entity > svg.ui-entity-glyph {
-  position: relative; top: 0.12em; top: calc(1cap / 6); flex: none; align-self: baseline; box-sizing: border-box;
+  flex: none; align-self: center; box-sizing: border-box;
   width: 0.95em; height: 0.95em; width: calc(4cap / 3); height: calc(4cap / 3); padding: 0; margin: 0;
+  width: calc(round(1.35em, 1px) - 2 * round((round(1.35em, 1px) - 4cap / 3) / 2, 1px));
+  height: calc(round(1.35em, 1px) - 2 * round((round(1.35em, 1px) - 4cap / 3) / 2, 1px));
   fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
 }
 .ui-entity > svg.ui-entity-glyph.ui-entity-fill { fill: currentColor; stroke: none; }
