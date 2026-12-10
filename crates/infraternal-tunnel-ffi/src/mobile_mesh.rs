@@ -10,7 +10,7 @@ use crate::{
 };
 use infraternal_link::{
     device::{REPLY_DEADLINE, close},
-    device_stream::{DeviceMeshAction, DeviceStream, admission_close_code},
+    device_stream::{DeviceMeshAction, DeviceStream, RelayWake, admission_close_code},
     join::Joined,
     server_leaf_floor::{ServerLeafFloor, validity_seconds},
 };
@@ -25,6 +25,7 @@ use infraternal_mesh_node::{
     relay_list::RelayList,
     relay_peers::label,
 };
+use infraternal_plugin_relay::wire::HostId;
 use serde_json::json;
 use std::{
     io,
@@ -35,7 +36,15 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{io::DuplexStream, sync::watch, task::spawn_blocking};
+use tokio::{
+    io::DuplexStream,
+    sync::{broadcast, watch},
+    task::spawn_blocking,
+};
+
+/// Relay wakes waiting for the control link. A device relays a handful of peers at most at
+/// once; beyond that the oldest wakes are dropped.
+const RELAY_WAKES: usize = 16;
 
 /// How long a new node waits for a replaced one to release the state directory.
 /// That covers one unanswered settings call and the worker's own shutdown.
@@ -74,6 +83,12 @@ pub struct DeviceMeshSession {
     relay_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// A live view for the peer report. It holds no path-event queue.
     relay_report: Arc<Mutex<Option<ActiveRelay>>>,
+    /// Relay wakes from the relay worker, sent on whichever control link is up (#837).
+    /// A wake made while no link is up is dropped; the next link asks again.
+    relay_wakes: broadcast::Sender<RelayWake>,
+    /// Counts control links ready to carry wakes, so the relay worker asks again for pairs
+    /// that still wait.
+    relay_links: watch::Sender<u64>,
     /// Wake any active control worker after this provider session ends.
     stopped: watch::Sender<bool>,
     /// Becomes true once a retired session's node has stopped and let go of its state.
@@ -168,6 +183,8 @@ impl DeviceMeshSession {
             relay_underlay: watch::channel(false).0,
             relay_worker: Mutex::default(),
             relay_report: Arc::default(),
+            relay_wakes: broadcast::channel(RELAY_WAKES).0,
+            relay_links: watch::channel(0).0,
             stopped: watch::channel(false).0,
             torn_down: Arc::new(watch::channel(false).0),
         }))
@@ -383,8 +400,12 @@ impl DeviceMeshSession {
         };
         diag!("node attached as generation {generation}");
         let on_policy = Arc::new(on_policy);
+        // Subscribe before announcing the link, so the wakes it triggers find a receiver.
+        let wakes = self.relay_wakes.subscribe();
+        self.relay_links
+            .send_modify(|links| *links = links.wrapping_add(1));
         let outcome = control
-            .run_mesh(|action, input| {
+            .run_mesh(wakes, |action, input| {
                 let session = Arc::clone(&self);
                 let on_policy = Arc::clone(&on_policy);
                 async move {
@@ -468,6 +489,25 @@ fn ends_enrollment(code: u16) -> bool {
     matches!(u32::from(code), close::REVOKED | close::EXPIRED)
 }
 
+/// How the peer report names a relay path. The app reads these prefixes back, so they
+/// must match `PeerLine` in `ios/Shared/MeshReport.swift`.
+const RELAY_PREFIX: &str = "Relay via ";
+/// A relayed peer whose other end has not joined the relay pair yet (#837).
+const WAITING_PREFIX: &str = "Waiting for relay via ";
+
+/// The relay part of a peer's path: linked, waiting for the other end, or not relayed.
+/// A waiting peer must not fall back to its configured address, which would read as a
+/// path that works.
+fn relay_endpoint(relay: &ActiveRelay, peer: HostId) -> Option<String> {
+    if relay.paths.active(peer).is_some() {
+        Some(format!("{RELAY_PREFIX}{}", relay.name))
+    } else if relay.paths.waiting(peer) {
+        Some(format!("{WAITING_PREFIX}{}", relay.name))
+    } else {
+        None
+    }
+}
+
 /// One installed peer's path, for the phone's diagnostic list.
 #[derive(uniffi::Record)]
 pub struct DevicePeerPath {
@@ -475,7 +515,7 @@ pub struct DevicePeerPath {
     pub address: String,
     /// The name the coordinator granted this device in its mesh snapshot.
     pub name: Option<String>,
-    /// The direct address or active relay, if the node has a path.
+    /// The direct address, the active relay, or the relay that waits for the other end.
     pub endpoint: Option<String>,
     /// Seconds since the last handshake; absent before the first one.
     pub handshake_age_secs: Option<u64>,
@@ -505,8 +545,7 @@ impl DeviceMeshSession {
                     name: config.peer_names.get(&path.node).cloned(),
                     endpoint: relays
                         .as_ref()
-                        .filter(|relay| relay.paths.active(label(path.node)).is_some())
-                        .map(|relay| format!("Relay via {}", relay.name))
+                        .and_then(|relay| relay_endpoint(relay, label(path.node)))
                         .or_else(|| {
                             path.endpoint
                                 .filter(|endpoint| !endpoint.ip().is_loopback())
@@ -585,6 +624,8 @@ impl DeviceMeshSession {
                 self.relay_underlay.subscribe(),
                 self.stopped.subscribe(),
                 Arc::clone(&self.relay_report),
+                self.relay_wakes.clone(),
+                self.relay_links.subscribe(),
             )
             .map_err(|_| TunnelError::Runtime)?;
             *worker = Some(relay);
