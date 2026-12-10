@@ -188,6 +188,8 @@ export function mountShell(options: ShellOptions): Shell {
   const depth = (): number => history.state?.shellHistory === historyId ? history.state.shellDepth ?? 0 : 0;
   let arrangementKey = "";
   const slots = new Map<string, Slot>();
+  /** Each list's last choice this session, by the list's own target, so a list shown again keeps the keys on it (#830). */
+  const lastChoice = new Map<string, WindowTarget>();
   const listeners = new Set<() => void>();
   const destinations = new Map<string, ShellAddress>();
   /** The product's own data for each sidebar row, by the same id. */
@@ -584,16 +586,21 @@ export function mountShell(options: ShellOptions): Shell {
       const pill = frame.root.querySelector<HTMLElement>(".ui-window-pill")!;
       slots.set(item.id, { item, frame, offTitle: strip.bindTitle(pill, item.id) });
     }
-    // Each list hears which of its rows the window beside shows: the window whose definition names this list's kind and, for a
-    // nested list, this list's reference. A list swapped in place or reached by address, Back or Forward lights that row, never
-    // its first row or a row chosen before (#830).
+    // Each list hears its choice: the window beside it whose definition names this list's kind and, for a nested list, this
+    // list's reference, or else the last such page shown in this session (closed, or left with Back on a phone). A list swapped
+    // in place or reached by address, Back or Forward fills only a row that is open, and keeps the keys on its last choice (#830).
+    const listKey = (target: WindowTarget): string => `${target.section}\n${target.kind}\n${target.ref}`;
+    for (const item of windows) {
+      const definition = registry.get(item.target);
+      if (definition?.list) lastChoice.set(listKey({ section: item.target.section, kind: definition.list, ref: definition.listRef?.(item.target.ref) ?? "" }), item.target);
+    }
     for (const slot of slots.values()) {
       const own = slot.item.target;
       const beside = windows.find((item) => {
         const definition = registry.get(item.target);
         return item.target.section === own.section && definition?.list === own.kind && (definition.listRef?.(item.target.ref) ?? "") === own.ref;
       });
-      slot.frame.choose(beside?.target);
+      slot.frame.choose(beside?.target ?? lastChoice.get(listKey(own)), Boolean(beside));
     }
     // Deactivate the old terminal before the new one takes the common input tray.
     const covering = arrangement.maximised;

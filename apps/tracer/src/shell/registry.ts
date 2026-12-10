@@ -52,11 +52,12 @@ export interface MountedView {
   setCapture?(active: boolean): void;
   setVisible?(visible: boolean): void;
   /**
-   * For a list: the window beside it that shows one of its rows, or `undefined` when none does. The shell calls it once the
-   * view is mounted and again whenever that window changes (a row, a deep link, Back or Forward), so the list lights the row
-   * that is actually open, not its first row or one chosen before.
+   * For a list: its choice, the page of one of its rows. `open` is true while that page shows in a window beside the list; false
+   * when it is only the last one shown (closed, or left with Back on a phone), or `target` is undefined when there has been none.
+   * The shell calls it once the view is mounted and again whenever that changes. A list fills the row only while `open`, so it
+   * never marks a row whose page is gone, and keeps the keys on the row either way, so Tab and the arrows go on from there.
    */
-  setChosen?(target: WindowTarget | undefined): void;
+  setChosen?(target: WindowTarget | undefined, open: boolean): void;
   focus?(): void;
   dispose(): void;
 }

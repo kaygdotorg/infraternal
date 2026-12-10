@@ -708,14 +708,14 @@ test("arrowing through a list reveals its choice without a smooth scroll (#830)"
   expect(await stripScrolls(page)).not.toContain("smooth");
 });
 
-/** The rows each visible list window shows as chosen, by window title, and the sidebar's lit row. */
+/** The rows each visible list window draws with the selection fill, by window title, and the sidebar's lit row. */
 async function choices(page: Page): Promise<{ lists: Record<string, string[]>; sidebar: string[] }> {
   return page.evaluate(() => {
     const lists: Record<string, string[]> = {};
     for (const frame of document.querySelectorAll<HTMLElement>(".sh-root .ui-window")) {
       if (!frame.checkVisibility() || !frame.querySelector(".ui-grouped-list")) continue;
       const title = frame.querySelector(".ui-window-title")?.textContent?.trim() ?? "";
-      lists[title] = [...frame.querySelectorAll('.ui-grouped-list [aria-selected="true"]')].map((row) => row.querySelector(".ui-grouped-title")?.textContent?.trim() ?? "");
+      lists[title] = [...frame.querySelectorAll('.ui-grouped-list .ui-grouped-row[data-selected="true"]')].map((row) => row.querySelector(".ui-grouped-title")?.textContent?.trim() ?? "");
     }
     const sidebar = [...document.querySelectorAll(".sh-sidebar [aria-current]")].map((row) => row.textContent?.trim() ?? "");
     return { lists, sidebar };
@@ -751,22 +751,65 @@ test("a deep link to an item that is not its vault's first lights that item and 
   await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Team": ["DNS account"] }, sidebar: ["Team"] });
 });
 
-test("on a phone, Back from a second vault returns to the first vault's list with its item lit (#830)", async ({ page }) => {
+/** The title of the row in each visible list that holds the keys' tab stop (the roving `tabindex="0"`). */
+async function tabStops(page: Page): Promise<string[]> {
+  return page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".sh-root .ui-window .ui-grouped-list .ui-grouped-row")]
+    .filter((row) => row.checkVisibility() && (row.firstElementChild as HTMLElement | null)?.tabIndex === 0)
+    .map((row) => row.querySelector(".ui-grouped-title")?.textContent?.trim() ?? ""));
+}
+
+test("on a phone, Back from an item leaves no row filled and the keys on the row it came from (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 393, height: 852 });
   // From the list, so Back has a list to return to: a deep link straight to an item pushes no list entry on a phone.
   await open(page, "#/secrets/vault/personal");
-  await shown(page).getByText("Mail", { exact: true }).click();
-  await expect(page).toHaveURL(/#\/secrets\/vault\/personal\/mail$/);
+  await shown(page).getByText("Bank", { exact: true }).click();
+  await expect(page).toHaveURL(/#\/secrets\/vault\/personal\/bank$/);
   await page.evaluate(() => { location.hash = "#/secrets/vault/team/dns"; });
   await expect(shown(page).getByText("ops@example.com", { exact: true }).last()).toBeVisible();
   await page.goBack();
-  await expect(page).toHaveURL(/#\/secrets\/vault\/personal\/mail$/);
+  await expect(page).toHaveURL(/#\/secrets\/vault\/personal\/bank$/);
   await page.goBack();
   await expect(page).toHaveURL(/#\/secrets\/vault\/personal$/);
-  await expect(shown(page).getByText("Bank", { exact: true })).toBeVisible();
-  // Exactly the Personal list, with the item the person came back from lit: an empty page (no list at all) fails here too.
-  await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Personal": ["Mail"] }, sidebar: ["Personal"] });
+  await expect(shown(page).getByText("Mail", { exact: true })).toBeVisible();
+  // Nothing is open beside the list, so no row carries the selection fill (TASTE "One selection mark"); an empty page fails here too.
+  await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Personal": [] }, sidebar: ["Personal"] });
+  // The keys rest on the row the person came back from, so Tab and the arrows go on from there.
+  await expect.poll(() => tabStops(page)).toEqual(["Bank"]);
 });
+
+test("closing the item beside a list leaves no row filled and the keys on that row (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal");
+  await shown(page).getByText("Bank", { exact: true }).click();
+  // The vaults list beside it keeps Personal lit throughout: its choice, the Personal list, stays open.
+  await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets": ["Personal"], "Secrets → Personal": ["Bank"] }, sidebar: ["Personal"] });
+  const item = page.locator(".sh-root .ui-window:visible", { has: page.locator(".ui-window-title", { hasText: "Bank" }) });
+  await item.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page.locator(".sh-root .ui-window:visible .ui-window-title")).toHaveText(["Secrets", "Secrets → Personal"]);
+  await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets": ["Personal"], "Secrets → Personal": [] }, sidebar: ["Personal"] });
+  await expect.poll(() => tabStops(page)).toEqual(["Personal", "Bank"]);
+});
+
+test("a hovered row still tints, and an arrow key marks the next row in its first frame (#830)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await open(page, "#/secrets/vault/personal/mail");
+  const row = (title: string) => page.locator(".sh-root .ui-window:visible .ui-grouped-row", { has: page.locator(".ui-grouped-title", { hasText: title }) }).first();
+  await expect(row("Mail")).toHaveAttribute("data-selected", "true");
+  // The pointer's hover tint is untouched: a row that is not open turns the hover colour, not the selection fill.
+  const fill = await row("Mail").evaluate((element) => getComputedStyle(element).backgroundColor);
+  await row("Forge").hover();
+  await expect.poll(() => row("Forge").evaluate((element) => getComputedStyle(element).backgroundColor)).not.toMatch(/rgba\(0, 0, 0, 0\)/);
+  expect(await row("Forge").evaluate((element) => getComputedStyle(element).backgroundColor)).not.toBe(fill);
+  await page.mouse.move(1430, 890);
+  // A key's choice opens beside at once, and its row is marked in the first frame after the key, not after the window opens.
+  // (The fill colour itself still fades in on the shared row transition, as it did before this change; reported on #830.)
+  await row("Mail").locator(".ui-grouped-leaf").focus();
+  await page.keyboard.press("ArrowDown");
+  const after = await row("Bank").evaluate((bank) => new Promise<string | undefined>((done) => requestAnimationFrame(() => done(bank.dataset.selected))));
+  expect(after).toBe("true");
+  await expect(row("Mail")).toHaveAttribute("data-selected", "false");
+});
+
 
 test("a menu that opens above its anchor grows from the anchor's side (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });

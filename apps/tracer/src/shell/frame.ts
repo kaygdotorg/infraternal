@@ -48,8 +48,8 @@ export interface WindowFrame {
   setMaximised(on: boolean): void;
   /** Hides the header controls that would do nothing in this situation, by the one rule in `window-controls.ts`. */
   setControls(context: ControlContext): void;
-  /** Tells a list which of its rows the window beside shows (see `MountedView.setChosen`); held until the view mounts. */
-  choose(target: WindowTarget | undefined): void;
+  /** Tells a list its choice and whether it is open beside it (see `MountedView.setChosen`); held until the view mounts. */
+  choose(target: WindowTarget | undefined, open: boolean): void;
   dispose(): void;
 }
 
@@ -224,8 +224,9 @@ export function createWindowFrame(
   let menu: AnchoredPopover | undefined;
   let menuLoading = false;
   let focusPending = false;
-  /** The row the window beside shows, as last told, so a view that mounts later still lights it. */
+  /** The list's choice and whether it is open, as last told, so a view that mounts later still gets them. */
   let chosen: WindowTarget | undefined;
+  let chosenOpen = false;
 
   /** The item's actions, with the keyboard switch first where the view can take every key. */
   const shownActions = (): CapsuleAction[] => [
@@ -299,7 +300,7 @@ export function createWindowFrame(
       if (view.setCapture) paintActions();
       view.setVisible?.(visible);
       view.setActive?.(active);
-      view.setChosen?.(chosen);
+      view.setChosen?.(chosen, chosenOpen);
       if (focusPending && active && visible) view.focus?.();
     }, () => { if (!signal.aborted) actions.failed(); });
   });
@@ -337,10 +338,11 @@ export function createWindowFrame(
       visible = nextVisible;
     },
     setPreview(on) { card.root.toggleAttribute("data-preview", on); },
-    choose(target) {
-      if (target === chosen || (target && chosen && sameTarget(target, chosen))) return;
+    choose(target, open) {
+      if (open === chosenOpen && (target === chosen || (target && chosen && sameTarget(target, chosen)))) return;
       chosen = target;
-      mounted?.setChosen?.(target);
+      chosenOpen = open;
+      mounted?.setChosen?.(target, open);
     },
     setMaximised(on) {
       if (card.root.hasAttribute("data-maximised") === on) return;

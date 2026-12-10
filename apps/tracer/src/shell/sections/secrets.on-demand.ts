@@ -120,10 +120,13 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
   const child = (id: string): WindowTarget => kind === "vaults" ? { section: "secrets", kind: "items", ref: id } : { section: "secrets", kind: "item", ref: `${ref}/${id}` };
   const open = (id: string): void => context.open(child(id), "follow");
   const rowOf = (target: WindowTarget): string => listRowOf(kind, ref, target);
-  /** The row the window beside shows, as the shell last said; it outranks the list's own first row. */
+  /** The list's choice as the shell last said (it outranks the first row for the keys), and whether its page is open beside. */
   let chosen = "";
+  let chosenOpen = false;
   const list = createGroupedList({
     label: kind === "vaults" ? "Vaults" : "Secrets in this vault", stage: context.stage,
+    // A row is filled only while its page is open beside the list (the shell says which through setChosen).
+    fillMarkedOnly: true,
     onSelect: (id, from) => { if (from === "pointer" || !matchMedia("(max-width: 639px)").matches) open(id); },
     onOpen: open, onExit: (direction) => { if (direction === "right" && list.selected) open(list.selected); },
     actions: (id) => {
@@ -132,8 +135,11 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
     },
   });
   body.append(status, retry, list.root);
-  /** Reads only the source; when the vault goes away its rows go at once. */
-  const update = (): void => {
+  /**
+   * Reads only the source; when the vault goes away its rows go at once. `keys` moves the keys to that row (a new choice from the
+   * shell); otherwise they stay where the person left them.
+   */
+  const update = (keys = ""): void => {
     const state = source.status();
     retry.hidden = state !== "error";
     // Only a ready source names its vaults: a locked one may still hold them in memory, and its name must go with its rows.
@@ -148,19 +154,23 @@ function mountList(context: ViewContext, source: VaultSource, toast: ToastContro
           : kind === "items" && !vault ? "This vault is unavailable."
             : !items.length ? kind === "vaults" ? "No vaults yet." : "Nothing in this vault yet." : "";
     status.hidden = status.textContent === "";
-    list.set(items.length ? [{ id: kind, items }] : [], chosen || list.selected || items[0]?.id || "");
+    list.set(items.length ? [{ id: kind, items }] : [], keys || list.selected || chosen || items[0]?.id || "");
+    list.mark(chosenOpen ? chosen : "");
   };
-  const off = source.onChange(update);
+  const off = source.onChange(() => update());
   update();
   return {
     focus: list.focus,
     // Repainted through `update`, not `list.select`: select scrolls the row into view, which would also slide the window strip
     // sideways when the shell, not the person, moved the choice.
-    setChosen(target) {
+    setChosen(target, open) {
       const next = target ? rowOf(target) : "";
-      if (next === chosen) return;
-      chosen = next;
-      update();
+      if (next === chosen && open === chosenOpen) return;
+      // A new choice, or one that opens, takes the keys; one that only closed leaves them where the person has them now.
+      const moved = next !== "" && next !== chosen;
+      if (next) chosen = next;
+      chosenOpen = open && next !== "";
+      update(moved || open ? chosen : "");
     },
     dispose: () => { off(); list.dispose(); },
   };
