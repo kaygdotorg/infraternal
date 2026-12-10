@@ -1095,3 +1095,50 @@ test.describe("the edit rows line up (#830)", () => {
     });
   }
 });
+
+test.describe("a field's value stays beside its label or starts under it (#830)", () => {
+  for (const width of [393, 1440]) {
+    test(`short values trail on the label's line, long ones start at the label's left edge, at ${width} px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      // Mail has short values only; API keys has a URL, an e-mail address and a file name too long to sit beside their labels.
+      const rows: { id: string; wrapped: boolean; keyLeft: number; lineLefts: number[]; textRight: number; nextLeft: number; gap: number; moreRight: number; rowEnd: number }[] = [];
+      for (const hash of ["#/secrets/vault/personal/mail", "#/secrets/vault/servers/api-keys"]) {
+        await open(page, hash);
+        await expect(page.locator(".ui-field").first()).toBeVisible();
+        rows.push(...await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".ui-field:not([data-long])")].filter((row) => row.offsetParent).map((row) => {
+          const box = (element: Element) => element.getBoundingClientRect();
+          // A text's line boxes, as the reader sees them: one per drawn line.
+          const lines = (element: Element) => { const range = document.createRange(); range.selectNodeContents(element); return [...range.getClientRects()]; };
+          const key = lines(row.querySelector(".ui-kv-key .ui-kv-text")!);
+          const value = row.querySelector(".ui-field-end > .ui-kv-value")!;
+          const text = lines(value.querySelector(".ui-kv-text")!);
+          const end = row.querySelector(".ui-field-end")!;
+          return {
+            id: row.dataset.id ?? "",
+            wrapped: box(value).top >= Math.max(...key.map((line) => line.bottom)) - 0.5,
+            keyLeft: key[0]!.left,
+            lineLefts: [...new Set(text.map((line) => Math.round(line.top)))].map((top) => Math.min(...text.filter((line) => Math.round(line.top) === top).map((line) => line.left))),
+            textRight: Math.max(...text.map((line) => line.right)),
+            nextLeft: box(value.nextElementSibling!).left,
+            gap: parseFloat(getComputedStyle(end).columnGap),
+            moreRight: box(row.querySelector(".ui-field-more")!).right,
+            rowEnd: box(row).right - parseFloat(getComputedStyle(row).paddingRight),
+          };
+        })));
+      }
+      expect(rows.filter((row) => row.wrapped).length, "some value is too long to sit beside its label").toBeGreaterThan(0);
+      expect(rows.filter((row) => !row.wrapped).length, "some value sits beside its label").toBeGreaterThan(0);
+      for (const row of rows) {
+        // Every row's menu button ends at the row's content edge, wrapped or not.
+        expect.soft(Math.abs(row.moreRight - row.rowEnd), `${row.id}: menu button at the row's end`).toBeLessThanOrEqual(0.5);
+        if (row.wrapped) {
+          // TASTE "Key/value rows": a value that needs more room starts on its own line at the left; every line starts there.
+          for (const [index, left] of row.lineLefts.entries()) expect.soft(Math.abs(left - row.keyLeft), `${row.id}: value line ${index + 1} starts at the label's left edge`).toBeLessThanOrEqual(0.5);
+        } else {
+          // A value that fits trails at the right, against what follows it in the row.
+          expect.soft(Math.abs(row.nextLeft - row.gap - row.textRight), `${row.id}: value ends at the right`).toBeLessThanOrEqual(0.5);
+        }
+      }
+    });
+  }
+});
