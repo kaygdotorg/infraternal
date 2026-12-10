@@ -42,10 +42,11 @@ export async function measure(page: Page, selector: string): Promise<Result[] & 
       if (r.bottom > rootBox.bottom + 1 || r.top < rootBox.top - 1 || r.right > rootBox.right + 1 || r.left < rootBox.left - 1) continue;
       const m = /rgba?\(([^)]+)\)/.exec(style.color) ?? [];
       const [rr = 0, gg = 0, bb = 0, aa = 1] = (m[1] ?? "").split(/[ ,/]+/).filter(Boolean).map(Number);
-      // The opacity of every element from the text up to the measured root (see the module note). The outermost faded one is
-      // marked, so the backdrop capture can hide it.
+      // The opacity of every element from the text up to the document's root, past the measured element: a fade on any
+      // ancestor (a whole card faded in) is seen in the label too (see the module note). The outermost faded one is marked,
+      // so the backdrop capture can hide it.
       let faded = 1, outermost: Element | undefined;
-      for (let e: Element | null = parent; e; e = e === root ? null : e.parentElement) {
+      for (let e: Element | null = parent; e; e = e.parentElement) {
         const o = Number(getComputedStyle(e).opacity);
         if (o < 1) { faded *= o; outermost = e; }
       }
@@ -142,8 +143,9 @@ export async function measure(page: Page, selector: string): Promise<Result[] & 
  * Contrast of a control's 1 px edge against what is around it (TASTE 56: control edges meet 3:1, #853).
  *
  * Takes one capture of the control's box grown by a few pixels, with every glyph in it hidden, and along the middle half of the
- * top and the bottom side compares the edge pixel (half a CSS pixel inside the box, where a border or an inset 1 px shadow
- * paints) with the pixel two CSS pixels outside it. The sides are used, not the ends, because a pill has no straight end.
+ * top and the bottom side compares the edge with the pixel two CSS pixels outside it. The edge is the strongest pixel of each
+ * column within the first 1.5 CSS pixels inside the box, where a border or an inset 1 px shadow paints whichever device pixel a
+ * fractional box position puts it on. The sides are used, not the ends, because a pill has no straight end.
  * Returns the lowest ratio over every sampled column, so one faint stretch of edge is enough to fail.
  */
 export async function measureEdge(page: Page, selector: string): Promise<number> {
