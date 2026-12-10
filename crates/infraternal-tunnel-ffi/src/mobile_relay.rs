@@ -8,7 +8,8 @@ use infraternal_mesh_node::{
     direct_probe::Answer,
     policy::model::{NodeId, PublicKey},
     relay_path::{
-        EndpointUpdater, PairSecret, RelayPaths, RouteMtuUpdater, TcpFallback, direct_failed,
+        EndpointUpdater, PairSecret, RelayPaths, RouteMtuUpdater, StreamAuth, TcpFallback,
+        direct_failed,
     },
     relay_peers::{GRACE, Reason, Schedule, label},
 };
@@ -348,10 +349,10 @@ impl Driver {
         let joined = Arc::clone(&self.joined);
         let carrier = TcpFallback {
             open: Arc::clone(&self.open),
-            credentials: Arc::new(move || {
+            auth: StreamAuth::Leaf(Arc::new(move || {
                 let identity = joined.identity.certified_key().map_err(io::Error::other)?;
                 ClientCredentials::with_signer(identity, vec![joined.ca.clone()])
-            }),
+            })),
         };
         let (secret, port, probes) = self
             .engine

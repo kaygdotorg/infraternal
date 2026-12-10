@@ -1517,10 +1517,22 @@ struct QuicDial {
 
 /// The HTTPS fallback uses the enrolled origin and reads the current host leaf on every dial.
 pub struct TcpFallback {
-    /// Open the WebSocket on the enrolled server.
+    /// Open the WebSocket on the enrolled server, or the in-process pipe for
+    /// [`StreamAuth::OwnRelay`].
     pub open: stream::OpenCarrier,
-    /// Load a fresh leaf and its deployment roots for the inner handshake.
-    pub credentials: Arc<dyn Fn() -> io::Result<ClientCredentials> + Send + Sync>,
+    /// How the node proves itself to the relay on each new carrier.
+    pub auth: StreamAuth,
+}
+
+/// How a stream carrier authenticates the node to the relay.
+pub enum StreamAuth {
+    /// Inner mutual TLS. Loads a fresh leaf and its deployment roots for each handshake.
+    Leaf(Arc<dyn Fn() -> io::Result<ClientCredentials> + Send + Sync>),
+    /// No inner TLS: `open` returns an in-memory pipe into the relay role of this same
+    /// process (`StreamAcceptor::serve_own_node`). Only the server's embedded node uses
+    /// this, because it holds no host leaf. Never pair it with a carrier that leaves the
+    /// process.
+    OwnRelay,
 }
 
 impl Shared {
@@ -1925,6 +1937,28 @@ impl RelayPaths {
             events,
             Some(underlay),
         )
+    }
+
+    /// Start one relay path into the relay role of this same process, for a node that serves
+    /// a relay but holds no host leaf (the server's embedded node). `carrier.open` must return
+    /// an in-process pipe into that role and `carrier.auth` must be [`StreamAuth::OwnRelay`].
+    /// There is no UDP socket and no underlay to watch: the pipe has no network path that
+    /// could change. The caller runs this on a Tokio runtime with timers and I/O.
+    #[must_use]
+    pub fn start_own_relay(
+        secret: PairSecret,
+        wg_port: u16,
+        name: String,
+        carrier: TcpFallback,
+        events: mpsc::Sender<Event>,
+    ) -> Self {
+        let relays = vec![RelaySpec {
+            lookup_port: None,
+            address: None,
+            websocket: true,
+            name,
+        }];
+        Self::spawn(secret, wg_port, relays, None, Some(carrier), events, None)
     }
 
     /// Start the configured paths and create a standby slot for dual-carrier relays.
@@ -4689,13 +4723,13 @@ mod mobile_retry_tests {
                 attempts.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async { Err(io::ErrorKind::ConnectionRefused.into()) })
             }),
-            credentials: Arc::new(move || {
+            auth: StreamAuth::Leaf(Arc::new(move || {
                 authority
                     .lock()
                     .unwrap()
                     .issue(Purpose::Host(HostId([3; 16])))
                     .try_into()
-            }),
+            })),
         }
     }
 
@@ -4755,6 +4789,11 @@ mod mobile_retry_tests {
 #[cfg(all(test, feature = "test-support", feature = "engine"))]
 #[path = "relay_path_direct_tests.rs"]
 mod candidate_return_tests;
+
+/// The server's own node relaying through its own relay role over an in-memory pipe (#837).
+#[cfg(all(test, feature = "test-support"))]
+#[path = "relay_path_own_relay_tests.rs"]
+mod own_relay_tests;
 
 /// Relayed recovery tests covering carry-again handshakes, replaced connections, and TCP counting.
 #[cfg(all(test, feature = "test-support"))]

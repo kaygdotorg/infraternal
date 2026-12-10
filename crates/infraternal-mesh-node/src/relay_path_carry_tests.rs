@@ -487,11 +487,11 @@ async fn start_tcp_pair() -> (RelayedPair, Vec<watch::Sender<bool>>) {
                     Ok(Box::new(client_half) as Box<dyn stream::Carrier>)
                 })
             }),
-            credentials: Arc::new(move || {
+            auth: StreamAuth::Leaf(Arc::new(move || {
                 lock(&authority)
                     .issue(Purpose::Host(HostId([label; 16])))
                     .try_into()
-            }),
+            })),
         };
         let paths = RelayPaths::start_stream(
             PairSecret::from_private(&secrets[index]).unwrap(),

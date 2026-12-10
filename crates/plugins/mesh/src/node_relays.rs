@@ -1847,10 +1847,10 @@ async fn run_paths(owner: Arc<SharedOwner>, state: Arc<Mutex<State>>, start: Pat
         .and_then(|host| host.websocket)
         .map(|open| TcpFallback {
             open,
-            credentials: {
+            auth: relay_path::StreamAuth::Leaf({
                 let credentials = credentials.clone();
                 Arc::new(move || credentials()?.credentials().try_into())
-            },
+            }),
         });
     let client_config = move || {
         credentials()
