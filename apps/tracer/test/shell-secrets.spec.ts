@@ -1008,8 +1008,9 @@ for (const width of [393, 320]) {
 
 test("while a new vault's name is typed the vaults list shows no selected row, and Escape gives it back (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await open(page, "#/secrets");
-  const rows = shown(page).locator(".ui-grouped-row[data-selected=\"true\"]");
+  // A list fills a row only while that row's page is open beside it (D455), so a vault is open to start with.
+  await open(page, "#/secrets/vault/personal");
+  const rows = shown(page).locator(".ui-grouped-row[data-selected=\"true\"]").filter({ hasText: "Personal" });
   await expect(rows).toHaveCount(1);
   await page.getByRole("button", { name: "New vault" }).first().click();
   const name = page.getByLabel("Vault name");
