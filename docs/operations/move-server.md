@@ -70,7 +70,7 @@ shares that base) and the CA folder (`--remote-ca-dir`).
 | `updates/` | 260 MB | optional | old releases and the pre-update database copy. Not needed: you install the release yourself |
 | `releases/` | 28 MB per release | no | release copies the updater keeps; rebuilt |
 | `privilege/`, `restart/`, sockets | | no | working folders, rebuilt at start |
-| `agent/`, `state/`, `sessions/`, `bin/`, `host-firewall-agent.json`, `.bootstrap-*`, `.promotion-transaction` | | **never** | these belong to an infraternal agent on the old machine, not to the server. Any of them in NEW's `/var/lib/infraternal` makes `server init` put the server's data in `/var/lib/infraternal/server` instead, beside the agent it thinks is there, and the state you copied is ignored |
+| `agent/`, `state/`, `sessions/`, `bin/`, `host-firewall-agent.json`, `.bootstrap-*`, `.promotion-transaction` | | **never** | these belong to an infraternal agent on the old machine, not to the server. Any of them except `bin/` in NEW's `/var/lib/infraternal` makes `server init` put the server's data in `/var/lib/infraternal/server` instead, beside the infraternal agent it thinks is there, and the state you copied is ignored |
 | `host-firewall-server.json`, the systemd units | | no | `server init` writes them for the new machine |
 
 On a small server the copy is about **6 MB** without `updates/` (about 1.3 MB
@@ -125,7 +125,7 @@ flags you noted. The examples are for a system install with
        --exclude=./restart --exclude=./agent --exclude=./state \
        --exclude=./sessions --exclude=./bin \
        --exclude=./host-firewall-agent.json --exclude=./host-firewall-server.json \
-       --exclude='./.bootstrap-*' --exclude=./.promotion-transaction \
+       --exclude="./.bootstrap-*" --exclude=./.promotion-transaction \
        --exclude=./mesh/.mesh-host-binding --exclude=./mesh/.mesh-runtime-mirror \
        --exclude="*.sock" .' \
      | ssh NEW 'sudo install -d -m 0700 /var/lib/infraternal && \
