@@ -100,6 +100,10 @@ for (const [theme, scheme] of [["ink", "dark"], ["paper", "light"]] as const) fo
     await expect(page.locator("html")).toHaveAttribute("data-auth-scheme", scheme);
     const code = page.locator("[data-setup-token-command]");
     await expect(code).toHaveText(command);
+    // The card rises in (`auth-card-in`, 240 ms from scale 0.99), and a box read during the rise includes that scale: the
+    // 44 px button then measured 43.87 to 43.999 px (#875). Its layout size is 44 px all along, so wait for the rise to end.
+    await code.evaluate((element) => Promise.all(element.closest(".auth-card")!.getAnimations()
+      .map((animation) => animation.finished.catch(() => undefined))));
     // Wrapped text has no hidden overflow: the scroll box equals the visible box.
     const fit = await code.evaluate((element) => {
       const row = element.closest(".auth-command")!.getBoundingClientRect();
