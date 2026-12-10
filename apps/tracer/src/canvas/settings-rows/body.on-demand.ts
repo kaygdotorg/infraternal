@@ -11,6 +11,7 @@
  */
 import { ICONS } from "../../../../../packages/ui/src/icons";
 import { createSettingRow, type SettingRow } from "../../../../../packages/ui/src/setting-row";
+import { createButton } from "../../../../../packages/ui/src/button-label";
 import { renderFacts } from "../../../../../packages/ui/src/settings-panels";
 import { mountConfirmTip } from "../../../../../packages/ui/src/tooltip";
 import { onDemand } from "../../on-demand";
@@ -116,10 +117,7 @@ export function renderGroup(
         mine.delete(def.id);
         if (footer) footer.hidden = footer.childElementCount === 0;
         const line = note("Couldn't load this setting.");
-        const retry = el("button", "ui-button");
-        retry.type = "button";
-        retry.dataset.button = "primary";
-        retry.textContent = "Try again";
+        const retry = createButton("Try again", "primary");
         pane.append(retry);
         retry.addEventListener("click", () => {
           line.remove();
