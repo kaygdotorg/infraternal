@@ -183,8 +183,10 @@ pub(crate) struct BrowserMeshState {
     verifier: Arc<BrowserLeaseVerifier>,
     relay: StreamAcceptor,
     account_streams: Arc<AccountStreamLimiter>,
-    /// Optional local embedded host ID explicitly refused on this route until D427 settles it.
-    local_embedded_host_id: Option<String>,
+    /// The server's own embedded host, refused on these routes until D427 settles it. Kept
+    /// parsed, so every check compares UUID values and no other spelling of the same id (upper
+    /// case, braces, a URN) slips past it.
+    local_embedded_host_id: Option<uuid::Uuid>,
     /// The terminal checks and enrolled hosts; without them every lease fails closed (`503`).
     #[cfg(all(feature = "remote", feature = "mesh"))]
     terminals: Option<crate::websocket::WebSocketState>,
@@ -201,10 +203,11 @@ static NEXT_BRIDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 impl BrowserMeshState {
     /// Create browser mesh relay state with no `WireGuard` keys and a ciphertext-only relay table.
+    /// `local_embedded_host_id` is the server's own embedded host, which every route refuses.
     ///
     /// # Errors
     /// Returns an I/O error if the composite lease-signing key cannot be generated.
-    pub(crate) fn new(auth: Auth, local_embedded_host_id: Option<String>) -> io::Result<Self> {
+    pub(crate) fn new(auth: Auth, local_embedded_host_id: Option<uuid::Uuid>) -> io::Result<Self> {
         let deployment_id: [u8; 16] = random();
         let issuer = BrowserLeaseIssuer::generate(deployment_id, RELAY_AUDIENCE.to_owned())?;
         let verifier = Arc::new(issuer.verifier());
@@ -360,6 +363,16 @@ fn refused(status: StatusCode) -> Response {
     (status, Json(json!({ "error": "browser mesh unavailable" }))).into_response()
 }
 
+/// The answer to a lease for the server's own embedded host, which stays on the D432 server
+/// fallback path until the owner settles the D427 key-ownership boundary.
+fn embedded_refused() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "embedded server host uses fallback path under D427/D432" })),
+    )
+        .into_response()
+}
+
 /// The answer while the server is being updated.
 fn frozen_response() -> Response {
     (
@@ -461,24 +474,21 @@ async fn issue_cookie_lease(
     };
 
     // Refuse the server's own embedded host until the owner settles the D427 key-ownership
-    // boundary (it stays on the D432 server fallback path).
-    if body.target_host_id.is_none()
-        || (state.local_embedded_host_id.is_some()
-            && body.target_host_id == state.local_embedded_host_id)
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "embedded server host uses fallback path under D427/D432" })),
-        )
-            .into_response();
+    // boundary (it stays on the D432 server fallback path). The id is compared parsed, so no
+    // other spelling of it gets past.
+    let Some(target) = body.target_host_id.as_deref() else {
+        return embedded_refused();
+    };
+    let Ok(host) = uuid::Uuid::parse_str(target) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if state.local_embedded_host_id == Some(host) {
+        return embedded_refused();
     }
     #[cfg(all(feature = "remote", feature = "mesh"))]
     {
         let Some(terminals) = state.terminals.as_ref() else {
             return refused(StatusCode::SERVICE_UNAVAILABLE);
-        };
-        let Some(Ok(host)) = body.target_host_id.as_deref().map(uuid::Uuid::parse_str) else {
-            return StatusCode::BAD_REQUEST.into_response();
         };
         let attach = match body.session_id.as_deref().map(uuid::Uuid::parse_str) {
             None => None,
@@ -502,7 +512,7 @@ async fn issue_cookie_lease(
     // Without the remote host runtime there is no node to reach.
     #[allow(unreachable_code)]
     {
-        let _ = (session, wg_public_key, commitment);
+        let _ = (session, host, wg_public_key, commitment);
         refused(StatusCode::SERVICE_UNAVAILABLE)
     }
 }
@@ -558,14 +568,8 @@ async fn issue_extension_lease(
         return StatusCode::FORBIDDEN.into_response();
     }
     let _source_ip = resolve_source_ip(client_addr, connect);
-    if state.local_embedded_host_id.is_some()
-        && request.target_host_id == state.local_embedded_host_id
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "embedded server host uses fallback path under D427/D432" })),
-        )
-            .into_response();
+    if state.local_embedded_host_id == Some(host) {
+        return embedded_refused();
     }
     #[cfg(all(feature = "remote", feature = "mesh"))]
     {
@@ -766,7 +770,7 @@ async fn node_pin(
     headers: HeaderMap,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Response {
-    let Some(host_id) = pin_host(query.as_deref()) else {
+    let Some(Ok(host)) = pin_host(query.as_deref()).map(uuid::Uuid::parse_str) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let Some(token) = session_cookie(&headers) else {
@@ -782,7 +786,7 @@ async fn node_pin(
     if !state.auth.may_open_app(&session.user_id).await {
         return StatusCode::FORBIDDEN.into_response();
     }
-    pin_reply(&state, &session.user_id, host_id).await
+    pin_reply(&state, &session.user_id, host).await
 }
 
 /// The extension's read of a node's key to pin, authenticated like its lease (ticket and proof
@@ -826,22 +830,20 @@ async fn extension_pin(
     if !state.auth.may_open_app(&terminal.user).await {
         return StatusCode::FORBIDDEN.into_response();
     }
-    pin_reply(&state, &terminal.user, &request.host_id).await
+    pin_reply(&state, &terminal.user, host).await
 }
 
-/// The checks and the answer both pin routes share once the caller is known: the server's own
-/// embedded host is refused, the host must be `user`'s, and its node must report its key.
-async fn pin_reply(state: &BrowserMeshState, user: &str, host_id: &str) -> Response {
-    if state.local_embedded_host_id.as_deref() == Some(host_id) {
+/// The checks and the answer both pin routes share once the caller and the parsed `host` are
+/// known: the server's own embedded host is refused (compared as a UUID, whatever spelling
+/// the request used), the host must be `user`'s, and its node must report its key.
+async fn pin_reply(state: &BrowserMeshState, user: &str, host: uuid::Uuid) -> Response {
+    if state.local_embedded_host_id == Some(host) {
         return refused(StatusCode::FORBIDDEN);
     }
     #[cfg(all(feature = "remote", feature = "mesh"))]
     {
         let Some(terminals) = state.terminals.as_ref() else {
             return refused(StatusCode::SERVICE_UNAVAILABLE);
-        };
-        let Ok(host) = uuid::Uuid::parse_str(host_id) else {
-            return StatusCode::BAD_REQUEST.into_response();
         };
         if !terminals.owns_host(user, host).await {
             return refused(StatusCode::FORBIDDEN);
@@ -874,7 +876,7 @@ async fn pin_reply(state: &BrowserMeshState, user: &str, host_id: &str) -> Respo
     }
     #[allow(unreachable_code)]
     {
-        let _ = user;
+        let _ = (user, host);
         refused(StatusCode::SERVICE_UNAVAILABLE)
     }
 }
@@ -1771,8 +1773,8 @@ mod tests {
     async fn lease_endpoint_refuses_embedded_host_and_fails_closed_for_remote_hosts() {
         let _freeze = FREEZE_FLAG.lock().await;
         let (auth, _user_id, _token, cookie) = test_auth_and_session().await;
-        let embedded_host = "embedded-host-01".to_owned();
-        let state = Arc::new(BrowserMeshState::new(auth, Some(embedded_host.clone())).unwrap());
+        let embedded_host = uuid::Uuid::new_v4();
+        let state = Arc::new(BrowserMeshState::new(auth, Some(embedded_host)).unwrap());
         let app = router_with_state(state);
 
         let embedded_body = serde_json::to_vec(&json!({
@@ -1784,7 +1786,7 @@ mod tests {
         let remote_body = serde_json::to_vec(&json!({
             "wg_public_key": BASE64.encode([1_u8; 32]),
             "proof_commitment": BASE64.encode([2_u8; 32]),
-            "target_host_id": "remote-host-99",
+            "target_host_id": uuid::Uuid::new_v4(),
         }))
         .unwrap();
 
@@ -1854,11 +1856,100 @@ mod tests {
         assert_eq!(remote_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    /// The server's own embedded host is refused on every route whatever spelling of its id a
+    /// request uses (upper case, braces, a URN, no hyphens): the check compares parsed UUIDs,
+    /// not strings.
+    #[tokio::test]
+    async fn every_route_refuses_the_embedded_host_in_any_spelling() {
+        let _freeze = FREEZE_FLAG.lock().await;
+        let (auth, user_id, token, cookie) = test_auth_and_session().await;
+        let (key, id) = extension_profile(&auth, &user_id, &token);
+        let embedded = uuid::Uuid::new_v4();
+        let state = Arc::new(BrowserMeshState::new(auth.clone(), Some(embedded)).unwrap());
+        let app = router_with_state(state);
+        let origin = "https://test.example";
+        let spellings = [
+            embedded.hyphenated().to_string().to_uppercase(),
+            embedded.braced().to_string(),
+            embedded.urn().to_string(),
+            embedded.simple().to_string(),
+        ];
+        for spelling in &spellings {
+            assert_eq!(uuid::Uuid::parse_str(spelling).unwrap(), embedded);
+            let lease = json!({
+                "wg_public_key": BASE64.encode([1_u8; 32]),
+                "proof_commitment": BASE64.encode([2_u8; 32]),
+                "target_host_id": spelling,
+            })
+            .to_string();
+            let cookie_lease = Request::builder()
+                .method("POST")
+                .uri(BROWSER_LEASE_PATH)
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(lease.clone()))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(cookie_lease).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "cookie lease {spelling}"
+            );
+            // The query is not percent-decoded, so only spellings a URL carries as they are.
+            if spelling
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                let pin = Request::builder()
+                    .uri(format!("{BROWSER_PIN_PATH}?host_id={spelling}"))
+                    .header(header::ORIGIN, origin)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap();
+                assert_eq!(
+                    app.clone().oneshot(pin).await.unwrap().status(),
+                    StatusCode::FORBIDDEN,
+                    "pin {spelling}"
+                );
+            }
+            // The extension's pin and lease, with a ticket minted for the embedded host.
+            let ticket = auth.test_extension_terminal_ticket(
+                &id,
+                embedded,
+                None,
+                unix_seconds().unwrap() + 60,
+            );
+            let pin = json!({ "host_id": spelling }).to_string();
+            let proof = crate::auth::test_extension_proof(&key, origin, "pin", &ticket, &pin);
+            assert_eq!(
+                app.clone()
+                    .oneshot(extension_post(BROWSER_EXTENSION_PIN_PATH, &proof, &pin))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "extension pin {spelling}"
+            );
+            let proof = crate::auth::test_extension_proof(&key, origin, "lease", &ticket, &lease);
+            assert_eq!(
+                app.clone()
+                    .oneshot(extension_post(BROWSER_LEASE_PATH, &proof, &lease))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "extension lease {spelling}"
+            );
+        }
+    }
+
     /// During a move (D478 M2), the lease, the node pin and the relay entrance all refuse a
     /// signed-in person who has no passkey for the new address yet, and admit them once they do.
     #[tokio::test]
     async fn browser_mesh_waits_for_the_new_address_passkey_during_a_move() {
         const NEW: &str = "https://new.test.example";
+        /// A host none of the fixture's routes know.
+        const REMOTE: &str = "9a2f4c1e-5b6d-4e7f-8a9b-0c1d2e3f4a5b";
         let _freeze = FREEZE_FLAG.lock().await;
         let (auth, user_id, _token, cookie) = test_auth_and_session().await;
         // A move in progress: the new address is primary, and this person has no passkey for it.
@@ -1878,7 +1969,7 @@ mod tests {
                     serde_json::to_vec(&json!({
                         "wg_public_key": BASE64.encode([1_u8; 32]),
                         "proof_commitment": BASE64.encode([2_u8; 32]),
-                        "target_host_id": "remote-host-99",
+                        "target_host_id": REMOTE,
                     }))
                     .unwrap(),
                 ))
@@ -1886,7 +1977,7 @@ mod tests {
         };
         let pin = || {
             Request::builder()
-                .uri(format!("{BROWSER_PIN_PATH}?host_id=remote-host-99"))
+                .uri(format!("{BROWSER_PIN_PATH}?host_id={REMOTE}"))
                 .header(header::ORIGIN, NEW)
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())
