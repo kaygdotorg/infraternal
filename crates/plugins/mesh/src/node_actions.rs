@@ -811,6 +811,11 @@ impl MeshNodePlugin {
         let saved_relays = crate::relay_list::load(path);
         #[cfg(all(feature = "mesh-dns", feature = "relay", target_os = "macos"))]
         let mut node = node;
+        // Tests: the macOS preload below writes the process-wide protected list before the
+        // relay manager (which holds the guard) exists, so hold the guard from here. It is
+        // re-entrant on this thread, so building the manager does not wait on it (#580, #705).
+        #[cfg(all(test, feature = "mesh-dns", feature = "relay", target_os = "macos"))]
+        let _protected_list_test_guard = relay_dns_test_guard();
         #[cfg(all(feature = "mesh-dns", feature = "relay", target_os = "macos"))]
         {
             crate::dns_integration::set_protected_relay_hosts(
