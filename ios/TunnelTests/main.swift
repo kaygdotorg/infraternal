@@ -1905,6 +1905,57 @@ func aProminentButtonsTextFollowsItsFill() async {
 }
 
 /// Every test this runner executes, by name, in order.
+/// Each theme's tokens from the generated `WebAppearance.swift`: its id, text colours,
+/// row overlay and every colour each of its backgrounds can put behind a row.
+func webThemesForContrast() -> [(id: String, fg: String, fg2: String, overlay: String, backgrounds: [(String, [String])])] {
+    guard let root = try? JSONSerialization.jsonObject(with: Data(webAppearanceJSON.utf8)) as? [String: Any],
+          let themes = root["themes"] as? [[String: Any]] else { return [] }
+    return themes.compactMap { theme in
+        guard let id = theme["id"] as? String, let fg = theme["fg"] as? String, let fg2 = theme["fg2"] as? String,
+              let bg = theme["bg"] as? String, let card = theme["card"] as? [String: Any],
+              let overlay = card["overlay"] as? String else { return nil }
+        var backgrounds: [(String, [String])] = [("solid", [bg])]
+        for background in theme["backgrounds"] as? [[String: Any]] ?? [] {
+            guard let name = background["id"] as? String, let packed = background["colours"] as? String else { continue }
+            let digits = Array(packed)
+            let colours = stride(from: 0, to: digits.count - digits.count % 6, by: 6).map { "#" + String(digits[$0..<$0 + 6]) }
+            backgrounds.append((name, colours + [bg]))
+        }
+        for solid in theme["solids"] as? [[String: Any]] ?? [] {
+            if let name = solid["id"] as? String, let colour = solid["colour"] as? String { backgrounds.append((name, [colour, bg])) }
+        }
+        return (id, fg, fg2, overlay, backgrounds)
+    }
+}
+
+/// Secondary lines read at 4.5:1 or more on the rows in every theme and over every one of
+/// its backgrounds (Neon review of 585e52984f, P2). The theme's text at 70 %, which they
+/// used, does not: about 2.5:1 on Solarized Light.
+func secondaryTextReadsOnEveryThemeAndBackground() async {
+    let themes = webThemesForContrast()
+    report.expect(themes.count >= 28, "every web theme decodes, got \(themes.count)")
+    var short: [String] = []
+    var oldShort: Set<String> = []
+    for theme in themes {
+        for (background, colours) in theme.backgrounds {
+            let colour = SecondaryText.colour(fg2: theme.fg2, fg: theme.fg, overlay: theme.overlay, over: colours)
+            let worst = SecondaryText.worst(colour, overlay: theme.overlay, over: colours)
+            if worst < SecondaryText.need { short.append("\(theme.id)/\(background) \(colour) \(worst)") }
+            // The old rule for the record: the theme's text at 70 % over each row surface.
+            let old = SecondaryText.surfaces(overlay: theme.overlay, over: colours).map { row in
+                AccentRepair.contrast(SecondaryText.faded(theme.fg, 0.7, over: row), row)
+            }.min() ?? 21
+            if old < SecondaryText.need { oldShort.insert(theme.id) }
+        }
+    }
+    report.expect(short.isEmpty, "secondary text under 4.5:1: \(short.prefix(8))")
+    report.expect(oldShort.contains("solarized-light"),
+                  "the old 70 % text should fail on Solarized Light; it failed on \(oldShort.sorted())")
+    // A theme whose own secondary text already clears every row keeps it unchanged.
+    report.expect(SecondaryText.colour(fg2: "#000000", fg: "#000000", overlay: "rgb(255 255 255 / 0.78)",
+                                       over: ["#ffffff", "#f0f0f0"]) == "#000000", "a passing colour is kept")
+}
+
 let tests: [(String, () async -> Void)] = [
     ("diagnostics redact secrets", diagnosticsRedactSecrets),
     ("the diagnostic journal keeps timed, redacted lines", diagnosticJournalKeepsTimedRedactedLines),
@@ -1923,6 +1974,7 @@ let tests: [(String, () async -> Void)] = [
     ("a stale enrolment cannot cancel the tunnel", aStaleEnrolmentCannotCancelTheTunnel),
     ("the app recognises tunnel reasons", theAppRecognisesTunnelReasons),
     ("VPN errors read as words", vpnErrorsReadAsWords),
+    ("secondary text reads on every theme and background", secondaryTextReadsOnEveryThemeAndBackground),
     ("a fresh install has no saved sign-in error", aFreshInstallHasNoSavedSignInError),
     ("a stale reason is not shown", aStaleReasonIsNotShown),
     ("a stop waits for a session that retired itself", aStopWaitsForASessionThatRetiredItself),

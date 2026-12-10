@@ -150,7 +150,7 @@ struct AppSearchSheet: View {
     var body: some View {
         List {
             if matches.isEmpty {
-                Text("Nothing matches \u{201C}\(query)\u{201D}").foregroundStyle(.secondary)
+                Text("Nothing matches \u{201C}\(query)\u{201D}").secondaryText()
                     .appRow()
             } else if query.isEmpty {
                 ForEach(SearchGroup.allCases, id: \.self) { group in
@@ -196,7 +196,7 @@ struct AppSearchSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.title).font(.canvas())
                     if let detail = item.detail {
-                        Text(detail).font(.canvas(.footnote)).foregroundStyle(.secondary)
+                        Text(detail).font(.canvas(.footnote)).secondaryText()
                     }
                 }
             } icon: {

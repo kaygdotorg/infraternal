@@ -99,6 +99,14 @@ struct AppLook: Decodable {
         let backgrounds: [Background]
         /// The solid backgrounds the web offers this scheme, besides its own `bg`.
         let solids: [Solid]
+        /// The secondary text colour checked against the background in effect, set by
+        /// `appLook(for:account:)`; absent from the tokens, so it decodes as nil.
+        var secondary: String?
+
+        /// The colour for secondary lines on rows: `fg2` moved until it reads at 4.5:1 on
+        /// the rows over the account's background (`SecondaryText`). Every secondary line
+        /// uses this, never the system's secondary label or a faded `fg`.
+        var secondaryText: String { secondary ?? fg2 }
     }
 
     /// One solid background: `solid-<role>`, a hue of the scheme's palette in its bg.
@@ -211,6 +219,15 @@ enum BackgroundPaint: Equatable {
     case palette([String])
     /// The person's own gradient at a CSS angle (0 points up, 90 points right).
     case linear([String], angle: Double)
+
+    /// Every colour this paint can put behind a row: the solid, each sample, each stop.
+    /// A mesh or gradient between them stays between their lightnesses.
+    var colours: [String] {
+        switch self {
+        case let .solid(colour): [colour]
+        case let .grid(colours), let .palette(colours), let .linear(colours, _): colours
+        }
+    }
 }
 
 /// The account's look as the app keeps it: the client core's `AccountLook`, saved so the
@@ -385,10 +402,13 @@ extension View {
     /// launched in, and a SwiftUI preferred scheme set back to nil is not reliably
     /// undone. The window's own style is: `.unspecified` follows the device again.
     func appLook(for scheme: ColorScheme, account: AccountAppearance? = nil) -> some View {
-        let theme = AppLook.shared.theme(for: scheme, account: account)
+        var theme = AppLook.shared.theme(for: scheme, account: account)
+        let paint = AppLook.shared.paint(in: theme, account: account)
+        theme.secondary = SecondaryText.colour(fg2: theme.fg2, fg: theme.fg, overlay: theme.card.overlay,
+                                               over: paint.colours + [theme.bg])
         let pinned = AppLook.shared.themePinned(account: account)
         return environment(\.appTheme, theme)
-            .environment(\.appPaint, AppLook.shared.paint(in: theme, account: account))
+            .environment(\.appPaint, paint)
             .tint(Color(web: theme.accent))
             .background {
                 WindowStyle(style: pinned ? (theme.dark ? .dark : .light) : .unspecified)
@@ -406,6 +426,11 @@ extension View {
     /// Gives a list row the web's default card material and separator colour.
     func appRow() -> some View { modifier(AppRow()) }
 
+    /// Draws text in the theme's contrast-checked secondary colour (`Theme.secondaryText`):
+    /// a row's detail, a state, an empty-list line. Never the system's secondary label,
+    /// which is a translucent grey that measured 3.2:1 on light rows.
+    func secondaryText() -> some View { modifier(SecondaryTextColour()) }
+
     /// The room around a terminal's text, from the web's phone terminal (apps/tracer/shell.css):
     /// 16 pt at the sides (`--sh-inset`), 8 pt at the foot, and the web's 12 pt content gap at
     /// the top, where the native navigation bar stands in for the web's 32 pt clearance of
@@ -414,6 +439,17 @@ extension View {
     /// the screen.
     func terminalInsets() -> some View {
         padding(EdgeInsets(top: 12, leading: 16, bottom: 8, trailing: 16))
+    }
+}
+
+/// The theme's contrast-checked secondary colour for the text under it.
+private struct SecondaryTextColour: ViewModifier {
+    /// The account's theme in effect.
+    @Environment(\.appTheme) private var theme
+
+    /// Colours the content.
+    func body(content: Content) -> some View {
+        content.foregroundStyle(Color(web: theme.secondaryText))
     }
 }
 

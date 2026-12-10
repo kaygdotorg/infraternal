@@ -123,7 +123,7 @@ enum FullMeshPage {
                     if !section.header.isEmpty {
                         VStack(alignment: .leading) { section.header }
                             .font(.canvas(.footnote))
-                            .foregroundStyle(.secondary)
+                            .secondaryText()
                             .padding(.horizontal, 12)
                     }
                     VStack(alignment: .leading, spacing: 0) {
@@ -140,7 +140,7 @@ enum FullMeshPage {
                     if !section.footer.isEmpty {
                         VStack(alignment: .leading) { section.footer }
                             .font(.canvas(.footnote))
-                            .foregroundStyle(.secondary)
+                            .secondaryText()
                             .padding(.horizontal, 12)
                     }
                 }

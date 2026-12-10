@@ -1296,7 +1296,7 @@ private struct ContentView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     } icon: {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        Image(systemName: "magnifyingglass").secondaryText()
                     }
                 }
             }
@@ -1310,7 +1310,7 @@ private struct ContentView: View {
             peerGroup("Not reachable", peers: groups.unreachable, exporting: exporting)
         }
         if !peers.isEmpty && groups.reachable.isEmpty && groups.unreachable.isEmpty {
-            Section { Text("No matching peers").foregroundStyle(.secondary) }
+            Section { Text("No matching peers").secondaryText() }
         }
     }
 
@@ -1351,7 +1351,7 @@ private struct ContentView: View {
                 Button("Read measurements") { Task { await model.measure(.refresh) } }
             } else {
                 Text("Leave this iPhone's mesh connection on and the phone idle. Return here to finish the sample.")
-                    .font(.canvas(.footnote)).foregroundStyle(.secondary)
+                    .font(.canvas(.footnote)).secondaryText()
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button(model.idleStart == nil ? "Start idle sample" : "Finish idle sample") {
@@ -1366,7 +1366,7 @@ private struct ContentView: View {
                 }
             }
             if let feedback = model.diagnosticsFeedback, feedback != "Report copied" {
-                Text(feedback).font(.canvas(.footnote)).foregroundStyle(.secondary)
+                Text(feedback).font(.canvas(.footnote)).secondaryText()
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1375,11 +1375,12 @@ private struct ContentView: View {
 #endif
 }
 
-/// A footnote line under a row's title: the theme's text colour at 70 %. Measured on the
-/// glass rows (#726, 2026-12-10, WCAG on glyph cores): the system's secondary label gave
-/// 3.2:1 to 3.9:1 on light rows, and the theme's `fg2` 4.15:1 on dark ones, both under
-/// 4.5:1. The rows are translucent glass over the account's background, lighter or darker
-/// than the theme's own background, so a fixed secondary colour misses on one side.
+/// A footnote line under a row's title, in the theme's contrast-checked secondary colour
+/// (`Theme.secondaryText`). Measured on the glass rows (#726, 2026-12-10, WCAG on glyph
+/// cores): the system's secondary label gave 3.2:1 to 3.9:1 on light rows, and the
+/// theme's `fg2` 4.15:1 on dark ones; the theme's text at 70 % then measured about 2.5:1
+/// on Solarized Light (Neon review). The rows are translucent over the account's
+/// background, so the colour is worked out against that background (`SecondaryText`).
 private struct SecondaryLine: View {
     /// The words.
     let text: String
@@ -1390,7 +1391,7 @@ private struct SecondaryLine: View {
     var body: some View {
         Text(text)
             .font(.canvas(.footnote))
-            .foregroundStyle(Color(web: theme.fg).opacity(0.7))
+            .foregroundStyle(Color(web: theme.secondaryText))
             .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -1401,6 +1402,8 @@ private struct PeerRow: View {
     let peer: PeerLine
     /// The peer's state with the server's presence applied.
     let state: PeerPathState
+    /// The account's theme, for the contrast-checked secondary colour.
+    @Environment(\.appTheme) private var theme
 
     /// Reserve enough space for the state before shortening a long machine name.
     var body: some View {
@@ -1415,7 +1418,7 @@ private struct PeerRow: View {
                     .accessibilityHidden(true)
                 Text(state.rawValue)
                     .font(.canvas(.footnote))
-                    .foregroundStyle(.secondary)
+                    .secondaryText()
             }
             .fixedSize(horizontal: true, vertical: false)
         }
@@ -1429,7 +1432,7 @@ private struct PeerRow: View {
         switch state {
         case .direct: .green
         case .relay: .blue
-        case .waiting, .offline, .noPath: .secondary
+        case .waiting, .offline, .noPath: Color(web: theme.secondaryText)
         }
     }
 }
@@ -1528,7 +1531,7 @@ private struct DeviceSettings: View {
                         }
                         .disabled(model.preparingConnect)
                         if let failure = model.forgetFailure {
-                            Text(failure).font(.canvas(.footnote)).foregroundStyle(.secondary)
+                            Text(failure).font(.canvas(.footnote)).secondaryText()
                         }
                     }
                     if model.serverKeptDevice {

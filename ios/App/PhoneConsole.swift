@@ -272,7 +272,7 @@ struct PhoneTerminal: View {
                         Text(id.map(consoleSessionName) ?? "Terminal").font(.canvas(semibold: true))
                         if let id {
                             Text(places.host(of: id, server: server)).font(.canvas(.footnote))
-                                .foregroundStyle(.secondary)
+                                .secondaryText()
                         }
                     }
                     .lineLimit(1)
