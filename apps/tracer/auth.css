@@ -46,6 +46,10 @@
 .auth-screen:not(.flow-layer) .busy-count { color: var(--on-fg); opacity: 0.6; }
 /* A counter in body text (the start-up "Connecting" card, #769) sits on the card, not on a filled button: it takes the lede's ink. */
 .auth-screen:not(.flow-layer) .auth-lede .busy-count { color: var(--fg-2); opacity: 1; }
+/* A counter in a disabled button (a submit waiting for its answer, #853): the button is filled with `--on-fg`, so the ink
+   above would vanish into it (1:1). It takes the disabled label's colour, at full strength: text in a disabled button keeps
+   4.5:1 and is never faded by `opacity` (TASTE 56). */
+.auth-screen:not(.flow-layer) .auth-primary[disabled] .busy-count { color: var(--ui-disabled-text); opacity: 1; }
 .auth-screen {
   --ease: cubic-bezier(0.23, 1, 0.32, 1);
   position: fixed;
