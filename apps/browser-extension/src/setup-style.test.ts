@@ -20,6 +20,16 @@ test("the page's stylesheet is the product's own regions and sign-in card, verba
   for (const piece of ['"Maple Mono NF"', "--ui-size-title:", ".ui-overlay-surface", '[data-focus-ring="on"]']) expect(css).toContain(piece);
 });
 
+test("every token the sign-in card reads without a fallback is declared on the page (#853)", async () => {
+  // The card is shipped whole but the product's styles only by region: a token declared outside those regions would be
+  // undefined here, and the rule reading it would silently drop (the disabled label colour was, until it moved into "tokens").
+  const css = await pageStyles();
+  const declared = new Set([...css.matchAll(/(--[\w-]+)\s*:/g)].map((m) => m[1]));
+  const card = read("../tracer/auth.css").replace(/\/\*[\s\S]*?\*\//g, "");
+  const tokens = [...new Set([...card.matchAll(/var\((--[\w-]+)\s*\)/g)].map((m) => m[1]!))];
+  expect(tokens.filter((name) => !declared.has(name))).toEqual([]);
+});
+
 test("a missing, doubled or empty region fails the build instead of shipping a page without it (#784)", () => {
   expect(() => region("a { }", "tokens", "x.css")).toThrow('x.css must mark the region "tokens" exactly once');
   const twice = "/* @shared t { */ a /* } @shared t */ /* @shared t { */ b /* } @shared t */";

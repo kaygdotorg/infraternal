@@ -190,24 +190,7 @@
    `text-box` keeps today's layout. */
 .ui-button[data-button] > span { text-box: trim-both cap alphabetic; }
 .ui-button[data-button]:active:not(:disabled) { transform: scale(var(--ui-press-scale)); }
-/* The disabled state of every button (TASTE 56, #671, #853). A disabled label is text, so it keeps 4.5:1 on page, card and
-   glass, and the button's edge keeps 3:1 against what is around it. Lower emphasis comes from colour, fill and edge only: the
-   element is never dimmed by `opacity`, which faded the label to 2.5:1 and, over glass, let the backdrop show through the
-   glyphs. Never blur or glow either (TASTE 58).
-   The three tokens are declared on the disabled element itself, not on the root: a glass surface redeclares `--fg-2` and
-   `--fg-3` with the solver's answer for its own fill (glass-rules.on-demand.ts), and a token computed on the root would keep
-   the page's colours inside the glass.
-   - `--ui-disabled-text` is the label: the second text colour, held at 4.5:1 on the page and card by the theme audit and on
-     glass by the solver.
-   - `--ui-disabled-fill` is no fill. The second text colour sits close to 4.5:1 in many themes, and even a 6% wash of the
-     text colour under it took 11 of the 28 themes below the line (everforest-dark on its card: 3.93:1).
-   - `--ui-disabled-edge` is the third text colour, at least 4.5:1 on every surface, so a 1 px edge clears the 3:1 control line.
-   A button in a stylesheet of its own (an app's) reads these tokens; it never picks a colour for its disabled state. */
-:is(:disabled, [aria-disabled="true"]) {
-  --ui-disabled-text: var(--fg-2, var(--fg));
-  --ui-disabled-fill: transparent;
-  --ui-disabled-edge: var(--fg-3, var(--fg-2, var(--fg)));
-}
+/* Disabled buttons read the three disabled tokens, declared in the tokens region below (TASTE 56, #853). */
 .ui-button[data-button]:disabled { cursor: default; color: var(--ui-disabled-text); }
 /* A filled primary loses its fill and takes an edge. The edge is an inset shadow, not a border, so
    the button keeps its size when it turns on or off. */
@@ -581,6 +564,25 @@
 }
 @media (pointer: coarse) {
   :root { --ui-control-h: 2.75rem; --ui-icon: 1.125rem; --ui-size-body: 0.9375rem; --ui-size-button: 0.9375rem; --ui-size-eyebrow: 0.8125rem; --ui-size-title: 1.375rem; --text-body: var(--ui-size-body); --text-secondary: var(--ui-size-body); --text-caption: var(--ui-size-label); --text-input: 1rem; /* ui-literal: D372, iOS never zooms at 16 px */ }
+}
+/* The disabled state of every button (TASTE 56, #671, #853). A disabled label is text, so it keeps 4.5:1 on page, card and
+   glass, and the button's edge keeps 3:1 against what is around it. Lower emphasis comes from colour, fill and edge only: the
+   element is never dimmed by `opacity`, which faded the label to 2.5:1 and, over glass, let the backdrop show through the
+   glyphs. Never blur or glow either (TASTE 58).
+   The three tokens are declared on the disabled element itself, not on the root: a glass surface redeclares `--fg-2` and
+   `--fg-3` with the solver's answer for its own fill (glass-rules.on-demand.ts), and a token computed on the root would keep
+   the page's colours inside the glass.
+   - `--ui-disabled-text` is the label: the second text colour, held at 4.5:1 on the page and card by the theme audit and on
+     glass by the solver.
+   - `--ui-disabled-fill` is no fill. The second text colour sits close to 4.5:1 in many themes, and even a 6% wash of the
+     text colour under it took 11 of the 28 themes below the line (everforest-dark on its card: 3.93:1).
+   - `--ui-disabled-edge` is the third text colour, at least 4.5:1 on every surface, so a 1 px edge clears the 3:1 control line.
+   A button in a stylesheet of its own (an app's) reads these tokens; it never picks a colour for its disabled state. The block
+   is in this shared region so the pages built from it (the browser extension's sign-in card) have the tokens too. */
+:is(:disabled, [aria-disabled="true"]) {
+  --ui-disabled-text: var(--fg-2, var(--fg));
+  --ui-disabled-fill: transparent;
+  --ui-disabled-edge: var(--fg-3, var(--fg-2, var(--fg)));
 }
 /* } @shared tokens */
 
