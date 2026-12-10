@@ -2877,6 +2877,8 @@ mod tests {
                 .as_ref()
                 .is_some_and(|paths| !paths.own)
             {
+                // The pool close has no signal to await; the 5 s timeout below bounds this poll.
+                // sleep: 5 ms poll interval while waiting for the own start to close the pool.
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
