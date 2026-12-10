@@ -1791,7 +1791,17 @@
 .ui-field-edit .ui-field-name:focus { cursor: text; }
 .ui-fields[data-reordering] { user-select: none; -webkit-user-select: none; cursor: grabbing; }
 .ui-item-name { display: flex; flex-direction: column; align-items: stretch; gap: 0.25rem; padding-block: 0.5rem; padding-inline: var(--ui-row-separator-inset) 0.5rem; }
-.ui-field-edit-body { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+/* The body's two lines (name over value) are the row's own grid rows, so the delete button sits in the value's row and is centred
+   on the value field's centre line, not on the two lines together (TASTE: an icon shares the centre line of what it acts on). */
+.ui-field-edit-body { display: contents; }
+.ui-field-edit > .ui-field-edit-body > * { grid-column: 1; }
+.ui-field-edit > .ui-field-delete { grid-column: 2; grid-row: 2; }
+/* The item's Name row in the field card lines up with the field rows under it: an empty trailing column as wide as their delete
+   button (so every value field ends at one right edge), and its label drawn as a field name is (same type, same box height, and
+   `line-height: normal` as an input's own text uses), so the ink of "Name" starts as far below the row's top as "Username" does. Scoped to the card so a lone name row elsewhere keeps its width. */
+.ui-kv-rows > .ui-item-name { display: grid; grid-template-columns: minmax(0, 1fr) var(--ui-field-btn); gap: 0.25rem 0.375rem; align-items: center; }
+.ui-kv-rows > .ui-item-name > * { grid-column: 1; }
+.ui-kv-rows > .ui-item-name > .ui-field-kind { display: flex; align-items: center; block-size: var(--ui-field-btn); color: var(--ui-text-secondary); font: var(--ui-type-label); font-size: var(--text-input, 1rem); line-height: normal; }
 .ui-field-edit-head { display: flex; align-items: baseline; gap: 0.5rem; min-width: 0; }
 .ui-field-kind { flex: none; color: var(--fg-3); font: var(--ui-type-label); font-size: var(--ui-size-eyebrow); }
 .ui-field-input {

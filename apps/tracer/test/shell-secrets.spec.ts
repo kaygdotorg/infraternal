@@ -1020,3 +1020,78 @@ test("while a new vault's name is typed the vaults list shows no selected row, a
   await expect(rows).toHaveCount(1);
   await expect(rows).toContainText("Personal");
 });
+
+/**
+ * Where the ink of a label starts, in CSS px below the top of its row: the first pixel row of `clip` (a screenshot of the label's
+ * box, from its row's top) that differs clearly from the row's background. Ink, because an input lays its text out with its own
+ * line box, so equal boxes alone do not prove the words sit at one height.
+ */
+async function inkTop(page: Page, clip: { x: number; y: number; width: number; height: number }): Promise<number> {
+  const png = (await page.screenshot({ clip })).toString("base64");
+  return page.evaluate(async ({ png, height }) => {
+    const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${png}`)).blob());
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const context = canvas.getContext("2d")!;
+    context.drawImage(bitmap, 0, 0);
+    const { data, width } = context.getImageData(0, 0, bitmap.width, bitmap.height);
+    const background = [data[0]!, data[1]!, data[2]!];
+    for (let y = 0; y < bitmap.height; y++) {
+      for (let x = 0; x < width; x++) {
+        const at = (y * width + x) * 4;
+        if (Math.max(...background.map((channel, index) => Math.abs(data[at + index]! - channel))) > 60) return (y * height) / bitmap.height;
+      }
+    }
+    return Number.NaN;
+  }, { png, height: clip.height });
+}
+
+test.describe("the edit rows line up (#830)", () => {
+  // Three device pixels per CSS pixel, so the ink check below resolves a third of a pixel.
+  test.use({ deviceScaleFactor: 3 });
+  for (const width of [393, 1440]) {
+    test(`delete icons on their field's centre line, one right edge, labels at one height, at ${width} px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await open(page, "#/secrets/vault/personal/+new");
+      await expect(page.locator(".ui-field-edit").first()).toBeVisible();
+      // No focus ring or caret in a label.
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      const rows = await page.evaluate(() => {
+        const box = (element: Element) => element.getBoundingClientRect();
+        const name = document.querySelector(".ui-kv-rows > .ui-item-name")!;
+        const nameLabel = name.querySelector("label")!;
+        const label = (row: Element, element: Element) => {
+          const text = box(element), frame = box(row);
+          // A field name is an input whose words start after its own inline padding; the clip starts where the words do.
+          const inset = parseFloat(getComputedStyle(element).paddingLeft);
+          return { top: text.top - frame.top, height: text.height, clip: { x: text.left + inset, y: frame.top, width: Math.min(60, text.width - inset), height: text.bottom - frame.top } };
+        };
+        return {
+          name: { right: box(name.querySelector("input")!).right, label: label(name, nameLabel) },
+          fields: [...document.querySelectorAll(".ui-field-edit")].map((row) => {
+            const value = row.querySelector("input.ui-field-input:not(.ui-field-name)")!;
+            const icon = row.querySelector(".ui-field-delete svg")!;
+            return {
+              id: (row as HTMLElement).dataset.id ?? "",
+              right: box(value).right,
+              iconOffCentre: (box(icon).top + box(icon).bottom) / 2 - (box(value).top + box(value).bottom) / 2,
+              label: label(row, row.querySelector(".ui-field-name")!),
+            };
+          }),
+        };
+      });
+      expect(rows.fields.length).toBeGreaterThanOrEqual(3);
+      const nameInk = await inkTop(page, rows.name.label.clip);
+      // Soft checks, so a failing run lists every misalignment, not only the first.
+      for (const field of rows.fields) {
+        // TASTE: an icon shares the centre line of what it acts on; here the value field, not the name and value together.
+        expect.soft(Math.abs(field.iconOffCentre), `${field.id}: delete icon off its field's centre`).toBeLessThanOrEqual(0.5);
+        // Every value field, the item's Name too, ends at one right edge.
+        expect.soft(Math.abs(field.right - rows.name.right), `${field.id}: right edge against Name`).toBeLessThanOrEqual(0.5);
+        // "Name" is laid out as a field name is: same distance from its row's top and same box, and its ink starts as low.
+        expect.soft(Math.abs(field.label.top - rows.name.label.top), `${field.id}: label box top against Name`).toBeLessThanOrEqual(0.5);
+        expect.soft(Math.abs(field.label.height - rows.name.label.height), `${field.id}: label box height against Name`).toBeLessThanOrEqual(0.5);
+        expect.soft(Math.abs((await inkTop(page, field.label.clip)) - nameInk), `${field.id}: label ink top against Name`).toBeLessThanOrEqual(0.5);
+      }
+    });
+  }
+});
