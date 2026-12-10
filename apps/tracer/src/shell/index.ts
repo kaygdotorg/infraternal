@@ -18,7 +18,7 @@ import { arrangeActions, neighbour } from "./window-arrange";
 import { followPaletteViewport, keyboardUp } from "./palette-viewport";
 import type { ShellDestination, ShellLayout, ShellPlace, ShellWindow } from "./layout";
 import type { WindowPlacement, WindowRegistry, WindowTarget } from "./registry";
-import { formatAddress, parseAddress, type ShellAddress } from "./route";
+import { formatAddress, listAddress, parseAddress, type ShellAddress } from "./route";
 import { createShellSidebar, type RowSource } from "./sidebar";
 import type { ShellStrip } from "./window-strip.on-demand";
 
@@ -308,8 +308,7 @@ export function mountShell(options: ShellOptions): Shell {
       if ("section" in place && place.section === id && target) {
         const hash = formatAddress(registry, { section: id, target });
         // A choice with no row of its own (an item) lights the row of the list it belongs to (its vault), as the list does.
-        const definition = registry.get(target);
-        const parent = definition?.list ? formatAddress(registry, { section: id, target: { section: id, kind: definition.list, ref: definition.listRef?.(target.ref) ?? "" } }) : undefined;
+        const parent = listAddress(registry, id, target);
         if (hash && navigationRows.has(hash)) active = hash;
         else if (parent && navigationRows.has(parent)) active = parent;
         else {
