@@ -157,13 +157,18 @@ enum NetworkReading {
     /// Resumes a continuation once, from whichever of the path update and the timeout
     /// comes first.
     private final class Once: @unchecked Sendable {
+        /// Guards `continuation`: the path handler and the timeout run on different queues.
         private let lock = NSLock()
+        /// The waiting reader, until the first of the two answers takes it.
         private var continuation: CheckedContinuation<NWPath?, Never>?
 
+        /// Holds `continuation` until one answer arrives.
         init(_ continuation: CheckedContinuation<NWPath?, Never>) {
             self.continuation = continuation
         }
 
+        /// Answers the reader with `value` the first time; later calls do nothing, since a
+        /// continuation resumed twice would crash.
         func resume(_ value: NWPath?) {
             let waiting = lock.withLock {
                 defer { continuation = nil }
