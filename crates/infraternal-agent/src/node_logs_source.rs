@@ -285,7 +285,7 @@ async fn run(
                 if pending.as_ref().is_some_and(|snapshot| !snapshot.is_current(current, 0)) {
                     pending = None;
                     if !gap {
-                        eprintln!("Recent log coverage has a gap after the collector was unavailable.");
+                        infraternal_plugin_api::log_line!("Recent log coverage has a gap after the collector was unavailable.");
                         gap = true;
                     }
                 }

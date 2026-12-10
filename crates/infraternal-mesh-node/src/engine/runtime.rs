@@ -2202,7 +2202,7 @@ pub async fn run_worker<H: HostNet>(
                     .rehandshake_configured(round.number, round.silent_since, &mut memory)
                     .await;
                 round.asked = Some(memory.asked());
-                eprintln!(
+                infraternal_plugin_api::log_line!(
                     "mesh recovery round={} wakes={} waited_ms={} asked={}",
                     round.number, round.wakes, round.waited_ms, asked_count
                 );

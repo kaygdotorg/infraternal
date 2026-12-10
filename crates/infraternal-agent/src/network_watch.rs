@@ -505,7 +505,7 @@ mod macos {
         let fd = match open_route_socket() {
             Ok(fd) => fd,
             Err(error) => {
-                eprintln!(
+                infraternal_plugin_api::log_line!(
                     "infraternal agent: macOS PF_ROUTE network-change watcher could not open socket: {error}; recovery will rely on power events and transport timers"
                 );
                 return None;
@@ -517,7 +517,7 @@ mod macos {
         let async_fd = match AsyncFd::new(fd) {
             Ok(async_fd) => async_fd,
             Err(error) => {
-                eprintln!(
+                infraternal_plugin_api::log_line!(
                     "infraternal agent: macOS PF_ROUTE network-change watcher could not register socket: {error}; recovery will rely on power events and transport timers"
                 );
                 return None;

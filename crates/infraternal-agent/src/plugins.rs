@@ -267,7 +267,7 @@ pub(crate) fn registry_at_with_mesh_state(
             if let Err(error) = infraternal_plugin_desktop::cross_user::sweep_base(
                 std::path::Path::new(infraternal_plugin_desktop::cross_user::BASE),
             ) {
-                eprintln!(
+                infraternal_plugin_api::log_line!(
                     "Infraternal app windows: stale helper folders were not removed ({:?})",
                     error.kind()
                 );
@@ -317,7 +317,9 @@ pub(crate) fn registry_at_with_mesh_state(
         match infraternal_plugin_mesh::macos_helper::registration_for_current_user() {
             Ok(true) => {
                 infraternal_plugin_mesh::macos_helper::enter_user_mode();
-                eprintln!("Infraternal Mesh node running in user mode through the mesh helper");
+                infraternal_plugin_api::log_line!(
+                    "Infraternal Mesh node running in user mode through the mesh helper"
+                );
                 // A launchd agent needs the person's Local Network permission to reach LAN
                 // peers; root mode is exempt (#576). Ask now, while `up` is in front of them.
                 if let Some(folder) = mesh_state.or(state) {
@@ -332,12 +334,12 @@ pub(crate) fn registry_at_with_mesh_state(
             }
             // A helper is installed but its registration cannot be checked: say so, instead
             // of the root-mode sentence, so the person knows which repair to run (J1087).
-            Err(error) => eprintln!(
+            Err(error) => infraternal_plugin_api::log_line!(
                 "Infraternal Mesh node skipped: the mesh helper registration could not be read ({error}). Run sudo {} {} and then infraternal up again.",
                 infraternal_plugin_mesh::macos_helper::installed_binary(),
                 infraternal_plugin_mesh::macos_helper::REMOVE_ENTRY
             ),
-            Ok(false) => eprintln!(
+            Ok(false) => infraternal_plugin_api::log_line!(
                 "Infraternal Mesh node skipped: this infraternal agent is not running as root, and the mesh node needs the system service"
             ),
         }
@@ -369,7 +371,7 @@ fn darwin_mesh_plugin(
     if let Some(changes) = network_changes {
         infraternal_plugin_mesh::node_actions::set_macos_network_changes(changes.clone());
     }
-    eprintln!("Infraternal Mesh daemon restoring local node");
+    infraternal_plugin_api::log_line!("Infraternal Mesh daemon restoring local node");
     // Load saved relay host names before `Node::restore` configures host split DNS (#580).
     if let Some(state) = state {
         infraternal_plugin_mesh::node_actions::load_protected_dns_relay_hosts(state);
@@ -381,14 +383,14 @@ fn darwin_mesh_plugin(
             |state| infraternal_plugin_mesh::node::Node::restore(state, enrolment),
         )
         .map_err(|error| {
-            eprintln!(
+            infraternal_plugin_api::log_line!(
                 "Infraternal Mesh daemon restore failed kind={:?}: {error}",
                 error.kind()
             );
             PluginError::Rejected
         })?;
     infraternal_plugin_api::startup::mark(infraternal_plugin_api::startup::Step::MeshRestored);
-    eprintln!(
+    infraternal_plugin_api::log_line!(
         "Infraternal Mesh daemon restore complete active={}",
         node.active()
     );
@@ -945,7 +947,7 @@ fn desktop_helper_check() -> infraternal_plugin_desktop::cross_user::VerifyPeer 
             Arc::new(move |socket: std::os::fd::BorrowedFd<'_>| requirement.verify(&socket))
         }
         Err(error) => {
-            eprintln!(
+            infraternal_plugin_api::log_line!(
                 "Infraternal app windows: this infraternal agent has no signing certificate ({error}); its desktop helpers will be refused"
             );
             Arc::new(|_: std::os::fd::BorrowedFd<'_>| {

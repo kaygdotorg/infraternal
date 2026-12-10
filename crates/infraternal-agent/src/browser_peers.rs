@@ -260,7 +260,7 @@ impl Peers {
                 run_link(link, grant, key, identity, inbound_rx, outbound, host).await
             {
                 // The kind only: nothing the browser sent and no key material is logged.
-                eprintln!("Browser mesh link ended: {:?}", error.kind());
+                infraternal_plugin_api::log_line!("Browser mesh link ended: {:?}", error.kind());
             }
             // Tell the coordinator at once (an empty datagram), so it unlinks the relay pair and
             // the browser falls back instead of waiting for an answer that never comes.
@@ -857,7 +857,10 @@ impl Tunnel {
             )
             .await;
             if let Err(error) = served {
-                eprintln!("Browser mesh terminal ended: {:?}", error.kind());
+                infraternal_plugin_api::log_line!(
+                    "Browser mesh terminal ended: {:?}",
+                    error.kind()
+                );
             }
         });
         Ok(())

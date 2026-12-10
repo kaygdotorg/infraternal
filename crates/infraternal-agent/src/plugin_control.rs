@@ -459,7 +459,7 @@ impl Registry {
             return Ok(());
         }
         self.start().map_err(|error| {
-            eprintln!("terminal open refused as resource_unavailable: plugin worker did not start ({error:?})");
+            infraternal_plugin_api::log_line!("terminal open refused as resource_unavailable: plugin worker did not start ({error:?})");
             OpenRefusal::ResourceUnavailable
         })?;
         let (result, receive) = tokio::sync::oneshot::channel();
@@ -476,13 +476,13 @@ impl Registry {
         match tokio::time::timeout(ADMIT_WAIT, self.sender.send(job)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
-                eprintln!(
+                infraternal_plugin_api::log_line!(
                     "terminal open refused as resource_unavailable: plugin worker has stopped"
                 );
                 return Err(OpenRefusal::ResourceUnavailable);
             }
             Err(_) => {
-                eprintln!(
+                infraternal_plugin_api::log_line!(
                     "terminal open refused as resource_unavailable: plugin worker queue stayed full for {}s",
                     ADMIT_WAIT.as_secs()
                 );
@@ -490,7 +490,7 @@ impl Registry {
             }
         }
         receive.await.map_err(|_| {
-            eprintln!(
+            infraternal_plugin_api::log_line!(
                 "terminal open refused as resource_unavailable: plugin worker dropped the admission"
             );
             OpenRefusal::ResourceUnavailable
@@ -821,7 +821,11 @@ impl Service {
                         infraternal_plugin_mesh::node::Node::prepare_enrolled_restore(
                             &path, enrolment,
                         )
-                        .inspect_err(|error| eprintln!("Infraternal Mesh restore refused: {error}"))
+                        .inspect_err(|error| {
+                            infraternal_plugin_api::log_line!(
+                                "Infraternal Mesh restore refused: {error}"
+                            );
+                        })
                     })
                     .await
                     .map_err(io::Error::other)??;
