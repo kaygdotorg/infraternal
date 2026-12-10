@@ -39,6 +39,33 @@ final class SidebarDragTests: XCTestCase {
     /// Settings' first group heading, whose height on screen says whether the list moved.
     private var header: XCUIElement { app.staticTexts["This device"] }
 
+    /// Rows of Settings below "This device": one of them is on screen once the list has
+    /// scrolled that heading away, and none of them is when something else is showing.
+    private var rowsBelow: [XCUIElement] {
+        [app.staticTexts["This app"], app.staticTexts["Version"], app.buttons["Font licence"]]
+    }
+
+    /// Asserts the list scrolled up from `before`, the heading's height before the drag.
+    ///
+    /// The list is lazy: a heading scrolled off the screen leaves the accessibility tree,
+    /// and reading its frame then fails the test. So a heading that is gone counts as
+    /// scrolled only when the same Settings list is still what shows: the app still runs
+    /// in front, the bar's Sections button is there, Settings has not pushed a page (its
+    /// Font licence page has a navigation bar of that name) and a row below the heading is
+    /// on screen. A drag that opened a row or a sheet, or ended the app, fails here (Neon
+    /// re-check, P3). The caller has already checked the sidebar is shut. Otherwise the
+    /// heading must have climbed more than 20 pt.
+    private func assertScrolled(from before: CGFloat, _ message: String) {
+        guard header.exists else {
+            XCTAssertEqual(app.state, .runningForeground, "\(message): the app is no longer in front")
+            XCTAssertTrue(app.buttons["Sections"].exists, "\(message): the bar is gone")
+            XCTAssertFalse(app.navigationBars["Font licence"].exists, "\(message): the drag opened a row")
+            XCTAssertTrue(rowsBelow.contains { $0.exists }, "\(message): no Settings row below the heading is showing")
+            return
+        }
+        XCTAssertLessThan(header.frame.minY, before - 20, message)
+    }
+
     /// Drags from one share of the screen to another with no hold first.
     private func drag(from: CGVector, to: CGVector) {
         app.coordinate(withNormalizedOffset: from)
@@ -81,7 +108,7 @@ final class SidebarDragTests: XCTestCase {
         let before = header.frame.minY
         drag(from: CGVector(dx: 0.5, dy: 0.7), to: CGVector(dx: 0.6, dy: 0.35))
         XCTAssertFalse(wordmark.waitForExistence(timeout: 1), "a vertical drag opened the sidebar")
-        XCTAssertLessThan(header.frame.minY, before - 20, "the vertical drag should scroll the list")
+        assertScrolled(from: before, "the vertical drag should scroll the list")
     }
 
     /// A vertical scroll with a small sideways twitch is still a scroll: the sidebar stays
@@ -90,6 +117,6 @@ final class SidebarDragTests: XCTestCase {
         let before = header.frame.minY
         drag(from: CGVector(dx: 0.45, dy: 0.75), to: CGVector(dx: 0.5, dy: 0.3))
         XCTAssertFalse(wordmark.waitForExistence(timeout: 1), "a vertical scroll opened the sidebar")
-        XCTAssertLessThan(header.frame.minY, before - 20, "the vertical drag should scroll the list")
+        assertScrolled(from: before, "the vertical drag should scroll the list")
     }
 }
