@@ -234,6 +234,26 @@ describe("a terminal through the extension (#784 U7a)", () => {
     expect(JSON.stringify(counters()?.fallbacks ?? {})).toBe(before);
   });
 
+  test("an open that starts already cancelled asks neither the server nor the extension, and leaves nothing unhandled", async () => {
+    const abort = new AbortController();
+    abort.abort();
+    let asked = 0;
+    const ext = extension({ status: () => { asked += 1; return Promise.reject(new Error("late bridge timeout")); } });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const error = await openExtensionRoute(PROFILE, HOST, undefined, abort.signal, ext).catch((e: unknown) => e);
+      await settle();
+      expect((error as DOMException).name).toBe("AbortError");
+      expect(ext.requests).toHaveLength(0);
+      expect(asked).toBe(0);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   test("a cancel in the same task as the worker's admission closes the port instead of handing it on", async () => {
     const abort = new AbortController();
     const ext = extension({ admit: (port) => { port.admit(); abort.abort(); } });

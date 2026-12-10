@@ -177,7 +177,11 @@ export async function requestTerminalTicket(
  * deadline ends it), but nothing waits for it, so a hidden tab or a closed terminal is not held for seconds.
  */
 function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(abortReason(signal));
+  if (signal.aborted) {
+    // Nothing will wait for `work`; keep its later failure from surfacing as unhandled.
+    work.catch(() => undefined);
+    return Promise.reject(abortReason(signal));
+  }
   let onAbort: () => void = () => undefined;
   const aborted = new Promise<never>((_, reject) => {
     onAbort = () => reject(abortReason(signal));
@@ -250,6 +254,8 @@ export async function openExtensionRoute(
   deps: ExtensionRouteDeps = realExtensionDeps,
 ): Promise<ExtensionRoute> {
   try {
+    // An open that is already cancelled (a wake invalidated while it read the anchor) asks nothing of anyone.
+    if (signal.aborted) throw abortReason(signal);
     const ticket = requestTerminalTicket(deps.fetch, profileId, hostId, sessionId, signal);
     // The ticket's own failure is reported by the await below; this keeps an early one from also being unhandled.
     ticket.catch(() => undefined);
