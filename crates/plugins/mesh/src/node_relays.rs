@@ -1730,8 +1730,10 @@ fn requires_host_dns(relays: &[RelayEntry]) -> bool {
 /// Withdrawal and identity changes close it. A node whose pairs stay direct skips relay
 /// keepalives (D81), and its first relayed pair waits for a QUIC handshake after install grace.
 fn begin_paths(state: &Arc<Mutex<State>>) -> Option<PathsStart> {
-    let own = lock(state).own_relay.clone();
-    let identity = match own {
+    // One guard for both: a list applied between reading the identity and reserving the
+    // start would pair the new relays with the old identity.
+    let mut state = lock(state);
+    let identity = match state.own_relay.clone() {
         Some(own) => PathsIdentity::OwnRelay(own),
         None => PathsIdentity::Leaf(
             CREDENTIALS
@@ -1740,7 +1742,7 @@ fn begin_paths(state: &Arc<Mutex<State>>) -> Option<PathsStart> {
                 .or_else(|| test_credentials(None))?,
         ),
     };
-    lock(state).begin_paths(identity)
+    state.begin_paths(identity)
 }
 
 /// Start the relay paths now if [`begin_paths`] says so, from inside a relay task. A plain
