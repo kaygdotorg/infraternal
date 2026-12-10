@@ -1759,18 +1759,32 @@
    was pushed right, its lines ragged on the left (#830). Measuring each row in script was the rejected alternative: it
    would have to rerun on every resize and font load, which the browser's own line breaking already does. */
 .ui-field { align-items: center; column-gap: 0; }
+/* Every field row has the same space above its first text and below its last, one row or three: the block padding is what a
+   one-line row's centring leaves around its line box, (row height - 1lh) / 2. Edit rows have their own layout and keep it. A wrapped value and a note then sit as far from
+   the row's edges as a one-line row's text does, where before they had 5 px above and 2 px below (#830). The row gap sets
+   the label-to-value distance of a wrapped value and a note alike (about 8 px of space between the words). */
+.ui-field:not(.ui-field-edit) { padding-block: calc((var(--ui-control-h) - 1lh) / 2); row-gap: 0.375rem; }
+/* The label's highlight padding is drawn, not laid out, as in the value cell: the key is a grid, which lays its text span out
+   as a block, so without this its 4 px highlight padding made the label's line 8 px taller than the value's. */
+.ui-field .ui-kv-key > .ui-kv-text { margin-block: -0.25rem; }
+/* The menu button is taller than a line of text on a touch screen (44 px). Its negative block margins keep it out of the line's
+   height, so a value under its label sits one row gap under it, not centred in a 44 px line (19 px down, 12 px of slack below);
+   the button stays centred on its value and its full target overlaps the row's padding. */
+.ui-field-end > .ui-field-more { margin-block: calc(var(--ui-field-btn) / -2 + 0.5lh); }
 .ui-field::before { content: ""; order: 1; flex: 1000000 0 1rem; }
 .ui-field-end { order: 2; flex: 1 1 auto; display: flex; align-items: center; gap: 0.375rem; min-width: 0; }
 .ui-field-end > .ui-kv-value { flex: 1 1 auto; min-width: 0; text-align: start; }
 .ui-field .ui-kv-value .ui-kv-text { overflow-wrap: anywhere; }
 .ui-field .ui-kv-text[data-mono] { font-family: var(--font-mono, ui-monospace, monospace); font-variant-numeric: slashed-zero tabular-nums; }
 .ui-field .ui-kv-text[data-mono="masked"] { letter-spacing: 0.08em; color: var(--ui-text-secondary); }
-.ui-field .ui-kv-text[data-mono="code"] { font-size: 1.0625em; font-weight: var(--fw-label, 600); letter-spacing: 0.04em; }
+/* The code is a little larger than the row's text; `line-height: 1` keeps it from making its line, and so its row, a pixel
+   taller than the others. */
+.ui-field .ui-kv-text[data-mono="code"] { font-size: 1.0625em; font-weight: var(--fw-label, 600); letter-spacing: 0.04em; line-height: 1; }
 .ui-field .ui-kv-text[data-kind="url"] { color: var(--accent); }
 /* A long field is one column: label, then its value under it at the same left edge. `nowrap` keeps it one flex line, because the
    key/value row wraps and centres its lines (`align-content: center`), which drew a wrapped column as a narrow line in the
-   middle of the row, its label indented away from the other labels (#830). */
-.ui-field[data-long] { flex-direction: column; flex-wrap: nowrap; align-items: stretch; padding-block: 0.5rem; }
+   middle of the row, its label indented away from the other labels (#830). Its block padding is every field row's (above). */
+.ui-field[data-long] { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
 .ui-field[data-long] > .ui-field-end { margin-inline-start: 0; align-items: flex-start; }
 .ui-field[data-long] > .ui-field-end > .ui-kv-value { flex: 1; text-align: start; }
 .ui-field[data-long] .ui-kv-text[data-kind="note"] { white-space: pre-wrap; }

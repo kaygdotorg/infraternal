@@ -1162,3 +1162,45 @@ test("a file's size stays on one line beside its name (#830)", async ({ page }) 
   }
   expect(split, "widths where the size is split over two lines").toEqual([]);
 });
+
+// A phone (touch: the 44 px menu button that made a wrapped value's line taller) and a desktop window.
+for (const { width, touch } of [{ width: 393, touch: true }, { width: 1440, touch: false }]) test.describe("a wrapped field row is spaced like the others (#830)", () => {
+  // Three device pixels per CSS pixel, so text boxes land on thirds and the checks resolve half a pixel.
+  test.use({ deviceScaleFactor: 3, hasTouch: touch, isMobile: touch });
+  {
+    test(`a value under its label sits one row gap down, and its row has a one-line row's padding, at ${width} px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      type Row = { id: string; kind: "one-line" | "wrapped" | "note"; top: number; bottom: number; gap: number };
+      const rows: Row[] = [];
+      for (const hash of ["#/secrets/vault/personal/mail", "#/secrets/vault/servers/api-keys"]) {
+        await open(page, hash);
+        await expect(page.locator(".ui-field").first()).toBeVisible();
+        rows.push(...await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".ui-field")].filter((row) => row.offsetParent).map((row) => {
+          // The label's and the value's line boxes (their cells): what the row lays out. A value in a smaller font than its
+          // label sits its glyphs a pixel higher in the same line box, which is the font's doing, not the row's.
+          const key = row.querySelector(".ui-kv-key")!.getBoundingClientRect(), value = row.querySelector(".ui-kv-value")!.getBoundingClientRect();
+          const frame = row.getBoundingClientRect();
+          const under = value.top >= key.bottom - 1;
+          return {
+            id: row.dataset.id ?? "",
+            kind: (row.hasAttribute("data-long") ? "note" : under ? "wrapped" : "one-line") as "one-line" | "wrapped" | "note",
+            top: Math.min(key.top, value.top) - frame.top,
+            bottom: frame.bottom - Math.max(key.bottom, value.bottom),
+            gap: under ? value.top - key.bottom : Number.NaN,
+          };
+        })));
+      }
+      const one = rows.find((row) => row.kind === "one-line"), note = rows.find((row) => row.kind === "note");
+      expect(one, "a one-line row to compare with").toBeTruthy();
+      expect(note, "a note to compare with").toBeTruthy();
+      expect(rows.filter((row) => row.kind === "wrapped").length, "some value wraps under its label").toBeGreaterThan(0);
+      for (const row of rows.filter((candidate) => candidate.kind !== "one-line")) {
+        // Space above the first text and below the last, as in a one-line row, however many lines the row has.
+        expect.soft(Math.abs(row.top - one!.top), `${row.id}: space above its label`).toBeLessThanOrEqual(0.5);
+        expect.soft(Math.abs(row.bottom - one!.bottom), `${row.id}: space below its value`).toBeLessThanOrEqual(0.5);
+        // A value under its label is as far under it as a note's text, one line or several.
+        if (row.kind === "wrapped") expect.soft(Math.abs(row.gap - note!.gap), `${row.id}: label to value`).toBeLessThanOrEqual(0.5);
+      }
+    });
+  }
+});
