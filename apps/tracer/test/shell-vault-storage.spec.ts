@@ -168,8 +168,12 @@ for (const { width, touch } of [{ width: 393, touch: true }, { width: 1440, touc
     const login = await insets("input[aria-label='Value of Username']");
     await open(page, "one", "#/secrets");
     await page.setViewportSize({ width, height: 900 });
-    const button = page.getByRole("button", { name: "New vault", exact: true }).filter({ visible: true }).first();
-    if (touch) await button.tap(); else await button.click();
+    // The list is drawn before New vault is pressed, so the press reaches a mounted page. A phone's New vault is the window
+    // bar's + (the accessory); a desktop's is the list window's action.
+    await expect(page.getByText("Personal", { exact: true }).first()).toBeVisible();
+    if (touch) await page.locator(".sh-accessory").getByRole("button", { name: "New vault" }).tap();
+    else await page.getByRole("button", { name: "New vault", exact: true }).first().click();
+    await expect(page.getByLabel("Vault name")).toBeVisible();
     const name = await insets("input[aria-label='Vault name']");
     expect.soft(Math.abs(name.height - login.height), `name field ${name.height} tall, a New login field ${login.height}`).toBeLessThanOrEqual(0.5);
     for (const side of ["left", "right", "top", "bottom"] as const) {
