@@ -108,7 +108,21 @@ impl Software {
         data.extend_from_slice(&self.counter.to_be_bytes());
         data
     }
+    /// The ceremony a browser holding this authenticator runs: `options`, or the host's
+    /// `fallback_options` when only that one is for `rp_id` (as a browser refusing the parent
+    /// would). Fixtures made for the host keep registering on servers that offer the parent.
+    fn offer<'a>(&self, start: &'a Value) -> std::borrow::Cow<'a, Value> {
+        let rp = |options: &Value| options["publicKey"]["rp"]["id"] == self.rp_id;
+        if !rp(&start["options"]) && rp(&start["fallback_options"]) {
+            std::borrow::Cow::Owned(json!({"options": start["fallback_options"].clone()}))
+        } else {
+            std::borrow::Cow::Borrowed(start)
+        }
+    }
+    /// Answer a registration start from `origin` like a browser would: the offer for this
+    /// authenticator's RP ID, user verification as `uv` says, no attestation.
     fn registration(&self, start: &Value, origin: &str, uv: bool) -> Value {
+        let start = &*self.offer(start);
         assert_eq!(
             start["options"]["publicKey"]["authenticatorSelection"]["residentKey"],
             "required"
@@ -1736,6 +1750,7 @@ async fn server_setup_terminal_echo_and_resume_preserve_offsets_once() {
             listen: "127.0.0.1:0".parse().expect("listen address"),
             data_dir: data_dir.clone(),
             public_origin: ORIGIN.to_owned(),
+            passkey_domain: None,
             web_root: None,
             tls: Some(TlsFiles {
                 certificate: PathBuf::from("unused.crt"),
@@ -4737,4 +4752,246 @@ async fn a_session_slide_and_a_socket_renewal_tell_the_extension_observer() {
         2,
         "the socket renewal was not reported"
     );
+}
+
+/// A parent passkey domain (D416 UI1, #580): the server at `a.example.test` registers and
+/// signs in passkeys for `example.test`, keeps that domain after a restart without the flag,
+/// and still refuses a ceremony whose page was another origin under the same domain.
+#[tokio::test]
+async fn a_parent_passkey_domain_signs_in_on_the_exact_origin_only() {
+    const A: &str = "https://a.example.test";
+    let pool = SqlitePoolOptions::new()
+        .test_before_acquire(false)
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let auth = Auth::for_server(pool.clone(), A, Some("example.test"))
+        .await
+        .unwrap();
+    *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
+    let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
+    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    assert_eq!(start["options"]["publicKey"]["rp"]["id"], "example.test");
+    let user = str_field(&start, "user_id").to_owned();
+    let words = str_field(&start, "recovery_words").to_owned();
+    let mut software = Software::new();
+    software.rp_id = "example.test";
+    let dek = rand::random::<[u8; 32]>();
+    auth.registration_finish(
+        str_field(&start, "ceremony"),
+        software.registration(&start, A, true),
+        browser_wrap(&software.prf(&start), &dek, &user, "passkey"),
+        Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
+        NOW,
+    )
+    .await
+    .unwrap();
+
+    // Restarted without the flag: the first passkey froze `example.test`.
+    let auth = Auth::for_server(pool.clone(), A, None).await.unwrap();
+    let start = auth.login_start(&user, NOW + 1).await.unwrap();
+    assert_eq!(start["options"]["publicKey"]["rpId"], "example.test");
+    // Another page under the same domain may use the passkey in the browser, but this
+    // server accepts the ceremony only from its own origin.
+    let elsewhere = software.login(&start, "https://b.example.test", true);
+    assert!(
+        auth.login_finish(str_field(&start, "ceremony"), elsewhere, "phone", NOW + 1)
+            .await
+            .is_err()
+    );
+    let start = auth.login_start(&user, NOW + 2).await.unwrap();
+    let proof = software.login(&start, A, true);
+    auth.login_finish(str_field(&start, "ceremony"), proof, "phone", NOW + 2)
+        .await
+        .unwrap();
+
+    // A credential bound to the host instead of the pinned domain is refused.
+    let mut host_bound = Software::new();
+    host_bound.id = software.id.clone();
+    host_bound.key = software.key.clone();
+    host_bound.rp_id = "a.example.test";
+    let start = auth.login_start(&user, NOW + 3).await.unwrap();
+    let proof = host_bound.login(&start, A, true);
+    assert!(
+        auth.login_finish(str_field(&start, "ceremony"), proof, "phone", NOW + 3)
+            .await
+            .is_err()
+    );
+
+    // And the pin refuses a flag that would orphan the passkey.
+    assert!(matches!(
+        Auth::for_server(pool, A, Some("a.example.test")).await,
+        Err(Error::PasskeyDomain(PasskeyDomainRefusal::Pinned { .. }))
+    ));
+}
+
+/// Start the owner's first registration on a fresh server at `origin` with no
+/// `--passkey-domain` (D416 UI1, "Browser decides"), returning the auth, the setup start and
+/// the owner's id and recovery words.
+async fn unsettled_setup(origin: &str) -> (Auth, SqlitePool, Value) {
+    let pool = SqlitePoolOptions::new()
+        .test_before_acquire(false)
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let auth = Auth::for_server(pool.clone(), origin, None).await.unwrap();
+    *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
+    let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
+    let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+    (auth, pool, start)
+}
+
+/// Finish the owner's registration from `start` with `software`, wrapping a fresh key.
+async fn finish_owner(
+    auth: &Auth,
+    start: &Value,
+    ceremony: &Value,
+    software: &Software,
+    origin: &str,
+) -> Result<String> {
+    let user = str_field(start, "user_id").to_owned();
+    let words = str_field(start, "recovery_words").to_owned();
+    let dek = rand::random::<[u8; 32]>();
+    auth.registration_finish(
+        str_field(start, "ceremony"),
+        software.registration(ceremony, origin, true),
+        browser_wrap(&software.prf(ceremony), &dek, &user, "passkey"),
+        Some(browser_wrap(&recovery_ikm(&words), &dek, &user, "recovery")),
+        NOW,
+    )
+    .await
+}
+
+/// Read the stored passkey domain pin.
+async fn stored_pin(pool: &SqlitePool) -> Option<String> {
+    sqlx::query_scalar("SELECT passkey_rp_id FROM server_settings WHERE id=1")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A fresh server offers the parent first and the host as the fallback, under one ceremony.
+/// The browser takes the parent: the server pins it, drops the fallback, and signs in with
+/// it now and after a restart.
+#[tokio::test]
+async fn the_browser_takes_the_parent_and_the_server_pins_it() {
+    const A: &str = "https://a.example.test";
+    let (auth, pool, start) = unsettled_setup(A).await;
+    assert_eq!(start["options"]["publicKey"]["rp"]["id"], "example.test");
+    assert_eq!(
+        start["fallback_options"]["publicKey"]["rp"]["id"],
+        "a.example.test"
+    );
+    assert_eq!(stored_pin(&pool).await, None);
+    let mut software = Software::new();
+    software.rp_id = "example.test";
+    finish_owner(&auth, &start, &start, &software, A)
+        .await
+        .unwrap();
+    assert_eq!(stored_pin(&pool).await.as_deref(), Some("example.test"));
+    assert_eq!(
+        auth.offered_passkey_domains(),
+        ("example.test".to_owned(), None)
+    );
+
+    let user = str_field(&start, "user_id").to_owned();
+    for auth in [auth, Auth::for_server(pool.clone(), A, None).await.unwrap()] {
+        let login = auth.login_start(&user, NOW + 1).await.unwrap();
+        assert_eq!(login["options"]["publicKey"]["rpId"], "example.test");
+        let proof = software.login(&login, A, true);
+        auth.login_finish(str_field(&login, "ceremony"), proof, "phone", NOW + 1)
+            .await
+            .unwrap();
+    }
+}
+
+/// The browser refused the parent (a public suffix, say) and used the fallback with no extra
+/// tap: the server pins the host and signs in with it now and after a restart.
+#[tokio::test]
+async fn the_browser_falls_back_to_the_host_and_the_server_pins_it() {
+    const A: &str = "https://a.example.test";
+    let (auth, pool, start) = unsettled_setup(A).await;
+    let fallback = json!({"options": start["fallback_options"]});
+    let mut software = Software::new();
+    software.rp_id = "a.example.test";
+    finish_owner(&auth, &start, &fallback, &software, A)
+        .await
+        .unwrap();
+    assert_eq!(stored_pin(&pool).await.as_deref(), Some("a.example.test"));
+    assert_eq!(
+        auth.offered_passkey_domains(),
+        ("a.example.test".to_owned(), None)
+    );
+
+    let user = str_field(&start, "user_id").to_owned();
+    for auth in [auth, Auth::for_server(pool.clone(), A, None).await.unwrap()] {
+        let login = auth.login_start(&user, NOW + 1).await.unwrap();
+        assert_eq!(login["options"]["publicKey"]["rpId"], "a.example.test");
+        let proof = software.login(&login, A, true);
+        auth.login_finish(str_field(&login, "ceremony"), proof, "phone", NOW + 1)
+            .await
+            .unwrap();
+    }
+}
+
+/// A proof bound to neither offered domain, or answering neither offered challenge, pins
+/// nothing and creates no account.
+#[tokio::test]
+async fn a_proof_for_neither_offered_domain_is_refused() {
+    const A: &str = "https://a.example.test";
+    let (auth, pool, start) = unsettled_setup(A).await;
+    let mut software = Software::new();
+    software.rp_id = "other.test";
+    assert!(
+        finish_owner(&auth, &start, &start, &software, A)
+            .await
+            .is_err()
+    );
+    // Right domain, but the challenge of the other ceremony (no fallback to pick from).
+    let (auth, pool2, start2) = unsettled_setup(A).await;
+    software.rp_id = "a.example.test";
+    let primary_only = json!({"options": start2["options"].clone()});
+    assert!(
+        finish_owner(&auth, &start2, &primary_only, &software, A)
+            .await
+            .is_err()
+    );
+    for pool in [pool, pool2] {
+        assert_eq!(stored_pin(&pool).await, None);
+        let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(users, 0);
+    }
+}
+
+/// A server with an owner-named domain, or a two-label host, offers one domain only.
+#[tokio::test]
+async fn a_named_domain_or_two_label_host_offers_no_fallback() {
+    let (_, _, named) = {
+        let pool = SqlitePoolOptions::new()
+            .test_before_acquire(false)
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let auth = Auth::for_server(
+            pool.clone(),
+            "https://a.example.test",
+            Some("a.example.test"),
+        )
+        .await
+        .unwrap();
+        let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
+        let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
+        (auth, pool, start)
+    };
+    assert_eq!(named["options"]["publicKey"]["rp"]["id"], "a.example.test");
+    assert!(named.get("fallback_options").is_none());
+    let (_, _, short) = unsettled_setup("https://example.test").await;
+    assert_eq!(short["options"]["publicKey"]["rp"]["id"], "example.test");
+    assert!(short.get("fallback_options").is_none());
 }

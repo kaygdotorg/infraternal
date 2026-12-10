@@ -17,6 +17,10 @@
 //! Invariants:
 //! - At most one open move (`server_moves_one_open`).
 //! - `passkeys.rp_id` and `sessions.address` are NULL for the current address only.
+//! - `server_settings.passkey_rp_id` (the pin, `passkey_domain`) is the RP ID of the current
+//!   address's passkeys: the start sets it to the new host in its transaction, "move back"
+//!   restores the old RP ID, which the move records (`previous_rp_id`) because it may be a
+//!   parent of the old host. Startup reads the move before it settles the passkey domain.
 //! - Addresses in memory change only after the commit that decided them.
 //! - Handoff codes are single use, live 120 s, are stored only as hashes and are bounded.
 use super::{
@@ -73,19 +77,37 @@ pub(crate) struct MoveRecord {
     pub(crate) state: String,
     pub(crate) started_at: i64,
     pub(crate) ended_at: Option<i64>,
+    /// The RP ID of the passkeys the move left (the old host, or the parent the passkey domain
+    /// pinned). Internal: the move's public record is unchanged.
+    #[serde(skip)]
+    pub(crate) previous_rp_id: String,
+}
+
+/// The RP ID of the passkeys a move left: as recorded, or the old host for a move recorded
+/// before the passkey domain could be a parent (`previous_rp_id` NULL).
+fn previous_rp_id(stored: Option<String>, previous_origin: &str) -> Result<String> {
+    match stored {
+        Some(rp_id) => Ok(rp_id),
+        None => Ok(super::addresses::parse_origin(previous_origin)?.2),
+    }
 }
 
 /// Read the newest move, if the server ever moved.
 pub(crate) async fn latest(pool: &SqlitePool) -> Result<Option<MoveRecord>> {
     let row = sqlx::query(
-        "SELECT id,previous_origin,new_origin,state,started_at,ended_at FROM server_moves
+        "SELECT id,previous_origin,new_origin,state,started_at,ended_at,previous_rp_id FROM server_moves
          ORDER BY started_at DESC, rowid DESC LIMIT 1",
     )
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|row| MoveRecord {
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let previous_origin: String = row.get("previous_origin");
+    Ok(Some(MoveRecord {
         id: row.get("id"),
-        previous_origin: row.get("previous_origin"),
+        previous_rp_id: previous_rp_id(row.get("previous_rp_id"), &previous_origin)?,
+        previous_origin,
         new_origin: row.get("new_origin"),
         state: row.get("state"),
         started_at: row.get("started_at"),
@@ -105,43 +127,84 @@ pub(crate) async fn home_origin(pool: &SqlitePool, configured: &str) -> Result<S
     .unwrap_or_else(|| configured.to_owned()))
 }
 
-/// Decide the addresses at startup from the configured one and the newest move.
+/// Where a start answers, decided by the newest move before any verifier is built: the
+/// passkey domain must be settled for the address the server will really answer on.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StartupPlan {
+    /// One address. `configured` says whether it is the configured origin (whose
+    /// `--passkey-domain` and fixed RP ID then apply); `former` is the address a finished move
+    /// left.
+    Single {
+        origin: String,
+        configured: bool,
+        former: Option<String>,
+    },
+    /// An open move: answer on both.
+    Moving {
+        previous_origin: String,
+        previous_rp_id: String,
+        new_origin: String,
+    },
+}
+
+/// Decide where to answer from the configured origin and the newest move.
 ///
 /// The move wins only when the configured origin is one of its two origins, so the owner can
 /// update the service's `--public-origin` at leisure. A third address in the configuration is
 /// a deliberate manual change: it wins, with a warning.
-pub(crate) async fn startup_addresses(
-    pool: &SqlitePool,
-    configured: Addresses,
-) -> Result<Addresses> {
-    let Some(record) = latest(pool).await? else {
-        return Ok(configured);
+pub(crate) async fn startup_plan(pool: &SqlitePool, configured: &str) -> Result<StartupPlan> {
+    let (_, configured, _) = super::addresses::parse_origin(configured)?;
+    let single = |origin: &str, former: Option<String>| StartupPlan::Single {
+        configured: origin == configured,
+        origin: origin.to_owned(),
+        former,
     };
-    let ours =
-        *configured.primary == *record.previous_origin || *configured.primary == *record.new_origin;
-    if !ours {
+    let Some(record) = latest(pool).await? else {
+        return Ok(single(&configured, None));
+    };
+    if configured != record.previous_origin && configured != record.new_origin {
         tracing::warn!(
             "the configured public origin is neither address of the last move; using the configured one"
         );
-        return Ok(configured);
+        return Ok(single(&configured, None));
     }
-    match record.state.as_str() {
-        "open" => Addresses::moving(&record.previous_origin, &record.new_origin),
-        "ended" => {
-            Ok(single_for(&record.new_origin, &configured)?
-                .after_move_from(&record.previous_origin))
-        }
-        _ => single_for(&record.previous_origin, &configured),
-    }
+    Ok(match record.state.as_str() {
+        "open" => StartupPlan::Moving {
+            previous_origin: record.previous_origin,
+            previous_rp_id: record.previous_rp_id,
+            new_origin: record.new_origin,
+        },
+        "ended" => single(&record.new_origin, Some(record.previous_origin)),
+        _ => single(&record.previous_origin, None),
+    })
 }
 
-/// One address, keeping the configured RP ID when the configuration already names it.
-fn single_for(origin: &str, configured: &Addresses) -> Result<Addresses> {
-    if *configured.primary == *origin {
-        return Addresses::single(&configured.rp_id, origin);
+/// The addresses at startup for a fixed RP ID (`Auth::new`): the configured RP ID on the
+/// configured origin, the host on another one the move decided.
+pub(crate) async fn startup_addresses(
+    pool: &SqlitePool,
+    rp_id: &str,
+    configured: &str,
+) -> Result<Addresses> {
+    match startup_plan(pool, configured).await? {
+        StartupPlan::Moving {
+            previous_origin,
+            previous_rp_id,
+            new_origin,
+        } => Addresses::moving(&previous_origin, &previous_rp_id, &new_origin),
+        StartupPlan::Single {
+            origin,
+            configured,
+            former,
+        } => {
+            let host = super::addresses::parse_origin(&origin)?.2;
+            let addresses = Addresses::single(if configured { rp_id } else { &host }, &origin)?;
+            Ok(match former {
+                Some(former) => addresses.after_move_from(&former),
+                None => addresses,
+            })
+        }
     }
-    let (_, _, host) = super::addresses::parse_origin(origin)?;
-    Addresses::single(&host, origin)
 }
 
 /// Undo an open move at startup (`INFRATERNAL_SERVER_MOVE_BACK=1`), for when the new address is broken and
@@ -149,16 +212,17 @@ fn single_for(origin: &str, configured: &Addresses) -> Result<Addresses> {
 /// for it, and it is recorded in the audit log. Returns whether a move was cancelled.
 pub(crate) async fn cancel_open_move(pool: &SqlitePool, now: i64) -> Result<bool> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let Some(row) =
-        sqlx::query("SELECT id,previous_origin,new_origin FROM server_moves WHERE state='open'")
-            .fetch_optional(&mut *tx)
-            .await?
+    let Some(row) = sqlx::query(
+        "SELECT id,previous_origin,previous_rp_id FROM server_moves WHERE state='open'",
+    )
+    .fetch_optional(&mut *tx)
+    .await?
     else {
         return Ok(false);
     };
     let id: String = row.get("id");
     let previous: String = row.get("previous_origin");
-    let (_, _, old_rp) = super::addresses::parse_origin(&previous)?;
+    let old_rp = previous_rp_id(row.get("previous_rp_id"), &previous)?;
     finish_tx(&mut tx, &id, Keep::Old, &previous, &old_rp, "service", now).await?;
     tx.commit().await?;
     Ok(true)
@@ -230,6 +294,11 @@ async fn finish_tx(
                 .await?;
             sqlx::query("UPDATE sessions SET address=NULL WHERE address=?")
                 .bind(previous_origin)
+                .execute(&mut **tx)
+                .await?;
+            // The old passkeys are current again, and so is their RP ID (`passkey_domain`).
+            sqlx::query("UPDATE server_settings SET passkey_rp_id=? WHERE id=1")
+                .bind(previous_rp)
                 .execute(&mut **tx)
                 .await?;
         }
@@ -376,20 +445,21 @@ impl Auth {
             return Err(Error::Conflict);
         }
         // Built before the commit so an address webauthn-rs refuses never starts a move.
-        let next = Addresses::moving(&addresses.primary, address)?;
+        let next = Addresses::moving(&addresses.primary, &addresses.rp_id, address)?;
         let id = uuid::Uuid::new_v4().to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         require_owner_tx(&mut tx, &session.user_id).await?;
         require_tap_tx(&mut tx, &hash(token), &session.user_id, &action, now).await?;
         sqlx::query(
-            "INSERT INTO server_moves(id,previous_origin,new_origin,state,started_at,started_by)
-             VALUES (?,?,?,'open',MAX(?,unixepoch()),?)",
+            "INSERT INTO server_moves(id,previous_origin,new_origin,state,started_at,started_by,previous_rp_id)
+             VALUES (?,?,?,'open',MAX(?,unixepoch()),?,?)",
         )
         .bind(&id)
         .bind(&*addresses.primary)
         .bind(address)
         .bind(now)
         .bind(&session.user_id)
+        .bind(&*addresses.rp_id)
         .execute(&mut *tx)
         .await
         .map_err(|error| match error {
@@ -399,6 +469,12 @@ impl Auth {
         })?;
         sqlx::query("UPDATE passkeys SET rp_id=? WHERE rp_id IS NULL")
             .bind(&*addresses.rp_id)
+            .execute(&mut *tx)
+            .await?;
+        // The pin names the RP ID of the current address's passkeys (`passkey_domain`): from
+        // now on the new host's. "Move back" restores the old one (`finish_tx`).
+        sqlx::query("UPDATE server_settings SET passkey_rp_id=? WHERE id=1")
+            .bind(&*next.rp_id)
             .execute(&mut *tx)
             .await?;
         sqlx::query("UPDATE sessions SET address=? WHERE address IS NULL")

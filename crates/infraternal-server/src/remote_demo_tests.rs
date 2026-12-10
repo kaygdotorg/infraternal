@@ -542,6 +542,7 @@ async fn fixture_at_with_options(
         listen,
         data_dir: server_data,
         public_origin: origin,
+        passkey_domain: None,
         web_root: std::env::var_os("INFRATERNAL_REMOTE_BROWSER_PROOF")
             .map(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps/tracer/dist")),
         tls: (!behind_proxy).then(|| TlsFiles {
