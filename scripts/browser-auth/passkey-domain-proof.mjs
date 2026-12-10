@@ -26,9 +26,9 @@
  *   node scripts/browser-auth/passkey-domain-proof.mjs firefox <geckodriver URL>
  *   node scripts/browser-auth/passkey-domain-proof.mjs safari <safaridriver URL> --hosts
  * Chromium needs `PROOF_PLAYWRIGHT` (path to playwright's index.mjs); Firefox needs NSS
- * `certutil` (`PROOF_CERTUTIL`). `--hosts` serves on
- * 127.0.0.1:443 directly (for Safari, which takes no proxy per session): the caller maps
- * the names in /etc/hosts and trusts the printed CA. Prints one JSON result line.
+ * `certutil` (`PROOF_CERTUTIL`). `--hosts` serves on port 443 directly (for Safari, which
+ * takes no proxy per session) and answers only connections from this host: the caller maps
+ * the names to 127.0.0.1 in /etc/hosts and trusts the chain's root. Prints one JSON result line.
  *
  * `PROOF_CA_DIR=<folder>` keeps the chain in that folder instead of a fresh one per run, so a
  * host can trust its root once (for Safari on a Mac test VM). The chain is a root whose key is
@@ -307,7 +307,15 @@ const https = createHttpsServer({ key: tls.key, cert: tls.cert }, (request, resp
   response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
   response.end(page);
 });
-await new Promise((resolve) => https.listen(directHosts ? 443 : 0, "127.0.0.1", resolve));
+// macOS lets a process without root bind a port below 1024 only on the wildcard address
+// (127.0.0.1:443 is EACCES), so `--hosts` listens on every IPv4 interface and drops, before
+// any TLS, each connection that does not come from this host.
+if (directHosts) {
+  https.on("connection", (socket) => {
+    if (socket.remoteAddress !== "127.0.0.1") socket.destroy();
+  });
+}
+await new Promise((resolve) => https.listen(directHosts ? 443 : 0, directHosts ? "0.0.0.0" : "127.0.0.1", resolve));
 /** The HTTPS server's ephemeral port, the proxy's only upstream. */
 const httpsPort = https.address().port;
 
