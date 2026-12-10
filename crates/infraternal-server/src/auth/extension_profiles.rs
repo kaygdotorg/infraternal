@@ -1654,7 +1654,9 @@ mod tests {
         );
 
         // D478 M2: a move is under way and this person has no passkey for the new address.
-        auth.set_addresses(super::super::addresses::Addresses::moving(ORIGIN, NEW).unwrap());
+        auth.set_addresses(
+            super::super::addresses::Addresses::moving(ORIGIN, "auth.example.test", NEW).unwrap(),
+        );
         auth.extension_profiles.grants().terminals.clear();
         let mut moved = web.clone();
         moved.insert(header::ORIGIN, NEW.parse().unwrap());

@@ -2740,6 +2740,7 @@ mod tests {
                 _ => auth.set_addresses(
                     crate::auth::addresses::Addresses::moving(
                         "https://test.example",
+                        "test.example",
                         "https://new.test.example",
                     )
                     .unwrap(),
