@@ -84,8 +84,11 @@ pub struct DeviceMeshSession {
     /// A live view for the peer report. It holds no path-event queue.
     relay_report: Arc<Mutex<Option<ActiveRelay>>>,
     /// Relay wakes from the relay worker, sent on whichever control link is up (#837).
-    /// A wake made while no link is up is dropped; the next relay attempt sends another.
+    /// A wake made while no link is up is dropped; the next link asks again.
     relay_wakes: broadcast::Sender<RelayWake>,
+    /// Counts control links ready to carry wakes, so the relay worker asks again for pairs
+    /// that still wait.
+    relay_links: watch::Sender<u64>,
     /// Wake any active control worker after this provider session ends.
     stopped: watch::Sender<bool>,
     /// Becomes true once a retired session's node has stopped and let go of its state.
@@ -181,6 +184,7 @@ impl DeviceMeshSession {
             relay_worker: Mutex::default(),
             relay_report: Arc::default(),
             relay_wakes: broadcast::channel(RELAY_WAKES).0,
+            relay_links: watch::channel(0).0,
             stopped: watch::channel(false).0,
             torn_down: Arc::new(watch::channel(false).0),
         }))
@@ -396,8 +400,12 @@ impl DeviceMeshSession {
         };
         diag!("node attached as generation {generation}");
         let on_policy = Arc::new(on_policy);
+        // Subscribe before announcing the link, so the wakes it triggers find a receiver.
+        let wakes = self.relay_wakes.subscribe();
+        self.relay_links
+            .send_modify(|links| *links = links.wrapping_add(1));
         let outcome = control
-            .run_mesh(self.relay_wakes.subscribe(), |action, input| {
+            .run_mesh(wakes, |action, input| {
                 let session = Arc::clone(&self);
                 let on_policy = Arc::clone(&on_policy);
                 async move {
@@ -617,6 +625,7 @@ impl DeviceMeshSession {
                 self.stopped.subscribe(),
                 Arc::clone(&self.relay_report),
                 self.relay_wakes.clone(),
+                self.relay_links.subscribe(),
             )
             .map_err(|_| TunnelError::Runtime)?;
             *worker = Some(relay);
