@@ -119,7 +119,8 @@ export function chooseRow(before: ListChoice, next: string, open: boolean): List
   const moved = next !== "" && next !== before.chosen;
   const chosen = next || before.chosen;
   const chosenOpen = open && next !== "";
-  return { chosen, open: chosenOpen, keys: moved || open ? chosen : before.keys };
+  // `chosenOpen`, not `open`: a page open beside the list that shows none of its rows is no reason to pull the keys back.
+  return { chosen, open: chosenOpen, keys: moved || chosenOpen ? chosen : before.keys };
 }
 
 /** One list page: every vault, or the items of the vault named by `ref`. A tap on a phone and a press or arrow on a wide screen both open the row beside. */

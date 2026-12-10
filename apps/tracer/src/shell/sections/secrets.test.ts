@@ -8,7 +8,7 @@ import { itemByRef, vaultById } from "./secrets-source";
 
 // The section's modules read `matchMedia` when they load (the shared pointer check); this test has no page, so it answers "no match".
 (globalThis as { matchMedia?: unknown }).matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-const { itemListCopyActions, listRowOf, registerSecrets, secretsNavigation } = await import("./secrets.on-demand");
+const { chooseRow, itemListCopyActions, listRowOf, registerSecrets, secretsNavigation } = await import("./secrets.on-demand");
 
 /** A registry with the section registered over the preview vaults. The toast is never reached by these tests. */
 function setup() {
@@ -88,4 +88,15 @@ test("a list lights only its own rows: a vault's items, never another vault's or
   expect(listRowOf("items", "tea", { section: "secrets", kind: "item", ref: "team" })).toBe("");
   expect(listRowOf("items", "", { section: "secrets", kind: "item", ref: "dns" })).toBe("");
   expect(listRowOf("items", "", { section: "secrets", kind: "item", ref: "/dns" })).toBe("");
+});
+
+test("a page that shows none of a list's rows fills nothing and leaves the keys where the person moved them (#830)", () => {
+  // The personal vault's list: Bank opens beside it, then the person arrows the keys to Forge.
+  const rowOf = (ref: string) => listRowOf("items", "personal", { section: "secrets", kind: "item", ref });
+  let state = chooseRow({ chosen: "", open: false, keys: "" }, rowOf("personal/bank"), true);
+  expect(state).toEqual({ chosen: "bank", open: true, keys: "bank" });
+  state = { ...state, keys: "forge" };
+  // An item of another vault opens beside it: not one of this list's rows.
+  state = chooseRow(state, rowOf("team/dns"), true);
+  expect(state).toEqual({ chosen: "bank", open: false, keys: "forge" });
 });
