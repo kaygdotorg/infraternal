@@ -11,6 +11,7 @@
 import { createCapsuleTabs, type CapsuleTabs } from "../../../../../packages/ui/src/capsule-tabs";
 import { createKeyValueList, type KeyValueList } from "../../../../../packages/ui/src/kv-list";
 import { PaneStepper } from "../../../../../packages/ui/src/pane-stepper";
+import { setButtonLabel } from "../../../../../packages/ui/src/button-label";
 import { KEY_MARK } from "../../auth-marks";
 import type { CoreScreen } from "../../core-screen";
 import type { PeopleLink } from "../../auth";
@@ -45,8 +46,8 @@ function button(label: string, primary: boolean, icon = ""): HTMLButtonElement {
   const b = el("button", `ui-button ${primary ? "ah-primary" : "ah-secondary"}`);
   b.type = "button";
   b.dataset.button = primary ? "primary" : "secondary";
-  b.innerHTML = `${icon}<span></span>`;
-  b.querySelector("span")!.textContent = label;
+  b.innerHTML = icon;
+  setButtonLabel(b, label);
   return b;
 }
 
@@ -136,7 +137,7 @@ export function openInviteCard(options: InviteCardOptions): InviteCard {
       busy = true;
       create.disabled = cancel.disabled = true;
       input.readOnly = true;
-      create.querySelector("span")!.textContent = "Waiting for your passkey";
+      setButtonLabel(create, "Waiting for your passkey");
       try {
         const link = await model.invite(username, role);
         if (root.isConnected) send(username, link, 1);
@@ -150,7 +151,7 @@ export function openInviteCard(options: InviteCardOptions): InviteCard {
         busy = false;
         cancel.disabled = create.disabled = false;
         input.readOnly = false;
-        create.querySelector("span")!.textContent = "Create link";
+        setButtonLabel(create, "Create link");
       }
     });
     stepper.show(pane, 0);

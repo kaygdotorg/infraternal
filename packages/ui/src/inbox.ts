@@ -21,7 +21,7 @@
  */
 import { ICONS } from "./icons";
 import { createSidebarCard } from "./sidebar-card";
-import { setButtonLabel } from "./button-label";
+import { createButton } from "./button-label";
 
 export interface InboxAction {
   label: string;
@@ -170,11 +170,7 @@ export function createInbox(options: InboxOptions): InboxController {
     if (item.details?.length) row.details.setAttribute("aria-label", `${item.title}: details`);
     row.toggle.onclick = () => setExpanded(expanded === id ? undefined : id);
     row.actions.replaceChildren(...item.actions.map((action) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "ui-inbox-action ui-button";
-      button.dataset.button = action.primary ? "primary" : "secondary";
-      setButtonLabel(button, action.label);
+      const button = createButton(action.label, action.primary ? "primary" : "secondary", "ui-inbox-action");
       button.addEventListener("click", () => action.run());
       return button;
     }));
