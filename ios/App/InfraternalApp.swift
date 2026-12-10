@@ -1284,7 +1284,7 @@ private struct PeerRow: View {
                 .lineLimit(1)
             Spacer(minLength: 0)
             HStack(spacing: 5) {
-                Image(systemName: peer.path == .noPath ? "circle" : "circle.fill")
+                Image(systemName: peer.path.reachable ? "circle.fill" : "circle")
                     .font(.system(size: 7))
                     .foregroundStyle(mark)
                     .accessibilityHidden(true)
@@ -1304,7 +1304,7 @@ private struct PeerRow: View {
         switch peer.path {
         case .direct: .green
         case .relay: .blue
-        case .noPath: .secondary
+        case .waiting, .noPath: .secondary
         }
     }
 }

@@ -25,6 +25,7 @@ use infraternal_mesh_node::{
     relay_list::RelayList,
     relay_peers::label,
 };
+use infraternal_plugin_relay::wire::HostId;
 use serde_json::json;
 use std::{
     io,
@@ -480,6 +481,25 @@ fn ends_enrollment(code: u16) -> bool {
     matches!(u32::from(code), close::REVOKED | close::EXPIRED)
 }
 
+/// How the peer report names a relay path. The app reads these prefixes back, so they
+/// must match `PeerLine` in `ios/Shared/MeshReport.swift`.
+const RELAY_PREFIX: &str = "Relay via ";
+/// A relayed peer whose other end has not joined the relay pair yet (#837).
+const WAITING_PREFIX: &str = "Waiting for relay via ";
+
+/// The relay part of a peer's path: linked, waiting for the other end, or not relayed.
+/// A waiting peer must not fall back to its configured address, which would read as a
+/// path that works.
+fn relay_endpoint(relay: &ActiveRelay, peer: HostId) -> Option<String> {
+    if relay.paths.active(peer).is_some() {
+        Some(format!("{RELAY_PREFIX}{}", relay.name))
+    } else if relay.paths.waiting(peer) {
+        Some(format!("{WAITING_PREFIX}{}", relay.name))
+    } else {
+        None
+    }
+}
+
 /// One installed peer's path, for the phone's diagnostic list.
 #[derive(uniffi::Record)]
 pub struct DevicePeerPath {
@@ -487,7 +507,7 @@ pub struct DevicePeerPath {
     pub address: String,
     /// The name the coordinator granted this device in its mesh snapshot.
     pub name: Option<String>,
-    /// The direct address or active relay, if the node has a path.
+    /// The direct address, the active relay, or the relay that waits for the other end.
     pub endpoint: Option<String>,
     /// Seconds since the last handshake; absent before the first one.
     pub handshake_age_secs: Option<u64>,
@@ -517,8 +537,7 @@ impl DeviceMeshSession {
                     name: config.peer_names.get(&path.node).cloned(),
                     endpoint: relays
                         .as_ref()
-                        .filter(|relay| relay.paths.active(label(path.node)).is_some())
-                        .map(|relay| format!("Relay via {}", relay.name))
+                        .and_then(|relay| relay_endpoint(relay, label(path.node)))
                         .or_else(|| {
                             path.endpoint
                                 .filter(|endpoint| !endpoint.ip().is_loopback())
