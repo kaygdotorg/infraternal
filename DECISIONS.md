@@ -6733,6 +6733,15 @@ access (#341 B19).
      the build.
      - **Rejected:** keeping ring only in the browser WASM build (3a), and a
        separate crypto stack per browser crate.
+     - **One recorded exception (owner, 2026-12-10, #855):** quinn-proto
+       lists ring as an unconditional wasm32 dependency, so ring appears in
+       the resolved wasm32 graph of the crates that use QUIC (the infraternal
+       agent's `remote` feature and infraternal-link's `quic`). Those crates
+       are never built for wasm32, and no shipped build contains ring.
+       cargo-deny allows only this path (`wrappers = ["quinn-proto"]`) and
+       still bans quinn-proto's ring features. The exception ends when a
+       Quinn release carries the upstream fix (Quinn #2930); the wrapper is
+       then removed. No crate built for the browser may depend on QUIC.
 
 458. **Liquid glass is dropped (owner, 2026-12-06, #691; ends D454):**
      "agreed", to dropping the Liquid glass option after the bend outside
