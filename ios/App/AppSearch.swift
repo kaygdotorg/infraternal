@@ -13,7 +13,8 @@
 /// core's sliced scan is for catalogues far larger than this.
 ///
 /// The field takes focus when the sheet opens, so the keyboard comes up at once, as the
-/// web palette does. Choosing a row closes the sheet, then goes there.
+/// web palette does. Choosing a row, or Return for the first one, closes the sheet, then
+/// goes there.
 
 import SwiftUI
 
@@ -63,40 +64,88 @@ struct AppSearchSheet: View {
     @State private var indexed = false
     /// The chosen row's action, run once the sheet has gone.
     @State private var chosen: (() -> Void)?
+    /// The theme whose colours the field and the close button take.
+    @Environment(\.appTheme) private var theme
+
+    /// The field and the close button, from the same glass parts as the one bar (D487): a
+    /// 52 pt capsule and a 52 pt round button.
+    ///
+    /// Our own field, not `.searchable`: on iOS 26 the system field adds its own round ×
+    /// (its cancel) beside the field while it has focus, hides the navigation bar that
+    /// would hold a close button, and ignores SwiftUI's font. Here the × only clears the
+    /// text, and closing the sheet is a downward chevron, so the two never look alike.
+    private var header: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(Color(web: theme.fg2))
+                        .accessibilityHidden(true)
+                    // The prompt fits the field at 375 pt in the app's face (TASTE: text never
+                    // ends in an ellipsis). The web palette's longer prompt lists actions,
+                    // which the phone does not find yet.
+                    // The prompt takes the rows' secondary text colour (the theme's text at
+                    // 70%, as the Mesh status detail): the system placeholder grey measured
+                    // 1.65:1 on the light glass and 1.97:1 on the dark.
+                    TextField("Search", text: $query,
+                              prompt: Text(AppSearchSheet.prompt).foregroundStyle(Color(web: theme.fg).opacity(0.7)))
+                        .focused($focused)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .submitLabel(.go)
+                        .onSubmit { if let first = matches.first { choose(first) } }
+                        .accessibilityIdentifier("search-field")
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(Color(web: theme.fg2))
+                                .frame(width: 44, height: 44).contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear text")
+                    }
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, query.isEmpty ? 16 : 4)
+                .frame(height: 52)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(Color(web: theme.fg))
+                        .frame(width: 52, height: 52)
+                }
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("Close search")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 4)
+    }
 
     /// The field, then the rows under their headings, or a line saying nothing matched.
     var body: some View {
-        NavigationStack {
-            List {
-                if matches.isEmpty {
-                    Text("Nothing matches \u{201C}\(query)\u{201D}").font(.canvas()).foregroundStyle(.secondary)
-                } else if query.isEmpty {
-                    ForEach(SearchGroup.allCases, id: \.self) { group in
-                        let rows = matches.filter { $0.group == group }
-                        if !rows.isEmpty {
-                            Section(group.rawValue) { ForEach(rows) { row($0) } }
-                        }
+        List {
+            if matches.isEmpty {
+                Text("Nothing matches \u{201C}\(query)\u{201D}").foregroundStyle(.secondary)
+                    .appRow()
+            } else if query.isEmpty {
+                ForEach(SearchGroup.allCases, id: \.self) { group in
+                    let rows = matches.filter { $0.group == group }
+                    if !rows.isEmpty {
+                        Section(group.rawValue) { ForEach(rows) { row($0) } }
                     }
-                } else {
-                    // Ranked best first, across headings, as the web palette does.
-                    Section { ForEach(matches) { row($0) } }
                 }
-            }
-            .listStyle(.insetGrouped)
-            .appListLook()
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
-                        prompt: "Go to a host, a session or an action")
-            .searchFocused($focused)
-            .autocorrectionDisabled()
-            .textInputAutocapitalization(.never)
-            .navigationTitle("Search")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close", systemImage: "xmark") { dismiss() }
-                }
+            } else {
+                // Ranked best first, across headings, as the web palette does.
+                Section { ForEach(matches) { row($0) } }
             }
         }
+        .listStyle(.insetGrouped)
+        .appListLook()
+        .safeAreaInset(edge: .top, spacing: 0) { header }
+        // The app's face for the headings, rows and the empty line; a sheet does not inherit
+        // the shell's font.
+        .font(.canvas())
         .onAppear {
             indexed = (try? index.replace(input: items.map { item in
                 NativeSearchRow(id: item.id, text: "\(item.title) \(item.detail ?? "") \(item.keywords)",
@@ -111,10 +160,7 @@ struct AppSearchSheet: View {
 
     /// One row: symbol, name and its second line. Choosing it closes the sheet.
     private func row(_ item: SearchItem) -> some View {
-        Button {
-            chosen = item.go
-            dismiss()
-        } label: {
+        Button { choose(item) } label: {
             // The app's list look: the canvas font, primary text, the accent only on the
             // symbol (the Mesh and Console rows do the same).
             Label {
@@ -131,8 +177,19 @@ struct AppSearchSheet: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        // The shared card material the Mesh and Console rows use.
+        .appRow()
         .accessibilityIdentifier("search-\(item.group.rawValue)-\(item.title)")
     }
+
+    /// Closes the sheet, then goes to `item` once it has gone.
+    private func choose(_ item: SearchItem) {
+        chosen = item.go
+        dismiss()
+    }
+
+    /// The field's prompt.
+    static let prompt = "Hosts and sessions"
 
     /// Refreshes `matches` for the current query.
     private func match() {
@@ -151,3 +208,4 @@ struct AppSearchSheet: View {
         }
     }
 }
+

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run the iPhone app's UI tests (ios/UITests) on one Simulator, on a Mac only (#726).
-# They drive the real app: today, that a back swipe on a pushed page only goes back and
-# the same drag on a section's root opens the sidebar. They need the Rust XCFrameworks
+# They drive the real app: that a back swipe on a pushed page only goes back and the
+# same drag on a section's root opens the sidebar, and that Search opens from the bar,
+# narrows as you type and goes to the row you choose. They need the Rust XCFrameworks
 # in ios/Frameworks (scripts/ios/build-xcframework makes them) and no signing. They are
 # not part of the Linux gate.
 #
