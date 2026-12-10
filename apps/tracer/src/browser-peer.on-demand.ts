@@ -37,6 +37,7 @@ import {
 } from "./browser-extension-terminal";
 import {
   fetchNodePin,
+  FirstPins,
   loadBrowserPeerWasm,
   NodeIdentityRefusedError,
   openMeshPeerSocket,
@@ -212,23 +213,12 @@ export class WakeAttemptGuard<T extends ClosableSocket> {
   }
 }
 
-/**
- * Node identity pins this tab has seen, by host. The first pin wins for the life of the tab, so a
- * later answer cannot swap a node key under an open terminal.
- */
-const pins = new Map<string, Promise<NodePin>>();
+/** Node identity pins this tab has seen, by host: the first one wins for the life of the tab ({@link FirstPins}). */
+const pins = new FirstPins();
 
 /** The pin for `hostId`, fetched once per tab; a failed fetch is forgotten so a later try can retry. */
 function pinFor(hostId: string, signal: AbortSignal): Promise<NodePin> {
-  let pin = pins.get(hostId);
-  if (!pin) {
-    pin = fetchNodePin(hostId, { signal });
-    pins.set(hostId, pin);
-    pin.catch(() => {
-      if (pins.get(hostId) === pin) pins.delete(hostId);
-    });
-  }
-  return pin;
+  return pins.get(hostId, () => fetchNodePin(hostId, { signal }));
 }
 
 /** The roster pin status object on `window`, created on first use. */
