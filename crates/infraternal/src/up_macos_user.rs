@@ -33,6 +33,10 @@
 #[path = "up_macos_app.rs"]
 pub(crate) mod app;
 
+/// The permission guide on this Mac and `infraternal permissions` (D238, #580).
+#[path = "up_macos_permissions.rs"]
+pub(crate) mod permissions;
+
 use super::{
     Cancellation, Failure, JoinMode, MACOS_USER_REFRESH_MESSAGE, SUDO_CANDIDATES,
     approval_display_is_terminal, check_server, join_approval_link, joined_message, local_hostname,
@@ -183,7 +187,7 @@ async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
         Some(shell_path::CommandLink::Missing(link)) => {
             let folder = link.parent().unwrap_or(&link);
             let question = format!(
-                "Link infraternal into {}, which is already on your PATH? [y/N] ",
+                "Link infraternal into {}, which is already on your PATH?",
                 shell_path::display_path(folder)
             );
             if !ask(&question, cancelled).await {
@@ -191,11 +195,18 @@ async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
             }
             let mut stderr = io::stderr().lock();
             let _ = match shell_path::link_command(&link, &paths.binary) {
-                Ok(()) => writeln!(stderr, "infraternal is ready in every terminal."),
+                Ok(()) => writeln!(
+                    stderr,
+                    "{}",
+                    done("infraternal is ready in every terminal.")
+                ),
                 Err(error) => writeln!(
                     stderr,
-                    "Could not create {}: {error}. Run infraternal with the full path shown above.",
-                    shell_path::display_path(&link)
+                    "{}",
+                    failed(&format!(
+                        "Could not create {}: {error}. Run infraternal with the full path shown above.",
+                        shell_path::display_path(&link)
+                    ))
                 ),
             };
             return;
@@ -230,10 +241,10 @@ async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
         }
     };
     let question = if startup.target == config {
-        format!("Add infraternal to PATH in {shown} for new {shell_name} sessions? [y/N] ")
+        format!("Add infraternal to PATH in {shown} for new {shell_name} sessions?")
     } else {
         format!(
-            "Add infraternal to PATH in {} (linked from {shown}) for new {shell_name} sessions? [y/N] ",
+            "Add infraternal to PATH in {} (linked from {shown}) for new {shell_name} sessions?",
             shell_path::display_path(&startup.target)
         )
     };
@@ -242,17 +253,42 @@ async fn offer_path(paths: &Paths, cancelled: &Cancellation) {
     }
     let mut stderr = io::stderr().lock();
     let _ = match shell_path::append_path_line(&startup, &line, uid) {
-        Ok(()) => writeln!(stderr, "Open a new terminal to run infraternal."),
+        Ok(()) => writeln!(
+            stderr,
+            "{}",
+            done("Open a new terminal to run infraternal.")
+        ),
         Err(error) => writeln!(
             stderr,
-            "Could not update {}: {error}. Add this line to it yourself:\n  {line}",
-            shell_path::display_path(&startup.target)
+            "{}\n  {line}",
+            failed(&format!(
+                "Could not update {}: {error}. Add this line to it yourself:",
+                shell_path::display_path(&startup.target)
+            ))
         ),
     };
 }
 
+/// A finished step on terminal stderr: `✓ text` with the mark in the good color.
+fn done(text: &str) -> String {
+    outcome(infraternal_plugin_api::present::Glyph::Done, text)
+}
+
+/// A step that did not work on terminal stderr: `✗ text` with the mark in the failure color.
+fn failed(text: &str) -> String {
+    outcome(infraternal_plugin_api::present::Glyph::Failed, text)
+}
+
+/// Style one outcome line for stderr with the shared marks (#833).
+fn outcome(mark: infraternal_plugin_api::present::Glyph, text: &str) -> String {
+    crate::cli::output::stderr_status(mark, text)
+}
+
 /// Print a yes/no question on the terminal and wait for the answer, which defaults to no.
 async fn ask(question: &str, cancelled: &Cancellation) -> bool {
+    let style = infraternal_plugin_api::present::OutputStyle::detect(true);
+    let question =
+        infraternal_plugin_api::present::question(question, "y/N", style.unicode, style.color);
     let mut stderr = io::stderr().lock();
     if write!(stderr, "\n{question}")
         .and_then(|()| stderr.flush())
@@ -380,7 +416,10 @@ pub(crate) async fn run(
     let uid = nix::unistd::Uid::current().as_raw();
     if uid == 0 || nix::unistd::Uid::effective().is_root() {
         eprintln!(
-            "infraternal up: run this as the person who uses this Mac, without sudo. For a Mac without a logged-in user, use infraternal up --system."
+            "{}",
+            failed(
+                "Run infraternal up as the person who uses this Mac, without sudo. For a Mac without a logged-in user, use infraternal up --system."
+            )
         );
         return Err(Failure::InstallConflict);
     }
@@ -393,7 +432,12 @@ pub(crate) async fn run(
     let sudo = trusted_tool(&SUDO_CANDIDATES, Failure::SudoUnavailable)?;
     let paths = Paths::for_uid(uid).map_err(|_| Failure::LocalState)?;
     let _lock = paths.lock().map_err(|error| {
-        eprintln!("Could not lock this account for installation: {error}");
+        eprintln!(
+            "{}",
+            failed(&format!(
+                "Could not lock this account for installation: {error}"
+            ))
+        );
         Failure::InstallConflict
     })?;
     if let Some(refusal) = joined_elsewhere(&paths, &origin) {
@@ -404,7 +448,18 @@ pub(crate) async fn run(
     check_server(&server).await?;
     if env::var_os("INFRATERNAL_INSTALLER_JOIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
         if installer_already_joined(&paths, uid, &origin, &executable)? {
-            println!("This Mac already uses this release with {origin}.");
+            let style =
+                infraternal_plugin_api::present::OutputStyle::detect(io::stdout().is_terminal());
+            println!(
+                "{}",
+                infraternal_plugin_api::present::status_line(
+                    infraternal_plugin_api::present::Glyph::Done,
+                    infraternal_plugin_api::present::Tone::Good,
+                    &format!("This Mac already uses this release with {origin}."),
+                    style.unicode,
+                    style.color,
+                )
+            );
             return Ok(ExitCode::SUCCESS);
         }
     } else if let Some(outcome) = refresh_existing(
@@ -484,7 +539,7 @@ pub(crate) async fn run(
         )
         .with_text_message(joined_message(&hostname))
         .with_body(format!(
-            "Server   {origin}\nMode     Runs while you're signed in to this Mac\nCommand  {}",
+            "Server   {origin}\nMode     Runs while you're logged in\nCommand  {}",
             paths.binary.display()
         )),
         json_output,
@@ -493,6 +548,7 @@ pub(crate) async fn run(
     if !json_output {
         offer_path(paths, cancelled).await;
     }
+    permissions::offer_capture(paths, json_output, cancelled).await;
     Ok(result)
 }
 
@@ -561,34 +617,67 @@ fn installer_already_joined(
             Ok(true) => return Ok(true),
             Ok(false) => {
                 eprintln!(
-                    "This Mac has this release, but its infraternal agent is not running. Sign in again to start it."
+                    "{}",
+                    failed(
+                        "This Mac has this release, but its infraternal agent is not running. Log in again to start it."
+                    )
                 );
             }
             Err(_) => {
                 eprintln!(
-                    "This Mac has this release, but launchd could not report its agent state."
+                    "{}",
+                    failed(
+                        "This Mac has this release, but launchd could not report its agent state."
+                    )
                 );
             }
         }
         return Err(Failure::InstallConflict);
     }
-    eprintln!("This Mac already has an installation. Manage it before joining again.");
+    eprintln!(
+        "{}",
+        failed("This Mac already has an installation. Manage it before joining again.")
+    );
     Err(Failure::InstallConflict)
 }
 
 /// The optional Local Network prompt follows commit, so cancellation keeps the install.
+///
+/// With a person at a terminal (and no `--json`), a Local Network answer that is not "allowed"
+/// after the first few seconds goes through the permission guide (D238): the reason, the pane,
+/// one progress line, and a confirmation from the agent's own state. Otherwise `up` keeps its
+/// plain wait ([`wait_for_local_network`]), which opens nothing.
 async fn local_network_outcome(
     state: &Path,
     json_output: bool,
     cancelled: &Cancellation,
 ) -> Result<Option<LocalNetwork>, Failure> {
+    let kept = || {
+        eprintln!(
+            "The infraternal agent and mesh helper remain installed. Use Remove host on the server to uninstall this Mac."
+        );
+        Failure::Failed
+    };
+    if permissions::guided(json_output) {
+        let file = state.join(macos_local_network::STATE_FILE);
+        let first = cancelled
+            .during(poll_local_network(&file, Duration::from_secs(5), |_| true))
+            .await
+            .map_err(|_| kept())?;
+        if matches!(
+            first,
+            Some(LocalNetwork::Allowed | LocalNetwork::NoLocalNetwork)
+        ) {
+            return Ok(first);
+        }
+        return permissions::guide_local_network(state, cancelled)
+            .await
+            .map_err(|_| kept());
+    }
     cancelled
         .during(wait_for_local_network(state, json_output))
         .await
-        .map_err(|_| {
-            eprintln!("The infraternal agent and mesh helper remain installed. Use Remove host on the server to uninstall this Mac.");
-            Failure::Failed
-        })
+        .map_err(|_| kept())
 }
 
 /// How long `up` waits for the person to answer the Local Network alert.
@@ -623,7 +712,13 @@ async fn wait_for_local_network(state: &Path, json_output: bool) -> Option<Local
     ];
     eprint!(
         "\n{}",
-        infraternal_plugin_api::present::next_steps(&steps, 0, 80, style.unicode)
+        infraternal_plugin_api::present::styled_next_steps(
+            &steps,
+            0,
+            80,
+            style.unicode,
+            style.color
+        )
     );
     let progress = Progress::start(
         format!("Waiting up to {} seconds", LOCAL_NETWORK_WAIT.as_secs()),
@@ -636,7 +731,7 @@ async fn wait_for_local_network(state: &Path, json_output: bool) -> Option<Local
     .await;
     drop(progress);
     if last == Some(LocalNetwork::Allowed) {
-        eprintln!("\nLocal Network access allowed.\n");
+        eprintln!("\n{}\n", done("Local Network access allowed."));
     } else {
         let message = "Local Network access is off. To connect directly to nearby mesh hosts, turn on infraternal in System Settings > Privacy & Security > Local Network.";
         eprintln!(
@@ -874,8 +969,9 @@ impl Refreshed {
                 "local_network": self.local_network.map(LocalNetwork::word),
             }),
         )
+        // Aligned pairs like the join result; the headline already says it was updated.
         .with_body(format!(
-            "User mode updated to this build.\nService: active ({AGENT_LABEL})\nCommand: {}",
+            "Mode     Runs while you're logged in\nService  active ({AGENT_LABEL})\nCommand  {}",
             paths.binary.display()
         ))
     }

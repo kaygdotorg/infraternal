@@ -39,7 +39,7 @@ export function hostPaletteEntries({ sessions, removal, openShell, openAccess }:
   for (const host of hosts) {
     const info = details.get(host.id);
     if (!host.state) {
-      const hint = info?.detail || "terminal · ssh · console";
+      const hint = info?.detail || "terminal, ssh, console";
       out.push({
         group: "Console", glyph: "›_", icon: ICON.terminal, label: `Open shell on ${host.name}`, hint,
         search: `terminal ssh console ${hint}`, action: `canvas:open:${host.id}`,
@@ -48,16 +48,16 @@ export function hostPaletteEntries({ sessions, removal, openShell, openAccess }:
     }
     if (host.state) {
       const canForget = Boolean(label && removal?.forget);
-      const base = host.state === "pending" ? "removal pending · access revoked" : canForget ? "unreachable" : "removed · unreachable, cleanup stopped";
+      const base = host.state === "pending" ? "removal pending, access revoked" : canForget ? "unreachable" : "removed, unreachable, cleanup stopped";
       if (canForget) {
         out.push({
           group: "Hosts", glyph: "×", label: `Forget ${host.name}`, action: `canvas:forgethost:${host.id}`,
-          hint: info?.duplicated && info.detail ? `${base} · ${info.detail}` : base, ...(info?.duplicated ? { detail: true } : {}),
+          hint: info?.duplicated && info.detail ? `${base}, ${info.detail}` : base, ...(info?.duplicated ? { detail: true } : {}),
           open: () => removal!.forget!(host.id, host.name, null),
         });
       }
     } else if (host.id !== "embedded" && label) {
-      const hint = info?.detail || "revoke access · uninstall";
+      const hint = info?.detail || "revoke access, uninstall";
       out.push({
         group: "Hosts", glyph: "×", label: `${label}: ${host.name}`, hint, search: `revoke access uninstall ${hint}`,
         action: `canvas:removehost:${host.id}`, detail: true, open: () => { removal!.remove(host.id, host.name, null); },
@@ -66,14 +66,14 @@ export function hostPaletteEntries({ sessions, removal, openShell, openAccess }:
     // Found by typing, like every action (D376: "in search").
     if (openAccess && canRaise(host, openAccess.canManage())) {
       out.push({
-        group: "Hosts", glyph: "✓", icon: ICON_KEY, label: `Allow full access on ${host.name}`, hint: info?.detail || "host · privileged access",
+        group: "Hosts", glyph: "✓", icon: ICON_KEY, label: `Allow full access on ${host.name}`, hint: info?.detail || "host, privileged access",
         search: "root sudo privileged access upgrade", action: `canvas:access:${host.id}`, queryOnly: true, open: () => openAccess.open(host.id),
       });
     }
   }
   if (label) {
     for (const device of devices) {
-      const hint = details.get(device.id)?.detail || "device · revoke access";
+      const hint = details.get(device.id)?.detail || "device, revoke access";
       out.push({
         group: "Hosts", glyph: "×", label: `${label}: ${device.name}`, hint, search: `device revoke access ${hint}`,
         action: `canvas:removehost:${device.id}`, detail: true, open: () => { removal!.remove(device.id, device.name, null); },

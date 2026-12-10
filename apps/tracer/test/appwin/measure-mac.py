@@ -709,7 +709,7 @@ try:
        'animation_interval_seconds':ready_rows[0]['animation_interval_seconds']})
  stage='open canvas window'
  page.bring_to_front();page.keyboard.press('Meta+k');page.get_by_role('option',name='Settings: Hosts').click()
- toggle=page.get_by_role('switch',name='Stream app windows')
+ toggle=page.get_by_role('switch',name='Show Screen sharing')
  if not toggle.is_checked():toggle.click()
  close=page.locator('.ui-settings-close')
  if close.is_visible():close.click()

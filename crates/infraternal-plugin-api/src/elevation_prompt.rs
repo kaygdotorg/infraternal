@@ -176,7 +176,7 @@ impl ElevationPrompt {
                 actions: &[
                     "Install the infraternal binary and commands under /usr/local/bin",
                     "Save this Mac's enrollment under /Library/Application Support",
-                    "Install and start the machine-wide background service",
+                    "Install and start the system-wide background service",
                 ],
                 benefits: &[
                     "This Mac stays connected even when no one is logged in",
@@ -187,7 +187,7 @@ impl ElevationPrompt {
             Self::MacosMeshServiceUp => PromptCopy {
                 actions: &[
                     "Write the system mesh service configuration",
-                    "Enable and start the machine-wide mesh service",
+                    "Enable and start the system-wide mesh service",
                 ],
                 benefits: &[
                     "This Mac connects to your mesh as a system service",
@@ -198,7 +198,7 @@ impl ElevationPrompt {
             Self::MacosMeshServiceDown => PromptCopy {
                 actions: &[
                     "Remove Infraternal's managed mesh DNS resolver files",
-                    "Disable and stop the machine-wide mesh service",
+                    "Disable and stop the system-wide mesh service",
                 ],
                 benefits: &["This Mac disconnects from your mesh and stops the system service"],
                 loss: "stop the system mesh service",
@@ -402,7 +402,7 @@ mod tests {
                 "Infraternal needs administrator privileges just once for the following:\n",
                 "→ Install the infraternal binary and commands under /usr/local/bin\n",
                 "→ Save this Mac's enrollment under /Library/Application Support\n",
-                "→ Install and start the machine-wide background service\n",
+                "→ Install and start the system-wide background service\n",
                 "If you grant it, you get:\n",
                 "→ This Mac stays connected even when no one is logged in\n",
                 "→ Authorised people can open shells and reach it after any reboot\n",
@@ -419,7 +419,7 @@ mod tests {
             concat!(
                 "Infraternal needs administrator privileges just once for the following:\n",
                 "→ Write the system mesh service configuration\n",
-                "→ Enable and start the machine-wide mesh service\n",
+                "→ Enable and start the system-wide mesh service\n",
                 "If you grant it, you get:\n",
                 "→ This Mac connects to your mesh as a system service\n",
                 "→ The mesh stays active across restarts\n",
@@ -436,7 +436,7 @@ mod tests {
             concat!(
                 "Infraternal needs administrator privileges just once for the following:\n",
                 "→ Remove Infraternal's managed mesh DNS resolver files\n",
-                "→ Disable and stop the machine-wide mesh service\n",
+                "→ Disable and stop the system-wide mesh service\n",
                 "If you grant it, you get:\n",
                 "→ This Mac disconnects from your mesh and stops the system service\n",
                 "If you don't, you won't be able to stop the system mesh service.\n",

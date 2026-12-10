@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run the Packet Tunnel's reconnect, packet pump and retirement tests on a Mac (#580).
+# Run the Packet Tunnel's reconnect, packet pump and retirement tests, and the terminal
+# key row's byte rules, on a Mac (#580, #726).
 # They compile only the platform-free sources, so they need no Rust libraries,
 # Simulator or signing, and send nothing to any network.
 set -euo pipefail
@@ -24,6 +25,9 @@ xcrun --sdk macosx swiftc -swift-version 5 -D INFRATERNAL_RELAY_DIAGNOSTICS -o "
     "$repo/ios/Shared/ForgetDevice.swift" \
     "$repo/ios/Shared/ServerRetirement.swift" \
     "$repo/ios/Shared/JoinFailure.swift" \
+    "$repo/ios/Shared/TerminalKeyCode.swift" \
+    "$repo/ios/Shared/TerminalColourCode.swift" \
+    "$repo/ios/Shared/Diagnostics.swift" \
     "$repo/ios/Tunnel/StartPlan.swift" \
     "$repo/ios/Tunnel/TunnelRecovery.swift" \
     "$repo/ios/Tunnel/JoinStop.swift" \

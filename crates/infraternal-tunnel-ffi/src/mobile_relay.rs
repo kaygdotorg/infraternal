@@ -1,6 +1,6 @@
 //! Drive the device's one HTTPS relay without tying it to a control connection.
 
-use crate::mobile_mesh::MobileNode;
+use crate::{diagnostic_log::diag, mobile_mesh::MobileNode};
 use infraternal_link::join::Joined;
 use infraternal_mesh_node::{
     candidate_walks::active_peer_key,
@@ -220,6 +220,10 @@ impl Driver {
         };
         let changed = self.desired != desired;
         if changed {
+            diag!(
+                "relay target {:?}",
+                desired.as_ref().map(|(name, _)| name.as_str())
+            );
             self.stop_paths(true).await;
             self.desired = desired;
             self.deadlines.clear();
@@ -295,6 +299,11 @@ impl Driver {
                 continue;
             };
             let peer = pair.peer.clone();
+            let why = match &check {
+                DirectCheck::Installed => "no handshake since install",
+                DirectCheck::RestoreRelay => "was relayed before",
+                DirectCheck::Moved(_) => "network moved",
+            };
             let failed = match check {
                 DirectCheck::RestoreRelay => true,
                 DirectCheck::Moved(mut answered) => !matches!(answered.try_recv(), Ok(true)),
@@ -310,15 +319,22 @@ impl Driver {
                     .unwrap_or(false),
             };
             if !failed {
+                diag!("peer {} direct path works ({why})", node.0);
                 continue;
             }
+            diag!("peer {} has no direct path ({why}); relaying", node.0);
             let Some(paths) = self.paths.clone().or_else(|| self.begin_paths()) else {
+                diag!("peer {}: no relay connection could start", node.0);
                 continue;
             };
-            if paths
+            let relayed = paths
                 .relay_with_endpoint(&mut self.engine, label(node), &peer)
-                .await
-                .is_ok()
+                .await;
+            match &relayed {
+                Ok(endpoint) => diag!("peer {} relayed via {endpoint}", node.0),
+                Err(error) => diag!("peer {} relay failed: {}", node.0, error.kind()),
+            }
+            if relayed.is_ok()
                 && let Some(pair) = self.schedule.pairs.get_mut(&node)
             {
                 pair.relayed = Some(Reason::NoHandshake);
@@ -352,8 +368,15 @@ impl Driver {
                 ))
             })
             .ok()?;
-        // Reports look at the current paths directly. They need no backlog of path events.
-        let (events, _discard) = mpsc::channel(1);
+        // Reports look at the current paths directly. The events only go to the
+        // diagnostic record, drained at once so a sender never waits on it.
+        let (events, mut drained) = mpsc::channel(64);
+        tokio::spawn(async move {
+            while let Some(event) = drained.recv().await {
+                diag!("relay {event:?}");
+            }
+        });
+        diag!("relay {name} connection starting");
         let paths = RelayPaths::start_stream(
             secret,
             port,

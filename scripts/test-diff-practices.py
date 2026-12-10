@@ -113,6 +113,37 @@ class DiffPractices(unittest.TestCase):
             file.write_text('//! Module.\n/// Perform work.\nfn work() { new(); }\n')
             self.assertEqual(subprocess.run(command, cwd=directory, capture_output=True).returncode, 0)
 
+    def test_moved_file_is_compared_with_its_old_content(self):
+        """A pure move adds nothing to check; an edit made with the move still does (#798)."""
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                """Operate only on this throwaway repository."""
+                return subprocess.check_output(['git', '-C', directory, *args], stderr=subprocess.DEVNULL)
+            git('init', '-q')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'user.name', 'test')
+            old = Path(directory) / 'tests/legacy.rs'
+            old.parent.mkdir()
+            # Undocumented items and a bare sleep that predate the move.
+            body = ''.join(f'fn helper_{n}() {{ std::thread::sleep(D); }}\n' for n in range(20))
+            old.write_text('//! Module.\n' + body)
+            git('add', '.')
+            git('commit', '-qm', 'base')
+            git('branch', 'base')
+            (Path(directory) / 'tests/all').mkdir()
+            git('mv', 'tests/legacy.rs', 'tests/all/legacy.rs')
+            moved = Path(directory) / 'tests/all/legacy.rs'
+            for mode in ('docs', 'sleeps'):
+                command = ['python3', str(Path(p.__file__).resolve()), mode, 'base']
+                result = subprocess.run(command, cwd=directory, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            moved.write_text(moved.read_text().replace('fn helper_3() {', 'fn helper_3() { edited();'))
+            git('add', '.')
+            command = ['python3', str(Path(p.__file__).resolve()), 'docs', 'base']
+            result = subprocess.run(command, cwd=directory, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.strip(), 'tests/all/legacy.rs:5: helper_3 needs a doc comment (D345)')
+
 
 if __name__ == '__main__':
     unittest.main()

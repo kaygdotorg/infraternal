@@ -2,10 +2,12 @@
 """Check static gate dispatch and native runtime probes on both build hosts (#296)."""
 
 from pathlib import Path
+import ast
 import json
 import os
 import re
 import runpy
+import shlex
 import shutil
 import signal
 import subprocess
@@ -31,7 +33,7 @@ GATE_ROWS = [
     "browser extension tests", "SSH inode reuse fixture", "shim process-per-user",
     "shim process-per-user clippy",
     "shim feature sets", "cargo-deny", "server feature-gated tests compile", "gate architecture", "doc coverage ratchet",
-    "shape lints off (D351)", "doc comments on diff", "fixed test waits", "TypeScript gate",
+    "shape lints off (D351)", "doc comments on diff", "fixed test waits", "no middle dots", "TypeScript gate",
 ]
 FINAL_ONLY_ROWS = [
     "privileged integration", "mesh carrier recovery", "probe release exclusion",
@@ -146,6 +148,8 @@ def main():
     cargo_target_dispatch()
     cargo_preserves_runner()
     test_row_pool()
+    reaper_stops_detached_leftovers()
+    reaper_loads_on_old_python_and_spares_pid1()
     for host in ("x86_64", "aarch64"):
         for mode in ("final", "iterate"):
             result = subprocess.run(
@@ -174,10 +178,118 @@ def main():
             print(f"{host} {mode}: native tests run; static dispatch PASS")
 
     ci_lanes_cover_gate()
+    free_space_guard()
 
     # Exercise runtime selection without executing a foreign image. The real
     # key-memory dispatcher must call prlimit only for the host's shipping target.
     static_probes()
+
+
+def free_space_guard():
+    """A lane or full gate refuses to start below VERIFY_MIN_FREE_GIB, naming both numbers (#798).
+
+    `df` is replaced by a function that answers with a fixed amount, so the check runs
+    the real helper against any disk state without filling one.
+    """
+    def guard(free_kib, **env):
+        return subprocess.run(
+            ["bash", "-c", 'source "$1"; free=$2; df() { printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n'
+             '/dev/vda1 1 1 %s 99%% /\\n" "$free"; }; rust_require_free_space "lane tests" /nonexistent/target',
+             "free-space", str(ROOT / "scripts/verify.d/rust.sh"), str(free_kib)],
+            cwd=ROOT, capture_output=True, text=True, env=dict(os.environ, **env),
+        )
+    gib = 1024 * 1024
+    low = guard(39 * gib)
+    assert low.returncode == 75, (low.returncode, low.stderr)
+    assert "NOT STARTING lane tests: 39 GiB free on /" in low.stderr, low.stderr
+    assert "at least 40 GiB (VERIFY_MIN_FREE_GIB)" in low.stderr, low.stderr
+    assert guard(40 * gib).returncode == 0
+    lowered = guard(39 * gib, VERIFY_MIN_FREE_GIB="30")
+    assert lowered.returncode == 0, lowered.stderr
+    assert guard(1, VERIFY_MIN_FREE_GIB="0").returncode == 0
+    assert guard(100 * gib, VERIFY_MIN_FREE_GIB="lots").returncode == 2
+    # An unreadable df answer warns and starts: the check must never block every gate.
+    unreadable = guard("n/a")
+    assert unreadable.returncode == 0 and "could not read free space" in unreadable.stderr, unreadable.stderr
+    # Both entry points call it before any work.
+    verify = (ROOT / "scripts/verify").read_text()
+    assert verify.count("rust_require_free_space ") == 2, "lane and fast/iterate must both check free space"
+    print("free-space guard: refuses below the threshold, names both numbers, overridable PASS")
+
+
+def reaper_stops_detached_leftovers():
+    """verify.d/reap-run.py stops a run's leftover even after it left the session (#798).
+
+    The leftover stands in for Playwright's detached webServer: it carries the run's marker
+    but sits in its own session, out of reach of any process-group kill. A process without
+    the marker, and one with another run's marker, must survive; a second pass finds nothing.
+    """
+    if not Path("/proc").is_dir():
+        print("gate leftover reaper: no /proc on this host, skipped")
+        return
+    run = f"arch-test-{os.getpid()}-{time.monotonic_ns()}"
+    # sleep: the holders only need to stay alive until the reaper looks; nothing is awaited.
+    hold = [sys.executable, "-c", "import time; time.sleep(600)"]
+    leftover = subprocess.Popen(hold, env=dict(os.environ, INFRATERNAL_GATE_RUN=run), start_new_session=True)
+    other_run = subprocess.Popen(hold, env=dict(os.environ, INFRATERNAL_GATE_RUN=run + "-other"))
+    bystander_env = dict(os.environ)
+    bystander_env.pop("INFRATERNAL_GATE_RUN", None)
+    bystander = subprocess.Popen(hold, env=bystander_env)
+    try:
+        reaper = [sys.executable, str(ROOT / "scripts/verify.d/reap-run.py"), run, "30"]
+        # The marker sits in the reaper's own environment too, as in the gate: it must skip itself.
+        first = subprocess.run(reaper, env=dict(os.environ, INFRATERNAL_GATE_RUN=run),
+                               capture_output=True, text=True, timeout=120)
+        assert first.returncode == 1, first
+        assert f"pid {leftover.pid}:" in first.stdout, first.stdout
+        assert leftover.wait(timeout=120) is not None
+        assert other_run.poll() is None and bystander.poll() is None, "the reaper stopped a process it did not own"
+        second = subprocess.run(reaper, capture_output=True, text=True, timeout=120)
+        assert (second.returncode, second.stdout) == (0, ""), second
+        print("gate leftover reaper: detached leftover stopped, others untouched PASS")
+    finally:
+        for process in (leftover, other_run, bystander):
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+
+def reaper_loads_on_old_python_and_spares_pid1():
+    """verify.d/reap-run.py loads on macOS's Python 3.9 and never reaps PID 1 (#798).
+
+    macOS ships Python 3.9, where an annotation such as `tuple[str, int] | None` raises
+    when the function is defined, before the script reaches its no-/proc check, so a
+    passing gate would turn red. Postponed annotations avoid that; this checks the import
+    is in place, and runs the script under any `python3.9` on PATH. Separately, a gate
+    running as PID 1 (a container or PID namespace) must not count itself as a leftover.
+    """
+    script = ROOT / "scripts/verify.d/reap-run.py"
+    body = ast.parse(script.read_text()).body
+    first = body[1] if isinstance(body[0], ast.Expr) else body[0]
+    assert isinstance(first, ast.ImportFrom) and first.module == "__future__" \
+        and [alias.name for alias in first.names] == ["annotations"], \
+        "reap-run.py must start with `from __future__ import annotations` (macOS Python 3.9)"
+    for python in filter(None, (sys.executable, shutil.which("python3.9"))):
+        # With no arguments the script defines everything, then refuses with usage (2).
+        usage = subprocess.run([python, str(script)], capture_output=True, text=True, timeout=60)
+        assert usage.returncode == 2, (python, usage)
+    if not Path("/proc").is_dir():
+        print("gate leftover reaper: no /proc on this host, PID 1 check skipped")
+        return
+    reaper = runpy.run_path(str(script), run_name="reap_run")
+    assert 1 in reaper["ancestors"](), "PID 1 must always count as the caller"
+    unshare = shutil.which("unshare")
+    namespaced = unshare and subprocess.run([unshare, "-rpf", "--mount-proc", "true"],
+                                            capture_output=True, timeout=60).returncode == 0
+    if namespaced:
+        # bash is PID 1 in a fresh PID namespace and carries the marker, as a containerised gate would.
+        run = f"arch-test-pid1-{os.getpid()}"
+        inner = f'{shlex.quote(sys.executable)} {shlex.quote(str(script))} {run} 1; exit $?'
+        as_pid1 = subprocess.run([unshare, "-rpf", "--mount-proc", "env", f"INFRATERNAL_GATE_RUN={run}",
+                                  "bash", "-c", inner], capture_output=True, text=True, timeout=120)
+        assert (as_pid1.returncode, as_pid1.stdout) == (0, ""), as_pid1
+    print("gate leftover reaper: loads on Python 3.9 syntax, spares PID 1"
+          + ("" if namespaced else " (no user namespaces: in-process check only)") + " PASS")
 
 
 def ci_lanes_cover_gate():

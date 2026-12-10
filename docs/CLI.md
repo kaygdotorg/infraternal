@@ -53,8 +53,10 @@ flags and wording. This is the map:
 | `sessions` | saved-session automation on this host (below) |
 | `up <server>` | join this Linux host or Mac to a server |
 | `uninstall` | review and remove the local install, with `--system` for system installs in scripts |
+| `permissions` | on a Mac: check Local Network, Screen Recording and Accessibility, and on a terminal guide each one that is off |
 | `agent join`, `agent run` | enrol this host and keep the infraternal agent connected |
-| `agent move-to-system` | move this account's Linux user service to the system service, keeping the host: approve the printed link with your passkey, then type the password for sudo, doas or su (sealed in the terminal, never sent readable). Needs a `hosts:write` sign-in and closed terminals; the session directory is kept, not moved. `--dry-run` only checks and shows the steps (#795) |
+| `agent move-to-system` | move this account's Linux user service to the system service, keeping the host: approve the printed link with your passkey, then type the password for sudo, doas or su (sealed in the terminal, never sent readable). Needs a `hosts:write` sign-in and closed terminals; the session directory is kept, not moved. `--dry-run` only checks and shows the steps (#795). On NixOS the system service comes from the infraternal NixOS module, so add that first (next row) |
+| `agent nixos-module` | print the NixOS module that declares the infraternal agent system service: save it with `infraternal agent nixos-module \| sudo tee /etc/nixos/infraternal-agent.nix`, add `imports = [ ./infraternal-agent.nix ];` and run `sudo nixos-rebuild switch`. The service runs the agent's own binary in /var/lib/infraternal, so agent updates need no rebuild. Remove the import and rebuild to remove the service (#795) |
 | `mesh status`, `mesh up`, `mesh down` | this host's Mesh node |
 | `mesh peers`, `mesh routes` | this host's mesh peers and routes (Linux only for now; a Mac has `mesh status`, `mesh up` and `mesh down`) |
 | `publish`, `unpublish` | expose a local service through the node proxy |
@@ -101,13 +103,20 @@ lists `server init` as the first server-setup command. The legacy
 `infraternal server install` path remains hidden from help and only prints
 migration guidance; it does not create or change a service.
 
-`--relay-port` enables the server node's IPv4 UDP relay socket and requires
-`--remote-listen`. With the relay enabled on Linux, nodes that cannot reach
-its UDP socket can connect through `/remote/mesh-relay` on the server's
-existing public HTTPS origin. Use UDP 443 for the public relay port.
-`infraternal server init --system --relay-port` writes the
-persistent host-firewall rule for that socket. A direct `infraternal server
-run` binds the socket but does not change firewall state.
+A server started with `--remote-listen` also runs a relay on its host, on
+IPv4 UDP port 443. The relay runs in the host's infraternal agent, not in
+the server process. `--relay-port <port>` moves it to another UDP port and
+`--no-relay` turns it off. A relay port equal to the `--remote-listen` port is
+refused at start. When the port is taken or not allowed, the server keeps
+running without a relay and logs an error with the cause that names both
+flags. The relay needs the server to run as root, because it runs in the
+host's mesh node; a server without root logs a warning at start and runs no
+relay. On Linux, nodes
+that cannot reach the relay's UDP socket can connect through
+`/remote/mesh-relay` on the server's existing public HTTPS origin.
+`infraternal server init --system` writes the persistent host-firewall rule
+for the relay port. A direct `infraternal server run` binds the socket but
+does not change firewall state.
 
 While first-owner setup is open, run `infraternal server setup-token` on the
 server host. Use `sudo infraternal server setup-token` for a system service.
@@ -239,6 +248,17 @@ default. Run it as the person who uses the Mac, without `sudo`:
   identity. macOS may ask about Local Network access again, because it tracks
   the program by its new identifier (`kayg.infraternal`); click Allow.
   Removal takes both the old and the new pieces.
+- Permissions (D238, #580): on a terminal, `up` names each macOS permission
+  that is off in one line, opens its System Settings pane and waits for it,
+  and says it is granted only when the process that uses it sees the grant.
+  Local Network comes first. If the release includes screen sharing, `up`
+  then asks whether to set up Screen Recording and Accessibility for
+  `InfraternalCaptureHelper`. `infraternal permissions` runs the same check
+  later. With `--json`, a pipe or CI, both only report: nothing is opened and
+  macOS shows no prompt. `infraternal permissions` exits 5 while a permission
+  is off. macOS also asks, the first time a window is shared, whether the
+  capture app may skip its window picker. That question has no Settings pane
+  and no way to check it in advance, so the CLI only says to choose Allow.
 - To remove it, run
   `infraternal uninstall`
   as the same person. It stops the agent, which drops the mesh interface and

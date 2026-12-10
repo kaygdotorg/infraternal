@@ -20,6 +20,10 @@ final class NativeTerminalScreen {
     private(set) var rows: UInt16 = 24
     /// One code point per visible cell, reused on every draw.
     private var cells = [UInt32](repeating: 0, count: 80 * 24)
+    /// Each visible cell's foreground and background colour codes (`TerminalColours`).
+    private var foreground = [UInt32](repeating: 0, count: 80 * 24)
+    /// Each cell's background colour, row-major, matching `foreground`.
+    private var background = [UInt32](repeating: 0, count: 80 * 24)
     /// Skip the scroll-to-bottom operation for ordinary typing.
     private var scrolled = false
     /// Timing is opt-in for paced single-key echo trials.
@@ -84,16 +88,23 @@ final class NativeTerminalScreen {
         self.cols = cols
         self.rows = rows
         cells = Array(repeating: 0, count: Int(cols) * Int(rows))
+        foreground = cells
+        background = cells
     }
 
-    /// Read visible cells and an optional cursor as a single engine call.
-    func viewport(_ read: ([UInt32], Int) -> Void) {
+    /// Read visible cells, their colour codes and an optional cursor as a single engine call.
+    func viewport(_ read: ([UInt32], [UInt32], [UInt32], Int) -> Void) {
         guard let terminal else { return }
         var cursor = cells.count
-        let ok = cells.withUnsafeMutableBufferPointer { buffer in
-            infraternal_terminal_viewport(terminal, buffer.baseAddress, buffer.count, &cursor)
+        let ok = cells.withUnsafeMutableBufferPointer { glyphs in
+            foreground.withUnsafeMutableBufferPointer { fg in
+                background.withUnsafeMutableBufferPointer { bg in
+                    infraternal_terminal_viewport(terminal, glyphs.baseAddress, fg.baseAddress, bg.baseAddress,
+                                                  glyphs.count, &cursor)
+                }
+            }
         }
-        if ok { read(cells, cursor) }
+        if ok { read(cells, foreground, background, cursor) }
     }
 
     /// Move through scrollback by rows. Zero returns to the active screen.
@@ -180,6 +191,10 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
         let index: UInt32
         /// Draw the cursor underline over this cell.
         let cursor: UInt32
+        /// Text colour, packed RGBA (`TerminalColours.packed`).
+        let fg: UInt32
+        /// Cell fill, packed RGBA; 0 leaves the page colour.
+        let bg: UInt32
     }
 
     /// Cached render state for the life of the view.
@@ -280,14 +295,20 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
               let command = queue.makeCommandBuffer(), let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
         let instances = glyphs.contents().bindMemory(to: Glyph.self, capacity: Int(cols) * Int(rows))
         var count = 0
-        screen.viewport { cells, cursor in
+        let colours = (view as? TerminalInputView)?.colours ?? .fallback
+        screen.viewport { cells, foreground, background, cursor in
             for (position, code) in cells.enumerated() {
-                if (code == 0 || code == 32) && position != cursor { continue }
-                let index = (code == 0 || code == 32 ? nil : atlas.index(for: code)).map(UInt32.init) ?? UInt32.max
-                guard position == cursor || index != UInt32.max else { continue }
+                let blank = code == 0 || code == 32
+                let fill = colours.background(background[position])
+                // A blank cell on the page colour draws nothing; a coloured one draws its fill.
+                if blank && fill == 0 && position != cursor { continue }
+                let index = (blank ? nil : atlas.index(for: code)).map(UInt32.init) ?? UInt32.max
+                guard position == cursor || index != UInt32.max || fill != 0 else { continue }
                 instances[count] = Glyph(
                     position: SIMD2(Float(position % Int(cols)) * Float(atlas.cell.x), Float(position / Int(cols)) * Float(atlas.cell.y)),
-                    index: index, cursor: position == cursor ? 1 : 0
+                    index: index, cursor: position == cursor ? 1 : 0,
+                    fg: position == cursor && blank ? TerminalColours.packed(colours.ink) : colours.foreground(foreground[position]),
+                    bg: fill
                 )
                 count += 1
             }
@@ -328,12 +349,14 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
         command.commit()
     }
 
-    /// Maps each fitted glyph to a clipped quad. The underline marks the active cursor.
+    /// Maps each fitted glyph to a clipped quad: its fill, then its text over it in its own
+    /// colour. The underline marks the active cursor.
     private static let shader = """
         #include <metal_stdlib>
         using namespace metal;
-        struct Glyph { float2 position; uint index; uint cursor; };
-        struct Vertex { float4 position [[position]]; float2 uv; float2 cell; uint cursor [[flat]]; uint index [[flat]]; };
+        struct Glyph { float2 position; uint index; uint cursor; uint fg; uint bg; };
+        struct Vertex { float4 position [[position]]; float2 uv; float2 cell; uint cursor [[flat]]; uint index [[flat]];
+                        uint fg [[flat]]; uint bg [[flat]]; };
         constant float2 corners[] = {{0,0},{1,0},{0,1},{0,1},{1,0},{1,1}};
         vertex Vertex terminal_vertex(uint v [[vertex_id]], uint i [[instance_id]],
                                       const device Glyph *glyphs [[buffer(0)]],
@@ -342,13 +365,19 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
             float2 pixel = g.position + corners[v] * metrics.xy;
             float2 p = pixel / metrics.zw * 2 - 1;
             float2 uv = (float2(g.index % 32, g.index / 32) + corners[v]) / 32;
-            return {float4(p.x, -p.y, 0, 1), uv, corners[v], g.cursor, g.index};
+            return {float4(p.x, -p.y, 0, 1), uv, corners[v], g.cursor, g.index, g.fg, g.bg};
         }
         fragment half4 terminal_fragment(Vertex in [[stage_in]], texture2d<half> atlas [[texture(0)]]) {
             constexpr sampler sampleAtlas(address::clamp_to_edge, filter::nearest);
+            half4 fg = unpack_unorm4x8_to_half(in.fg);
+            half4 bg = unpack_unorm4x8_to_half(in.bg);
             half coverage = in.index == 0xffffffff ? 0 : atlas.sample(sampleAtlas, in.uv).r;
             if (in.cursor && in.cell.y > .91) coverage = 1;
-            return half4(.82h, .88h, .92h, coverage);
+            coverage *= fg.a;
+            // Blended over the page by alpha. With no fill the text's own colour goes out at its
+            // coverage; with a fill, the cell is opaque and the text is mixed into it here.
+            if (bg.a == 0) return half4(fg.rgb, coverage);
+            return half4(mix(bg.rgb, fg.rgb, coverage), 1);
         }
         """
 }
@@ -356,6 +385,8 @@ final class TerminalMetalRenderer: NSObject, MTKViewDelegate {
 #if os(macOS)
 /// The AppKit keyboard responder uses the shared terminal renderer.
 final class TerminalInputView: MTKView {
+    /// The theme's terminal colours; the page itself is the view's `clearColor`.
+    var colours = TerminalColours.fallback
     /// User input and scroll are forwarded without terminal state in AppKit.
     var input: ((Data) -> Void)?
     /// Moves within the renderer's scrollback.
@@ -382,6 +413,13 @@ final class TerminalInputView: MTKView {
         else if let text = insertString as? NSAttributedString { send(text.string) }
     }
 
+    /// Draws once on joining a window: the renderer skips draws while the view has none,
+    /// and a terminal whose output is all in already gets nothing else to draw it.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { draw() }
+    }
+
     /// The usual paste action, without reading the clipboard automatically.
     @objc func paste(_ sender: Any?) {
         if let text = NSPasteboard.general.string(forType: .string) { send(text) }
@@ -399,6 +437,8 @@ final class TerminalInputView: MTKView {
 #else
 /// The UIKit keyboard responder uses the shared terminal renderer.
 final class TerminalInputView: MTKView, UIKeyInput {
+    /// The theme's terminal colours; the page itself is the view's `clearColor`.
+    var colours = TerminalColours.fallback
     /// User input and scroll are forwarded without terminal state in UIKit.
     var input: ((Data) -> Void)?
     /// Moves within the renderer's scrollback.
@@ -421,6 +461,20 @@ final class TerminalInputView: MTKView, UIKeyInput {
     var inlinePredictionType: UITextInlinePredictionType = .no
     /// Leave spacing around pasted or deleted words unchanged.
     var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
+    /// Turns typed text into the bytes to send, so the app's armed modifier keys can
+    /// change the next key. Nil sends the text as UTF-8.
+    var encode: ((String) -> Data)?
+    /// The row shown on top of the system keyboard, set by the app.
+    var accessory: UIView?
+    /// UIKit asks for the row each time the keyboard appears.
+    override var inputAccessoryView: UIView? { accessory }
+
+    /// Draws once on joining a window: the renderer skips draws while the view has none,
+    /// and a terminal whose output is all in already gets nothing else to draw it.
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { draw() }
+    }
 
     /// Install one tap for the keyboard and one pan for scrollback.
     func installInput() {
@@ -438,7 +492,10 @@ final class TerminalInputView: MTKView, UIKeyInput {
     }
 
     /// UIKit calls this for input from the keyboard.
-    func insertText(_ text: String) { input?(Data((text == "\n" ? "\r" : text).utf8)) }
+    func insertText(_ text: String) {
+        let typed = text == "\n" ? "\r" : text
+        input?(encode?(typed) ?? Data(typed.utf8))
+    }
 
     /// Backspace on the system keyboard.
     func deleteBackward() { input?(Data([127])) }
@@ -471,6 +528,8 @@ struct NativeTerminalSurface {
     let input: (Data) -> Void
     /// Sends an updated fit to the server.
     let resize: (UInt16, UInt16, UInt16, UInt16) -> Void
+    /// Lets the app add its key row and modifier handling to the new view.
+    var configure: ((TerminalInputView) -> Void)? = nil
 
     /// Create a view and wire its one renderer and responder callbacks.
     func make(_ renderer: TerminalMetalRenderer?) -> TerminalInputView {
@@ -481,6 +540,7 @@ struct NativeTerminalSurface {
         #if os(iOS)
         view.installInput()
         #endif
+        configure?(view)
         return view
     }
 }

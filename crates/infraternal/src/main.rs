@@ -34,6 +34,9 @@ mod user_host_cli;
 /// Whether an installed release set is the one `up` would install now: bytes, type, owner, modes.
 #[cfg(any(test, all(machine_up, target_os = "macos")))]
 mod install_check;
+/// The macOS permission guide's flow and words (D238, #580).
+#[cfg(any(test, all(machine_up, target_os = "macos")))]
+mod macos_permissions;
 /// Checks and plans moving a user service to the system service (#795).
 #[cfg(feature = "remote")]
 mod move_to_system;
@@ -491,6 +494,16 @@ fn dispatch_action(
             }
         }
         CliHandler::Up | CliHandler::UpSystem => dispatch_up_action(action, matches, json_output),
+        CliHandler::Permissions => {
+            #[cfg(all(machine_up, target_os = "macos"))]
+            {
+                up::macos_user::permissions::run_command(json_output)
+            }
+            #[cfg(not(all(machine_up, target_os = "macos")))]
+            {
+                run_unavailable(action, json_output)
+            }
+        }
         CliHandler::ServerPlugin => {
             #[cfg(feature = "release")]
             {
@@ -1139,14 +1152,23 @@ fn status_result(
         .filter(|c| status_row_shown(c))
         .map(|c| {
             let (state, detail) = status_row_text(c);
-            vec![c.name.clone(), state, detail]
+            vec![
+                c.name.clone(),
+                // A state cell carries its mark on a capable terminal (#833); JSON keeps the word.
+                infraternal_plugin_api::present::mark_state(&state, options.terminal),
+                detail,
+            ]
         })
         .collect();
     #[cfg(all(feature = "remote", feature = "plugin-server"))]
     if let Some(status) = ca_status {
         let (state, detail) = ca_status_display(&status);
         components.push(json!({"name":"CA", "state":state, "state_detail":detail}));
-        rows.push(vec!["CA".to_owned(), state, detail]);
+        rows.push(vec![
+            "CA".to_owned(),
+            infraternal_plugin_api::present::mark_state(&state, options.terminal),
+            detail,
+        ]);
     }
     let mut result = CommandResult::new(
         command,
@@ -1738,6 +1760,7 @@ fn server_configuration_was_supplied(matches: &ArgMatches) -> bool {
     .iter()
     .any(|name| matches.get_one::<String>(name).is_some())
         || matches.get_flag("behind_proxy")
+        || matches.try_get_one::<bool>("no_relay").ok().flatten() == Some(&true)
         || matches.get_many::<String>("trusted_proxy").is_some()
         || matches.get_many::<String>("host_firewall_allow").is_some()
         || matches
@@ -1808,12 +1831,27 @@ fn server_args(matches: &ArgMatches) -> Result<ServerArgs, String> {
     if relay_port.is_some() && remote_listen.is_none() {
         return Err("--relay-port requires --remote-listen".to_owned());
     }
+    let no_relay = matches.try_get_one::<bool>("no_relay").ok().flatten() == Some(&true);
+    if no_relay && relay_port.is_some() {
+        return Err("--relay-port and --no-relay cannot be used together".to_owned());
+    }
+    let remote = remote_server::Options {
+        remote_listen,
+        remote_ca_dir,
+        relay_port,
+        no_relay,
+    };
+    // The remote listener also binds UDP on its port, so a relay on the same port could never
+    // bind. Say so now instead of starting a server whose relay quietly stays off.
+    if let (Some(listen), Some(port)) = (remote.remote_listen, remote.relay_port_in_effect())
+        && listen.port() == port
+    {
+        return Err(format!(
+            "the relay's UDP port {port} is also the --remote-listen port; pass --relay-port with another port, or --no-relay"
+        ));
+    }
     Ok(ServerArgs {
-        remote: remote_server::Options {
-            remote_listen,
-            remote_ca_dir,
-            relay_port,
-        },
+        remote,
         listen,
         data: server_data_directory(
             matches.get_one::<String>("data").map(String::as_str),
@@ -1932,8 +1970,8 @@ fn host_firewall_policy(args: &ServerArgs) -> Result<Policy, String> {
             protocol: Protocol::Udp,
             sources: sources.clone(),
         });
-        // The server node's relay answers the same hosts on its own UDP port (D402).
-        if let Some(port) = args.remote.relay_port {
+        // The server host's relay answers the same hosts on its own UDP port (D402, D416).
+        if let Some(port) = args.remote.relay_port_in_effect() {
             listeners.push(Listener {
                 interface: args.host_firewall_remote_interface.clone(),
                 // RelayPaths binds IPv4 0.0.0.0, even when the remote TLS listener is IPv6.
@@ -2308,7 +2346,15 @@ fn confirm_server_setup(
         options.usable_width(),
         options.terminal,
     );
-    print!("Start the {scope} server service?\n\n{panel}\nStart [y/N] ");
+    let style = infraternal_plugin_api::present::OutputStyle::detect(options.terminal);
+    print!(
+        "{}\n\n{panel}\n{}",
+        infraternal_plugin_api::present::bold(
+            &format!("Start the {scope} server service?"),
+            style.color
+        ),
+        infraternal_plugin_api::present::question("Start?", "y/N", style.unicode, style.color),
+    );
     io::stdout()
         .flush()
         .map_err(|_| "the confirmation prompt could not be displayed".to_owned())?;
@@ -3866,6 +3912,11 @@ fn run_operator_action(action: &ActionDefinition, matches: &ArgMatches, json: bo
                 .ok()
                 .flatten()
                 .map(PathBuf::from);
+            if action.command.last().map(String::as_str)
+                == Some(infraternal_plugin_api::install_scope::nixos_module_word())
+            {
+                return move_to_system::print_nixos_module(json);
+            }
             if action.command.last().map(String::as_str)
                 == Some(infraternal_plugin_api::install_scope::move_to_system_word())
             {

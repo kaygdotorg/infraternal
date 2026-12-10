@@ -337,7 +337,7 @@ function windowFacts(roster: MoveRoster): KeyValueRow[] {
 function waiting(roster: MoveRoster): { people: string[]; browsers: string[]; machines: string[] } {
   return {
     people: roster.people.filter((row) => !row.moved).map((row) => row.name || row.username),
-    browsers: roster.browsers.filter((row) => !row.moved).map((row) => `${row.username} · ${row.device}`),
+    browsers: roster.browsers.filter((row) => !row.moved).map((row) => `${row.username}, ${row.device}`),
     machines: roster.machines.filter((row) => !row.moved).map((row) => row.name ?? row.id),
   };
 }

@@ -181,6 +181,8 @@ fn cli_plugin() -> PluginDefinition {
         plugin.actions.push(uninstall_action());
         plugin.actions.push(up_system_action());
     }
+    #[cfg(all(machine_up, target_os = "macos"))]
+    plugin.actions.push(permissions_action());
     #[cfg(not(machine_up))]
     plugin
         .actions
@@ -1402,6 +1404,50 @@ fn uninstall_action() -> ActionDefinition {
     })
 }
 
+/// `infraternal permissions`: the macOS permissions this Mac's install uses, and on a terminal a
+/// guide through each one that is off (D238, #580). Only a Mac build has it (D299).
+#[cfg(any(test, all(machine_up, target_os = "macos")))]
+fn permissions_action() -> ActionDefinition {
+    let state =
+        || JsonSchema::string("allowed, off or unknown, as the process that uses it reports.");
+    let data = JsonSchema::object(
+        [
+            (
+                "local_network".to_owned(),
+                JsonSchema::string(
+                    "allowed, off, no_local_network (this Mac has no local network right now) or unknown, as the infraternal agent reports.",
+                ),
+            ),
+            ("screen_recording".to_owned(), state()),
+            ("accessibility".to_owned(), state()),
+            (
+                "screen_sharing_installed".to_owned(),
+                JsonSchema::boolean("This install includes the screen sharing capture app."),
+            ),
+        ],
+        [],
+    );
+    ActionDefinition::new(
+        ["permissions"],
+        "Check the macOS permissions infraternal uses.",
+        "Use this on a Mac to see whether Local Network, Screen Recording and Accessibility are on. On a terminal it explains each one that is off, opens its System Settings pane and waits for it. It exits 5 while one is off or unconfirmed.",
+        [
+            "Run it as the person who ran infraternal up.",
+            "On a terminal, follow each step; with --json or a pipe it only reports.",
+        ],
+        JsonSchema::empty_object(),
+        JsonSchema::command_result_with(data),
+        ActionContract::new(
+            ActionTarget::Global,
+            ActionEffect::Read,
+            "cli.permissions",
+            DryRun::Unsupported,
+        ),
+    )
+    .with_cli_handler(CliHandler::Permissions)
+    .with_example("permissions", "Check and set up this Mac's permissions.")
+}
+
 /// Describes the `up` action for a system install on this host.
 #[cfg(machine_up)]
 fn up_system_action() -> ActionDefinition {
@@ -2131,6 +2177,36 @@ mod release_tests {
             Some("private-state")
         );
         assert!(selected.matches.get_flag("yes"));
+    }
+}
+
+#[cfg(test)]
+mod permissions_action_tests {
+    //! The Mac-only `permissions` command (D238, #580): complete metadata, a read-only contract
+    //! and a generated skill, checked on every host because only a Mac build registers it.
+    use super::*;
+
+    /// The command reads (and guides only on a terminal), has a skill, and exists only on a Mac.
+    #[test]
+    fn the_permissions_command_is_a_described_read() {
+        let action = permissions_action();
+        assert_eq!(action.command, ["permissions"]);
+        assert_eq!(action.cli_handler, CliHandler::Permissions);
+        assert_eq!(action.contract.effect, ActionEffect::Read);
+        let skill = crate::cli::skills::render_action(&action).expect("generated skill");
+        assert!(skill.contains("System Settings"), "{skill}");
+        // An unconfirmed permission exits 5 too (D303), and Local Network has a fourth answer.
+        assert!(skill.contains("off or unconfirmed"), "{skill}");
+        let output = serde_json::to_string(&action.output_schema).expect("schema as JSON");
+        assert!(output.contains("no_local_network"), "{output}");
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            registry()
+                .expect("valid registry")
+                .find(&["permissions"])
+                .is_none(),
+            "only a Mac build has the permissions command (D299)"
+        );
     }
 }
 

@@ -63,12 +63,19 @@ const args = Bun.argv.slice(2);
  * shown to people, in the page, the docs or package names (owner 2026-12-08: no version numbers on the extension yet).
  */
 const release = args[0] === "--release";
-const [output = "dist", releaseVersion, ...extra] = release ? args.slice(1) : args;
+/**
+ * `--server <output>` is the preview build plus one zip per browser, named without a version: the packages a server
+ * offers at /downloads/ for loading by hand (scripts/release/web-archive, #784). No Firefox update feed: an add-on
+ * loaded by hand never updates from it, and a newer server ships a newer zip.
+ */
+const server = args[0] === "--server";
+const [output = "dist", releaseVersion, ...extra] = release || server ? args.slice(1) : args;
 const version = release ? releaseVersion : pkg.version;
 if (extra.length || (!release && releaseVersion) || !version || (!release && output.startsWith("https:")) ||
+    (server && !args[1]) ||
     !/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(version) ||
     version === "0.0.0" || version.split(".").some((part) => Number(part) > 65_535)) {
-  throw new Error("Use: bun run build.ts [output] or bun run build.ts --release <output> <major.minor.patch>. The server is chosen in the extension, not at build time.");
+  throw new Error("Use: bun run build.ts [output], bun run build.ts --server <output> or bun run build.ts --release <output> <major.minor.patch>. The server is chosen in the extension, not at build time.");
 }
 /** Keep both browser outputs under one absolute output path. */
 const root = resolve(output);
@@ -152,6 +159,8 @@ async function build(browser: Browser, signature: string): Promise<void> {
   if (release) {
     const channel = browser === "chromium" ? "chrome-private" : "firefox-signing";
     await archive(outdir, join(root, `infraternal-${channel}-${version}.zip`), scripts);
+  } else if (server) {
+    await archive(outdir, join(root, `infraternal-browser-extension-${browser}.zip`), scripts);
   }
 }
 

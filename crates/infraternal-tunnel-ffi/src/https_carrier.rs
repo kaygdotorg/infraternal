@@ -1,13 +1,17 @@
 //! Pump bounded ciphertext between Rust's device TLS and the system WebSocket.
 
-use crate::TunnelError;
 #[cfg(target_vendor = "apple")]
 use crate::mobile_mesh::DeviceMeshSession;
+use crate::{TunnelError, diagnostic_log::diag};
 use infraternal_link::{
     device::HTTPS_KEEPALIVE, device_stream::DeviceStream, join::Joined,
     server_leaf_floor::ServerLeafFloor,
 };
-use std::{future::pending, sync::Arc, time::Duration};
+use std::{
+    future::pending,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf},
     sync::{Mutex, watch},
@@ -147,9 +151,12 @@ impl DeviceHttpsCarrier {
         std::thread::Builder::new()
             .name("infraternal-device-control".to_owned())
             .spawn(move || {
+                let started = Instant::now();
+                diag!("control carrier opening");
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_time()
                     .build();
+                let mut ended = "runtime unavailable";
                 if let Ok(runtime) = &runtime {
                     let work = async {
                         match mode {
@@ -159,21 +166,34 @@ impl DeviceHttpsCarrier {
                                 let ready = ready.clone();
                                 session
                                     .run(rust, move || {
+                                        // Only the first policy changes the state; later
+                                        // ones are routine and not recorded here.
+                                        let first = !matches!(*ready.borrow(), Readiness::MeshActive);
                                         ready.send_replace(Readiness::MeshActive);
+                                        if first {
+                                            diag!(
+                                                "control carrier ready: policy installed after {} ms",
+                                                started.elapsed().as_millis()
+                                            );
+                                        }
                                     })
                                     .await;
                             }
                         }
                     };
-                    runtime.block_on(async {
+                    ended = runtime.block_on(async {
                         tokio::select! {
                             biased;
-                            _ = stopped.changed() => {}
-                            () = expire_startup(boot) => {}
-                            () = work => {}
+                            _ = stopped.changed() => "closed by the provider",
+                            () = expire_startup(boot) => "no policy within the startup deadline",
+                            () = work => "stream ended",
                         }
                     });
                 }
+                diag!(
+                    "control carrier ended after {} ms: {ended}",
+                    started.elapsed().as_millis()
+                );
                 ready.send_replace(Readiness::Closed);
             })
             .map_err(|_| TunnelError::Runtime)?;

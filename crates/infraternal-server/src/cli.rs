@@ -598,8 +598,12 @@ fn server_input_fields() -> Vec<(String, JsonSchema)> {
         (
             "relay_port".to_owned(),
             JsonSchema::string(
-                "UDP port for the mesh relay on this server's host. Needs --remote-listen.",
+                "UDP port for the relay on this server's host, instead of 443. Needs --remote-listen.",
             ),
+        ),
+        (
+            "no_relay".to_owned(),
+            JsonSchema::boolean("Turn off the relay that runs on this server's host."),
         ),
         (
             "listen".to_owned(),

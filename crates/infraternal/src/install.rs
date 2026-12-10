@@ -1015,6 +1015,10 @@ fn render_unit(
         command.push(OsString::from("--relay-port"));
         command.push(OsString::from(port.to_string()));
     }
+    // The relay is on by default, so the unit only needs to carry the choice to turn it off.
+    if args.remote.no_relay {
+        command.push(OsString::from("--no-relay"));
+    }
     if args.behind_proxy {
         command.push(OsString::from("--behind-proxy"));
         for proxy in &args.trusted_proxies {

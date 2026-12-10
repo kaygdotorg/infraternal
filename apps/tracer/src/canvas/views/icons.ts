@@ -53,6 +53,11 @@ const DOCS_ICON = '<path d="M6 4h12v13H8a2 2 0 0 0-2 2z"/><path d="M6 19a2 2 0 0
 export const VIEW_ICON: Record<string, string> = { docs: DOCS_ICON, secrets: ICONS.secrets, publish: ICONS.publish, console: ICON.console, containers: ICON.containers, mesh: ICON.node, settings: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/>' };
 /** A shared or custom view has the generic layout icon. */
 export const viewIcon = (id: string): string => VIEW_ICON[id] ?? ICON.views;
+/**
+ * The line marks of the Settings sections and pages by name, on the shared 24 px grid: the canvas reads them by section id
+ * (`iconFor` below), and the shell's Settings sidebar picks its pages' own marks from here (shell/sections/settings.on-demand.ts
+ * `PAGE_ICON`). Names that are not a canvas section (palette, plug, extension, certificate) exist only for those pages.
+ */
 export const SECTION_ICON: Record<string, string> = {
   windows: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M8 9v6M16 9v6M8 12h8"/>',
   appearance: '<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/>',
@@ -65,6 +70,26 @@ export const SECTION_ICON: Record<string, string> = {
   users: '<circle cx="9" cy="8" r="3"/><path d="M3 19c.8-3.4 3.2-5 6-5s5.2 1.6 6 5M16 5.5a3 3 0 0 1 0 5.5M18 14.5c1.7.6 2.7 2 3 4.5"/>',
   grants: '<circle cx="8" cy="12" r="3.5"/><path d="M11.5 12H21M18 12v3M15 12v2"/>',
   discovery: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4M11 8v3l2 1.5"/>',
+  /**
+   * A painter's palette with three dabs of paint: Settings → Appearance in the shell's sidebar. The sun stays the canvas's
+   * Appearance mark; in the sidebar it sat right under the Settings head's own sun-like mark and read as a repeat.
+   */
+  palette: '<path d="M12 3.5a8.5 8.5 0 0 0 0 17c1.1 0 1.8-.8 1.8-1.8 0-.5-.2-.9-.5-1.2-.3-.3-.5-.8-.5-1.2 0-1 .8-1.8 1.8-1.8h2.1a3.8 3.8 0 0 0 3.8-3.8c0-4-3.8-7.2-8.5-7.2z"/><path d="M7.5 11.5h.01M9.5 7.5h.01M14.5 7.5h.01"/>',
+  /**
+   * A plug on its cord: Settings → Connection, this app's own link to the server. Not the mesh's node graph, which is the
+   * top-level Mesh row's mark, and not the chain, which is Mesh → Connections.
+   */
+  plug: '<path d="M9 3.5v4M15 3.5v4"/><path d="M6.5 7.5h11v3a5.5 5.5 0 0 1-11 0z"/><path d="M12 16v4.5"/>',
+  /**
+   * A puzzle piece, the usual picture of something a browser adds on: Settings → Browser Extension. Round tabs on narrow necks
+   * in the middle of the top and right edges, so it still reads as a piece at 16 px. The body and tabs span 3.7 to 20.3 both ways.
+   */
+  extension: '<path d="M3.7 7.3h5.3a2 2 0 1 1 2.4 0h5.3v5.3a2 2 0 1 1 0 2.4v5.3H3.7z"/>',
+  /**
+   * A certificate: a card with two lines of writing and a seal with ribbons at its lower right (Settings → Certificates).
+   * Not the shield, which is Access's mark, nor a lock, which reads as Secrets in the same sidebar.
+   */
+  certificate: '<path d="M13 18.5H5.5a2 2 0 0 1-2-2v-10a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v4"/><path d="M7 9h7M7 12.5h4"/><circle cx="17.5" cy="14" r="2.5"/><path d="m16 16.2-.7 3.8 2.2-1.7 2.2 1.7-.7-3.8"/>',
 };
 
 /** The icon in a window's pill: the host's OS mark for a terminal (the machine glyph until the system is known; never a terminal glyph), a glyph for the other kinds. */

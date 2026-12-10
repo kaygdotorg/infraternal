@@ -360,7 +360,7 @@ async fn hidden_names_are_indistinguishable_for_every_non_global_node_manager() 
 
 /// Both regressions execute the exact documented SQL, so runbook edits are checked against real schema.
 fn rewind_steps() -> Vec<&'static str> {
-    include_str!("../../../../docs/operations/deploy.md")
+    include_str!("../../../../../docs/operations/deploy.md")
         .split("```sql\n")
         .skip(1)
         .map(|part| part.split("```").next().unwrap())

@@ -2,6 +2,7 @@
 """Exercise the compiled release CLI against an existing private SQLite server and real TTY [202,226]."""
 import json
 import os
+import re
 from pathlib import Path
 import pty
 import select
@@ -48,7 +49,8 @@ class ChannelCli(unittest.TestCase):
                 os.close(slave)
                 try:
                     prompt=b''
-                    while b'Type yes to confirm:' not in prompt:
+                    # The prompt may be styled on a terminal (#833): match its plain words.
+                    while b'Type yes to confirm:' not in re.sub(rb'\x1b\[[0-9;]*m',b'',prompt):
                         self.assertTrue(select.select([master],[],[],15)[0],prompt)
                         prompt+=os.read(master,4096)
                     self.assertIn(b'unreviewed',prompt)

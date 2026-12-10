@@ -39,6 +39,23 @@ pub(crate) struct Facts {
     pub user_unit: Option<(Option<PathBuf>, Option<PathBuf>)>,
     /// A system infraternal agent unit is already installed on this machine.
     pub system_unit: bool,
+    /// Whether this is NixOS, and if so whether its configuration has the infraternal NixOS
+    /// module (#795).
+    pub nixos: Nixos,
+}
+
+/// Where a system service would come from on this host's distribution (#795).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Nixos {
+    /// Not NixOS: the move writes the system unit itself.
+    #[default]
+    No,
+    /// NixOS (`/etc/NIXOS`) whose configuration doesn't declare the module's unit yet. The
+    /// system service can only come from the module, never from a unit file the move writes.
+    WithoutModule,
+    /// NixOS whose configuration declares the module's agent unit (its first line is the
+    /// module's marker), so the move only fills /var/lib/infraternal and starts it.
+    WithModule,
 }
 
 impl Facts {
@@ -53,14 +70,57 @@ impl Facts {
                 unit.scope == scope && unit.kind == infraternal_status::Kind::Agent
             })
         };
+        let nixos = if !std::path::Path::new("/etc/NIXOS").exists() {
+            Nixos::No
+        } else if module_units_declared(std::path::Path::new("/etc/systemd/system")) {
+            Nixos::WithModule
+        } else {
+            Nixos::WithoutModule
+        };
+        // The module's unit is there from the rebuild on, but until a move fills
+        // /var/lib/infraternal it waits: that is not a system service yet.
+        let waiting_module = nixos == Nixos::WithModule
+            && !std::path::Path::new("/var/lib/infraternal/bin/current").exists();
         Self {
             linux: cfg!(target_os = "linux"),
             root: nix::unistd::Uid::effective().is_root(),
             user_unit: agent(infraternal_status::Scope::User)
                 .map(|(unit, _)| (unit.data.clone(), unit.state.clone())),
-            system_unit: agent(infraternal_status::Scope::System).is_some(),
+            system_unit: agent(infraternal_status::Scope::System).is_some() && !waiting_module,
+            nixos,
         }
     }
+}
+
+/// Whether the configuration declares both units of the infraternal NixOS module in `units`
+/// (the system unit directory): the agent's service and the boot-time undo that a cut-off
+/// move relies on. Each must be a regular file (following the link into the store) whose
+/// first line is the module's marker. Checking the undo unit here refuses an edited or
+/// partial module in the dry run, before the passkey and password prompts; the root
+/// install and the relay guard check the links into `/nix/store` again before relying on
+/// them.
+fn module_units_declared(units: &std::path::Path) -> bool {
+    use std::io::{BufRead as _, Read as _};
+    [
+        "infraternal-agent.service",
+        "infraternal-agent-undo.service",
+    ]
+    .iter()
+    .all(|name| {
+        let path = units.join(name);
+        if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            return false;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            return false;
+        };
+        let mut first = String::new();
+        std::io::BufReader::new(file.take(256))
+            .read_line(&mut first)
+            .is_ok_and(|_| {
+                first.trim_end() == infraternal_plugin_api::install_scope::NIXOS_MODULE_MARKER
+            })
+    })
 }
 
 /// Why the move cannot start here, with the one next step that helps.
@@ -101,6 +161,12 @@ pub(crate) fn check(facts: &Facts) -> Result<Vec<String>, Refusal> {
             next: "Remove one of the two installs: infraternal uninstall, or infraternal uninstall --system.",
         });
     }
+    if facts.nixos == Nixos::WithoutModule {
+        return Err(Refusal {
+            message: "On NixOS the system service comes from the infraternal NixOS module, and this host's configuration does not have it yet.",
+            next: "Run infraternal agent nixos-module | sudo tee /etc/nixos/infraternal-agent.nix, add imports = [ ./infraternal-agent.nix ]; to your configuration, run sudo nixos-rebuild switch, then run this command again.",
+        });
+    }
     let shown = |path: &Option<PathBuf>| {
         path.as_ref().map_or_else(
             || "its default directory".to_owned(),
@@ -110,7 +176,11 @@ pub(crate) fn check(facts: &Facts) -> Result<Vec<String>, Refusal> {
     Ok(vec![
         "Approve the move on your server with your passkey.".to_owned(),
         "Type the password for sudo, doas or su; it is sealed to this host, and the server cannot read it.".to_owned(),
-        "Install the system service, which joins as the same host with a successor certificate.".to_owned(),
+        if facts.nixos == Nixos::WithModule {
+            "Install the infraternal agent into /var/lib/infraternal and start the system service your NixOS configuration declares; it joins as the same host with a successor certificate.".to_owned()
+        } else {
+            "Install the system service, which joins as the same host with a successor certificate.".to_owned()
+        },
         "Hand over: the system service takes the host's link; terminals must be closed first.".to_owned(),
         format!("Retire the user service and its state ({}).", shown(data)),
         format!(
@@ -163,6 +233,42 @@ pub(crate) fn run(dry_run: bool, json_output: bool) -> ExitCode {
             }
             emit(result, json_output, ended.exit)
         }
+    }
+}
+
+/// `infraternal agent nixos-module`: print the NixOS module that declares the system
+/// service (#795).
+///
+/// The plain output is the module file and nothing else, so the person can save it with
+/// `| sudo tee /etc/nixos/infraternal-agent.nix`. With `--json` the module and the import line
+/// travel in the usual envelope. It reads nothing and changes nothing; writing under
+/// `/etc/nixos` and editing the configuration stay with the person.
+pub(crate) fn print_nixos_module(json_output: bool) -> ExitCode {
+    use infraternal_plugin_api::install_scope::{
+        NIXOS_MODULE, NIXOS_MODULE_COMMAND, NIXOS_MODULE_IMPORT,
+    };
+    use std::io::Write as _;
+    if json_output {
+        return emit(
+            CommandResult::new(
+                NIXOS_MODULE_COMMAND.trim_start_matches("infraternal "),
+                CommandState::Ready,
+                "The NixOS module for the infraternal agent system service.",
+                json!({ "module": NIXOS_MODULE, "import": NIXOS_MODULE_IMPORT }),
+            ),
+            true,
+            Exit::Ok,
+        );
+    }
+    let mut out = std::io::stdout().lock();
+    if out
+        .write_all(NIXOS_MODULE.as_bytes())
+        .and_then(|()| out.flush())
+        .is_ok()
+    {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -706,8 +812,8 @@ mod drive {
 #[cfg(test)]
 mod tests {
     use super::{
-        AfterLost, Begun, Ended, Facts, Progress, after_lost, begun, check, finish_unknown,
-        finished, handed_over, progress, rolled_back, step_words,
+        AfterLost, Begun, Ended, Facts, Nixos, Progress, after_lost, begun, check, finish_unknown,
+        finished, handed_over, module_units_declared, progress, rolled_back, step_words,
     };
     use crate::cli::output::Exit;
     use serde_json::json;
@@ -723,6 +829,7 @@ mod tests {
                 Some(PathBuf::from("/home/a/.local/share/infraternal/sessions")),
             )),
             system_unit: false,
+            nixos: Nixos::No,
         }
     }
 
@@ -775,13 +882,83 @@ mod tests {
         );
         assert!(
             refused(Facts {
+                nixos: Nixos::WithoutModule,
+                ..movable()
+            })
+            .contains("NixOS module")
+        );
+        assert!(
+            refused(Facts {
                 linux: false,
                 root: true,
                 user_unit: None,
-                system_unit: true
+                system_unit: true,
+                nixos: Nixos::WithoutModule,
             })
             .contains("Linux")
         );
+    }
+
+    /// On NixOS without the module, the next step gives the exact command and import line, so
+    /// the person never has to look them up; with the module the move goes ahead and says it
+    /// starts the configuration's service instead of writing one (#795).
+    #[test]
+    fn nixos_needs_the_module_and_names_how_to_get_it() {
+        use infraternal_plugin_api::install_scope::{NIXOS_MODULE_COMMAND, NIXOS_MODULE_IMPORT};
+        let refusal = check(&Facts {
+            nixos: Nixos::WithoutModule,
+            ..movable()
+        })
+        .unwrap_err();
+        assert!(
+            refusal.next.contains(NIXOS_MODULE_COMMAND),
+            "{}",
+            refusal.next
+        );
+        assert!(
+            refusal.next.contains(NIXOS_MODULE_IMPORT),
+            "{}",
+            refusal.next
+        );
+        assert!(refusal.next.contains("nixos-rebuild switch"));
+        let plan = check(&Facts {
+            nixos: Nixos::WithModule,
+            ..movable()
+        })
+        .expect("a NixOS host with the module can move");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("NixOS configuration declares"))
+        );
+    }
+
+    /// The module counts only when both of its units are there and marked: an agent unit
+    /// without the boot-time undo (an edited or partial module) is refused in the dry run.
+    #[test]
+    fn the_module_needs_both_marked_units() {
+        let units =
+            std::env::temp_dir().join(format!("infraternal-move-units-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&units);
+        std::fs::create_dir_all(&units).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(units.join(name), text).unwrap();
+        assert!(!module_units_declared(&units));
+        write(
+            "infraternal-agent.service",
+            "# infraternal nixos module\n[Unit]\n",
+        );
+        assert!(!module_units_declared(&units), "agent unit alone");
+        write("infraternal-agent-undo.service", "[Unit]\n");
+        assert!(!module_units_declared(&units), "unmarked undo unit");
+        write(
+            "infraternal-agent-undo.service",
+            "# infraternal nixos module\n[Unit]\n",
+        );
+        assert!(module_units_declared(&units));
+        std::fs::remove_file(units.join("infraternal-agent-undo.service")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", units.join("infraternal-agent-undo.service"))
+            .unwrap();
+        assert!(!module_units_declared(&units), "masked undo unit");
+        std::fs::remove_dir_all(&units).unwrap();
     }
 
     /// The approval receipt either carries an attempt to seal for, or the reason nothing began.

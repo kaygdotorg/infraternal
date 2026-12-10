@@ -369,6 +369,8 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
     private let adopt: (Connection) -> Bool
     /// Told about each replacement once it carries the mesh policy.
     private let connected: (Connection) -> Void
+    /// Receives one line per attempt, wait and path change, for the diagnostic journal.
+    private let note: (String) -> Void
     /// Spaces out attempts while the server cannot be reached.
     private let backoff: ReconnectBackoff
     /// Protects the live connection and the last observed path.
@@ -386,13 +388,15 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
         retryUnit: Duration = .seconds(1),
         open: @escaping () throws -> Connection,
         adopt: @escaping (Connection) -> Bool,
-        connected: @escaping (Connection) -> Void = { _ in }
+        connected: @escaping (Connection) -> Void = { _ in },
+        note: @escaping (String) -> Void = { _ in }
     ) {
         self.enrolment = enrolment
         self.current = current
         self.open = open
         self.adopt = adopt
         self.connected = connected
+        self.note = note
         backoff = ReconnectBackoff(unit: retryUnit)
     }
 
@@ -401,21 +405,33 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
     /// Returns true when the enrolment itself ended and the owner must retire it.
     func run() async -> Bool {
         var connection = lock.withLock { current }
+        var attempts = 0
         while !Task.isCancelled {
             if let live = connection {
+                let since = ContinuousClock.now
                 await live.waitForEnd()
                 live.close()
                 connection = nil
+                note("control connection ended after \(Self.milliseconds(since: since)) ms")
             }
             while !Task.isCancelled && !enrolment.isRetired() {
+                let waited = ContinuousClock.now
                 await backoff.pause()
+                let paused = Self.milliseconds(since: waited)
                 if Task.isCancelled || enrolment.isRetired() { break }
-                if backoff.isOffline { continue }
+                if backoff.isOffline {
+                    note("control waiting: no usable network")
+                    continue
+                }
+                attempts += 1
                 let attempt = backoff.begin()
+                let began = ContinuousClock.now
+                note("control attempt \(attempts) after a \(paused) ms wait")
                 do {
                     let replacement = try open()
                     guard adopt(replacement) else {
                         replacement.close()
+                        note("control attempt \(attempts) not adopted: the tunnel moved on")
                         return false
                     }
                     // A change during `open` closed the connection before this one,
@@ -426,6 +442,7 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
                     }
                     if stale {
                         replacement.close()
+                        note("control attempt \(attempts) dropped: the network changed while it opened")
                         continue
                     }
                     do {
@@ -436,21 +453,34 @@ final class ControlKeeper<Connection: ControlConnection>: @unchecked Sendable {
                     }
                     connection = replacement
                     backoff.succeeded()
+                    note("control attempt \(attempts) connected after \(Self.milliseconds(since: began)) ms")
+                    attempts = 0
                     connected(replacement)
                     break
                 } catch {
                     backoff.failed(attempt: attempt)
+                    note("control attempt \(attempts) failed after \(Self.milliseconds(since: began)) ms: \(error)")
                 }
             }
-            if enrolment.isRetired() { break }
+            if enrolment.isRetired() {
+                note("control stopped: the enrollment ended")
+                break
+            }
         }
         return !Task.isCancelled
+    }
+
+    /// Whole milliseconds since `start`, for the journal.
+    private static func milliseconds(since start: ContinuousClock.Instant) -> Int64 {
+        let elapsed = ContinuousClock.now - start
+        return elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000
     }
 
     /// When the preferred interface changes or becomes usable again, closes the
     /// connection and lets its replacement start at once. When no path is usable,
     /// closes the connection, live or still opening, and replacements wait.
     func pathChanged(to path: Underlay) {
+        note("network \(path.isUsable ? "usable" : "unusable") on \(path.interface ?? "no interface")")
         let stale: Connection? = lock.withLock {
             let old = previous
             previous = path

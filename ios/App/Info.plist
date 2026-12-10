@@ -31,6 +31,8 @@
 	<array>
 		<string>MapleMono-NF-Regular.ttf</string>
 		<string>MapleMono-NF-SemiBold.ttf</string>
+		<string>MapleMono-NF-SemiBoldItalic.ttf</string>
+		<string>VictorMono-Bold.ttf</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>

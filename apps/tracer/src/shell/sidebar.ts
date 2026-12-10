@@ -210,7 +210,7 @@ export function createShellSidebar(options: SidebarOptions): ShellSidebar {
     else options.shell.style.removeProperty("--sh-sidebar");
   };
   const split = createSplitHandle({
-    axis: "x", label: "Sidebar width", variant: "faded",
+    axis: "x", label: "Sidebar width",
     value: width, min: () => token("--sh-sidebar-min"), max: most,
     change(value) { chosen = Math.round(value / currentUiScale()); paintWidth(); },
     end: () => writeLocal(WIDTH_KEY, String(chosen)),

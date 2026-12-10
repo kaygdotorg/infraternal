@@ -140,6 +140,30 @@ pub fn agent_actions() -> Vec<ActionDefinition> {
             ),
         )
         .with_cli_handler(CliHandler::RemoteAgent),
+        // NixOS builds its units from the person's configuration, so there the system service
+        // comes from this module, imported once (#795).
+        ActionDefinition::new(
+            [
+                "agent",
+                infraternal_plugin_api::install_scope::nixos_module_word(),
+            ],
+            "Print the NixOS module that runs the infraternal agent as the system service.",
+            "Use this on NixOS before you move a user service to the system service.",
+            [
+                "Save it next to your configuration: infraternal agent nixos-module | sudo tee /etc/nixos/infraternal-agent.nix",
+                "Add imports = [ ./infraternal-agent.nix ]; to your configuration and run sudo nixos-rebuild switch.",
+                "Then run infraternal agent move-to-system.",
+            ],
+            JsonSchema::empty_object(),
+            JsonSchema::command_result(),
+            ActionContract::new(
+                ActionTarget::Global,
+                ActionEffect::Read,
+                "agent.nixos-module",
+                DryRun::Unsupported,
+            ),
+        )
+        .with_cli_handler(CliHandler::RemoteAgent),
         ActionDefinition::new(
             ["agent", "prepare-join-key"],
             "Prepare a private host key for authenticated setup.",

@@ -175,6 +175,9 @@ final class NativeConsoleModel: NSObject, ObservableObject {
     @Published private(set) var canRetry = false
     /// Keep the warning visible while switching or reconnecting.
     @Published private(set) var inputUnconfirmed = false
+    /// What the Console knows of the account's look. Apps that draw the account's
+    /// Appearance follow this. A disconnect keeps it; only the session ending drops it.
+    @Published private(set) var accountLook: AccountLookState = .unheard
     /// The shared native screen fed by the Rust transport.
     let screen = NativeTerminalScreen()
 
@@ -231,6 +234,16 @@ final class NativeConsoleModel: NSObject, ObservableObject {
         enrollment = enrollmentCoordinator.enrollment
         guard needsRelink, person != nil else { return }
         await signOutForRelink()
+    }
+
+    /// Point the sign-in form at the server this device joined (#726).
+    ///
+    /// The Console signs in to the same server the VPN joined, so a joined phone never
+    /// offers another server's address. An open session keeps its own server: if it
+    /// belongs to another join, its host ID differs and `updateEnrollment` relinks it.
+    func followJoinedServer(_ server: String?) {
+        guard let server, !server.isEmpty, person == nil, !busy, origin != server else { return }
+        origin = server
     }
 
     /// End a session whose host linkage no longer matches this enrolled device.
@@ -307,12 +320,16 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                         _ = try? await network.post(saved.signOutRequest())
                         try? PersonKeychain.remove()
                         enrollmentCoordinator.didClearSession()
+                        accountLook = .signedOut
                         status = "Sign in again to link Console to this device."
                     } else {
                         person = saved
                         hasCredential = true
                         origin = saved.server()
                     }
+                } else {
+                    // No sign-in survived (a restore, a removed item): no account's look may either.
+                    accountLook = .signedOut
                 }
             } catch {
                 status = "Couldn’t read your saved sign-in."
@@ -506,6 +523,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
         canRetry = false
         inputUnconfirmed = false
         screen.reset()
+        accountLook = .signedOut
         revision += 1
         do {
             try PersonKeychain.remove()
@@ -612,6 +630,7 @@ final class NativeConsoleModel: NSObject, ObservableObject {
                 status = reason
             case .openRefused: status = "This server couldn’t open a terminal."
             case .disconnected: socket?.cancel(with: .goingAway, reason: nil)
+            case let .look(look): accountLook = .account(look)
             }
         }
         if changed { screen.present?() }
@@ -700,4 +719,15 @@ struct NativeConsole: View {
             if phase == .active { await model.monitorPath() }
         }
     }
+}
+
+/// What the Console knows of the account's look (A1, #726).
+enum AccountLookState: Equatable {
+    /// Nothing heard this session yet: keep the look this device saved.
+    case unheard
+    /// The signed-in account's look, or nil when it has none this version can read, so
+    /// the app shows the D390 defaults.
+    case account(AccountLook?)
+    /// The session ended: the app forgets the account's look and shows the defaults.
+    case signedOut
 }

@@ -97,7 +97,7 @@ SCOPE_RECOVERY_SECONDS = 60
 # one-uid sandbox cannot make). The row prints the requirement; the job runs
 # scripts/tun-real-root-proof and records it (#344, 80581).
 TUN_PATHS = ('crates/infraternal-linux-tun/**', 'crates/plugins/mesh/src/gotatun_tun*',
-             'crates/plugins/mesh/tests/gotatun_tun_owner.rs')
+             'crates/plugins/mesh/tests/mesh/gotatun_tun_owner.rs')
 
 # Exit status for "nothing to run": rust_run_gate prints SKIP for it.
 SKIP_EXIT = 77
@@ -140,13 +140,16 @@ PACKAGE_NO_DEFAULT_FEATURES = {'infraternal-plugin-mesh'}
 
 # Targets that need a feature their package's shared set leaves off. The DNS
 # resolver has feature-specific config fields that other fixtures do not set.
+# A key may name one module of a combined test target ('test:mesh::dns', see
+# target_of): that module's namespace tests then run from its own build of the
+# target, and every other module from the shared build.
 TARGET_FEATURES = {
-    ('infraternal-plugin-mesh', 'test:dns'): 'agent,server,test-support,mesh-dns',
+    ('infraternal-plugin-mesh', 'test:mesh::dns'): 'agent,server,test-support,mesh-dns',
     # Its IPv4-only DNS rows resolve a peer's name through the mesh resolver (#578, J1142). Its kernel
     # rows also need nft, which only test-support builds trust inside the sandbox.
-    ('infraternal-plugin-mesh', 'test:ipv6_disabled'): 'agent,server,test-support,mesh-dns',
+    ('infraternal-plugin-mesh', 'test:mesh::ipv6_disabled'): 'agent,server,test-support,mesh-dns',
     # Live re-enrollment must replace the DNS sockets along with the mesh address (#761).
-    ('infraternal-plugin-mesh', 'test:review_authorized_reenrollment'): 'agent,server,test-support,mesh-dns',
+    ('infraternal-plugin-mesh', 'test:mesh::review_authorized_reenrollment'): 'agent,server,test-support,mesh-dns',
 }
 
 # Root-only behaviour this row deliberately does not exercise, and why. Kept
@@ -165,7 +168,7 @@ NOT_COVERED_TESTS = {
     # the persisted TUN. The sandbox maps exactly one uid (the caller's), so
     # setresuid(65534) fails with EINVAL before the test reaches its check.
     # Mapping a second uid needs a setuid-root newuidmap on the build VMs.
-    ('infraternal-plugin-mesh', 'test:gotatun_tun_owner',
+    ('infraternal-plugin-mesh', 'test:mesh::gotatun_tun_owner',
      'an_unprivileged_user_cannot_attach_the_persisted_tun'):
         'needs a second real uid (child as nobody); the sandbox maps one uid. Its in-sandbox '
         'counterpart a_fresh_persisted_tun_is_restricted_to_the_agent runs here; the refusal itself '
@@ -380,18 +383,37 @@ def dependency_directories(root, graph):
     return result
 
 
-def target_of(relative, src_target):
+def target_of(relative, src_target, combined=frozenset()):
     """Map a source file inside a package to the cargo test target holding it.
 
     `src_target` is where `src/` unit tests live: 'lib', or 'bin:<name>' for a
     binary-only package.
+
+    `combined` names the `tests/<dir>/` directories that are one test target
+    with a `main.rs` and one module per file (mesh, #798). A file there maps to
+    'test:<dir>::<module>', where the module is the first path component under
+    the directory (`tests/mesh/dns.rs` and `tests/mesh/dns/x.rs` are both
+    'test:mesh::dns'). The module part keeps per-module choices, such as the
+    features a module's namespace tests need, as fine-grained as they were when
+    each file was its own target; Cargo itself only sees `--test <dir>`.
     """
     parts = Path(relative).parts
+    if parts[0] == 'tests' and len(parts) >= 3 and parts[1] in combined:
+        return f'test:{parts[1]}::{Path(parts[2]).stem}'
     if parts[0] == 'tests' and len(parts) >= 2:
         return 'test:' + Path(parts[1]).stem
     if parts[0] == 'src':
         return src_target
     return None
+
+
+def split_target(target):
+    """Split a target key into Cargo's key and the module inside it, or None.
+
+    'test:mesh::dns' -> ('test:mesh', 'dns'); 'test:store' -> ('test:store', None).
+    """
+    cargo_key, _, module = target.partition('::')
+    return cargo_key, module or None
 
 
 def privileged_ignored(root, package, directory):
@@ -402,8 +424,9 @@ def privileged_ignored(root, package, directory):
     """
     found = {}
     src_target = 'lib' if (root / directory / 'src/lib.rs').exists() else 'bin:' + package
+    combined = frozenset(main.parent.name for main in (root / directory).glob('tests/*/main.rs'))
     for path in sorted((root / directory).rglob('*.rs')):
-        target = target_of(path.relative_to(root / directory), src_target)
+        target = target_of(path.relative_to(root / directory), src_target, combined)
         if not target:
             continue
         for match in IGNORED_TEST.finditer(path.read_text()):
@@ -414,7 +437,8 @@ def privileged_ignored(root, package, directory):
 
 
 def cargo_selector(target):
-    """Turn a target key ('lib', 'bin:x', 'test:y') into cargo's target flags."""
+    """Turn a target key ('lib', 'bin:x', 'test:y', 'test:y::module') into cargo's target flags."""
+    target, _ = split_target(target)
     if target == 'lib':
         return ['--lib']
     kind, name = target.split(':', 1)
@@ -509,8 +533,12 @@ def executables(root, selected):
             key = (directory, target_key(artifact))
             if isinstance(provides, str) and directory != directories[provides]:
                 continue
-            if isinstance(provides, tuple) and key != (directories[provides[0]], provides[1]):
-                continue
+            if isinstance(provides, tuple):
+                # A module key ('test:mesh::dns') takes its own copy of the combined
+                # target, built with that module's features (TARGET_FEATURES).
+                if key != (directories[provides[0]], split_target(provides[1])[0]):
+                    continue
+                key = (key[0], provides[1])
             found[key] = artifact['executable']
     return found
 
@@ -1079,20 +1107,30 @@ def plan(root, selected, binaries, base, scratch, target, scope):
     """
     directories = {package: directory for area in selected for package, directory, _ in PACKAGES[area]}
     runs, missing = [], []
+    listings = {}
     for package, directory in sorted(directories.items()):
         for target_key, names in sorted(privileged_ignored(root, package, directory).items()):
-            path = binaries.get((directory, target_key))
+            cargo_key, module = split_target(target_key)
+            # A module of a combined target uses its own build if TARGET_FEATURES gave it
+            # one, else the target's shared build.
+            path = binaries.get((directory, target_key)) or binaries.get((directory, cargo_key))
             if not path:
                 missing.append(f'{package} {target_key}')
                 continue
-            environment = dict(base, CARGO_MANIFEST_DIR=str(root / directory))
-            result = run_sandboxed(listing_command(path, ['--list', '--ignored']),
-                                   environment, root / directory, scratch, target, scope, capture=True,
-                                   checkout=root)
+            if path not in listings:
+                environment = dict(base, CARGO_MANIFEST_DIR=str(root / directory))
+                result = run_sandboxed(listing_command(path, ['--list', '--ignored']),
+                                       environment, root / directory, scratch, target, scope, capture=True,
+                                       checkout=root)
+                listings[path] = result
+            result = listings[path]
             if result.returncode:
                 missing.append(f'{package} {target_key} (--list failed: {result.stderr.strip()[-200:]})')
                 continue
             full = [line[:-len(': test')] for line in result.stdout.splitlines() if line.endswith(': test')]
+            if module:
+                # The combined binary lists every module; this key owns only its own.
+                full = [test for test in full if test.startswith(module + '::')]
             listed = {}
             for test in full:
                 listed.setdefault(test.rsplit('::', 1)[-1], []).append(test)

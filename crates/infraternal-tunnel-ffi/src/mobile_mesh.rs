@@ -2,6 +2,7 @@
 
 use crate::{
     TunnelError,
+    diagnostic_log::diag,
     https_carrier::DeviceHttpsCarrier,
     mobile_relay::{self, ActiveRelay},
     packet_flow::{DevicePacketFlow, DevicePacketSettingsOwner},
@@ -351,22 +352,38 @@ impl DeviceMeshSession {
         {
             Ok(control) => control,
             Err(error) => {
-                if admission_close_code(&error).is_some_and(ends_enrollment) {
+                let code = admission_close_code(&error);
+                diag!(
+                    "control stream refused before admission: {}, close code {code:?}",
+                    error.kind()
+                );
+                if code.is_some_and(ends_enrollment) {
+                    diag!("enrollment ended by the server");
                     self.retire(Some(attempt_generation));
                 }
                 return;
             }
         };
+        diag!("control stream admitted");
         // Held until this task ends: dropping it lapses the claim.
         let Some((_guard, claim)) = self.claim() else {
             return;
         };
         let session = Arc::clone(&self);
-        let Ok(Ok(generation)) = spawn_blocking(move || session.attach(&claim)).await else {
-            return;
+        let generation = match spawn_blocking(move || session.attach(&claim)).await {
+            Ok(Ok(generation)) => generation,
+            Ok(Err(error)) => {
+                diag!("node attach failed: {error}");
+                return;
+            }
+            Err(_) => {
+                diag!("node attach worker stopped");
+                return;
+            }
         };
+        diag!("node attached as generation {generation}");
         let on_policy = Arc::new(on_policy);
-        if let Ok(code) = control
+        let outcome = control
             .run_mesh(|action, input| {
                 let session = Arc::clone(&self);
                 let on_policy = Arc::clone(&on_policy);
@@ -382,9 +399,18 @@ impl DeviceMeshSession {
                     Some(reply)
                 }
             })
-            .await
+            .await;
+        match &outcome {
+            Ok(code) => diag!("control stream generation {generation} closed with code {code}"),
+            Err(error) => diag!(
+                "control stream generation {generation} failed: {}",
+                error.kind()
+            ),
+        }
+        if let Ok(code) = outcome
             && ends_enrollment(code)
         {
+            diag!("enrollment ended by the server, close code {code}");
             self.retire(Some(generation));
         }
     }
@@ -491,6 +517,47 @@ impl DeviceMeshSession {
                     sent_bytes: path.sent_bytes,
                 })
                 .collect(),
+        )
+    }
+
+    /// One line describing this session for shared diagnostics: the control generation,
+    /// whether the node runs and which policy it holds, the relay the server offered,
+    /// and whether the relay worker and the physical network are up. Like the peer
+    /// report it never waits for a busy node; it says "busy" instead.
+    pub fn diagnostic_state(&self) -> String {
+        let (generation, claims, retired, flow) =
+            self.state.lock().map_or((0, 0, true, false), |state| {
+                (
+                    state.generation,
+                    state.claims,
+                    state.retired,
+                    state.flow.is_some(),
+                )
+            });
+        let node = match self.node.try_lock() {
+            Ok(node) => match node.as_ref() {
+                Some(mesh) => format!(
+                    "running, policy {:?}, offered relay {:?}",
+                    mesh.node.config().map(|config| config.version),
+                    mesh.relay
+                ),
+                None => "not started".to_owned(),
+            },
+            Err(_) => "busy".to_owned(),
+        };
+        let worker = self
+            .relay_worker
+            .lock()
+            .is_ok_and(|worker| worker.is_some());
+        let active = self
+            .relay_report
+            .lock()
+            .ok()
+            .and_then(|relay| relay.as_ref().map(|relay| relay.name.clone()));
+        format!(
+            "generation {generation} of {claims} claims, retired {retired}, packets {flow}, node {node}, \
+             relay worker {worker}, underlay up {}, active relay {active:?}",
+            *self.relay_underlay.borrow()
         )
     }
 
@@ -605,6 +672,9 @@ impl MobileNode {
                     self.installed = started;
                 }
                 let version = self.node.config().map(|config| config.version);
+                if applied {
+                    diag!("policy version {version:?} applied");
+                }
                 (json!({"applied":applied,"version":version}), applied)
             }
             Request::Status => {
@@ -638,6 +708,12 @@ impl MobileNode {
             Request::Relays(relays) => {
                 ProviderStore::save_relays(&self.directory, &relays).ok()?;
                 self.relay = relay_name(&relays);
+                diag!(
+                    "relay list: {} offered, {} with an HTTPS entrance, chosen {:?}",
+                    relays.relays.len(),
+                    relays.relays.iter().filter(|relay| relay.websocket).count(),
+                    self.relay
+                );
                 (json!({"accepted":true}), false)
             }
             _ => return None,

@@ -1,13 +1,23 @@
 //! Let the platform open an HTTPS relay carrier while Rust owns mutual TLS.
+//!
+//! Every dial gets a number so the diagnostic record can pair what Rust saw (how long
+//! the byte stream lived and how many bytes crossed it) with what the platform saw (the
+//! HTTP status, the WebSocket close code and reason, or the network error). The relay
+//! path drops a failed dial's error, so these two lines are the only account of why a
+//! peer stays on "No path" (#726).
 
-use crate::{TunnelError, https_carrier::CiphertextPipe};
+use crate::{TunnelError, diagnostic_log::diag, https_carrier::CiphertextPipe};
 use infraternal_mesh_node::relay_list::STREAM_PATH;
 use infraternal_plugin_relay::stream::{Carrier, OpenCarrier};
 use std::{
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
+    time::Instant,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
@@ -23,11 +33,16 @@ pub trait DeviceRelayWebSocket: Send + Sync {
     fn open_relay_socket(&self, carrier: Arc<RelayHttpsCarrier>) -> Result<(), TunnelError>;
 }
 
+/// Numbers relay dials for the diagnostic record, starting at 1 in each process.
+static DIALS: AtomicU64 = AtomicU64::new(0);
+
 /// The two bounded byte lanes between a platform WebSocket and inner relay TLS.
 #[derive(uniffi::Object)]
 pub struct RelayHttpsCarrier {
     /// The enrolled HTTPS origin, with the relay route and WebSocket scheme.
     url: String,
+    /// This dial's number in the diagnostic record.
+    dial: u64,
     /// Data for both halves of the TLS stream.
     pipe: CiphertextPipe,
     /// Release the platform pumps when either half ends.
@@ -46,15 +61,27 @@ pub(crate) fn opener(
     Ok(Arc::new(move || {
         let (pipe, stream) = CiphertextPipe::pair();
         let closed = watch::channel(false).0;
+        let dial = DIALS.fetch_add(1, Ordering::Relaxed) + 1;
+        diag!("relay dial {dial} opening {url}");
         let carrier = Arc::new(RelayHttpsCarrier {
             url: url.clone(),
+            dial,
             pipe,
             closed: closed.clone(),
         });
-        let stream = RelayStream { stream, closed };
-        let opened = platform
-            .open_relay_socket(carrier)
-            .map_err(|_| io::ErrorKind::NotConnected);
+        let stream = RelayStream {
+            stream,
+            closed,
+            dial,
+            opened: Instant::now(),
+            read: 0,
+            written: 0,
+            heard: false,
+        };
+        let opened = platform.open_relay_socket(carrier).map_err(|error| {
+            diag!("relay dial {dial} could not start a socket: {error:?}");
+            io::ErrorKind::NotConnected
+        });
         Box::pin(async move {
             opened?;
             Ok(Box::new(stream) as Box<dyn Carrier>)
@@ -68,11 +95,40 @@ struct RelayStream {
     stream: DuplexStream,
     /// Signal the platform even when it is blocked inside a WebSocket send.
     closed: watch::Sender<bool>,
+    /// This dial's number in the diagnostic record.
+    dial: u64,
+    /// When the dial started, for the lifetime in its closing line.
+    opened: Instant,
+    /// Bytes the relay sent, as seen by inner TLS. Zero means nothing came back.
+    read: u64,
+    /// Bytes inner TLS sent towards the relay.
+    written: u64,
+    /// Whether the first incoming chunk has been recorded.
+    heard: bool,
+}
+
+/// The first five bytes in hex: a TLS record header (type, version, length), which tells
+/// a handshake reply (`16`) from an alert (`15`) and holds no secret.
+fn record_header(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .take(5)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl Drop for RelayStream {
+    /// Ends the platform socket and records how far this dial got.
     fn drop(&mut self) {
         self.closed.send_replace(true);
+        diag!(
+            "relay dial {} ended after {} ms: {} bytes in, {} bytes out",
+            self.dial,
+            self.opened.elapsed().as_millis(),
+            self.read,
+            self.written
+        );
     }
 }
 
@@ -82,7 +138,21 @@ impl AsyncRead for RelayStream {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buffer)
+        let before = buffer.filled().len();
+        let polled = Pin::new(&mut self.stream).poll_read(cx, buffer);
+        let arrived = &buffer.filled()[before..];
+        if !self.heard && !arrived.is_empty() {
+            self.heard = true;
+            diag!(
+                "relay dial {} first bytes after {} ms: {} bytes, header {}",
+                self.dial,
+                self.opened.elapsed().as_millis(),
+                arrived.len(),
+                record_header(arrived)
+            );
+        }
+        self.read += arrived.len() as u64;
+        polled
     }
 }
 
@@ -92,7 +162,11 @@ impl AsyncWrite for RelayStream {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, bytes)
+        let polled = Pin::new(&mut self.stream).poll_write(cx, bytes);
+        if let Poll::Ready(Ok(count)) = polled {
+            self.written += count as u64;
+        }
+        polled
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -109,6 +183,22 @@ impl RelayHttpsCarrier {
     /// Return the WebSocket address already bound to the enrollment's public origin.
     pub fn websocket_url(&self) -> String {
         self.url.clone()
+    }
+
+    /// This dial's number, so the platform's journal line matches the Rust record.
+    pub fn dial_number(&self) -> u64 {
+        self.dial
+    }
+
+    /// Records what the platform saw when this dial ended: the HTTP status, the
+    /// WebSocket close code and reason, or the network error. The platform keeps
+    /// secrets out of `outcome`; it holds codes and the server's close reason only.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "The platform passes ownership of its string."
+    )]
+    pub fn note_outcome(&self, outcome: String) {
+        diag!("relay dial {} socket: {outcome}", self.dial);
     }
 
     /// Read the next bounded message. Empty bytes end the platform's send pump.
@@ -171,6 +261,13 @@ mod tests {
             *self.0.lock().unwrap() = Some(carrier);
             Ok(())
         }
+    }
+
+    /// The first-bytes line shows a TLS record header and nothing past it.
+    #[test]
+    fn record_header_shows_five_bytes() {
+        assert_eq!(record_header(&[0x15, 3, 3, 0, 2, 2, 40]), "15 03 03 00 02");
+        assert_eq!(record_header(&[0x16]), "16");
     }
 
     /// A dial timeout or retirement wakes the platform even while its byte pump is blocked.

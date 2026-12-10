@@ -131,6 +131,20 @@ fn revoke_note(servers: &[String]) -> Option<String> {
     }
 }
 
+/// The choices and extra lines one uninstall review shows, gathered so
+/// [`Plan::review_body`] takes them as one value.
+#[derive(Clone, Copy)]
+struct Review<'a> {
+    /// Keep the enrollment and keys instead of deleting them.
+    keep: bool,
+    /// The review runs before an administrator step.
+    sudo: bool,
+    /// The CLI sign-in key file to delete, worded as an action (#802).
+    key_target: Option<&'a str>,
+    /// Notes shown under "Also", after the server step.
+    notes: &'a [String],
+}
+
 impl Plan {
     /// Present a consistent human and JSON review without exposing enrollment material.
     fn preview(&self, keep: bool, sudo: bool) -> CommandResult<Value> {
@@ -147,33 +161,92 @@ impl Plan {
             ));
         }
         let (key_target, key_note) = self.sign_ins.review(keep);
-        targets.extend(key_target);
+        targets.extend(key_target.clone());
         let mut notes = self.notes.clone();
         notes.extend(key_note);
-        let mut body = targets
-            .iter()
-            .map(|target| format!("  {target}"))
-            .collect::<Vec<_>>();
+        let body = self.review_body(
+            &Review {
+                keep,
+                sudo,
+                key_target: key_target.as_deref(),
+                notes: &notes,
+            },
+            std::env::var_os("HOME")
+                .as_deref()
+                .map(std::path::Path::new),
+        );
+        CommandResult::new(
+            "uninstall",
+            CommandState::Pending,
+            if self.system { "Remove the system installation?" } else { "Remove your infraternal installation?" },
+            json!({"system": self.system, "remove": targets, "notes": notes, "keep_state": keep, "administrator_required": sudo}),
+        ).with_body(body)
+    }
+
+    /// The review people read before they agree: what is removed, then what else happens.
+    ///
+    /// Owner-approved layout (#833, Q5): a "Removes" block and an "Also" block, each item
+    /// indented under its heading, paths under the home folder shown with `~`, and the server
+    /// step said as what the command does ("Asks the server to …"). The JSON `remove` list
+    /// keeps its full paths and wording; only this human text changes.
+    fn review_body(&self, review: &Review<'_>, home: Option<&std::path::Path>) -> String {
+        let Review {
+            keep,
+            sudo,
+            key_target,
+            notes,
+        } = *review;
+        let shown = |text: &str| home_relative(text, home);
+        let mut removes: Vec<String> = self.targets.iter().map(|target| shown(target)).collect();
+        let data = shown(&safe_text(&self.data.to_string_lossy()));
+        let mut also = Vec::new();
+        if !self.retired && keep {
+            also.push(format!("Keeps enrollment in {data}"));
+        } else if !self.retired {
+            removes.push(format!("Enrollment and keys in {data}"));
+        }
+        // The JSON names the key step as an action ("Delete the sign-in keys … in …"); the
+        // Removes block lists things, so it shows the same words as a noun (#802, #833).
+        if let Some(target) = key_target {
+            let thing = target.strip_prefix("Delete the ").unwrap_or(target);
+            let mut chars = thing.chars();
+            if let Some(first) = chars.next() {
+                removes.push(shown(&format!(
+                    "{}{}",
+                    first.to_uppercase(),
+                    chars.as_str()
+                )));
+            }
+        }
         if !self.retired {
             // Name the server when the enrollment says which one (#794).
             let server = self
                 .server
                 .as_deref()
                 .map_or_else(|| "the server".to_owned(), safe_text);
-            body.push(format!(
-                "Ask {server} to retire this host and end its remote sessions."
+            also.push(format!(
+                "Asks {server} to retire this host and end its remote sessions."
             ));
         }
-        body.extend(notes.iter().cloned());
+        also.extend(notes.iter().map(|note| shown(note)));
         if sudo {
-            body.push("Administrator access stops the system service and removes its files and network settings.".into());
+            also.push("Administrator access stops the system service and removes its files and network settings.".to_owned());
         }
-        CommandResult::new(
-            "uninstall",
-            CommandState::Pending,
-            if self.system { "Remove the system installation?" } else { "Remove your infraternal installation?" },
-            json!({"system": self.system, "remove": targets, "notes": notes, "keep_state": keep, "administrator_required": sudo}),
-        ).with_body(body.join("\n"))
+        let block = |heading: &str, items: &[String]| {
+            let mut text = format!("{heading}\n");
+            for line in items.iter().flat_map(|item| item.lines()) {
+                text.push_str("  ");
+                text.push_str(line);
+                text.push('\n');
+            }
+            text
+        };
+        let mut body = block("Removes", &removes);
+        if !also.is_empty() {
+            body.push('\n');
+            body.push_str(&block("Also", &also));
+        }
+        body
     }
 
     /// Identify the reviewed directory so a replacement cannot be selected after sudo.
@@ -251,7 +324,8 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
     if !json {
         print(&preview, false, true);
     }
-    if !yes && !confirm(&mut io::stdin().lock(), &mut io::stderr().lock()) {
+    let style = infraternal_plugin_api::present::OutputStyle::detect(io::stderr().is_terminal());
+    if !yes && !confirm(&mut io::stdin().lock(), &mut io::stderr().lock(), style) {
         return emit(
             CommandResult::new(
                 "uninstall",
@@ -272,14 +346,21 @@ pub(crate) fn run(matches: &clap::ArgMatches, json: bool) -> ExitCode {
     execute(&plan, keep, json)
 }
 
-/// Enter keeps the install. This is the only destructive confirmation.
-fn confirm(input: &mut impl io::BufRead, output: &mut impl Write) -> bool {
+/// Enter keeps the install. This is the only destructive confirmation; the word to type is
+/// shown in the failure color on a color terminal.
+fn confirm(
+    input: &mut impl io::BufRead,
+    output: &mut impl Write,
+    style: infraternal_plugin_api::present::OutputStyle,
+) -> bool {
     let mut answer = String::new();
-    write!(
-        output,
-        "Type Remove to uninstall, or press Enter to keep it. "
-    )
-    .is_ok()
+    let prompt = infraternal_plugin_api::present::typed_word_question(
+        "Type Remove to uninstall, or press Enter to keep it.",
+        "Remove",
+        style.unicode,
+        style.color,
+    );
+    output.write_all(prompt.as_bytes()).is_ok()
         && output.flush().is_ok()
         && input.read_line(&mut answer).is_ok()
         && answer.trim().eq_ignore_ascii_case("remove")
@@ -556,7 +637,7 @@ fn server_next_step(retirement: crate::remote::LocalRetirement) -> Option<&'stat
 
 /// The machine-readable facts of a finished removal. `notes` are the review's own
 /// sentences about what stays for the person to act on: kept macOS permissions with
-/// the commands that remove them, a shell PATH line, files left in place.
+/// where to turn them off, a shell PATH line, files left in place.
 fn removal_data(host: &str, server: bool, left: &[String], notes: &[String]) -> Value {
     let mut data =
         json!({"host_id": host, "server_retired": server, "remaining": left, "notes": notes});
@@ -575,8 +656,11 @@ const CAPTURE_APP_ID: &str = "com.infraternal.desktop.helper";
 /// What uninstall leaves in macOS's own privacy records (#615): deleting the capture app does not
 /// remove the Screen Recording and Accessibility permissions given to it, so a later install of
 /// the same signed app has them again without a new prompt. Owner decision (2026-11-29, #615):
-/// uninstall tells the person which permissions stay and how to remove them (the System Settings
-/// path and the exact `tccutil` commands), and never removes them itself. The text is in
+/// uninstall tells the person which permissions stay and how to remove them, and never removes
+/// them itself. The way to remove them is the System Settings path only: `tccutil reset <service>
+/// <bundle id>` resolves the bundle id through the installed app, so once uninstall has deleted it
+/// the command fails with "No such bundle identifier" (JSCREEN-E2E, #580), and `tccutil reset
+/// <service>` without an id would clear every app's permission. The text is in
 /// Simplified Technical English: short sentences, one instruction each, active voice. Plain text,
 /// the same in the review and in the result.
 fn retained_approvals() -> String {
@@ -587,7 +671,7 @@ fn retained_approvals() -> String {
 /// [`retained_approvals`] for one major version of macOS.
 fn retained_approvals_for(major: Option<u32>) -> String {
     // The pane is named as this Mac shows it; macOS 27 renamed it (J1412, #580). The
-    // permission itself, and the `tccutil` word, stay Accessibility.
+    // permission itself stays Accessibility.
     let pane = if major.is_some_and(|major| major >= 27) {
         "Device Control and Data Access"
     } else {
@@ -597,10 +681,7 @@ fn retained_approvals_for(major: Option<u32>) -> String {
         "macOS keeps the Screen Recording and Accessibility permissions for InfraternalCaptureHelper.\n\
          To remove them, open System Settings > Privacy & Security.\n\
          In Screen & System Audio Recording, turn off InfraternalCaptureHelper.\n\
-         In {pane}, turn off InfraternalCaptureHelper.\n\
-         Or run these commands in Terminal:\n  \
-         tccutil reset ScreenCapture {CAPTURE_APP_ID}\n  \
-         tccutil reset Accessibility {CAPTURE_APP_ID}"
+         In {pane}, turn off InfraternalCaptureHelper."
     )
 }
 
@@ -621,6 +702,20 @@ fn paths(targets: impl IntoIterator<Item = PathBuf>) -> Vec<String> {
         .into_iter()
         .map(|file| safe_text(&file.to_string_lossy()))
         .collect()
+}
+
+/// Show a path under the home folder as `~/…` for people; anything else is unchanged.
+fn home_relative(text: &str, home: Option<&std::path::Path>) -> String {
+    let Some(home) = home
+        .and_then(|home| home.to_str())
+        .filter(|home| home.len() > 1)
+    else {
+        return text.to_owned();
+    };
+    match text.strip_prefix(home.trim_end_matches('/')) {
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => text.to_owned(),
+    }
 }
 
 /// Preserve printable path characters while escaping terminal control characters.
@@ -941,10 +1036,121 @@ mod tests {
     /// Closing stdin, Enter, or a mistyped answer leaves the installation in place.
     #[test]
     fn confirmation_requires_the_remove_verb() {
+        use infraternal_plugin_api::present::{ColorDepth, OutputStyle, ProgressMode};
+        let plain = OutputStyle {
+            unicode: false,
+            color: ColorDepth::None,
+            hyperlinks: false,
+            progress: ProgressMode::Off,
+        };
         for answer in ["", "\n", "yes\n", "remove system\n"] {
-            assert!(!confirm(&mut answer.as_bytes(), &mut Vec::new()));
+            assert!(!confirm(&mut answer.as_bytes(), &mut Vec::new(), plain));
         }
-        assert!(confirm(&mut "Remove\n".as_bytes(), &mut Vec::new()));
+        let mut prompt = Vec::new();
+        assert!(confirm(&mut "Remove\n".as_bytes(), &mut prompt, plain));
+        assert_eq!(
+            String::from_utf8_lossy(&prompt),
+            "Type Remove to uninstall, or press Enter to keep it. "
+        );
+        // A color terminal shows the word to type in the failure color (#833).
+        let mut prompt = Vec::new();
+        let colored = OutputStyle {
+            unicode: true,
+            color: ColorDepth::Ansi16,
+            ..plain
+        };
+        assert!(!confirm(&mut "\n".as_bytes(), &mut prompt, colored));
+        assert!(String::from_utf8_lossy(&prompt).contains("\u{1b}[91mRemove\u{1b}[0m"));
+    }
+
+    /// The review groups what is removed and what else happens, with home paths as `~`
+    /// (#833, Q5); JSON keeps the full paths.
+    #[test]
+    fn review_groups_removals_and_shortens_home_paths() {
+        let mut plan = Plan {
+            system: false,
+            host: None,
+            base: "/Users/a/Library/Application Support/infraternal".into(),
+            anchor: None,
+            data: "/Users/a/Library/Application Support/infraternal/agent".into(),
+            targets: vec![
+                "/Users/a/Library/LaunchAgents/agent.plist".into(),
+                "Mesh tunnel and its routes, if active".into(),
+                "/Users/ab/elsewhere".into(),
+            ],
+            notes: vec![
+                "If your shell configuration includes this PATH line, remove it.\n  export PATH=x"
+                    .into(),
+            ],
+            retired: false,
+            server: None,
+            sign_ins: SignIns::None,
+            #[cfg(target_os = "linux")]
+            linux_up: false,
+        };
+        let home = Some(std::path::Path::new("/Users/a"));
+        let review = |keep: bool| Review {
+            keep,
+            sudo: false,
+            key_target: None,
+            notes: &[],
+        };
+        assert_eq!(
+            plan.review_body(
+                &Review {
+                    notes: &plan.notes,
+                    ..review(false)
+                },
+                home
+            ),
+            concat!(
+                "Removes\n",
+                "  ~/Library/LaunchAgents/agent.plist\n",
+                "  Mesh tunnel and its routes, if active\n",
+                "  /Users/ab/elsewhere\n",
+                "  Enrollment and keys in ~/Library/Application Support/infraternal/agent\n",
+                "\n",
+                "Also\n",
+                "  Asks the server to retire this host and end its remote sessions.\n",
+                "  If your shell configuration includes this PATH line, remove it.\n",
+                "    export PATH=x\n",
+            )
+        );
+        assert!(plan.review_body(&review(true), None).contains(
+            "Also\n  Keeps enrollment in /Users/a/Library/Application Support/infraternal/agent\n"
+        ));
+        let preview = plan.preview(false, false);
+        assert_eq!(
+            preview.data["remove"][0],
+            "/Users/a/Library/LaunchAgents/agent.plist"
+        );
+
+        // The CLI sign-in key file (#802) is listed as a thing under Removes, with `~`; the
+        // JSON keeps the action wording. A known server is named in the server step (#794).
+        plan.server = Some("https://infra.example".into());
+        plan.sign_ins = SignIns::Stored(crate::sign_in::StoredSignIns {
+            path: "/Users/a/.config/infraternal/credentials.json".into(),
+            servers: vec!["https://infra.example".to_owned()],
+        });
+        let preview = plan.preview(false, false);
+        let body = preview.body.unwrap_or_default();
+        assert!(
+            body.contains("  Sign-in keys for https://infra.example in ~/.config/infraternal/credentials.json\n")
+                || body.contains("  Sign-in keys for https://infra.example in /Users/a/.config/infraternal/credentials.json\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains("  Asks https://infra.example to retire this host"),
+            "{body}"
+        );
+        assert!(
+            body.contains("  https://infra.example keeps listing this device's sign-in key"),
+            "{body}"
+        );
+        assert!(preview.data["remove"]
+            .as_array()
+            .is_some_and(|remove| remove.iter().any(|item| item
+                == "Delete the sign-in keys for https://infra.example in /Users/a/.config/infraternal/credentials.json")));
     }
 
     /// Stored sign-in keys are listed for removal with where to revoke them, or kept by
@@ -1154,13 +1360,13 @@ mod tests {
         };
         let body = plan.preview(false, false).body.unwrap_or_default();
         assert!(
-            body.contains("Ask https://infra.example.org to retire this host"),
+            body.contains("Asks https://infra.example.org to retire this host"),
             "{body}"
         );
         plan.server = None;
         let body = plan.preview(false, false).body.unwrap_or_default();
         assert!(
-            body.contains("Ask the server to retire this host"),
+            body.contains("Asks the server to retire this host"),
             "{body}"
         );
     }
@@ -1228,8 +1434,9 @@ mod tests {
     }
 
     /// Uninstall tells which macOS permissions stay and how to remove them (#615, owner decision
-    /// 2026-11-29): the System Settings path and both exact `tccutil` commands, in Simplified
-    /// Technical English (one instruction per line, no sentence over 20 words).
+    /// 2026-11-29): the System Settings path, in Simplified Technical English (one instruction
+    /// per line, no sentence over 20 words). It offers no `tccutil` command: with the app gone,
+    /// `tccutil reset <service> <bundle id>` fails with "No such bundle identifier" (#580).
     #[test]
     fn retained_approvals_name_the_app_and_how_to_remove_them() {
         let note = retained_approvals_for(Some(26));
@@ -1241,10 +1448,10 @@ mod tests {
             note.contains("In Screen & System Audio Recording, turn off InfraternalCaptureHelper.")
         );
         assert!(note.contains("In Accessibility, turn off InfraternalCaptureHelper."));
-        assert!(note.contains("\n  tccutil reset ScreenCapture com.infraternal.desktop.helper\n"));
-        assert!(note.ends_with("\n  tccutil reset Accessibility com.infraternal.desktop.helper"));
+        assert!(note.ends_with("In Accessibility, turn off InfraternalCaptureHelper."));
+        assert!(!note.contains("tccutil"), "{note}");
         assert!(!note.chars().any(|c| c.is_control() && c != '\n'));
-        for line in note.lines().filter(|line| !line.starts_with("  tccutil")) {
+        for line in note.lines() {
             assert!(
                 line.split_whitespace().count() <= 20,
                 "too long for STE: {line}"

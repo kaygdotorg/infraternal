@@ -781,12 +781,17 @@ pub(crate) fn print_action_approval(server: &Url, fragment: &str, reply: &Value)
     if reply["approval_url"].as_str() != Some(link.as_str()) {
         return None;
     }
-    eprintln!(
-        "Approval needed. Open this link and confirm with your passkey:\n{link}\nCode {code}"
+    let terminal = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    eprint!(
+        "{}",
+        crate::cli::output::render_approval(
+            "Approval needed. Open this link and confirm with your passkey.",
+            link.as_str(),
+            &[("Code", code.to_owned())],
+            crate::cli::output::RenderOptions::detect(terminal),
+        )
     );
-    if std::io::IsTerminal::is_terminal(&std::io::stderr())
-        && let Some(qr) = sign_in::terminal_qr(link.as_str())
-    {
+    if terminal && let Some(qr) = sign_in::terminal_qr(link.as_str()) {
         eprintln!("{qr}");
     }
     Some(())
@@ -989,7 +994,16 @@ fn confirm_removal(review: &Value, yes: bool, json_output: bool) -> bool {
     if json_output || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return false;
     }
-    eprint!("{label}? Type yes to confirm: ");
+    let style = infraternal_plugin_api::present::OutputStyle::detect(true);
+    eprint!(
+        "{}",
+        infraternal_plugin_api::present::typed_word_question(
+            &format!("{label}? Type yes to confirm:"),
+            "yes",
+            style.unicode,
+            style.color,
+        )
+    );
     if std::io::stderr().flush().is_err() {
         return false;
     }

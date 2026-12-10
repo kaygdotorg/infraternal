@@ -443,6 +443,8 @@ pub enum CliHandler {
     SshAskpass,
     /// Start the SSH shell through the owned session shim.
     SshSession,
+    /// Check, and on a terminal guide, the macOS permissions infraternal uses (D238).
+    Permissions,
 }
 
 /// Example invocation and its user-facing result.

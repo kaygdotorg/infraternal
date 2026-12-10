@@ -1649,7 +1649,132 @@ func aRestartedRelayAcceptsItsFirstPath() async {
 }
 
 /// Every test, by the behaviour it protects.
+/// The key row's keys send what a shell expects.
+func terminalKeysSendShellBytes() async {
+    report.expect(TerminalKey.escape.bytes == Data([0x1b]), "esc sends ESC")
+    report.expect(TerminalKey.tab.bytes == Data([0x09]), "tab sends HT")
+    report.expect(TerminalKey.up.bytes == Data("\u{1b}[A".utf8), "up is ESC [ A")
+    report.expect(TerminalKey.left.bytes == Data("\u{1b}[D".utf8), "left is ESC [ D")
+    report.expect(TerminalKey.control.bytes == nil && TerminalKey.paste.bytes == nil, "acting keys send nothing")
+    for key in TerminalKey.allCases {
+        report.expect((key.word == nil) != (key.symbol == nil), "\(key.label) shows a word or a symbol, not both")
+    }
+}
+
+/// ctrl and opt arm for one key, lock on a second tap and release on a third.
+func terminalModifiersArmLockAndRelease() async {
+    var held = TerminalModifiers()
+    held.control = held.control.tapped
+    report.expect(held.apply(Data("c".utf8)) == Data([0x03]), "ctrl c is ETX")
+    report.expect(held.control == .off, "an armed ctrl releases after one key")
+    report.expect(held.apply(Data("c".utf8)) == Data("c".utf8), "a released ctrl sends the letter")
+    held.control = held.control.tapped.tapped
+    report.expect(held.control == .locked, "a second tap locks ctrl")
+    report.expect(held.apply(Data("D".utf8)) == Data([0x04]), "locked ctrl D is EOT, either case")
+    report.expect(held.apply(Data("[".utf8)) == Data([0x1b]), "ctrl [ is ESC")
+    report.expect(held.apply(Data(" ".utf8)) == Data([0x00]), "ctrl space is NUL")
+    report.expect(held.apply(Data("1".utf8)) == Data("1".utf8), "ctrl leaves a digit as typed")
+    report.expect(held.apply(Data("\u{1b}[A".utf8)) == Data("\u{1b}[A".utf8), "ctrl leaves a sequence whole")
+    report.expect(held.control == .locked, "a locked ctrl stays locked")
+    held.control = held.control.tapped
+    report.expect(held.control == .off, "a third tap releases ctrl")
+    held.option = held.option.tapped
+    report.expect(held.apply(Data("b".utf8)) == Data([0x1b, 0x62]), "opt b is ESC b")
+    report.expect(held.option == .off, "an armed opt releases after one key")
+    held.control = .armed
+    held.option = .armed
+    report.expect(held.apply(Data("x".utf8)) == Data([0x1b, 0x18]), "ctrl+opt x is ESC then CAN")
+}
+
+/// The engine's colour codes become the theme's colours, the 256-colour palette and
+/// direct colours, with inverse and faint applied.
+func terminalColoursResolveTheEnginesCodes() async {
+    let red = SIMD4<Float>(1, 0, 0, 1), page = SIMD4<Float>(0, 0, 0, 1), ink = SIMD4<Float>(1, 1, 1, 1)
+    let colours = TerminalColours(ink: ink, page: page, ansi: [page, red] + Array(repeating: ink, count: 14))
+    report.expect(TerminalColours.packed(red) == 0xff00_00ff, "red packs with red in the low byte")
+    report.expect(colours.foreground(0) == TerminalColours.packed(ink), "a default foreground is the ink")
+    report.expect(colours.background(0) == 0, "a default background stays clear")
+    report.expect(colours.foreground(0x0100_0001) == TerminalColours.packed(red), "palette 1 is the theme's red")
+    report.expect(colours.foreground(0x0100_0010) == 0xff00_0000, "palette 16 is the cube's black")
+    report.expect(colours.foreground(0x0100_00e7) == 0xffff_ffff, "palette 231 is the cube's white")
+    report.expect(colours.foreground(0x0100_00e8) == 0xff08_0808, "palette 232 starts the grey ramp at 8")
+    report.expect(colours.foreground(0x0212_3456) == 0xff56_3412, "a direct colour keeps its RGB")
+    report.expect(colours.background(0x0300_0000) == TerminalColours.packed(ink), "an inverse default fill is the ink")
+    report.expect(colours.foreground(0x0300_0000) == TerminalColours.packed(page), "inverse default text is the page")
+    report.expect(colours.foreground(0x1100_0001) == 0x8000_00ff, "faint red keeps its colour at half opacity")
+    report.expect(TerminalColours.fallback.palette.count == 256, "the fallback has a full palette")
+}
+
+/// Diagnostics never carry a key, token, invitation or certificate, and keep the facts
+/// that explain a stall: step names, times, addresses, host ids and relay names (#726).
+func diagnosticsRedactSecrets() async {
+    let wireGuardKey = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk="
+    let token = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlLWJ5dGVz"
+    let pem = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUX1\n-----END CERTIFICATE-----"
+    let secrets = [
+        "peer key \(wireGuardKey) installed",
+        "Authorization: Bearer \(token)",
+        "{\"invitation\":\"{\\\"code\\\":\\\"hunter2\\\"}\",\"status\":\"ok\"}",
+        "open https://test.ssh.kayg.org/remote/approve?request=Zm9vYmFy&match=apple#later",
+        "saved keyHandle=AQIDBAUGBwgJ",
+        "server sent \(pem) then closed",
+        "session_token: abc123 next",
+        "fingerprint 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    ]
+    let leaked = ["hunter2", "Zm9vYmFy", "AQIDBAUGBwgJ", "MIIBszCCAVmgAwIBAgIUX1", "abc123", "9f86d081", "apple", "later",
+                  String(wireGuardKey.prefix(12)), String(token.prefix(12))]
+    for line in secrets {
+        let clean = Redaction.scrub(line)
+        for secret in leaked where clean.contains(secret) {
+            report.expect(false, "a secret survived: \(clean)")
+        }
+        report.expect(clean.contains(Redaction.mark), "a secret is marked as removed: \(clean)")
+    }
+    let kept = [
+        "end join.server 812 ms ok",
+        "peer 7f1c2a9e-4b3d-4c2a-9d1e-0a1b2c3d4e5f endpoint 203.0.113.7:443 handshake 12 s",
+        "relay chosen relay-ssh-kayg-org over infraternal-device-relay",
+        "control open failed after 30012 ms: Network",
+        "https://test.ssh.kayg.org/remote/device",
+    ]
+    for line in kept {
+        report.expect(Redaction.scrub(line) == line, "a plain fact is kept whole: \(Redaction.scrub(line))")
+    }
+}
+
+/// The journal stores redacted, timestamped lines, times each step once and keeps its
+/// newest half when it grows past its limit (#726).
+func diagnosticJournalKeepsTimedRedactedLines() async {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "journal-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    var echoed: [String] = []
+    let journal = DiagnosticJournal(file: directory.appending(path: "tunnel.log"), limit: 4096) { echoed.append($0) }
+    let phase = journal.begin("join.server", "attempt 1")
+    phase.end("refused 403")
+    phase.end("again")
+    journal.note("token=s3cr3t-value")
+    let text = journal.contents()
+    report.expect(text.contains("begin join.server attempt 1"), "a step's start is logged")
+    report.expect(text.contains("end join.server ") && text.contains(" ms refused 403"), "a step's end has its time and outcome")
+    report.expect(!text.contains("again"), "a step ends once")
+    report.expect(!text.contains("s3cr3t") && !echoed.joined().contains("s3cr3t"), "a secret never reaches the file or the system log")
+    report.expect(text.split(separator: "\n").allSatisfy { $0.first?.isNumber == true }, "every line starts with its time")
+    for index in 0..<200 { journal.note("line \(index) of filler to pass the limit") }
+    let size = (try? FileManager.default.attributesOfItem(atPath: journal.file.path)[.size] as? Int) ?? 0
+    report.expect(size <= 4096, "the journal stays under its limit, at \(size) bytes")
+    let after = journal.contents()
+    report.expect(after.contains("line 199 "), "the newest lines are kept")
+    report.expect(!after.contains("begin join.server"), "the oldest lines are dropped")
+    report.expect(after.first?.isNumber == true, "the cut falls on a line boundary")
+}
+
+/// Every test this runner executes, by name, in order.
 let tests: [(String, () async -> Void)] = [
+    ("diagnostics redact secrets", diagnosticsRedactSecrets),
+    ("the diagnostic journal keeps timed, redacted lines", diagnosticJournalKeepsTimedRedactedLines),
+    ("terminal keys send shell bytes", terminalKeysSendShellBytes),
+    ("terminal colours resolve the engine's codes", terminalColoursResolveTheEnginesCodes),
+    ("terminal modifiers arm, lock and release", terminalModifiersArmLockAndRelease),
     ("a restarted relay accepts its first path", aRestartedRelayAcceptsItsFirstPath),
     ("peer facts keep their units", peerFactsKeepTheirUnits),
     ("diagnostics reports the idle interval", diagnosticsReportsTheIdleInterval),

@@ -1,6 +1,6 @@
 //! Checks that exact infraternal table names define product ownership, D386, #173.
 #![cfg(all(feature = "agent", feature = "test-support", target_os = "linux"))]
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use infraternal_plugin_mesh::{
     firewall::Firewall,

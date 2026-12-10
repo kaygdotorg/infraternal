@@ -25,6 +25,8 @@ const LAST_NATIVE_STREAM: u32 = 127;
 const MAX_HOST_INVENTORY: usize = 4096;
 /// Bound session snapshot JSON payloads on control subscription 1.
 const MAX_SESSIONS_EVENT_BYTES: usize = 64 * 1024;
+/// The subscription that carries the account's canvas document and its look (A1, #726).
+const LOOK_SUBSCRIPTION: u32 = 2;
 /// Bound the number of session IDs accepted in one session snapshot.
 const MAX_SESSION_IDS: usize = 512;
 /// Server-enforced resize bounds, validated before emitting a Resize frame.
@@ -112,6 +114,12 @@ pub enum TerminalEvent {
     OpenRefused,
     /// The socket must be reopened, possibly after checking session authority.
     Disconnected,
+    /// The account's look changed, or arrived for the first time on this connection.
+    Look {
+        /// What the app draws from it, or `None` when the account has no look this
+        /// version can read: the app then shows the D390 defaults.
+        look: Option<crate::look::AccountLook>,
+    },
 }
 
 /// Frames to send and state changes to apply after one core operation.
@@ -629,6 +637,15 @@ impl State {
                 )?;
                 host_page(None, update)?;
                 self.attach(update)?;
+                // The look rides on the same connection, after the terminal's own work, so
+                // a signed-in app follows the account's Appearance without a second socket.
+                update.push(
+                    0,
+                    &Frame::Subscribe {
+                        sub_id: LOOK_SUBSCRIPTION,
+                        filter_json: br#"{"topic":"canvas.layout"}"#,
+                    },
+                )?;
             }
             Frame::Result {
                 call_id: HOST_LIST_CALL,
@@ -660,6 +677,16 @@ impl State {
                         ids.push(uuid(&id)?.to_string());
                     }
                     update.events.push(TerminalEvent::Sessions { ids });
+                }
+            }
+            // Layout edits, error events and oversized events are ignored; the look is
+            // never a reason to drop the terminal's connection.
+            Frame::Event {
+                sub_id: LOOK_SUBSCRIPTION,
+                event_json,
+            } if self.welcomed => {
+                if let crate::look::Heard::Look(look) = crate::look::from_event(event_json) {
+                    update.events.push(TerminalEvent::Look { look });
                 }
             }
             Frame::Pong { nonce, .. } if self.welcomed => {
@@ -1312,6 +1339,105 @@ mod tests {
             [Some(1), Some(2), Some(4), Some(8), None]
         );
         assert!((0..5).all(|n| terminal_retry_delay(n, false).is_none()));
+    }
+
+    /// Welcome also subscribes to the account's canvas document; a look in it becomes a
+    /// Look update, and a refusal or a layout edit on that subscription keeps the
+    /// connection (A1, #726).
+    #[test]
+    fn the_look_subscription_never_drops_the_connection() {
+        let client = TerminalClient::new();
+        client.connect().unwrap();
+        let welcomed = welcome(&client, 1);
+        let mut subscribe = Vec::new();
+        encode_muxed_frame_into(
+            0,
+            &Frame::Subscribe {
+                sub_id: LOOK_SUBSCRIPTION,
+                filter_json: br#"{"topic":"canvas.layout"}"#,
+            },
+            &mut subscribe,
+        )
+        .unwrap();
+        assert!(welcomed.messages.contains(&subscribe));
+
+        let look = serde_json::json!({"type": "canvas.layout.snapshot", "revision": 1, "initialized": true,
+            "document": {"look": {"v": 1, "selected": "t", "uiSizeBase": 1, "themeChosen": true,
+                "basics": {"colors": "nord", "font": "maple", "uiSize": 100},
+                "themes": [{"id": "t", "name": "T", "tint": 75, "blur": 25, "grain": 0, "font": "maple",
+                    "colors": "nord", "uiSize": 100, "background": "aurora", "customSolid": "#000000",
+                    "custom": {"stops": ["#000000", "#ffffff"], "angle": 90}}]}}})
+        .to_string();
+        let read = receive(
+            &client,
+            0,
+            &Frame::Event {
+                sub_id: LOOK_SUBSCRIPTION,
+                event_json: look.as_bytes(),
+            },
+        );
+        assert!(matches!(
+            read.events.as_slice(),
+            [TerminalEvent::Look { look: Some(look) }] if look.colors == "nord" && look.background == "aurora"
+        ));
+
+        for ignored in [
+            &br#"{"type":"error","error":"invalid canvas operation"}"#[..],
+            br#"{"type":"canvas.layout.operation","revision":2,"intent":{"type":"view.add"}}"#,
+            b"{",
+        ] {
+            let update = receive(
+                &client,
+                0,
+                &Frame::Event {
+                    sub_id: LOOK_SUBSCRIPTION,
+                    event_json: ignored,
+                },
+            );
+            assert!(
+                update.events.is_empty(),
+                "a look event must never disconnect"
+            );
+        }
+
+        // A document without a look means the defaults, never the last account's look.
+        let bare = receive(
+            &client,
+            0,
+            &Frame::Event {
+                sub_id: LOOK_SUBSCRIPTION,
+                event_json: br#"{"type":"canvas.layout.snapshot","document":{"views":[]}}"#,
+            },
+        );
+        assert!(matches!(
+            bare.events.as_slice(),
+            [TerminalEvent::Look { look: None }]
+        ));
+
+        // Every Welcome, a resumed one too, subscribes again: the server forgets
+        // subscriptions with the old connection.
+        client.disconnect().unwrap();
+        client.connect().unwrap();
+        assert!(welcome(&client, 1).messages.contains(&subscribe));
+    }
+
+    /// A look event before Welcome is a protocol error, the same as the sessions topic.
+    #[test]
+    fn a_look_event_before_welcome_disconnects() {
+        let client = TerminalClient::new();
+        client.connect().unwrap();
+        let early = receive(
+            &client,
+            0,
+            &Frame::Event {
+                sub_id: LOOK_SUBSCRIPTION,
+                event_json: br#"{"type":"canvas.layout.snapshot","document":{"views":[]}}"#,
+            },
+        );
+        assert!(matches!(
+            early.events.as_slice(),
+            [TerminalEvent::Disconnected]
+        ));
     }
 
     /// Control subscription 1 requires Welcome, ignores non-snapshot events without wiping

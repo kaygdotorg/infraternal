@@ -25,7 +25,7 @@ use std::{
 };
 
 /// Independent route-table observer, shared with the fallback regression.
-#[path = "support/route_inventory.rs"]
+#[path = "../support/route_inventory.rs"]
 mod route_inventory;
 
 // Each route falls outside one ownership boundary; none may be retired.

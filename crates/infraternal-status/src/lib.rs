@@ -483,7 +483,8 @@ fn trusted_path_chain(path: &Path, boundary: &Path, expected_owner: u32, masked:
             symlink,
             device,
             expected_owner,
-        ) {
+        ) && !is_nix_store(current, metadata.uid(), metadata.mode(), expected_owner)
+        {
             return false;
         }
         if current == boundary {
@@ -494,6 +495,27 @@ fn trusted_path_chain(path: &Path, boundary: &Path, expected_owner: u32, masked:
         };
         current = parent;
     }
+}
+
+/// Whether `path` is NixOS's store folder in its safe shape: `/nix/store` itself, a directory
+/// owned by the expected owner (root) with the sticky bit set (#795).
+///
+/// The NixOS module's units live in the store (`/etc/systemd/system` is a link there), and the
+/// store folder is `root:nixbld 1775`: the build users' group may add entries. The sticky bit
+/// means only an entry's owner may rename or remove it, and store entries are root's and
+/// read-only. So a group member can't swap a unit that root's chain already resolved through,
+/// and every entry below the store is still checked the ordinary way. Only this one folder is
+/// excused, by its exact path; any other group- or world-writable folder still fails. The
+/// excuse holds only for a chain root must own (`expected_owner` 0): the store is root's, so
+/// it never vouches for a chain an ordinary account should own.
+#[cfg(unix)]
+fn is_nix_store(path: &Path, owner: u32, mode: u32, expected_owner: u32) -> bool {
+    path == Path::new("/nix/store")
+        && expected_owner == 0
+        && owner == expected_owner
+        && mode & 0o170_000 == 0o040_000
+        && mode & 0o1000 != 0
+        && mode & 0o002 == 0
 }
 
 /// Check one source entry's owner and write bits, ignoring symlink mode bits.

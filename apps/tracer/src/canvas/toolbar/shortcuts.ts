@@ -22,7 +22,7 @@ import { canvasModifierKeys } from "../camera/canvas-wheel-modifier";
 const viewCombo = (n: number): Combo => platformCombo({ code: `Digit${n}`, mod: true }, { code: `Digit${n}`, mod: true, shift: true });
 
 /** `text · keys` for a palette hint, or just `text` where no hardware keyboard is likely (a phone shows no key hints). */
-export const hintWithKeys = (text: string, keys: string): string => (keys && keyboardLikely() ? (text ? `${text} · ${keys}` : keys) : text);
+export const hintWithKeys = (text: string, keys: string): string => (keys && keyboardLikely() ? (text ? `${text}, ${keys}` : keys) : text);
 
 /** The current key combination of a shortcut as text ("" when unbound). */
 export const bindingText = (id: string): string => {

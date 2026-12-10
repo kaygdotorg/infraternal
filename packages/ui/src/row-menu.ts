@@ -235,7 +235,6 @@ export function attachRowMenu(host: HTMLElement, source: RowMenuSource): RowMenu
   const { signal } = events;
   let swipe: Swipe | undefined;
   let menu: { close(how: "keyboard" | "pointer"): void } | undefined;
-  let menuRow: HTMLElement | undefined;
   let confirm: { close(restore?: boolean): void } | undefined;
   /** A drag, a long press or a wheel gesture that just ended must not become a click on the row. */
   let swallowClickUntil = 0;
@@ -271,7 +270,13 @@ export function attachRowMenu(host: HTMLElement, source: RowMenuSource): RowMenu
     });
   };
 
-  const closeMenu = (how: "keyboard" | "pointer" = "pointer"): void => { menu?.close(how); };
+  /**
+   * Counts menu requests. The menu's code arrives a promise turn after `open` asks for it; a close (or a newer open) in
+   * that gap moves the count on, so the late answer sees it is stale and draws nothing. Without it a list that emptied
+   * meanwhile (a vault locking) would still get a menu whose actions hold its old rows' values.
+   */
+  let menuTurn = 0;
+  const closeMenu = (how: "keyboard" | "pointer" = "pointer"): void => { menuTurn += 1; menu?.close(how); };
 
   const open = (row: HTMLElement, how: "keyboard" | "pointer", at?: { x: number; y: number }): void => {
     const actions = source.actions(row);
@@ -281,14 +286,17 @@ export function attachRowMenu(host: HTMLElement, source: RowMenuSource): RowMenu
     const anchor = anchorOf(row);
     const box = row.getBoundingClientRect();
     const point = at ?? { x: box.left + Math.min(40, box.width / 2), y: box.bottom - 2 };
+    const turn = menuTurn;
     void import("./window-menu.on-demand").then((m) => {
+      if (turn !== menuTurn || signal.aborted || !row.isConnected) return;
       const popover = m.openWindowMenu(source.stage, anchor, actions.map((a) => ({
         id: a.id, label: a.label, icon: a.icon, ...(a.danger ? { danger: true } : {}),
         run: (event) => perform(row, a, event?.detail === 0 ? "keyboard" : how),
-      })), how, () => { if (menuRow === row) { menu = undefined; menuRow = undefined; } },
+      // Only this menu's own close forgets the handle: a menu reopened on the same row replaces it while this one still
+      // fades out, and a fade that ended later must not forget the newer one (it would then outlive a lock or a dispose).
+      })), how, () => { if (menu === popover) menu = undefined; },
       { label: "Row actions", hug: true, align: "start", maxWidth: 260, at: point });
       menu = popover;
-      menuRow = row;
     });
   };
 
@@ -481,9 +489,18 @@ export function attachRowMenu(host: HTMLElement, source: RowMenuSource): RowMenu
     closeSwipe();
   }, { signal, capture: true });
 
+  /**
+   * Forgets a press or wheel gesture still under way. Its timers hold the row they started on: left running after a close,
+   * a long press due later would still ask that row for its actions and close a menu opened since.
+   */
+  const dropGestures = (): void => {
+    if (touch) { window.clearTimeout(touch.timer); cancelAnimationFrame(touch.frame); touch = undefined; }
+    if (wheel) { window.clearTimeout(wheel.timer); wheel = undefined; }
+  };
+
   return {
     open, perform,
-    close() { closeMenu("keyboard"); closeSwipe(false); confirm?.close(false); },
-    dispose() { events.abort(); closeMenu("keyboard"); closeSwipe(false); confirm?.close(false); },
+    close() { dropGestures(); closeMenu("keyboard"); closeSwipe(false); confirm?.close(false); },
+    dispose() { events.abort(); dropGestures(); closeMenu("keyboard"); closeSwipe(false); confirm?.close(false); },
   };
 }

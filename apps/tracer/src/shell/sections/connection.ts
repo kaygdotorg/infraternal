@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /** Renders transport observations in the Connection tab, without opening a probe. */
 import { createKeyValueList } from "../../../../../packages/ui/src/kv-list";
-import { ICON } from "../../canvas/views/icons";
+import { SECTION_ICON } from "../../canvas/views/icons";
 import type { WindowRegistry } from "../registry";
 import { suffixRoute } from "../route";
 
@@ -21,7 +21,7 @@ export interface ConnectionSource {
 /** Registers the Connection tab. An unavailable path is omitted until the transport reports it. */
 export function registerConnection(registry: WindowRegistry, source: ConnectionSource): void {
   registry.register({
-    section: "settings", kind: "connection", title: "Connection", icon: ICON.node, order: 85,
+    section: "settings", kind: "connection", title: "Connection", icon: SECTION_ICON.plug!, order: 85,
     navigation: () => "",
     route: suffixRoute(["connection"]),
     mount({ body, setTitle }) {

@@ -15,6 +15,10 @@ extension Font {
         return .custom(semibold ? "MapleMono-NF-SemiBold" : "MapleMono-NF-Regular",
                        size: size, relativeTo: style)
     }
+
+    /// The wordmark's face: the web sidebar's `--sh-type-brand`, italic 600 at the
+    /// phone's 17 pt body size, scaling with the person's text size.
+    static let brand = Font.custom("MapleMono-SemiBoldItalic", size: 17, relativeTo: .body)
 }
 
 extension View {
@@ -44,12 +48,14 @@ struct FontLicence: View {
                 .padding()
                 .textSelection(.enabled)
         }
+        // A pushed page keeps its parent's background (#726).
+        .background(AppBackground())
         .canvasTitle("Font licence")
     }
 
     /// Read the original font licence and the included glyph notices.
     private var licence: String {
-        ["MapleMono-NF-OFL", "MapleMono-NF-Glyphs"].map { name in
+        ["MapleMono-NF-OFL", "MapleMono-NF-Glyphs", "VictorMono-OFL"].map { name in
             guard let url = Bundle.main.url(forResource: name, withExtension: "txt"),
                   let text = try? String(contentsOf: url, encoding: .utf8) else {
                 return "The font licence could not be read."
