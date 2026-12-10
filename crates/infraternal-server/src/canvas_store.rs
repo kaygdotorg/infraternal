@@ -206,6 +206,7 @@ impl Store {
                     } else {
                         MAX_INPUT
                     },
+                    initialize,
                 )?
             };
             let fields = if initialize {
@@ -411,28 +412,82 @@ async fn commit(
     .await
     .map_err(|_| Error(Refusal::StorageUnavailable))?
 }
-#[allow(clippy::items_after_statements)]
+/// Where a value sits in a layout request, as far as the decoder needs to know.
+///
+/// Only one string in a request may be empty: the look's accent, where "" means "From theme"
+/// (#726). The decoder walks the request with this small state, a `Copy` value passed down
+/// the recursion, so it can tell that one place from every other `accent` key without
+/// building a path (Neon, jaccent P2: a rule keyed on the name alone also let `intent.accent`
+/// and `document.accent` through to the database transaction).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The top of an `initialize` request.
+    Initialize,
+    /// The top of an `apply` request.
+    Apply,
+    /// `document`, in an `initialize` request.
+    Document,
+    /// `intent`, in an `apply` request whose intent is a `look.set`.
+    LookSet,
+    /// `document.look` on initialize, or `intent.look` of a `look.set`.
+    Look,
+    /// The look's `shellAppearance`.
+    Appearance,
+    /// The look's `shellAppearance.accent`: the one place an empty string is allowed.
+    Accent,
+    /// Anywhere else. Every string here must be a non-empty bounded text.
+    Elsewhere,
+}
+impl Place {
+    /// The place of `value`, found under `key` in an object at `self`.
+    fn child(self, key: &str, value: &Value) -> Self {
+        match (self, key) {
+            (Self::Initialize, "document") => Self::Document,
+            (Self::Apply, "intent")
+                if value.get("type").and_then(Value::as_str) == Some("look.set") =>
+            {
+                Self::LookSet
+            }
+            (Self::Document | Self::LookSet, "look") => Self::Look,
+            (Self::Look, "shellAppearance") => Self::Appearance,
+            (Self::Appearance, "accent") => Self::Accent,
+            _ => Self::Elsewhere,
+        }
+    }
+}
+/// True when every key and string in `value`, found at `place`, is a non-empty bounded text,
+/// except an empty string at the look's accent (`Place::Accent`). Numbers, booleans and
+/// null are left to the model, which checks each field's own bounds after this.
+fn bounded(value: &Value, place: Place) -> bool {
+    match value {
+        Value::String(s) => text(s) || (s.is_empty() && place == Place::Accent),
+        Value::Array(a) => a.iter().all(|v| bounded(v, Place::Elsewhere)),
+        Value::Object(o) => o
+            .iter()
+            .all(|(k, v)| text(k) && bounded(v, place.child(k, v))),
+        _ => true,
+    }
+}
 /// Decodes a bounded request and rejects unbounded identifiers before any database access.
-fn decode(input: &[u8], max: usize) -> Result<Value, Error> {
+///
+/// Every key and string must be a non-empty bounded text, with one exception: the look's
+/// accent may be "", which is the look's "From theme" (`model::look` accepts exactly that
+/// and checks the field itself). The exception holds only at `document.look.shellAppearance.accent`
+/// of an `initialize` (`initialize` true) and at `intent.look.shellAppearance.accent` of a
+/// `look.set` apply; an empty `accent` anywhere else is refused here like any empty string.
+/// Refusing it everywhere made "From theme" impossible to save: the web got
+/// `invalid_request` and put the old colour back (#726, kayg 2026-12-10).
+fn decode(input: &[u8], max: usize, initialize: bool) -> Result<Value, Error> {
     if input.len() > max || input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(Error(Refusal::InvalidRequest));
     }
-    // Bound every identifier, including those used only by a no-op, before SQL. Every string
-    // must be a non-empty bounded text, with one exception: the value of an `accent` key may
-    // be empty, because an empty accent is the look's "From theme" (`model::look` accepts
-    // exactly that and validates the field itself). Refusing it here made "From theme"
-    // impossible to save: the web got `invalid_request` and put the old colour back (#726,
-    // kayg 2026-12-10). `key` is the object key `value` sits under, if any.
-    fn bounded(value: &Value, key: Option<&str>) -> bool {
-        match value {
-            Value::String(s) => text(s) || (s.is_empty() && key == Some("accent")),
-            Value::Array(a) => a.iter().all(|v| bounded(v, None)),
-            Value::Object(o) => o.iter().all(|(k, v)| text(k) && bounded(v, Some(k))),
-            _ => true,
-        }
-    }
     let value: Value = serde_json::from_slice(input)?;
-    if !bounded(&value, None) {
+    let top = if initialize {
+        Place::Initialize
+    } else {
+        Place::Apply
+    };
+    if !bounded(&value, top) {
         return Err(Error(Refusal::InvalidRequest));
     }
     Ok(value)
@@ -863,7 +918,8 @@ mod tests {
     #[tokio::test]
     async fn an_empty_accent_follows_the_theme_and_other_empty_strings_stay_refused() {
         let store = fixture().await;
-        let init = serde_json::to_vec(&json!({"op_id":"init-a","document":Document::default()})).unwrap();
+        let init =
+            serde_json::to_vec(&json!({"op_id":"init-a","document":Document::default()})).unwrap();
         assert_eq!(store.initialize("a", &init).await.unwrap(), 1);
         let look = |accent: &str| {
             json!({
@@ -881,23 +937,177 @@ mod tests {
         };
         let set = |op: &str, base: u64, accent: &str| {
             serde_json::to_vec(&json!({"op_id": op, "base_revision": base,
-                "intent": {"type": "look.set", "look": look(accent)}})).unwrap()
+                "intent": {"type": "look.set", "look": look(accent)}}))
+            .unwrap()
         };
-        assert_eq!(store.apply("a", &set("colour", 1, "#124abc")).await.unwrap(), 2);
+        assert_eq!(
+            store
+                .apply("a", &set("colour", 1, "#124abc"))
+                .await
+                .unwrap(),
+            2
+        );
         assert_eq!(
             store.apply("a", &set("from-theme", 2, "")).await.unwrap(),
             3,
             "choosing From theme must save"
         );
         let saved = store.events("a", None).await.unwrap();
-        assert_eq!(saved[0]["document"]["look"]["shellAppearance"]["accent"], "");
+        assert_eq!(
+            saved[0]["document"]["look"]["shellAppearance"]["accent"],
+            ""
+        );
 
+        let refused =
+            |result: Result<i64, Error>| matches!(result, Err(Error(Refusal::InvalidRequest)));
         let empty_op = set("", 3, "#124abc");
-        assert!(store.apply("a", &empty_op).await.is_err(), "an empty op_id stays refused");
+        assert!(
+            refused(store.apply("a", &empty_op).await),
+            "an empty op_id stays refused"
+        );
         let mut empty_name = look("");
         empty_name["themes"][0]["name"] = json!("");
         let input = serde_json::to_vec(&json!({"op_id": "empty-name", "base_revision": 3,
-            "intent": {"type": "look.set", "look": empty_name}})).unwrap();
-        assert!(store.apply("a", &input).await.is_err(), "an empty theme name stays refused");
+            "intent": {"type": "look.set", "look": empty_name}}))
+        .unwrap();
+        assert!(
+            refused(store.apply("a", &input).await),
+            "an empty theme name stays refused"
+        );
+        for (name, intent) in [
+            (
+                "intent.accent",
+                json!({"type": "look.set", "look": look("#124abc"), "accent": ""}),
+            ),
+            ("intent.look.accent", {
+                let mut l = look("#124abc");
+                l["accent"] = json!("");
+                json!({"type": "look.set", "look": l})
+            }),
+            ("not a look.set", json!({"type": "close", "look": look("")})),
+        ] {
+            let input = serde_json::to_vec(
+                &json!({"op_id": "elsewhere", "base_revision": 3, "intent": intent}),
+            )
+            .unwrap();
+            assert!(
+                refused(store.apply("a", &input).await),
+                "an empty accent at {name} stays refused"
+            );
+        }
+        assert_eq!(
+            store.events("a", None).await.unwrap()[0]["revision"],
+            3,
+            "no refused request saved"
+        );
+
+        // A first save of a whole document may carry the look with "From theme" too.
+        let mut document = Document::default().0;
+        document["look"] = look("");
+        let init = serde_json::to_vec(&json!({"op_id": "init-b", "document": document})).unwrap();
+        assert_eq!(
+            store.initialize("b", &init).await.unwrap(),
+            1,
+            "initialize takes an empty look accent"
+        );
+        let saved = store.events("b", None).await.unwrap();
+        assert_eq!(
+            saved[0]["document"]["look"]["shellAppearance"]["accent"],
+            ""
+        );
+    }
+
+    /// The decoder itself, before any database access (Neon, jaccent P2): an empty string
+    /// passes only at the look's accent of an `initialize` document or a `look.set` intent.
+    /// An `accent` key anywhere else, or an apply that is not a `look.set`, is refused here,
+    /// so such a request never reaches the transaction.
+    #[test]
+    fn the_decoder_allows_an_empty_string_only_at_the_look_accent() {
+        let decode = |value: Value, initialize: bool| {
+            super::decode(
+                &serde_json::to_vec(&value).unwrap(),
+                MAX_DOCUMENT + 2048,
+                initialize,
+            )
+        };
+        let refused =
+            |result: Result<Value, Error>| matches!(result, Err(Error(Refusal::InvalidRequest)));
+        let appearance = json!({"shellAppearance": {"accent": ""}});
+        assert!(
+            decode(
+                json!({"op_id": "i", "document": {"look": appearance}}),
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            decode(
+                json!({"op_id": "a", "intent": {"type": "look.set", "look": appearance}}),
+                false
+            )
+            .is_ok()
+        );
+        for (name, value, initialize) in [
+            (
+                "document.accent",
+                json!({"op_id": "i", "document": {"accent": ""}}),
+                true,
+            ),
+            (
+                "document.look.accent",
+                json!({"op_id": "i", "document": {"look": {"accent": ""}}}),
+                true,
+            ),
+            (
+                "a document on apply",
+                json!({"op_id": "a", "document": {"look": appearance}}),
+                false,
+            ),
+            (
+                "an intent on initialize",
+                json!({"op_id": "i", "intent": {"type": "look.set", "look": appearance}}),
+                true,
+            ),
+            (
+                "intent.accent",
+                json!({"op_id": "a", "intent": {"type": "look.set", "accent": ""}}),
+                false,
+            ),
+            (
+                "intent.look.accent",
+                json!({"op_id": "a", "intent": {"type": "look.set", "look": {"accent": ""}}}),
+                false,
+            ),
+            (
+                "a window intent",
+                json!({"op_id": "a", "intent": {"type": "close", "look": appearance}}),
+                false,
+            ),
+            (
+                "an untyped intent",
+                json!({"op_id": "a", "intent": {"look": appearance}}),
+                false,
+            ),
+            (
+                "an array",
+                json!({"op_id": "a", "intent": {"type": "look.set", "look": {"shellAppearance": {"accent": [""]}}}}),
+                false,
+            ),
+            (
+                "an accent key itself",
+                json!({"op_id": "a", "intent": {"type": "look.set", "look": {"shellAppearance": {"": "x"}}}}),
+                false,
+            ),
+            (
+                "the op_id",
+                json!({"op_id": "", "intent": {"type": "look.set", "look": appearance}}),
+                false,
+            ),
+        ] {
+            assert!(
+                refused(decode(value, initialize)),
+                "an empty string at {name} must be refused by the decoder"
+            );
+        }
     }
 }
