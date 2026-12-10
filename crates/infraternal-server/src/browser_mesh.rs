@@ -1381,12 +1381,11 @@ async fn upgrade_relay(
 /// check: the signed lease it sends first, and the connection secret it reveals, are its only
 /// credentials, as `StreamAcceptor::serve_browser` already enforces for every stream.
 ///
-/// The stream is admitted only when the lease's session scope is a live browser profile's and its
-/// account scope is that profile's account (`Auth::extension_relay`); a cookie lease never is.
-/// Admission subscribes the stream to the profile's removal and to the account's revocation
-/// events before the watcher re-checks the profile's approving web session, so a disconnect, a
-/// sign-out or an account removal that lands at any moment ends it. The per-account stream cap
-/// is taken at admission, when the account is first known.
+/// The stream is admitted only by [`admit_extension_stream`], which finishes every check
+/// (including the durable one of the approving web session) before the peer hears it was
+/// admitted. From then on [`watch_extension_relay`] ends the stream when the profile is
+/// removed, its web session ends or is locked, the account may no longer open the app, or the
+/// revocation events stop arriving.
 fn upgrade_extension_relay(
     state: Arc<BrowserMeshState>,
     source_ip: IpAddr,
@@ -1396,33 +1395,10 @@ fn upgrade_extension_relay(
         .max_frame_size(RELAY_WS_MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let (revoked_tx, revoked_rx) = watch::channel(false);
-            let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel::<(
-                crate::auth::AccountSubscription,
-                crate::auth::ExtensionRelay,
-            )>();
-            let watcher_auth = state.auth.clone();
-            let revocation_watcher = tokio::spawn(async move {
-                let Ok((mut events, mut relay)) = admitted_rx.await else {
-                    return;
-                };
-                // Both subscriptions were taken at admission, before this first check.
-                while watcher_auth.extension_relay_live(&relay).await {
-                    tokio::select! {
-                        // Never sent on: it returns only when the profile is removed.
-                        _ = relay.ended.changed() => {}
-                        changed = events.changed() => {
-                            if changed.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-                revoked_tx.send_replace(true);
-            });
-
-            let mut stream_guard = None;
+            let mut admitted = None;
             let mut stream = WsByteStream::new(socket, PRE_AUTH_READ_BUDGET);
             let budget_lifted = stream.budget_lifted_flag();
+            let slot = &mut admitted;
             let auth = &state.auth;
             let account_streams = &state.account_streams;
             let result = state
@@ -1431,19 +1407,20 @@ fn upgrade_extension_relay(
                     &mut stream,
                     source_ip,
                     &state.verifier,
-                    |scope| {
-                        let Some(relay) = auth.extension_relay(scope.session_id) else {
+                    move |scope| async move {
+                        let Some(stream) =
+                            admit_extension_stream(auth, account_streams, scope).await
+                        else {
                             return false;
                         };
-                        if derive_scope_id(ACCOUNT_SCOPE_DOMAIN, &relay.user) != scope.account_id {
-                            return false;
-                        }
-                        let Some(guard) = account_streams.try_acquire(&relay.user) else {
-                            return false;
-                        };
-                        stream_guard = Some(guard);
-                        let events = auth.revocation_events(&relay.user);
-                        admitted_tx.send((events, relay)).is_ok()
+                        let watcher = tokio::spawn(watch_extension_relay(
+                            auth.clone(),
+                            stream.relay,
+                            stream.events,
+                            revoked_tx,
+                        ));
+                        *slot = Some((stream.guard, watcher));
+                        true
                     },
                     revoked_rx,
                     move || {
@@ -1451,12 +1428,84 @@ fn upgrade_extension_relay(
                     },
                 )
                 .await;
-            revocation_watcher.abort();
-            drop(stream_guard);
+            if let Some((guard, watcher)) = admitted {
+                watcher.abort();
+                drop(guard);
+            }
             if result.is_err() {
                 stream.close_policy("lease refused").await;
             }
         })
+}
+
+/// What an admitted extension stream keeps: its place under the account's stream cap, and what
+/// its revocation watcher watches.
+struct ExtensionStream {
+    /// The account's stream slot, held for the stream's life.
+    guard: AccountStreamGuard,
+    /// The live profile the lease names, with its removal signal.
+    relay: crate::auth::ExtensionRelay,
+    /// The account's revocation events, subscribed before the liveness check.
+    events: crate::auth::AccountSubscription,
+}
+
+/// Decide whether a verified extension lease's `scope` may open a stream. `None` refuses it.
+///
+/// The order is what makes the answer safe to act on at once: the profile (and its removal
+/// signal) and the account's revocation events are both subscribed before the durable check
+/// that the approving web session is still live and unlocked and that the account may open the
+/// app ([`Auth::extension_relay_live`]). The in-memory profile alone is not enough: a session
+/// deleted or locked elsewhere (a person removed, recovery, a move) leaves it in place. The
+/// account's stream slot is taken last, so a refused lease never holds one.
+async fn admit_extension_stream(
+    auth: &Auth,
+    account_streams: &Arc<AccountStreamLimiter>,
+    scope: BrowserAdmissionScope,
+) -> Option<ExtensionStream> {
+    let relay = auth.extension_relay(scope.session_id)?;
+    if derive_scope_id(ACCOUNT_SCOPE_DOMAIN, &relay.user) != scope.account_id {
+        return None;
+    }
+    let events = auth.revocation_events(&relay.user);
+    if !auth.extension_relay_live(&relay).await {
+        return None;
+    }
+    let guard = account_streams.try_acquire(&relay.user)?;
+    Some(ExtensionStream {
+        guard,
+        relay,
+        events,
+    })
+}
+
+/// Watch an admitted extension stream and flip `revoked` once it may not go on.
+///
+/// Admission already proved the stream live, so this waits for a change first: the profile's
+/// removal or an account revocation event, then re-checks with [`Auth::extension_relay_live`].
+/// It fails closed: when the revocation events end (their source is gone, so a revocation
+/// could no longer be heard) it revokes the stream rather than leave it unwatched.
+async fn watch_extension_relay(
+    auth: Auth,
+    mut relay: crate::auth::ExtensionRelay,
+    mut events: crate::auth::AccountSubscription,
+    revoked: watch::Sender<bool>,
+) {
+    loop {
+        tokio::select! {
+            // Never sent on: it returns only when the profile is removed, and the check
+            // below then fails.
+            _ = relay.ended.changed() => {}
+            changed = events.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
+        if !auth.extension_relay_live(&relay).await {
+            break;
+        }
+    }
+    revoked.send_replace(true);
 }
 
 /// Resolve the verified client IP address from [`ClientAddress`] or listener [`ConnectInfo`].
@@ -2410,6 +2459,114 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    /// A profile still in memory does not admit a stream on its own: when its approving web
+    /// session was deleted or locked, or a move waits for the new address's passkey, without
+    /// the profile being revoked (as a person's removal, recovery or a move leave it), the
+    /// lease is refused at admission and the browser never hears it was admitted.
+    #[tokio::test]
+    async fn extension_relay_refuses_at_admission_when_the_approving_session_is_not_live() {
+        let _freeze = FREEZE_FLAG.lock().await;
+        for case in ["session deleted", "session locked", "move active"] {
+            let (auth, user_id, token, _cookie) = test_auth_and_session().await;
+            let state = Arc::new(BrowserMeshState::new(auth.clone(), None).unwrap());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = router_with_state(Arc::clone(&state));
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+            let node_host = HostId([0xae_u8; 16]);
+            let node_peer = state.relay.attach_local_peer(node_host).unwrap();
+            let (_, id) = extension_profile(&auth, &user_id, &token);
+            let pair_token = [7_u8; 16];
+            assert!(node_peer.link(Token(pair_token)));
+            let secret = random_connection_secret().unwrap();
+            let (_, lease) = state
+                .issuer
+                .issue(
+                    derive_scope_id(ACCOUNT_SCOPE_DOMAIN, &user_id),
+                    crate::auth::extension_profile_scope(&id),
+                    node_host,
+                    pair_token,
+                    HostId(rand::random()),
+                    [0x22_u8; 32],
+                    proof_commitment(&secret),
+                    60,
+                )
+                .unwrap();
+            let hash = crate::auth::hash(&token);
+            match case {
+                "session deleted" => {
+                    sqlx::query("DELETE FROM sessions WHERE token_hash=?")
+                        .bind(&hash)
+                        .execute(auth.pool())
+                        .await
+                        .unwrap();
+                }
+                "session locked" => {
+                    sqlx::query("UPDATE sessions SET unlocked=0 WHERE token_hash=?")
+                        .bind(&hash)
+                        .execute(auth.pool())
+                        .await
+                        .unwrap();
+                }
+                _ => auth.set_addresses(
+                    crate::auth::addresses::Addresses::moving(
+                        "https://test.example",
+                        "https://new.test.example",
+                    )
+                    .unwrap(),
+                ),
+            }
+            assert!(
+                auth.extension_relay(crate::auth::extension_profile_scope(&id))
+                    .is_some(),
+                "{case}: the fixture must leave the profile in memory"
+            );
+            assert_eq!(
+                extension_relay(addr, None, &lease, &secret).await.err(),
+                Some(CloseCode::Policy),
+                "{case}: admitted before the session was checked"
+            );
+            server.abort();
+        }
+    }
+
+    /// The watcher of an admitted extension stream fails closed: when the account's revocation
+    /// events end, so a revocation could no longer be heard, it revokes the stream.
+    #[tokio::test]
+    async fn extension_relay_watcher_revokes_when_the_revocation_events_end() {
+        let (auth, user_id, token, _cookie) = test_auth_and_session().await;
+        let (_, id) = extension_profile(&auth, &user_id, &token);
+        let relay = auth
+            .extension_relay(crate::auth::extension_profile_scope(&id))
+            .unwrap();
+        let events = auth.revocation_events(&user_id);
+        assert!(auth.extension_relay_live(&relay).await);
+        events.close_source_for_test();
+        let (revoked_tx, mut revoked_rx) = watch::channel(false);
+        let watcher = tokio::spawn(watch_extension_relay(
+            auth.clone(),
+            relay,
+            events,
+            revoked_tx,
+        ));
+        let revoked = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            revoked_rx.wait_for(|revoked| *revoked),
+        )
+        .await
+        .expect("the watcher must answer once its events end")
+        .is_ok();
+        assert!(revoked, "the watcher stopped without revoking the stream");
+        watcher.await.unwrap();
     }
 
     /// An admitted stream outlives its lease (D416): the lease bounds admission only, so a

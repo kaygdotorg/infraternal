@@ -1644,7 +1644,7 @@ impl StreamAcceptor {
             carrier,
             source,
             verifier,
-            move |leased| leased == scope,
+            move |leased| std::future::ready(leased == scope),
             revoked,
             on_admitted,
         )
@@ -1663,18 +1663,27 @@ impl StreamAcceptor {
     /// keep what it needs from the scope, for example to watch that scope's revocation and
     /// flip `revoked`, which this method keeps watching for the stream's whole life.
     ///
+    /// `admit` answers with a future, so the decision can await a durable check (a database
+    /// read of the scope's session) and is complete before the peer hears
+    /// `HANDSHAKE_ADMITTED`: nothing is registered or written to the carrier while it runs. It
+    /// gets the relay's handshake time ([`Limits::handshake`]) of its own; one that takes
+    /// longer is a refusal, so a stalled check cannot hold a pre-authentication slot.
+    ///
     /// # Errors
     /// As [`Self::serve_browser`]; a scope `admit` refuses is
     /// [`crate::browser_lease::LeaseError::ScopeMismatch`].
-    pub async fn serve_browser_admitting(
+    pub async fn serve_browser_admitting<Admission>(
         &self,
         carrier: &mut (impl AsyncRead + AsyncWrite + Unpin),
         source: IpAddr,
         verifier: &crate::browser_lease::BrowserLeaseVerifier,
-        admit: impl FnOnce(BrowserAdmissionScope) -> bool,
+        admit: impl FnOnce(BrowserAdmissionScope) -> Admission,
         mut revoked: watch::Receiver<bool>,
         on_admitted: impl FnOnce(),
-    ) -> Result<(), crate::browser_lease::LeaseError> {
+    ) -> Result<(), crate::browser_lease::LeaseError>
+    where
+        Admission: std::future::Future<Output = bool>,
+    {
         use crate::browser_lease::{
             HANDSHAKE_ADMITTED, HANDSHAKE_LEASE, LeaseError, MAX_SIGNED_LEASE_BYTES,
             PROOF_SECRET_BYTES,
@@ -1719,14 +1728,18 @@ impl StreamAcceptor {
             Ok(Err(error)) => return Err(error),
             Err(_) => return Err(LeaseError::Expired),
         };
-        if *revoked.borrow()
-            || !admit(BrowserAdmissionScope {
-                account_id: payload.account_id,
-                session_id: payload.session_id,
-            })
-            || *revoked.borrow()
-            || !(shared.admission)(payload.peer_id)
-        {
+        if *revoked.borrow() {
+            return Err(LeaseError::ScopeMismatch);
+        }
+        let decision = admit(BrowserAdmissionScope {
+            account_id: payload.account_id,
+            session_id: payload.session_id,
+        });
+        // A decision that outlasts the handshake time is a refusal (fail closed).
+        let admitted = tokio::time::timeout(shared.limits.handshake, decision)
+            .await
+            .unwrap_or(false);
+        if !admitted || *revoked.borrow() || !(shared.admission)(payload.peer_id) {
             return Err(LeaseError::ScopeMismatch);
         }
         let now_secs = std::time::SystemTime::now()
@@ -2642,7 +2655,7 @@ mod browser_relay_tests {
                         &server_verifier,
                         move |scope| {
                             seen_tx.send(scope).unwrap();
-                            answer
+                            std::future::ready(answer)
                         },
                         revoked_rx,
                         || {},
@@ -2687,7 +2700,9 @@ mod browser_relay_tests {
                     &mut server_carrier,
                     "192.0.2.13".parse().unwrap(),
                     &verifier,
-                    |_| panic!("an unverified lease reached admission"),
+                    |_| -> std::future::Ready<bool> {
+                        panic!("an unverified lease reached admission")
+                    },
                     revoked_rx,
                     || {},
                 )
