@@ -161,8 +161,9 @@
 .sh-root .ui-grouped-section + .ui-grouped-section { margin-top: 0; }
 /* A group after another group already stands one group gap below it (the list rules further down), so its heading adds no space of its
    own (design-foundations 3.4, rule 1: a heading owns no space above itself). Without this a labelled inset group, as on Developer,
-   stood 48 px plus its heading under the card before it (owner, 2026-12-08, J691a). */
-.sh-root .sh-content > :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + .ui-grouped-section > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
+   stood 48 px plus its heading under the card before it (owner, 2026-12-08, J691a). A hidden block between the two groups (a page's
+   Save and Cancel bar, out of an edit) does not count: the groups are still neighbours, as the gap rule below reads them. */
+.sh-root .sh-content > :is(:is(.ui-kv, .ui-grouped-section, .ui-grouped-list), :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + [hidden], :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + [hidden] + [hidden]) + .ui-grouped-section > :is(.ui-kv-group, .ui-ts-title):first-child { margin-top: 0; }
 .sh-root .sh-content > .sh-approval-banner { margin: 0 0 var(--sh-space-12); padding: var(--sh-space-12) var(--sh-space-16); border-radius: var(--sh-radius, 0.75rem); background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); font-size: var(--text-body); line-height: 1.45; }
 .sh-root .sh-content > .sh-approval-banner[data-state="approved"] { background: color-mix(in oklab, var(--ok) 14%, transparent); }
 .sh-root .sh-content > .sh-approval-banner:is([data-state="refused"], [data-state="unavailable"]) { background: color-mix(in oklab, var(--danger) 12%, transparent); }
@@ -224,12 +225,14 @@
 .sh-root .ui-window-head { position: absolute; z-index: calc(var(--z-content) + 2); top: 0; right: 0; left: 0; gap: var(--sh-space-8); padding: var(--sh-head-top) var(--sh-inset) 0; }
 .sh-root .ui-window-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
 /* A window's content fills it and scrolls under its header and its title. The first line at rest starts below the title. */
-.sh-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; outline: none; --sh-title-top: var(--sh-head-block); --sh-clear: calc(var(--sh-title-top) + var(--sh-title-gap) + var(--sh-lh-h1) + var(--sh-content-gap)); }
+/* The page clears its title, or the header when the title is hidden, by one lead gap (--sh-gap-lead, design-foundations 3.4: title to the
+   first block is 16). It used the older 12 (--sh-content-gap) after the rhythm tokens landed (JGAP, #830). frame.ts reads the same gap. */
+.sh-body { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; outline: none; --sh-title-top: var(--sh-head-block); --sh-clear: calc(var(--sh-title-top) + var(--sh-title-gap) + var(--sh-lh-h1) + var(--sh-gap-lead)); }
 .sh-body > .sh-h1 { position: absolute; top: var(--sh-title-top); right: 0; left: 0; }
 /* The large heading scrolls away with the content (frame.ts): below the edge's blur, transformed from the scroll event. */
 .sh-body:not([data-kind="live"]) > .sh-h1 { z-index: var(--z-content); pointer-events: none; }
 .sh-body > .sh-h1[hidden] { display: none; }
-.sh-body:has(> .sh-h1[hidden]) { --sh-clear: calc(var(--sh-title-top) + var(--sh-content-gap)); }
+.sh-body:has(> .sh-h1[hidden]) { --sh-clear: calc(var(--sh-title-top) + var(--sh-gap-lead)); }
 /* The heading that replaces the pill (title-pill.ts): the pill's shell and words step back and the heading stands in its place,
    with opacity only, so that it can be interrupted. It leaves room for the header's actions. */
 .sh-root .ui-window-pill { position: relative; }
@@ -285,7 +288,7 @@
 .sh-root[data-phone] .sh-body > .sh-live-body { margin-block: env(safe-area-inset-top) var(--sh-dock-height, 6rem); padding-block-start: 0; }
 /* A terminal fills a phone down to the dock, and its first line clears the status bar (or keeps the page inset without one). */
 .sh-root[data-phone] .sh-live-body .terminal-host { padding-block: 2rem var(--sh-space-8); } /* below Safari's own top edge and any fade: nothing of a terminal's visible rows sits under one (owner, 2026-12-03) */
-.sh-root[data-phone] .sh-body { --sh-title-top: 0px; --sh-clear: calc(max(var(--sh-space-16), env(safe-area-inset-top)) + var(--sh-lh-h1) + var(--sh-content-gap)); }
+.sh-root[data-phone] .sh-body { --sh-title-top: 0px; --sh-clear: calc(max(var(--sh-space-16), env(safe-area-inset-top)) + var(--sh-lh-h1) + var(--sh-gap-lead)); }
 .sh-root[data-phone] .sh-body:has(> .sh-h1[hidden]) { --sh-clear: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-h1 { padding-top: max(var(--sh-space-16), env(safe-area-inset-top)); }
 .sh-root[data-phone] .sh-body > .sh-content { padding-bottom: calc(var(--sh-dock-height, 8rem) + var(--sh-space-8)); }
@@ -370,7 +373,11 @@
 
 
 /* ---- lists, details and settings inside a window (J1524 sections 6, 7 and 9) ------------------------------------- */
-.sh-content > .ui-kv .ui-kv-section + .ui-kv-section, .sh-content > .ui-kv + .ui-kv, .sh-content > :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) { margin-top: var(--sh-group-gap); }
+/* One group gap from a group to the next group on the page. Neighbours by what is drawn: up to two hidden blocks may stand between
+   them (Secrets puts its hidden Save and Cancel bar between an item's fields and its Record). Before, such a block broke the
+   neighbour match, and since a key/value heading owns no margin, Record stood flush under the card above it (JSECRETS polish, #691).
+   Only the hidden attribute is seen: a block hidden by a class rule cannot be told apart by a selector, so pages hide with it. */
+.sh-content > .ui-kv .ui-kv-section + .ui-kv-section, .sh-content > :is(:is(.ui-kv, .ui-grouped-section, .ui-grouped-list), :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + [hidden], :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + [hidden] + [hidden]) + :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) { margin-top: var(--sh-group-gap); }
 :is(.sh-content, .sh-approval) > .ui-kv .ui-kv-row { min-height: var(--sh-row-one); align-content: center; padding-block: 0; }
 .sh-root .ui-row-card > .ui-kv-row { padding-inline: var(--sh-row-pad); }
 .sh-root .ui-kv-key, .sh-root .ui-kv-value { font-size: var(--ui-size-label); line-height: var(--sh-lh-row); }

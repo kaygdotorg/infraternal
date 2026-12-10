@@ -156,7 +156,7 @@ export function createWindowFrame(
   const followHeading = (): void => {
     const scrolled = body.scrollTop;
     const height = heading.offsetHeight;
-    const travel = Math.max(1, height + (contentGap ??= rem("--sh-content-gap")));
+    const travel = Math.max(1, height + (contentGap ??= rem("--sh-gap-lead")));
     const part = Math.min(1, scrolled / travel);
     const row = compact.getClientRects().length ? compact.getBoundingClientRect().bottom : undefined;
     if (row !== undefined) {
