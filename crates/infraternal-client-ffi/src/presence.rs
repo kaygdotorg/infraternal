@@ -10,8 +10,12 @@
 //! the same watch the web's Mesh view uses, and reads each node's `live` flag. A node is
 //! live while its infraternal agent's heartbeat is fresh or the server's own `WireGuard`
 //! device saw it recently (`crates/plugins/mesh/src/presence.rs`), so the phone and the
-//! web tell the same truth. The watch answers with a `snapshot`, then a `resync` on every
-//! presence change and when a heartbeat runs out, so the app never polls.
+//! web tell the same truth. The watch answers with a `snapshot`, then a `resync` when the
+//! server's own mesh device sees a node come or go and when a heartbeat runs out. A host
+//! that comes back by its agent's heartbeat is a stored change, and the watch only says
+//! `changed` (with a revision) for those, as for every other edit. So a `changed` notice
+//! asks for the list again with `mesh.list`, as the web's Mesh view does, and the app
+//! still never polls.
 //!
 //! Nodes are keyed by their mesh node id, which the phone's tunnel also reports for each
 //! peer. Reading presence is best effort and never ends the connection:
@@ -19,7 +23,10 @@
 //!   only lists its first page; the rest are left unknown, never marked offline.
 //! - An `error` (the person may no longer see the mesh) clears the list, so nothing
 //!   claims a host is offline on stale facts.
-//! - `changed` notices and anything unreadable or over 64 KiB say nothing.
+//! - A `changed` notice says the list is stale. The connection then calls `mesh.list`,
+//!   one call at a time; notices that arrive meanwhile owe one more call, not one each.
+//!   The call's result replaces the list like a resync; a refused call clears it.
+//! - Anything unreadable or over 64 KiB says nothing.
 
 use serde::Deserialize;
 
@@ -69,8 +76,10 @@ struct Identity {
 /// What a mesh watch event says about presence.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Heard {
-    /// Nothing: a `changed` notice, an oversized or unreadable event.
+    /// Nothing: an oversized or unreadable event.
     Nothing,
+    /// The list changed on the server: read it again with `mesh.list`.
+    Changed,
     /// The current list, replacing the last one. Empty after an `error`.
     Presence(Vec<HostPresence>),
 }
@@ -84,22 +93,41 @@ pub(crate) fn from_event(json: &[u8]) -> Heard {
         return Heard::Nothing;
     };
     match (event.kind.as_str(), event.snapshot) {
-        ("snapshot" | "resync", Some(snapshot)) => Heard::Presence(
-            snapshot
-                .nodes
-                .into_iter()
-                .take(MAX_NODES)
-                .map(|node| HostPresence {
-                    node: node.node.id,
-                    online: node.live,
-                })
-                .collect(),
-        ),
+        ("snapshot" | "resync", Some(snapshot)) => listed(snapshot),
+        ("changed", _) => Heard::Changed,
         ("error", _) => Heard::Presence(Vec::new()),
         _ => Heard::Nothing,
     }
 }
 
+/// Reads the result of the `mesh.list` call a `changed` notice asked for: the same
+/// snapshot a watch sends. A refused call clears the list, as a watch `error` does.
+pub(crate) fn from_list(ok: bool, json: &[u8]) -> Heard {
+    if !ok {
+        return Heard::Presence(Vec::new());
+    }
+    if json.len() > MAX_EVENT {
+        return Heard::Nothing;
+    }
+    serde_json::from_slice::<Snapshot>(json).map_or(Heard::Nothing, listed)
+}
+
+/// Each node of a snapshot with its `live` flag, at most `MAX_NODES` of them.
+fn listed(snapshot: Snapshot) -> Heard {
+    Heard::Presence(
+        snapshot
+            .nodes
+            .into_iter()
+            .take(MAX_NODES)
+            .map(|node| HostPresence {
+                node: node.node.id,
+                online: node.live,
+            })
+            .collect(),
+    )
+}
+
+/// What the presence reader makes of real and damaged `mesh` events.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +144,7 @@ mod tests {
            "last_seen":null,"last_rtt_us":null}
         ]}}"#;
 
+    /// A snapshot lists every node with its `live` flag and drops every other field.
     #[test]
     fn a_snapshot_lists_each_node_and_whether_it_is_live() {
         assert_eq!(
@@ -133,6 +162,7 @@ mod tests {
         );
     }
 
+    /// A resync is a full list too, read the same way as a snapshot.
     #[test]
     fn a_resync_replaces_the_list_like_a_snapshot() {
         let resync = SNAPSHOT.replacen(r#""type":"snapshot""#, r#""type":"resync""#, 1);
@@ -141,19 +171,33 @@ mod tests {
         );
     }
 
+    /// An error empties the list (the person can't see the mesh); a change notice asks
+    /// for the list again; unreadable bytes change nothing.
     #[test]
-    fn an_error_clears_the_list_and_a_change_notice_says_nothing() {
+    fn an_error_clears_the_list_and_a_change_notice_asks_again() {
         assert_eq!(
             from_event(br#"{"type":"error","error":"forbidden"}"#),
             Heard::Presence(Vec::new())
         );
         assert_eq!(
             from_event(br#"{"type":"changed","revision":8}"#),
-            Heard::Nothing
+            Heard::Changed
         );
         assert_eq!(from_event(b"not json"), Heard::Nothing);
     }
 
+    /// A `mesh.list` result is the bare snapshot, read like a watch's; a refusal clears
+    /// the list and an unreadable result changes nothing.
+    #[test]
+    fn a_list_result_replaces_the_list_and_a_refusal_clears_it() {
+        let start = SNAPSHOT.find(r#""snapshot":"#).unwrap() + r#""snapshot":"#.len();
+        let bare = &SNAPSHOT[start..SNAPSHOT.len() - 1];
+        assert_eq!(from_list(true, bare.as_bytes()), from_event(SNAPSHOT.as_bytes()));
+        assert_eq!(from_list(false, br#"{"error":"forbidden"}"#), Heard::Presence(Vec::new()));
+        assert_eq!(from_list(true, b"{"), Heard::Nothing);
+    }
+
+    /// An event over `MAX_EVENT` is dropped before it is parsed.
     #[test]
     fn an_oversized_event_is_ignored_unread() {
         let mut big = SNAPSHOT.to_owned();

@@ -41,6 +41,9 @@ const MAX_RESIZE_PIXELS: u16 = 16_384;
 const RESUME_NEXT: u64 = 1;
 /// Keep host inventory replies separate from open actions.
 const HOST_LIST_CALL: u32 = u32::MAX;
+/// The call that reads the mesh list again after a `changed` notice (#726). Terminal
+/// opens count up from 1 and never reach it.
+const MESH_LIST_CALL: u32 = u32::MAX - 1;
 /// Base prefix for monotonic control-stream Ping nonces that pace idle Resize bursts (J1722 P3-A).
 const RESIZE_PACE_NONCE_BASE: u64 = 0x5245_535a_0000_0000;
 
@@ -227,6 +230,10 @@ struct State {
     grid: Option<Grid>,
     /// Monotonic counter for idle Resize pace Pings so stale Pongs cannot release a newer gate.
     resize_pace_counter: u64,
+    /// A `mesh.list` call for presence is outstanding; at most one is.
+    mesh_listing: bool,
+    /// A `changed` notice arrived while that call was out, so one more call is owed.
+    mesh_list_owed: bool,
 }
 
 /// Shared protocol state used by both Apple apps.
@@ -334,7 +341,7 @@ impl TerminalClient {
         state.call = state
             .call
             .checked_add(1)
-            .filter(|id| *id != HOST_LIST_CALL)
+            .filter(|id| *id < MESH_LIST_CALL)
             .ok_or(TerminalError::Unavailable)?;
         let mut output = TerminalUpdate::default();
         output.push(
@@ -463,11 +470,30 @@ impl Grid {
 }
 
 impl State {
+    /// Asks for the mesh list again after a `changed` notice; its result comes back as
+    /// `MESH_LIST_CALL`.
+    fn list_mesh(&mut self, update: &mut TerminalUpdate) -> Result<(), TerminalError> {
+        update.push(
+            0,
+            &Frame::Call {
+                call_id: MESH_LIST_CALL,
+                action_id: "mesh.list",
+                input_json: b"{}",
+            },
+        )?;
+        self.mesh_listing = true;
+        Ok(())
+    }
+
     /// Shut down liveness without forgetting output or the resumable writer.
     fn disconnect(&mut self) {
         self.decoder = MuxStreamDecoder::new();
         self.welcomed = false;
         self.opening = false;
+        // The server forgets the call with the connection; the next Welcome's snapshot
+        // brings the list back.
+        self.mesh_listing = false;
+        self.mesh_list_owed = false;
         self.hosts.clear();
         self.host_ids.clear();
         if let Some(attachment) = &mut self.attachment {
@@ -671,6 +697,22 @@ impl State {
             } if self.welcomed => {
                 self.host_page_reply(ok, json, update)?;
             }
+            // The list a `changed` notice asked for. Best effort like the watch: an
+            // unreadable result changes nothing, and a notice that came meanwhile asks once
+            // more.
+            Frame::Result {
+                call_id: MESH_LIST_CALL,
+                ok,
+                json,
+            } if self.welcomed && self.mesh_listing => {
+                self.mesh_listing = false;
+                if let crate::presence::Heard::Presence(hosts) = crate::presence::from_list(ok, json) {
+                    update.events.push(TerminalEvent::Presence { hosts });
+                }
+                if std::mem::take(&mut self.mesh_list_owed) {
+                    self.list_mesh(update)?;
+                }
+            }
             Frame::Result { call_id, ok, json } if self.opening && call_id == self.call => {
                 self.opening = false;
                 if ok {
@@ -706,16 +748,23 @@ impl State {
                     update.events.push(TerminalEvent::Look { look });
                 }
             }
-            // Presence is best effort too: change notices and unreadable events are
-            // ignored, and none of them ends the connection.
+            // Presence is best effort too: unreadable events are ignored, a change notice
+            // reads the list again, and none of them ends the connection.
             Frame::Event {
                 sub_id: MESH_SUBSCRIPTION,
                 event_json,
             } if self.welcomed => {
-                if let crate::presence::Heard::Presence(hosts) =
-                    crate::presence::from_event(event_json)
-                {
-                    update.events.push(TerminalEvent::Presence { hosts });
+                match crate::presence::from_event(event_json) {
+                    crate::presence::Heard::Presence(hosts) => {
+                        update.events.push(TerminalEvent::Presence { hosts });
+                    }
+                    // Coalesced: a burst of notices costs one call, plus one if any came
+                    // while it was out.
+                    crate::presence::Heard::Changed if self.mesh_listing => {
+                        self.mesh_list_owed = true;
+                    }
+                    crate::presence::Heard::Changed => self.list_mesh(update)?,
+                    crate::presence::Heard::Nothing => {}
                 }
             }
             Frame::Pong { nonce, .. } if self.welcomed => {
@@ -1448,6 +1497,84 @@ mod tests {
         client.disconnect().unwrap();
         client.connect().unwrap();
         assert!(welcome(&client, 1).messages.contains(&subscribe));
+    }
+
+    /// A host that wakes by its agent's heartbeat reaches the watch only as a `changed`
+    /// notice. The client reads the list again with one `mesh.list` call, owes one more
+    /// for notices that arrive meanwhile, and shows each result (#726, Neon P1).
+    #[test]
+    fn a_mesh_change_notice_reads_the_list_again_once_at_a_time() {
+        let client = TerminalClient::new();
+        client.connect().unwrap();
+        welcome(&client, 1);
+        let mut call = Vec::new();
+        encode_muxed_frame_into(
+            0,
+            &Frame::Call {
+                call_id: MESH_LIST_CALL,
+                action_id: "mesh.list",
+                input_json: b"{}",
+            },
+            &mut call,
+        )
+        .unwrap();
+        let notice = |client: &TerminalClient| {
+            receive(
+                client,
+                0,
+                &Frame::Event {
+                    sub_id: MESH_SUBSCRIPTION,
+                    event_json: br#"{"type":"changed","revision":8}"#,
+                },
+            )
+        };
+        let listed = |client: &TerminalClient, live: bool| {
+            let json = serde_json::json!({"revision": 8, "nodes": [
+                {"node": {"id": 9, "public_key": [0], "host": "10.254.0.9", "tags": []}, "live": live}]})
+            .to_string();
+            receive(
+                client,
+                0,
+                &Frame::Result {
+                    call_id: MESH_LIST_CALL,
+                    ok: true,
+                    json: json.as_bytes(),
+                },
+            )
+        };
+        let shown = |update: &TerminalUpdate| match update.events.as_slice() {
+            [TerminalEvent::Presence { hosts }] => hosts.clone(),
+            other => panic!("expected one presence event, got {}", other.len()),
+        };
+
+        let first = notice(&client);
+        assert_eq!(first.messages, vec![call.clone()], "a change notice reads the list");
+        assert!(first.events.is_empty());
+        // Two more notices while the call is out owe one call between them, not two.
+        assert!(notice(&client).messages.is_empty());
+        assert!(notice(&client).messages.is_empty());
+
+        let woke = listed(&client, true);
+        assert_eq!(
+            shown(&woke),
+            vec![crate::presence::HostPresence { node: 9, online: true }]
+        );
+        assert_eq!(woke.messages, vec![call.clone()], "the owed call goes out");
+        let settled = listed(&client, false);
+        assert_eq!(
+            shown(&settled),
+            vec![crate::presence::HostPresence { node: 9, online: false }]
+        );
+        assert!(settled.messages.is_empty(), "nothing more is owed");
+
+        // A result nobody asked for is not a presence list.
+        assert!(listed(&client, true).events.is_empty());
+        // A lost connection forgets the call: the next notice asks again.
+        notice(&client);
+        client.disconnect().unwrap();
+        client.connect().unwrap();
+        welcome(&client, 2);
+        assert_eq!(notice(&client).messages, vec![call]);
     }
 
     /// A look event before Welcome is a protocol error, the same as the sessions topic.
