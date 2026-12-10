@@ -475,7 +475,9 @@ async fn a_device_negotiates_only_the_mesh_coordinator() {
     )
     .await
     .unwrap();
-    let finished = link.run_mesh(|action, input| async move {
+    // No relay wakes in this test; the sender stays alive so the stream stays open.
+    let (_wake_sender, wakes) = tokio::sync::broadcast::channel(1);
+    let finished = link.run_mesh(wakes, |action, input| async move {
         assert_eq!(action, DeviceMeshAction::Configure);
         assert_eq!(input, br#"{"fixture":true}"#);
         Some(br#"{"applied":true}"#.to_vec())

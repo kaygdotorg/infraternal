@@ -10,7 +10,7 @@ use crate::{
 };
 use infraternal_link::{
     device::{REPLY_DEADLINE, close},
-    device_stream::{DeviceMeshAction, DeviceStream, admission_close_code},
+    device_stream::{DeviceMeshAction, DeviceStream, RelayWake, admission_close_code},
     join::Joined,
     server_leaf_floor::{ServerLeafFloor, validity_seconds},
 };
@@ -35,7 +35,15 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{io::DuplexStream, sync::watch, task::spawn_blocking};
+use tokio::{
+    io::DuplexStream,
+    sync::{broadcast, watch},
+    task::spawn_blocking,
+};
+
+/// Relay wakes waiting for the control link. A device relays a handful of peers at most at
+/// once; beyond that the oldest wakes are dropped.
+const RELAY_WAKES: usize = 16;
 
 /// How long a new node waits for a replaced one to release the state directory.
 /// That covers one unanswered settings call and the worker's own shutdown.
@@ -74,6 +82,9 @@ pub struct DeviceMeshSession {
     relay_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// A live view for the peer report. It holds no path-event queue.
     relay_report: Arc<Mutex<Option<ActiveRelay>>>,
+    /// Relay wakes from the relay worker, sent on whichever control link is up (#837).
+    /// A wake made while no link is up is dropped; the next relay attempt sends another.
+    relay_wakes: broadcast::Sender<RelayWake>,
     /// Wake any active control worker after this provider session ends.
     stopped: watch::Sender<bool>,
     /// Becomes true once a retired session's node has stopped and let go of its state.
@@ -168,6 +179,7 @@ impl DeviceMeshSession {
             relay_underlay: watch::channel(false).0,
             relay_worker: Mutex::default(),
             relay_report: Arc::default(),
+            relay_wakes: broadcast::channel(RELAY_WAKES).0,
             stopped: watch::channel(false).0,
             torn_down: Arc::new(watch::channel(false).0),
         }))
@@ -384,7 +396,7 @@ impl DeviceMeshSession {
         diag!("node attached as generation {generation}");
         let on_policy = Arc::new(on_policy);
         let outcome = control
-            .run_mesh(|action, input| {
+            .run_mesh(self.relay_wakes.subscribe(), |action, input| {
                 let session = Arc::clone(&self);
                 let on_policy = Arc::clone(&on_policy);
                 async move {
@@ -585,6 +597,7 @@ impl DeviceMeshSession {
                 self.relay_underlay.subscribe(),
                 self.stopped.subscribe(),
                 Arc::clone(&self.relay_report),
+                self.relay_wakes.clone(),
             )
             .map_err(|_| TunnelError::Runtime)?;
             *worker = Some(relay);

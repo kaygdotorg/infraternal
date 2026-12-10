@@ -17,13 +17,15 @@ use rustls::pki_types::ServerName;
 use std::{future::Future, io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
-    sync::Mutex,
+    sync::{Mutex, broadcast},
     time::{Instant, sleep_until},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 /// Actions allowed on the mesh control stream.
 pub use crate::device::DeviceMeshAction;
+/// What [`DeviceStream::run_mesh`] sends for each pair the device relays (#837).
+pub use infraternal_protocol::RelayWake;
 
 /// A close delivered by the verified server before it admitted the device.
 #[derive(Debug)]
@@ -199,9 +201,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DeviceStream<S> {
     /// arrive while a Pong is pending without losing either response.
     /// The handler owns the node's policy transaction. A refusal returns an
     /// empty response body, and the entire link ends on invalid protocol data.
+    ///
+    /// Each wake from `wakes` goes to the server as one `MeshRelayWake` frame
+    /// (#837): the device relays a peer, and the server asks that peer to join the
+    /// same relay pair. Wakes that lag behind are dropped; a later relay attempt
+    /// sends a fresh one.
     /// # Errors
     /// Reports missing negotiation, timeout or transport/protocol failure.
-    pub async fn run_mesh<F, Pending>(&mut self, handle: F) -> io::Result<u16>
+    pub async fn run_mesh<F, Pending>(
+        &mut self,
+        wakes: broadcast::Receiver<RelayWake>,
+        handle: F,
+    ) -> io::Result<u16>
     where
         F: FnMut(DeviceMeshAction, Vec<u8>) -> Pending,
         Pending: Future<Output = Option<Vec<u8>>>,
@@ -214,6 +225,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> DeviceStream<S> {
             &mut self.receive,
             &mut self.transmit,
             &mut self.nonce,
+            wakes,
             handle,
         )
         .await
@@ -226,6 +238,7 @@ async fn drive_mesh<F, Pending>(
     receive: &mut Receive,
     transmit: &mut Transmit,
     nonce: &mut u64,
+    mut wakes: broadcast::Receiver<RelayWake>,
     mut handle: F,
 ) -> io::Result<u16>
 where
@@ -234,6 +247,8 @@ where
 {
     let mut probe = None;
     let mut wake = Instant::now() + HTTPS_KEEPALIVE;
+    // A closed wake source stays closed; stop polling it.
+    let mut wakes_open = true;
     loop {
         let reply = tokio::select! {
             biased;
@@ -251,6 +266,14 @@ where
                 continue;
             }
             reply = receive.next(control) => reply?,
+            relay = wakes.recv(), if wakes_open => {
+                match relay {
+                    Ok(relay) => transmit.send(control, 0, &Frame::MeshRelayWake(relay)).await?,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => wakes_open = false,
+                }
+                continue;
+            }
         };
         if reply.stream_id != 0 {
             return Err(io::ErrorKind::InvalidData.into());
@@ -352,6 +375,7 @@ mod tests {
             &mut reader,
             &mut writer,
             &mut nonce,
+            broadcast::channel(1).1,
             |_, _| async {
                 // sleep: virtual time standing in for a slow policy install.
                 tokio::time::sleep(Duration::from_millis(4950)).await;
@@ -400,6 +424,64 @@ mod tests {
         coordinator_result
     }
 
+    /// A relay wake handed to the link reaches the server as one `MeshRelayWake`
+    /// frame on the control stream, between calls and probes (#837).
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_wake_goes_to_the_server() -> io::Result<()> {
+        let (device, server) = tokio::io::duplex(1024);
+        let channel = |stream| {
+            let (reader, writer) = tokio::io::split(stream);
+            OrderedControl {
+                reader: Mutex::new(reader),
+                writer: Mutex::new(writer),
+            }
+        };
+        let (device, server) = (channel(device), channel(server));
+        let mut reader = Receive::default();
+        let mut writer = Transmit::default();
+        let mut nonce = 0;
+        let (wakes, waiting) = broadcast::channel(4);
+        let sent = RelayWake {
+            pair: [3; 16],
+            session: [4; 16],
+        };
+        wakes.send(sent).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let client = drive_mesh(
+            &device,
+            &mut reader,
+            &mut writer,
+            &mut nonce,
+            waiting,
+            |_, _| std::future::ready(None),
+        );
+        let coordinator = async {
+            let mut read = Receive::default();
+            let mut write = Transmit::default();
+            let frame = read.next(&server).await?;
+            assert_eq!(frame.stream_id, 0);
+            assert!(matches!(
+                frame.frame,
+                Frame::MeshRelayWake(RelayWake { pair, session })
+                    if pair == sent.pair && session == sent.session
+            ));
+            write
+                .send(
+                    &server,
+                    0,
+                    &Frame::Close {
+                        code: 17,
+                        reason: "",
+                    },
+                )
+                .await
+        };
+        let (device_result, coordinator_result) = tokio::join!(client, coordinator);
+        coordinator_result?;
+        assert_eq!(device_result?, 17);
+        drop(wakes);
+        Ok(())
+    }
+
     /// A policy call remains usable while the client's idle probe is outstanding.
     #[tokio::test(start_paused = true)]
     async fn mesh_calls_can_arrive_before_keepalive_pong() -> io::Result<()> {
@@ -420,6 +502,7 @@ mod tests {
             &mut reader,
             &mut writer,
             &mut nonce,
+            broadcast::channel(1).1,
             |action, input| {
                 assert_eq!(action, DeviceMeshAction::Configure);
                 assert_eq!(input, b"{}");

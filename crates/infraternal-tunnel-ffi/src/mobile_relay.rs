@@ -1,6 +1,7 @@
 //! Drive the device's one HTTPS relay without tying it to a control connection.
 
 use crate::{diagnostic_log::diag, mobile_mesh::MobileNode};
+use infraternal_link::device_stream::RelayWake;
 use infraternal_link::join::Joined;
 use infraternal_mesh_node::{
     candidate_walks::active_peer_key,
@@ -11,6 +12,7 @@ use infraternal_mesh_node::{
         EndpointUpdater, PairSecret, RelayPaths, RouteMtuUpdater, TcpFallback, direct_failed,
     },
     relay_peers::{GRACE, Reason, Schedule, label},
+    relay_wake::pair_selector,
 };
 use infraternal_plugin_relay::{stream::OpenCarrier, tls::ClientCredentials};
 use std::{
@@ -21,7 +23,7 @@ use std::{
     time::SystemTime,
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     time::Instant,
 };
 
@@ -111,6 +113,10 @@ struct Driver {
     direct_answers: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<Answer>>>>,
     /// Current paths available to a diagnostic report without an event backlog.
     report: Arc<Mutex<Option<ActiveRelay>>>,
+    /// Asks the other end of each newly relayed pair, through the server, to join the same
+    /// relay pair (#837). A relay links a pair only when both ends ask for it, and a host
+    /// whose own direct check passed would otherwise never ask.
+    wakes: broadcast::Sender<RelayWake>,
 }
 
 /// Start a current-thread worker with no polling timer. It outlives refreshed control links.
@@ -124,6 +130,7 @@ pub(crate) fn start(
     underlay: watch::Receiver<bool>,
     stopped: watch::Receiver<bool>,
     report: Arc<Mutex<Option<ActiveRelay>>>,
+    wakes: broadcast::Sender<RelayWake>,
 ) -> io::Result<std::thread::JoinHandle<()>> {
     let driver = Driver {
         engine: Engine(node),
@@ -136,6 +143,7 @@ pub(crate) fn start(
         paths: None,
         direct_answers: None,
         report,
+        wakes,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -339,7 +347,41 @@ impl Driver {
             {
                 pair.relayed = Some(Reason::NoHandshake);
             }
+            if relayed.is_ok() {
+                self.wake(node, &peer);
+            }
         }
+    }
+
+    /// Ask the server to wake `peer`'s end of the pair on the current relay. The wake
+    /// carries only the pair selector and the pair's session token for this relay, the
+    /// same values a host sends; the server checks both against its policy.
+    fn wake(&self, node: NodeId, peer: &Peer) {
+        let Some((name, local)) = self.desired.as_ref() else {
+            return;
+        };
+        let key = active_peer_key(peer);
+        let session = self.engine.with_node(|engine| {
+            let secret = PairSecret::from_private(&engine.node.relay_private_key()?)?;
+            secret
+                .token(&key, name)
+                .map(|token| token.0)
+                .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+        });
+        let Ok(session) = session else {
+            return;
+        };
+        let wake = RelayWake {
+            pair: pair_selector(*local, key),
+            session,
+        };
+        // No control link means no receiver; the next relay attempt sends a new wake.
+        let sent = self.wakes.send(wake).is_ok();
+        diag!(
+            "peer {} asked to join the relay: {}",
+            node.0,
+            if sent { "sent" } else { "no link" }
+        );
     }
 
     /// Begin one HTTPS connection, using the same signer as the authenticated device link.
