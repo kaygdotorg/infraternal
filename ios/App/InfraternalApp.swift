@@ -1032,7 +1032,7 @@ private struct ContentView: View {
                         }
                         .navigationDestination(for: String.self) { address in
                             if let peer = model.report?.peers?.first(where: { $0.address == address }) {
-                                PeerDetails(peer: peer)
+                                PeerDetails(peer: peer, state: peer.state(presence: console.hostPresence))
                             } else {
                                 ContentUnavailableView("Peer unavailable", systemImage: "network")
                                     .canvasTitle(address)
@@ -1204,10 +1204,12 @@ private struct ContentView: View {
         if !groups.reachable.isEmpty {
             peerGroup("Reachable", peers: groups.reachable, exporting: exporting)
         }
-        if !groups.noPath.isEmpty {
-            peerGroup("No path", peers: groups.noPath, exporting: exporting)
+        if !groups.unreachable.isEmpty {
+            // Its rows say why (Offline, Waiting, No path), so the heading names only the
+            // group and repeats none of them (COPY.md §2 rule 8).
+            peerGroup("Not reachable", peers: groups.unreachable, exporting: exporting)
         }
-        if !peers.isEmpty && groups.reachable.isEmpty && groups.noPath.isEmpty {
+        if !peers.isEmpty && groups.reachable.isEmpty && groups.unreachable.isEmpty {
             Section { Text("No matching peers").foregroundStyle(.secondary) }
         }
     }
@@ -1216,11 +1218,12 @@ private struct ContentView: View {
     private func peerGroup(_ title: String, peers: [PeerLine], exporting: Bool) -> some View {
         Section {
             ForEach(peers, id: \.address) { peer in
+                let state = peer.state(presence: console.hostPresence)
                 if exporting {
-                    PeerRow(peer: peer)
+                    PeerRow(peer: peer, state: state)
                 } else {
                     Button { meshPath.append(peer.address) } label: {
-                        PeerRow(peer: peer)
+                        PeerRow(peer: peer, state: state)
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("peer-\(peer.address)")
@@ -1276,6 +1279,8 @@ private struct ContentView: View {
 private struct PeerRow: View {
     /// Latest facts for this peer.
     let peer: PeerLine
+    /// The peer's state with the server's presence applied.
+    let state: PeerPathState
 
     /// Reserve enough space for the state before shortening a long machine name.
     var body: some View {
@@ -1284,11 +1289,11 @@ private struct PeerRow: View {
                 .lineLimit(1)
             Spacer(minLength: 0)
             HStack(spacing: 5) {
-                Image(systemName: peer.path.reachable ? "circle.fill" : "circle")
+                Image(systemName: state.reachable ? "circle.fill" : "circle")
                     .font(.system(size: 7))
                     .foregroundStyle(mark)
                     .accessibilityHidden(true)
-                Text(peer.path.rawValue)
+                Text(state.rawValue)
                     .font(.canvas(.footnote))
                     .foregroundStyle(.secondary)
             }
@@ -1301,10 +1306,10 @@ private struct PeerRow: View {
 
     /// The text still identifies the state when the marks have the same colour.
     private var mark: Color {
-        switch peer.path {
+        switch state {
         case .direct: .green
         case .relay: .blue
-        case .waiting, .noPath: .secondary
+        case .waiting, .offline, .noPath: .secondary
         }
     }
 }
@@ -1313,12 +1318,14 @@ private struct PeerRow: View {
 private struct PeerDetails: View {
     /// The selected peer from the latest report.
     let peer: PeerLine
+    /// The peer's state with the server's presence applied.
+    let state: PeerPathState
 
     /// Keep counters out of the list and put right-aligned values here.
     var body: some View {
         Form {
             Section {
-                LabeledContent("Path", value: peer.path.rawValue)
+                LabeledContent("Path", value: state.rawValue)
                 LabeledContent("Relay", value: peer.relay ?? "—")
                 LabeledContent("Handshake", value: peer.handshakeLabel)
                 LabeledContent("Sent", value: peer.sentLabel)

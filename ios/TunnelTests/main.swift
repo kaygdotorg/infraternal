@@ -1228,9 +1228,9 @@ func peerGroupsSeparateTheServerLink() async {
     let groups = MeshPeerGroups(peers: peers, query: "")
     report.expect(groups.summary == "1 of 250 reachable", "count all peers")
     report.expect(groups.reachable.map(\.label) == ["machine-250"], "the last reachable peer leads")
-    report.expect(groups.noPath.count == 249, "a configured endpoint is not a working path")
+    report.expect(groups.unreachable.count == 249, "a configured endpoint is not a working path")
     let byName = MeshPeerGroups(peers: peers, query: " MACHINE-250 ")
-    report.expect(byName.reachable.count == 1 && byName.noPath.isEmpty, "filter on a host name")
+    report.expect(byName.reachable.count == 1 && byName.unreachable.isEmpty, "filter on a host name")
     let byAddress = MeshPeerGroups(peers: peers, query: "10.254.0.2")
     report.expect(byAddress.reachable.count == 1, "a named peer also matches its address")
     report.expect(byName.summary == groups.summary, "retain the unfiltered total")
@@ -1634,9 +1634,22 @@ func peerFactsKeepTheirUnits() async {
     )
     report.expect(waiting.path == .waiting && waiting.relay == "test.ssh.kayg.org",
                   "a relayed peer that has not joined waits on its relay")
-    report.expect(MeshPeerGroups(peers: [waiting], query: "").noPath.count == 1,
+    report.expect(MeshPeerGroups(peers: [waiting], query: "").unreachable.count == 1,
                   "a waiting peer is not reachable yet")
     report.expect(quiet.sentLabel == "148\u{00a0}B", "show small byte counts exactly")
+    // The server's presence list (#726): an offline host explains a missing path, a
+    // working path beats the server's view, and an unlisted node stays as the tunnel says.
+    var asleep = waiting
+    asleep.node = 9
+    report.expect(asleep.state(presence: [9: false]) == .offline, "a waiting peer whose host is offline reads Offline")
+    report.expect(asleep.state(presence: [9: true]) == .waiting, "an online host's waiting peer still waits")
+    report.expect(asleep.state(presence: [:]) == .waiting, "an unlisted node is unknown, not offline")
+    var linked = relay
+    linked.node = 9
+    report.expect(linked.state(presence: [9: false]) == .relay, "a working path wins over the server's view")
+    report.expect(quiet.state(presence: [9: false]) == .noPath, "a report without node ids never reads Offline")
+    report.expect(MeshPeerGroups(peers: [asleep, linked], query: "").unreachable.count == 1,
+                  "an offline peer stays in the not reachable group")
     let legacy = #"{"address":"10.254.0.9","receivedBytes":0,"sentBytes":0}"#
     let decoded = try? JSONDecoder().decode(PeerLine.self, from: Data(legacy.utf8))
     report.expect(decoded?.label == "10.254.0.9", "older reports without names still decode")
