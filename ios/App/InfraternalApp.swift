@@ -1055,7 +1055,7 @@ private struct ContentView: View {
                                     // The approval form scrolls below the navigation
                                     // bar. Keep its cancel action in reach throughout.
                                     Button("Stop", role: .destructive, action: model.stop)
-                                        .font(.canvas())
+                                        .canvasFont()
                                 }
                             }
                         }
@@ -1072,7 +1072,7 @@ private struct ContentView: View {
                 DeviceSettings(model: model, path: $settingsPath)
             }
         }
-        .font(.canvas())
+        .canvasFont()
         .background {
             MeshScreenshot { width in
                 guard tab == .mesh, meshPath.isEmpty else { return nil }
@@ -1208,7 +1208,7 @@ private struct ContentView: View {
         // The address is asked only while a join can start. Later the
         // kept join, or the request that waits, takes the top of the screen.
         if model.standing.mayJoin {
-            Section("Server") {
+            Section(heading: "Server") {
                 if exporting {
                     Text(model.server.isEmpty ? "https://server.example" : model.server)
                     Text(model.deviceName.isEmpty ? "Device name" : model.deviceName)
@@ -1223,7 +1223,7 @@ private struct ContentView: View {
                 }
             }
         }
-        Section("This iPhone") {
+        Section(heading: "This iPhone") {
             Label(
                 model.linkTitle,
                 systemImage: model.report?.signedIn == true ? "checkmark.circle.fill" : "network"
@@ -1286,7 +1286,7 @@ private struct ContentView: View {
     private func peerSections(_ peers: [PeerLine], exporting: Bool) -> some View {
         let groups = MeshPeerGroups(peers: peers, query: peerQuery)
         Section {
-            Text(groups.summary).font(.canvas(.footnote, semibold: true))
+            Text(groups.summary).canvasFont(.footnote, semibold: true)
             if !peers.isEmpty {
                 if exporting {
                     if !peerQuery.isEmpty { Text(peerQuery) }
@@ -1330,7 +1330,7 @@ private struct ContentView: View {
                 }
             }
         } header: {
-            Text("\(title) (\(peers.count))").textCase(nil)
+            SectionHeading("\(title) (\(peers.count))").textCase(nil)
         }
     }
 
@@ -1339,19 +1339,19 @@ private struct ContentView: View {
     private var diagnosticsRows: some View {
         Group {
             if let reading = model.diagnostics {
-                LabeledContent("Current memory", value: ExtensionDiagnostics.memoryLabel(reading.footprint))
-                LabeledContent("Peak memory", value: ExtensionDiagnostics.memoryLabel(reading.peakFootprint))
+                LabeledContent("Current memory") { ValueText(ExtensionDiagnostics.memoryLabel(reading.footprint)) }
+                LabeledContent("Peak memory") { ValueText(ExtensionDiagnostics.memoryLabel(reading.peakFootprint)) }
             }
             if let sample = model.idleSample {
-                LabeledContent("Idle sample", value: "\(sample.seconds) s")
-                LabeledContent("Interrupt wakeups", value: ExtensionIdleSample.countLabel(sample.interruptWakeups))
-                LabeledContent("Platform idle wakeups", value: ExtensionIdleSample.countLabel(sample.platformIdleWakeups))
+                LabeledContent("Idle sample") { ValueText("\(sample.seconds) s") }
+                LabeledContent("Interrupt wakeups") { ValueText(ExtensionIdleSample.countLabel(sample.interruptWakeups)) }
+                LabeledContent("Platform idle wakeups") { ValueText(ExtensionIdleSample.countLabel(sample.platformIdleWakeups)) }
             }
             if model.idleStart == nil {
                 Button("Read measurements") { Task { await model.measure(.refresh) } }
             } else {
                 Text("Leave this iPhone's mesh connection on and the phone idle. Return here to finish the sample.")
-                    .font(.canvas(.footnote)).secondaryText()
+                    .canvasFont(.footnote).secondaryText()
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button(model.idleStart == nil ? "Start idle sample" : "Finish idle sample") {
@@ -1366,7 +1366,7 @@ private struct ContentView: View {
                 }
             }
             if let feedback = model.diagnosticsFeedback, feedback != "Report copied" {
-                Text(feedback).font(.canvas(.footnote)).secondaryText()
+                Text(feedback).canvasFont(.footnote).secondaryText()
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1390,7 +1390,7 @@ private struct SecondaryLine: View {
     /// The line, wrapping as needed.
     var body: some View {
         Text(text)
-            .font(.canvas(.footnote))
+            .canvasFont(.footnote)
             .foregroundStyle(Color(web: theme.secondaryText))
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -1417,7 +1417,7 @@ private struct PeerRow: View {
                     .foregroundStyle(mark)
                     .accessibilityHidden(true)
                 Text(state.rawValue)
-                    .font(.canvas(.footnote))
+                    .canvasFont(.footnote)
                     .secondaryText()
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -1448,12 +1448,12 @@ private struct PeerDetails: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("Path", value: state.rawValue)
-                LabeledContent("Relay", value: peer.relay ?? "—")
-                LabeledContent("Handshake", value: peer.handshakeLabel)
-                LabeledContent("Sent", value: peer.sentLabel)
-                LabeledContent("Received", value: peer.receivedLabel)
-                LabeledContent("Address", value: peer.address)
+                LabeledContent("Path") { ValueText(state.rawValue) }
+                LabeledContent("Relay") { ValueText(peer.relay ?? "—") }
+                LabeledContent("Handshake") { ValueText(peer.handshakeLabel) }
+                LabeledContent("Sent") { ValueText(peer.sentLabel) }
+                LabeledContent("Received") { ValueText(peer.receivedLabel) }
+                LabeledContent("Address") { ValueText(peer.address) }
             }
             .appRow()
         }
@@ -1491,10 +1491,10 @@ private struct DeviceSettings: View {
         NavigationStack(path: $path) {
             Form {
                 Group {
-                Section("This device") {
-                    LabeledContent("Name", value: model.kept?.deviceName ?? model.deviceName)
+                Section(heading: "This device") {
+                    LabeledContent("Name") { ValueText(model.kept?.deviceName ?? model.deviceName) }
                     if let kept = model.kept {
-                        LabeledContent("Server", value: kept.server)
+                        LabeledContent("Server") { ValueText(kept.server) }
                     }
                 }
                 Section {
@@ -1520,7 +1520,7 @@ private struct DeviceSettings: View {
                     Text(diagnosticsFailed
                          ? "The diagnostics file couldn't be made. Try again."
                          : "Logs from the last day, as one file to send. Keys and sign-in details are left out.")
-                        .font(.canvas(.footnote))
+                        .canvasFont(.footnote)
                 }
                 if model.standing == .off || model.standing == .on {
                     Section {
@@ -1531,7 +1531,7 @@ private struct DeviceSettings: View {
                         }
                         .disabled(model.preparingConnect)
                         if let failure = model.forgetFailure {
-                            Text(failure).font(.canvas(.footnote)).secondaryText()
+                            Text(failure).canvasFont(.footnote).secondaryText()
                         }
                     }
                     if model.serverKeptDevice {
@@ -1544,7 +1544,7 @@ private struct DeviceSettings: View {
                             .disabled(model.preparingConnect)
                         } footer: {
                             Text("The server keeps listing this iPhone until you remove it on the web.")
-                                .font(.canvas(.footnote))
+                                .canvasFont(.footnote)
                         }
                     }
                 } else if model.standing == .forgetting {
@@ -1620,13 +1620,13 @@ private struct ApprovalSections: View {
                     Text(word)
                 }
             }
-            .font(.canvas(.title3, semibold: true))
+            .canvasFont(.title3, semibold: true)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 4)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Match words: \(waiting.words.joined(separator: ", "))")
         } header: {
-            Text("Match words")
+            SectionHeading("Match words")
         } footer: {
             Text("Approve only if the approval page shows these words.")
         }
@@ -1650,7 +1650,7 @@ private struct ApprovalSections: View {
                     .accessibilityLabel("QR code of the approval link")
             }
         } header: {
-            Text("Approve")
+            SectionHeading("Approve")
         } footer: {
             Text("A server owner or admin can approve with a passkey. The link ends after 10 minutes.")
         }

@@ -268,7 +268,7 @@ struct AppShell<Page: View>: View {
             if let symbol = pill.symbol {
                 Image(systemName: symbol).foregroundStyle(Color(web: theme.fg2))
             }
-            Text(pill.title).font(.canvas(semibold: true)).foregroundStyle(Color(web: theme.fg)).lineLimit(1)
+            Text(pill.title).canvasFont(semibold: true).foregroundStyle(Color(web: theme.fg)).lineLimit(1)
         }
         .layoutPriority(1)
     }

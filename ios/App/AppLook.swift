@@ -247,6 +247,13 @@ struct AccountAppearance: Codable, Equatable {
     var customAngle: Double
     /// An accent override, or empty to follow the theme.
     var accent: String
+    /// The Interface font id, or empty for the web's default. Optional, as are the two
+    /// below, so a look saved by a build before them still decodes.
+    var interfaceFont: String?
+    /// The Headings font id, or empty for the web's default.
+    var headingsFont: String?
+    /// The Numbers font id, or empty for the web's default.
+    var numbersFont: String?
 
     /// Where the last look is kept on this device.
     private static let key = "account.look"
@@ -260,6 +267,9 @@ struct AccountAppearance: Codable, Equatable {
         customStops = look.customStops
         customAngle = look.customAngle
         accent = look.accent
+        interfaceFont = look.interfaceFont
+        headingsFont = look.headingsFont
+        numbersFont = look.numbersFont
     }
 
     /// The look saved by the last launch, if any.
@@ -408,6 +418,7 @@ extension View {
                                                over: paint.colours + [theme.bg])
         let pinned = AppLook.shared.themePinned(account: account)
         return environment(\.appTheme, theme)
+            .environment(\.appFonts, AppFonts(account: account))
             .environment(\.appPaint, paint)
             .tint(Color(web: theme.accent))
             .background {

@@ -101,7 +101,7 @@ struct PhoneConsole: View {
                     .padding(.vertical, -1.2)
                     .appRow()
             } header: {
-                Text("Server")
+                SectionHeading("Server")
             } footer: {
                 Text(model.signInBlockedReason ?? signInWords)
             }
@@ -140,12 +140,12 @@ struct PhoneConsole: View {
                     sessionRow(id)
                 }
             } header: {
-                Text(server)
+                SectionHeading(server)
             } footer: {
                 statusFooter
             }
             ForEach(terminalHosts, id: \.id) { host in
-                Section(host.name) {
+                Section(heading: host.name) {
                     newTerminal(on: host.id, named: host.name, online: model.connected && host.online)
                     if let id = model.selected, !model.sessions.contains(id),
                        places.host(of: id, server: server) == host.name {
@@ -244,15 +244,15 @@ struct PhoneTerminal: View {
                 if model.inputUnconfirmed {
                     // The server did not confirm the last input; say so until it is read.
                     HStack {
-                        Text("Check your last input. The server didn’t confirm it.").font(.canvas(.footnote))
+                        Text("Check your last input. The server didn’t confirm it.").canvasFont(.footnote)
                         Spacer()
-                        Button("Dismiss", action: model.dismissInputWarning).font(.canvas(.footnote))
+                        Button("Dismiss", action: model.dismissInputWarning).canvasFont(.footnote)
                     }
                     .padding(.horizontal)
                     .padding(.vertical, 8)
                     .background(.bar)
                 } else if !model.status.isEmpty {
-                    Text(model.status).font(.canvas(.footnote))
+                    Text(model.status).canvasFont(.footnote)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                         .background(.bar)
@@ -269,9 +269,9 @@ struct PhoneTerminal: View {
                 ToolbarItem(placement: .principal) {
                     // The session's name over its host: two lines, never one joined string.
                     VStack(spacing: 0) {
-                        Text(id.map(consoleSessionName) ?? "Terminal").font(.canvas(semibold: true))
+                        Text(id.map(consoleSessionName) ?? "Terminal").canvasFont(semibold: true)
                         if let id {
-                            Text(places.host(of: id, server: server)).font(.canvas(.footnote))
+                            Text(places.host(of: id, server: server)).canvasFont(.footnote)
                                 .secondaryText()
                         }
                     }
@@ -282,7 +282,7 @@ struct PhoneTerminal: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu("More", systemImage: "ellipsis") {
                         if model.sessions.count > 1 {
-                            Section("Terminals on \(server)") {
+                            Section(heading: "Terminals on \(server)") {
                                 ForEach(model.sessions, id: \.self) { other in
                                     Button(consoleSessionName(other), systemImage: other == id ? "checkmark" : "terminal") {
                                         model.select(other)

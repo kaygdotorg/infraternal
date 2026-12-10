@@ -156,7 +156,7 @@ struct AppSearchSheet: View {
                 ForEach(SearchGroup.allCases, id: \.self) { group in
                     let rows = matches.filter { $0.group == group }
                     if !rows.isEmpty {
-                        Section(group.rawValue) { ForEach(rows) { row($0) } }
+                        Section(heading: group.rawValue) { ForEach(rows) { row($0) } }
                     }
                 }
             } else {
@@ -169,7 +169,7 @@ struct AppSearchSheet: View {
         .safeAreaInset(edge: .top, spacing: 0) { header }
         // The app's face for the headings, rows and the empty line; a sheet does not inherit
         // the shell's font.
-        .font(.canvas())
+        .canvasFont()
         .onAppear {
             indexed = (try? index.replace(input: items.map { item in
                 NativeSearchRow(id: item.id, text: "\(item.title) \(item.detail ?? "") \(item.keywords)",
@@ -194,9 +194,9 @@ struct AppSearchSheet: View {
             // symbol (the Mesh and Console rows do the same).
             Label {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title).font(.canvas())
+                    Text(item.title).canvasFont()
                     if let detail = item.detail {
-                        Text(detail).font(.canvas(.footnote)).secondaryText()
+                        Text(detail).canvasFont(.footnote).secondaryText()
                     }
                 }
             } icon: {

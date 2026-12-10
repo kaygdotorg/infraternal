@@ -4,32 +4,20 @@ import SwiftUI
 import UIKit
 
 extension Font {
-    /// Match the canvas face while scaling with the device's text size.
-    static func canvas(_ style: Font.TextStyle = .body, semibold: Bool = false) -> Font {
-        let size: CGFloat
-        switch style {
-        case .footnote: size = 13
-        case .title3: size = 20
-        default: size = 17
-        }
-        return .custom(semibold ? "MapleMono-NF-SemiBold" : "MapleMono-NF-Regular",
-                       size: size, relativeTo: style)
-    }
-
     /// The wordmark's face: the web sidebar's `--sh-type-brand`, italic 600 at the
     /// phone's 17 pt body size, scaling with the person's text size.
     static let brand = Font.custom("MapleMono-SemiBoldItalic", size: 17, relativeTo: .body)
 }
 
 extension View {
-    /// Give the visible title canvas type and retain the title for navigation history.
+    /// Give the visible title the account's headings font and retain the title for navigation history.
     func canvasTitle(_ title: String) -> some View {
         navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
                     Text(title)
-                        .font(.canvas(semibold: true))
+                        .appFont(.body, .heading(.title))
                         .lineLimit(1)
                         .accessibilityAddTraits(.isHeader)
                 }
@@ -47,7 +35,7 @@ struct FontLicence: View {
             LazyVStack(alignment: .leading, spacing: 24) {
                 ForEach(Array(Self.licences.enumerated()), id: \.offset) { _, text in
                     Text(text)
-                        .font(.canvas(.footnote))
+                        .canvasFont(.footnote)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                 }
@@ -130,13 +118,13 @@ enum FullMeshPage {
     ) -> Data? {
         guard width.isFinite, width > 0 else { return nil }
         let page = VStack(alignment: .leading, spacing: 18) {
-            Text("Mesh").font(.canvas(.title3, semibold: true))
+            Text("Mesh").appFont(.title3, .heading(.title))
                 .frame(maxWidth: .infinity)
             ForEach(sections: sections()) { section in
                 VStack(alignment: .leading, spacing: 6) {
                     if !section.header.isEmpty {
                         VStack(alignment: .leading) { section.header }
-                            .font(.canvas(.footnote))
+                            .canvasFont(.footnote)
                             .secondaryText()
                             .padding(.horizontal, 12)
                     }
@@ -153,7 +141,7 @@ enum FullMeshPage {
                                 in: RoundedRectangle(cornerRadius: 16))
                     if !section.footer.isEmpty {
                         VStack(alignment: .leading) { section.footer }
-                            .font(.canvas(.footnote))
+                            .canvasFont(.footnote)
                             .secondaryText()
                             .padding(.horizontal, 12)
                     }
@@ -163,7 +151,7 @@ enum FullMeshPage {
         .padding(16)
         .frame(width: width)
         .background(Color(uiColor: .systemGroupedBackground))
-        .font(.canvas())
+        .canvasFont()
         .buttonStyle(.borderless)
         .environment(\.colorScheme, colorScheme)
         .environment(\.dynamicTypeSize, dynamicTypeSize)
