@@ -179,8 +179,11 @@ Once the server runs on NEW with the old address:
 2. In the app, open "Move to a new address" and follow it (D478). Both
    addresses now reach the same process, so browsers hand over their sessions,
    old passkeys sign in once through the new address, and each person makes one
-   new passkey. The CLI and hosts' infraternal agents learn the new address
-   while the move is open.
+   new passkey. The CLI learns the new address while the move is open.
+   Hosts' infraternal agents save the new address while the move is open but
+   keep using the old one until they restart, so keep the old name routed to
+   the server until every host has restarted once (an update or a reboot does
+   it) before you end the move.
 3. Known gaps of that flow: the iPhone app and the browser extension do not
    learn a new address by themselves yet; re-add the server there. Re-add the
    home-screen app.
