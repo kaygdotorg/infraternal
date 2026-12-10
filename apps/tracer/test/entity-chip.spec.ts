@@ -122,8 +122,9 @@ test("every chip's icon is cap-height and centred, and its text uses the sentenc
 /**
  * The glyph's ink, read from pixels, has as much room above it as below it inside the pill (#863, TASTE "A chip's glyph
  * is centred on the pill by its ink."). Layout boxes are not enough here: a mark's box and its drawn part differ, and the
- * owner judged the ink. Each chip is shot four times, with the glyph only, the name only, neither, and neither on no pill;
- * the pixels that change between two shots are that part's ink. The glyph's search stays inside its own box (an SVG
+ * owner judged the ink. Each chip is shot three times, all with the name hidden: with the glyph, without it, and
+ * without it on no pill. The pixels that change between the first two are the glyph's ink, and between the last two the
+ * pill's. The glyph's search stays inside its own box (an SVG
  * paints nothing outside it) and one device pixel inside the pill: the pill's anti-aliased edge, its round ends
  * included, can differ by a shade between shots. Before the fix the ink sat 1 px high in a 13 px chip
  * (3 px above, 5 below). The check allows half a device pixel, and never less than a quarter of a CSS pixel: an ink of
@@ -160,11 +161,13 @@ for (const theme of ["ink", "paper"] as const) {
       for (const chip of chips) {
         // A frame right after a style change can still be mid-repaint: take the picture until two in a row are the same.
         let last = await page.screenshot({ clip: chip.clip, animations: "disabled" });
-        for (let tries = 0; tries < 20; tries++) {
+        let stable = false;
+        for (let tries = 0; tries < 20 && !stable; tries++) {
           const next = await page.screenshot({ clip: chip.clip, animations: "disabled" });
-          if (next.equals(last)) break;
+          stable = next.equals(last);
           last = next;
         }
+        expect(stable, `two matching frames of the ${chip.kind} chip "${chip.name}"`).toBe(true);
         shots.push(`data:image/png;base64,${last.toString("base64")}`);
       }
       await tag.evaluate((node) => (node as Element).remove());
