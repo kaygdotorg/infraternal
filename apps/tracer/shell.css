@@ -692,9 +692,13 @@
    progressive blur is too vertically long? can we reduce its length?"; it was 82 px, about two list rows, everywhere):
    - `--sh-row-top`, the gap above the words: 6 px, and 18 px only in an iPhone Safari tab (below).
    - `--sh-row-line`, the words' line: a 44 px touch target with a finger, a 36 px desktop control with a mouse (TASTE "Platform-sized controls").
-   - `--sh-band-tail`, how far the blur reaches below the words: 1.5 % of the viewport's height, between 6 and 20 px.
-   On a 900 px tall desktop window that is 6 + 36 + 13.5 = 55.5 px; on an iPhone 15 in Safari 59 + 18 + 44 + 12.8 = 134 px, of which the status bar is 59. */
-.sh-root[data-phone] { --sh-row-top: 0.375rem; --sh-row-line: 2.75rem; --sh-band-tail: clamp(0.375rem, 1.5svh, 1.25rem); --sh-row-h: calc(env(safe-area-inset-top) + var(--sh-row-top) + var(--sh-row-line)); }
+   - `--sh-band-h`, the band: it ends `--sh-band-gap` (8 px) under the words' em box, not under the row. The row's line is a touch target, so
+     its lower half-leading is empty; a band that ran to the row's end and a tail past it reached into the next row (kayg, 2026-12-10, R5:
+     "the blur band is still vertically long", #839). The em box is the line's middle plus half the words' size, a fixed place under the ink
+     that needs no measuring.
+   With a mouse that is 6 + (36 + 13) / 2 + 8 = 38.5 px; with a finger 6 + (44 + 17) / 2 + 8 = 44.5 px; on an iPhone 15 in Safari 59 + 18 + 30.5 + 8
+   = 115.5 px, of which the status bar is 59. The row itself keeps its size, so the words and the tap target do not move. */
+.sh-root[data-phone] { --sh-row-top: 0.375rem; --sh-row-line: 2.75rem; --sh-row-h: calc(env(safe-area-inset-top) + var(--sh-row-top) + var(--sh-row-line)); --sh-band-h: calc(env(safe-area-inset-top) + var(--sh-row-top) + (var(--sh-row-line) + var(--text-body)) / 2 + var(--sh-band-gap)); --sh-band-ramp: calc(var(--text-body) / 2 + var(--sh-band-gap)); }
 @media (pointer: fine) { .sh-root[data-phone] { --sh-row-line: 2.25rem; } }
 /* Why an iPhone Safari tab starts the row 1.125rem (18 px) below the safe area. Safari draws its own soft edge over the top of the page, and in a tab that edge
    reaches about 30 pt below the viewport's top (measured on the iPhone 17 Pro simulator: with our band removed the words at the top of the row still read grey; moved
@@ -704,18 +708,23 @@
 @supports (-webkit-touch-callout: none) { .sh-root[data-phone] { --sh-row-top: 1.125rem; } }
 @media (display-mode: standalone) { .sh-root[data-phone] { --sh-row-top: 0.375rem; } }
 .sh-root[data-phone] .sh-compact-title { position: absolute; top: 0; left: 0; z-index: calc(var(--z-content) + 2); display: block; box-sizing: border-box; width: 100%; height: var(--sh-row-h); margin: 0; padding: 0; border: 0; background: none; color: var(--fg); pointer-events: none; }
-.sh-root .sh-compact-title .sh-compact-band { inset: 0; z-index: 0; visibility: visible; --ui-edge-run: calc((var(--sh-row-h) + var(--sh-band-tail)) / 1.15); --ui-edge-blur: 4px; --ui-edge-wash: 0%; bottom: calc(-1 * var(--sh-band-tail)); } /* 4 px at the strongest and no wash of the page colour: nothing dims the content under the header (owner, 2026-12-06). The band reaches `--sh-band-tail` below the words so the blur starts just under them and fades out. */
+.sh-root .sh-compact-title .sh-compact-band { inset: 0 0 auto; z-index: 0; visibility: visible; height: var(--sh-band-h); --ui-edge-run: var(--sh-band-h); --ui-edge-blur: 4px; --ui-edge-wash: 0%; } /* 4 px at the strongest and no wash of the page colour: nothing dims the content under the header (owner, 2026-12-06). The band ends a short gap under the words (above), and its ramp fades out over that gap. */
 .sh-root .sh-compact-band::after { content: ""; }
 .sh-compact-band > i, .sh-compact-band::after { opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
-/* The sticky band's ramp (#839, owner pick 2026-12-10, "this one"): the three layers (1/3, 1 and 4 px, from the shared edge) fade in over
-   the whole band, measured up from its lower end, so the blur grows smoothly toward the top with no step. The rows passing under the
-   words are blurred about 3 px, not left crisp; the lower end, a tail below the words, stays under 0.6 px so the first row under the
-   header reads sharp (TASTE 331). Nothing passes 4 px and no wash is added (TASTE 364). The shared edge's run-based masks would leave
-   the 4 px layer above the words only, hence the band's own stops here. The 4 px layer eases in over several stops so its fade has
-   no visible line. `shell-edge-band.spec.ts` measures these masks. */
-.sh-root .sh-compact-title .sh-compact-band > i:nth-child(1) { -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0) 0%, rgb(0 0 0 / 1) 25%); mask-image: linear-gradient(to top, rgb(0 0 0 / 0) 0%, rgb(0 0 0 / 1) 25%); }
-.sh-root .sh-compact-title .sh-compact-band > i:nth-child(2) { -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0) 5%, rgb(0 0 0 / 1) 40%); mask-image: linear-gradient(to top, rgb(0 0 0 / 0) 5%, rgb(0 0 0 / 1) 40%); }
-.sh-root .sh-compact-title .sh-compact-band > i:nth-child(3) { -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0) 15%, rgb(0 0 0 / 0.25) 30%, rgb(0 0 0 / 0.55) 45%, rgb(0 0 0 / 0.8) 60%, rgb(0 0 0 / 0.95) 75%, rgb(0 0 0 / 1) 88%); mask-image: linear-gradient(to top, rgb(0 0 0 / 0) 15%, rgb(0 0 0 / 0.25) 30%, rgb(0 0 0 / 0.55) 45%, rgb(0 0 0 / 0.8) 60%, rgb(0 0 0 / 0.95) 75%, rgb(0 0 0 / 1) 88%); }
+/* The sticky band's ramp (#839, owner pick 2026-12-10, "this one"), the same on a phone's sticky row and under a desktop window's header,
+   whose band is just as short (frame.ts). The three layers (1/3, 1 and 4 px, from the shared edge) fade in up from the band's lower end,
+   so the blur grows smoothly toward the top with no step: the 4 px layer eases in over several stops so its fade has no visible line.
+   The stops are measured in `--sh-band-ramp`, the distance from the band's lower end up to the middle of the words, and keep the curve
+   kayg picked: it was drawn in % of a 62.8 px band whose words' middle stood at 55 %, so each stop here is that % / 55 of the ramp. So the
+   rows passing under the words are blurred about 3 px, not left crisp, and the 8 px under the words stays under 0.6 px at its lower end,
+   so the first row under the header reads sharp (TASTE 331). Nothing passes 4 px and no wash is added (TASTE 364).
+   Why not the % stops kept on the shorter band (#839, 2026-12-10): the words' middle falls to 38 % of it, where those stops blur under
+   2 px, and on an iPhone, whose band also holds the status bar, under 1 px. Anchored to the words, the curve stays put under them at
+   every size, and the part of the band above it, the status bar on an iPhone, keeps the full 4 px. The shared edge's run-based masks would
+   leave the 4 px layer above the words only, hence the band's own stops here. `shell-edge-band.spec.ts` measures these masks. */
+.sh-root .sh-compact-title .sh-compact-band > i:nth-child(1), .sh-root .sh-body > .ui-edge[data-side="top"] > i:nth-child(1) { -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0) calc(var(--sh-band-ramp) * 0), rgb(0 0 0 / 1) calc(var(--sh-band-ramp) * 0.4545)); mask-image: linear-gradient(to top, rgb(0 0 0 / 0) calc(var(--sh-band-ramp) * 0), rgb(0 0 0 / 1) calc(var(--sh-band-ramp) * 0.4545)); }
+.sh-root .sh-compact-title .sh-compact-band > i:nth-child(2), .sh-root .sh-body > .ui-edge[data-side="top"] > i:nth-child(2) { -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0) calc(var(--sh-band-ramp) * 0.0909), rgb(0 0 0 / 1) calc(var(--sh-band-ramp) * 0.7273)); mask-image: linear-gradient(to top, rgb(0 0 0 / 0) calc(var(--sh-band-ramp) * 0.0909), rgb(0 0 0 / 1) calc(var(--sh-band-ramp) * 0.7273)); }
+.sh-root .sh-compact-title .sh-compact-band > i:nth-child(3), .sh-root .sh-body > .ui-edge[data-side="top"] > i:nth-child(3) { -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0) calc(var(--sh-band-ramp) * 0.2727), rgb(0 0 0 / 0.25) calc(var(--sh-band-ramp) * 0.5455), rgb(0 0 0 / 0.55) calc(var(--sh-band-ramp) * 0.8182), rgb(0 0 0 / 0.8) calc(var(--sh-band-ramp) * 1.0909), rgb(0 0 0 / 0.95) calc(var(--sh-band-ramp) * 1.3636), rgb(0 0 0 / 1) calc(var(--sh-band-ramp) * 1.6)); mask-image: linear-gradient(to top, rgb(0 0 0 / 0) calc(var(--sh-band-ramp) * 0.2727), rgb(0 0 0 / 0.25) calc(var(--sh-band-ramp) * 0.5455), rgb(0 0 0 / 0.55) calc(var(--sh-band-ramp) * 0.8182), rgb(0 0 0 / 0.8) calc(var(--sh-band-ramp) * 1.0909), rgb(0 0 0 / 0.95) calc(var(--sh-band-ramp) * 1.3636), rgb(0 0 0 / 1) calc(var(--sh-band-ramp) * 1.6)); }
 .sh-compact-title[data-on] .sh-compact-band > i, .sh-compact-title[data-on] .sh-compact-band::after { opacity: 1; }
 .sh-compact-text { position: relative; z-index: 1; display: block; box-sizing: border-box; height: 100%; padding: calc(env(safe-area-inset-top) + var(--sh-row-top)) var(--sh-inset) 0; font: 600 var(--text-body)/var(--sh-row-line) var(--sh-heading-font, var(--font-ui)); letter-spacing: var(--ui-tracking); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity var(--t-press) var(--ease-out); }
 .sh-compact-title[data-on] .sh-compact-text { opacity: 1; }

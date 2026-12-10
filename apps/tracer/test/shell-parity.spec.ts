@@ -324,11 +324,11 @@ for (const width of [390, 1440]) {
     await expect(heading).toHaveCSS("opacity", "1");
     // The blur is one short run at the very top: what stands at the header's end is nearly sharp.
     await scrollTo(200);
-    // A phone's page edge is not drawn (shell.css, as in the mockup): the sticky row's own band is the blur, one short run as tall as the row (18 px + 44 px) plus its 20 px blur run.
+    // A phone's page edge is not drawn (shell.css, as in the mockup): the sticky row's own band is the blur, ending 8 px under its words (#839).
     const edge = width < PHONE ? page.locator(".sh-compact-title[data-on] .sh-compact-band").first() : page.locator('.sh-body > .ui-edge[data-side="top"][data-on]').first();
     await expect(edge).toBeVisible();
-    // Owner, 2026-12-04: the desktop edge fades over 48 (was 32) below the header, whose row it also covers (PRODBUG-1220); the phone band is
-    // the row (62) and its 20 px run (2026-12-06).
+    // The desktop edge covers the header's row (PRODBUG-1220) and ends 8 px under the words in the pill (#839); the bounds here are loose
+    // upper limits, `shell-edge-band.spec.ts` holds the exact rule.
     const band = (await edge.boundingBox())!;
     const head = width < PHONE ? undefined : (await page.locator(".ui-window-head:visible").first().boundingBox())!;
     const below = head ? band.y + band.height - (head.y + head.height) : band.height;
