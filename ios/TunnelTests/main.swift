@@ -1884,6 +1884,26 @@ func theAccentIsRepairedAsOnTheWeb() async {
     report.expect(AccentRepair.repair("red", on: "#0d0e10") == "red", "a non-hex value is left for the caller")
 }
 
+/// A prominent button's text follows the fill actually drawn: accent-ink on the accent
+/// while enabled, the theme's text colour on plain glass while disabled. Yellow and orange
+/// on Ink (dark) and Paper (light), after the web's repair.
+func aProminentButtonsTextFollowsItsFill() async {
+    // theme, page, text colour, picked accent, repaired accent, ink on it
+    let cases = [("Ink", "#0d0e10", "#ececee", "#ffff00", "#ffff00", "#000000"),
+                 ("Ink", "#0d0e10", "#ececee", "#ff8800", "#ff8800", "#000000"),
+                 ("Paper", "#f6f6f4", "#1d1d1f", "#ffff00", "#797300", "#ffffff"),
+                 ("Paper", "#f6f6f4", "#1d1d1f", "#ff8800", "#bf4d00", "#ffffff")]
+    for (theme, page, text, picked, repaired, ink) in cases {
+        let accent = AccentRepair.repair(picked, on: page)
+        report.expect(accent == repaired, "\(picked) on \(theme) repairs to \(repaired), got \(accent)")
+        let enabled = AccentRepair.prominentText(accent: accent, enabled: true, glassText: text)
+        let disabled = AccentRepair.prominentText(accent: accent, enabled: false, glassText: text)
+        report.expect(enabled == ink, "enabled \(picked) on \(theme): \(ink) on the accent, got \(enabled)")
+        report.expect(AccentRepair.contrast(enabled, accent) >= 4.5, "enabled text reads on \(accent)")
+        report.expect(disabled == text, "disabled \(picked) on \(theme): the glass text \(text), got \(disabled)")
+    }
+}
+
 /// Every test this runner executes, by name, in order.
 let tests: [(String, () async -> Void)] = [
     ("diagnostics redact secrets", diagnosticsRedactSecrets),
@@ -1965,6 +1985,7 @@ let tests: [(String, () async -> Void)] = [
     ("a path change restarts an attempt in flight", aPathChangeRestartsAnAttemptInFlight),
     ("a path change during open discards the connection", aPathChangeDuringOpenDiscardsTheConnection),
     ("the accent is repaired as on the web", theAccentIsRepairedAsOnTheWeb),
+    ("a prominent button's text follows its fill", aProminentButtonsTextFollowsItsFill),
 ]
 
 /// How many tests failed.

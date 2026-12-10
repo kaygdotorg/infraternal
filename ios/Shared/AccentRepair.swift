@@ -44,6 +44,15 @@ enum AccentRepair {
         return contrast(fill, (0, 0, 0)) >= 4.5 ? "#000000" : "#ffffff"
     }
 
+    /// The text colour of a prominent button: `ink(on: accent)` while it is enabled and
+    /// filled with the accent, and `glassText` (the theme's text colour) while it is
+    /// disabled, when the system draws it as plain glass instead. The text always follows
+    /// the fill actually drawn: black accent-ink on a disabled button over dark glass was
+    /// unreadable (orchestrator review, 2026-12-10).
+    static func prominentText(accent: String, enabled: Bool, glassText: String) -> String {
+        enabled ? ink(on: accent) : glassText
+    }
+
     /// The WCAG 2 contrast ratio of two `#rrggbb` colours, 1 to 21; 1 when either is not one.
     static func contrast(_ a: String, _ b: String) -> Double {
         guard let a = rgb(a), let b = rgb(b) else { return 1 }

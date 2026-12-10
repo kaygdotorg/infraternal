@@ -87,8 +87,6 @@ struct AppLook: Decodable {
         /// The accent colour. It is `var` so an account's override can replace it in the
         /// theme handed down the tree.
         var accent: String
-        /// The text colour on an accent fill: black or white, whichever reads at 4.5:1.
-        var accentInk: String { AccentRepair.ink(on: accent) }
         /// The success colour.
         let ok: String
         /// The sixteen terminal colours, normal then bright.
@@ -416,6 +414,34 @@ extension View {
     /// the screen.
     func terminalInsets() -> some View {
         padding(EdgeInsets(top: 12, leading: 16, bottom: 8, trailing: 16))
+    }
+}
+
+/// The app's prominent button: filled with the accent, its title and symbol in the colour
+/// that reads on the fill actually drawn (`AccentRepair.prominentText`). Every accent-filled
+/// button uses this one, so none can pair a disabled glass fill with accent-ink text.
+///
+/// Put `.disabled(_:)` outside it: the enabled state is read from the environment.
+struct ProminentButton<Title: View>: View {
+    /// What the button does.
+    let action: () -> Void
+    /// The title, usually a `Label`.
+    @ViewBuilder let title: () -> Title
+    /// Whether the button is enabled, set by `.disabled(_:)` around it.
+    @Environment(\.isEnabled) private var enabled
+    /// The theme, for the accent and the glass text colour.
+    @Environment(\.appTheme) private var theme
+
+    /// The system's prominent glass button with the title coloured for its fill.
+    var body: some View {
+        Button(action: action) {
+            title()
+                .foregroundStyle(Color(web: AccentRepair.prominentText(accent: theme.accent, enabled: enabled,
+                                                                       glassText: theme.fg)))
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.glassProminent)
+        .controlSize(.large)
     }
 }
 

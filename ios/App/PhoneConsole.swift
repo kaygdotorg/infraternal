@@ -106,16 +106,11 @@ struct PhoneConsole: View {
                 Text(model.signInBlockedReason ?? signInWords)
             }
             Section {
-                Button {
+                ProminentButton {
                     Task { await model.signIn() }
-                } label: {
+                } title: {
                     Label("Sign in with passkey", systemImage: "person.badge.key")
-                        // The glyph would take the accent it sits on; the title is already white.
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.glassProminent)
-                .controlSize(.large)
                 .disabled(model.busy || model.origin.isEmpty || model.blocksSignIn)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
