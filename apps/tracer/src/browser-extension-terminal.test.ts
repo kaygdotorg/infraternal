@@ -215,9 +215,39 @@ describe("a terminal through the extension (#784 U7a)", () => {
       expect((error as ExtensionRouteError).reason).toBe(reason);
       expect(counters()?.fallbacks[reason]).toBe(before + 1);
       expect(counters()?.last).toBe(reason);
-      for (const port of ext.ports) expect(port.readyState).toBe(3);
+      // A ticket goes to the extension only after its check passed, so only a worker refusal ever made a port.
+      expect(ext.ports).toHaveLength(reason === "closed" ? 1 : 0);
+      if (reason === "closed") expect(ext.ports[0]!.readyState).toBe(3);
     });
   }
+
+  test("a cancel while the extension's status answer is pending ends the open at once, uncounted", async () => {
+    const ext = extension({ status: () => new Promise(() => undefined) });
+    const abort = new AbortController();
+    const before = JSON.stringify(counters()?.fallbacks ?? {});
+    const route = openExtensionRoute(PROFILE, HOST, undefined, abort.signal, ext).catch((e: unknown) => e);
+    await settle();
+    abort.abort();
+    const error = await route;
+    expect((error as DOMException).name).toBe("AbortError");
+    expect(ext.ports).toHaveLength(0);
+    expect(JSON.stringify(counters()?.fallbacks ?? {})).toBe(before);
+  });
+
+  test("a cancel in the same task as the worker's admission closes the port instead of handing it on", async () => {
+    const abort = new AbortController();
+    const ext = extension({ admit: (port) => { port.admit(); abort.abort(); } });
+    const error = await openExtensionRoute(PROFILE, HOST, undefined, abort.signal, ext).catch((e: unknown) => e);
+    expect((error as DOMException).name).toBe("AbortError");
+    expect(ext.ports[0]!.readyState).toBe(3);
+  });
+
+  test("a port the worker closes in the same task as its admission is a closed open, not a dead terminal", async () => {
+    const ext = extension({ admit: (port) => { port.admit(); port.close(1006, ""); } });
+    const error = await openExtensionRoute(PROFILE, HOST, undefined, new AbortController().signal, ext).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ExtensionRouteError);
+    expect((error as ExtensionRouteError).reason).toBe("closed");
+  });
 
   test("a cancelled open is a cancellation: nothing is counted and the half-open socket closes", async () => {
     const ext = extension({ admit: () => undefined });
@@ -326,6 +356,24 @@ describe("a terminal through the extension (#784 U7a)", () => {
     expect(env.serverSockets).toHaveLength(0);
     mux.dispose();
     expect(second.readyState).toBe(3);
+  });
+
+  test("a browser that adopted a roster anchor while hidden does not reopen through the extension (D491)", async () => {
+    let anchor: Uint8Array | undefined;
+    const ext = extension();
+    const mesh: MeshOpenDeps = { ...inPage([]), trustedAnchor: async () => anchor };
+    const mux = await connectBrowserMeshMux({ windowId: "w-adopt", hostId: HOST, deps: { enabled: () => true, storage: storage(LINK), mesh, extension: ext } });
+    mux.connection.openStream({ onSocketOpen() {}, onWelcome() {}, onFrame() {}, onDisconnected() {}, hasSession: () => true, onStatus() {} });
+    await settle();
+    env.setHidden(true);
+    anchor = new Uint8Array(32);
+    env.setHidden(false);
+    await settle();
+    await settle();
+    expect(ext.requests).toHaveLength(1);
+    expect(ext.ports).toHaveLength(1);
+    expect(window.__infraternalBrowserMeshRoutes?.["w-adopt"]).toBe("server");
+    mux.dispose();
   });
 
   test("visible again but the extension refuses: the terminal falls back to /v1/ws instead of staying dead", async () => {

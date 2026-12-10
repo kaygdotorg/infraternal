@@ -421,11 +421,18 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
     throw new DOMException("Browser mesh peer switched off", "AbortError");
   }
   const via = route === "extension" ? "extension" : "page";
-  /** Open one route socket with this terminal's peer; a wake calls it again for a fresh one. */
-  const openRoute = (sessionId: string | undefined, routeSignal: AbortSignal): Promise<RouteSocket> =>
-    route === "extension" && link
-      ? openExtensionRoute(link.id, options.hostId, sessionId, routeSignal, deps.extension)
-      : openToHost(options.hostId, sessionId, routeSignal, deps.mesh);
+  /**
+   * Open one route socket with this terminal's peer; a wake calls it again for a fresh one. A wake on the extension
+   * route reads the anchor again: a browser that adopted one meanwhile must not reopen without the roster check
+   * (D491), so that open fails and the terminal falls back; its next terminal takes the in-page roster peer.
+   */
+  const openRoute = async (sessionId: string | undefined, routeSignal: AbortSignal): Promise<RouteSocket> => {
+    if (route !== "extension" || !link) return openToHost(options.hostId, sessionId, routeSignal, deps.mesh);
+    if ((await (deps.mesh ?? realDeps).trustedAnchor()) !== undefined) {
+      throw new DOMException("This browser now holds a roster anchor", "NotAllowedError");
+    }
+    return openExtensionRoute(link.id, options.hostId, sessionId, routeSignal, deps.extension);
+  };
   if (typeof document !== "undefined" && document.hidden) {
     throw new DOMException("Browser mesh peer does not join while tab is hidden", "AbortError");
   }

@@ -172,12 +172,35 @@ export async function requestTerminalTicket(
   return ticket;
 }
 
-/** Check the extension's own word: it is here, holds `profileId`, and is not paused. */
-async function checkExtension(deps: ExtensionRouteDeps, profileId: string): Promise<void> {
+/**
+ * Settle with `work`, or reject with the abort as soon as `signal` fires. `work` keeps running (the extension's own
+ * deadline ends it), but nothing waits for it, so a hidden tab or a closed terminal is not held for seconds.
+ */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortReason(signal));
+  let onAbort: () => void = () => undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(abortReason(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([work, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
+/** The abort error to rethrow for `signal`: its own reason when that is a DOMException, else a plain AbortError. */
+function abortReason(signal: AbortSignal): DOMException {
+  return signal.reason instanceof DOMException ? signal.reason : new DOMException("Extension terminal open aborted", "AbortError");
+}
+
+/**
+ * Check the extension's own word: it is here, holds `profileId`, and is not paused. An abort ends the wait at once;
+ * the extension's answer can otherwise take up to its worker wake deadline.
+ */
+async function checkExtension(deps: ExtensionRouteDeps, profileId: string, signal: AbortSignal): Promise<void> {
   let answer: unknown;
   try {
-    answer = await deps.status();
+    answer = await untilAborted(deps.status(), signal);
   } catch (error) {
+    if (isAbort(error, signal)) throw error;
     throw new ExtensionRouteError("missing", error);
   }
   const local = typeof answer === "object" && answer !== null ? answer as { id?: unknown; paused?: unknown } : {};
@@ -192,7 +215,7 @@ function admitted(port: TerminalPort, signal: AbortSignal): Promise<void> {
       port.onopen = null;
       port.onclose = null;
       port.close(1000, "terminal open cancelled");
-      reject(signal.reason instanceof DOMException ? signal.reason : new DOMException("Extension terminal open aborted", "AbortError"));
+      reject(abortReason(signal));
     };
     if (signal.aborted) { onAbort(); return; }
     signal.addEventListener("abort", onAbort, { once: true });
@@ -230,12 +253,19 @@ export async function openExtensionRoute(
     const ticket = requestTerminalTicket(deps.fetch, profileId, hostId, sessionId, signal);
     // The ticket's own failure is reported by the await below; this keeps an early one from also being unhandled.
     ticket.catch(() => undefined);
-    await checkExtension(deps, profileId);
+    await checkExtension(deps, profileId, signal);
     const value = await ticket;
     signal.throwIfAborted();
     const port = deps.socket(profileId, value, hostId, sessionId);
     port.binaryType = "arraybuffer";
     await admitted(port, signal);
+    // `admitted` resolves on a microtask. In that gap the signal may fire (the tab hid, the terminal closed) or the
+    // worker may close the port with its close handler already cleared, so check both before handing the port on.
+    if (signal.aborted) {
+      port.close(1000, "terminal open cancelled");
+      throw abortReason(signal);
+    }
+    if (port.readyState !== ExtensionRoute.OPEN) throw new ExtensionRouteError("closed");
     counters().opens += 1;
     return new ExtensionRoute(port);
   } catch (error) {
