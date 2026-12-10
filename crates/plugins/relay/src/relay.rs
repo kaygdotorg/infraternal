@@ -1518,11 +1518,53 @@ impl StreamAcceptor {
             }
             (hello == tls::HELLO).then_some((stream, host, expires))
         };
-        let Ok(Some((mut stream, host, expires))) =
+        let Ok(Some((stream, host, expires))) =
             tokio::time::timeout(shared.limits.handshake, handshake).await
         else {
             return;
         };
+        self.carry(stream, host, permit, admit, expire(Some(expires)))
+            .await;
+    }
+
+    /// Serve the relay paths of the mesh node that runs inside this same process, over an
+    /// in-process byte stream that never leaves memory. The server's embedded node has no
+    /// host leaf to present (it is not an enrolled host), so it cannot pass the TLS entrance.
+    /// Owning the far end of `carrier` in this process is the authentication: no socket or
+    /// listener ever hands one to a remote client.
+    ///
+    /// `host` names the registration in the relay table. Use the relay's own id
+    /// ([`crate::tls::relay_id`]), which no enrolled host can hold, so the node can never
+    /// replace a host's registration. The client still opens with [`tls::HELLO`] and waits
+    /// for the reply, exactly as on the TLS entrance; only the inner TLS is absent.
+    pub async fn serve_own_node(
+        &self,
+        mut carrier: impl AsyncRead + AsyncWrite + Unpin,
+        host: HostId,
+    ) {
+        let shared = &self.0;
+        let mut hello = [0; tls::HELLO.len()];
+        let greeted = tokio::time::timeout(shared.limits.handshake, carrier.read_exact(&mut hello));
+        if !matches!(greeted.await, Ok(Ok(_))) || hello != tls::HELLO {
+            return;
+        }
+        // The process's own node holds no leaf, so nothing expires it.
+        self.carry(carrier, host, (), None, std::future::pending())
+            .await;
+    }
+
+    /// Register `host` on an authenticated stream, then move its frames until the stream
+    /// ends, the relay closes it, or `ends` finishes. `permit` is the pre-auth slot, held
+    /// until registration so a flood of unregistered streams stays bounded.
+    async fn carry(
+        &self,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+        host: HostId,
+        permit: impl Sized,
+        admit: Option<crate::stream::bridge::Admit>,
+        ends: impl std::future::Future<Output = ()>,
+    ) {
+        let shared = &self.0;
         let (notices, queue) = mpsc::channel(stream::CONTROL_QUEUE);
         let (datagrams, outgoing) = mpsc::channel(stream::DATAGRAM_QUEUE);
         let (close, mut closing) = watch::channel(false);
@@ -1575,7 +1617,7 @@ impl StreamAcceptor {
         tokio::select! {
             _ = io => {}
             _ = closing.changed() => {}
-            () = expire(Some(expires)) => {}
+            () = ends => {}
         }
     }
 

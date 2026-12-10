@@ -441,13 +441,13 @@ impl Driver {
     fn begin_paths(&mut self) -> Option<Arc<RelayPaths>> {
         let (name, expected_key) = self.desired.as_ref()?;
         let joined = Arc::clone(&self.joined);
-        let carrier = TcpFallback {
-            open: Arc::clone(&self.open),
-            credentials: Arc::new(move || {
+        let carrier = TcpFallback::leaf(
+            Arc::clone(&self.open),
+            Arc::new(move || {
                 let identity = joined.identity.certified_key().map_err(io::Error::other)?;
                 ClientCredentials::with_signer(identity, vec![joined.ca.clone()])
             }),
-        };
+        );
         let (secret, port, probes) = self
             .engine
             .with_node(|node| {

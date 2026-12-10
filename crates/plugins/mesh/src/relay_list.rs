@@ -656,6 +656,28 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// A saved `{}` (what prod holds once a list without relays is saved) means no relays and
+    /// no role, exactly like a missing file, and an empty list saves as `{}` (#837).
+    #[test]
+    fn an_empty_object_is_the_empty_list() {
+        let directory = std::env::temp_dir().join(format!(
+            "infraternal-relay-list-empty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        assert_eq!(serde_json::to_string(&RelayList::default()).unwrap(), "{}");
+        std::fs::write(directory.join(FILE), "{}").unwrap();
+        let loaded = load(&directory);
+        assert_eq!(loaded.relays, Vec::new());
+        assert!(loaded.serve.is_none());
+        assert_eq!(loaded, load(&directory.join("missing")));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     /// A list or entry with an unknown field is refused, like every strict mesh shape.
     #[test]
     fn unknown_fields_are_refused() {
