@@ -1749,8 +1749,9 @@
 /* ---- Secrets item fields (D455): item-fields.ts, field-view.ts, otp-ring.ts ------------------------------------------------ */
 /* A field row is a fact row with a menu button at its end. The button shows on hover and keyboard focus; a touch screen has no
    hover, so it is always there, and on a touch screen it is the full 44 px target itself (J1911: 36 px buttons were missed). */
-.ui-fields { --ui-field-btn: 1.75rem; }
-@media (pointer: coarse) { .ui-fields { --ui-field-btn: 2.75rem; } }
+/* An item's name row on its own (New vault's name) has the same field height as the field card, so it holds the token too. */
+.ui-fields, .ui-item-name { --ui-field-btn: 1.75rem; }
+@media (pointer: coarse) { .ui-fields, .ui-item-name { --ui-field-btn: 2.75rem; } }
 /* A value trails its label while both fit and starts on its own line at the label's left edge when it does not (TASTE
    "Key/value rows"). The gap between them is a spacer, not `column-gap`: it is at least 1rem and takes nearly all the free
    space on the label's line (its grow factor dwarfs the value's), so a value that fits ends at the right. A value too long
@@ -1816,6 +1817,9 @@
 .ui-field-edit .ui-field-name:focus { cursor: text; }
 .ui-fields[data-reordering] { user-select: none; -webkit-user-select: none; cursor: grabbing; }
 .ui-item-name { display: flex; flex-direction: column; align-items: stretch; gap: 0.25rem; padding-block: 0.5rem; padding-inline: var(--ui-row-separator-inset) 0.5rem; }
+/* A name row alone in its card is the whole card: its field sits the row inset in from every edge, the inset that puts a field
+   card's fields in from its left (#830: 0.5rem above and below with the row inset at the sides looked squeezed). */
+.ui-row-card > .ui-item-name:only-child { padding: var(--ui-row-separator-inset); }
 /* The body's two lines (name over value) are the row's own grid rows, so the delete button sits in the value's row and is centred
    on the value field's centre line, not on the two lines together (TASTE: an icon shares the centre line of what it acts on). */
 .ui-field-edit-body { display: contents; }

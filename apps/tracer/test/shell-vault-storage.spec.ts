@@ -149,3 +149,30 @@ test("on a phone the vaults list's + is New vault, and it opens the same form", 
   await expect(selected(page)).toContainText("build-01");
   await context.close();
 });
+
+// A phone (touch: the 44 px field height) and a desktop window. The vault's name is a field on its own in a card: it is as tall
+// as a field in New login's card, and it sits the same distance in from every edge of its card, the grouped-list row inset that
+// puts New login's fields in from their card's left (#830: it sat 9 px in from the top and bottom but 17 px from the sides).
+for (const { width, touch } of [{ width: 393, touch: true }, { width: 1440, touch: false }]) test.describe("New vault's name field (#830)", () => {
+  test.use({ deviceScaleFactor: 3, hasTouch: touch, isMobile: touch });
+  test(`sits one row inset in from every edge of its card and is a field's height, at ${width} px`, async ({ page }) => {
+    // The input's border box against its card's padding box (inside the card's 1 px border).
+    const insets = (input: string) => page.locator(input).first().evaluate((element) => {
+      const card = element.closest(".ui-row-card")!, box = element.getBoundingClientRect(), frame = card.getBoundingClientRect();
+      const edge = getComputedStyle(card), left = parseFloat(edge.borderLeftWidth), top = parseFloat(edge.borderTopWidth);
+      return { height: box.height, left: box.left - frame.left - left, right: frame.right - parseFloat(edge.borderRightWidth) - box.right, top: box.top - frame.top - top, bottom: frame.bottom - parseFloat(edge.borderBottomWidth) - box.bottom };
+    });
+    await open(page, "one", "#/secrets/vault/personal/+new");
+    await page.setViewportSize({ width, height: 900 });
+    const login = await insets("input[aria-label='Value of Username']");
+    await open(page, "one", "#/secrets");
+    await page.setViewportSize({ width, height: 900 });
+    const button = page.getByRole("button", { name: "New vault", exact: true }).filter({ visible: true }).first();
+    if (touch) await button.tap(); else await button.click();
+    const name = await insets("input[aria-label='Vault name']");
+    expect.soft(Math.abs(name.height - login.height), `name field ${name.height} tall, a New login field ${login.height}`).toBeLessThanOrEqual(0.5);
+    for (const side of ["left", "right", "top", "bottom"] as const) {
+      expect.soft(Math.abs(name[side] - login.left), `name field's ${side} inset ${name[side]}, the row inset ${login.left}`).toBeLessThanOrEqual(0.5);
+    }
+  });
+});
