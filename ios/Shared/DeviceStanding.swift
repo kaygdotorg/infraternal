@@ -78,9 +78,9 @@ extension MeshReport {
     /// on above a Connect button (#726, 2026-12-10). The extension's reason, when it has
     /// one, still replaces these words after the stop.
     ///
-    /// The words name whose connection it is. kayg, 2026-12-10: "saying "VPN on" is
-    /// misleading, it makes me feel like our VPN is connected while it's netbird is what's
-    /// connected." Never a bare "VPN on" or "VPN off" (TASTE).
+    /// The words name whose connection it is. kayg found a bare "VPN on" misleading on
+    /// 2026-12-10: it read as this app's connection while another VPN was the one
+    /// connected (the owner's words are in TASTE). Never a bare "VPN on" or "VPN off".
     static func words(at status: TunnelStart.Status) -> (title: String, detail: String) {
         switch status {
         case .connected: ("Connecting to your mesh", "Waiting for the server to sign this iPhone in.")

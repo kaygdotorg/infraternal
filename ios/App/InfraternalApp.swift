@@ -296,7 +296,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
               let data = try? await sendProviderMessage(session, command: "diagnostics"),
               let latest = try? JSONDecoder().decode(ExtensionDiagnostics.self, from: data),
               session === manager?.connection, session.status == .connected else {
-            diagnosticsFeedback = "The VPN could not send measurements. Check the connection and try again."
+            diagnosticsFeedback = "This iPhone's mesh connection could not send measurements. Check the connection and try again."
             return
         }
         if diagnostics?.instance != latest.instance { idleSample = nil }
@@ -309,7 +309,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                 idleSample = latest.idleSample(since: start)
                 idleStart = nil
                 if idleSample == nil {
-                    diagnosticsFeedback = "The VPN restarted. Start a new idle sample."
+                    diagnosticsFeedback = "This iPhone's mesh connection restarted. Start a new idle sample."
                 }
             } else {
                 idleSample = nil
@@ -345,7 +345,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
            let bundle = try? JSONDecoder().decode(DiagnosticsBundle.self, from: bytes) {
             files.merge(bundle.files) { mine, _ in mine }
         } else {
-            files["tunnel-not-included.txt"] = "The VPN was not running or did not answer, so its own record is not "
+            files["tunnel-not-included.txt"] = "This iPhone's mesh connection was not running or did not answer, so its own record is not "
                 + "here. Its journal is kept: connect, then share again to include it.\n"
         }
         do {
