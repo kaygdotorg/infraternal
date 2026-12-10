@@ -251,3 +251,68 @@ test("a refused pin is not kept: the next open pins again (#784 U7a)", async () 
   await next.open(origin, { ticket, host }, next.prove, new AbortController().signal);
   expect(next.proofs.map(([action]) => action)).toEqual(["pin", "lease"]);
 });
+
+/** A pin reply the test answers when it chooses; `answer` takes the status to reply with. */
+function heldPin() {
+  let answer: (status: number) => void = () => undefined;
+  const reply = new Promise<Response>((resolve) => {
+    answer = (status) => resolve(Response.json({ host_id: b64(hostBytes), identity: b64(identity) }, { status }));
+  });
+  return { reply: () => reply as unknown as Response, answer: (status: number) => answer(status) };
+}
+
+test("an open that joined another open's pin still opens when that other open is cancelled (#784 U7a)", async () => {
+  const pins = new FirstPins();
+  const held = heldPin();
+  const first = fixture({ pins, reply: held.reply });
+  const firstAbort = new AbortController();
+  const firstOpen = first.open(origin, { ticket, host }, first.prove, firstAbort.signal).catch((error: unknown) => error);
+  const second = fixture({ pins });
+  const secondOpen = second.open(origin, { ticket, host }, second.prove, new AbortController().signal);
+  await Promise.resolve();
+  firstAbort.abort();
+  expect(((await firstOpen) as DOMException).name).toBe("AbortError");
+  held.answer(200);
+  await secondOpen;
+  // One pin request in all: the second open rode the first one's pin, which finished and is kept.
+  expect(second.proofs.map(([action]) => action)).toEqual(["lease"]);
+  expect(second.options()?.nodeIdentity).toEqual(identity);
+});
+
+test("an open whose shared pin was refused on another open's ticket tries once with its own (#784 U7a)", async () => {
+  const pins = new FirstPins();
+  const held = heldPin();
+  const first = fixture({ pins, reply: held.reply });
+  const firstOpen = first.open(origin, { ticket, host }, first.prove, new AbortController().signal).catch((error: unknown) => error);
+  const second = fixture({ pins });
+  const secondOpen = second.open(origin, { ticket, host }, second.prove, new AbortController().signal);
+  await Promise.resolve();
+  held.answer(401);
+  expect(String(await firstOpen)).toContain("pin refused (401)");
+  await secondOpen;
+  expect(second.proofs.map(([action]) => action)).toEqual(["pin", "lease"]);
+});
+
+test("an open cancelled while it waits on another open's pin ends at once (#784 U7a)", async () => {
+  const pins = new FirstPins();
+  const held = heldPin();
+  const first = fixture({ pins, reply: held.reply });
+  void first.open(origin, { ticket, host }, first.prove, new AbortController().signal).catch(() => undefined);
+  const second = fixture({ pins });
+  const secondAbort = new AbortController();
+  const secondOpen = second.open(origin, { ticket, host }, second.prove, secondAbort.signal).catch((error: unknown) => error);
+  await Promise.resolve();
+  secondAbort.abort();
+  expect(((await secondOpen) as DOMException).name).toBe("AbortError");
+  expect(second.seen).toEqual([]);
+  held.answer(200);
+});
+
+test("the kept pin is found however the server address is written (#784 U7a)", async () => {
+  const pins = new FirstPins();
+  const first = fixture({ pins });
+  await first.open(origin, { ticket, host }, first.prove, new AbortController().signal);
+  const later = fixture({ pins });
+  await later.open(`${origin}/`, { ticket, host }, later.prove, new AbortController().signal);
+  expect(later.proofs.map(([action]) => action)).toEqual(["lease"]);
+});

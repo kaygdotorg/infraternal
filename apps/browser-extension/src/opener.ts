@@ -135,14 +135,17 @@ function signedInit(ticket: string, proof: string, body: string, signal?: AbortS
 }
 
 /**
- * Pin `host`'s identity key on `origin` with a signed request, and check that the reply is for that host. Shared by
- * every open that asks for the same server and host until it settles; the first open's ticket and signal carry it.
+ * Pin `host`'s identity key on `origin` with a signed request, and check that the reply is for that host.
+ *
+ * Shared by every open that asks for the same server and host until it settles, so it ends only at its own deadline,
+ * never at one open's cancel: another open may be waiting on it, and a pin that finishes is kept for the next one.
+ * Each open waits on it under its own signal ({@link untilAborted}).
  */
-async function pinHost(deps: OpenerDeps, origin: string, ticket: string, host: string, prove: Prove, signal: AbortSignal): Promise<NodePin> {
+async function pinHost(deps: OpenerDeps, origin: string, ticket: string, host: string, prove: Prove): Promise<NodePin> {
   const pinBody = JSON.stringify({ host_id: host });
+  const pinSignal = AbortSignal.timeout(deps.pinTimeoutMs ?? PIN_TIMEOUT_MS);
   const pinProof = await prove("pin", pinBody);
-  signal.throwIfAborted();
-  const pinSignal = AbortSignal.any([signal, AbortSignal.timeout(deps.pinTimeoutMs ?? PIN_TIMEOUT_MS)]);
+  pinSignal.throwIfAborted();
   const pinned = await deps.fetch(new URL(PIN_PATH, origin).toString(), signedInit(ticket, pinProof, pinBody, pinSignal));
   if (!pinned.ok) {
     void pinned.body?.cancel().catch(() => {});
@@ -157,15 +160,47 @@ async function pinHost(deps: OpenerDeps, origin: string, ticket: string, host: s
   return { nodeHostId, nodeIdentity };
 }
 
+/**
+ * Settle with `work`, or reject with the abort as soon as `signal` fires. `work` keeps running for whoever else waits
+ * on it; its later failure is handled here so it never surfaces as unhandled.
+ */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  work.catch(() => undefined);
+  if (signal.aborted) return Promise.reject(signal.reason);
+  let onAbort: () => void = () => undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([work, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
 /** Build an opener from its dependencies. */
 export function createOpener(deps: OpenerDeps): OpenExtensionPeer {
   const pins = deps.pins ?? new FirstPins();
-  return async (origin, { ticket, host, session }, prove, signal) => {
+  return async (requestedOrigin, { ticket, host, session }, prove, signal) => {
     signal.throwIfAborted();
+    // One spelling per server, so the kept pin is found however the caller wrote the address.
+    const origin = new URL(requestedOrigin).origin;
     // The channel already checks both; the opener checks again because it turns them into bytes and signed bodies.
     if (!isUuid(host) || (session !== undefined && !isUuid(session))) throw new Error("Browser extension open is malformed");
-    // 1. The host's key: the one this worker pinned first on this server, or a new signed pin.
-    const { nodeHostId, nodeIdentity } = await pins.get(`${origin} ${host}`, () => pinHost(deps, origin, ticket, host, prove, signal));
+    // 1. The host's key: the one this worker pinned first on this server, or a new signed pin. An open that joined
+    // another open's pin and saw it fail tries once more with its own ticket: the other ticket may have been refused.
+    const key = `${origin} ${host}`;
+    const pinOnce = async (): Promise<{ pin: NodePin } | { failed: unknown; mine: boolean }> => {
+      let mine = false;
+      try {
+        const pin = await untilAborted(pins.get(key, () => { mine = true; return pinHost(deps, origin, ticket, host, prove); }), signal);
+        return { pin };
+      } catch (failed) {
+        signal.throwIfAborted();
+        return { failed, mine };
+      }
+    };
+    let pinned = await pinOnce();
+    if ("failed" in pinned && !pinned.mine) pinned = await pinOnce();
+    if ("failed" in pinned) throw pinned.failed;
+    const { nodeHostId, nodeIdentity } = pinned.pin;
     signal.throwIfAborted();
 
     // 2 and 3. The socket fetches the WASM and the lease through this fetch, and nothing else.
