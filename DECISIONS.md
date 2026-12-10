@@ -5897,11 +5897,32 @@ access (#341 B19).
        to the owner as a recommendation on #580; nothing is built yet.
      - **UI passkeys amendment (owner, 2026-12-09, #580, UI1; with D248,
        D437, D491):** owner replied "agreed" to the recommendation:
-       - New deployments use the parent domain as the passkey RP ID (a
+       - ~~New deployments use the parent domain as the passkey RP ID (a
          server at `ssh.example.org` registers for `example.org`), so every
-         UI served under that domain shares one passkey. A deployment that
-         already has passkeys keeps its RP ID, and its passkeys keep
-         working at their current address.
+         UI served under that domain shares one passkey.~~ *(Amended
+         2026-12-10 below.)* A deployment that already has passkeys keeps
+         its RP ID, and its passkeys keep working at their current address.
+       - *Amended (owner, 2026-12-10, #580, JRPID-SCOPE):* "passkeys are
+         tied to the server's address and its childern <server>.<domain>
+         *.<server>.<domain> how many times will we go through this?" The
+         passkey RP ID is the server's own host name (`ssh.kayg.org`), never
+         its parent domain, for self-hosted and hosted servers alike
+         (earlier the same day: "kayg.my.infraternal.cloud passkey should
+         apply to *.kayg.my.infraternal.cloud and kayg.my.infraternal.cloud
+         but NOT *.NOT-KAYG.my.infraternal.cloud OR
+         NOT-KAYG.my.infraternal.cloud"). Every address under it
+         (`a.ssh.kayg.org`) is covered and may run the ceremony; parents and
+         siblings (`kayg.org`, `other.kayg.org`) never are. This replaces the
+         2026-12-09 answers Q-RP1 "Browser decides" and Q-RP2 "Immediate
+         parent": a parent RP ID let sibling addresses use the passkey and get
+         the same PRF output (`my.infraternal.cloud` is every hosted account
+         until it is on the Public Suffix List). `--passkey-domain` accepts
+         only the server's own host. A server whose first passkey already
+         pinned another RP ID keeps it, so nobody is locked out. A move to a
+         different address always makes a new passkey (D478).
+         - **Rejected:** the immediate parent, with the hosted zone treated as
+           a public suffix (self-hosted siblings, such as other `kayg.org`
+           services, would still share the passkey).
        - A UI on `http://localhost` never gets a server passkey: WebAuthn
          lets a localhost page use only RP ID `localhost`, which every local
          program shares, and Related Origin Requests cannot list it. The
