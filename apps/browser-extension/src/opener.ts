@@ -8,7 +8,8 @@
  *
  * 1. It pins the host's identity key with `POST /v1/mesh/browser-extension/pin`. The node must later prove that key
  *    in the post-quantum exchange, so the server cannot swap in another node. The reply has to name the host the tab
- *    asked for.
+ *    asked for. The worker keeps the first pin per server and host ({@link FirstPins}, as each tab does), so a later
+ *    open of the same host, such as a reconnect after a hidden tab, skips this step.
  * 2. It asks for a lease at `POST /v1/mesh/browser-lease`.
  * 3. It joins the relay. The browser-peer package does that part.
  *
@@ -16,7 +17,7 @@
  * the exact body (`profile.ts` `sign`). None carries cookies. The socket's fetch can reach only the packaged WASM and
  * the lease, so the peer code cannot be steered to any other address with the ticket.
  */
-import type { MeshPeerOptions } from "../../../packages/browser-peer/src/index";
+import { FirstPins, type MeshPeerOptions, type NodePin } from "../../../packages/browser-peer/src/index";
 import { isUuid, record } from "./channel";
 import type { PeerSocket } from "./peer";
 
@@ -54,6 +55,8 @@ export interface OpenerDeps {
   wasmUrl: string;
   /** How long the pin may take; tests shorten it. Defaults to {@link PIN_TIMEOUT_MS}. */
   pinTimeoutMs?: number;
+  /** The pins this worker keeps; the worker passes one for its whole life. Defaults to a store for this opener only. */
+  pins?: FirstPins;
 }
 
 /** The pin route. Only the extension uses it; the tab's in-page peer reads `GET /v1/mesh/browser-pin` with its cookie. */
@@ -131,28 +134,38 @@ function signedInit(ticket: string, proof: string, body: string, signal?: AbortS
   };
 }
 
+/**
+ * Pin `host`'s identity key on `origin` with a signed request, and check that the reply is for that host. Shared by
+ * every open that asks for the same server and host until it settles; the first open's ticket and signal carry it.
+ */
+async function pinHost(deps: OpenerDeps, origin: string, ticket: string, host: string, prove: Prove, signal: AbortSignal): Promise<NodePin> {
+  const pinBody = JSON.stringify({ host_id: host });
+  const pinProof = await prove("pin", pinBody);
+  signal.throwIfAborted();
+  const pinSignal = AbortSignal.any([signal, AbortSignal.timeout(deps.pinTimeoutMs ?? PIN_TIMEOUT_MS)]);
+  const pinned = await deps.fetch(new URL(PIN_PATH, origin).toString(), signedInit(ticket, pinProof, pinBody, pinSignal));
+  if (!pinned.ok) {
+    void pinned.body?.cancel().catch(() => {});
+    throw new Error(`Browser extension pin refused (${pinned.status})`);
+  }
+  const pin = await readPin(pinned);
+  const nodeHostId = fromBase64(pin.host_id);
+  const nodeIdentity = fromBase64(pin.identity);
+  if (nodeHostId.length !== HOST_ID_BYTES || nodeIdentity.length !== IDENTITY_BYTES || !sameBytes(nodeHostId, uuidBytes(host))) {
+    throw new Error("Browser extension pin is malformed");
+  }
+  return { nodeHostId, nodeIdentity };
+}
+
 /** Build an opener from its dependencies. */
 export function createOpener(deps: OpenerDeps): OpenExtensionPeer {
+  const pins = deps.pins ?? new FirstPins();
   return async (origin, { ticket, host, session }, prove, signal) => {
     signal.throwIfAborted();
     // The channel already checks both; the opener checks again because it turns them into bytes and signed bodies.
     if (!isUuid(host) || (session !== undefined && !isUuid(session))) throw new Error("Browser extension open is malformed");
-    // 1. Pin the host's key, signed, and check that the reply is for the host the tab named.
-    const pinBody = JSON.stringify({ host_id: host });
-    const pinProof = await prove("pin", pinBody);
-    signal.throwIfAborted();
-    const pinSignal = AbortSignal.any([signal, AbortSignal.timeout(deps.pinTimeoutMs ?? PIN_TIMEOUT_MS)]);
-    const pinned = await deps.fetch(new URL(PIN_PATH, origin).toString(), signedInit(ticket, pinProof, pinBody, pinSignal));
-    if (!pinned.ok) {
-      void pinned.body?.cancel().catch(() => {});
-      throw new Error(`Browser extension pin refused (${pinned.status})`);
-    }
-    const pin = await readPin(pinned);
-    const nodeHostId = fromBase64(pin.host_id);
-    const nodeIdentity = fromBase64(pin.identity);
-    if (nodeHostId.length !== HOST_ID_BYTES || nodeIdentity.length !== IDENTITY_BYTES || !sameBytes(nodeHostId, uuidBytes(host))) {
-      throw new Error("Browser extension pin is malformed");
-    }
+    // 1. The host's key: the one this worker pinned first on this server, or a new signed pin.
+    const { nodeHostId, nodeIdentity } = await pins.get(`${origin} ${host}`, () => pinHost(deps, origin, ticket, host, prove, signal));
     signal.throwIfAborted();
 
     // 2 and 3. The socket fetches the WASM and the lease through this fetch, and nothing else.

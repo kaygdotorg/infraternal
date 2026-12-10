@@ -5,6 +5,7 @@
  * real one.
  */
 import { expect, test } from "bun:test";
+import { FirstPins } from "../../../packages/browser-peer/src/index";
 import { createOpener, type OpenerDeps } from "./opener";
 
 /** The chosen server. */
@@ -32,12 +33,13 @@ interface Seen { url: string; init: RequestInit | undefined }
  * Build an opener with a recording fetch and a mesh-socket stand-in that drives the lease fetch the way the real one
  * does (the WASM first, then the lease), then reports what it was given.
  */
-function fixture(pin: { status?: number; hostId?: Uint8Array; reply?: () => Response } = {}) {
+function fixture(pin: { status?: number; hostId?: Uint8Array; reply?: () => Response; pins?: FirstPins } = {}) {
   const seen: Seen[] = [];
   const proofs: Array<[string, string]> = [];
   let options: Parameters<OpenerDeps["openSocket"]>[0] | undefined;
   const deps: OpenerDeps = {
     wasmUrl,
+    ...(pin.pins ? { pins: pin.pins } : {}),
     fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
       seen.push({ url: String(input), init });
       if (String(input).endsWith("/v1/mesh/browser-extension/pin")) {
@@ -49,7 +51,7 @@ function fixture(pin: { status?: number; hostId?: Uint8Array; reply?: () => Resp
     openSocket: (async (given) => {
       options = given;
       await given!.fetchImpl!(wasmUrl);
-      await given!.fetchImpl!(new URL("/v1/mesh/browser-lease", origin).toString(), {
+      await given!.fetchImpl!(new URL("/v1/mesh/browser-lease", given!.serverOrigin).toString(), {
         method: "POST", credentials: given!.credentials ?? "same-origin", headers: { "content-type": "application/json" },
         body: JSON.stringify({ wg_public_key: "k", target_host_id: given!.targetHostId, session_id: given!.sessionId }),
       });
@@ -215,4 +217,37 @@ test("an opener called with a host or session that is not a lower-case UUID asks
     expect(run.seen).toEqual([]);
     expect(run.proofs).toEqual([]);
   }
+});
+
+test("a host pinned once is not pinned again: a reconnect signs and sends only the lease (#784 U7a, Q-EXT3)", async () => {
+  const pins = new FirstPins();
+  const first = fixture({ pins });
+  await first.open(origin, { ticket, host }, first.prove, new AbortController().signal);
+  expect(first.proofs.map(([action]) => action)).toEqual(["pin", "lease"]);
+
+  // A later open of the same host on the same server, as after the tab hid and came back.
+  const later = fixture({ pins, status: 500 });
+  await later.open(origin, { ticket, host, session }, later.prove, new AbortController().signal);
+  expect(later.proofs.map(([action]) => action)).toEqual(["lease"]);
+  expect(later.seen.some(({ url }) => url.endsWith("/v1/mesh/browser-extension/pin"))).toBe(false);
+  // It rides the key from the first pin, whatever the server would answer now.
+  expect(later.options()?.nodeIdentity).toEqual(identity);
+});
+
+test("the kept pin is per server: the same host id on another server is pinned there (#784 U7a)", async () => {
+  const pins = new FirstPins();
+  const first = fixture({ pins });
+  await first.open(origin, { ticket, host }, first.prove, new AbortController().signal);
+  const other = fixture({ pins });
+  await other.open("https://other.example.org", { ticket, host }, other.prove, new AbortController().signal);
+  expect(other.proofs.map(([action]) => action)).toEqual(["pin", "lease"]);
+});
+
+test("a refused pin is not kept: the next open pins again (#784 U7a)", async () => {
+  const pins = new FirstPins();
+  const refused = fixture({ pins, status: 403 });
+  await expect(refused.open(origin, { ticket, host }, refused.prove, new AbortController().signal)).rejects.toThrow();
+  const next = fixture({ pins });
+  await next.open(origin, { ticket, host }, next.prove, new AbortController().signal);
+  expect(next.proofs.map(([action]) => action)).toEqual(["pin", "lease"]);
 });
