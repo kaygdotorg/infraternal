@@ -751,17 +751,21 @@ test("a deep link to an item that is not its vault's first lights that item and 
   await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Team": ["DNS account"] }, sidebar: ["Team"] });
 });
 
-test("on a phone, Back from a second vault's item lights nothing stale in the list it returns to (#830)", async ({ page }) => {
+test("on a phone, Back from a second vault returns to the first vault's list with its item lit (#830)", async ({ page }) => {
   await page.setViewportSize({ width: 393, height: 852 });
-  await open(page, "#/secrets/vault/personal/mail");
+  // From the list, so Back has a list to return to: a deep link straight to an item pushes no list entry on a phone.
+  await open(page, "#/secrets/vault/personal");
+  await shown(page).getByText("Mail", { exact: true }).click();
+  await expect(page).toHaveURL(/#\/secrets\/vault\/personal\/mail$/);
   await page.evaluate(() => { location.hash = "#/secrets/vault/team/dns"; });
   await expect(shown(page).getByText("ops@example.com", { exact: true }).last()).toBeVisible();
   await page.goBack();
-  await expect(shown(page).getByText("Recovery phone", { exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/#\/secrets\/vault\/personal\/mail$/);
   await page.goBack();
-  // The phone's page is the list again; the row it lights is the one the person came back from, or none, never another.
-  const lit = await choices(page);
-  for (const rows of Object.values(lit.lists)) expect(rows.length <= 1 && rows.every((row) => row === "Mail")).toBe(true);
+  await expect(page).toHaveURL(/#\/secrets\/vault\/personal$/);
+  await expect(shown(page).getByText("Bank", { exact: true })).toBeVisible();
+  // Exactly the Personal list, with the item the person came back from lit: an empty page (no list at all) fails here too.
+  await expect.poll(() => choices(page)).toEqual({ lists: { "Secrets → Personal": ["Mail"] }, sidebar: ["Personal"] });
 });
 
 test("a menu that opens above its anchor grows from the anchor's side (#830)", async ({ page }) => {
