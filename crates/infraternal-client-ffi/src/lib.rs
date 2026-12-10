@@ -28,6 +28,8 @@ uniffi::setup_scaffolding!();
 mod look;
 /// Person sign-in, session persistence and authenticated transport requests.
 mod person;
+/// Which hosts are online, from the mesh watch (#726).
+mod presence;
 /// The shared terminal connection and resume state machine.
 mod terminal;
 pub use look::AccountLook;

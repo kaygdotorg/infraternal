@@ -27,6 +27,8 @@ const MAX_HOST_INVENTORY: usize = 4096;
 const MAX_SESSIONS_EVENT_BYTES: usize = 64 * 1024;
 /// The subscription that carries the account's canvas document and its look (A1, #726).
 const LOOK_SUBSCRIPTION: u32 = 2;
+/// The subscription that says which of the person's hosts are online (#726).
+const MESH_SUBSCRIPTION: u32 = 3;
 /// Bound the number of session IDs accepted in one session snapshot.
 const MAX_SESSION_IDS: usize = 512;
 /// Server-enforced resize bounds, validated before emitting a Resize frame.
@@ -119,6 +121,12 @@ pub enum TerminalEvent {
         /// What the app draws from it, or `None` when the account has no look this
         /// version can read: the app then shows the D390 defaults.
         look: Option<crate::look::AccountLook>,
+    },
+    /// Which mesh nodes the server sees online, replacing the last list. Empty when the
+    /// person can't see the mesh; a node missing from the list is unknown, not offline.
+    Presence {
+        /// Each listed node and whether it is online.
+        hosts: Vec<crate::presence::HostPresence>,
     },
 }
 
@@ -646,6 +654,15 @@ impl State {
                         filter_json: br#"{"topic":"canvas.layout"}"#,
                     },
                 )?;
+                // Presence comes last for the same reason: the terminal and its list
+                // first, then what the Mesh list adds on top.
+                update.push(
+                    0,
+                    &Frame::Subscribe {
+                        sub_id: MESH_SUBSCRIPTION,
+                        filter_json: br#"{"topic":"mesh"}"#,
+                    },
+                )?;
             }
             Frame::Result {
                 call_id: HOST_LIST_CALL,
@@ -687,6 +704,18 @@ impl State {
             } if self.welcomed => {
                 if let crate::look::Heard::Look(look) = crate::look::from_event(event_json) {
                     update.events.push(TerminalEvent::Look { look });
+                }
+            }
+            // Presence is best effort too: change notices and unreadable events are
+            // ignored, and none of them ends the connection.
+            Frame::Event {
+                sub_id: MESH_SUBSCRIPTION,
+                event_json,
+            } if self.welcomed => {
+                if let crate::presence::Heard::Presence(hosts) =
+                    crate::presence::from_event(event_json)
+                {
+                    update.events.push(TerminalEvent::Presence { hosts });
                 }
             }
             Frame::Pong { nonce, .. } if self.welcomed => {
