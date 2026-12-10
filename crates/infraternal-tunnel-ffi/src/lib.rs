@@ -24,6 +24,9 @@ use serde::Serialize;
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
+/// The workers' bounded record of steps, for the phone's shared diagnostics.
+pub mod diagnostic_log;
+
 /// Ordered encrypted bytes exchanged with the platform-owned WebSocket.
 pub mod https_carrier;
 

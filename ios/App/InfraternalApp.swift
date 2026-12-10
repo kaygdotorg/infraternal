@@ -28,7 +28,16 @@ struct InfraternalApp: App {
     /// Opens the app's one tab bar: Console, Mesh and Settings (D487).
     var body: some Scene {
         WindowGroup {
+            #if DEBUG
+            // Debug builds can open the renderer's colour sample instead (TerminalSample.swift).
+            if TerminalSample.requested {
+                TerminalSampleRoot()
+            } else {
+                ContentView(model: model)
+            }
+            #else
             ContentView(model: model)
+            #endif
         }
     }
 }
@@ -39,6 +48,13 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// Records join timings and measured extension memory values. They are for the
     /// log only and never appear on the screen.
     private let logger = Logger(subsystem: "org.kayg.infraternal.ios", category: "memory")
+    /// The app's side of the diagnostic record: each join and connect step with its
+    /// time, VPN status changes and the server link going up or down (#726). Kept in a
+    /// file so "Share diagnostics" still has the run that went wrong after a restart.
+    let journal = DiagnosticJournal(
+        file: URL.applicationSupportDirectory.appending(path: "Diagnostics/app.log"),
+        echo: { Logger(subsystem: "org.kayg.infraternal.ios", category: "app").notice("\($0, privacy: .public)") }
+    )
     /// Rejects redirects so an approval or join capability stays on its origin.
     private let redirectDelegate = NoHTTPRedirects()
     /// Uses in-memory networking state without carrying cookies between joins.
@@ -165,6 +181,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         serverKeptDevice = false
         status = "Connecting"
         detail = "Starting the VPN."
+        let phase = journal.begin("connect.start")
         do {
             let profile = try await SavedTunnelStart.prepare(profileID: saved.profile) {
                 try await NETunnelProviderManager.loadAllFromPreferences()
@@ -177,7 +194,9 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                 try session.startVPNTunnel(options: nil)
             }
             tunnelUp = Self.isUp(session.status)
+            phase.end("VPN \(TunnelStart.Status(session.status))")
         } catch is SavedTunnelStart.MissingProfile {
+            phase.end("the VPN profile is missing")
             status = "VPN off"
             detail = "The saved VPN profile is missing. Check VPN in iPhone Settings."
         } catch {
@@ -185,6 +204,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             if failure.domain == NEVPNErrorDomain {
                 logger.notice("J687_CONNECT_FAILED vpn_code=\(failure.code, privacy: .public)")
             }
+            phase.end("failed: \(failure.domain) \(failure.code)")
             status = "VPN off"
             let reason = JoinFailure.words(for: error, simulator: Self.isSimulator)
                 ?? "The VPN could not start. Try Connect again."
@@ -195,6 +215,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// Turns the tunnel off and keeps the join for the next connection.
     func disconnect() {
         guard let manager else { return }
+        journal.note("disconnect asked")
         manager.connection.stopVPNTunnel()
         report = nil
         status = "VPN off"
@@ -213,6 +234,9 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                    isShownProfile: session === manager?.connection,
                    status: TunnelStart.Status(session.status)
                ) {
+                if latest.signedIn != report?.signedIn {
+                    journal.note("server link \(latest.signedIn ? "up" : "down"), \(latest.peers?.count ?? 0) peers listed")
+                }
                 // A busy engine cannot list its peers; keep the last list.
                 report = MeshReport(
                     keepsJoin: latest.keepsJoin,
@@ -285,6 +309,82 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         }
     }
 #endif
+
+    /// Builds the "Share diagnostics" zip (#726): a summary of what the screen shows,
+    /// the app's journal and system log, and the VPN extension's journal, system log,
+    /// Rust record and state when it is running. Everything is redacted again as it is
+    /// written. Nil when the zip could not be made.
+    func diagnosticsArchive() async -> URL? {
+        journal.note("diagnostics shared")
+        let format = DateFormatter()
+        format.dateFormat = "yyyyMMdd-HHmmss"
+        format.locale = Locale(identifier: "en_US_POSIX")
+        let folder = FileManager.default.temporaryDirectory
+            .appending(path: "infraternal-diagnostics-\(format.string(from: Date()))", directoryHint: .isDirectory)
+        var files = [
+            "summary.txt": diagnosticsSummary(),
+            "app-journal.txt": journal.contents(),
+            "app-system-log.txt": await Task.detached { LogExport.recent() }.value,
+        ]
+        if let session = manager?.connection as? NETunnelProviderSession, Self.isUp(session.status),
+           let bytes = try? await sendProviderMessage(session, command: DiagnosticsBundle.command, timeout: .seconds(30)),
+           let bundle = try? JSONDecoder().decode(DiagnosticsBundle.self, from: bytes) {
+            files.merge(bundle.files) { mine, _ in mine }
+        } else {
+            files["tunnel-not-included.txt"] = "The VPN was not running or did not answer, so its own record is not "
+                + "here. Its journal is kept: connect, then share again to include it.\n"
+        }
+        do {
+            try? FileManager.default.removeItem(at: folder)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for (name, text) in files {
+                try Data(Redaction.scrub(text).utf8).write(to: folder.appending(path: name))
+            }
+            let archive = try await Task.detached { try JoinModel.zip(folder) }.value
+            try? FileManager.default.removeItem(at: folder)
+            return archive
+        } catch {
+            journal.note("diagnostics zip failed: \(error)")
+            return nil
+        }
+    }
+
+    /// What the screen shows and the facts around it, for the top of the zip.
+    private func diagnosticsSummary() -> String {
+        let bundle = Bundle.main
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let device = UIDevice.current
+        let vpn = manager.map { "\(TunnelStart.Status($0.connection.status))" } ?? "no profile"
+        return [
+            "time: \(Date().formatted(.iso8601)) (time zone \(TimeZone.current.identifier))",
+            "app: \(version) build \(build)",
+            "system: \(device.systemName) \(device.systemVersion) on \(device.model)",
+            "screen: \(status). \(detail)",
+            "standing: \(standing), VPN \(vpn), joining \(busy)",
+            "server: \(kept?.server ?? server), device name \(kept?.deviceName ?? deviceName)",
+            "link: \(report.map { $0.headline } ?? "no report"), \(report?.peers?.count ?? 0) peers listed",
+            "console: \(consoleEnrollment)",
+        ].joined(separator: "\n") + "\n"
+    }
+
+    /// Zips `folder` with the system's own archiver and returns the zip beside it.
+    private nonisolated static func zip(_ folder: URL) throws -> URL {
+        let destination = folder.deletingLastPathComponent().appending(path: folder.lastPathComponent + ".zip")
+        var coordination: NSError?
+        var copy: Error?
+        // Reading a folder "for uploading" hands over a zip of it, valid inside the block.
+        NSFileCoordinator().coordinate(readingItemAt: folder, options: .forUploading, error: &coordination) { zipped in
+            do {
+                try? FileManager.default.removeItem(at: destination)
+                try FileManager.default.copyItem(at: zipped, to: destination)
+            } catch {
+                copy = error
+            }
+        }
+        if let failure = coordination ?? copy { throw failure }
+        return destination
+    }
 
     /// Records that the extension keeps a join under the current VPN profile.
     private func rememberJoin(hostId: String? = nil) {
@@ -370,6 +470,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
                   connection === manager?.connection else { continue }
             tunnelUp = Self.isUp(connection.status)
             let status = TunnelStart.Status(connection.status)
+            journal.note("VPN status \(status)")
             report = MeshReport.current(report, at: status)
             if kept != nil, !busy, let words = MeshReport.words(at: status) {
                 self.status = words.title
@@ -390,6 +491,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         connection.fetchLastDisconnectError { [weak self] error in
             guard let end = TunnelEnd(error) else { return }
             Task { @MainActor in
+                self?.journal.note("VPN ended by the extension: \(end)")
                 guard let self, let shown = self.manager?.connection,
                       TunnelEnd.mayShow(
                           joining: self.joinTask != nil || self.busy,
@@ -446,9 +548,11 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         var startedHere: NETunnelProviderSession?
         // The running extension, so a failed join can still ask it what it keeps.
         var extensionSession: NETunnelProviderSession?
+        var phase = journal.begin("join.extension")
         do {
             let origin = try serverOrigin(input: server)
             let (tunnel, wasRunning) = try await startExtension(deviceName: deviceName)
+            phase = phase.next("join.facts")
             extensionSession = tunnel
             if !wasRunning { startedHere = tunnel }
             let facts = try await sendProviderMessage(tunnel, command: "enrolment")
@@ -460,29 +564,36 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             }
             let join = try MachineJoin(server: origin, deviceName: deviceName, request: facts)
 
+            phase = phase.next("join.ask")
             let started = try await send(join.startRequest())
             let approval = try join.onStart(reply: started)
             guard let link = URL(string: approval.approvalUrl) else { throw JoinFlowError.badURL }
             status = "Waiting for approval"
             detail = "The VPN connects after the approval."
             waiting = WaitingApproval(link: link, words: approval.matchWords)
+            phase = phase.next("join.approval", "expires in \(approval.expiresInSeconds) s")
 
+            var polls = 0
             let clock = ContinuousClock()
             let invitation = try await ApprovalWait.run(
                 until: clock.now.advanced(by: .seconds(Int64(clamping: approval.expiresInSeconds))),
                 clock: clock,
                 pause: { try await Task.sleep(for: $0) },
                 poll: { () async throws -> ApprovalWait.Poll<String> in
+                    polls += 1
                     let request = try join.redeemRequest()
                     let response = try await self.send(request)
                     switch try join.onRedeem(reply: response) {
                     case .pending: return .pending(.seconds(2))
-                    case let .retryAfter(seconds): return .pending(.seconds(max(1, seconds ?? 2)))
+                    case let .retryAfter(seconds):
+                        self.journal.note("approval poll \(polls): server asked to wait \(seconds ?? 2) s")
+                        return .pending(.seconds(max(1, seconds ?? 2)))
                     case let .invitation(json): return .approved(json)
                     }
                 }
             )
             guard let invitation else { throw JoinFlowError.approvalExpired }
+            phase = phase.next("join.connect", "approved after \(polls) polls")
             waiting = nil
             authSession?.cancel()
             authSession = nil
@@ -496,6 +607,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             guard payload.status == "Connected" else {
                 throw JoinFlowError.provider(payload.failure ?? "The server connection did not open.")
             }
+            phase.end("connected, extension took \(payload.joinElapsedMilliseconds ?? 0) ms")
             rememberJoin(hostId: enrolledHostId)
             tunnelUp = true
             status = "Signed in, no peer path yet"
@@ -505,7 +617,11 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
         } catch {
             // A stopped attempt leaves the screen and the tunnel to what stopped it:
             // forgetting stops the tunnel and starts it again itself.
-            if Task.isCancelled { return }
+            if Task.isCancelled {
+                phase.end("stopped")
+                return
+            }
+            phase.end("failed: \(error)")
             waiting = nil
             authSession?.cancel()
             authSession = nil
@@ -847,16 +963,6 @@ private extension TunnelStart.Status {
     }
 }
 
-/// The sections of the iPhone app's one tab bar. They follow the web app's
-/// section order (Console, Mesh, …, Settings), so a person who knows one finds
-/// the same place in the other (D487). The web's other sections are not in the
-/// app yet.
-private enum AppTab: Hashable {
-    case console
-    case mesh
-    case settings
-}
-
 /// Keeps the tunnel observers alive when the user changes tabs.
 private struct ContentView: View {
     /// Shared join and tunnel state for both tabs.
@@ -868,26 +974,51 @@ private struct ContentView: View {
     /// Retains the user's text size in the screenshot.
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// The selected destination and the screen the screenshot service can export.
-    @State private var tab: AppTab = .console
+    @State private var tab: AppSection = .console
     /// The user's filter stays in place across live reports.
     @State private var peerQuery = ""
     /// A detail uses the same peer address as the engine's live report.
     @State private var meshPath: [String] = []
+    /// The Settings pages pushed over its root, so the sidebar swipe knows a back swipe owns the drag.
+    @State private var settingsPath: [SettingsRoute] = []
+    /// The account's look: the one saved by the last launch until the Console reads the
+    /// current one (A1, #726).
+    @State private var accountLook = AccountAppearance.saved()
     /// Preserves whether the review build's diagnostics rows are open.
     @State private var diagnosticsExpanded = false
+    /// The Console's session and terminal, kept across sections.
+    @StateObject private var console: NativeConsoleModel
+    /// Which host each terminal from this app was opened on.
+    @StateObject private var places = ConsolePlaces()
+    /// The Console's navigation, so a terminal stays open across sections.
+    @State private var consolePath: [ConsoleRoute] = []
+    /// The terminal's key row and keyboard, shared with the section bar.
+    @StateObject private var keys: TerminalKeys
 
-    /// Shows the app's only tab bar and runs the observers once for the whole app.
-    /// There is exactly one bar: nesting another TabView inside a tab stacks a
-    /// second bar above this one.
+    /// Starts the Console with the joined server's address and this iPhone's enrollment.
+    init(model: JoinModel) {
+        _model = ObservedObject(wrappedValue: model)
+        let console = NativeConsoleModel(origin: model.kept?.server ?? model.server,
+                                         enrollment: model.consoleEnrollment)
+        _console = StateObject(wrappedValue: console)
+        _keys = StateObject(wrappedValue: TerminalKeys(send: { [weak console] bytes in console?.input(bytes) }))
+    }
+
+    /// Shows the one page shell (D487) and runs the observers once for the whole app.
+    /// The sections follow the web's order (Console, Mesh, …, Settings), so a person
+    /// who knows one finds the same place in the other; the web's other sections are
+    /// not in the app yet.
     var body: some View {
-        TabView(selection: $tab) {
+        AppShell(section: $tab, canGoBack: canGoBack, pill: pill) {
+            switch tab {
             // Console uses a person session that ends when this enrolled device is removed (D427).
-            Tab("Console", systemImage: "terminal", value: .console) {
-                NativeConsole(server: model.server, enrollment: model.consoleEnrollment)
-            }
-            Tab("Mesh", systemImage: "network", value: .mesh) {
+            case .console:
+                PhoneConsole(model: console, places: places, path: $consolePath, keys: keys)
+            case .mesh:
                 NavigationStack(path: $meshPath) {
-                    Form { meshSections(exporting: false) }
+                    // Row modifiers on the sections reach every row: the account's card material.
+                    Form { meshSections(exporting: false).appRow() }
+                        .appListLook()
                         .canvasTitle("Mesh")
                         .toolbar {
                             if model.standing == .joining {
@@ -908,9 +1039,8 @@ private struct ContentView: View {
                             }
                         }
                 }
-            }
-            Tab("Settings", systemImage: "gearshape", value: .settings) {
-                DeviceSettings(model: model)
+            case .settings:
+                DeviceSettings(model: model, path: $settingsPath)
             }
         }
         .font(.canvas())
@@ -925,11 +1055,62 @@ private struct ContentView: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
+        .consoleLifecycle(console, enrollment: model.consoleEnrollment, joinedServer: model.kept?.server,
+                          phase: scenePhase)
+        .appLook(for: colorScheme, account: accountLook)
+        .onChange(of: console.accountLook) { _, state in
+            switch state {
+            case .unheard:
+                return
+            case let .account(look?):
+                let kept = AccountAppearance(look)
+                accountLook = kept
+                kept.save()
+            case .account(nil), .signedOut:
+                // The next account must never start in the last one's look.
+                accountLook = nil
+                AccountAppearance.forget()
+            }
+        }
         .task { await model.loadExistingProfile() }
         .task { await model.watchTunnel() }
         .task(id: scenePhase) {
             if scenePhase == .active { await model.watchMesh() }
         }
+    }
+
+    /// Whether the page in front has somewhere to go back to.
+    private var canGoBack: Bool {
+        switch tab {
+        case .console: !consolePath.isEmpty
+        case .mesh: !meshPath.isEmpty
+        case .settings: !settingsPath.isEmpty
+        }
+    }
+
+    /// The bar's middle: the terminal in front with its window buttons, else the
+    /// Console's server, else the section's name. Its menu lists the open terminals.
+    private var pill: ShellPill {
+        guard tab == .console else { return ShellPill(title: tab.title, symbol: nil) }
+        let server = consoleServerName(console.origin)
+        let ids = console.sessions
+        let windows = ids.map { (id: $0, title: consoleSessionName($0)) }
+        let show: (String) -> Void = { id in
+            consolePath = [.terminal(id)]
+        }
+        guard !consolePath.isEmpty, let current = console.selected else {
+            return ShellPill(title: server, symbol: "server.rack", windows: windows, current: console.selected, show: show)
+        }
+        // Previous and next walk the server's list, wrapping; nothing when it has one terminal.
+        let index = ids.firstIndex(of: current)
+        let step: (Int) -> (() -> Void)? = { offset in
+            guard ids.count > 1 else { return nil }
+            let target = ids[((index ?? 0) + offset + ids.count) % ids.count]
+            return { consolePath = [.terminal(target)] }
+        }
+        return ShellPill(title: consoleSessionName(current), symbol: "apple.terminal", windows: windows,
+                         current: current, show: show, windowControls: true,
+                         keyboard: keys.showKeyboard, previous: step(-1), next: step(1))
     }
 
     /// Use the same row content for the live form and the expanded screenshot.
@@ -1144,24 +1325,42 @@ private struct PeerDetails: View {
                 LabeledContent("Received", value: peer.receivedLabel)
                 LabeledContent("Address", value: peer.address)
             }
+            .appRow()
         }
+        // A pushed page keeps its parent's background and card rows (#726).
+        .appListLook()
         .canvasTitle(peer.label)
     }
+}
+
+/// A page pushed over Settings.
+enum SettingsRoute: Hashable {
+    /// The bundled font notices.
+    case fontLicence
 }
 
 /// Device details and actions that change this phone's enrollment.
 private struct DeviceSettings: View {
     /// The enrollment shown in Settings and the actions it supports.
     @ObservedObject var model: JoinModel
+    /// The pages pushed over Settings, owned by the shell for its swipe.
+    @Binding var path: [SettingsRoute]
     /// The last row asks before it erases the enrollment.
     @State private var confirmingForget = false
     /// Asks before forgetting on this iPhone only, which leaves the server's record.
     @State private var confirmingHereOnly = false
+    /// The diagnostics zip waiting in the share sheet.
+    @State private var sharedDiagnostics: SharedFile?
+    /// Whether the zip is being gathered.
+    @State private var preparingDiagnostics = false
+    /// Whether the last attempt to make the zip failed.
+    @State private var diagnosticsFailed = false
 
     /// Shows device details, the font licence and a final destructive action.
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Form {
+                Group {
                 Section("This device") {
                     LabeledContent("Name", value: model.kept?.deviceName ?? model.deviceName)
                     if let kept = model.kept {
@@ -1169,7 +1368,29 @@ private struct DeviceSettings: View {
                     }
                 }
                 Section {
-                    NavigationLink("Font licence") { FontLicence() }
+                    NavigationLink("Font licence", value: SettingsRoute.fontLicence)
+                }
+                Section {
+                    Button {
+                        Task {
+                            preparingDiagnostics = true
+                            defer { preparingDiagnostics = false }
+                            sharedDiagnostics = await model.diagnosticsArchive().map(SharedFile.init)
+                            diagnosticsFailed = sharedDiagnostics == nil
+                        }
+                    } label: {
+                        LabeledContent {
+                            if preparingDiagnostics { ProgressView() }
+                        } label: {
+                            Label("Share diagnostics", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    .disabled(preparingDiagnostics)
+                } footer: {
+                    Text(diagnosticsFailed
+                         ? "The diagnostics file couldn't be made. Try again."
+                         : "Logs from the last day, as one file to send. Keys and sign-in details are left out.")
+                        .font(.canvas(.footnote))
                 }
                 if model.standing == .off || model.standing == .on {
                     Section {
@@ -1199,8 +1420,20 @@ private struct DeviceSettings: View {
                 } else if model.standing == .forgetting {
                     Section { Text("Removing this iPhone…") }
                 }
+                }
+                // Row modifiers on the group reach every row: the account's card material.
+                .appRow()
             }
+            .appListLook()
             .canvasTitle("Settings")
+            .navigationDestination(for: SettingsRoute.self) { route in
+                switch route {
+                case .fontLicence: FontLicence()
+                }
+            }
+            .sheet(item: $sharedDiagnostics) { file in
+                ShareSheet(items: [file.url])
+            }
             // The system keeps both choices visible above the tab bar.
             .alert("Remove this iPhone?", isPresented: $confirmingForget) {
                 Button("Keep", role: .cancel) {}
@@ -1216,6 +1449,28 @@ private struct DeviceSettings: View {
             }
         }
     }
+}
+
+/// A file handed to the share sheet.
+private struct SharedFile: Identifiable {
+    /// Where it is.
+    let url: URL
+    /// One sheet per file.
+    var id: URL { url }
+}
+
+/// The system share sheet for `items`.
+private struct ShareSheet: UIViewControllerRepresentable {
+    /// What to share.
+    let items: [Any]
+
+    /// The system share sheet for the given items.
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    /// Nothing to update: the items are fixed for the sheet's life.
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 /// The match words of a waiting request and the three ways to approve it: on

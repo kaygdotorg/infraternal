@@ -24,10 +24,13 @@ pub use search::{
 
 uniffi::setup_scaffolding!();
 
+/// The account's look, read from the canvas document on the Console's connection.
+mod look;
 /// Person sign-in, session persistence and authenticated transport requests.
 mod person;
 /// The shared terminal connection and resume state machine.
 mod terminal;
+pub use look::AccountLook;
 
 /// An error reported by the iOS sign-in surface without echoing response data.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
