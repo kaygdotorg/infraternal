@@ -458,6 +458,9 @@ async fn a_stored_device_enrollment_reconnects_with_its_own_key_only() {
     server.https_task.abort();
 }
 
+/// A joined device's mesh stream reaches only the mesh coordinator: the server hands its one
+/// `Configure` action to the mesh plugin with the device's host id, and the stream then closes
+/// as unavailable, because this fixture coordinator offers nothing more.
 #[tokio::test]
 async fn a_device_negotiates_only_the_mesh_coordinator() {
     use infraternal_link::device_stream::{DeviceMeshAction, DeviceStream};
