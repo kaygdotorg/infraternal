@@ -1275,8 +1275,9 @@ async fn unlock_finish_refuses_an_old_address_pending_sign_in() {
     assert!(!unlocked);
 }
 
-/// The owner's fixture on a server started with `Auth::for_server`, whose browser took the
-/// parent `example.test` as passkey domain (D416 UI1, #580). Returns it with its pool.
+/// The owner's fixture on a server whose passkeys an earlier build pinned to the parent
+/// `example.test` (D416 UI1 before kayg's 2026-12-10 own-address rule; such pins are kept so
+/// nobody is locked out), reopened with `Auth::for_server`. Returns it with its pool.
 async fn parent_fixture() -> (Fixture, SqlitePool) {
     let pool = SqlitePoolOptions::new()
         .test_before_acquire(false)
@@ -1284,7 +1285,10 @@ async fn parent_fixture() -> (Fixture, SqlitePool) {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let auth = Auth::for_server(pool.clone(), ORIGIN, None).await.unwrap();
+    // The fixed-RP-ID constructor stands in for the earlier build that offered the parent.
+    let auth = Auth::new(pool.clone(), "example.test", ORIGIN)
+        .await
+        .unwrap();
     *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
     let token = auth.issue_setup_token(NOW).await.unwrap().to_string();
     let start = auth.legacy_setup(&token, "owner", NOW).await.unwrap();
@@ -1304,7 +1308,13 @@ async fn parent_fixture() -> (Fixture, SqlitePool) {
         )
         .await
         .unwrap();
-    assert_eq!(stored_pin(&pool).await.as_deref(), Some("example.test"));
+    sqlx::query("UPDATE server_settings SET passkey_rp_id='example.test' WHERE id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let auth = Auth::for_server(pool.clone(), ORIGIN, None).await.unwrap();
+    *auth.key_prune.anchor.lock().unwrap() = (NOW, Instant::now());
+    assert_eq!(auth.passkey_domain(), "example.test");
     let fixture = Fixture {
         auth,
         software,
@@ -1372,10 +1382,7 @@ async fn a_registration_racing_a_move_from_a_parent_domain_leaves_one_consistent
     end_move(&f, server_move::Keep::Old, NOW + 4).await.unwrap();
     assert_eq!(stored_pin(&pool).await.as_deref(), Some("example.test"));
     let back = Auth::for_server(pool.clone(), ORIGIN, None).await.unwrap();
-    assert_eq!(
-        back.offered_passkey_domains(),
-        ("example.test".to_owned(), None)
-    );
+    assert_eq!(back.passkey_domain(), "example.test");
     let start = back.login_start(&f.user, NOW + 5).await.unwrap();
     let proof = f.software.login(&start, ORIGIN, true);
     back.login_finish(str_field(&start, "ceremony"), proof, "phone", NOW + 5)
@@ -1399,7 +1406,7 @@ async fn keeping_the_new_address_moves_the_pin_and_starts_from_the_old_configura
             .await
             .unwrap();
         assert_eq!(&*again.origin(), NEW, "{configured}");
-        assert_eq!(again.offered_passkey_domains(), (NEW_RP.to_owned(), None));
+        assert_eq!(again.passkey_domain(), NEW_RP);
     }
 }
 

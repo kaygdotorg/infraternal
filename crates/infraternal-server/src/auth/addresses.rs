@@ -15,11 +15,6 @@
 //!   middle of a ceremony never mixes RP IDs.
 //! - Swaps happen only after the database commit that decided them; the startup reads the
 //!   same database, so a restart lands on the committed addresses.
-//! - Before a server's first passkey the primary may also offer its host as `fallback`, beside
-//!   a parent RP ID the browser might refuse (`passkey_domain`, D416 UI1, #580). The first
-//!   registration's commit drops the RP ID it did not use ([`Addresses::settled`]); a move
-//!   never starts before that (it needs the owner's passkey), so `fallback` and `previous`
-//!   are never set together.
 //! - A change holds `Auth::address_change` for writing from before its transaction until
 //!   after the swap. Whoever needs the database and these addresses to agree (a
 //!   registration's finish, the push to machines) holds it for reading.
@@ -42,13 +37,11 @@ pub(crate) struct Previous {
 pub(crate) struct Addresses {
     /// The origin every page, link and `Origin` check uses.
     pub(crate) primary: Arc<str>,
-    /// The primary host, which is the RP ID of new passkeys.
+    /// The RP ID of the primary's passkeys: its host, or the parent an earlier build pinned
+    /// (`passkey_domain`).
     pub(crate) rp_id: Arc<str>,
     /// Verifies and registers passkeys for the primary RP ID.
     pub(crate) verifier: Arc<Webauthn>,
-    /// The host and its verifier, offered beside a parent `rp_id` until the first passkey
-    /// settles which of the two this deployment uses.
-    pub(crate) fallback: Option<(Arc<str>, Arc<Webauthn>)>,
     /// Set only while a move window is open.
     pub(crate) previous: Option<Previous>,
     /// After a move ended: the address it left. Nothing signs in there any more; API-key
@@ -96,7 +89,6 @@ impl Addresses {
             primary: primary.into(),
             rp_id: rp_id.into(),
             verifier: Arc::new(verifier(rp_id, &url, None)?),
-            fallback: None,
             previous: None,
             former: None,
         })
@@ -135,51 +127,7 @@ impl Addresses {
                 rp_id: old_rp_id.into(),
                 verifier: Arc::new(verifier(old_rp_id, &old_url, Some(&new_url))?),
             }),
-            fallback: None,
             former: None,
-        })
-    }
-
-    /// One address offering `rp_id` and, before the first passkey, `fallback` (the host) for
-    /// a browser that refuses `rp_id`.
-    pub(crate) fn offering(rp_id: &str, fallback: Option<&str>, origin: &str) -> Result<Self> {
-        let mut addresses = Self::single(rp_id, origin)?;
-        if let Some(host) = fallback {
-            let (url, _, _) = parse_origin(origin)?;
-            addresses.fallback = Some((host.into(), Arc::new(verifier(host, &url, None)?)));
-        }
-        Ok(addresses)
-    }
-
-    /// Whether a new passkey for `rp_id` belongs to the current address: it is the primary RP
-    /// ID or its fallback.
-    pub(crate) fn offers(&self, rp_id: &str) -> bool {
-        *self.rp_id == *rp_id
-            || self
-                .fallback
-                .as_ref()
-                .is_some_and(|(fallback, _)| **fallback == *rp_id)
-    }
-
-    /// The addresses after the first passkey, made for `rp_id`, committed: that RP ID alone.
-    /// `None` when nothing changes (no fallback is offered, or `rp_id` is neither offer).
-    pub(crate) fn settled(&self, rp_id: &str) -> Option<Self> {
-        let (fallback_id, fallback) = self.fallback.as_ref()?;
-        let (rp_id, verifier) = if **fallback_id == *rp_id {
-            (fallback_id.clone(), fallback.clone())
-        } else if *self.rp_id == *rp_id {
-            (self.rp_id.clone(), self.verifier.clone())
-        } else {
-            return None;
-        };
-        // `fallback` is only offered with no move open, so there is no `previous` to carry.
-        Some(Self {
-            primary: self.primary.clone(),
-            rp_id,
-            verifier,
-            fallback: None,
-            previous: None,
-            former: self.former.clone(),
         })
     }
 

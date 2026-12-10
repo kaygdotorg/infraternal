@@ -289,25 +289,18 @@ enum RpId<'a> {
     Settle(Option<&'a str>),
 }
 
-/// One RP ID a registration ceremony offered, with the verifier it started with: the
-/// browser's proof must verify against one of them, and the one it verifies against is the RP
-/// ID the new passkey belongs to. A move mid-ceremony cannot change it (D478).
-struct Offer {
-    state: PasskeyRegistration,
-    rp_id: Arc<str>,
-    verifier: Arc<Webauthn>,
-}
-
 /// One passkey registration ceremony between its start and finish: who it is for, under which
-/// authority, and the verifiers it must finish with.
+/// authority, and the verifier it must finish with.
 struct Registration {
-    /// The RP IDs offered, preferred first: one, or the parent and the host before the first
-    /// passkey of a server (`passkey_domain`, kayg 2026-12-09 "Browser decides"). The finish
-    /// stores the passkey as one of the current address (`rp_id IS NULL`) only while the RP
-    /// ID it used is still offered; a move that started or ended in between refuses it
-    /// (D478, #784).
-    offers: Vec<Offer>,
-    /// Whether finishing pins the RP ID used (`Addresses::pins`).
+    state: PasskeyRegistration,
+    /// The verifier this ceremony started with; a move mid-ceremony cannot change it (D478).
+    verifier: Arc<Webauthn>,
+    /// The RP ID of `verifier`, from the same address snapshot. The finish stores the passkey
+    /// as one of the current address (`rp_id IS NULL`) only while this is still the current RP
+    /// ID; a move that started or ended in between refuses it (D478, #784).
+    rp_id: Arc<str>,
+    /// Whether finishing pins `rp_id` as the deployment's passkey domain
+    /// (`passkey_domain::pin_first`; see `Auth::pins_passkey_domain`).
     pins: bool,
     user: String,
     username: String,
@@ -589,39 +582,21 @@ impl Auth {
     }
 
     /// The server's constructor: migrate storage, then settle this deployment's passkey domain
-    /// (`passkey_domain::settle`: the pinned one once passkeys exist, else `named`, else the
-    /// immediate parent of the origin's host with the host as fallback, else the host) and
-    /// build the verifiers for it. The first passkey pins the RP ID it was made for.
+    /// (`passkey_domain::settle`: the origin's own host, or the pin once passkeys exist) and
+    /// build the verifier for it. The first passkey pins the RP ID it was made for. `named` is
+    /// `--passkey-domain`, which may only restate the host.
     ///
     /// # Errors
-    /// [`Error::PasskeyDomain`] when `named` or the origin disagrees with the pinned domain.
+    /// [`Error::PasskeyDomain`] when `named` is not the host, or the origin is not at or under
+    /// the pinned domain.
     pub async fn for_server(pool: SqlitePool, origin: &str, named: Option<&str>) -> Result<Self> {
         Self::build(pool, RpId::Settle(named), origin).await
     }
 
-    /// After a registration for `rp_id` committed, stop offering the RP ID it did not use.
-    /// The caller holds `address_change` for reading, so no move can swap in between.
-    fn settle_passkey_domain(&self, rp_id: &str) {
-        let mut addresses = self
-            .addresses
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(settled) = addresses.settled(rp_id) {
-            *addresses = Arc::new(settled);
-        }
-    }
-
-    /// The RP IDs the next registration offers: the preferred one and the fallback, if any.
+    /// The RP ID the next registration uses.
     #[cfg(test)]
-    pub(crate) fn offered_passkey_domains(&self) -> (String, Option<String>) {
-        let addresses = self.addresses();
-        (
-            addresses.rp_id.to_string(),
-            addresses
-                .fallback
-                .as_ref()
-                .map(|(rp_id, _)| rp_id.to_string()),
-        )
+    pub(crate) fn passkey_domain(&self) -> String {
+        self.addresses().rp_id.to_string()
     }
 
     /// The addresses this start answers on. The newest move decides the address first
@@ -654,12 +629,8 @@ impl Auth {
             } => {
                 let (_, _, host) = addresses::parse_origin(&origin)?;
                 let named = if configured { named } else { None };
-                let choice = passkey_domain::settle(pool, &host, named).await?;
-                let addresses = addresses::Addresses::offering(
-                    &choice.rp_id,
-                    choice.fallback.as_deref(),
-                    &origin,
-                )?;
+                let rp_id = passkey_domain::settle(pool, &host, named).await?;
+                let addresses = addresses::Addresses::single(&rp_id, &origin)?;
                 Ok(match former {
                     Some(former) => addresses.after_move_from(&former),
                     None => addresses,
