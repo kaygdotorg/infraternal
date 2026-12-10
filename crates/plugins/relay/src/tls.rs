@@ -260,16 +260,20 @@ pub const RELAY_URI: &str = "urn:infraternal:relay:";
 /// An unparsable certificate is not a relay leaf.
 #[must_use]
 pub fn is_relay_leaf(leaf: &[u8]) -> bool {
+    relay_id(leaf).is_some()
+}
+
+/// The relay's UUID from the one relay URI SAN in its leaf's DER, or `None` when the leaf
+/// does not parse or carries no relay URI, or more than one.
+#[must_use]
+pub fn relay_id(leaf: &[u8]) -> Option<HostId> {
     let der = CertificateDer::from(leaf);
-    webpki::EndEntityCert::try_from(&der).is_ok_and(|cert| {
-        cert.valid_uri_names()
-            .filter(|uri| {
-                uri.strip_prefix(RELAY_URI)
-                    .is_some_and(|id| HostId::parse(id).is_some())
-            })
-            .count()
-            == 1
-    })
+    let cert = webpki::EndEntityCert::try_from(&der).ok()?;
+    let mut ids = cert
+        .valid_uri_names()
+        .filter_map(|uri| uri.strip_prefix(RELAY_URI).and_then(HostId::parse));
+    let id = ids.next()?;
+    ids.next().is_none().then_some(id)
 }
 
 /// The deployment CA's own server verification (chain, purpose, name, expiry), then the
