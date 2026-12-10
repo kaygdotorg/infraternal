@@ -4705,6 +4705,11 @@ access (#341 B19).
      theme, terminal font and transparency follow the account across
      devices (D352). The owner chose "Follow the account" for the interface
      font too, over keeping it per device.
+     - **Amendment (owner, 2026-12-10, #323):** picking an appearance preset
+       sets all four fonts (interface, headings, numbers, terminal). Each
+       font can still be changed afterwards, and the choice still follows
+       the account. UI size is not part of a preset, so it sits above the
+       presets on the Appearance page.
 
 367. **The revoke report ships with a coverage caveat (owner, 2026-11-08,
      #355; refines D360 and D364):** six review rounds each found another
