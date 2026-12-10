@@ -6,7 +6,8 @@
  * - the chip writes in the Interface font, at the size and weight of the sentence, and never upper-cases a name;
  * - its icon is drawn as big as the sentence's capitals: its longer side, height or width, is one cap height (within
  *   12 %), so a wide mark is as big as a tall one;
- * - the icon's centre is within half a pixel of the text's optical centre (half a cap above the baseline);
+ * - a glyph's drawn centre is within half a pixel of the pill's centre (TASTE "A chip's glyph is centred on the pill by
+ *   its ink.", #863); a person's initial, a letter of the sentence's font, stays on the baseline;
  * - a tag says "#" or "tag", not both: its chip shows `ci` after the `#`, and "tag" is only spoken.
  */
 import { expect, test } from "playwright/test";
@@ -24,7 +25,7 @@ test("a tag chip shows its bare name after the # and speaks the word tag", async
   await expect(chip).toHaveText("tag ci");
 });
 
-test("every chip's icon is cap-height and optically centred, and its text uses the sentence's font", async ({ page }) => {
+test("every chip's icon is cap-height and centred, and its text uses the sentence's font", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.request.post("/__mock/reset");
   await page.request.post("/__mock/mesh", { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }, { id: "g2", from: "tag:ci", to: "studio-mac" }], rules: true } });
@@ -77,7 +78,7 @@ test("every chip's icon is cap-height and optically centred, and its text uses t
       canvas.font = `${text.fontWeight} 1000px ${text.fontFamily}`;
       const cap = canvas.measureText("H").actualBoundingBoxAscent * parseFloat(text.fontSize) / 1000;
       const baseline = baselineOf(name);
-      let top: number, bottom: number, wide = 0;
+      let top: number, bottom: number, wide = 0, centre: number;
       if (icon instanceof SVGSVGElement) {
         // The drawn part: the path's bounds inside the view box (plus the stroke's half-width), scaled to the box.
         const box = icon.getBoundingClientRect();
@@ -89,16 +90,19 @@ test("every chip's icon is cap-height and optically centred, and its text uses t
         top = box.top + pad + (drawn.y - half - view.y) * scale;
         bottom = box.top + pad + (drawn.y + drawn.height + half - view.y) * scale;
         wide = (drawn.width + 2 * half) * scale;
+        const pill = chip.getBoundingClientRect();
+        centre = pill.top + pill.height / 2;
       } else {
         // A person's initial is a capital of the same font on the same baseline.
         bottom = baselineOf(icon);
         top = bottom - cap;
+        centre = baseline - cap / 2;
       }
       return {
         where: (chip.closest("p") as HTMLElement | null)?.dataset.where ?? "rules", kind: chip.dataset.kind ?? "",
         family: text.fontFamily.split(",")[0]!.trim(), ui, weight: text.fontWeight, aroundWeight: sentence.fontWeight,
         size: text.fontSize, aroundSize: sentence.fontSize, transform: text.textTransform,
-        inkOverCap: Math.round(Math.max(bottom - top, wide) / cap * 100) / 100, centreOff: Math.round(((top + bottom) / 2 - (baseline - cap / 2)) * 100) / 100,
+        inkOverCap: Math.round(Math.max(bottom - top, wide) / cap * 100) / 100, centreOff: Math.round(((top + bottom) / 2 - centre) * 100) / 100,
       };
     });
   });
@@ -114,3 +118,91 @@ test("every chip's icon is cap-height and optically centred, and its text uses t
     expect(Math.abs(row.centreOff), label).toBeLessThanOrEqual(0.5);
   }
 });
+
+/**
+ * The glyph's ink, read from pixels, has as much room above it as below it inside the pill (#863, TASTE "A chip's glyph
+ * is centred on the pill by its ink."). Layout boxes are not enough here: a mark's box and its drawn part differ, and the
+ * owner judged the ink. Each chip is shot four times, with the glyph only, the name only, neither, and neither on no pill;
+ * the pixels that change between two shots are that part's ink. The glyph's search stays inside its own box (an SVG
+ * paints nothing outside it) and one device pixel inside the pill: the pill's anti-aliased edge, its round ends
+ * included, can differ by a shade between shots. Before the fix the ink sat 1 px high in a 13 px chip
+ * (3 px above, 5 below). The check allows half a device pixel, and never less than a quarter of a CSS pixel: an ink of
+ * an odd number of device pixels in a pill of an even number cannot split more evenly than that.
+ */
+for (const theme of ["ink", "paper"] as const) {
+  test(`a chip's glyph ink is centred on its pill (${theme})`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.request.post("/__mock/reset");
+    await page.request.post("/__mock/mesh", { data: { grants: [{ id: "g1", from: "build-01", to: "nix-cache" }, { id: "g2", from: "tag:ci", to: "studio-mac" }], rules: true } });
+    await page.addInitScript(() => localStorage.setItem("tracer.app-shell", "on"));
+    await page.goto(`/?mock=1&proto=product&fresh=1&theme=${theme}#/mesh/access-rules`);
+    await expect(page.locator(".sh-content .ui-entity[data-kind='tag']").first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".ui-entity svg[data-os]")).toHaveCount(0);
+    await page.evaluate(() => document.fonts.ready);
+    await page.mouse.move(1430, 890);
+    const dpr = await page.evaluate(() => devicePixelRatio);
+    const chips = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".sh-content .ui-entity")].filter((chip) => chip.querySelector("svg.ui-entity-glyph")).slice(0, 4).map((chip) => {
+      const r = chip.getBoundingClientRect();
+      const x = Math.floor(r.left) - 3, y = Math.floor(r.top) - 3;
+      const g = chip.querySelector("svg")!.getBoundingClientRect();
+      return { kind: chip.dataset.kind ?? "", name: chip.textContent?.trim() ?? "", clip: { x, y, width: Math.ceil(r.right) + 3 - x, height: Math.ceil(r.bottom) + 3 - y }, glyph: [g.left - x, g.top - y, g.right - x, g.bottom - y] };
+    }));
+    expect(chips.length, "the rules page draws chips with glyphs").toBeGreaterThan(1);
+    const hideName = ".ui-entity-name { color: transparent !important; }";
+    // Painted transparent rather than hidden: `visibility: hidden` can change how the chip around it is painted.
+    const hideGlyph = ".ui-entity > svg.ui-entity-glyph, .ui-entity > svg.ui-entity-glyph * { fill: transparent !important; stroke: transparent !important; }";
+    const hidePill = ".ui-entity { background: transparent !important; box-shadow: none !important; }";
+    /** Each chip's picture with the given parts hidden, as a data URL. */
+    const shoot = async (css: string): Promise<string[]> => {
+      const tag = await page.addStyleTag({ content: css });
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      const shots: string[] = [];
+      for (const chip of chips) {
+        // A frame right after a style change can still be mid-repaint: take the picture until two in a row are the same.
+        let last = await page.screenshot({ clip: chip.clip, animations: "disabled" });
+        for (let tries = 0; tries < 20; tries++) {
+          const next = await page.screenshot({ clip: chip.clip, animations: "disabled" });
+          if (next.equals(last)) break;
+          last = next;
+        }
+        shots.push(`data:image/png;base64,${last.toString("base64")}`);
+      }
+      await tag.evaluate((node) => (node as Element).remove());
+      return shots;
+    };
+    const [glyphOnly, empty, bare] = [await shoot(hideName), await shoot(hideName + hideGlyph), await shoot(hideName + hideGlyph + hidePill)];
+    for (const [index, chip] of chips.entries()) {
+      const offsets = await page.evaluate(async ({ a, b, c, glyph, dpr }) => {
+        const pixels = async (src: string) => {
+          const image = await createImageBitmap(await (await fetch(src)).blob());
+          const canvas = new OffscreenCanvas(image.width, image.height);
+          const context = canvas.getContext("2d")!;
+          context.drawImage(image, 0, 0);
+          return context.getImageData(0, 0, image.width, image.height);
+        };
+        /** The box of pixels that differ by more than a faint shade between two shots, inside `area` (device pixels). */
+        const ink = (p: ImageData, q: ImageData, area = [0, 0, p.width, p.height]) => {
+          let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+          for (let y = Math.max(0, area[1]!); y < Math.min(p.height, area[3]!); y++) {
+            for (let x = Math.max(0, area[0]!); x < Math.min(p.width, area[2]!); x++) {
+              const k = (y * p.width + x) * 4;
+              if (Math.max(Math.abs(p.data[k]! - q.data[k]!), Math.abs(p.data[k + 1]! - q.data[k + 1]!), Math.abs(p.data[k + 2]! - q.data[k + 2]!)) > 24) {
+                x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + 1); y1 = Math.max(y1, y + 1);
+              }
+            }
+          }
+          return { x0, y0, x1, y1 };
+        };
+        const [withGlyph, withPill, nothing] = [await pixels(a), await pixels(b), await pixels(c)];
+        const pill = ink(withPill, nothing);
+        const box = glyph.map((v, k) => k < 2 ? Math.floor(v * dpr) : Math.ceil(v * dpr));
+        const area = [Math.max(box[0]!, pill.x0 + 1), Math.max(box[1]!, pill.y0 + 1), Math.min(box[2]!, pill.x1 - 1), Math.min(box[3]!, pill.y1 - 1)];
+        const mark = ink(withGlyph, withPill, area);
+        return { above: (mark.y0 - pill.y0) / dpr, below: (pill.y1 - mark.y1) / dpr, off: ((mark.y0 + mark.y1) / 2 - (pill.y0 + pill.y1) / 2) / dpr, inkHeight: (mark.y1 - mark.y0) / dpr };
+      }, { a: glyphOnly[index]!, b: empty[index]!, c: bare[index]!, glyph: chip.glyph, dpr });
+      const label = `${theme} ${chip.kind} chip "${chip.name}": ${JSON.stringify(offsets)}`;
+      expect(offsets.inkHeight, label).toBeGreaterThan(4);
+      expect(Math.abs(offsets.off), label).toBeLessThanOrEqual(Math.max(0.25, 0.5 / dpr));
+    }
+  });
+}
