@@ -81,6 +81,11 @@ impl NodeBudget {
         if self.tokens == 0 {
             return false;
         }
+        if self.tokens == NODE_BURST {
+            // A full allowance earns nothing, so the refill clock starts at this spend;
+            // otherwise time spent full would refill a token right after the burst.
+            self.refilled = now;
+        }
         self.tokens -= 1;
         true
     }
@@ -196,6 +201,24 @@ mod tests {
         assert_eq!(
             passed, 4,
             "one second refills four wakes, never more than the burst"
+        );
+    }
+
+    /// Time spent with a full allowance earns nothing: a burst late in an interval is not
+    /// followed by a fifth wake a moment later.
+    #[test]
+    fn an_idle_allowance_never_passes_more_than_the_burst() {
+        let start = Instant::now();
+        let mut budget = NodeBudget::new(start);
+        let late = start + NODE_INTERVAL - Duration::from_millis(1);
+        assert!((0..NODE_BURST).all(|_| budget.allow(late)));
+        assert!(
+            !budget.allow(start + NODE_INTERVAL),
+            "no fifth wake 1 ms later"
+        );
+        assert!(
+            budget.allow(late + NODE_INTERVAL),
+            "one interval after the burst refills one"
         );
     }
 
