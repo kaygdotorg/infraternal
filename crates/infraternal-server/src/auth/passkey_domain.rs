@@ -22,8 +22,9 @@
 //! - `--passkey-domain` accepts only the server's own host. It names nothing new any more and
 //!   is kept so a unit that passes it still starts.
 //!
-//! The server still checks the exact origin of every ceremony (no subdomain wildcard), so a
-//! page under the address can *use* the passkey in the browser, not sign in to this server.
+//! A ceremony may come from the address or any address under it (kayg 2026-12-10: "passkeys
+//! are tied to the server's address and its childern"); the verifier refuses parents and
+//! siblings (`addresses::verifier`).
 //!
 //! Hosts are compared in their ASCII form (IDNs as punycode, lower case), the form `url`
 //! gives for an `https` origin.

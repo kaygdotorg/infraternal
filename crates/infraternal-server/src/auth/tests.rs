@@ -4745,9 +4745,9 @@ async fn a_session_slide_and_a_socket_renewal_tell_the_extension_observer() {
 /// A parent passkey domain pinned by an earlier build (D416 UI1 before kayg's 2026-12-10
 /// own-address rule) keeps working, so nobody is locked out: the server at `a.example.test`
 /// signs in passkeys for `example.test` after a restart, and still refuses a ceremony whose
-/// page was another origin under the same domain.
+/// page was a sibling address under the same domain (`b.example.test`).
 #[tokio::test]
-async fn a_parent_pin_from_an_earlier_build_signs_in_on_the_exact_origin_only() {
+async fn a_parent_pin_from_an_earlier_build_keeps_signing_in_and_refuses_siblings() {
     const A: &str = "https://a.example.test";
     let pool = SqlitePoolOptions::new()
         .test_before_acquire(false)
@@ -4899,6 +4899,46 @@ async fn a_fresh_server_registers_for_its_own_address_and_pins_it() {
                 .await
                 .unwrap();
         }
+    }
+}
+
+/// kayg 2026-12-10: "passkeys are tied to the server's address and its childern". A server at
+/// `ssh.kayg.org` gets RP ID `ssh.kayg.org` (not `kayg.org`), and a ceremony whose page is a
+/// child (`a.ssh.kayg.org`) verifies, for a new passkey and for a sign-in. The parent, a
+/// sibling and a look-alike are refused.
+#[tokio::test]
+async fn child_origins_are_accepted_and_parents_and_siblings_refused() {
+    const SERVER: &str = "https://ssh.kayg.org";
+    const CHILD: &str = "https://a.ssh.kayg.org";
+    let (auth, pool, start) = unsettled_setup(SERVER).await;
+    assert_eq!(start["options"]["publicKey"]["rp"]["id"], "ssh.kayg.org");
+    assert_eq!(auth.passkey_domain(), "ssh.kayg.org");
+    let mut software = Software::new();
+    software.rp_id = "ssh.kayg.org";
+    // The owner's passkey is made on a child page.
+    finish_owner(&auth, &start, &start, &software, CHILD)
+        .await
+        .unwrap();
+    assert_eq!(stored_pin(&pool).await.as_deref(), Some("ssh.kayg.org"));
+    let user = str_field(&start, "user_id").to_owned();
+    let mut at = NOW;
+    for (origin, accepted) in [
+        (SERVER, true),
+        (CHILD, true),
+        ("https://b.a.ssh.kayg.org", true),
+        ("https://kayg.org", false),
+        ("https://other.kayg.org", false),
+        ("https://badssh.kayg.org", false),
+        ("http://a.ssh.kayg.org", false),
+        ("https://a.ssh.kayg.org:8443", false),
+    ] {
+        at += 1;
+        let login = auth.login_start(&user, at).await.unwrap();
+        let proof = software.login(&login, origin, true);
+        let result = auth
+            .login_finish(str_field(&login, "ceremony"), proof, "phone", at)
+            .await;
+        assert_eq!(result.is_ok(), accepted, "{origin}");
     }
 }
 

@@ -5,6 +5,11 @@
 //! two: the **primary** origin (the new address) and the **previous** one (the old address).
 //!
 //! Invariants:
+//! - A ceremony's own origin (the `origin` in the browser's client data) may be the address
+//!   or any address under it: `https://a.ssh.example.org` for `https://ssh.example.org`, same
+//!   scheme and port (kayg 2026-12-10: "passkeys are tied to the server's address and its
+//!   childern"). Never a parent or a sibling: `example.org`, `other.example.org` and
+//!   `badssh.example.org` are refused. The previous verifier of a move stays exact.
 //! - Every exact `Origin` check in the server compares with the primary origin only. The
 //!   previous origin is accepted only by the few move routes that name it on purpose
 //!   (`move-status`, `move-handoff-start` and the owner's "move back").
@@ -71,10 +76,17 @@ pub(crate) fn parse_origin(origin: &str) -> Result<(Url, String, String)> {
 }
 
 /// Build the verifier for one RP ID on its own origin, plus `extra` allowed origins.
+///
+/// Without `extra` (the current address) a ceremony from the origin or any origin under it
+/// verifies: `webauthn-rs` matches a subdomain only on a label boundary and with the same scheme
+/// and port, so parents and siblings are refused (module docs). With `extra` (the old address
+/// of a move, which also answers Related Origin Requests from the new one) both origins must
+/// match exactly: the move window is no reason to widen the old address.
 fn verifier(rp_id: &str, origin: &Url, extra: Option<&Url>) -> Result<Webauthn> {
     let mut builder = WebauthnBuilder::new(rp_id, origin)
         .map_err(|_| Error::Invalid)?
-        .rp_name("infraternal");
+        .rp_name("infraternal")
+        .allow_subdomains(extra.is_none());
     if let Some(extra) = extra {
         builder = builder.append_allowed_origin(extra);
     }
