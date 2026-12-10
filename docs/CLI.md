@@ -55,7 +55,8 @@ flags and wording. This is the map:
 | `uninstall` | review and remove the local install, with `--system` for system installs in scripts |
 | `permissions` | on a Mac: check Local Network, Screen Recording and Accessibility, and on a terminal guide each one that is off |
 | `agent join`, `agent run` | enrol this host and keep the infraternal agent connected |
-| `agent move-to-system` | move this account's Linux user service to the system service, keeping the host: approve the printed link with your passkey, then type the password for sudo, doas or su (sealed in the terminal, never sent readable). Needs a `hosts:write` sign-in and closed terminals; the session directory is kept, not moved. `--dry-run` only checks and shows the steps (#795) |
+| `agent move-to-system` | move this account's Linux user service to the system service, keeping the host: approve the printed link with your passkey, then type the password for sudo, doas or su (sealed in the terminal, never sent readable). Needs a `hosts:write` sign-in and closed terminals; the session directory is kept, not moved. `--dry-run` only checks and shows the steps (#795). On NixOS the system service comes from the infraternal NixOS module, so add that first (next row) |
+| `agent nixos-module` | print the NixOS module that declares the infraternal agent system service: save it with `infraternal agent nixos-module \| sudo tee /etc/nixos/infraternal-agent.nix`, add `imports = [ ./infraternal-agent.nix ];` and run `sudo nixos-rebuild switch`. The service runs the agent's own binary in /var/lib/infraternal, so agent updates need no rebuild. Remove the import and rebuild to remove the service (#795) |
 | `mesh status`, `mesh up`, `mesh down` | this host's Mesh node |
 | `mesh peers`, `mesh routes` | this host's mesh peers and routes (Linux only for now; a Mac has `mesh status`, `mesh up` and `mesh down`) |
 | `publish`, `unpublish` | expose a local service through the node proxy |

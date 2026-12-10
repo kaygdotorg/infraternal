@@ -3913,6 +3913,11 @@ fn run_operator_action(action: &ActionDefinition, matches: &ArgMatches, json: bo
                 .flatten()
                 .map(PathBuf::from);
             if action.command.last().map(String::as_str)
+                == Some(infraternal_plugin_api::install_scope::nixos_module_word())
+            {
+                return move_to_system::print_nixos_module(json);
+            }
+            if action.command.last().map(String::as_str)
                 == Some(infraternal_plugin_api::install_scope::move_to_system_word())
             {
                 return move_to_system::run(matches.get_flag("dry_run"), json);

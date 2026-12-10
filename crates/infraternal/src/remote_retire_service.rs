@@ -49,7 +49,7 @@ async fn call(manager: &Path, uid: u32, arguments: &[&str]) -> io::Result<String
     let mut command = Command::new(manager);
     command
         .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("PATH", infraternal_agent::privilege_relay_host::ROOT_PATH)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stderr(Stdio::null())

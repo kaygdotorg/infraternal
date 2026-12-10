@@ -2311,9 +2311,10 @@ fn replace(data: &Path, bytes: &[u8], expected: Option<&Snapshot>) -> io::Result
 #[path = "remote_tests.rs"]
 mod tests;
 
-/// `--promotion-retire <host>`: retire this account's rootless installation
-/// after a root upgrade (D376, #399). Only the root infraternal agent starts
-/// this, as the account (see `infraternal_agent::privilege_take_over`).
+/// `--promotion-retire <host> <uid>`: retire the rootless installation of
+/// account `uid` after a root upgrade (D376, #399). Only the root infraternal
+/// agent starts this, as root. It becomes the account before anything else
+/// (see `infraternal_agent::privilege_take_over::become_account`).
 #[cfg(target_os = "linux")]
 pub(crate) fn promotion_retire_if_requested() -> Option<std::process::ExitCode> {
     let arguments = std::env::args_os().collect::<Vec<_>>();
@@ -2324,14 +2325,19 @@ pub(crate) fn promotion_retire_if_requested() -> Option<std::process::ExitCode> 
         return None;
     }
     let execute = || -> io::Result<()> {
-        let [_, _, host] = arguments.as_slice() else {
+        let [_, _, host, account] = arguments.as_slice() else {
             return Err(refused());
         };
-        let home = std::env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from);
-        let uid = nix::unistd::Uid::effective().as_raw();
-        if uid == 0 {
-            return Err(refused());
-        }
+        let account: u32 = account
+            .to_str()
+            .and_then(|account| account.parse().ok())
+            .ok_or_else(refused)?;
+        // Root starts this; it becomes the account before it reads anything
+        // of the account's (#795: no setpriv at a fixed path on NixOS).
+        let account = infraternal_agent::privilege_take_over::become_account(account)
+            .map_err(|_| refused())?;
+        let home = account.dir;
+        let uid = account.uid.as_raw();
         let plan = infraternal_plugin_remote::uninstall::installation(
             host.to_str().ok_or_else(refused)?,
             &home,
@@ -2388,7 +2394,7 @@ pub(crate) fn promotion_abandon_if_requested() -> Option<std::process::ExitCode>
             .arg("-c")
             .arg(&rollback)
             .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("PATH", infraternal_agent::privilege_relay_host::ROOT_PATH)
             .env("HOME", "/root")
             .env("LANG", "C")
             .env("LC_ALL", "C")
