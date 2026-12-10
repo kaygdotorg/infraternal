@@ -145,23 +145,20 @@ async fn a_peer_without_a_udp_route_handshakes_with_the_servers_own_node() {
     // The server's node: an in-memory pipe into the relay role, as `node_relays` builds it.
     let server_engine = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let acceptor = relay.stream_acceptor();
-    let carrier = TcpFallback {
-        open: Arc::new(move || {
-            let acceptor = acceptor.clone();
-            Box::pin(async move {
-                let (node, role) = tokio::io::duplex(64 * 1024);
-                tokio::spawn(async move { acceptor.serve_own_node(role, relay_id).await });
-                Ok(Box::new(node) as Box<dyn stream::Carrier>)
-            })
-        }),
-        auth: StreamAuth::OwnRelay,
-    };
+    let open: stream::OpenCarrier = Arc::new(move || {
+        let acceptor = acceptor.clone();
+        Box::pin(async move {
+            let (node, role) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move { acceptor.serve_own_node(role, relay_id).await });
+            Ok(Box::new(node) as Box<dyn stream::Carrier>)
+        })
+    });
     let (server_events_tx, mut server_events) = mpsc::channel(64);
     let server = RelayPaths::start_own_relay(
         PairSecret::from_private(&SERVER).unwrap(),
         server_engine.local_addr().unwrap().port(),
         NAME.into(),
-        carrier,
+        open,
         server_events_tx,
     );
     let server_shim = server

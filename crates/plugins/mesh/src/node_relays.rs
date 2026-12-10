@@ -52,7 +52,7 @@ use crate::{
     relay_list::{RelayEntry, RelayList},
     relay_path::{
         self, DirectMove, DirectRace, EndpointUpdater, Event, PublishedPath, RelayPaths,
-        RouteMtuUpdater, StreamAuth, TcpFallback, resolve_relays as resolve,
+        RouteMtuUpdater, TcpFallback, resolve_relays as resolve,
     },
 };
 #[cfg(test)]
@@ -190,20 +190,17 @@ const OWN_RELAY_PIPE: usize = 64 * 1024;
 
 impl OwnRelay {
     /// A carrier source whose every dial is a fresh in-memory pipe into the relay role.
-    fn carrier(&self) -> TcpFallback {
+    fn open(&self) -> OpenCarrier {
         let acceptor = self.acceptor.clone();
         let host = self.host;
-        TcpFallback {
-            open: Arc::new(move || {
-                let acceptor = acceptor.clone();
-                Box::pin(async move {
-                    let (node, relay) = tokio::io::duplex(OWN_RELAY_PIPE);
-                    tokio::spawn(async move { acceptor.serve_own_node(relay, host).await });
-                    Ok(Box::new(node) as Box<dyn Carrier>)
-                })
-            }),
-            auth: StreamAuth::OwnRelay,
-        }
+        Arc::new(move || {
+            let acceptor = acceptor.clone();
+            Box::pin(async move {
+                let (node, relay) = tokio::io::duplex(OWN_RELAY_PIPE);
+                tokio::spawn(async move { acceptor.serve_own_node(relay, host).await });
+                Ok(Box::new(node) as Box<dyn Carrier>)
+            })
+        })
     }
 }
 
@@ -2082,12 +2079,12 @@ fn paths_starter(identity: PathsIdentity, specs: Vec<relay_path::RelaySpec>) -> 
             let fallback = credentials()
                 .ok()
                 .and_then(|host| host.websocket)
-                .map(|open| TcpFallback {
-                    open,
-                    auth: {
-                        let credentials = credentials.clone();
-                        StreamAuth::Leaf(Arc::new(move || credentials()?.credentials().try_into()))
-                    },
+                .map(|open| {
+                    let credentials = credentials.clone();
+                    TcpFallback::leaf(
+                        open,
+                        Arc::new(move || credentials()?.credentials().try_into()),
+                    )
                 });
             let client_config = move || {
                 credentials()
@@ -2110,7 +2107,7 @@ fn paths_starter(identity: PathsIdentity, specs: Vec<relay_path::RelaySpec>) -> 
                 secret,
                 port,
                 own.entry.name.clone(),
-                own.carrier(),
+                own.open(),
                 events,
             ))
         }),

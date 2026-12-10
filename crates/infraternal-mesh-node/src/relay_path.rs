@@ -1516,16 +1516,36 @@ struct QuicDial {
 }
 
 /// The HTTPS fallback uses the enrolled origin and reads the current host leaf on every dial.
+/// Build one with [`TcpFallback::leaf`]. The leafless form exists only inside
+/// [`RelayPaths::start_own_relay`], so no caller can pair it with a carrier that leaves the
+/// process.
 pub struct TcpFallback {
     /// Open the WebSocket on the enrolled server, or the in-process pipe for
     /// [`StreamAuth::OwnRelay`].
-    pub open: stream::OpenCarrier,
+    pub(crate) open: stream::OpenCarrier,
     /// How the node proves itself to the relay on each new carrier.
-    pub auth: StreamAuth,
+    pub(crate) auth: StreamAuth,
 }
 
-/// How a stream carrier authenticates the node to the relay.
-pub enum StreamAuth {
+impl TcpFallback {
+    /// A stream carrier that proves the node with inner mutual TLS. `credentials` loads a
+    /// fresh leaf and its deployment roots for each handshake, so a renewed leaf is used on
+    /// the next dial without restarting the paths.
+    #[must_use]
+    pub fn leaf(
+        open: stream::OpenCarrier,
+        credentials: Arc<dyn Fn() -> io::Result<ClientCredentials> + Send + Sync>,
+    ) -> Self {
+        Self {
+            open,
+            auth: StreamAuth::Leaf(credentials),
+        }
+    }
+}
+
+/// How a stream carrier authenticates the node to the relay. Crate-private: the only way to
+/// get [`StreamAuth::OwnRelay`] is [`RelayPaths::start_own_relay`].
+pub(crate) enum StreamAuth {
     /// Inner mutual TLS. Loads a fresh leaf and its deployment roots for each handshake.
     Leaf(Arc<dyn Fn() -> io::Result<ClientCredentials> + Send + Sync>),
     /// No inner TLS: `open` returns an in-memory pipe into the relay role of this same
@@ -1940,18 +1960,22 @@ impl RelayPaths {
     }
 
     /// Start one relay path into the relay role of this same process, for a node that serves
-    /// a relay but holds no host leaf (the server's embedded node). `carrier.open` must return
-    /// an in-process pipe into that role and `carrier.auth` must be [`StreamAuth::OwnRelay`].
-    /// There is no UDP socket and no underlay to watch: the pipe has no network path that
+    /// a relay but holds no host leaf (the server's embedded node). `open` must return an
+    /// in-process pipe into that role (`StreamAcceptor::serve_own_node`); the carrier sends no
+    /// inner TLS, so it must never reach a socket. There is no UDP socket and no underlay to watch: the pipe has no network path that
     /// could change. The caller runs this on a Tokio runtime with timers and I/O.
     #[must_use]
     pub fn start_own_relay(
         secret: PairSecret,
         wg_port: u16,
         name: String,
-        carrier: TcpFallback,
+        open: stream::OpenCarrier,
         events: mpsc::Sender<Event>,
     ) -> Self {
+        let carrier = TcpFallback {
+            open,
+            auth: StreamAuth::OwnRelay,
+        };
         let relays = vec![RelaySpec {
             lookup_port: None,
             address: None,
@@ -4718,19 +4742,19 @@ mod mobile_retry_tests {
     /// Count real stream open calls. Each attempt fails immediately.
     fn failing_carrier(attempts: Arc<AtomicUsize>) -> TcpFallback {
         let authority = Mutex::new(Authority::new());
-        TcpFallback {
-            open: Arc::new(move || {
+        TcpFallback::leaf(
+            Arc::new(move || {
                 attempts.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async { Err(io::ErrorKind::ConnectionRefused.into()) })
             }),
-            auth: StreamAuth::Leaf(Arc::new(move || {
+            Arc::new(move || {
                 authority
                     .lock()
                     .unwrap()
                     .issue(Purpose::Host(HostId([3; 16])))
                     .try_into()
-            })),
-        }
+            }),
+        )
     }
 
     /// An offline phone opens no carrier, and recovery starts a dial without waiting for backoff.

@@ -474,8 +474,8 @@ async fn start_tcp_pair() -> (RelayedPair, Vec<watch::Sender<bool>>) {
         let label = u8::try_from(index + 1).unwrap();
         let authority = authority.clone();
         let acceptor = acceptor.clone();
-        let carrier = TcpFallback {
-            open: Arc::new(move || {
+        let carrier = TcpFallback::leaf(
+            Arc::new(move || {
                 let acceptor = acceptor.clone();
                 Box::pin(async move {
                     let (client_half, server_half) = tokio::io::duplex(64 * 1024);
@@ -487,12 +487,12 @@ async fn start_tcp_pair() -> (RelayedPair, Vec<watch::Sender<bool>>) {
                     Ok(Box::new(client_half) as Box<dyn stream::Carrier>)
                 })
             }),
-            auth: StreamAuth::Leaf(Arc::new(move || {
+            Arc::new(move || {
                 lock(&authority)
                     .issue(Purpose::Host(HostId([label; 16])))
                     .try_into()
-            })),
-        };
+            }),
+        );
         let paths = RelayPaths::start_stream(
             PairSecret::from_private(&secrets[index]).unwrap(),
             wg_port,
