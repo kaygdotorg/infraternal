@@ -1168,7 +1168,7 @@ private struct ContentView: View {
                 systemImage: model.report?.signedIn == true ? "checkmark.circle.fill" : "network"
             )
             if model.standing != .on {
-                Text(model.detail).font(.canvas(.footnote)).foregroundStyle(.secondary)
+                SecondaryLine(text: model.detail)
             }
         }
 #if INFRATERNAL_RELAY_DIAGNOSTICS
@@ -1204,12 +1204,9 @@ private struct ContentView: View {
                             // kayg chose this place, inside the Connect row (Q-V1), and
                             // these words as the base (2026-12-10).
                             if model.otherVPN {
-                                // The row's secondary text colour, as in the status detail
-                                // above, not a tint of the button: it is a note, not label.
-                                Text("Another VPN is currently connected. Pressing Connect will turn it off and connect this iPhone to your mesh.")
-                                    .font(.canvas(.footnote))
-                                    .foregroundStyle(Color(uiColor: .secondaryLabel))
-                                    .fixedSize(horizontal: false, vertical: true)
+                                // The status detail's colour, not a tint of the button: it
+                                // is a note, not part of the label.
+                                SecondaryLine(text: "Another VPN is currently connected. Pressing Connect will turn it off and connect this iPhone to your mesh.")
                             }
                         }
                     }
@@ -1315,6 +1312,26 @@ private struct ContentView: View {
         .disabled(model.diagnosticsBusy)
     }
 #endif
+}
+
+/// A footnote line under a row's title: the theme's text colour at 70 %. Measured on the
+/// glass rows (#726, 2026-12-10, WCAG on glyph cores): the system's secondary label gave
+/// 3.2:1 to 3.9:1 on light rows, and the theme's `fg2` 4.15:1 on dark ones, both under
+/// 4.5:1. The rows are translucent glass over the account's background, lighter or darker
+/// than the theme's own background, so a fixed secondary colour misses on one side.
+private struct SecondaryLine: View {
+    /// The words.
+    let text: String
+    /// The account's theme, for its secondary text colour.
+    @Environment(\.appTheme) private var theme
+
+    /// The line, wrapping as needed.
+    var body: some View {
+        Text(text)
+            .font(.canvas(.footnote))
+            .foregroundStyle(Color(web: theme.fg).opacity(0.7))
+            .fixedSize(horizontal: false, vertical: true)
+    }
 }
 
 /// A peer's name and one marked state in a row that fits the phone.
