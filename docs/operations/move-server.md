@@ -18,9 +18,12 @@ Sizes below are from a small single-owner server with a handful of hosts.
 ## 1. Before you start
 
 - **Same address, new machine.** Keep the public address (for example
-  `https://ssh.example.org`). Passkeys belong to the server's own address
-  (D416: the passkey RP ID is always the server's own address), so keeping the address keeps every passkey working with no new
-  passkey and no browser handoff.
+  `https://ssh.example.org`). Each passkey belongs to the passkey domain (the
+  RP ID) that the server pinned with its first passkey, and that pin lives in
+  the database you copy. Keeping the address keeps every passkey working with
+  no new passkey and no browser handoff. OLD logs the pinned domain at every
+  start (`passkey domain settled passkey_domain=...`); note it, and check that
+  NEW logs the same (section 4, step 6).
 - **The new machine** runs the same OS family and CPU architecture the release
   supports, has root, reaches the old machine over SSH, and is reachable by your
   reverse proxy (or has its own TLS).
@@ -35,8 +38,9 @@ Sizes below are from a small single-owner server with a handful of hosts.
   it; check `systemctl list-units 'infraternal*'` if yours differs). Note
   every flag: `--data`, `--remote-ca-dir`, `--public-origin`, `--listen`,
   `--remote-listen`, `--relay-port`, `--behind-proxy`, `--trusted-proxy`,
-  `--tls-*`, the `--host-firewall-*` rules and `--web-root`. You will repeat
-  them on the new machine with the new machine's own addresses.
+  `--tls-*`, `--passkey-domain`, `--no-relay`, the `--host-firewall-*` rules
+  and `--web-root`. You will repeat them on the new machine with the new
+  machine's own addresses; keep `--passkey-domain` exactly as it was.
 - **Your own TLS files.** If the server terminates TLS itself (`--tls-cert`,
   `--tls-key`), copy both files to NEW the same way as the state (section 3).
   Both must be mode 0600 and owned by the service account: the server refuses
@@ -55,7 +59,7 @@ shares that base) and the CA folder (`--remote-ca-dir`).
 |---|---|---|---|
 | `infraternal.sqlite` | 1.2 MB | **yes** | everything: people, passkeys, hosts, rules, sessions, audit, moves |
 | `infraternal.sqlite-wal`, `-shm` | 0 after a clean stop (a few MB while running) | only if not empty | a clean stop folds the WAL into the database (section 3) |
-| `remote-ca/` (or your `--remote-ca-dir`), all of it | 2.5 KB | **yes** | CA certificate, the server and relay certificates and keys, sealed CA copies. Hosts pin this CA: without it no host reconnects. On a server that never added a host it holds only an empty `pending` file, which marks "CA not created yet"; copy that too, or the server refuses to start |
+| `remote-ca/` (or your `--remote-ca-dir`), all of it | 2.5 KB | **yes** | CA certificate, the server and relay certificates and keys, sealed CA copies. Hosts pin this CA: without it no host reconnects. Copy the folder whole: the server starts with an `active/` folder (a CA exists), with an empty `pending` file (no CA yet), or with an empty or absent folder (it writes `pending` itself), and refuses a folder that holds anything else without `active/` or `pending` |
 | `mesh/` | 5 KB | **yes, except two files** | the server's mesh key and state; peers keep trusting the same key |
 | `mesh/.mesh-host-binding` | | **no** | ties the mesh key to the old machine's `/etc/machine-id`; a copy makes start refuse. Start writes a new one |
 | `mesh/.mesh-runtime-mirror` | | **no** | rebuilt at start |
@@ -66,15 +70,16 @@ shares that base) and the CA folder (`--remote-ca-dir`).
 | `updates/` | 260 MB | optional | old releases and the pre-update database copy. Not needed: you install the release yourself |
 | `releases/` | 28 MB per release | no | release copies the updater keeps; rebuilt |
 | `privilege/`, `restart/`, sockets | | no | working folders, rebuilt at start |
-| `agent/`, `state/`, `sessions/`, `bin/`, `host-firewall-agent.json`, `.bootstrap-*` | | **no** | these belong to the old machine's own infraternal agent, not to the server |
+| `agent/`, `state/`, `sessions/`, `bin/`, `host-firewall-agent.json`, `.bootstrap-*`, `.promotion-transaction` | | **never** | these belong to an infraternal agent on the old machine, not to the server. Any of them in NEW's `/var/lib/infraternal` makes `server init` put the server's data in `/var/lib/infraternal/server` instead, beside the agent it thinks is there, and the state you copied is ignored |
 | `host-firewall-server.json`, the systemd units | | no | `server init` writes them for the new machine |
 
 On a small server the copy is about **6 MB** without `updates/` (about 1.3 MB
 after a clean stop). Copying takes seconds.
 
 Every copied file must end up owned by the service account (root for a system
-install), folders mode 0700 and files 0600. The server refuses files that are
-open to group or other.
+install), folders mode 0700 and files 0600. The server refuses any private file
+or folder that another user owns, that has any group or other permission bit
+set (anything beyond 0700 or 0600), or that is a symbolic link.
 
 ## 3. Secrets: handle them like keys
 
@@ -119,6 +124,8 @@ flags you noted. The examples are for a system install with
        --exclude=./updates --exclude=./releases --exclude=./privilege \
        --exclude=./restart --exclude=./agent --exclude=./state \
        --exclude=./sessions --exclude=./bin \
+       --exclude=./host-firewall-agent.json --exclude=./host-firewall-server.json \
+       --exclude='./.bootstrap-*' --exclude=./.promotion-transaction \
        --exclude=./mesh/.mesh-host-binding --exclude=./mesh/.mesh-runtime-mirror \
        --exclude="*.sock" .' \
      | ssh NEW 'sudo install -d -m 0700 /var/lib/infraternal && \
@@ -144,9 +151,8 @@ flags you noted. The examples are for a system install with
    ```sh
    ssh NEW 'sudo systemctl status infraternal-server; sudo journalctl -u infraternal-server -n 50'
    ```
-   It must report the passkey domain (the RP ID) it had before (for
-   `https://ssh.example.org`: `ssh.example.org`) and no refusal from the mesh
-   state.
+   It must report the same passkey domain (the RP ID) that OLD logged (see
+   section 1) and no refusal from the mesh state.
 7. **Point the name at NEW**: change the reverse proxy route (or DNS) for the
    public address to NEW's `--listen` address.
 8. **Check from outside** (section 5). Only then call the move done.
@@ -176,7 +182,7 @@ flags you noted. The examples are for a system install with
 - **The direct leg-B endpoint.** Hosts saved the old `--remote-listen` address
   (for example `10.0.0.5:7443`). After the move that address is dead,
   and hosts keep using the HTTPS fallback on the public address, which works.
-  To give them a direct path again, re-add the host or reinstall its agent.
+  To give them a direct path again, re-add the host or reinstall its infraternal agent.
 - **The relay** runs beside the server on UDP 443 (`--relay-port`). On NEW it
   needs that port reachable from outside, for example a UDP 443 forward on
   your router or hypervisor to NEW.
@@ -218,7 +224,25 @@ you go back. Never run OLD and NEW at the same time.
 
 ## 9. Cleaning up
 
-When you are sure: on OLD, remove the server unit (`infraternal uninstall
---system` removes the local install; check its plan first) and delete the
-server's data folder and CA folder. Leave any other service on that machine
-in place.
+When you are sure, remove the server from OLD by hand. `infraternal
+uninstall --system` is not the tool here: it removes a host's infraternal
+agent and leaves the server unit alone.
+
+```sh
+sudo systemctl disable --now infraternal-server
+sudo rm /etc/systemd/system/infraternal-server.service
+```
+
+The boot firewall unit and its rules are shared with an infraternal agent on
+the same machine. If OLD also runs one (`/var/lib/infraternal/agent` or
+`host-firewall-agent.json` exists), leave them. Otherwise remove them too:
+
+```sh
+sudo systemctl disable --now infraternal-firewall
+sudo rm -f /etc/systemd/system/infraternal-firewall.service \
+  /etc/systemd/system/network-pre.target.wants/infraternal-firewall.service \
+  /var/lib/infraternal/host-firewall-server.json
+```
+
+Then run `sudo systemctl daemon-reload` and delete the server's data folder
+and CA folder. Leave any other service on that machine in place.
