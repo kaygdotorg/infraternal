@@ -150,7 +150,12 @@ describe("which route a terminal takes (#784 U7a)", () => {
   });
 
   test("switch on with a linked extension: the extension", () => {
-    expect(terminalRoute(true, LINK)).toBe("extension");
+    expect(terminalRoute(true, LINK, false)).toBe("extension");
+  });
+
+  test("a browser holding a roster anchor keeps the in-page peer even with a linked extension (D491)", () => {
+    expect(terminalRoute(true, LINK, true)).toBe("mesh");
+    expect(terminalRoute(false, LINK, true)).toBe("server");
   });
 });
 
@@ -254,6 +259,23 @@ describe("a terminal through the extension (#784 U7a)", () => {
     mux.dispose();
     expect(window.__infraternalBrowserMeshRoutes?.["w-ext"]).toBeUndefined();
     expect(ext.ports[0]!.readyState).toBe(3);
+  });
+
+  test("with a roster anchor and a linked extension, the terminal stays on the in-page roster peer (D491)", async () => {
+    const calls: string[] = [];
+    const ext = extension();
+    const mesh: MeshOpenDeps = {
+      ...inPage(calls),
+      trustedAnchor: async () => new Uint8Array(32),
+      rosterKey: async () => { calls.push("roster check"); return { generation: 1, nodeIdentity: new Uint8Array([1]) }; },
+    };
+    const mux = await connectBrowserMeshMux({ windowId: "w-anchor", hostId: HOST, deps: { enabled: () => true, storage: storage(LINK), mesh, extension: ext } });
+    expect(calls).toContain("in-page open");
+    expect(calls).not.toContain("in-page pin");
+    expect(ext.requests).toHaveLength(0);
+    expect(ext.ports).toHaveLength(0);
+    expect(window.__infraternalBrowserMeshPeer?.via).toBe("page");
+    mux.dispose();
   });
 
   test("a failed first open throws, so the window keeps its server-path terminal", async () => {

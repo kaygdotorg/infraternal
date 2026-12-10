@@ -13,7 +13,8 @@
  * Every failure becomes an {@link ExtensionRouteError} with a short reason, counted on
  * `window.__infraternalExtensionTerminal` (no ids, no tickets), and the caller falls back to `/v1/ws`. The roster
  * check of the in-page peer (D491, `MeshIdentityStop`) has no meaning here: the extension asks the server for the host
- * key itself (S3 Q1), so nothing on this path can stop a terminal on identity grounds; every failure falls back.
+ * key itself (S3 Q1), so nothing on this path can stop a terminal on identity grounds; every failure falls back. For
+ * that reason a browser that holds a roster anchor never takes this route ({@link terminalRoute}).
  *
  * Imported only by `browser-peer.on-demand.ts`, so it loads with that chunk and never on the first screen.
  */
@@ -24,14 +25,20 @@ import type { LinkRecord } from "./browser-extension-link";
 export type TerminalRoute = "server" | "mesh" | "extension";
 
 /**
- * Choose a new terminal's route from the Developer switch and the extension link this device remembers.
+ * Choose a new terminal's route from the Developer switch, the extension link this device remembers, and whether this
+ * browser holds a roster anchor.
  *
  * The switch off keeps every terminal on the server path, linked or not. With the switch on, a linked extension wins
  * over the in-page peer; whether it is paused is only known by asking it, which {@link openExtensionRoute} does.
+ *
+ * A browser that holds a roster anchor always keeps the in-page peer. That peer takes a host's key only from the
+ * passkey-signed roster and stops the terminal when the check fails (D491). The extension still takes the key from the
+ * server (S3 Q1) and falls back to `/v1/ws` on any failure. Letting it win would quietly downgrade a browser that has
+ * already moved to the roster, so it waits until the extension checks the roster itself.
  */
-export function terminalRoute(meshPeerEnabled: boolean, link: LinkRecord | undefined): TerminalRoute {
+export function terminalRoute(meshPeerEnabled: boolean, link: LinkRecord | undefined, anchored = false): TerminalRoute {
   if (!meshPeerEnabled) return "server";
-  return link ? "extension" : "mesh";
+  return link && !anchored ? "extension" : "mesh";
 }
 
 /**

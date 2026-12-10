@@ -400,8 +400,8 @@ function setWindowRoute(windowId: string, path: BrowserMeshPath | undefined): vo
  * fallback to `/v1/ws`, except after a {@link MeshIdentityStop}: a first join throws it, and a wake
  * disposes the connection and reports it through `onStopped`.
  *
- * The peer is chosen once, here, by {@link terminalRoute}: the extension's when this browser linked it, else the
- * page's. A first join that fails throws (the caller keeps its `/v1/ws` terminal); the extension route never throws
+ * The peer is chosen once, here, by {@link terminalRoute}: the extension's when this browser linked it and holds no
+ * roster anchor, else the page's. A first join that fails throws (the caller keeps its `/v1/ws` terminal); the extension route never throws
  * {@link MeshIdentityStop}, since it has no roster check of its own (see `browser-extension-terminal.ts`).
  */
 export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions): Promise<{
@@ -412,7 +412,10 @@ export async function connectBrowserMeshMux(options: ConnectBrowserMeshOptions):
   const { windowId, signal } = options;
   const deps = options.deps ?? {};
   const link = linkRecord(deps.storage);
-  const route = terminalRoute(deps.enabled?.() ?? isBrowserMeshPeerEnabled(), link);
+  const enabled = deps.enabled?.() ?? isBrowserMeshPeerEnabled();
+  // The anchor is read only when the extension could win; a roster browser keeps the in-page peer (D491).
+  const anchored = enabled && link !== undefined && (await (deps.mesh ?? realDeps).trustedAnchor()) !== undefined;
+  const route = terminalRoute(enabled, link, anchored);
   if (route === "server") {
     // The switch went off between the caller's check and now: the caller keeps its `/v1/ws` terminal.
     throw new DOMException("Browser mesh peer switched off", "AbortError");
