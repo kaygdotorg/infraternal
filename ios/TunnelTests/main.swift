@@ -2009,6 +2009,22 @@ func secondaryTextReadsOnEveryThemeAndBackground() async {
                                        over: ["#ffffff", "#f0f0f0"]) == "#000000", "a passing colour is kept")
 }
 
+/// A shipped build shows its stamped number and commit; a local one, or a value that
+/// is not a commit, never shows a commit (#726).
+func eachBuildSaysWhichItIs() async {
+    let shipped = AppBuild(info: ["CFBundleShortVersionString": "0.1", "CFBundleVersion": "20261210.1003",
+                                  "InfraternalCommit": "3D2ADCBD47"])
+    report.expect(shipped.versionText == "0.1 (20261210.1003)", "version text: \(shipped.versionText)")
+    report.expect(shipped.commit == "3d2adcbd47", "commit: \(String(describing: shipped.commit))")
+    report.expect(shipped.summary == "0.1 build 20261210.1003, commit 3d2adcbd47", "summary: \(shipped.summary)")
+    let local = AppBuild(info: ["CFBundleShortVersionString": "0.1", "CFBundleVersion": "1", "InfraternalCommit": ""])
+    report.expect(local.commit == nil && local.summary == "0.1 build 1, local build", "local: \(local.summary)")
+    for odd in ["$(INFRATERNAL_COMMIT)", "3d2a", "3d2adcbd4g", String(repeating: "a", count: 41)] {
+        report.expect(AppBuild(info: ["InfraternalCommit": odd]).commit == nil, "\(odd) read as a commit")
+    }
+    report.expect(AppBuild(info: [:]).versionText == "? (?)", "an empty Info.plist")
+}
+
 /// Every test, by the name it prints.
 let tests: [(String, () async -> Void)] = [
     ("diagnostics redact secrets", diagnosticsRedactSecrets),
@@ -2095,6 +2111,7 @@ let tests: [(String, () async -> Void)] = [
     ("every web font is sized as on the web", everyWebFontIsSizedAsOnTheWeb),
     ("a role draws the face the web picks", aRoleDrawsTheFaceTheWebPicks),
     ("only numeric values take the numbers font", onlyNumericValuesTakeTheNumbersFont),
+    ("each build says which it is", eachBuildSaysWhichItIs),
 ]
 
 /// How many tests failed.

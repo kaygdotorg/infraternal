@@ -365,14 +365,11 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
 
     /// What the screen shows and the facts around it, for the top of the zip.
     private func diagnosticsSummary() -> String {
-        let bundle = Bundle.main
-        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
-        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         let device = UIDevice.current
         let vpn = manager.map { "\(TunnelStart.Status($0.connection.status))" } ?? "no profile"
         return [
             "time: \(Date().formatted(.iso8601)) (time zone \(TimeZone.current.identifier))",
-            "app: \(version) build \(build)",
+            "app: \(AppBuild.current.summary)",
             "system: \(device.systemName) \(device.systemVersion) on \(device.model)",
             "screen: \(status). \(detail)",
             "standing: \(standing), VPN \(vpn), joining \(busy)",
@@ -1511,6 +1508,14 @@ private struct DeviceSettings: View {
                     LabeledContent("Name") { ValueText(model.kept?.deviceName ?? model.deviceName) }
                     if let kept = model.kept {
                         LabeledContent("Server") { ValueText(kept.server) }
+                    }
+                }
+                // Which build this is, so two builds on the phone or in a shared zip are
+                // never mistaken for each other (#726).
+                Section(heading: "This app") {
+                    LabeledContent("Version") { ValueText(AppBuild.current.versionText) }
+                    if let commit = AppBuild.current.commit {
+                        LabeledContent("Commit") { ValueText(commit) }
                     }
                 }
                 Section {
