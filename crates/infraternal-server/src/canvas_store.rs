@@ -417,17 +417,22 @@ fn decode(input: &[u8], max: usize) -> Result<Value, Error> {
     if input.len() > max || input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(Error(Refusal::InvalidRequest));
     }
-    // Bound every identifier, including those used only by a no-op, before SQL.
-    fn bounded(value: &Value) -> bool {
+    // Bound every identifier, including those used only by a no-op, before SQL. Every string
+    // must be a non-empty bounded text, with one exception: the value of an `accent` key may
+    // be empty, because an empty accent is the look's "From theme" (`model::look` accepts
+    // exactly that and validates the field itself). Refusing it here made "From theme"
+    // impossible to save: the web got `invalid_request` and put the old colour back (#726,
+    // kayg 2026-12-10). `key` is the object key `value` sits under, if any.
+    fn bounded(value: &Value, key: Option<&str>) -> bool {
         match value {
-            Value::String(s) => text(s),
-            Value::Array(a) => a.iter().all(bounded),
-            Value::Object(o) => o.iter().all(|(key, v)| text(key) && bounded(v)),
+            Value::String(s) => text(s) || (s.is_empty() && key == Some("accent")),
+            Value::Array(a) => a.iter().all(|v| bounded(v, None)),
+            Value::Object(o) => o.iter().all(|(k, v)| text(k) && bounded(v, Some(k))),
             _ => true,
         }
     }
     let value: Value = serde_json::from_slice(input)?;
-    if !bounded(&value) {
+    if !bounded(&value, None) {
         return Err(Error(Refusal::InvalidRequest));
     }
     Ok(value)
@@ -850,5 +855,49 @@ mod tests {
         let account_b = store.events("b", None).await.unwrap();
         assert_eq!(account_b[0]["revision"], 0);
         assert!(account_b[0]["document"].get("look").is_none());
+    }
+
+    /// "From theme" saves: an empty accent is the model's way to follow the theme, and the
+    /// request decoder must let it through to the model (#726, kayg 2026-12-10: choosing
+    /// "From theme" reverted to the last colour). Any other empty string is still refused.
+    #[tokio::test]
+    async fn an_empty_accent_follows_the_theme_and_other_empty_strings_stay_refused() {
+        let store = fixture().await;
+        let init = serde_json::to_vec(&json!({"op_id":"init-a","document":Document::default()})).unwrap();
+        assert_eq!(store.initialize("a", &init).await.unwrap(), 1);
+        let look = |accent: &str| {
+            json!({
+                "v": 1, "selected": "solid",
+                "basics": {"colors": "ink", "font": "geist-mono", "uiSize": 110},
+                "windowSizes": {"phone": "full", "desktop": "wide"},
+                "extendedInfo": true,
+                "themes": [{"id": "solid", "name": "Solid", "tint": 100, "blur": 0, "grain": 0,
+                    "font": "geist-mono", "colors": "ink", "uiSize": 110,
+                    "background": "solid", "customSolid": "#3b4252",
+                    "custom": {"stops": ["#7a9cff", "#cba6f7"], "angle": 135}}],
+                "shellAppearance": {"interface": "geist-mono", "headings": "victor-mono",
+                    "numbers": "departure-mono", "accent": accent}
+            })
+        };
+        let set = |op: &str, base: u64, accent: &str| {
+            serde_json::to_vec(&json!({"op_id": op, "base_revision": base,
+                "intent": {"type": "look.set", "look": look(accent)}})).unwrap()
+        };
+        assert_eq!(store.apply("a", &set("colour", 1, "#124abc")).await.unwrap(), 2);
+        assert_eq!(
+            store.apply("a", &set("from-theme", 2, "")).await.unwrap(),
+            3,
+            "choosing From theme must save"
+        );
+        let saved = store.events("a", None).await.unwrap();
+        assert_eq!(saved[0]["document"]["look"]["shellAppearance"]["accent"], "");
+
+        let empty_op = set("", 3, "#124abc");
+        assert!(store.apply("a", &empty_op).await.is_err(), "an empty op_id stays refused");
+        let mut empty_name = look("");
+        empty_name["themes"][0]["name"] = json!("");
+        let input = serde_json::to_vec(&json!({"op_id": "empty-name", "base_revision": 3,
+            "intent": {"type": "look.set", "look": empty_name}})).unwrap();
+        assert!(store.apply("a", &input).await.is_err(), "an empty theme name stays refused");
     }
 }
