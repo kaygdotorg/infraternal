@@ -7314,6 +7314,16 @@ access (#341 B19).
        easy thing to design and implement? we need a very versatile password
        generator with great normie defaults". A proposal comes to a later
        grill (D452).
+       - **The generator proposal's answers (around 19:30 IST):** "4(1)
+         agrred (2) does keepass/1p/bitwaden also follow this? (3) agreed (4)
+         why cap it at 10? version history for text is very cheap (5) agreed
+         (6) keep (7) agreed (8) every change but don’t save it
+         automatically". The proposal's defaults stand: Random with 20
+         characters, Avoid look-alikes on, per-site rules remembered, the
+         symbol set kept, and no strength word for a PIN. The generator
+         history has no cap. A new candidate comes with every change, and
+         none is saved until it is used. The word list (2) is asked back, not
+         answered.
      - **Browser import (amends D432).** The web app may import a ZIP: "yes
        ofc!". A browser cannot lock its memory; the Mac app and the CLI keep
        D432's lock.
@@ -7321,6 +7331,10 @@ access (#341 B19).
        parallel, iPhone first in line for review.
      - **Roles.** "agreed, secrets and credential proxies are roles so great
        design".
+     - **Q6, who authorises vault reads and writes (around 17:45 IST).**
+       "both awesome proposals": a per-vault write proof for writes, (b), and
+       owner calls routed by the server for reads, (a). The server cannot
+       forge or replace a vault write.
 
 497. **Where Secrets are kept, and what "Saved" means (owner, 2026-12-10,
      #830; follows D416, D436, D491, D495):** kayg answered the storage

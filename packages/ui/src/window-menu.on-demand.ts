@@ -24,7 +24,12 @@ export interface WindowMenuItem {
 export interface WindowMenuOptions {
   /** The dialog's accessible name. Default "Window actions". */
   label?: string;
-  side?: "below" | "above";
+  /**
+   * Which side of the anchor it opens on. Default `auto`: below the anchor, and above it when the rows do not fit below and there
+   * is more room above, so a menu opened near a window's lower edge shows every row instead of a scrolling sliver (#830). `below`
+   * keeps it under the anchor whatever the room; `above` is for an anchor at the bottom of the screen.
+   */
+  side?: "below" | "above" | "auto";
   align?: "start" | "centre" | "end";
   /** Size to the rows instead of the full width (a short menu). */
   hug?: boolean;
@@ -51,7 +56,7 @@ export function openWindowMenu(stage: HTMLElement, anchor: HTMLElement, items: W
   const menu = openAnchoredPopover({
     stage, anchor, label: options.label ?? "Window actions", className: `ui-window-menu ${options.className ?? ""}`.trim(),
     align: options.align ?? "end", maxWidth: options.maxWidth ?? 240,
-    ...(options.side ? { side: options.side } : {}), ...(options.hug ? { hug: true } : {}),
+    side: options.side ?? "auto", ...(options.hug ? { hug: true } : {}),
     ...(options.at ? { at: options.at } : {}),
     ...(options.atAlign ? { atAlign: options.atAlign } : {}),
     ...(options.bounds ? { bounds: options.bounds } : {}),
