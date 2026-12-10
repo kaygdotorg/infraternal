@@ -97,25 +97,27 @@ function makeChain(caFolder, permitted, days) {
   mkdirSync(caFolder, { recursive: true, mode: 0o700 });
   chmodSync(caFolder, 0o700);
   const curve = newP256Key(caFolder);
-  openssl(caFolder, "req", "-x509", "-sha256", ...curve, "-keyout", "root.key", "-out", "root.pem", "-days", days,
-    "-subj", "/CN=passkey-domain-proof root",
-    "-addext", "basicConstraints=critical,CA:TRUE,pathlen:1", "-addext", "keyUsage=critical,keyCertSign",
-    // LibreSSL (macOS) adds no key identifier by itself; the intermediate's authority key id needs it.
-    "-addext", "subjectKeyIdentifier=hash");
-  writeFileSync(join(caFolder, "ca.ext"), [
-    "basicConstraints=critical,CA:TRUE,pathlen:0",
-    "keyUsage=critical,keyCertSign",
-    "extendedKeyUsage=serverAuth",
-    `nameConstraints=critical,${permitted.map((name) => `permitted;DNS:${name}`).join(",")},` +
-      // No wildcard excludes every mailbox (`excluded;email:.` matches only domains ending in
-      // a dot), so email is permitted only at the reserved `invalid` domain (RFC 6761).
-      "excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0,permitted;email:invalid,permitted;email:.invalid",
-    "subjectKeyIdentifier=hash",
-    "authorityKeyIdentifier=keyid:always",
-  ].join("\n") + "\n");
-  openssl(caFolder, "req", ...curve, "-keyout", "ca.key", "-out", "ca.csr", "-subj", "/CN=passkey-domain-proof issuer");
-  chmodSync(join(caFolder, "ca.key"), 0o600);
+  // The try starts before the root key exists: whatever step fails after `openssl req` may
+  // have written it, and no exit path may leave it on disk.
   try {
+    openssl(caFolder, "req", "-x509", "-sha256", ...curve, "-keyout", "root.key", "-out", "root.pem", "-days", days,
+      "-subj", "/CN=passkey-domain-proof root",
+      "-addext", "basicConstraints=critical,CA:TRUE,pathlen:1", "-addext", "keyUsage=critical,keyCertSign",
+      // LibreSSL (macOS) adds no key identifier by itself; the intermediate's authority key id needs it.
+      "-addext", "subjectKeyIdentifier=hash");
+    writeFileSync(join(caFolder, "ca.ext"), [
+      "basicConstraints=critical,CA:TRUE,pathlen:0",
+      "keyUsage=critical,keyCertSign",
+      "extendedKeyUsage=serverAuth",
+      `nameConstraints=critical,${permitted.map((name) => `permitted;DNS:${name}`).join(",")},` +
+        // No wildcard excludes every mailbox (`excluded;email:.` matches only domains ending in
+        // a dot), so email is permitted only at the reserved `invalid` domain (RFC 6761).
+        "excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0,permitted;email:invalid,permitted;email:.invalid",
+      "subjectKeyIdentifier=hash",
+      "authorityKeyIdentifier=keyid:always",
+    ].join("\n") + "\n");
+    openssl(caFolder, "req", ...curve, "-keyout", "ca.key", "-out", "ca.csr", "-subj", "/CN=passkey-domain-proof issuer");
+    chmodSync(join(caFolder, "ca.key"), 0o600);
     openssl(caFolder, "x509", "-req", "-sha256", "-in", "ca.csr", "-CA", "root.pem", "-CAkey", "root.key",
       "-set_serial", `0x${randomBytes(16).toString("hex")}`, "-days", days, "-extfile", "ca.ext", "-out", "ca.pem");
   } finally {
