@@ -7,10 +7,10 @@ use infraternal_plugin_api::{
     channel::{Channel, MAX_CONTROL_JSON},
     node_channel::{CALL_REFUSED, NodeChannel},
 };
-use infraternal_protocol::Frame;
+use infraternal_protocol::{Frame, RelayWake};
 use std::{future::pending, net::IpAddr, sync::Arc};
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     time::Instant,
 };
 use uuid::Uuid;
@@ -62,7 +62,14 @@ struct DeviceChannel {
     requests: mpsc::Sender<Request>,
     /// Keeps the coordinator's change stream alive for this connection.
     changes: watch::Sender<()>,
+    /// Relay wakes the device sent (#837), for the coordinator to pass to the peer.
+    wakes: broadcast::Sender<RelayWake>,
 }
+
+/// Wakes held for a coordinator that is busy forwarding. Older ones are dropped: the
+/// coordinator forwards at most four a second per node anyway, and a device sends a new
+/// wake with its next relay attempt.
+const WAKE_QUEUE: usize = 8;
 
 impl NodeChannel for DeviceChannel {
     /// Use the ledger UUID as the coordinator's node identity.
@@ -83,6 +90,12 @@ impl NodeChannel for DeviceChannel {
     /// The coordinator follows its own revision subscriptions during this link.
     fn changes(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
+    }
+
+    /// The device's relay wakes, which the coordinator checks against its policy and passes
+    /// to the other end of the pair, so that end joins the relay pair too (#837).
+    fn relay_wakes(&self) -> Option<broadcast::Receiver<RelayWake>> {
+        Some(self.wakes.subscribe())
     }
 
     /// Send only a bounded, recognized coordinator request.
@@ -125,26 +138,30 @@ impl DeviceMeshContext {
         stop: watch::Receiver<bool>,
     ) -> u32 {
         let (requests, input) = mpsc::channel(1);
+        let wakes = broadcast::channel(WAKE_QUEUE).0;
         let channel = Arc::new(DeviceChannel {
             id: device.to_string(),
             ip: self.address,
             requests,
             changes: watch::channel(()).0,
+            wakes: wakes.clone(),
         });
         tokio::select! {
             biased;
             () = self.runtime.run_device_mesh(channel) => close::UNAVAILABLE,
-            code = pump(transport, receive, input, stop) => code,
+            code = pump(transport, receive, input, &wakes, stop) => code,
         }
     }
 }
 
-/// Read only Pings and replies to the one in-flight coordinator request, until
-/// the link fails or `stop` asks for an end between frames.
+/// Read only Pings, relay wakes and replies to the one in-flight coordinator request,
+/// until the link fails or `stop` asks for an end between frames. A wake is handed to
+/// `wakes` and never answered: the device learns nothing about the peer it names.
 async fn pump(
     transport: &impl Channel,
     receive: &mut infraternal_link::transport::Receive,
     mut input: mpsc::Receiver<Request>,
+    wakes: &broadcast::Sender<RelayWake>,
     mut stop: watch::Receiver<bool>,
 ) -> u32 {
     let mut write = infraternal_link::transport::Transmit::default();
@@ -166,6 +183,9 @@ async fn pump(
                         if write.send(transport, 0, &Frame::Pong { nonce, sent_us }).await.is_err() {
                             return close::REFUSED;
                         }
+                    }
+                    Frame::MeshRelayWake(wake) => {
+                        let _ = wakes.send(wake);
                     }
                     Frame::Result { call_id, ok, json } => {
                         let Some(call) = waiting.take() else { return close::REFUSED };
@@ -202,7 +222,10 @@ async fn expire(deadline: Option<Instant>) {
 /// Verify the device worker's call boundary with no database or sockets.
 #[cfg(test)]
 mod tests {
-    use super::{Channel, Frame, Request, close, mesh_action, mpsc, oneshot, pump, watch};
+    use super::{
+        Channel, Frame, RelayWake, Request, broadcast, close, mesh_action, mpsc, oneshot, pump,
+        watch,
+    };
     use crate::remote_device_link::{close_between_frames, send_stream_close};
     use infraternal_link::transport::Receive;
     use std::{
@@ -308,7 +331,13 @@ mod tests {
         let link = async {
             let mut receive = Receive::default();
             let code = close_between_frames(
-                pump(&channel, &mut receive, input, stopped),
+                pump(
+                    &channel,
+                    &mut receive,
+                    input,
+                    &broadcast::channel(1).0,
+                    stopped,
+                ),
                 async {
                     let _ = revoked.await;
                     close::REVOKED
@@ -351,6 +380,49 @@ mod tests {
             ),
             "the revocation close never arrived"
         );
+        Ok(())
+    }
+
+    /// Keeps every write, and never has anything to read.
+    #[derive(Default)]
+    struct Recorded(Mutex<VecDeque<u8>>);
+
+    impl Channel for Recorded {
+        /// Nothing arrives.
+        async fn read(&self, _bytes: &mut [u8]) -> io::Result<usize> {
+            std::future::pending().await
+        }
+
+        /// Record the bytes.
+        fn write(&self, bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send {
+            let recorded = self.0.lock().map(|mut recorded| recorded.extend(bytes));
+            std::future::ready(recorded.map_err(|_| io::ErrorKind::Other.into()))
+        }
+    }
+
+    /// A relay wake from the device goes to the coordinator's wake stream and gets no
+    /// answer, and the link carries on (#837).
+    #[tokio::test]
+    async fn a_device_relay_wake_reaches_the_coordinator() -> io::Result<()> {
+        let wake = RelayWake {
+            pair: [5; 16],
+            session: [6; 16],
+        };
+        let recorded = Recorded::default();
+        infraternal_link::transport::Transmit::default()
+            .send(&recorded, 0, &Frame::MeshRelayWake(wake))
+            .await?;
+        let script = Replay(Mutex::new(
+            recorded.0.into_inner().map_err(|_| io::ErrorKind::Other)?,
+        ));
+        let (wakes, mut heard) = broadcast::channel(4);
+        let (_requests, input) = mpsc::channel(1);
+        let (_stop, stopped) = watch::channel(false);
+        let mut receive = Receive::default();
+        // The script ends after the wake, which reads as a broken link.
+        let code = pump(&script, &mut receive, input, &wakes, stopped).await;
+        assert_eq!(code, close::REFUSED);
+        assert_eq!(heard.try_recv().ok(), Some(wake));
         Ok(())
     }
 

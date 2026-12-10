@@ -541,6 +541,55 @@ async fn start_tcp_pair() -> (RelayedPair, Vec<watch::Sender<bool>>) {
     (pair, underlay_txs)
 }
 
+/// A pair registered on a relay that never connects waits; once both ends link it no longer
+/// does, and a peer that was never registered never waits (#837).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registered_pair_waits_until_its_relay_link_forms() {
+    let engine = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let (events, _events) = mpsc::channel(64);
+    let (_underlay, underlay) = watch::channel(true);
+    let unreachable = RelayPaths::start_stream(
+        PairSecret::from_private(&[43; 32]).unwrap(),
+        engine.local_addr().unwrap().port(),
+        "relay.example.org".into(),
+        TcpFallback {
+            open: Arc::new(|| Box::pin(async { Err(io::ErrorKind::ConnectionRefused.into()) })),
+            credentials: Arc::new(|| Err(io::ErrorKind::NotConnected.into())),
+        },
+        events,
+        underlay,
+    );
+    let peer = dataplane::Peer {
+        key: PairSecret::from_private(&[44; 32]).unwrap().public(),
+        previous_key: None,
+        previous_active: false,
+        addresses: crate::policy::model::Addresses {
+            ipv4: Ipv4Addr::new(10, 254, 0, 44),
+            ipv6: "fd01::2".parse().unwrap(),
+        },
+        endpoint: None,
+        candidates: Vec::new(),
+        ipv4_only: false,
+        side_port: false,
+    };
+    unreachable
+        .relay_with_endpoint(&mut Recorder::default(), HostId([44; 16]), &peer)
+        .await
+        .unwrap();
+    assert!(unreachable.waiting(HostId([44; 16])));
+    assert!(!unreachable.waiting(HostId([45; 16])));
+    unreachable.shutdown(false).await;
+
+    let (pair, _underlay_txs) = start_tcp_pair().await;
+    for (end, peer) in pair.ends.iter().zip([2_u8, 1]) {
+        assert!(
+            !end.paths.waiting(HostId([peer; 16])),
+            "a linked pair waits for nothing"
+        );
+    }
+    pair.close().await;
+}
+
 /// A TCP relay (`Session::Tcp`) counts incoming datagrams and notices on `Live::arrived`,
 /// so carrying again after a network change starts fresh handshakes there too (J1487-7).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

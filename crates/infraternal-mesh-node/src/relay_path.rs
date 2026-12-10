@@ -2366,6 +2366,21 @@ impl RelayPaths {
             .and_then(|shim| lock(&shim.state).active.map(|(index, _)| index))
     }
 
+    /// Whether `peer` has a shim that waits for its relay link: registered, not linked, and
+    /// not back on a working direct path. Reports show this as waiting for the peer, rather
+    /// than showing the peer's configured address as if it were a path (#837).
+    #[must_use]
+    pub fn waiting(&self, peer: HostId) -> bool {
+        read(&self.shared.peers).get(&peer).is_some_and(|shim| {
+            let state = lock(&shim.state);
+            state.active.is_none()
+                && !state
+                    .direct
+                    .as_ref()
+                    .is_some_and(PairDirectState::on_direct)
+        })
+    }
+
     /// The carrier published to the peer's packet path, with its slot. Reading both
     /// together avoids mixing a selected slot with a replacement connection.
     #[must_use]

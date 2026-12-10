@@ -765,6 +765,10 @@ fn mac_underlay_announce_device() {
             #[cfg(feature = "relay")]
             relayed: std::collections::BTreeMap::new(),
             #[cfg(feature = "relay")]
+            left_shims: std::collections::BTreeMap::new(),
+            #[cfg(feature = "relay")]
+            proofs: std::collections::BTreeMap::new(),
+            #[cfg(feature = "relay")]
             relay_mtus: std::collections::BTreeMap::new(),
             #[cfg(feature = "relay")]
             base_budgets: crate::macos_node::PathBudgets {

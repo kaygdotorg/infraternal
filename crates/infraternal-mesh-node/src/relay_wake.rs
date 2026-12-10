@@ -5,6 +5,59 @@ use crate::{
     policy::model::{NodeId, PublicKey},
 };
 use aws_lc_rs::digest::{Context, SHA256};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+/// The least time between two wakes one device sends. Above the coordinator's steady
+/// per-node interval (250 ms), so a device that relays several peers at once never has a
+/// wake dropped for coming too soon (#837).
+pub const WAKE_SPACING: Duration = Duration::from_millis(300);
+
+/// The wakes a device still owes, sent one per [`WAKE_SPACING`].
+///
+/// A device relays all its unreachable peers in the same moment (they share one install
+/// grace), and on a new control link it asks again for every pair still waiting. Each
+/// peer appears once in the queue however often it is asked for. The pacer holds no
+/// timer: the owner sleeps until [`Self::next_due`] and then calls [`Self::pop`].
+#[derive(Debug, Default)]
+pub struct WakePacer {
+    /// Peers to wake, oldest first, each at most once.
+    queue: VecDeque<NodeId>,
+    /// No wake may go before this instant; `None` before the first.
+    ready_at: Option<Instant>,
+}
+
+impl WakePacer {
+    /// Queue a wake for `node`, unless one is already queued.
+    pub fn push(&mut self, node: NodeId) {
+        if !self.queue.contains(&node) {
+            self.queue.push_back(node);
+        }
+    }
+
+    /// Forget a queued wake for a peer that left the policy.
+    pub fn remove(&mut self, node: NodeId) {
+        self.queue.retain(|queued| *queued != node);
+    }
+
+    /// When the next wake may go, or `None` with nothing queued.
+    #[must_use]
+    pub fn next_due(&self, now: Instant) -> Option<Instant> {
+        (!self.queue.is_empty()).then(|| self.ready_at.map_or(now, |ready| ready.max(now)))
+    }
+
+    /// Take the next wake if it may go at `now`, and start the spacing for the one after.
+    pub fn pop(&mut self, now: Instant) -> Option<NodeId> {
+        if self.ready_at.is_some_and(|ready| ready > now) {
+            return None;
+        }
+        let node = self.queue.pop_front()?;
+        self.ready_at = Some(now + WAKE_SPACING);
+        Some(node)
+    }
+}
 
 /// Derive the same selector at either end without putting a host ID on the wire.
 ///
@@ -46,6 +99,47 @@ mod tests {
 
     use super::*;
     use crate::policy::rules::TrafficPolicy;
+
+    /// Two peers relayed in the same moment, as kayg's phone relayed ssh and mbp 2 ms apart
+    /// on 2026-12-10, both get a wake, spaced wider than the coordinator's per-node interval.
+    #[test]
+    fn peers_relayed_together_are_all_woken_in_turn() {
+        let start = Instant::now();
+        let mut pacer = WakePacer::default();
+        pacer.push(NodeId(2));
+        pacer.push(NodeId(8));
+        pacer.push(NodeId(2));
+        assert_eq!(pacer.next_due(start), Some(start));
+        assert_eq!(pacer.pop(start), Some(NodeId(2)));
+        assert_eq!(pacer.pop(start), None, "the second waits for the spacing");
+        let next = pacer.next_due(start).unwrap();
+        assert!(next - start >= Duration::from_millis(250));
+        assert_eq!(pacer.pop(next), Some(NodeId(8)));
+        assert_eq!(
+            pacer.pop(next + WAKE_SPACING),
+            None,
+            "a repeated ask is sent once"
+        );
+        assert_eq!(pacer.next_due(next), None);
+    }
+
+    /// A new control link asks again for every pair still waiting; a peer that left the
+    /// policy meanwhile is not woken.
+    #[test]
+    fn a_new_link_asks_again_and_a_removed_peer_is_skipped() {
+        let start = Instant::now();
+        let mut pacer = WakePacer::default();
+        pacer.push(NodeId(2));
+        assert_eq!(pacer.pop(start), Some(NodeId(2)));
+        // The wake found no link. The link comes up later and asks again for both.
+        let later = start + Duration::from_secs(10);
+        pacer.push(NodeId(2));
+        pacer.push(NodeId(8));
+        pacer.remove(NodeId(8));
+        assert_eq!(pacer.next_due(later), Some(later));
+        assert_eq!(pacer.pop(later), Some(NodeId(2)));
+        assert_eq!(pacer.next_due(later), None);
+    }
 
     /// Endpoints agree on the selector and reject selectors for rekeyed pairs.
     #[test]

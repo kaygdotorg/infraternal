@@ -1628,6 +1628,14 @@ func peerFactsKeepTheirUnits() async {
         handshakeAgeSeconds: 181, receivedBytes: 0, sentBytes: 148
     )
     report.expect(quiet.path == .noPath, "a stale handshake is not a usable path")
+    let waiting = PeerLine(
+        address: "10.254.0.9", endpoint: "Waiting for relay via test.ssh.kayg.org",
+        handshakeAgeSeconds: nil, receivedBytes: 0, sentBytes: 888
+    )
+    report.expect(waiting.path == .waiting && waiting.relay == "test.ssh.kayg.org",
+                  "a relayed peer that has not joined waits on its relay")
+    report.expect(MeshPeerGroups(peers: [waiting], query: "").noPath.count == 1,
+                  "a waiting peer is not reachable yet")
     report.expect(quiet.sentLabel == "148\u{00a0}B", "show small byte counts exactly")
     let legacy = #"{"address":"10.254.0.9","receivedBytes":0,"sentBytes":0}"#
     let decoded = try? JSONDecoder().decode(PeerLine.self, from: Data(legacy.utf8))
