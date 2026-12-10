@@ -1021,6 +1021,8 @@ private struct ContentView: View {
     @State private var consolePath: [ConsoleRoute] = []
     /// The terminal's key row and keyboard, shared with the section bar.
     @StateObject private var keys: TerminalKeys
+    /// Whether Search is open, from the bar's round button (D487).
+    @State private var searching = false
 
     /// Starts the Console with the joined server's address and this iPhone's enrollment.
     init(model: JoinModel) {
@@ -1036,7 +1038,7 @@ private struct ContentView: View {
     /// who knows one finds the same place in the other; the web's other sections are
     /// not in the app yet.
     var body: some View {
-        AppShell(section: $tab, canGoBack: canGoBack, pill: pill) {
+        AppShell(section: $tab, canGoBack: canGoBack, pill: pill, search: { searching = true }) {
             switch tab {
             // Console uses a person session that ends when this enrolled device is removed (D427).
             case .console:
@@ -1082,6 +1084,10 @@ private struct ContentView: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
+        .sheet(isPresented: $searching) {
+            AppSearchSheet(items: searchItems)
+                .appLook(for: colorScheme, account: accountLook)
+        }
         .consoleLifecycle(console, enrollment: model.consoleEnrollment, joinedServer: model.kept?.server,
                           phase: scenePhase)
         .appLook(for: colorScheme, account: accountLook)
@@ -1118,6 +1124,58 @@ private struct ContentView: View {
 
     /// The bar's middle: the terminal in front with its window buttons, else the
     /// Console's server, else the section's name. Its menu lists the open terminals.
+    /// Everything Search can go to now: the sections, the hosts that can start a terminal,
+    /// the server's open terminals, the mesh peers and the Settings pages. Built when the
+    /// sheet opens, so it lists what is true at that moment.
+    private var searchItems: [SearchItem] {
+        var items: [SearchItem] = []
+        func add(_ title: String, _ detail: String?, _ symbol: String, _ group: SearchGroup,
+                 _ keywords: String, _ go: @escaping () -> Void) {
+            items.append(SearchItem(id: UInt32(items.count), title: title, detail: detail, symbol: symbol,
+                                    group: group, keywords: keywords, go: go))
+        }
+        for section in AppSection.allCases {
+            add(section.title, nil, section.symbol, .sections, "section page") { tab = section }
+        }
+        let server = consoleServerName(console.origin)
+        if console.hasCredential {
+            add(server, "New terminal on the server", "server.rack", .hosts, "host terminal shell new") {
+                places.opening(on: server)
+                console.open(host: nil)
+                tab = .console
+                consolePath = [.terminal(nil)]
+            }
+            for host in console.hosts {
+                add(host.name, host.online ? "New terminal" : "Offline", "desktopcomputer", .hosts,
+                    "host terminal shell new") {
+                    places.opening(on: host.name)
+                    console.open(host: host.id)
+                    tab = .console
+                    consolePath = [.terminal(nil)]
+                }
+            }
+            for id in console.sessions {
+                add(consoleSessionName(id), places.host(of: id, server: server), "apple.terminal", .terminals,
+                    "terminal session window open") {
+                    tab = .console
+                    consolePath = [.terminal(id)]
+                }
+            }
+        }
+        for peer in model.report?.peers ?? [] {
+            add(peer.label, peer.state(presence: console.hostPresence).rawValue, "network", .peers,
+                "peer host mesh \(peer.address)") {
+                tab = .mesh
+                meshPath = [peer.address]
+            }
+        }
+        add("Font licences", "Settings", "doc.text", .settings, "fonts notices licence license") {
+            tab = .settings
+            settingsPath = [.fontLicence]
+        }
+        return items
+    }
+
     private var pill: ShellPill {
         guard tab == .console else { return ShellPill(title: tab.title, symbol: nil) }
         let server = consoleServerName(console.origin)

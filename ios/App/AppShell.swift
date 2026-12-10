@@ -72,6 +72,8 @@ struct AppShell<Page: View>: View {
     let canGoBack: Bool
     /// The bar's middle.
     let pill: ShellPill
+    /// Opens Search, from the round button at the bar's right (D487).
+    let search: () -> Void
     /// The current section's page.
     @ViewBuilder let page: () -> Page
 
@@ -193,7 +195,7 @@ struct AppShell<Page: View>: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    /// D487's bar from system glass parts: the round section button and the pill.
+    /// D487's bar from system glass parts: the round section button, the pill, then Search.
     private var bar: some View {
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
@@ -210,6 +212,14 @@ struct AppShell<Page: View>: View {
                 .accessibilityLabel("Sections")
                 .accessibilityValue(progress > 0.5 ? "Open" : "Closed")
                 pillView
+                Button(action: search) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(Color(web: theme.fg))
+                        .frame(width: 52, height: 52)
+                }
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("Search")
             }
         }
         .padding(.horizontal, 16)
