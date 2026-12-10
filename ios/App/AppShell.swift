@@ -16,6 +16,7 @@
 /// swipe back should not be possible?"). kayg, G3: "yes all native! pay attention to detail".
 
 import SwiftUI
+import UIKit
 
 /// One section of the app, in the web's order (Console, Mesh, ..., Settings).
 enum AppSection: CaseIterable, Hashable {
@@ -126,7 +127,7 @@ struct AppShell<Page: View>: View {
                     }
                     .offset(x: progress * travel)
             }
-            .simultaneousGesture(swipe(travel: travel))
+            .gesture(swipe(travel: travel))
         }
         .sensoryFeedback(.selection, trigger: taps)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
@@ -290,32 +291,38 @@ struct AppShell<Page: View>: View {
     }
 
     /// The card follows a sideways drag one-to-one, then settles by its velocity.
-    private func swipe(travel: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .global)
-            .onChanged { value in
-                if dragStart == nil {
-                    // Claim only a sideways drag, leave fields alone, and open only on a
-                    // root page: a pushed page's drag is the system's back swipe.
-                    let sideways = abs(value.translation.width) > abs(value.translation.height) * 1.2
-                    let opening = progress == 0 && !canGoBack && value.translation.width > 0
-                    let closing = progress > 0
-                    guard sideways, opening || closing, !keyboardUp else { return }
-                    dragStart = progress
-                }
+    ///
+    /// A UIKit pan rather than a SwiftUI drag, for its direction lock: the SwiftUI drag ran
+    /// beside the page's own scroll view, so a slightly diagonal swipe opened the sidebar
+    /// and scrolled or rubber-banded the page under it (#726, kayg: "while swiping left for
+    /// the slideover, the middle screen also scrolls down?"). `SidebarPan` decides on the
+    /// first movement: sideways and allowed, it takes the touch and the page cannot scroll;
+    /// otherwise it fails at once and the scroll (or the system's back swipe) runs alone.
+    private func swipe(travel: CGFloat) -> SidebarPan {
+        SidebarPan(
+            begins: { dx in
+                // Open only on a root page: a pushed page's drag is the system's back swipe.
+                let opening = progress == 0 && !canGoBack && dx > 0
+                let closing = progress > 0
+                guard opening || closing, !keyboardUp else { return false }
+                dragStart = progress
+                return true
+            },
+            moved: { dx in
                 guard let start = dragStart else { return }
-                progress = min(1, max(0, start + value.translation.width / travel))
-            }
-            .onEnded { value in
+                progress = min(1, max(0, start + dx / travel))
+            },
+            ended: { velocityX in
                 guard dragStart != nil else { return }
                 dragStart = nil
-                let velocity = value.velocity.width / travel
+                let velocity = velocityX / travel
                 // Where the card would come to rest after a short coast.
                 let open = progress + velocity * 0.18 > 0.5
                 let remaining = abs((open ? 1 : 0) - progress) * travel
-                let speed = max(abs(value.velocity.width), 1)
+                let speed = max(abs(velocityX), 1)
                 // Match the settle's first frames to the finger's speed, within 120-300 ms.
                 settle(open: open, duration: min(0.3, max(0.12, Double(remaining / speed) * 2)))
-            }
+            })
     }
 
     /// Moves the card to open or closed with an ease-out curve; at once with Reduce Motion.
@@ -324,6 +331,89 @@ struct AppShell<Page: View>: View {
             progress = open ? 1 : 0
         } else {
             withAnimation(.easeOut(duration: duration)) { progress = open ? 1 : 0 }
+        }
+    }
+}
+
+/// The shell's sideways pan with a direction lock (#726).
+///
+/// It begins only when the finger's first movement is mostly sideways (more than 1.2
+/// times its vertical movement) and `begins` agrees. Every scroll view that can only
+/// scroll vertically waits for it to fail, so once it has the touch the page under the
+/// card cannot scroll or rubber-band; a drag that starts vertical fails it at once and the
+/// page scrolls with the sidebar shut. A scroll view that can scroll sideways (a key row,
+/// a wide table) keeps its own sideways drags. The system's back swipe is not held back:
+/// on a pushed page `begins` refuses to open, so this pan fails and the pop runs.
+struct SidebarPan: UIGestureRecognizerRepresentable {
+    /// Asked once, with the first sideways movement (positive is rightwards); true takes
+    /// the touch.
+    var begins: (CGFloat) -> Bool
+    /// The finger's sideways travel from where it went down, in points.
+    var moved: (CGFloat) -> Void
+    /// The finger lifted (or the system cancelled the touch), with its sideways velocity
+    /// in points per second.
+    var ended: (CGFloat) -> Void
+
+    /// A plain pan whose delegate is the coordinator.
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    /// Keeps the coordinator asking the current view's rules.
+    func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        context.coordinator.begins = begins
+    }
+
+    /// The delegate that decides the direction lock.
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator(begins: begins)
+    }
+
+    /// Hands the pan's travel and release to the shell.
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        switch recognizer.state {
+        case .changed:
+            moved(recognizer.translation(in: nil).x)
+        case .ended, .cancelled, .failed:
+            ended(recognizer.velocity(in: nil).x)
+        default:
+            break
+        }
+    }
+
+    /// Decides whether the pan may begin and which scroll views wait for it.
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        /// The shell's rule for taking the touch.
+        var begins: (CGFloat) -> Bool
+
+        /// Holds the shell's first rule.
+        init(begins: @escaping (CGFloat) -> Bool) {
+            self.begins = begins
+        }
+
+        /// Sideways first, and only when the shell allows it.
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
+            let velocity = pan.velocity(in: nil)
+            let translation = pan.translation(in: nil)
+            // The release-time translation is a few points; velocity says the direction
+            // even when the first step was small.
+            let dx = abs(translation.x) > 0 ? translation.x : velocity.x
+            let dy = abs(translation.y) > 0 ? translation.y : velocity.y
+            guard abs(dx) > abs(dy) * 1.2 else { return false }
+            return begins(dx)
+        }
+
+        /// A vertical-only scroll view's pan waits until this pan fails, so the two never
+        /// move together.
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            guard let scroll = other.view as? UIScrollView, other === scroll.panGestureRecognizer else { return false }
+            let insets = scroll.adjustedContentInset
+            let sideways = scroll.contentSize.width > scroll.bounds.width - insets.left - insets.right + 1
+            return !sideways
         }
     }
 }
