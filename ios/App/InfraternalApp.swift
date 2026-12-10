@@ -1195,7 +1195,7 @@ private struct ContentView: View {
     /// The bar's middle: the terminal in front with its window buttons, else the
     /// Console's server, else the section's name. Its menu lists the open terminals.
     private var pill: ShellPill {
-        guard tab == .console else { return ShellPill(title: tab.title, symbol: nil) }
+        guard tab == .console else { return ShellPill(title: tab.title, symbol: tab.symbol) }
         let server = consoleServerName(console.origin)
         let ids = console.sessions
         let windows = ids.map { (id: $0, title: consoleSessionName($0)) }

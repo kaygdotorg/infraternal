@@ -45,8 +45,10 @@ enum AppSection: CaseIterable, Hashable {
 struct ShellPill {
     /// The name shown: the open window, the current host, or the section.
     var title: String
-    /// The symbol before the name, or nil when the round section button beside the pill
-    /// already shows it (Mesh, Settings): one place for each symbol.
+    /// The symbol before the name, as the web's window pill leads with its icon: the
+    /// section's own symbol on Mesh and Settings (kayg, 2026-12-10: "the middle pill would
+    /// look better if it showed an icon"), the server or terminal in the Console. Nil
+    /// shows the name alone. Decorative: the name already says it to VoiceOver.
     var symbol: String?
     /// The terminals to switch to from the pill's menu; empty makes the pill a label.
     var windows: [(id: String, title: String)] = []
@@ -268,6 +270,7 @@ struct AppShell<Page: View>: View {
         HStack(spacing: 8) {
             if let symbol = pill.symbol {
                 Image(systemName: symbol).foregroundStyle(Color(web: theme.fg2))
+                    .accessibilityHidden(true)
             }
             Text(pill.title).canvasFont(semibold: true).foregroundStyle(Color(web: theme.fg)).lineLimit(1)
         }
