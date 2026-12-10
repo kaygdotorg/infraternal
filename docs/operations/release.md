@@ -238,11 +238,32 @@ use plain key characters, or the script refuses them before curl starts. Only th
 owner may change/deploy the signer [224]. Every authenticated and public request
 includes a User-Agent.
 
-Publication refuses an existing object or signed release. It uploads the whole
-bundle, asks the Worker to sign, downloads the manifest, signature and payloads,
-and verifies the signature and all hashes before reporting success. Interrupted
-publication leaves an immutable partial release; investigate it rather than
-repeating uploads over existing objects.
+Publication never overwrites an object and refuses a signed release. It uploads
+the bundle, asks the Worker to sign, downloads the manifest, signature and
+payloads, and verifies the signature and all hashes before reporting success.
+
+A run cut short (a provider error, a lost reply, a stopped process) leaves a
+partial release, and running `publish` again resumes it (#820). The re-run keeps
+an object only when its name is in this bundle's upload list and it provably
+holds the bundle file's bytes; it uploads the rest, then signs. The failure
+message says which state the release is in:
+
+- **exists and is complete**: signed, every object matches; nothing is written.
+  Check it with `scripts/release/verify <version>`.
+- **partial but resumable**: some objects are stored and all of them match;
+  publish continues.
+- **partial: uploading NAME failed**: run `publish` again once the provider
+  recovers. **may be partial** when nothing was known to be stored and the
+  failed upload may still have committed (5xx or no reply); run it again too.
+  **was not written** only when a final 4xx proves nothing was stored.
+- **uploaded but signing failed**: every object is stored; a re-run writes no
+  object and resumes at signing.
+- **in conflict and cannot be resumed: NAME …**: an object outside the bundle,
+  a different size or content, an object that cannot be proven equal, or an
+  interrupted signature (`SHA256SUMS.csig` without `SHA256SUMS.sig`). Nothing
+  is written; investigate it or publish a new version.
+- **cannot be verified**: the listing or a download failed or was ambiguous.
+  Nothing is written.
 
 The Worker signs a new release only if its version is newer than the current
 pointer. It uses conditional R2 writes for the index and the pointer so
@@ -263,21 +284,37 @@ The installer's built-in floor still applies after a rollback.
 Admission and uploads work like this:
 
 - **Listing.** A ListObjectsV2 request with `prefix=releases/<version>/` covers
-  every object, partial or unrelated. The page must be empty. A page that is
-  empty but truncated is followed through its continuation token for at most 5
-  pages; after that publication stops.
+  every object, partial or unrelated, at most 10 pages of 100 keys; a longer
+  listing stops publication.
 - **Strict XML.** The reply is read up to 1 MiB, with no DTD or entity allowed
-  (`response.py`). It must be a `ListBucketResult` for this bucket and prefix,
-  with `KeyCount` 0, a consistent `IsTruncated` and token, and no repeated or
-  unknown top-level element. Any `Contents` entry is refused even when the count
-  says 0. Anything else stops with a plain reason, and no provider diagnostics
-  are echoed.
+  (`response.py s3-list`). It must be a `ListBucketResult` for this bucket and
+  prefix, with `KeyCount` equal to the number of `Contents` entries, a
+  consistent `IsTruncated` and token, no folder entry, no key outside the prefix
+  and no repeated or unknown element. Anything else stops with a plain reason,
+  and no provider diagnostics are echoed.
+- **Resume rules** (`publication_state.py`). Every listed name must be in the
+  upload list (the signer's `SHA256SUMS` aside). Each stored object must have
+  the local file's size. Its content is proven by the ETag when that is an MD5,
+  which R2 gives every single-part PutObject (`publish` only makes those). A
+  multipart-style ETag proves nothing: a file up to 1 MiB is then downloaded
+  through the signed S3 API and compared byte for byte, and a larger one
+  refuses.
+- **Retries.** Each S3 request is tried at most 3 times (2 s, then 6 s apart),
+  only after no response, a reset, a timeout, 429 or 5xx. Other statuses are
+  final. The signer request is not retried here: a re-run resumes at signing.
 - **Upload.** Each PUT is signed, sends `If-None-Match: *` and checks the HTTP
   status through curl (`--fail`); its reply body is bounded and discarded. R2
   supports conditional PutObject on its S3 API, evaluated atomically against the
   committed state, so a concurrent writer gets 412 instead of replacing an
   object ([R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/conditional-operations/),
   [S3 compatibility](https://developers.cloudflare.com/r2/api/s3/api/)).
+  A 412 only says that some object holds the key, maybe our own earlier write
+  whose reply was lost: publish lists the whole prefix again and continues only
+  if all of it still passes the resume rules and the key is listed.
+- **Before signing.** publish lists and validates the whole prefix once more: it
+  must hold exactly the upload list, each object proven. A writer could still
+  add an object between that listing and the Worker's own; the bucket has no
+  lock. The Worker refuses to sign twice, and `verify` accepts only fixed names.
   The old REST upload had no such promise. Even so, serialize publishers across
   machines: the listing is not a distributed lock.
 - **Lock.** A nonblocking `flock` is held for the entire publication, including

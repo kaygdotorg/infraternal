@@ -68,6 +68,37 @@ s3_request() {
         curl --config - --silent --show-error --fail --connect-timeout 10 --max-time 180 \
             --aws-sigv4 'aws:amz:auto:s3' --user-agent "infraternal-release/$release_version" "$@"
 }
+# Pause before the 2nd and 3rd attempt of one S3 request. A loopback test origin
+# does not wait.
+release_retry_delays=(2 6)
+[[ -z "${RELEASE_TEST_ORIGIN:-}" ]] || release_retry_delays=(0 0)
+# One S3 request, tried at most 3 times (#820). Usage: s3_call BODY_FILE CURL_ARGS...
+# Prints the final HTTP status (000 when no response arrived) and returns 0 once
+# any HTTP status is known; the caller decides what that status means. Only a
+# transient failure is retried: no connection, a reset or timeout, 429 or 5xx.
+# A PUT sends If-None-Match: *, so a retry after a write that did commit gets 412,
+# which the caller verifies; a retry can never overwrite. The credentials still
+# reach curl only through s3_request's stdin configuration.
+s3_call() {
+    local body="$1"; shift
+    local attempt status code
+    for attempt in 1 2 3; do
+        [[ "$attempt" == 1 ]] || sleep "${release_retry_delays[attempt-2]}"
+        status=0
+        code="$(s3_request --output "$body" --write-out '%{http_code}' "$@")" || status=$?
+        [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
+        case "$status:$code" in
+            0:2??) printf '%s\n' "$code"; return 0 ;;
+            22:429|22:5??) ;;
+            22:*) printf '%s\n' "$code"; return 0 ;;
+            # Resolve, connect, partial transfer, timeout, TLS connect, empty reply, send or receive failure.
+            6:*|7:*|18:*|28:*|35:*|52:*|55:*|56:*) code=000 ;;
+            *) printf '%s\n' 000; return 1 ;;
+        esac
+        printf 'transient S3 failure (HTTP %s, curl %s), attempt %s of 3\n' "$code" "$status" "$attempt" >&2
+    done
+    printf '%s\n' "$code"
+}
 publication_version() {
     valid_version "$1" || { printf 'version must be x.y.z or edge-YYYYMMDDTHHMMSSZ\n' >&2; exit 2; }
 }
