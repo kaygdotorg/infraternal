@@ -372,6 +372,12 @@
 /* ---- lists, details and settings inside a window (J1524 sections 6, 7 and 9) ------------------------------------- */
 .sh-content > .ui-kv .ui-kv-section + .ui-kv-section, .sh-content > .ui-kv + .ui-kv, .sh-content > :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) + :is(.ui-kv, .ui-grouped-section, .ui-grouped-list) { margin-top: var(--sh-group-gap); }
 :is(.sh-content, .sh-approval) > .ui-kv .ui-kv-row { min-height: var(--sh-row-one); align-content: center; padding-block: 0; }
+/* A field that takes its own lines (a note) keeps the space of its one-line form (TASTE): its label's line starts, and its
+   value's last line ends, half a one-line row's slack from the row's edges. The label's text carries its press tint's
+   --sh-space-4 pad above its line, so the top gives that back. */
+:is(.sh-content, .sh-approval) > .ui-kv .ui-field[data-long] {
+  padding-block: calc((var(--sh-row-one) - var(--sh-lh-row)) / 2 - var(--sh-space-4)) calc((var(--sh-row-one) - var(--sh-lh-row)) / 2);
+}
 .sh-root .ui-row-card > .ui-kv-row { padding-inline: var(--sh-row-pad); }
 .sh-root .ui-kv-key, .sh-root .ui-kv-value { font-size: var(--ui-size-label); line-height: var(--sh-lh-row); }
 /* A value that copies on a press is pressed anywhere in its row's height (28 with a pointer, 44 on touch). */

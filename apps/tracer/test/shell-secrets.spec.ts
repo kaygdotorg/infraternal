@@ -633,6 +633,33 @@ test("a note that takes its own lines keeps its label in the same column as the 
   expect(Math.abs(text - label)).toBeLessThanOrEqual(0.5);
 });
 
+for (const size of [{ width: 1440, height: 900, touch: false }, { width: 393, height: 852, touch: true }]) {
+  // TASTE: a row that wraps keeps the space of its one-line form. The note's label sits as far below the row's top, and
+  // its last line as far above the row's bottom, as a one-line row's label sits below its top.
+  test(`at ${size.width} px a note that takes its own lines keeps a one-line row's space above its label and below its text (#830)`, async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: size.width, height: size.height }, hasTouch: size.touch, isMobile: size.touch });
+    const page = await context.newPage();
+    await open(page, "#/secrets/vault/personal/mail");
+    await expect(fieldRow(page, "Security notes")).toHaveAttribute("data-long", "");
+    // Measured on the text, not the boxes: the label's text box carries its press tint's padding, so a box edge is not
+    // where its line starts. Above = the row's top to the label's first line; below = the value's last line to the row's bottom.
+    const gaps = (name: string) => fieldRow(page, name).evaluate((row) => {
+      const lines = (element: Element) => { const range = document.createRange(); range.selectNodeContents(element); return [...range.getClientRects()].filter((rect) => rect.height > 0); };
+      const box = row.getBoundingClientRect();
+      const label = lines(row.querySelector(".ui-kv-key .ui-kv-text")!);
+      const value = lines(row.querySelector(".ui-kv-value .ui-kv-text")!);
+      return { above: label[0]!.top - box.top, below: box.bottom - value.at(-1)!.bottom, height: box.height };
+    });
+    const one = await gaps("Username");
+    const note = await gaps("Security notes");
+    expect(note.height, "the note is taller than a one-line row").toBeGreaterThan(one.height);
+    expect(one.above, "a one-line row has space above its label").toBeGreaterThan(0);
+    expect(Math.abs(note.above - one.above), `above: note ${JSON.stringify(note)}, one-line ${JSON.stringify(one)}`).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(note.below - one.below), `below: note ${JSON.stringify(note)}, one-line ${JSON.stringify(one)}`).toBeLessThanOrEqual(0.5);
+    await context.close();
+  });
+}
+
 test("the Add field menu near the bottom of its window shows every row inside the window and the screen (#830)", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.setViewportSize({ width: 1440, height: 900 });
