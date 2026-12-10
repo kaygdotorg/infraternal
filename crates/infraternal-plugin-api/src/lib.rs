@@ -57,6 +57,8 @@ pub mod channel;
 /// Plain-language explanations printed before interactive `sudo` prompts (#616).
 pub mod elevation_prompt;
 pub mod host_name;
+/// Timestamps on the infraternal agent's own log-file lines, and the `log_line!` macro (#843).
+pub mod log_line;
 pub mod login_access;
 /// The standalone Publish role action and its local status marker.
 pub mod mesh_publish;

@@ -1079,7 +1079,7 @@ pub(super) async fn run_observed(
                         error.kind()
                     )
                 }) {
-                    eprintln!("{line}");
+                    infraternal_plugin_api::log_line!("{line}");
                 }
             };
             let raced = https_race::race(direct, https, registry.server_paths(), failed);
@@ -1220,7 +1220,7 @@ pub(super) async fn run_observed(
                         lasted.as_millis()
                     )
                 }) {
-                    eprintln!("{line}");
+                    infraternal_plugin_api::log_line!("{line}");
                 }
                 cooling = false;
                 force_fallback = false;
@@ -1238,7 +1238,7 @@ pub(super) async fn run_observed(
                         lasted.as_millis()
                     )
                 }) {
-                    eprintln!("{line}");
+                    infraternal_plugin_api::log_line!("{line}");
                 }
                 cooling = reason == ServerLinkReason::MeshInterrupted;
                 force_fallback = cooling;
@@ -1422,7 +1422,7 @@ async fn https_once(
                     error.kind()
                 )
             }) {
-                eprintln!("{line}");
+                infraternal_plugin_api::log_line!("{line}");
             }
             registry.set_server_link(disconnected.clone());
             return Ok(HttpsOutcome::Unreachable);
@@ -1465,7 +1465,7 @@ async fn https_once(
             "Infraternal agent HTTPS server link unanswered after host network change; reconnecting"
                 .to_owned()
         }) {
-            eprintln!("{line}");
+            infraternal_plugin_api::log_line!("{line}");
         }
         return Ok(HttpsOutcome::NetworkChanged);
     };
@@ -1476,7 +1476,7 @@ async fn https_once(
     if let Some(line) = notes.note(started, || {
         format!("Infraternal agent HTTPS server link closed (error {retry_reason:?}). If this keeps happening, ask the server administrator to check this host's enrollment and the HTTPS link log. Reconnecting.")
     }) {
-        eprintln!("{line}");
+        infraternal_plugin_api::log_line!("{line}");
     }
     Ok(HttpsOutcome::Ended)
 }

@@ -1567,12 +1567,12 @@ impl Node {
             return;
         }
         if !ipv6 {
-            eprintln!(
+            infraternal_plugin_api::log_line!(
                 "Mesh runs IPv4-only: IPv6 is disabled on {} (net.ipv6.conf disable_ipv6), so its IPv6 mesh address and IPv6 peer routes are skipped.",
                 crate::wireguard::INTERFACE
             );
         } else if self.mesh_ipv6.is_some() {
-            eprintln!(
+            infraternal_plugin_api::log_line!(
                 "Mesh IPv6 is back: IPv6 is enabled on {} again and its IPv6 mesh address is installed.",
                 crate::wireguard::INTERFACE
             );

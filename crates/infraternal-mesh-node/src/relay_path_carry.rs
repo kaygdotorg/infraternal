@@ -23,7 +23,7 @@ use super::{HostId, Live, Peer, Session, Shared, live, lock, read};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, atomic::Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::sync::Notify;
 
@@ -414,16 +414,12 @@ fn flush_pending_links(shared: &Shared, now: Instant) {
 }
 
 /// Say on standard error, which is the Mac node's log, that relay `index` carried again
-/// `after` the latest change and that `asked` pairs got a handshake. The time is in Unix
-/// milliseconds, to set beside the power events' times; at most [`PAIRS`] pairs per
-/// connection per [`EVERY`].
+/// `after` the latest change and that `asked` pairs got a handshake; at most [`PAIRS`] pairs
+/// per connection per [`EVERY`]. The line carries no time of its own: the log file's line
+/// prefix, or journald, gives the UTC time to set beside the power events (#843).
 fn report(index: usize, after: Duration, asked: usize) {
-    let at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    eprintln!(
-        "Infraternal Mesh relay {index} carries again at {} ({} ms after a change); asked {asked}",
-        at.as_millis(),
+    infraternal_plugin_api::log_line!(
+        "Infraternal Mesh relay {index} carries again ({} ms after a change); asked {asked}",
         after.as_millis()
     );
 }

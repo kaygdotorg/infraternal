@@ -507,7 +507,7 @@ fn record_silence_option(
 #[cfg(feature = "agent")]
 fn apply_silence_option(option: &'static str, result: Result<(), nix::errno::Errno>) {
     record_silence_option(option, result, &SILENCE_OPTION_LOGGED, |line| {
-        eprintln!("{line}");
+        infraternal_plugin_api::log_line!("{line}");
     });
 }
 

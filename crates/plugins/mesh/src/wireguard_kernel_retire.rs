@@ -63,7 +63,7 @@ pub(crate) fn retire(
                 }
                 // Our marker on a link that holds another key: never adopt or delete it, but say
                 // how to clear it, so a failing start is not left without a clue.
-                eprintln!("{}", mismatch_notice(link.ifindex));
+                infraternal_plugin_api::log_line!("{}", mismatch_notice(link.ifindex));
                 return Err(io::ErrorKind::InvalidData.into());
             }
             if carry {
@@ -77,7 +77,7 @@ pub(crate) fn retire(
     }
     // Deleting the link drops its peers, addresses and peer routes with it.
     Device::delete_ifindex(link.ifindex)?;
-    eprintln!(
+    infraternal_plugin_api::log_line!(
         "infraternal mesh: this host ran kernel WireGuard, which is no longer supported; \
          it now runs the GotaTun engine with the same mesh key"
     );

@@ -262,7 +262,7 @@ pub(crate) fn start(
     // The stored denials are loaded before the first admission. A list that cannot
     // be read fails closed: the node listens for nobody rather than forget a denial.
     if let Err(error) = crate::node_sign_ins::attach(&node.state) {
-        eprintln!(
+        infraternal_plugin_api::log_line!(
             "Direct connections are off: the stored sign-out list cannot be read ({:?})",
             error.kind()
         );
@@ -417,7 +417,7 @@ impl NodeService {
                         // An address can be listed a moment before the
                         // interface carries it; say so once, then retry.
                         if retry == Duration::from_millis(100) {
-                            eprintln!(
+                            infraternal_plugin_api::log_line!(
                                 "Direct connections are not listening yet ({:?}); retrying",
                                 error.kind()
                             );
@@ -508,7 +508,9 @@ impl NodeService {
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1);
         if count.is_power_of_two() {
-            eprintln!("Direct connection refused: {reason} ({count} refused so far)");
+            infraternal_plugin_api::log_line!(
+                "Direct connection refused: {reason} ({count} refused so far)"
+            );
         }
     }
 
