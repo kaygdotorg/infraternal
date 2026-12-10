@@ -90,6 +90,21 @@ extension MeshReport {
         }
     }
 
+    /// What the "This iPhone" row shows: its title, and the line under it, or nil when
+    /// the row shows none.
+    ///
+    /// While the tunnel is up, the extension's report decides the title ("Connected to your
+    /// mesh") and no line is shown; `status` and `detail` then still hold the words set
+    /// when the tunnel came up, which only stand in until the first report. Diagnostics
+    /// use this too: they quoted the raw fields and said "Waiting for the server to sign
+    /// this iPhone in" for an iPhone the screen showed as connected (#726, kayg's
+    /// diagnostics 2026-12-10).
+    static func shown(standing: DeviceStanding, report: MeshReport?, status: String,
+                      detail: String) -> (title: String, detail: String?) {
+        guard standing == .on else { return (status, detail) }
+        return (report?.headline ?? status, nil)
+    }
+
     /// The words while this iPhone keeps a join and its mesh connection is off.
     static let offWords: (title: String, detail: String) =
         ("Not connected to your mesh", "Connect to reach your devices.")

@@ -1214,6 +1214,20 @@ func theKeptJoinBelongsToItsProfile() async {
     report.expect(KeptJoin.load(from: defaults, profile: "a") == nil, "not cleared")
 }
 
+/// The "This iPhone" row, and the diagnostics line that quotes it, say what the screen
+/// shows: while up, the report's headline and no line under it; the placeholder words set
+/// when the tunnel came up never show once a report says connected (#726).
+func theRowSaysWhatTheScreenShows() async {
+    let placeholder = MeshReport.words(at: .connected)
+    let up = MeshReport(keepsJoin: true, signedIn: true, peers: nil)
+    let shown = MeshReport.shown(standing: .on, report: up, status: placeholder.title, detail: placeholder.detail)
+    report.expect(shown.title == "Connected to your mesh" && shown.detail == nil, "up: \(shown)")
+    let early = MeshReport.shown(standing: .on, report: nil, status: placeholder.title, detail: placeholder.detail)
+    report.expect(early.title == placeholder.title && early.detail == nil, "before a report: \(early)")
+    let off = MeshReport.shown(standing: .off, report: up, status: MeshReport.offWords.title, detail: MeshReport.offWords.detail)
+    report.expect(off.title == MeshReport.offWords.title && off.detail == MeshReport.offWords.detail, "off: \(off)")
+}
+
 /// Prove that the report counts paths separately from the server connection.
 func peerGroupsSeparateTheServerLink() async {
     let peers = (1...250).map { index in
@@ -2112,6 +2126,7 @@ let tests: [(String, () async -> Void)] = [
     ("a role draws the face the web picks", aRoleDrawsTheFaceTheWebPicks),
     ("only numeric values take the numbers font", onlyNumericValuesTakeTheNumbersFont),
     ("each build says which it is", eachBuildSaysWhichItIs),
+    ("the row says what the screen shows", theRowSaysWhatTheScreenShows),
 ]
 
 /// How many tests failed.

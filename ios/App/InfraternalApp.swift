@@ -126,9 +126,11 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
     /// Read the server connection separately from the peer list. Until the extension
     /// reports, the title is the status words for where the tunnel is ("Connecting to
     /// your mesh", "Reconnecting to your mesh"), not one fixed line for all of them.
-    var linkTitle: String {
-        guard standing == .on else { return status }
-        return report?.headline ?? status
+    var linkTitle: String { shownLink.title }
+
+    /// The row's title and the line under it, exactly as the screen shows them.
+    var shownLink: (title: String, detail: String?) {
+        MeshReport.shown(standing: standing, report: report, status: status, detail: detail)
     }
 
     /// The app-owned VPN profile currently loaded from Network Extension.
@@ -371,7 +373,7 @@ final class JoinModel: NSObject, ObservableObject, ASWebAuthenticationPresentati
             "time: \(Date().formatted(.iso8601)) (time zone \(TimeZone.current.identifier))",
             "app: \(AppBuild.current.summary)",
             "system: \(device.systemName) \(device.systemVersion) on \(device.model)",
-            "screen: \(status). \(detail)",
+            "screen: \(shownLink.title)" + (shownLink.detail.map { ". \($0)" } ?? ""),
             "standing: \(standing), VPN \(vpn), joining \(busy)",
             "server: \(kept?.server ?? server), device name \(kept?.deviceName ?? deviceName)",
             "link: \(report.map { $0.headline } ?? "no report"), \(report?.peers?.count ?? 0) peers listed",
@@ -1241,8 +1243,8 @@ private struct ContentView: View {
                 model.linkTitle,
                 systemImage: model.report?.signedIn == true ? "checkmark.circle.fill" : "network"
             )
-            if model.standing != .on {
-                SecondaryLine(text: model.detail)
+            if let line = model.shownLink.detail {
+                SecondaryLine(text: line)
             }
         }
 #if INFRATERNAL_RELAY_DIAGNOSTICS
